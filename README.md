@@ -76,7 +76,9 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | `http_extract` | 저장된 응답에서 상태·헤더·본문 구간·JSON Pointer·정규식 추출 | 전송 없음 |
 | `http_compare` | 저장된 두 응답(기준 vs 시험)의 상태·헤더·본문 차이 | 전송 없음 |
 | `read_file` | 허용 디렉터리의 파일 읽기 | 허용 경로, 크기 상한 |
-| `report_finding` | 판정 기록 | 증거 id와 인용 검증 |
+| `report_finding` | 일반 판정·SQLi REVIEW 기록 | 증거 id와 인용 검증, 기본 구성에서 SQLi PASS/FAIL 직접 기록 차단 |
+| `sqli_plan` | GET 쿼리 오류 기반 SQLi 3세트 요청 계획 | 허용 URL, 단일 파라미터 검증 |
+| `sqli_verify` | 저장된 9개 HTTP 증거 검증 및 Finding 기록 | 요청·인증 문맥, 반복·복원, 캐시·잘림·반례 검증 |
 
 요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
 모델은 필요한 부분을 `http_extract`로 읽는다.
@@ -120,7 +122,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 
 ## 판정과 증거
 
-- 판정은 `report_finding` 도구 호출로만 기록된다. 자유 텍스트 응답은 판정으로 취급하지 않는다.
+- 판정은 `report_finding` 또는 `sqli_verify` 도구 호출로 기록된다. 자유 텍스트 응답은 판정으로 취급하지 않는다.
 - `Finding.evidence`의 `call_id`는 이번 실행에서 성공한 도구 호출 id여야 한다. 근거 없는
   FAIL·PASS는 도구가 거부한다(추정 판정 방지).
 - 증거에 `quote`를 넣으면 그 호출이 남긴 트랜잭션의 `field`(JSON Pointer, 기본
@@ -144,8 +146,52 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | 응답 비교 관찰값 (보고서 7.2) | `http_compare` |
 | SQLi 픽스처 (`fixture_app.py`) | `examples/sqli_fixture.py` (원본 복사), `examples/fixture_target.py` |
 
-점검 항목별 세부 판정 기준(day2 `criteria.md`의 SQLi 사유 코드와 임계값)은 넣지 않았다.
-3번(점검 기능 연결)에서 항목별 프롬프트와 도구로 추가한다.
+3번(점검 기능 연결)에는 day2의 오류 재현·입력 검증 기준을 좁힌 SQLite JSON API
+프로필을 구현했다. 전체 day2 판정 기법을 자동화한 것은 아니다.
+
+### 3단계 SQLi 실행
+
+```sh
+# 실제 로컬 HTTP + ScriptedClient: LLM 없이 전체 Harness·로그·보고서 검증
+uv run python examples/run_sqli_check.py
+
+# Basalt 실제 LLM: 키는 환경변수로 전달한다.
+LLM_BASE_URL=http://127.0.0.1:8080/v1 LLM_MODEL=qwen3.8-flash-next \
+LLM_API_KEY="$BASALT_API_KEY" \
+uv run python examples/run_sqli_check.py --live --out runs/sqli-step3-live
+
+# 기존 CLI로 승인된 로컬 대상을 점검할 때 반복 수집 한도를 설정한다.
+HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
+uv run base-harness "http://127.0.0.1:18081/f?id=alpha 에 sqli_plan과 sqli_verify로 id 점검"
+```
+
+실행 예제는 임시 SQLite DB와 loopback HTTP 서버를 시작하고 끝나면 정리한다.
+`--live`에서만 설정된 LLM을 호출한다. 각 요청은 기존 `http_request`와 Policy Guard를
+거치므로 요청별 호출 예산·타임아웃·응답 크기 제한과 HTTP 원본 로그가 유지된다.
+기본 반복 제한 3은 반복 실험을 막으므로 예제는 7로 설정한다(정상·복원 합계 6회).
+
+1. `sqli_plan(url, parameter)`은 정상 URL의 단일 쿼리 값에 따옴표를 붙이는 변조를 만든다.
+2. LLM은 정상→변조→복원 순으로 3세트, 총 9개 요청을 실행한다.
+3. `sqli_verify(parameter, transaction_ids)`는 같은 실행에서 수집한 모든 해당 endpoint
+   요청을 수집 순서대로 검사한다. 중간 반례를 제외하거나 다른 실행의 증거를 넣으면 거부한다.
+4. 정상·복원에서 동일한 비어 있지 않은 `rows`가 관찰되고 변조만 동일 SQLite 파서 오류를
+   3회 보이면 `FAIL/SQLI_REPRODUCED_ERROR_CONTROL`이다. 일관된 앱 입력 검증 400 또는
+   오류 없는 rows 응답은 시험 범위 내 `PASS`다. 일반 500, WAF, 캐시 통제 누락, 응답 잘림,
+   기준·복원 불일치, 미지원 형식 등은 `REVIEW`다.
+5. 검증기가 `Finding`을 직접 반환해 공통 이벤트 로그·JSON·Markdown 보고서에 기록한다.
+   HTTP call ID, 본문 인용, 판정 근거, 사유 코드, 개선방안, 한계와 후속 확인을 포함한다.
+
+**지원 범위:** GET query, SQLite JSON `rows`/`engine`/`error` 및 앱 검증 응답 계약이다.
+서버 응답의 진실성을 독립 DB trace로 입증하는 범용 검증기는 아니다. 단일 파서 오류나
+문자열 반사만으로 확정하지 않으며, PASS는 단일 따옴표 오류/입력 검증 계획 범위에 한정된다.
+불리언·시간 기반·인증 우회·POST/body·다른 DBMS는 추가 검증기 구현이 필요하다.
+사용자 권한 비교가 필요한 인증 우회는 이 프로필에 포함하지 않는다.
+기존 day2 저장 데이터 평가의 별도 `report_finding_tool()` 구성은 유지한다.
+
+검증(2026-11-13): pytest 250개 통과. 실제 HTTP + ScriptedClient와
+Basalt `qwen3.8-flash-next` 각각 3개 사례에서 PASS/FAIL/REVIEW가 기대값과 일치했다.
+실제 LLM 결과는 `runs/sqli-step3-live/{a,f,j}/`의 보고서·이벤트·HTTP 원본에 남는다.
+이는 로컬 프로필 통합 검증이며 범용 탐지 정확도 평가는 아니다.
 
 ## 로컬 대상으로 실행해 보기
 

@@ -1,0 +1,162 @@
+"""증거 기반 SQLi 판정: 오탐, 문맥 불일치, 누락, 추정 판정 우회 회귀 검사."""
+
+import json
+
+import httpx
+import pytest
+
+from base_harness.config import ToolLimits
+from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin.sqli import probe_urls
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import ToolContext
+
+
+def collect(mode="error"):
+    def respond(request):
+        mutated = request.url.params["id"].endswith("'")
+        status, doc = 200, {"rows": [[1, "alpha"]]}
+        if mutated:
+            if mode == "error":
+                status, doc = 500, {"engine": "sqlite3", "error": 'unrecognized token: "\'"'}
+            elif mode == "validation":
+                status, doc = 400, {"layer": "application_validation", "error": "invalid id"}
+            elif mode == "bound":
+                doc = {"rows": []}
+            elif mode == "generic":
+                status, doc = 500, {"error": "SQL failure"}
+            elif mode == "waf":
+                status, doc = 403, {"error": "blocked"}
+            elif mode == "echo":
+                doc = {"echo": 'sqlite3 unrecognized token: "\'"'}
+        return httpx.Response(status, json=doc, headers={"Cache-Control": "no-store"})
+
+    store = TransactionStore()
+    specs = {
+        s.name: s
+        for s in default_tools(store, ToolLimits(), transport=httpx.MockTransport(respond))
+    }
+    ids = [f"h{i}" for i in range(9)]
+    for cid, url in zip(ids, probe_urls("http://localhost/items?id=alpha", "id"), strict=True):
+        output = specs["http_request"].handler({"url": url}, ToolContext("run", cid))
+        assert not output.is_error
+    return store, specs, ids
+
+
+def verify(specs, ids):
+    return specs["sqli_verify"].handler(
+        {"parameter": "id", "transaction_ids": ids},
+        ToolContext("run", "verify", frozenset(ids)),
+    )
+
+
+@pytest.mark.parametrize(
+    "mode, verdict",
+    [
+        ("error", "FAIL"),
+        ("validation", "PASS"),
+        ("bound", "PASS"),
+        ("generic", "REVIEW"),
+        ("waf", "REVIEW"),
+        ("echo", "REVIEW"),
+    ],
+)
+def test_verdicts(mode, verdict):
+    _, specs, ids = collect(mode)
+    output = verify(specs, ids)
+    assert not output.is_error
+    finding = output.findings[0]
+    assert finding.verdict == verdict
+    assert len(finding.evidence) == 9
+    assert finding.remediation and finding.limitations
+    assert json.loads(output.content)["verdict"] == verdict
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "truncated",
+        "auth",
+        "restore",
+        "cache",
+        "error",
+        "method",
+        "param",
+        "cookie",
+        "redirect",
+        "contradiction",
+    ],
+)
+def test_unreliable_evidence_is_review(change):
+    store, specs, ids = collect()
+    record = store.get("run", "h7")
+    if change == "truncated":
+        record["response"]["body"]["truncated"] = True
+    elif change == "auth":
+        record["request"]["headers"].append({"name": "Authorization", "value": "other"})
+    elif change == "restore":
+        store.get("run", "h8")["response"]["body"]["text"] = '{"rows":[]}'
+    elif change == "cache":
+        record["response"]["headers"] = []
+    elif change == "error":
+        record["execution"]["error"] = "timeout"
+    elif change == "method":
+        record["request"]["method"] = "POST"
+    elif change == "param":
+        record["request"]["url"] += "&unrelated=changed"
+    elif change == "cookie":
+        record["response"]["headers"].append({"name": "Set-Cookie", "value": "session=new"})
+    elif change == "redirect":
+        record["response"]["status"] = 302
+    else:
+        record["response"]["status"] = 200
+        record["response"]["body"]["text"] = '{"rows":[]}'
+    assert verify(specs, ids).findings[0].verdict == "REVIEW"
+
+
+def test_missing_samples_and_cherry_picking():
+    store, specs, ids = collect()
+    assert verify(specs, ids[:-1]).is_error
+    assert verify(specs, list(reversed(ids))).is_error
+    store._runs["run"].pop("h8")
+    assert verify(specs, ids[:-1]).findings[0].verdict == "REVIEW"
+    assert verify(specs, ids).is_error
+
+
+def test_cannot_reuse_another_run_or_invent_evidence():
+    _, specs, ids = collect()
+    output = specs["sqli_verify"].handler(
+        {"parameter": "id", "transaction_ids": ids}, ToolContext("other", "v", frozenset(ids))
+    )
+    assert output.is_error and not output.findings
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost/?id=1&id=2",
+        "http://localhost/?x=1",
+        "http://localhost/?id=",
+        "http://localhost/?id=1#fragment",
+    ],
+)
+def test_invalid_plan(url):
+    with pytest.raises(ValueError):
+        probe_urls(url, "id")
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+def test_model_cannot_override_sqli_verifier(verdict):
+    _, specs, ids = collect()
+    output = specs["report_finding"].handler(
+        {
+            "check": "sqli",
+            "verdict": verdict,
+            "title": "invented",
+            "target": "localhost",
+            "rationale": "model guesses",
+            "evidence": [{"call_id": ids[0]}],
+        },
+        ToolContext("run", "report", frozenset(ids)),
+    )
+    assert output.is_error and not output.findings

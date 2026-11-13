@@ -24,6 +24,8 @@ def test_default_tools_register() -> None:
         "http_compare",
         "read_file",
         "report_finding",
+        "sqli_plan",
+        "sqli_verify",
     ]
 
 

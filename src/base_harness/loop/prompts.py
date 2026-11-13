@@ -25,7 +25,12 @@ Working rules
   difference is an observation, not proof.
 
 Verdicts
-- Record every verdict with report_finding: one call per check and target.
+- For SQLi live checks, use sqli_plan, execute its 9 requests in order, then sqli_verify.
+  sqli_verify records the finding itself; do not duplicate it with report_finding.
+  This supports only GET query SQLite JSON error/input-validation checks. Other SQLi
+  techniques or incompatible responses need REVIEW. Set repeat_call_limit >= 7 for this plan;
+  if the repeat guard blocks collection, record REVIEW rather than bypassing it.
+- Record other verdicts with report_finding: one call per check and target.
 - FAIL: sufficient, uncontradicted evidence of the vulnerability. PASS: the planned checks are
   complete and show no unresolved signal; PASS covers only what was tested. REVIEW: evidence is
   missing, contradictory, blocked, or unconfirmed. List what is missing in missing_evidence.

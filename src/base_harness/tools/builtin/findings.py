@@ -14,13 +14,22 @@ DEFAULT_QUOTE_FIELD = "/response/body/text"
 _STRINGS = {"type": "array", "items": {"type": "string"}, "default": []}
 
 
-def report_finding_tool(store: TransactionStore | None = None) -> ToolSpec:
+def report_finding_tool(
+    store: TransactionStore | None = None, *, require_sqli_verifier: bool = False
+) -> ToolSpec:
     """증거 참조와 판정의 일관성을 검사하는 도구를 만든다.
 
     `store`가 없으면 `quote`가 있는 증거를 검증할 수 없으므로 거부한다.
     """
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if (
+            require_sqli_verifier
+            and arguments["check"].lower().replace(" ", "")
+            in {"sqli", "sqlinjection", "sql_injection"}
+            and arguments["verdict"] != "REVIEW"
+        ):
+            return ToolOutput("SQLi PASS/FAIL must be recorded by sqli_verify", is_error=True)
         evidence = tuple(
             EvidenceRef(
                 call_id=item["call_id"],

@@ -9,6 +9,7 @@ from base_harness.types import ToolSpec
 from .files import read_file_tool
 from .findings import report_finding_tool
 from .http import http_tools
+from .sqli import sqli_tools
 
 __all__ = ["http_tools", "read_file_tool", "report_finding_tool", "default_tools"]
 
@@ -23,5 +24,6 @@ def default_tools(
     return [
         *http_tools(store, limits, transport=transport),
         read_file_tool(),
-        report_finding_tool(store),
+        report_finding_tool(store, require_sqli_verifier=True),
+        *sqli_tools(store),
     ]
