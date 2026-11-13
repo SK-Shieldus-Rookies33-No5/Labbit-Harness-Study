@@ -1,0 +1,29 @@
+"""공유 스키마 버전 1의 JSON 실행 보고서를 만든다."""
+
+import json
+from dataclasses import asdict
+
+from base_harness.types import RunResult, Verdict
+
+
+class JsonReporter:
+    """실행 메타데이터와 판정 근거를 안정된 JSON 구조로 출력한다."""
+
+    def render(self, result: RunResult) -> str:
+        run = asdict(result)
+        findings = run.pop("findings")
+        final_text = run.pop("final_text")
+        payload = {
+            "schema_version": 1,
+            "run": run,
+            "summary": {
+                "total": len(result.findings),
+                **{
+                    verdict.value: sum(f.verdict == verdict for f in result.findings)
+                    for verdict in Verdict
+                },
+            },
+            "findings": findings,
+            "final_text": final_text,
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False)

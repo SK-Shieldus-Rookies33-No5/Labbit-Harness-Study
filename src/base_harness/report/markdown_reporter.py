@@ -1,0 +1,71 @@
+"""실행 결과와 판정 근거를 한국어 Markdown으로 출력한다."""
+
+from base_harness.types import RunResult, StopReason, Verdict
+
+
+def _cell(value: object) -> str:
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", "<br>")
+        .replace("\r", "<br>")
+        .replace("\n", "<br>")
+    )
+
+
+class MarkdownReporter:
+    """위험 판정부터 보여 주며 비정상 종료를 명시한다."""
+
+    def render(self, result: RunResult) -> str:
+        lines = ["# 취약점 점검 보고서", ""]
+        if result.stop_reason != StopReason.COMPLETED:
+            reason = f"사유: {result.stop_reason.value}"
+            if result.error:
+                reason += f", 오류: {result.error}"
+            lines.extend([f"> ⚠ 실행이 정상적으로 완료되지 않았습니다. {_cell(reason)}", ""])
+        lines.extend(["## 실행 정보", "", "| 항목 | 값 |", "| --- | --- |"])
+        metadata = (
+            ("실행 ID", result.run_id),
+            ("작업", result.task),
+            ("모델", result.model),
+            ("종료 사유", result.stop_reason.value),
+            ("단계 수", result.steps),
+            ("도구 호출 수", result.tool_calls),
+            ("시작", result.started_at),
+            ("종료", result.ended_at),
+            ("로그 경로", result.log_path),
+        )
+        lines.extend(f"| {label} | {_cell(value)} |" for label, value in metadata)
+        lines.extend(["", "## 판정 요약", "", "| 판정 | 개수 |", "| --- | --- |"])
+        for verdict, label in (
+            (Verdict.PASS, "양호 PASS"),
+            (Verdict.FAIL, "취약 FAIL"),
+            (Verdict.REVIEW, "확인 필요 REVIEW"),
+        ):
+            count = sum(f.verdict == verdict for f in result.findings)
+            lines.append(f"| {label} | {count} |")
+        lines.extend(["", "## 점검 결과", ""])
+        if not result.findings:
+            lines.extend(["등록된 점검 결과가 없습니다.", ""])
+        order = {Verdict.FAIL: 0, Verdict.REVIEW: 1, Verdict.PASS: 2}
+        for finding in sorted(result.findings, key=lambda item: order[item.verdict]):
+            lines.extend(
+                [
+                    f"### {_cell(finding.title)}",
+                    "",
+                    f"- 점검 항목: {_cell(finding.check)}",
+                    f"- 판정: {finding.verdict.value}",
+                    f"- 대상: {_cell(finding.target)}",
+                    f"- 판단 근거: {_cell(finding.rationale)}",
+                    "- 증거:",
+                ]
+            )
+            lines.extend(
+                f"  - {_cell(ref.call_id)} — {_cell(ref.note)}" for ref in finding.evidence
+            )
+            if not finding.evidence:
+                lines.append("  - 없음")
+            lines.extend([f"- 개선 방안: {_cell(finding.remediation)}", ""])
+        lines.extend(["## 모델 최종 응답", "", result.final_text, ""])
+        return "\n".join(lines)

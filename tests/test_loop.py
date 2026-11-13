@@ -1,0 +1,416 @@
+"""가짜 모델·도구·이벤트 저장소로 반복 실행 계약을 검증한다."""
+
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from base_harness.config import LoopLimits
+from base_harness.errors import ModelError
+from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
+from base_harness.types import (
+    EventType,
+    Finding,
+    FinishReason,
+    Message,
+    ModelResponse,
+    StopReason,
+    ToolCall,
+    ToolContext,
+    ToolResult,
+    ToolSpec,
+    ToolStatus,
+    Verdict,
+)
+
+
+class ScriptedModel:
+    """정해진 응답을 반환하고 요청 대화를 복사한다."""
+
+    def __init__(self, script: list[ModelResponse | ModelError]) -> None:
+        self.script = iter(script)
+        self.requests: list[list[Message]] = []
+        self.tools: list[list[dict[str, Any]]] = []
+        self.live_messages: Sequence[Message] = []
+
+    def complete(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> ModelResponse:
+        self.requests.append(list(messages))
+        self.tools.append(list(tools))
+        self.live_messages = messages
+        item = next(self.script)
+        if isinstance(item, ModelError):
+            raise item
+        return item
+
+
+class Catalog:
+    """테스트용 도구 광고를 제공한다."""
+
+    def get(self, name: str) -> ToolSpec | None:
+        return None
+
+    def names(self) -> list[str]:
+        return ["probe"]
+
+    def schemas(self) -> list[dict[str, Any]]:
+        return [{"type": "function", "function": {"name": "probe"}}]
+
+
+class Executor:
+    """호출 순서와 문맥을 저장하고 지정된 결과를 반환한다."""
+
+    def __init__(self, results: list[ToolResult | Exception] | None = None) -> None:
+        self.results = iter(results) if results is not None else None
+        self.calls: list[ToolCall] = []
+        self.contexts: list[ToolContext] = []
+
+    def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
+        self.calls.append(call)
+        self.contexts.append(context)
+        result = (
+            next(self.results)
+            if self.results is not None
+            else ToolResult(call.id, call.name, ToolStatus.OK, "HTTP evidence")
+        )
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class Sink:
+    """이벤트와 자료를 메모리에 순서대로 저장한다."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[EventType, dict[str, Any]]] = []
+
+    def emit(self, event: EventType, **data: Any) -> None:
+        self.events.append((event, data))
+
+    def data(self, event: EventType) -> list[dict[str, Any]]:
+        return [data for kind, data in self.events if kind is event]
+
+
+def call(identifier: str = "c1", **arguments: Any) -> ToolCall:
+    return ToolCall(identifier, "probe", arguments)
+
+
+def response(
+    *calls: ToolCall,
+    text: str = "",
+    finish: FinishReason | None = None,
+    usage: dict[str, int] | None = None,
+    model: str = "",
+) -> ModelResponse:
+    return ModelResponse(
+        Message(role="assistant", content=text, tool_calls=calls),
+        finish or (FinishReason.TOOL_CALLS if calls else FinishReason.STOP),
+        usage=usage or {},
+        model=model,
+    )
+
+
+def setup_loop(
+    script: list[ModelResponse | ModelError],
+    *,
+    limits: LoopLimits | None = None,
+    results: list[ToolResult | Exception] | None = None,
+) -> tuple[AgentLoop, ScriptedModel, Executor, Sink]:
+    model, executor, sink = ScriptedModel(script), Executor(results), Sink()
+    loop = AgentLoop(model, Catalog(), executor, sink, limits or LoopLimits())
+    return loop, model, executor, sink
+
+
+def finding() -> Finding:
+    return Finding("headers", Verdict.REVIEW, "Headers", "https://example.test", "Check needed")
+
+
+def test_completes_without_tools() -> None:
+    loop, model, executor, sink = setup_loop([response(text="Done")])
+    result = loop.run("Check headers", run_id="run")
+    assert result.stop_reason is StopReason.COMPLETED
+    assert (result.final_text, result.steps, result.tool_calls) == ("Done", 1, 0)
+    assert result.run_id == "run"
+    assert model.requests[0] == [
+        Message(role="system", content=DEFAULT_SYSTEM_PROMPT),
+        Message(role="user", content="Check headers"),
+    ]
+    assert model.tools[0] == Catalog().schemas()
+    assert not executor.calls
+    assert sink.data(EventType.RUN_START)[0]["limits"] == {
+        "max_steps": 12,
+        "max_tool_calls": 30,
+        "repeat_call_limit": 3,
+        "max_truncated_retries": 2,
+    }
+    assert result.log_path == ""
+
+
+def test_tool_round_passes_message_and_only_successful_evidence() -> None:
+    loop, model, executor, _ = setup_loop(
+        [
+            response(call("ok")),
+            response(call("bad", n=1)),
+            response(call("next", n=2)),
+            response(text="Done"),
+        ],
+        results=[
+            ToolResult("ok", "probe", ToolStatus.OK, "evidence"),
+            ToolResult("bad", "probe", ToolStatus.ERROR, "failure"),
+            ToolResult("next", "probe", ToolStatus.OK, "more"),
+        ],
+    )
+    result = loop.run("task", run_id="run")
+    assert model.requests[1][-1] == Message(
+        role="tool", content="[call_id=ok status=ok]\nevidence", tool_call_id="ok", name="probe"
+    )
+    assert [c.evidence_ids for c in executor.contexts] == [
+        frozenset(),
+        frozenset({"ok"}),
+        frozenset({"ok"}),
+    ]
+    assert all(c.run_id == "run" for c in executor.contexts)
+    assert result.tool_calls == 3
+
+
+def test_multiple_calls_keep_order_and_all_get_messages() -> None:
+    calls = (call("a", n=1), call("b", n=2), call("c", n=3))
+    loop, model, executor, _ = setup_loop([response(*calls), response(text="done")])
+    loop.run("task")
+    assert executor.calls == list(calls)
+    assert [m.tool_call_id for m in model.requests[1] if m.role == "tool"] == ["a", "b", "c"]
+    assert executor.contexts[2].evidence_ids == frozenset({"a", "b"})
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_model_error_preserves_findings(later: bool) -> None:
+    recorded = finding()
+    script = ([response(call())] if later else []) + [ModelError("offline", retryable=True)]
+    loop, _, _, sink = setup_loop(
+        script, results=[ToolResult("c1", "probe", ToolStatus.OK, "saved", (recorded,))]
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.MODEL_ERROR
+    assert result.steps == (2 if later else 1)
+    assert result.error == "offline"
+    assert result.findings == ((recorded,) if later else ())
+    assert sink.data(EventType.MODEL_ERROR) == [
+        {"step": result.steps, "error": "offline", "retryable": True}
+    ]
+
+
+def test_max_steps_keeps_last_assistant_text() -> None:
+    loop, _, executor, _ = setup_loop(
+        [response(call(), text="Working")], limits=LoopLimits(max_steps=1)
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.MAX_STEPS
+    assert (result.final_text, result.steps, len(executor.calls)) == ("Working", 1, 1)
+
+
+def test_max_tool_calls_appends_messages_for_entire_batch() -> None:
+    loop, model, executor, sink = setup_loop(
+        [response(call("a"), call("b", n=1), call("c", n=2))],
+        limits=LoopLimits(max_tool_calls=1),
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.MAX_TOOL_CALLS
+    assert result.tool_calls == len(executor.calls) == 1
+    tools = [m for m in model.live_messages if m.role == "tool"]
+    assert [m.tool_call_id for m in tools] == ["a", "b", "c"]
+    assert all(m.content.endswith("status=skipped]\ntool call budget exhausted") for m in tools[1:])
+    assert len(tools[1:]) == 2
+    assert len(sink.data(EventType.GUARD)) == 2
+
+
+def test_repeat_guard_uses_canonical_arguments_and_does_not_spend_budget() -> None:
+    loop, model, executor, sink = setup_loop(
+        [response(call("a", x=1, y=2), call("b", y=2, x=1), call("c", x=2)), response()],
+        limits=LoopLimits(repeat_call_limit=2, max_tool_calls=2),
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.COMPLETED
+    assert [c.id for c in executor.calls] == ["a", "c"]
+    assert "change approach" in model.requests[1][-2].content
+    assert sink.data(EventType.GUARD) == [{"kind": "repeated_call", "name": "probe", "count": 2}]
+
+
+def test_repeat_guard_uses_raw_arguments_when_unparsed() -> None:
+    calls = [
+        ToolCall(str(i), "probe", None, raw_arguments=raw) for i, raw in enumerate(["{", "{", "["])
+    ]
+    loop, _, executor, _ = setup_loop(
+        [response(*calls), response()], limits=LoopLimits(repeat_call_limit=2)
+    )
+    loop.run("task")
+    assert [c.raw_arguments for c in executor.calls] == ["{", "["]
+
+
+def test_truncated_calls_execute_nothing_and_stop_after_retry_limit() -> None:
+    loop, model, executor, sink = setup_loop(
+        [response(call(str(i)), finish=FinishReason.LENGTH) for i in range(3)],
+        limits=LoopLimits(max_truncated_retries=2),
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.OUTPUT_TRUNCATED
+    assert result.steps == 3
+    assert result.tool_calls == 0
+    assert not executor.calls
+    assert "re-issue" in model.requests[1][-1].content
+    assert len(sink.data(EventType.GUARD)) == 3
+
+
+def test_nontruncated_response_resets_truncation_counter() -> None:
+    loop, _, executor, _ = setup_loop(
+        [
+            response(call("a"), finish=FinishReason.LENGTH),
+            response(call("b")),
+            response(call("c"), finish=FinishReason.LENGTH),
+            response(text="done"),
+        ],
+        limits=LoopLimits(max_truncated_retries=1),
+    )
+    assert loop.run("task").stop_reason is StopReason.COMPLETED
+    assert [c.id for c in executor.calls] == ["b"]
+
+
+def test_truncated_response_without_calls_stops_immediately() -> None:
+    loop, _, executor, _ = setup_loop([response(text="partial", finish=FinishReason.LENGTH)])
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.OUTPUT_TRUNCATED
+    assert result.final_text == "partial"
+    assert result.steps == 1
+    assert not executor.calls
+
+
+def test_executor_exception_becomes_error_message() -> None:
+    loop, model, _, sink = setup_loop(
+        [response(call()), response(text="Recovered")], results=[RuntimeError("broken")]
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.tool_calls == 1
+    assert model.requests[1][-1].content == "[call_id=c1 status=error]\nbroken"
+    assert sink.data(EventType.TOOL_RESULT)[0]["status"] is ToolStatus.ERROR
+
+
+def test_blocked_result_emits_policy_block() -> None:
+    loop, model, _, sink = setup_loop(
+        [response(call()), response()],
+        results=[ToolResult("c1", "probe", ToolStatus.BLOCKED, "denied")],
+    )
+    loop.run("task")
+    assert model.requests[1][-1].content == "[call_id=c1 status=blocked]\ndenied"
+    assert sink.data(EventType.POLICY_BLOCK) == [
+        {"call_id": "c1", "name": "probe", "arguments": {}, "reason": "denied"}
+    ]
+
+
+def test_findings_are_collected_and_emitted() -> None:
+    recorded = finding()
+    loop, _, _, sink = setup_loop(
+        [response(call()), response()],
+        results=[ToolResult("c1", "probe", ToolStatus.OK, "saved", (recorded,))],
+    )
+    assert loop.run("task").findings == (recorded,)
+    assert sink.data(EventType.FINDING) == [{"call_id": "c1", "finding": recorded}]
+    assert sink.data(EventType.RUN_END)[0]["findings"] == 1
+
+
+def test_usage_sums_all_counters_and_remembers_last_nonempty_model() -> None:
+    loop, _, _, _ = setup_loop(
+        [
+            response(call("a"), usage={"prompt_tokens": 2, "total_tokens": 3}, model="first"),
+            response(call("b", n=2), usage={"completion_tokens": 4}, model="last"),
+            response(usage={"prompt_tokens": 5, "total_tokens": 6}),
+        ]
+    )
+    result = loop.run("task")
+    assert result.usage == {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 9}
+    assert result.model == "last"
+
+
+def test_simple_run_event_order() -> None:
+    loop, _, _, sink = setup_loop([response(call()), response()])
+    loop.run("task")
+    assert [event for event, _ in sink.events] == [
+        EventType.RUN_START,
+        EventType.MODEL_REQUEST,
+        EventType.MODEL_RESPONSE,
+        EventType.TOOL_CALL,
+        EventType.TOOL_RESULT,
+        EventType.MODEL_REQUEST,
+        EventType.MODEL_RESPONSE,
+        EventType.RUN_END,
+    ]
+
+
+@pytest.mark.parametrize("reason", list(StopReason))
+def test_run_end_emitted_once_for_every_stop_reason(reason: StopReason) -> None:
+    script: list[ModelResponse | ModelError]
+    limits = LoopLimits(max_steps=1, max_tool_calls=0)
+    if reason is StopReason.MODEL_ERROR:
+        script = [ModelError("failed")]
+    elif reason is StopReason.OUTPUT_TRUNCATED:
+        script = [response(finish=FinishReason.LENGTH)]
+    elif reason is StopReason.MAX_TOOL_CALLS:
+        script = [response(call())]
+    elif reason is StopReason.MAX_STEPS:
+        limits = LoopLimits(max_steps=1)
+        script = [response(call())]
+    else:
+        script = [response()]
+    loop, _, _, sink = setup_loop(script, limits=limits)
+    result = loop.run("task")
+    assert result.stop_reason is reason
+    assert len(sink.data(EventType.RUN_END)) == 1
+    assert sink.events[-1][0] is EventType.RUN_END
+    assert sink.events[-1][1]["stop_reason"] is reason
+
+
+def test_clock_system_prompt_and_generated_id() -> None:
+    model, executor, sink = ScriptedModel([response()]), Executor(), Sink()
+    start = datetime(2026, 1, 1, 9, tzinfo=timezone(timedelta(hours=9)))
+    times = iter([start, start + timedelta(seconds=2)])
+    loop = AgentLoop(
+        model,
+        Catalog(),
+        executor,
+        sink,
+        LoopLimits(),
+        system_prompt="custom",
+        clock=lambda: next(times),
+    )
+    result = loop.run("task")
+    assert UUID(hex=result.run_id).version == 4
+    assert datetime.fromisoformat(result.started_at) == start.astimezone(UTC)
+    assert result.started_at == "2026-01-01T00:00:00+00:00"
+    assert result.ended_at == "2026-01-01T00:00:02+00:00"
+    assert model.requests[0][0].content == "custom"
+
+
+def test_reusing_loop_starts_with_fresh_state() -> None:
+    loop, model, executor, _ = setup_loop(
+        [response(call()), response(), response(call()), response()]
+    )
+    first, second = loop.run("first"), loop.run("second")
+    assert first.run_id != second.run_id
+    assert first.tool_calls == second.tool_calls == 1
+    assert executor.contexts[0].evidence_ids == executor.contexts[1].evidence_ids == frozenset()
+    assert len(model.requests[2]) == 2
+
+
+def test_finding_calls_are_not_evidence() -> None:
+    finding = Finding("headers", Verdict.REVIEW, "t", "http://x", "r")
+    loop, _, executor, _ = setup_loop(
+        [response(call("a")), response(call("b", x=1)), response()],
+        results=[
+            ToolResult("a", "probe", ToolStatus.OK, "recorded", findings=(finding,)),
+            ToolResult("b", "probe", ToolStatus.OK, "more"),
+        ],
+    )
+    loop.run("task")
+    assert executor.contexts[1].evidence_ids == frozenset()

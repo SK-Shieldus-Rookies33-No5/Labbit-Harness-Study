@@ -1,0 +1,151 @@
+"""보고서 스키마와 한국어 표시 및 파일 출력을 검증한다."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from base_harness.protocols import Reporter
+from base_harness.report import JsonReporter, MarkdownReporter, write_reports
+from base_harness.types import EvidenceRef, Finding, RunResult, StopReason, Verdict
+
+
+def result() -> RunResult:
+    findings = tuple(
+        Finding(
+            check=f"check-{index}",
+            verdict=verdict,
+            title=f"결과-{index}",
+            target="https://example.test",
+            rationale="판단 근거",
+            evidence=(EvidenceRef("call-1", "응답 확인"),),
+            remediation="설정 수정",
+        )
+        for index, verdict in enumerate((Verdict.PASS, Verdict.FAIL, Verdict.REVIEW, Verdict.FAIL))
+    )
+    return RunResult(
+        run_id="run-1",
+        task="헤더 점검",
+        stop_reason=StopReason.COMPLETED,
+        final_text="모델 최종 답변",
+        findings=findings,
+        steps=2,
+        tool_calls=3,
+        started_at="2026-11-13T00:00:00+00:00",
+        ended_at="2026-11-13T00:01:00+00:00",
+        model="test-model",
+        usage={"total_tokens": 42},
+        log_path="runs/run-1.jsonl",
+    )
+
+
+def test_json_schema_and_counts() -> None:
+    reporter = JsonReporter()
+    assert isinstance(reporter, Reporter)
+    data = json.loads(reporter.render(result()))
+    assert set(data) == {"schema_version", "run", "summary", "findings", "final_text"}
+    assert data["schema_version"] == 1
+    assert set(data["run"]) == {
+        "run_id",
+        "task",
+        "model",
+        "stop_reason",
+        "steps",
+        "tool_calls",
+        "started_at",
+        "ended_at",
+        "usage",
+        "error",
+        "log_path",
+    }
+    assert data["summary"] == {"total": 4, "PASS": 1, "FAIL": 2, "REVIEW": 1}
+    assert data["run"]["stop_reason"] == "completed"
+    assert data["run"]["usage"] == {"total_tokens": 42}
+    assert data["run"]["error"] == ""
+    assert data["findings"][1] == {
+        "check": "check-1",
+        "verdict": "FAIL",
+        "title": "결과-1",
+        "target": "https://example.test",
+        "rationale": "판단 근거",
+        "evidence": [{"call_id": "call-1", "note": "응답 확인"}],
+        "remediation": "설정 수정",
+    }
+    assert data["final_text"] == "모델 최종 답변"
+
+
+def test_json_korean_and_pretty_format() -> None:
+    text = JsonReporter().render(result())
+    assert "헤더 점검" in text
+    assert "\\u" not in text
+    assert '\n  "schema_version": 1,' in text
+
+
+def test_markdown_order_and_content() -> None:
+    reporter = MarkdownReporter()
+    assert isinstance(reporter, Reporter)
+    text = reporter.render(result())
+    titles = [text.index(f"### 결과-{index}") for index in (1, 3, 2, 0)]
+    assert titles == sorted(titles)
+    for content in (
+        "run-1",
+        "헤더 점검",
+        "test-model",
+        "completed",
+        "runs/run-1.jsonl",
+        "양호 PASS | 1",
+        "취약 FAIL | 2",
+        "확인 필요 REVIEW | 1",
+        "call-1 — 응답 확인",
+        "판단 근거",
+        "설정 수정",
+        "모델 최종 답변",
+    ):
+        assert content in text
+    assert "정상적으로 완료되지" not in text
+
+
+@pytest.mark.parametrize("reason", [reason for reason in StopReason if reason != "completed"])
+def test_markdown_warning(reason: StopReason) -> None:
+    text = MarkdownReporter().render(replace(result(), stop_reason=reason, error="연결 실패"))
+    assert "⚠" in text
+    assert "정상적으로 완료되지 않았습니다" in text
+    assert reason.value in text
+    assert "연결 실패" in text
+
+
+def test_zero_findings() -> None:
+    empty = replace(result(), findings=())
+    assert json.loads(JsonReporter().render(empty))["summary"] == {
+        "total": 0,
+        "PASS": 0,
+        "FAIL": 0,
+        "REVIEW": 0,
+    }
+    assert "등록된 점검 결과가 없습니다." in MarkdownReporter().render(empty)
+
+
+def test_table_cell_escaping() -> None:
+    text = MarkdownReporter().render(
+        replace(result(), task="작업 | 대상\n다음\r\n마지막\r끝", model="모델|명")
+    )
+    assert "| 작업 | 작업 \\| 대상<br>다음<br>마지막<br>끝 |" in text
+    assert "| 모델 | 모델\\|명 |" in text
+
+
+def test_empty_evidence() -> None:
+    finding = replace(result().findings[0], evidence=())
+    text = MarkdownReporter().render(replace(result(), findings=(finding,)))
+    assert "- 증거:\n  - 없음" in text
+
+
+def test_write_reports(tmp_path: Path) -> None:
+    out_dir = tmp_path / "nested" / "reports"
+    paths = write_reports(result(), out_dir)
+    assert paths == {
+        "json": out_dir / "run-1.json",
+        "markdown": out_dir / "run-1.md",
+    }
+    assert paths["json"].read_text(encoding="utf-8") == JsonReporter().render(result())
+    assert paths["markdown"].read_text(encoding="utf-8") == MarkdownReporter().render(result())

@@ -1,0 +1,27 @@
+"""하네스 예외 계층.
+
+도구 실행 실패는 예외가 아니라 `ToolResult.status`로 표현한다. 예외는 루프가 계속할 수
+없는 경우(모델 호출 실패, 잘못된 설정, 잘못된 등록)에만 쓴다.
+"""
+
+from __future__ import annotations
+
+
+class HarnessError(Exception):
+    """모든 하네스 예외의 기반."""
+
+
+class ConfigError(HarnessError):
+    """설정 값이 없거나 잘못됨. 시작 시점에 던진다."""
+
+
+class ModelError(HarnessError):
+    """모델 호출 실패. `retryable`이 True면 클라이언트가 재시도를 소진한 뒤다."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class ToolRegistrationError(HarnessError):
+    """도구 정의가 잘못됨(이름 중복, 스키마 오류). 등록 시점에 던진다."""

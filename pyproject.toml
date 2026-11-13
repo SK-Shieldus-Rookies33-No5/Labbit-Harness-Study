@@ -1,0 +1,39 @@
+[project]
+name = "base-harness"
+version = "0.1.0"
+description = "웹·API 취약점 점검용 최소 기능 Agent Harness"
+readme = "README.md"
+authors = [
+    { name = "ctype_lab", email = "cksgud1226@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "jsonschema>=4.26.0",
+    "openai>=3.50.0",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+base-harness = "base_harness.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.5",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

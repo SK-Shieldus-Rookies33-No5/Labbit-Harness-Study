@@ -1,0 +1,63 @@
+"""조립 루트: 설정으로 각 모듈의 구현을 묶는 유일한 곳.
+
+구현을 바꾸거나 도구를 추가할 때 고치는 파일은 여기 하나다. 다른 모듈은 서로를
+import하지 않는다(README "의존 규칙").
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from uuid import uuid4
+
+from base_harness.audit import JsonlEventLog
+from base_harness.config import HarnessConfig
+from base_harness.loop import AgentLoop
+from base_harness.model import OpenAICompatClient
+from base_harness.policy import DefaultPolicyGuard
+from base_harness.protocols import ModelClient
+from base_harness.report import write_reports
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.builtin import default_tools
+from base_harness.types import RunResult, ToolSpec
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutput:
+    """실행 결과와 산출물 경로."""
+
+    result: RunResult
+    log_path: Path
+    reports: dict[str, Path]  # {"json": ..., "markdown": ...}
+
+
+class Harness:
+    """설정 하나로 조립된 하네스. `run`을 여러 번 불러도 실행끼리 상태를 공유하지 않는다."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        *,
+        model: ModelClient | None = None,
+        tools: Sequence[ToolSpec] | None = None,
+    ) -> None:
+        """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성)."""
+        self._config = config
+        self._model = model if model is not None else OpenAICompatClient(config.model)
+        self._registry = ToolRegistry()
+        self._registry.register_all(tools if tools is not None else default_tools())
+        self._executor = DefaultToolExecutor(
+            self._registry, DefaultPolicyGuard(config.policy), config.tools
+        )
+
+    def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
+        """점검 1회를 실행하고 이벤트 로그와 보고서(JSON, Markdown)를 `out_dir`에 쓴다."""
+        out_dir = out_dir if out_dir is not None else self._config.log_dir
+        run_id = uuid4().hex
+        log_path = out_dir / f"{run_id}.events.jsonl"
+        with JsonlEventLog(log_path, run_id) as sink:
+            loop = AgentLoop(self._model, self._registry, self._executor, sink, self._config.loop)
+            result = loop.run(task, run_id=run_id)
+        result = replace(result, log_path=str(log_path))
+        return RunOutput(result=result, log_path=log_path, reports=write_reports(result, out_dir))
