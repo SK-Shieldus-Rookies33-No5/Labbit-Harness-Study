@@ -10,8 +10,15 @@ from .files import read_file_tool
 from .findings import report_finding_tool
 from .http import http_tools
 from .sqli import sqli_tools
+from .sqlmap import sqlmap_scan_tool
 
-__all__ = ["http_tools", "read_file_tool", "report_finding_tool", "default_tools"]
+__all__ = [
+    "default_tools",
+    "http_tools",
+    "read_file_tool",
+    "report_finding_tool",
+    "sqlmap_scan_tool",
+]
 
 
 def default_tools(
