@@ -1,0 +1,526 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "scan-v1",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "scan-1"
+    },
+    "scan_id": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "REVIEW"
+          ]
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "incomplete": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "PASS": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "FAIL": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "REVIEW": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "verdict",
+        "requests",
+        "incomplete",
+        "total",
+        "PASS",
+        "FAIL",
+        "REVIEW"
+      ],
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "check": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "REVIEW"
+            ]
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "request_id",
+          "check",
+          "target",
+          "run_id",
+          "verdict",
+          "complete",
+          "issues"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "check": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "remediation": {
+            "type": "string"
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "REVIEW"
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "call_id": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "field": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "call_id",
+                "note",
+                "field",
+                "quote"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "missing_evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "check",
+          "title",
+          "target",
+          "rationale",
+          "remediation",
+          "reason_code",
+          "verdict",
+          "evidence",
+          "missing_evidence",
+          "limitations",
+          "next_checks",
+          "request_id",
+          "run_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "runs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/$defs/run_report"
+          },
+          "transactions_path": {
+            "type": "string"
+          },
+          "evidence_links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "finding_index": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "run_id": {
+                  "type": "string"
+                },
+                "call_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "linked",
+                    "unresolved"
+                  ]
+                },
+                "events_path": {
+                  "type": "string"
+                },
+                "tool_call_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                },
+                "tool_result_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                },
+                "transactions_path": {
+                  "type": "string"
+                },
+                "transaction_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                },
+                "source_call_id": {
+                  "type": "string"
+                },
+                "source_tool_call_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                },
+                "source_tool_result_line": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "finding_index",
+                "run_id",
+                "call_id",
+                "status",
+                "events_path",
+                "tool_call_line",
+                "tool_result_line",
+                "transactions_path",
+                "transaction_line",
+                "source_call_id",
+                "source_tool_call_line",
+                "source_tool_result_line"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "request_id",
+          "report",
+          "transactions_path",
+          "evidence_links"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "scan_id",
+    "summary",
+    "coverage",
+    "findings",
+    "runs"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "run_report": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 2
+        },
+        "run": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "task": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "started_at": {
+              "type": "string"
+            },
+            "ended_at": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            },
+            "log_path": {
+              "type": "string"
+            },
+            "stop_reason": {
+              "enum": [
+                "completed",
+                "max_steps",
+                "max_tool_calls",
+                "model_error",
+                "output_truncated"
+              ]
+            },
+            "steps": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tool_calls": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "usage": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "required": [
+            "run_id",
+            "task",
+            "model",
+            "started_at",
+            "ended_at",
+            "error",
+            "log_path",
+            "stop_reason",
+            "steps",
+            "tool_calls",
+            "usage"
+          ],
+          "additionalProperties": false
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "PASS": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "FAIL": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "REVIEW": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "total",
+            "PASS",
+            "FAIL",
+            "REVIEW"
+          ],
+          "additionalProperties": false
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "check": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "rationale": {
+                "type": "string"
+              },
+              "remediation": {
+                "type": "string"
+              },
+              "reason_code": {
+                "type": "string"
+              },
+              "verdict": {
+                "enum": [
+                  "PASS",
+                  "FAIL",
+                  "REVIEW"
+                ]
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "call_id": {
+                      "type": "string"
+                    },
+                    "note": {
+                      "type": "string"
+                    },
+                    "field": {
+                      "type": "string"
+                    },
+                    "quote": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "call_id",
+                    "note",
+                    "field",
+                    "quote"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "missing_evidence": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "limitations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "next_checks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "check",
+              "title",
+              "target",
+              "rationale",
+              "remediation",
+              "reason_code",
+              "verdict",
+              "evidence",
+              "missing_evidence",
+              "limitations",
+              "next_checks"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "final_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "run",
+        "summary",
+        "findings",
+        "final_text"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

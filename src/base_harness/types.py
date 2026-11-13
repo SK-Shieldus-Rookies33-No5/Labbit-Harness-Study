@@ -252,3 +252,13 @@ class EventType(StrEnum):
     FINDING = "finding"
     GUARD = "guard"  # 루프 가드 개입(반복 호출, 한도 도달, 잘린 응답, 인젝션 의심)
     RUN_END = "run_end"
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRequest:
+    """통합 점검 계획의 한 항목. id는 계획 내에서 유일해야 한다."""
+
+    id: str
+    check: str
+    target: str
+    task: str

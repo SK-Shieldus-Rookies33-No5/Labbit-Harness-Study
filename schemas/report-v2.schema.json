@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "report-v2",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "ended_at": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "log_path": {
+          "type": "string"
+        },
+        "stop_reason": {
+          "enum": [
+            "completed",
+            "max_steps",
+            "max_tool_calls",
+            "model_error",
+            "output_truncated"
+          ]
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "run_id",
+        "task",
+        "model",
+        "started_at",
+        "ended_at",
+        "error",
+        "log_path",
+        "stop_reason",
+        "steps",
+        "tool_calls",
+        "usage"
+      ],
+      "additionalProperties": false
+    },
+    "summary": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "PASS": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "FAIL": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "REVIEW": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "total",
+        "PASS",
+        "FAIL",
+        "REVIEW"
+      ],
+      "additionalProperties": false
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "check": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "remediation": {
+            "type": "string"
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "REVIEW"
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "call_id": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "field": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "call_id",
+                "note",
+                "field",
+                "quote"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "missing_evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "check",
+          "title",
+          "target",
+          "rationale",
+          "remediation",
+          "reason_code",
+          "verdict",
+          "evidence",
+          "missing_evidence",
+          "limitations",
+          "next_checks"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "final_text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run",
+    "summary",
+    "findings",
+    "final_text"
+  ],
+  "additionalProperties": false
+}

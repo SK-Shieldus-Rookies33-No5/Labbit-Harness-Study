@@ -1,0 +1,16 @@
+{
+  "requests": [
+    {
+      "id": "sqli-items",
+      "check": "sqli",
+      "target": "http://127.0.0.1:18081/f?id=alpha",
+      "task": "sqli_plan과 sqli_verify로 id 오류 기반 SQLi를 점검하세요. 계획한 9개 요청을 순서대로 수집하세요."
+    },
+    {
+      "id": "headers-items",
+      "check": "security-headers",
+      "target": "http://127.0.0.1:18081/f?id=alpha",
+      "task": "HTTP 응답의 X-Content-Type-Options 헤더를 확인하고 report_finding으로 판정하세요. 응답을 수집하지 못하면 REVIEW로 기록하세요. 판정은 해당 헤더에 한정하세요."
+    }
+  ]
+}

@@ -18,11 +18,12 @@ from base_harness.model import OpenAICompatClient
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.protocols import ModelClient
 from base_harness.report import write_reports
+from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import RunResult, ToolSpec
+from base_harness.types import RunResult, ScanRequest, ToolSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,3 +90,33 @@ class Harness:
             transactions_path=transactions_path,
             reports=write_reports(result, out_dir),
         )
+
+    def run_scan(
+        self, requests: Sequence[ScanRequest], *, out_dir: Path | None = None
+    ) -> tuple[dict[str, Path], dict]:
+        """계획 항목별 격리된 실행 후 통합 보고서를 만든다. 모델 오류도 결과로 남는다."""
+        if not requests or len({r.id for r in requests}) != len(requests):
+            raise ValueError("scan needs nonempty requests with unique ids")
+        if any(
+            not all((r.id.strip(), r.check.strip(), r.target.strip(), r.task.strip()))
+            for r in requests
+        ):
+            raise ValueError("id/check/target/task must not be blank")
+        scan_id = uuid4().hex
+        directory = (out_dir if out_dir is not None else self._config.log_dir) / scan_id
+        entries = []
+        for request in requests:
+            task = (
+                f"{request.task}\nRequired finding check: {request.check}\n"
+                f"Required finding target: {request.target}\n"
+                "Record a finding for this check and target; unverified results need REVIEW. "
+                "If sqli_verify already recorded a finding, do not call report_finding to "
+                "cross-reference, summarize, or duplicate it. "
+                "Cite original http_request/http_send call IDs for HTTP evidence. "
+                "For an absent header, put the observation in evidence.note and omit quote/field; "
+                "absence is not a literal quote in the response. "
+                "After recording the finding, finish with plain text and no further tool call."
+            )
+            output = self.run(task, out_dir=directory)
+            entries.append((request, output.result, output.transactions_path))
+        return write_scan_report(scan_id, entries, directory)

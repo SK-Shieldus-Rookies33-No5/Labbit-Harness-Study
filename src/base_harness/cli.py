@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -11,7 +12,7 @@ from pathlib import Path
 from base_harness.app import Harness, RunOutput
 from base_harness.config import HarnessConfig
 from base_harness.errors import HarnessError
-from base_harness.types import StopReason
+from base_harness.types import ScanRequest, StopReason
 
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1  # 실행은 끝났지만 정상 종료(completed)가 아님
@@ -22,12 +23,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="base-harness", description="웹·API 취약점 점검 Agent Harness"
     )
-    parser.add_argument("task", help="점검 요청 (자연어)")
+    parser.add_argument("task", nargs="?", help="점검 요청 (자연어)")
     parser.add_argument("--out-dir", type=Path, help="로그·보고서 디렉터리 (기본: HARNESS_LOG_DIR)")
+    parser.add_argument("--plan", type=Path, help="JSON 점검 계획 (requests 배열)")
     args = parser.parse_args(argv)
+    if bool(args.task) == bool(args.plan):
+        parser.error("provide either task or --plan")
     try:
+        if args.plan:
+            document = json.loads(args.plan.read_text(encoding="utf-8"))
+            if not isinstance(document, dict) or set(document) != {"requests"}:
+                raise ValueError("plan must contain only requests")
+            if not isinstance(document["requests"], list):
+                raise ValueError("requests must be an array")
+            requests = []
+            for item in document["requests"]:
+                if (
+                    not isinstance(item, dict)
+                    or set(item) != {"id", "check", "target", "task"}
+                    or not all(isinstance(v, str) and v.strip() for v in item.values())
+                ):
+                    raise ValueError("each request needs nonempty id/check/target/task strings")
+                requests.append(ScanRequest(**item))
+            paths, report = Harness(HarnessConfig.from_env()).run_scan(
+                requests, out_dir=args.out_dir
+            )
+            print(
+                json.dumps(
+                    {
+                        "summary": report["summary"],
+                        "reports": {k: str(v) for k, v in paths.items()},
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return EXIT_INCOMPLETE if report["summary"]["incomplete"] else EXIT_OK
         output = Harness(HarnessConfig.from_env()).run(args.task, out_dir=args.out_dir)
-    except HarnessError as exc:
+    except (HarnessError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     _print_summary(output)

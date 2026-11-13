@@ -240,3 +240,85 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
   끝날 때까지 돈다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 한다.
 - 도구 호출은 순차 실행이다. 병렬 실행은 넣지 않았다.
 - 컨텍스트 압축이 없다. `max_steps`와 출력 크기 제한으로 길이를 통제한다.
+
+## 4단계: 점검 결과 자동화
+
+`Harness.run_scan([ScanRequest(...)])` 또는 `--plan`으로 여러 점검 요청을 실행한다.
+각 항목은 독립 run_id와 증거 저장소를 사용하고, 기존 Agent Loop가 HTTP 수집 → Tool 결과
+재전달 → AI 판단/검증 Tool → Finding → 개별 보고서 생성을 수행한다. 마지막에 전체 실행을
+하나의 JSON·Markdown 보고서로 묶는다. 항목별 전용 도구는 같은 ToolSpec/Finding 계약을
+사용한다. 통합 기능 자체가 XSS/BOLA/SSRF 전용 검증기를 제공하는 것은 아니다.
+
+```sh
+# LLM 없이 실제 HTTP와 ScriptedClient로 통합 흐름 확인
+uv run python examples/run_scan.py
+
+# Basalt에서 실제 Tool Calling으로 SQLi + 보안 헤더 점검
+LLM_BASE_URL=http://127.0.0.1:8080/v1 LLM_MODEL=qwen3.8-flash-next \
+LLM_API_KEY="$BASALT_API_KEY" \
+uv run python examples/run_scan.py --live --out runs/scan-step4-live
+
+# 기존 fixture_target.py를 18081에서 실행한 상태에서 계획 파일 사용
+HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
+uv run base-harness --plan examples/scan-plan.json --out-dir runs/scan
+```
+
+계획 형식은 `{"requests": [{"id": "...", "check": "...", "target": "...", "task": "..."}]}`다.
+`id`는 계획 안에서 유일해야 하며 모든 필드는 비어 있지 않은 문자열이다. `check`와 `target`은
+Finding과 정확하게 비교한다. URL 표기/쿼리 순서도 일치시켜야 한다. 계획은 Policy Guard의
+허용 범위를 확장하지 않는다. SQLi 반복 수집 한도 등 기존 실행 설정은 그대로 적용한다.
+
+### 공통 JSON 계약
+
+JSON Schema Draft 2020-12로 계약을 명시했다.
+
+| 스키마 | 내용 |
+| --- | --- |
+| `schemas/plan-v1.schema.json` | 요청 계획: id/check/target/task |
+| `schemas/report-v2.schema.json` | 기존 단일 실행 보고서: run/summary/findings/final_text |
+| `schemas/scan-v1.schema.json` | 통합 보고서: scan_id/summary/coverage/findings/runs |
+
+기존 schema_version 2 보고서 형식을 유지하며 통합 보고서는 별도의 `schema_version: "scan-1"`을
+사용한다. `findings`는 항목 종류와 무관하게 check, verdict, title, target, rationale, evidence,
+remediation, reason_code, missing_evidence, limitations, next_checks를 공유한다.
+통합 findings에는 request_id와 run_id를 추가하고 원래 판정·근거를 보존한다.
+
+- `coverage`: 계획 항목별 수행 결과, 판정, complete, issues. 모델이 결과 없이 종료하거나
+  다른 check/target을 판정하면 미완료로 표시한다. 모델 호출 오류 이후에도 다음 항목을 실행한다.
+- `runs`: 개별 실행 보고서, HTTP 원본 파일 경로, evidence_links를 보관한다.
+- `evidence_links`: `(run_id, call_id)`로 증거를 연결한다. finding_index는 해당 실행 findings의
+  0-based 위치이며 tool_call_line/tool_result_line/transaction_line은 JSONL의 1-based 줄 번호다.
+  http_extract/http_compare 증거는 로그의 요청 인자로 원본 transaction을 찾아 연결하고,
+  source_call_id와 source_tool_call_line/source_tool_result_line에 원본 호출 위치를 남긴다.
+  비교 도구는 두 원본을 각각 연결한다. 다른 실행의 동일 call_id는 별개다. HTTP 원본과 성공 Tool 호출/결과가 각각 하나씩 있어야
+  linked다. 파일 누락·잘못된 run_id·중복·실패 호출은 unresolved 또는 issues로 남긴다.
+  파일 기반 근거도 기록할 수 있으나 HTTP 연결이 없으면 이 웹·API 통합 보고서에서는 미완료다.
+- `summary`: findings 개수와 판정별 개수, 계획 요청 수와 미완료 수를 제공한다.
+  전체 판정은 기록된 FAIL이 있으면 FAIL, 그 외 미완료/REVIEW이면 REVIEW,
+  모든 요청의 판정과 증거 연결이 완료되고 PASS인 경우에만 PASS다.
+  FAIL과 미완료는 동시에 존재할 수 있다. 증거 연결 검사는 취약점의 의미를 재판정하지 않는다.
+
+산출물은 `<out>/<scan_id>/`에 개별 실행의 이벤트·HTTP JSONL·JSON/Markdown과
+`<scan_id>.scan.json`, `<scan_id>.scan.md`로 저장한다. 경로와 줄 번호로 HTTP 원본과 이벤트를
+찾을 수 있다. HTTP 내보내기는 기존 자격 증명 마스킹을 유지한다. 전체 폴더를 이동하면
+절대 경로는 기존 위치를 가리키므로 함께 관리해야 한다.
+
+CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미완료 항목 존재 1,
+계획·설정·파일 오류 2. 취약점 유무는 summary.verdict로 판단한다.
+파일시스템 오류는 명시적으로 실패하며 기존에 생성한 개별 산출물은 남는다.
+
+동일 항목의 판정이 여러 번 기록되면 원본을 임의로 삭제하거나 합치지 않는다. summary의
+판정별 개수는 요청 수가 아니라 Finding 수다. 실행 지시에는 검증 Tool의 판정을 중복 기록하지
+않고, 헤더 부재처럼 인용할 원문이 없는 관찰은 note에 설명하도록 명시한다.
+
+검증: pytest 263개와 린트 통과. 실제 HTTP + ScriptedClient로 SQLi·보안 헤더의 통합 보고서,
+스키마 검증, 서로 다른 실행의 동일 call_id 격리, 파일/증거 누락, 모델 오류 후 다음 항목 실행,
+계획 불일치, 미등록 판정과 CLI 실행을 확인했다. 실제 Basalt 모델 검증에서는 인용 오류를
+반복하다 max_steps에 도달한 실행도 미완료로 보고되는 것을 확인했다. 모델의 자유로운 Tool
+선택은 매 실행마다 같은 경로를 보장하지 않으며 보고서에서 coverage/issues를 함께 확인한다.
+
+실제 Basalt 최종 수집본 `8a1676ac4e154154aa82cf72429a31ba`는 SQLi/보안 헤더 각 FAIL 1건이다.
+파생 증거 연결 개선 후 같은 원본 로그와 HTTP 파일로 보고서를 재생성해 미완료 0,
+모든 증거 연결 및 scan-1 스키마 검증을 확인했다. 재생성본은
+`runs/scan-step4-live/8a1676ac4e154154aa82cf72429a31ba/relinked/`에 있다.
+이는 새 AI 실행이 아니라 실제 수집 산출물의 재보고이며 원래 실행 보고서는 보존했다.
