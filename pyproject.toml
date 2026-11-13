@@ -33,6 +33,7 @@ addopts = "-q"
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["examples/sqli_fixture.py"]  # day2 원본 그대로 둔다
 target-version = "py312"
 
 [tool.ruff.lint]

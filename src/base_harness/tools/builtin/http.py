@@ -1,45 +1,83 @@
-"""리다이렉트를 따라가지 않는 HTTP 조회 도구를 제공한다."""
+"""HTTP 수집·추출·비교 도구.
 
+요청을 보내는 도구(`http_request`, `http_send`)는 원본을 트랜잭션 저장소에 남기고 모델에는
+요약만 준다. 저장된 응답은 `http_extract`와 `http_compare`로 다시 요청 없이 조회한다.
+리다이렉트는 따라가지 않는다(허용 호스트 우회 방지).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
+from base_harness.config import ToolLimits
+from base_harness.tools.transactions import (
+    SCHEMA_VERSION,
+    TIMING_DEFINITION,
+    PointerError,
+    Record,
+    TransactionStore,
+    resolve_pointer,
+)
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+READ_METHODS = ("GET", "HEAD", "OPTIONS")  # day2 6.3: 자동 전송 기본 허용 메서드
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+PREVIEW_CHARS = 4000
+MAX_SLICE_CHARS = 8000
+MAX_PATTERN_CHARS = 300
+MAX_MATCHES = 20
+MAX_DIFFS = 50
 
-def http_get_tool(*, transport: httpx.BaseTransport | None = None) -> ToolSpec:
-    """주입 가능한 전송 계층을 사용하는 HTTP 도구를 만든다."""
+_HEADERS_SCHEMA = {"type": "object", "additionalProperties": {"type": "string"}}
+_ID_SCHEMA = {"type": "string", "description": "transaction_id of an earlier HTTP call"}
 
-    def handler(arguments: dict[str, Any], context: ToolContext) -> str | ToolOutput:
-        method = arguments.get("method", "GET")
-        try:
-            with httpx.Client(
-                transport=transport, follow_redirects=False, timeout=context.timeout_s
-            ) as client:
-                response = client.request(
-                    method, arguments["url"], headers=arguments.get("headers", {})
-                )
-            body = response.text
-            if len(body) > 8000:
-                body = body[:8000] + f"\n[body truncated: {len(body) - 8000} chars dropped]"
-            headers = "\n".join(f"{key}: {value}" for key, value in response.headers.items())
-            return (
-                f"{method} {response.request.url}\n"
-                f"{response.http_version} {response.status_code} {response.reason_phrase}\n"
-                f"{headers}\n\n{body}"
-            )
-        except httpx.HTTPError as exc:
-            return ToolOutput(f"HTTP request failed: {type(exc).__name__}: {exc}", is_error=True)
+
+def http_tools(
+    store: TransactionStore,
+    limits: ToolLimits,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> list[ToolSpec]:
+    """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
+    return [
+        _request_tool(store, limits, transport),
+        _send_tool(store, limits, transport),
+        _extract_tool(store),
+        _compare_tool(store),
+    ]
+
+
+# --------------------------------------------------------------------------- 전송
+
+
+def _request_tool(
+    store: TransactionStore, limits: ToolLimits, transport: httpx.BaseTransport | None
+) -> ToolSpec:
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        record = _exchange(arguments, None, context, limits, transport)
+        store.add(context.run_id, record)
+        return ToolOutput(_summary(record), is_error=record["response"] is None)
 
     return ToolSpec(
-        name="http_get",
-        description="Fetch an HTTP URL using GET or HEAD without following redirects.",
+        name="http_request",
+        description=(
+            "Send a read-only HTTP request (GET, HEAD or OPTIONS) to an allowed target and "
+            "store the full exchange as a transaction. Redirects are not followed. Returns a "
+            "summary; use http_extract to read stored details."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "url": {"type": "string"},
-                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
-                "method": {"type": "string", "enum": ["GET", "HEAD"], "default": "GET"},
+                "method": {"type": "string", "enum": list(READ_METHODS), "default": "GET"},
+                "headers": _HEADERS_SCHEMA,
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -47,3 +85,337 @@ def http_get_tool(*, transport: httpx.BaseTransport | None = None) -> ToolSpec:
         handler=handler,
         url_params=("url",),
     )
+
+
+def _send_tool(
+    store: TransactionStore, limits: ToolLimits, transport: httpx.BaseTransport | None
+) -> ToolSpec:
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        record = _exchange(arguments, arguments.get("body", ""), context, limits, transport)
+        store.add(context.run_id, record)
+        text = _summary(record)
+        if record["execution"]["timeout"]:
+            # day2 6.3: 처리 여부가 불명확한 상태 변경 요청은 재시도하지 않는다.
+            text += (
+                "\noutcome indeterminate: the server may have processed this request. "
+                "Do not retry; verify server state with a read-only request."
+            )
+        return ToolOutput(text, is_error=record["response"] is None)
+
+    return ToolSpec(
+        name="http_send",
+        description=(
+            "Send a state-changing HTTP request (POST, PUT, PATCH or DELETE). Blocked unless "
+            "an approval record exists for this exact method and URL."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "enum": list(WRITE_METHODS)},
+                "headers": _HEADERS_SCHEMA,
+                "body": {"type": "string", "default": ""},
+            },
+            "required": ["url", "method"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+        mutating=True,
+        url_params=("url",),
+    )
+
+
+def _exchange(
+    arguments: dict[str, Any],
+    body: str | None,
+    context: ToolContext,
+    limits: ToolLimits,
+    transport: httpx.BaseTransport | None,
+) -> Record:
+    """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
+    method = arguments.get("method", "GET")
+    url = arguments["url"]
+    headers = dict(arguments.get("headers", {}))
+    record: Record = {
+        "schema_version": SCHEMA_VERSION,
+        "transaction_id": context.call_id,
+        "run_id": context.run_id,
+        "request": {
+            "method": method,
+            "url": url,
+            "headers": _pairs(headers.items()),
+            "query": _query(url),
+            "body": {"state": "not_applicable", "text": "", "truncated": False}
+            if body is None
+            else {"state": "captured", "text": body, "truncated": False},
+        },
+        "response": None,
+        "timing": {"duration_ms": 0, "definition": TIMING_DEFINITION},
+        "execution": {
+            "sent_at": datetime.now(UTC).isoformat(),
+            "redirects": [],
+            "error": None,
+            "timeout": False,
+        },
+    }
+    started = time.monotonic()
+    try:
+        with (
+            httpx.Client(
+                transport=transport, follow_redirects=False, timeout=context.timeout_s
+            ) as client,
+            client.stream(method, url, headers=headers, content=body) as response,
+        ):
+            record["request"]["headers"] = _pairs(response.request.headers.items())
+            raw, truncated = _read_capped(response, limits.max_response_bytes)
+            record["response"] = {
+                "status": response.status_code,
+                "reason": response.reason_phrase,
+                "http_version": response.http_version,
+                "headers": _pairs(response.headers.multi_items()),
+                "body": {
+                    "state": "captured",
+                    "text": raw.decode(response.charset_encoding or "utf-8", errors="replace"),
+                    "bytes": len(raw),
+                    "truncated": truncated,
+                },
+            }
+    except httpx.TimeoutException as exc:
+        record["execution"].update(timeout=True, error=f"{type(exc).__name__}: {exc}")
+    except httpx.HTTPError as exc:
+        record["execution"]["error"] = f"{type(exc).__name__}: {exc}"
+    record["timing"]["duration_ms"] = int((time.monotonic() - started) * 1000)
+    return record
+
+
+def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    size = 0
+    for chunk in response.iter_bytes():
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > limit:
+            return b"".join(chunks)[:limit], True
+    return b"".join(chunks), False
+
+
+def _pairs(items: Any) -> list[dict[str, str]]:
+    return [{"name": str(name), "value": str(value)} for name, value in items]
+
+
+def _query(url: str) -> list[dict[str, Any]]:
+    seen: dict[str, int] = {}
+    query = []
+    for name, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        query.append({"name": name, "value": value, "occurrence": seen.get(name, 0)})
+        seen[name] = seen.get(name, 0) + 1
+    return query
+
+
+def _summary(record: Record) -> str:
+    request, response = record["request"], record["response"]
+    lines = [
+        f"transaction_id: {record['transaction_id']}",
+        f"{request['method']} {request['url']}",
+    ]
+    if response is None:
+        lines.append(f"request failed: {record['execution']['error']}")
+        return "\n".join(lines)
+    body = response["body"]
+    lines.append(
+        f"{response['http_version']} {response['status']} {response['reason']} "
+        f"({record['timing']['duration_ms']} ms)"
+    )
+    lines.extend(f"{h['name']}: {h['value']}" for h in response["headers"])
+    lines.extend(["", body["text"][:PREVIEW_CHARS]])
+    notes = [f"body: {body['bytes']} bytes"]
+    if body["truncated"]:
+        notes.append("capture truncated at the size limit")
+    if len(body["text"]) > PREVIEW_CHARS:
+        notes.append("preview shortened; use http_extract with this transaction_id for the rest")
+    lines.append(f"[{'; '.join(notes)}]")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- 추출
+
+
+def _extract_tool(store: TransactionStore) -> ToolSpec:
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        response, error = _stored_response(store, context.run_id, arguments["transaction_id"])
+        if response is None:
+            return ToolOutput(error, is_error=True)
+        try:
+            return ToolOutput(_extract(response, arguments))
+        except (PointerError, ValueError, re.error) as exc:
+            return ToolOutput(f"extract failed: {exc}", is_error=True)
+
+    return ToolSpec(
+        name="http_extract",
+        description=(
+            "Read part of a stored HTTP response without sending a request. part: status | "
+            "headers | header (needs name) | body (offset, length) | json (needs pointer, an "
+            "RFC 6901 JSON Pointer into the JSON body) | regex (needs pattern)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "transaction_id": _ID_SCHEMA,
+                "part": {
+                    "type": "string",
+                    "enum": ["status", "headers", "header", "body", "json", "regex"],
+                },
+                "name": {"type": "string"},
+                "pointer": {"type": "string"},
+                "pattern": {"type": "string", "maxLength": MAX_PATTERN_CHARS},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "length": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_SLICE_CHARS,
+                    "default": PREVIEW_CHARS,
+                },
+            },
+            "required": ["transaction_id", "part"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def _stored_response(
+    store: TransactionStore, run_id: str, transaction_id: str
+) -> tuple[Record | None, str]:
+    record = store.get(run_id, transaction_id)
+    if record is None:
+        known = ", ".join(store.ids(run_id)) or "none"
+        return None, f"unknown transaction_id {transaction_id!r}; stored: {known}"
+    if record["response"] is None:
+        return None, f"transaction {transaction_id} has no response: {record['execution']['error']}"
+    return record["response"], ""
+
+
+def _extract(response: Record, arguments: dict[str, Any]) -> str:
+    part = arguments["part"]
+    text = response["body"]["text"]
+    if part == "status":
+        return f"{response['status']} {response['reason']}"
+    if part == "headers":
+        return "\n".join(f"{h['name']}: {h['value']}" for h in response["headers"])
+    if part == "header":
+        name = _required(arguments, "name").lower()
+        values = [h["value"] for h in response["headers"] if h["name"].lower() == name]
+        return "\n".join(values) if values else f"header {name!r} is absent"
+    if part == "body":
+        offset = arguments.get("offset", 0)
+        chunk = text[offset : offset + arguments.get("length", PREVIEW_CHARS)]
+        return f"[chars {offset}-{offset + len(chunk)} of {len(text)}]\n{chunk}"
+    if part == "json":
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"response body is not JSON: {exc.msg}") from exc
+        value = resolve_pointer(document, _required(arguments, "pointer"))
+        return json.dumps(value, ensure_ascii=False)[:MAX_SLICE_CHARS]
+    matches = list(re.finditer(_required(arguments, "pattern"), text))
+    if not matches:
+        return "no match"
+    lines = [f"{len(matches)} match(es), showing up to {MAX_MATCHES}"]
+    lines.extend(f"@{m.start()}: {m.group(0)[:300]}" for m in matches[:MAX_MATCHES])
+    return "\n".join(lines)
+
+
+def _required(arguments: dict[str, Any], key: str) -> str:
+    if key not in arguments:
+        raise ValueError(f"part={arguments['part']} requires '{key}'")
+    return arguments[key]
+
+
+# --------------------------------------------------------------------------- 비교
+
+
+def _compare_tool(store: TransactionStore) -> ToolSpec:
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        baseline, error = _stored_response(store, context.run_id, arguments["baseline_id"])
+        if baseline is None:
+            return ToolOutput(error, is_error=True)
+        test, error = _stored_response(store, context.run_id, arguments["test_id"])
+        if test is None:
+            return ToolOutput(error, is_error=True)
+        timing = [
+            store.get(context.run_id, arguments[key])["timing"]["duration_ms"]
+            for key in ("baseline_id", "test_id")
+        ]
+        return ToolOutput(_compare(baseline, test, timing))
+
+    return ToolSpec(
+        name="http_compare",
+        description=(
+            "Compare two stored HTTP responses (baseline vs test): status, headers, body size "
+            "and content. A difference is an observation, not proof of a vulnerability."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"baseline_id": _ID_SCHEMA, "test_id": _ID_SCHEMA},
+            "required": ["baseline_id", "test_id"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )
+
+
+def _compare(baseline: Record, test: Record, timing: list[int]) -> str:
+    lines = [
+        _line("status", baseline["status"], test["status"]),
+        _line("body_bytes", baseline["body"]["bytes"], test["body"]["bytes"]),
+        f"duration_ms: baseline={timing[0]} test={timing[1]} (single samples; not a timing test)",
+    ]
+    base_headers, test_headers = _header_map(baseline), _header_map(test)
+    for name in sorted(base_headers.keys() | test_headers.keys()):
+        if base_headers.get(name) != test_headers.get(name):
+            left, right = base_headers.get(name), test_headers.get(name)
+            lines.append(f"header {name}: baseline={left!r} test={right!r}")
+    base_text, test_text = baseline["body"]["text"], test["body"]["text"]
+    if base_text == test_text:
+        lines.append("body: identical")
+        return "\n".join(lines)
+    try:
+        diffs = list(_json_diff(json.loads(base_text), json.loads(test_text), ""))
+    except json.JSONDecodeError:
+        lines.append("body: differs (not both JSON; use http_extract to inspect)")
+        return "\n".join(lines)
+    lines.append(f"body: JSON differs at {len(diffs)} location(s), showing up to {MAX_DIFFS}")
+    lines.extend(diffs[:MAX_DIFFS])
+    return "\n".join(lines)
+
+
+def _line(label: str, baseline: Any, test: Any) -> str:
+    verdict = "same" if baseline == test else "DIFFERENT"
+    return f"{label}: baseline={baseline} test={test} ({verdict})"
+
+
+def _header_map(response: Record) -> dict[str, list[str]]:
+    headers: dict[str, list[str]] = {}
+    for header in response["headers"]:
+        headers.setdefault(header["name"].lower(), []).append(header["value"])
+    return headers
+
+
+def _json_diff(baseline: Any, test: Any, pointer: str) -> Any:
+    """값이 다른 위치를 JSON Pointer로 나열한다. 배열 순서는 정렬하지 않는다(day2 7.2)."""
+    if isinstance(baseline, dict) and isinstance(test, dict):
+        for key in sorted(baseline.keys() | test.keys()):
+            child = f"{pointer}/{key.replace('~', '~0').replace('/', '~1')}"
+            if key not in baseline:
+                yield f"{child}: only in test"
+            elif key not in test:
+                yield f"{child}: only in baseline"
+            else:
+                yield from _json_diff(baseline[key], test[key], child)
+    elif isinstance(baseline, list) and isinstance(test, list) and len(baseline) == len(test):
+        for index, (left, right) in enumerate(zip(baseline, test, strict=True)):
+            yield from _json_diff(left, right, f"{pointer}/{index}")
+    elif baseline != test:
+        left = json.dumps(baseline, ensure_ascii=False)[:120]
+        right = json.dumps(test, ensure_ascii=False)[:120]
+        yield f"{pointer or '/'}: baseline={left} test={right}"

@@ -18,8 +18,10 @@ from base_harness.model import OpenAICompatClient
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.protocols import ModelClient
 from base_harness.report import write_reports
+from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import RunResult, ToolSpec
 
 
@@ -29,6 +31,7 @@ class RunOutput:
 
     result: RunResult
     log_path: Path
+    transactions_path: Path  # HTTP 요청·응답 원본(JSONL, 자격 증명 마스킹)
     reports: dict[str, Path]  # {"json": ..., "markdown": ...}
 
 
@@ -41,23 +44,48 @@ class Harness:
         *,
         model: ModelClient | None = None,
         tools: Sequence[ToolSpec] | None = None,
+        store: TransactionStore | None = None,
     ) -> None:
-        """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성)."""
+        """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
+
+        직접 만든 도구가 HTTP 원본을 남기려면 같은 `store`를 도구와 여기에 함께 넘긴다.
+        """
         self._config = config
         self._model = model if model is not None else OpenAICompatClient(config.model)
+        self._store = store if store is not None else TransactionStore()
         self._registry = ToolRegistry()
-        self._registry.register_all(tools if tools is not None else default_tools())
+        self._registry.register_all(
+            tools if tools is not None else default_tools(self._store, config.tools)
+        )
         self._executor = DefaultToolExecutor(
             self._registry, DefaultPolicyGuard(config.policy), config.tools
         )
+        self._output_guard = PatternOutputGuard()
 
     def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
-        """점검 1회를 실행하고 이벤트 로그와 보고서(JSON, Markdown)를 `out_dir`에 쓴다."""
+        """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
         out_dir = out_dir if out_dir is not None else self._config.log_dir
         run_id = uuid4().hex
         log_path = out_dir / f"{run_id}.events.jsonl"
-        with JsonlEventLog(log_path, run_id) as sink:
-            loop = AgentLoop(self._model, self._registry, self._executor, sink, self._config.loop)
-            result = loop.run(task, run_id=run_id)
+        transactions_path = out_dir / f"{run_id}.transactions.jsonl"
+        try:
+            with JsonlEventLog(log_path, run_id) as sink:
+                loop = AgentLoop(
+                    self._model,
+                    self._registry,
+                    self._executor,
+                    sink,
+                    self._config.loop,
+                    output_guard=self._output_guard,
+                )
+                result = loop.run(task, run_id=run_id)
+            self._store.export(run_id, transactions_path)
+        finally:
+            self._store.discard(run_id)
         result = replace(result, log_path=str(log_path))
-        return RunOutput(result=result, log_path=log_path, reports=write_reports(result, out_dir))
+        return RunOutput(
+            result=result,
+            log_path=log_path,
+            transactions_path=transactions_path,
+            reports=write_reports(result, out_dir),
+        )

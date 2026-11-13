@@ -1,14 +1,27 @@
-"""기본 HTTP·파일 조회와 판정 기록 도구를 제공한다."""
+"""기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
+import httpx
+
+from base_harness.config import ToolLimits
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
 from .files import read_file_tool
 from .findings import report_finding_tool
-from .http import http_get_tool
+from .http import http_tools
 
-__all__ = ["http_get_tool", "read_file_tool", "report_finding_tool", "default_tools"]
+__all__ = ["http_tools", "read_file_tool", "report_finding_tool", "default_tools"]
 
 
-def default_tools() -> list[ToolSpec]:
-    """기본 제공 도구를 등록 순서대로 반환한다."""
-    return [http_get_tool(), read_file_tool(), report_finding_tool()]
+def default_tools(
+    store: TransactionStore,
+    limits: ToolLimits,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> list[ToolSpec]:
+    """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
+    return [
+        *http_tools(store, limits, transport=transport),
+        read_file_tool(),
+        report_finding_tool(store),
+    ]

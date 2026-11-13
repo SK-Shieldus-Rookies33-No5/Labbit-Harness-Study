@@ -1,4 +1,8 @@
-"""공유 스키마 버전 1의 JSON 실행 보고서를 만든다."""
+"""공유 스키마 버전 2의 JSON 실행 보고서를 만든다.
+
+버전 2는 판정에 reason_code, missing_evidence, limitations, next_checks를, 증거에 field와
+quote를 더했다. 버전 1의 키는 그대로다.
+"""
 
 import json
 from dataclasses import asdict
@@ -14,7 +18,7 @@ class JsonReporter:
         findings = run.pop("findings")
         final_text = run.pop("final_text")
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "run": run,
             "summary": {
                 "total": len(result.findings),

@@ -45,7 +45,7 @@ def test_json_schema_and_counts() -> None:
     assert isinstance(reporter, Reporter)
     data = json.loads(reporter.render(result()))
     assert set(data) == {"schema_version", "run", "summary", "findings", "final_text"}
-    assert data["schema_version"] == 1
+    assert data["schema_version"] == 2
     assert set(data["run"]) == {
         "run_id",
         "task",
@@ -69,8 +69,12 @@ def test_json_schema_and_counts() -> None:
         "title": "결과-1",
         "target": "https://example.test",
         "rationale": "판단 근거",
-        "evidence": [{"call_id": "call-1", "note": "응답 확인"}],
+        "evidence": [{"call_id": "call-1", "note": "응답 확인", "field": "", "quote": ""}],
         "remediation": "설정 수정",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
     }
     assert data["final_text"] == "모델 최종 답변"
 
@@ -79,7 +83,7 @@ def test_json_korean_and_pretty_format() -> None:
     text = JsonReporter().render(result())
     assert "헤더 점검" in text
     assert "\\u" not in text
-    assert '\n  "schema_version": 1,' in text
+    assert '\n  "schema_version": 2,' in text
 
 
 def test_markdown_order_and_content() -> None:
@@ -149,3 +153,23 @@ def test_write_reports(tmp_path: Path) -> None:
     }
     assert paths["json"].read_text(encoding="utf-8") == JsonReporter().render(result())
     assert paths["markdown"].read_text(encoding="utf-8") == MarkdownReporter().render(result())
+
+
+def test_markdown_shows_reason_quote_and_follow_ups() -> None:
+    finding = Finding(
+        check="sqli",
+        verdict=Verdict.REVIEW,
+        title="오류 응답",
+        target="http://localhost/d",
+        rationale="정상 기준이 없다.",
+        evidence=(EvidenceRef("c1", "변조", "/response/body/text", "syntax | error"),),
+        reason_code="SUSPECTED_UNCONFIRMED",
+        missing_evidence=("정상 기준 응답",),
+        next_checks=("기준 요청 수집",),
+    )
+    text = MarkdownReporter().render(replace(result(), findings=(finding,)))
+    assert "- 판정: REVIEW (SUSPECTED_UNCONFIRMED)" in text
+    assert "    - 인용 `/response/body/text`: syntax \\| error" in text
+    assert "- 부족한 증거:\n  - 정상 기준 응답" in text
+    assert "- 후속 확인:\n  - 기준 요청 수집" in text
+    assert "- 한계:" not in text

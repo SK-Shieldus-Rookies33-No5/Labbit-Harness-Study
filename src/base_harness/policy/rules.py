@@ -1,4 +1,4 @@
-"""도구 선언에 따라 변경 권한과 URL·경로 범위를 검사한다."""
+"""도구 선언에 따라 URL·경로 범위를 검사한다."""
 
 from pathlib import Path
 from typing import Any
@@ -6,14 +6,6 @@ from urllib.parse import urlsplit
 
 from base_harness.config import PolicyConfig
 from base_harness.types import PolicyDecision, ToolSpec
-
-
-def mutating(
-    spec: ToolSpec, arguments: dict[str, Any], config: PolicyConfig
-) -> PolicyDecision | None:
-    if spec.mutating and not config.allow_mutating:
-        return PolicyDecision.deny("mutating", "mutating tools are disabled")
-    return None
 
 
 def url_scope(

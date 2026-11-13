@@ -1,31 +1,39 @@
-"""이번 실행의 증거를 참조하는 구조화 판정만 기록한다."""
+"""이번 실행의 증거를 참조하는 구조화 판정만 기록한다.
 
+판정 형식은 day2 "AI 취약점 판정 프롬프트"의 출력 계약을 따른다: 판정, 사유 코드, 원문 인용
+증거, 부족한 증거, 한계, 후속 확인. 인용(`quote`)은 저장된 HTTP 트랜잭션과 대조해 검증한다.
+"""
+
+import json
 from typing import Any
 
+from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
+DEFAULT_QUOTE_FIELD = "/response/body/text"
+_STRINGS = {"type": "array", "items": {"type": "string"}, "default": []}
 
-def report_finding_tool() -> ToolSpec:
-    """증거 참조와 판정의 일관성을 검사하는 도구를 만든다."""
+
+def report_finding_tool(store: TransactionStore | None = None) -> ToolSpec:
+    """증거 참조와 판정의 일관성을 검사하는 도구를 만든다.
+
+    `store`가 없으면 `quote`가 있는 증거를 검증할 수 없으므로 거부한다.
+    """
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         evidence = tuple(
-            EvidenceRef(item["call_id"], item.get("note", ""))
+            EvidenceRef(
+                call_id=item["call_id"],
+                note=item.get("note", ""),
+                field=item.get("field", DEFAULT_QUOTE_FIELD) if item.get("quote") else "",
+                quote=item.get("quote", ""),
+            )
             for item in arguments.get("evidence", [])
         )
-        for item in evidence:
-            if item.call_id not in context.evidence_ids:
-                return ToolOutput(
-                    f"unknown evidence call_id: {item.call_id}; "
-                    "use a successful call from this run",
-                    is_error=True,
-                )
         verdict = Verdict(arguments["verdict"])
-        if verdict in {Verdict.FAIL, Verdict.PASS} and not evidence:
-            return ToolOutput(
-                f"{verdict} requires evidence; report an unverified finding as REVIEW",
-                is_error=True,
-            )
+        problem = _problem(verdict, evidence, context, store)
+        if problem:
+            return ToolOutput(problem, is_error=True)
         finding = Finding(
             check=arguments["check"],
             verdict=verdict,
@@ -34,6 +42,10 @@ def report_finding_tool() -> ToolSpec:
             rationale=arguments["rationale"],
             evidence=evidence,
             remediation=arguments.get("remediation", ""),
+            reason_code=arguments.get("reason_code", ""),
+            missing_evidence=tuple(arguments.get("missing_evidence", [])),
+            limitations=tuple(arguments.get("limitations", [])),
+            next_checks=tuple(arguments.get("next_checks", [])),
         )
         return ToolOutput(
             content=f"finding recorded: {finding.check} [{finding.verdict}] {finding.title}",
@@ -42,12 +54,18 @@ def report_finding_tool() -> ToolSpec:
 
     return ToolSpec(
         name="report_finding",
-        description="Record a finding with evidence from successful tool calls in this run.",
+        description=(
+            "Record one verdict (PASS, FAIL or REVIEW) for one check. PASS and FAIL need "
+            "evidence from successful tool calls of this run; report anything unverified as "
+            "REVIEW and list what is missing. An evidence quote must be an exact substring of "
+            "the stored transaction field (default field: /response/body/text)."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "check": {"type": "string"},
                 "verdict": {"type": "string", "enum": ["PASS", "FAIL", "REVIEW"]},
+                "reason_code": {"type": "string"},
                 "title": {"type": "string"},
                 "target": {"type": "string"},
                 "rationale": {"type": "string"},
@@ -59,11 +77,20 @@ def report_finding_tool() -> ToolSpec:
                         "properties": {
                             "call_id": {"type": "string"},
                             "note": {"type": "string"},
+                            "field": {
+                                "type": "string",
+                                "description": "JSON Pointer into the transaction record, "
+                                "e.g. /response/status or /response/body/text",
+                            },
+                            "quote": {"type": "string"},
                         },
                         "required": ["call_id"],
                         "additionalProperties": False,
                     },
                 },
+                "missing_evidence": _STRINGS,
+                "limitations": _STRINGS,
+                "next_checks": _STRINGS,
                 "remediation": {"type": "string"},
             },
             "required": ["check", "verdict", "title", "target", "rationale"],
@@ -71,3 +98,69 @@ def report_finding_tool() -> ToolSpec:
         },
         handler=handler,
     )
+
+
+def _problem(
+    verdict: Verdict,
+    evidence: tuple[EvidenceRef, ...],
+    context: ToolContext,
+    store: TransactionStore | None,
+) -> str:
+    """판정을 받아들일 수 없는 이유. 문제가 없으면 빈 문자열."""
+    for item in evidence:
+        if item.call_id not in context.evidence_ids:
+            return f"unknown evidence call_id: {item.call_id}; use a successful call from this run"
+        if item.quote:
+            problem = _quote_problem(item, context.run_id, store)
+            if problem:
+                return problem
+    if verdict in {Verdict.FAIL, Verdict.PASS} and not evidence:
+        return f"{verdict} requires evidence; report an unverified finding as REVIEW"
+    return ""
+
+
+def _quote_problem(item: EvidenceRef, run_id: str, store: TransactionStore | None) -> str:
+    record = store.get(run_id, item.call_id) if store is not None else None
+    if record is None:
+        return (
+            f"call {item.call_id} has no stored HTTP transaction, so its quote cannot be "
+            "verified; quote only from http_request/http_send calls or drop the quote"
+        )
+    try:
+        value = resolve_pointer(record, item.field)
+    except PointerError as exc:
+        return f"evidence field for call {item.call_id}: {exc}"
+    if isinstance(value, str):
+        found = item.quote in value or _in_json_strings(item.quote, value)
+    else:
+        found = item.quote.strip() == json.dumps(value, ensure_ascii=False)
+    if found:
+        return ""
+    return (
+        f"quote not found in {item.field} of call {item.call_id}; copy the exact text "
+        "(use http_extract to read it) instead of paraphrasing"
+    )
+
+
+def _in_json_strings(quote: str, text: str) -> bool:
+    """본문이 JSON이면 디코딩된 문자열 값에서도 찾는다.
+
+    JSON 본문의 `"near \\"FROM\\""`를 모델은 보통 이스케이프를 푼 `near "FROM"`으로 인용한다.
+    값 자체는 정확히 일치하므로 받아들인다(day2 오류 분석의 인용 실패 유형).
+    """
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    pending = [document]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            if quote in node:
+                return True
+        elif isinstance(node, dict):
+            pending.extend(node.keys())
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False

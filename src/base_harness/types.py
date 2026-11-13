@@ -77,10 +77,16 @@ class Verdict(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class EvidenceRef:
-    """판정 근거가 된 도구 호출을 가리킨다. `call_id`는 이벤트 로그의 tool_call id와 같다."""
+    """판정 근거가 된 도구 호출을 가리킨다. `call_id`는 이벤트 로그의 tool_call id와 같다.
+
+    `quote`를 주면 그 호출이 남긴 HTTP 트랜잭션의 `field`(JSON Pointer) 값에 실제로 있는
+    원문이어야 한다. 검증은 `report_finding` 도구가 한다.
+    """
 
     call_id: str
     note: str = ""
+    field: str = ""  # 트랜잭션 레코드 기준 JSON Pointer. 예: /response/body/text
+    quote: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +100,10 @@ class Finding:
     rationale: str  # 판단 근거
     evidence: tuple[EvidenceRef, ...] = ()
     remediation: str = ""
+    reason_code: str = ""  # 점검 항목별 사유 코드. 예: SQLI_DIRECT_QUERY_EVIDENCE
+    missing_evidence: tuple[str, ...] = ()  # 판정을 확정하기에 부족한 증거
+    limitations: tuple[str, ...] = ()  # 적용 범위와 수집 한계
+    next_checks: tuple[str, ...] = ()  # 후속 확인
 
 
 # --------------------------------------------------------------------------- 도구
@@ -172,6 +182,7 @@ class ToolResult:
     findings: tuple[Finding, ...] = ()
     duration_ms: int = 0
     truncated: bool = False
+    approval_ref: str = ""  # 이 실행을 허용한 승인 기록(상태 변경 도구)
 
     @property
     def ok(self) -> bool:
@@ -183,10 +194,11 @@ class PolicyDecision:
     allowed: bool
     rule: str = ""  # 결정을 내린 규칙 이름. 로그에 남는다.
     reason: str = ""  # 차단 시 모델과 로그에 전달할 사유
+    approval_ref: str = ""  # 허용 근거가 된 승인 기록
 
     @classmethod
-    def allow(cls) -> PolicyDecision:
-        return cls(allowed=True)
+    def allow(cls, approval_ref: str = "") -> PolicyDecision:
+        return cls(allowed=True, approval_ref=approval_ref)
 
     @classmethod
     def deny(cls, rule: str, reason: str) -> PolicyDecision:
@@ -236,6 +248,7 @@ class EventType(StrEnum):
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
     POLICY_BLOCK = "policy_block"
+    APPROVAL_USED = "approval_used"  # 승인 기록으로 상태 변경 도구가 실행됨
     FINDING = "finding"
-    GUARD = "guard"  # 루프 가드 개입(반복 호출, 한도 도달, 잘린 응답)
+    GUARD = "guard"  # 루프 가드 개입(반복 호출, 한도 도달, 잘린 응답, 인젝션 의심)
     RUN_END = "run_end"

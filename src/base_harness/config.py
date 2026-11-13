@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -45,7 +47,25 @@ class ToolLimits:
     """Tool Executor 실행 제한."""
 
     timeout_s: float = 30.0
-    max_output_chars: int = 20_000
+    max_output_chars: int = 20_000  # 모델에 전달하는 도구 출력 상한
+    max_response_bytes: int = 1_000_000  # HTTP 응답 본문 수신 상한(초과분은 버리고 잘림 표시)
+
+
+@dataclass(frozen=True, slots=True)
+class Approval:
+    """상태 변경 요청 하나에 대한 명시적 허용 기록.
+
+    도구·메서드·URL이 모두 일치하는 호출만 허용한다. 범위를 넓히는 와일드카드는 없다.
+    `max_calls`는 실제 실행 횟수 예산이고, `expires_at`(ISO 8601)이 지나면 무효다.
+    """
+
+    approval_ref: str
+    tool: str
+    method: str  # 대문자 HTTP 메서드
+    url: str  # 쿼리를 제외한 scheme://host[:port]/path 가 정확히 일치해야 한다
+    max_calls: int = 1
+    expires_at: str = ""  # 빈 문자열이면 만료 없음
+    note: str = ""  # 승인자, 복구·중복 방지 방법 등
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +74,7 @@ class PolicyConfig:
 
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")  # "host" 또는 "host:port"
     allowed_paths: tuple[str, ...] = ()  # 읽기를 허용할 디렉터리(절대 경로로 해석)
-    allow_mutating: bool = False  # ToolSpec.mutating 도구 허용 여부
+    approvals: tuple[Approval, ...] = ()  # 상태 변경 도구는 일치하는 기록이 있을 때만 실행
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,11 +123,14 @@ class HarnessConfig:
                 max_output_chars=_int(
                     env, "HARNESS_MAX_TOOL_OUTPUT_CHARS", d_tools.max_output_chars
                 ),
+                max_response_bytes=_int(
+                    env, "HARNESS_MAX_RESPONSE_BYTES", d_tools.max_response_bytes
+                ),
             ),
             policy=PolicyConfig(
                 allowed_hosts=_csv(env, "HARNESS_ALLOWED_HOSTS", d_policy.allowed_hosts),
                 allowed_paths=_csv(env, "HARNESS_ALLOWED_PATHS", d_policy.allowed_paths),
-                allow_mutating=_bool(env, "HARNESS_ALLOW_MUTATING", d_policy.allow_mutating),
+                approvals=_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
         )
@@ -144,20 +167,55 @@ def _float(
     return value
 
 
-def _bool(env: Mapping[str, str], key: str, default: bool) -> bool:
-    raw = env.get(key)
-    if raw is None or raw == "":
-        return default
-    lowered = raw.strip().lower()
-    if lowered in {"1", "true", "yes", "on"}:
-        return True
-    if lowered in {"0", "false", "no", "off"}:
-        return False
-    raise ConfigError(f"{key} must be a boolean (true/false), got {raw!r}")
-
-
 def _csv(env: Mapping[str, str], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
     raw = env.get(key)
     if raw is None:
         return default
     return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+_APPROVAL_REQUIRED = ("approval_ref", "tool", "method", "url")
+_APPROVAL_OPTIONAL = ("max_calls", "expires_at", "note")
+
+
+def _approvals(path: str) -> tuple[Approval, ...]:
+    """승인 기록 파일(JSON 배열)을 읽는다. 형식 오류는 시작 시점에 실패한다."""
+    if not path:
+        return ()
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"HARNESS_APPROVALS_FILE {path!r} cannot be read: {exc}") from exc
+    if not isinstance(raw, list):
+        raise ConfigError("HARNESS_APPROVALS_FILE must contain a JSON array")
+    return tuple(_approval(item, index) for index, item in enumerate(raw))
+
+
+def _approval(item: object, index: int) -> Approval:
+    where = f"approval #{index}"
+    if not isinstance(item, dict):
+        raise ConfigError(f"{where} must be an object")
+    unknown = set(item) - set(_APPROVAL_REQUIRED) - set(_APPROVAL_OPTIONAL)
+    missing = [key for key in _APPROVAL_REQUIRED if not isinstance(item.get(key), str)]
+    if unknown or missing:
+        raise ConfigError(f"{where}: missing {missing}, unknown {sorted(unknown)}")
+    max_calls = item.get("max_calls", 1)
+    if not isinstance(max_calls, int) or isinstance(max_calls, bool) or max_calls < 1:
+        raise ConfigError(f"{where}: max_calls must be an integer >= 1")
+    expires_at = item.get("expires_at", "")
+    if expires_at:
+        try:
+            parsed = datetime.fromisoformat(expires_at)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{where}: expires_at must be ISO 8601") from exc
+        if parsed.tzinfo is None:
+            raise ConfigError(f"{where}: expires_at must include a UTC offset")
+    return Approval(
+        approval_ref=item["approval_ref"],
+        tool=item["tool"],
+        method=item["method"].upper(),
+        url=item["url"],
+        max_calls=max_calls,
+        expires_at=expires_at,
+        note=str(item.get("note", "")),
+    )

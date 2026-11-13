@@ -1,0 +1,69 @@
+"""상태 변경 도구를 명시적 승인 기록으로만 허용하고 실행 횟수 예산을 관리한다."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+from base_harness.config import Approval
+from base_harness.types import PolicyDecision, ToolSpec
+
+RULE = "approval"
+
+
+def normalize_url(url: str) -> str:
+    """승인 비교용 정규형: scheme://host:port/path. 쿼리와 프래그먼트는 뺀다."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port if parts.port is not None else {"http": 80, "https": 443}.get(scheme, 0)
+    return f"{scheme}://{(parts.hostname or '').lower()}:{port}{parts.path or '/'}"
+
+
+class ApprovalLedger:
+    """승인 기록과 남은 호출 횟수. 하네스 인스턴스 하나가 실행들에 걸쳐 공유한다.
+
+    허용할 때마다 예산을 1 소비한다. 요청이 타임아웃으로 끝나 처리 여부를 모르는 경우에도
+    소비한 횟수는 돌려주지 않는다(자동 재시도 방지).
+    """
+
+    def __init__(
+        self,
+        approvals: tuple[Approval, ...],
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._approvals = approvals
+        self._used: dict[str, int] = {}
+        self._clock = clock
+
+    def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
+        """상태 변경 도구가 아니면 의견 없음(None). 맞는 기록이 없으면 거부한다."""
+        if not spec.mutating:
+            return None
+        method = str(arguments.get("method", "")).upper()
+        raw_url = arguments.get(spec.url_params[0], "") if spec.url_params else ""
+        url = normalize_url(raw_url) if isinstance(raw_url, str) and raw_url else ""
+        matches = [
+            a
+            for a in self._approvals
+            if a.tool == spec.name
+            and a.method == method
+            and (normalize_url(a.url) if a.url else "") == url
+        ]
+        if not matches:
+            return PolicyDecision.deny(
+                RULE,
+                f"state-changing call {method} {url or spec.name} has no approval record; "
+                "do not retry — report that approval is required",
+            )
+        now = self._clock()
+        reasons: list[str] = []
+        for approval in matches:
+            if approval.expires_at and datetime.fromisoformat(approval.expires_at) <= now:
+                reasons.append(f"{approval.approval_ref} expired")
+            elif self._used.get(approval.approval_ref, 0) >= approval.max_calls:
+                reasons.append(f"{approval.approval_ref} call budget exhausted")
+            else:
+                self._used[approval.approval_ref] = self._used.get(approval.approval_ref, 0) + 1
+                return PolicyDecision.allow(approval_ref=approval.approval_ref)
+        return PolicyDecision.deny(RULE, "; ".join(reasons))

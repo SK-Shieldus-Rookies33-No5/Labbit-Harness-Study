@@ -44,6 +44,7 @@ def _print_summary(output: RunOutput) -> None:
     print(f"steps       {result.steps}   tool_calls {result.tool_calls}")
     print(f"findings    FAIL {counts['FAIL']}  REVIEW {counts['REVIEW']}  PASS {counts['PASS']}")
     print(f"log         {output.log_path}")
+    print(f"http        {output.transactions_path}")
     for kind, path in output.reports.items():
         print(f"report      {path}  ({kind})")
     if result.final_text:

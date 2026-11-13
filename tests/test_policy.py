@@ -1,12 +1,13 @@
 """정책 범위와 검사 오류의 차단 동작을 검증한다."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from base_harness.config import PolicyConfig
+from base_harness.config import Approval, PolicyConfig
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.policy import guard as guard_module
 from base_harness.protocols import PolicyGuard
@@ -15,14 +16,6 @@ from base_harness.types import PolicyDecision, ToolSpec
 
 def spec(**kwargs: Any) -> ToolSpec:
     return ToolSpec("test", "test", {"type": "object"}, lambda args, ctx: "", **kwargs)
-
-
-@pytest.mark.parametrize("allowed", [False, True])
-def test_mutating(allowed: bool) -> None:
-    guard = DefaultPolicyGuard(PolicyConfig(allow_mutating=allowed))
-    assert isinstance(guard, PolicyGuard)
-    assert guard.check(spec(mutating=True), {}).allowed is allowed
-    assert guard.check(spec(), {}).allowed
 
 
 @pytest.mark.parametrize(
@@ -102,19 +95,89 @@ def test_allowed_paths_are_resolved(tmp_path: Path) -> None:
 
 
 def test_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(
-        spec: ToolSpec, arguments: dict[str, Any], config: PolicyConfig
-    ) -> PolicyDecision | None:
-        raise RuntimeError("rule failed")
+    def broken(spec: ToolSpec, arguments: dict[str, Any], config: PolicyConfig) -> None:
+        raise RuntimeError("boom")
 
-    monkeypatch.setattr(guard_module, "RULES", (broken,))
+    monkeypatch.setattr(guard_module, "url_scope", broken)
     result = DefaultPolicyGuard(PolicyConfig()).check(spec(), {})
-    assert not result.allowed
-    assert result.rule == "broken"
-    assert "rule failed" in result.reason
+    assert result == PolicyDecision.deny("url_scope", "RuntimeError: boom")
 
 
-def test_first_deny() -> None:
-    tool = replace(spec(url_params=("url",)), mutating=True)
-    decision = DefaultPolicyGuard(PolicyConfig()).check(tool, {"url": "ftp://bad"})
-    assert decision.rule == "mutating"
+# --------------------------------------------------------------------------- 승인
+
+NOW = datetime(2026, 11, 13, tzinfo=UTC)
+SEND = ToolSpec(
+    "http_send",
+    "send",
+    {"type": "object"},
+    lambda args, ctx: "",
+    mutating=True,
+    url_params=("url",),
+)
+LOGIN = Approval("A-1", "http_send", "POST", "http://localhost/login", max_calls=2)
+
+
+def approval_guard(*approvals: Approval) -> DefaultPolicyGuard:
+    config = PolicyConfig(allowed_hosts=("localhost",), approvals=approvals)
+    return DefaultPolicyGuard(config, clock=lambda: NOW)
+
+
+def test_mutating_tool_without_approval_is_denied() -> None:
+    result = approval_guard().check(SEND, {"url": "http://localhost/login", "method": "POST"})
+    assert (result.allowed, result.rule) == (False, "approval")
+
+
+def test_matching_approval_allows_and_reports_ref() -> None:
+    result = approval_guard(LOGIN).check(
+        SEND, {"url": "http://LOCALHOST:80/login?next=/", "method": "post"}
+    )
+    assert (result.allowed, result.approval_ref) == (True, "A-1")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"url": "http://localhost/login", "method": "DELETE"},
+        {"url": "http://localhost/login/admin", "method": "POST"},
+        {"url": "http://localhost:8080/login", "method": "POST"},
+        {"url": "https://localhost/login", "method": "POST"},
+    ],
+)
+def test_approval_does_not_widen(arguments: dict[str, Any]) -> None:
+    assert approval_guard(LOGIN).check(SEND, arguments).rule == "approval"
+
+
+def test_approval_for_another_tool_does_not_apply() -> None:
+    other = replace(LOGIN, tool="other_tool")
+    assert (
+        not approval_guard(other)
+        .check(SEND, {"url": "http://localhost/login", "method": "POST"})
+        .allowed
+    )
+
+
+def test_call_budget_is_consumed() -> None:
+    guard = approval_guard(LOGIN)
+    arguments = {"url": "http://localhost/login", "method": "POST"}
+    assert [guard.check(SEND, arguments).allowed for _ in range(3)] == [True, True, False]
+    assert "budget exhausted" in guard.check(SEND, arguments).reason
+
+
+def test_out_of_scope_call_does_not_spend_budget() -> None:
+    outside = replace(LOGIN, url="http://other.test/login", max_calls=1)
+    guard = approval_guard(outside)
+    blocked = guard.check(SEND, {"url": "http://other.test/login", "method": "POST"})
+    assert blocked.rule == "url_scope"
+
+
+def test_expired_approval_is_denied() -> None:
+    expired = replace(LOGIN, expires_at="2026-11-13T00:00:00+00:00")
+    valid = replace(LOGIN, expires_at="2026-11-13T00:00:01+00:00")
+    arguments = {"url": "http://localhost/login", "method": "POST"}
+    assert "expired" in approval_guard(expired).check(SEND, arguments).reason
+    assert approval_guard(valid).check(SEND, arguments).allowed
+
+
+def test_read_only_tool_needs_no_approval() -> None:
+    assert isinstance(approval_guard(), PolicyGuard)
+    assert approval_guard().check(spec(url_params=("url",)), {"url": "http://localhost/"}).allowed

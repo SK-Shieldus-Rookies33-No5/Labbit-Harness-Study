@@ -1,0 +1,11 @@
+[
+  {
+    "approval_ref": "LAB-001",
+    "tool": "http_send",
+    "method": "POST",
+    "url": "http://127.0.0.1:18081/orders",
+    "max_calls": 1,
+    "expires_at": "2026-12-31T00:00:00+00:00",
+    "note": "로컬 픽스처 주문 생성 1회. 승인자와 복구 방법을 여기에 적는다."
+  }
+]

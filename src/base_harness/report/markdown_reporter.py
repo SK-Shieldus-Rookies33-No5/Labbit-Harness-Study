@@ -55,17 +55,27 @@ class MarkdownReporter:
                     f"### {_cell(finding.title)}",
                     "",
                     f"- 점검 항목: {_cell(finding.check)}",
-                    f"- 판정: {finding.verdict.value}",
+                    f"- 판정: {finding.verdict.value}"
+                    + (f" ({_cell(finding.reason_code)})" if finding.reason_code else ""),
                     f"- 대상: {_cell(finding.target)}",
                     f"- 판단 근거: {_cell(finding.rationale)}",
                     "- 증거:",
                 ]
             )
-            lines.extend(
-                f"  - {_cell(ref.call_id)} — {_cell(ref.note)}" for ref in finding.evidence
-            )
+            for ref in finding.evidence:
+                lines.append(f"  - {_cell(ref.call_id)} — {_cell(ref.note)}")
+                if ref.quote:
+                    lines.append(f"    - 인용 `{_cell(ref.field)}`: {_cell(ref.quote)}")
             if not finding.evidence:
                 lines.append("  - 없음")
+            for label, items in (
+                ("부족한 증거", finding.missing_evidence),
+                ("한계", finding.limitations),
+                ("후속 확인", finding.next_checks),
+            ):
+                if items:
+                    lines.append(f"- {label}:")
+                    lines.extend(f"  - {_cell(item)}" for item in items)
             lines.extend([f"- 개선 방안: {_cell(finding.remediation)}", ""])
         lines.extend(["## 모델 최종 응답", "", result.final_text, ""])
         return "\n".join(lines)

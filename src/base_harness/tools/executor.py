@@ -82,12 +82,19 @@ class DefaultToolExecutor:
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:
-            return result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
+            outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
+        else:
+            outcome = self._normalise(call, output)
+        # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
+        return replace(outcome, approval_ref=decision.approval_ref)
+
+    @staticmethod
+    def _normalise(call: ToolCall, output: object) -> ToolResult:
         if isinstance(output, BaseException):
-            return result(ToolStatus.ERROR, f"{type(output).__name__}: {output}")
-        if isinstance(output, str):
-            return result(ToolStatus.OK, output)
-        if isinstance(output, ToolOutput):
+            status, content = ToolStatus.ERROR, f"{type(output).__name__}: {output}"
+        elif isinstance(output, str):
+            status, content = ToolStatus.OK, output
+        elif isinstance(output, ToolOutput):
             return ToolResult(
                 call.id,
                 call.name,
@@ -95,4 +102,7 @@ class DefaultToolExecutor:
                 output.content,
                 findings=output.findings,
             )
-        return result(ToolStatus.ERROR, f"invalid handler return type: {type(output).__name__}")
+        else:
+            status = ToolStatus.ERROR
+            content = f"invalid handler return type: {type(output).__name__}"
+        return ToolResult(call.id, call.name, status, content)

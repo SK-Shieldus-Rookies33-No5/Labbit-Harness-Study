@@ -3,16 +3,12 @@
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
+from base_harness.config import ToolLimits
 from base_harness.tools import ToolRegistry
-from base_harness.tools.builtin import (
-    default_tools,
-    http_get_tool,
-    read_file_tool,
-    report_finding_tool,
-)
+from base_harness.tools.builtin import default_tools, read_file_tool, report_finding_tool
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, Verdict
 
 CONTEXT = ToolContext("run", "call", frozenset({"http1"}), timeout_s=1.5)
@@ -20,69 +16,15 @@ CONTEXT = ToolContext("run", "call", frozenset({"http1"}), timeout_s=1.5)
 
 def test_default_tools_register() -> None:
     registry = ToolRegistry()
-    registry.register_all(default_tools())
-    assert registry.names() == ["http_get", "read_file", "report_finding"]
-
-
-def test_http_ok() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        assert request.method == "GET"
-        assert request.headers["x-test"] == "yes"
-        assert request.extensions["timeout"]["read"] == CONTEXT.timeout_s
-        return httpx.Response(200, text="hello", headers={"x-result": "ok"})
-
-    tool = http_get_tool(transport=httpx.MockTransport(respond))
-    output = tool.handler({"url": "https://example.test/a", "headers": {"x-test": "yes"}}, CONTEXT)
-    assert isinstance(output, str)
-    assert output.startswith("GET https://example.test/a\nHTTP/1.1 200 OK\n")
-    assert "x-result: ok" in output
-    assert output.endswith("\n\nhello")
-
-
-def test_http_redirect_not_followed() -> None:
-    requests = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(302, headers={"Location": "http://evil.test/"})
-
-    tool = http_get_tool(transport=httpx.MockTransport(respond))
-    output = tool.handler({"url": "http://localhost"}, CONTEXT)
-    assert isinstance(output, str)
-    assert "302" in output
-    assert "location: http://evil.test/" in output
-    assert len(requests) == 1
-
-
-def test_http_connection_error() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("offline", request=request)
-
-    output = http_get_tool(transport=httpx.MockTransport(respond)).handler(
-        {"url": "http://localhost"}, CONTEXT
-    )
-    assert isinstance(output, ToolOutput)
-    assert output.is_error
-    assert "ConnectError" in output.content
-
-
-def test_http_body_cap() -> None:
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, text="a" * 8012))
-    output = http_get_tool(transport=transport).handler({"url": "http://localhost"}, CONTEXT)
-    assert isinstance(output, str)
-    assert output.endswith("a" * 8000 + "\n[body truncated: 12 chars dropped]")
-
-
-def test_http_head() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        assert request.method == "HEAD"
-        return httpx.Response(200)
-
-    output = http_get_tool(transport=httpx.MockTransport(respond)).handler(
-        {"url": "http://localhost", "method": "HEAD"}, CONTEXT
-    )
-    assert isinstance(output, str)
-    assert output.startswith("HEAD ")
+    registry.register_all(default_tools(TransactionStore(), ToolLimits()))
+    assert registry.names() == [
+        "http_request",
+        "http_send",
+        "http_extract",
+        "http_compare",
+        "read_file",
+        "report_finding",
+    ]
 
 
 def test_read_file(tmp_path: Path) -> None:
@@ -148,3 +90,72 @@ def test_report_review_without_evidence() -> None:
     assert isinstance(output, ToolOutput)
     assert not output.is_error
     assert output.findings[0].evidence == ()
+
+
+# --------------------------------------------------------------------------- 인용 검증
+
+
+def stored(body: str = '{"error":"near \\"FROM\\": syntax error"}') -> TransactionStore:
+    store = TransactionStore()
+    store.add(
+        "run",
+        {
+            "transaction_id": "http1",
+            "request": {"method": "GET", "url": "http://localhost/d?id=x'"},
+            "response": {"status": 500, "headers": [], "body": {"text": body}},
+        },
+    )
+    return store
+
+
+def quoted(quote: str, field: str | None = None) -> dict[str, Any]:
+    item = {"call_id": "http1", "quote": quote}
+    if field is not None:
+        item["field"] = field
+    return {**finding_args(), "evidence": [item]}
+
+
+def test_exact_quote_is_accepted_with_default_field() -> None:
+    output = report_finding_tool(stored()).handler(quoted('near "FROM": syntax error'), CONTEXT)
+    assert not output.is_error
+    ref = output.findings[0].evidence[0]
+    assert (ref.field, ref.quote) == ("/response/body/text", 'near "FROM": syntax error')
+
+
+def test_non_string_field_is_quoted_as_json() -> None:
+    output = report_finding_tool(stored()).handler(quoted("500", "/response/status"), CONTEXT)
+    assert not output.is_error
+
+
+@pytest.mark.parametrize(
+    "quote, field, message",
+    [
+        ("syntax error near FROM", None, "quote not found"),
+        ("200", "/response/status", "quote not found"),
+        ("x", "/response/missing", "no value at"),
+    ],
+)
+def test_wrong_quote_is_rejected(quote: str, field: str | None, message: str) -> None:
+    output = report_finding_tool(stored()).handler(quoted(quote, field), CONTEXT)
+    assert output.is_error and message in output.content
+    assert not output.findings
+
+
+def test_quote_without_stored_transaction_is_rejected() -> None:
+    for store in (None, TransactionStore()):
+        output = report_finding_tool(store).handler(quoted("anything"), CONTEXT)
+        assert output.is_error and "no stored HTTP transaction" in output.content
+
+
+def test_day2_output_contract_fields_are_recorded() -> None:
+    arguments = {
+        **finding_args("REVIEW"),
+        "reason_code": "INCOMPLETE_TEST",
+        "missing_evidence": ["정상 기준 응답"],
+        "limitations": ["단일 파라미터"],
+        "next_checks": ["기준 요청 3회"],
+    }
+    finding = report_finding_tool().handler(arguments, CONTEXT).findings[0]
+    assert finding.reason_code == "INCOMPLETE_TEST"
+    assert finding.missing_evidence == ("정상 기준 응답",)
+    assert (finding.limitations, finding.next_checks) == (("단일 파라미터",), ("기준 요청 3회",))

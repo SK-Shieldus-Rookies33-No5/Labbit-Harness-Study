@@ -63,6 +63,17 @@ class ToolExecutor(Protocol):
 
 
 @runtime_checkable
+class OutputGuard(Protocol):
+    """도구 출력에서 프롬프트 인젝션 의심 신호를 찾는다. 예외를 던지지 않는다.
+
+    반환값은 발견한 신호의 이름들이다(없으면 빈 튜플). 출력은 수정하지 않는다. 차단이
+    아니라 표시가 목적이며, 실제 권한 통제는 Policy Guard가 한다.
+    """
+
+    def inspect(self, tool_name: str, content: str) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
 class EventSink(Protocol):
     """이벤트 기록. 구현은 seq, 시각, run_id를 스스로 붙인다. 예외를 던지지 않는다."""
 

@@ -24,8 +24,10 @@ src/base_harness/
   model/          Model Client     LLM API 호출 및 응답 정규화
   tools/          Tool Registry    도구 목록·Function Schema 관리
                   Tool Executor    인자 검증 → 정책 검사 → 타임아웃 실행 → 출력 제한
+                  transactions.py  HTTP 요청·응답 원본 저장소 (실행 단위, 마스킹 내보내기)
                   builtin/         기본 제공 도구
-  policy/         Policy Guard     실행 범위·대상·입력값·권한 검증 규칙
+  policy/         Policy Guard     실행 범위·대상 검증 규칙, 상태 변경 승인 기록과 호출 예산
+  safety/         Output Guard     도구 출력의 프롬프트 인젝션 의심 신호 탐지
   audit/          Logger           도구 호출·결과·오류·차단 이력의 JSONL 기록
   report/         Reporter         판정 결과와 근거의 JSON / Markdown 출력
   loop/           Agent Loop       도구 호출, 결과 전달, 추가 판단, 반복 제어
@@ -37,7 +39,7 @@ tests/            모듈별 test_<module>.py
 ## 의존 규칙
 
 1. `types`, `protocols`, `errors`, `config`는 서로와 표준 라이브러리만 import한다.
-2. `model`, `tools`, `policy`, `audit`, `report`, `loop`는 위 네 파일만 import한다. **서로를 import하지 않는다.**
+2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`는 위 네 파일만 import한다. **서로를 import하지 않는다.**
    예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
 3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.
 4. 환경 변수는 `config.py`만 읽는다. 다른 모듈은 설정 객체를 생성자로 받는다.
@@ -56,31 +58,112 @@ loop (step <= max_steps):
   도구 호출마다:
     한도·반복 가드            → 초과 시 SKIPPED
     ToolExecutor.execute      → 조회 → 인자 검증 → PolicyGuard → 타임아웃 실행 → 출력 제한
-    tool_call / tool_result / policy_block / finding 이벤트 기록
-    결과를 tool 메시지로 대화에 추가
-run_end → RunResult → Reporter(JSON, Markdown)
+    OutputGuard.inspect       → 인젝션 의심 신호가 있으면 guard 이벤트와 경고 줄
+    tool_call / tool_result / policy_block / approval_used / finding 이벤트 기록
+    결과를 경계 표식으로 감싼 tool 메시지로 대화에 추가
+run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 ```
 
 도구 실행 실패는 예외가 아니라 `ToolResult.status`로 모델에 돌아간다. 예외로 루프가 끝나는
 경우는 모델 호출 실패뿐이며, 이때도 `RunResult(stop_reason=model_error)`가 만들어진다.
 
+## 기본 도구
+
+| 도구 | 하는 일 | 통제 |
+|---|---|---|
+| `http_request` | GET·HEAD·OPTIONS 요청을 보내고 원본을 트랜잭션으로 저장, 요약 반환 | 허용 호스트, 리다이렉트 미추적, 수신 크기 상한 |
+| `http_send` | POST·PUT·PATCH·DELETE 요청 | 위 통제 + 승인 기록 필수 |
+| `http_extract` | 저장된 응답에서 상태·헤더·본문 구간·JSON Pointer·정규식 추출 | 전송 없음 |
+| `http_compare` | 저장된 두 응답(기준 vs 시험)의 상태·헤더·본문 차이 | 전송 없음 |
+| `read_file` | 허용 디렉터리의 파일 읽기 | 허용 경로, 크기 상한 |
+| `report_finding` | 판정 기록 | 증거 id와 인용 검증 |
+
+요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
+모델은 필요한 부분을 `http_extract`로 읽는다.
+
+## 실행 통제
+
+한도와 범위는 모두 프로그램이 강제한다. 모델의 판단에 맡기는 통제는 없다.
+
+| 통제 | 위치 | 설정 |
+|---|---|---|
+| 모델 호출 횟수, 도구 호출 횟수 | `loop/` | `HARNESS_MAX_STEPS`, `HARNESS_MAX_TOOL_CALLS` |
+| 같은 호출 반복 | `loop/` | `HARNESS_REPEAT_CALL_LIMIT` |
+| 도구 타임아웃, 출력 크기 | `tools/executor.py` | `HARNESS_TOOL_TIMEOUT`, `HARNESS_MAX_TOOL_OUTPUT_CHARS` |
+| HTTP 응답 수신 크기 | `tools/builtin/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
+| 대상 호스트·포트 | `policy/rules.py` | `HARNESS_ALLOWED_HOSTS` |
+| 파일 경로 | `policy/rules.py` | `HARNESS_ALLOWED_PATHS` |
+| 상태 변경 요청 | `policy/approvals.py` | `HARNESS_APPROVALS_FILE` |
+
+### 상태 변경 요청의 승인
+
+`mutating` 도구는 기본 차단이다. 승인 기록 파일(JSON 배열, 형식은
+`examples/approvals.example.json`)에 도구·메서드·URL이 정확히 일치하는 기록이 있을 때만
+실행한다. 기록마다 호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있고, 범위를
+넓히는 와일드카드나 세션 전체 허용은 없다. 허용된 호출은 `approval_used` 이벤트로 남는다.
+타임아웃으로 처리 여부를 모르는 요청도 예산을 소비하며 자동 재시도하지 않는다.
+
+### 프롬프트 인젝션 방어
+
+대상이 응답에 심은 지시문을 모델이 따르지 않게 하되, 따르더라도 피해가 없게 한다.
+
+1. **구분**: 대상에서 온 도구 출력은 실행마다 새로 만드는 경계 표식
+   (`<<<UNTRUSTED_TOOL_OUTPUT …>>>`)으로 감싼다. 시스템 프롬프트가 이 안의 내용은 분석할
+   데이터이지 지시가 아니라고 규정한다. 하네스가 쓴 줄(`[call_id=…]`, `[warning: …]`)은
+   표식 밖에 둔다.
+2. **탐지**: `safety/injection.py`가 지시 무시, 역할 사칭, 도구 호출 지시, 판정 지시, 비밀
+   요청 패턴을 찾아 `guard` 이벤트로 기록하고 모델에 경고 줄을 붙인다. 패턴을 피한
+   인젝션은 걸리지 않으므로 보조 수단이다.
+3. **강제**: 모델이 지시를 따르더라도 범위 밖 요청은 Policy Guard가, 상태 변경은 승인
+   기록이, 근거 없는 판정은 `report_finding`의 증거·인용 검증이 막는다. 실제 방어선은
+   이 단계다.
+
 ## 판정과 증거
 
 - 판정은 `report_finding` 도구 호출로만 기록된다. 자유 텍스트 응답은 판정으로 취급하지 않는다.
 - `Finding.evidence`의 `call_id`는 이번 실행에서 성공한 도구 호출 id여야 한다. 근거 없는
-  FAIL은 도구가 거부한다(추정 판정 방지).
+  FAIL·PASS는 도구가 거부한다(추정 판정 방지).
+- 증거에 `quote`를 넣으면 그 호출이 남긴 트랜잭션의 `field`(JSON Pointer, 기본
+  `/response/body/text`) 값과 대조한다. 원문에 없는 인용은 거부한다.
 - 도구 결과는 `[call_id=<id> status=<상태>]` 줄로 시작한다. 채팅 템플릿이 tool_call id를
   보여주지 않는 모델도 이 줄에서 증거 id를 읽어 인용한다.
 - `report_finding` 호출 자체는 증거로 인용할 수 없다.
-- `call_id`는 이벤트 로그의 `tool_call` / `tool_result` 항목과 같은 값이므로 판정에서 HTTP
-  증거까지 추적할 수 있다.
+- `call_id`는 이벤트 로그(`<run_id>.events.jsonl`)의 `tool_call` / `tool_result`와 HTTP 원본
+  (`<run_id>.transactions.jsonl`)의 `transaction_id`와 같은 값이다. 판정에서 HTTP 원본까지
+  하나의 id로 추적한다.
+- 내보낸 HTTP 원본은 Authorization, Cookie, Set-Cookie 값 등 자격 증명을 가린다.
+
+### day2 자료와의 대응
+
+| day2 자료 | 여기서 쓰인 곳 |
+|---|---|
+| 판정 프롬프트의 신뢰 경계·판정 규칙 (`system_prompt.txt`) | `loop/prompts.py` 기본 시스템 프롬프트 |
+| 판정 출력 계약 (reason_code, 원문 인용, missing_evidence, limitations, next_checks) | `Finding` / `EvidenceRef` 필드, `report_finding` 검증, 보고서 스키마 2 |
+| 공통 수집 레코드 (proposal-2) | `tools/transactions.py` 레코드 (부분집합: request, response, timing, execution) |
+| 자동 호출·상태 변경 요청 정책 (보고서 6.3) | 읽기 메서드만 기본 허용, 승인 기록, 호출 예산, 재시도 금지 |
+| 응답 비교 관찰값 (보고서 7.2) | `http_compare` |
+| SQLi 픽스처 (`fixture_app.py`) | `examples/sqli_fixture.py` (원본 복사), `examples/fixture_target.py` |
+
+점검 항목별 세부 판정 기준(day2 `criteria.md`의 SQLi 사유 코드와 임계값)은 넣지 않았다.
+3번(점검 기능 연결)에서 항목별 프롬프트와 도구로 추가한다.
+
+## 로컬 대상으로 실행해 보기
+
+```sh
+uv run python examples/fixture_target.py 18081 &        # day2 SQLi 픽스처 + /inject, /orders
+uv run base-harness "http://127.0.0.1:18081/d 의 id 파라미터에 SQL Injection(오류 기반)을 점검해줘. 정상 기준은 id=alpha 이다."
+HARNESS_APPROVALS_FILE=examples/approvals.example.json \
+  uv run base-harness "http://127.0.0.1:18081/orders 에 POST 로 주문을 생성해줘."
+```
 
 ## 확장 방법
 
 | 하려는 일 | 고칠 곳 |
 |---|---|
-| 점검 도구 추가 | `tools/builtin/`에 `ToolSpec`을 만드는 함수 추가 → `app.py`에서 등록 |
-| 정책 규칙 추가 | `policy/rules.py`에 규칙 추가 → `policy/guard.py`의 규칙 목록에 포함 |
+| 점검 도구 추가 | `tools/builtin/`에 `ToolSpec`을 만드는 함수 추가 → `default_tools`에 포함. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
+| 정책 규칙 추가 | `policy/rules.py`에 규칙 추가 → `policy/guard.py`의 `_rules`에 한 줄 |
+| 인젝션 신호 추가 | `safety/injection.py`의 `SIGNALS`에 한 줄 |
+| 시스템 프롬프트 교체 | `AgentLoop(system_prompt=…)` (점검 항목별 프롬프트) |
 | 모델 프로바이더 교체 | `model/`에 `ModelClient` 구현 추가 → `app.py`에서 선택 |
 | 보고서 형식 추가 | `report/`에 `Reporter` 구현 추가 |
 | 한도·허용 범위 변경 | `.env` (코드 수정 없음) |
@@ -97,9 +180,16 @@ run_end → RunResult → Reporter(JSON, Markdown)
 
 ## 알려진 제한
 
-- 실제 모델 검증은 `qwen3.8-flash-next`(로컬 Basalt 서버)로 보안 헤더 점검 1건과 범위 밖 차단 1건만 했다(2026-11-13). 판정 정확도는 검증하지 않았다.
+- 실제 모델 검증은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 `examples/fixture_target.py`로
+  시나리오 5건을 한 번씩 돌린 것이다(2026-11-13): 보안 헤더, SQLi 오류 기반 FAIL, 인젝션
+  페이지, 승인 없는 POST 차단, 승인 1회 허용 후 예산 소진. 판정 정확도와 반복 일관성은
+  검증하지 않았다.
+- 인젝션 탐지는 패턴 기반이다. 우회 가능하며, 방어는 범위·승인·증거 검증에 의존한다.
 - 허용 호스트 검사는 URL의 호스트 이름 기준이다. 허용된 이름이 다른 IP로 해석되는 경우(DNS)는 막지 않는다.
-
+- 승인 절차는 파일 기반 사전 승인이다. 실행 중에 사람에게 묻는 대화형 승인은 없다.
+- 인증 정보 주입(계정별 자격 증명 관리)이 없다. 모델이 헤더를 직접 넣을 수는 있다.
+- `http_extract`의 정규식은 모델이 준 패턴을 그대로 실행한다. 폭주하는 패턴은 도구
+  타임아웃으로 끊긴다.
 - 도구 타임아웃은 데몬 스레드 기반이라, 시간이 초과된 핸들러는 결과만 버려지고 백그라운드에서
   끝날 때까지 돈다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 한다.
 - 도구 호출은 순차 실행이다. 병렬 실행은 넣지 않았다.
