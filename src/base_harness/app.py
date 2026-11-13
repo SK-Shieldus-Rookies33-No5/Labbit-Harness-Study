@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from base_harness.audit import JsonlEventLog
 from base_harness.config import HarnessConfig
-from base_harness.loop import AgentLoop
+from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import OpenAICompatClient
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.protocols import ModelClient
@@ -46,10 +46,12 @@ class Harness:
         model: ModelClient | None = None,
         tools: Sequence[ToolSpec] | None = None,
         store: TransactionStore | None = None,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
         직접 만든 도구가 HTTP 원본을 남기려면 같은 `store`를 도구와 여기에 함께 넘긴다.
+        `system_prompt`는 점검 항목별 판정 기준을 담은 프롬프트로 바꿀 때 쓴다.
         """
         self._config = config
         self._model = model if model is not None else OpenAICompatClient(config.model)
@@ -62,6 +64,7 @@ class Harness:
             self._registry, DefaultPolicyGuard(config.policy), config.tools
         )
         self._output_guard = PatternOutputGuard()
+        self._system_prompt = system_prompt
 
     def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
@@ -77,6 +80,7 @@ class Harness:
                     self._executor,
                     sink,
                     self._config.loop,
+                    system_prompt=self._system_prompt,
                     output_guard=self._output_guard,
                 )
                 result = loop.run(task, run_id=run_id)
