@@ -6,6 +6,7 @@ from base_harness.config import ToolLimits
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
+from .blind_sqli import blind_sqli_tools
 from .files import read_file_tool
 from .findings import report_finding_tool
 from .http import http_tools
@@ -13,6 +14,7 @@ from .sqli import sqli_tools
 from .sqlmap import sqlmap_scan_tool
 
 __all__ = [
+    "blind_sqli_tools",
     "default_tools",
     "http_tools",
     "read_file_tool",
@@ -33,4 +35,5 @@ def default_tools(
         read_file_tool(),
         report_finding_tool(store, require_sqli_verifier=True),
         *sqli_tools(store),
+        *blind_sqli_tools(store),
     ]

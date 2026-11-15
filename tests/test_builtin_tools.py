@@ -5,7 +5,8 @@ from typing import Any
 
 import pytest
 
-from base_harness.config import ToolLimits
+from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin import default_tools, read_file_tool, report_finding_tool
 from base_harness.tools.transactions import TransactionStore
@@ -26,7 +27,21 @@ def test_default_tools_register() -> None:
         "report_finding",
         "sqli_plan",
         "sqli_verify",
+        "blind_sqli_plan",
+        "blind_sqli_verify",
     ]
+
+
+def test_blind_sqli_plan_url_is_checked_by_policy_guard() -> None:
+    registry = ToolRegistry()
+    registry.register_all(default_tools(TransactionStore(), ToolLimits()))
+    plan = registry.get("blind_sqli_plan")
+    guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",)))
+
+    assert plan.url_params == ("url",)
+    assert guard.check(plan, {"url": "http://localhost/search"}).allowed
+    denied = guard.check(plan, {"url": "https://outside.test/search"})
+    assert (denied.allowed, denied.rule) == (False, "url_scope")
 
 
 def test_read_file(tmp_path: Path) -> None:
@@ -92,6 +107,24 @@ def test_report_review_without_evidence() -> None:
     assert isinstance(output, ToolOutput)
     assert not output.is_error
     assert output.findings[0].evidence == ()
+
+
+@pytest.mark.parametrize("verdict", ["FAIL", "PASS"])
+def test_default_report_finding_defers_definitive_sqli_to_program_verifiers(
+    verdict: str,
+) -> None:
+    arguments = {
+        **finding_args(verdict),
+        "check": "SQL injection",
+        "evidence": [{"call_id": "http1"}],
+    }
+    output = report_finding_tool(require_sqli_verifier=True).handler(arguments, CONTEXT)
+
+    assert output.is_error
+    assert "program-level verifier" in output.content
+    assert "sqli_verify" in output.content
+    assert "blind_sqli_verify" in output.content
+    assert not output.findings
 
 
 # --------------------------------------------------------------------------- 인용 검증

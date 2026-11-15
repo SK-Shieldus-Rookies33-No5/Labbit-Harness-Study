@@ -29,7 +29,11 @@ def report_finding_tool(
             in {"sqli", "sqlinjection", "sql_injection"}
             and arguments["verdict"] != "REVIEW"
         ):
-            return ToolOutput("SQLi PASS/FAIL must be recorded by sqli_verify", is_error=True)
+            return ToolOutput(
+                "SQLi PASS/FAIL must be recorded by a deterministic program-level verifier: "
+                "sqli_verify or blind_sqli_verify",
+                is_error=True,
+            )
         evidence = tuple(
             EvidenceRef(
                 call_id=item["call_id"],
