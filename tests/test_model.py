@@ -177,6 +177,31 @@ def test_reasoning_and_missing_ids_and_usage(attribute: bool) -> None:
     assert first.message.tool_calls[0].id != second.message.tool_calls[0].id
 
 
+def test_duplicate_provider_tool_call_ids_are_made_unique_across_turns() -> None:
+    response = completion(content=None, arguments="{}")
+    fake, _ = fake_client(response, response)
+    client = OpenAICompatClient(ModelConfig(), client=fake)
+    first = client.complete([], []).message.tool_calls[0]
+    second = client.complete([], []).message.tool_calls[0]
+    assert first.id == "call_1"
+    assert second.id.startswith("call_")
+    assert second.id != first.id
+
+
+def test_reasoning_alias_in_model_extra() -> None:
+    message = SimpleNamespace(
+        content="done", tool_calls=[], model_extra={"reasoning": "server trace"}
+    )
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="stop")],
+        model="fake",
+        usage=None,
+    )
+    fake, _ = fake_client(response)
+    result = OpenAICompatClient(ModelConfig(), client=fake).complete([], [])
+    assert result.reasoning == "server trace"
+
+
 def transient_error(kind: str) -> openai.APIError:
     request = httpx.Request("POST", "https://example.test")
     if kind == "connection":

@@ -37,6 +37,9 @@ class OpenAICompatClient:
             )
         )
         self._sleep = sleep
+        # 일부 OpenAI 호환 서버가 매 응답에 call_1 같은 id를 재사용한다. 대화 전체에서
+        # 유일한 id로 정규화해 후속 tool 메시지가 이전 호출과 충돌하지 않게 한다.
+        self._tool_call_ids: set[str] = set()
 
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -67,7 +70,7 @@ class OpenAICompatClient:
                 self._sleep(2.0**attempt)
             except openai.APIError as exc:
                 raise ModelError(str(exc), retryable=False) from exc
-        return _normalize(response, time.monotonic() - started)
+        return _normalize(response, time.monotonic() - started, self._tool_call_ids)
 
 
 def _wire_message(message: Message) -> dict[str, Any]:
@@ -91,7 +94,7 @@ def _wire_message(message: Message) -> dict[str, Any]:
     return wire
 
 
-def _tool_call(call: Any) -> ToolCall:
+def _tool_call(call: Any, used_ids: set[str]) -> ToolCall:
     raw = call.function.arguments
     arguments = None
     parse_error = None
@@ -103,8 +106,12 @@ def _tool_call(call: Any) -> ToolCall:
             parse_error = "Tool arguments must be a JSON object"
     except (ValueError, TypeError) as exc:
         parse_error = str(exc)
+    call_id = getattr(call, "id", None)
+    if not isinstance(call_id, str) or not call_id or call_id in used_ids:
+        call_id = f"call_{uuid4().hex}"
+    used_ids.add(call_id)
     return ToolCall(
-        id=getattr(call, "id", None) or f"call_{uuid4().hex}",
+        id=call_id,
         name=call.function.name,
         arguments=arguments,
         raw_arguments=raw,
@@ -112,12 +119,12 @@ def _tool_call(call: Any) -> ToolCall:
     )
 
 
-def _normalize(response: Any, latency_s: float) -> ModelResponse:
+def _normalize(response: Any, latency_s: float, used_ids: set[str]) -> ModelResponse:
     if not response.choices:
         raise ModelError("Model response has no choices")
     choice = response.choices[0]
     message = choice.message
-    calls = tuple(_tool_call(call) for call in (message.tool_calls or ()))
+    calls = tuple(_tool_call(call, used_ids) for call in (message.tool_calls or ()))
     reason = choice.finish_reason
     if calls and reason == "stop":
         reason = "tool_calls"
@@ -132,7 +139,11 @@ def _normalize(response: Any, latency_s: float) -> ModelResponse:
         if isinstance(value := getattr(usage, key, None), int)
     }
     extras = getattr(message, "model_extra", None) or {}
-    reasoning = getattr(message, "reasoning_content", None) or extras.get("reasoning_content", "")
+    reasoning = (
+        getattr(message, "reasoning_content", None)
+        or extras.get("reasoning_content", "")
+        or extras.get("reasoning", "")
+    )
     return ModelResponse(
         message=Message(role="assistant", content=message.content or "", tool_calls=calls),
         finish_reason=finish_reason,

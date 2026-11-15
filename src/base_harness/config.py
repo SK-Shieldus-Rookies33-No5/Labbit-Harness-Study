@@ -40,6 +40,8 @@ class LoopLimits:
     max_tool_calls: int = 30  # 실행 전체의 도구 호출 상한
     repeat_call_limit: int = 3  # 같은 (도구, 인자) 호출을 이 횟수째부터 실행하지 않는다
     max_truncated_retries: int = 2  # 잘린 응답(finish_reason=length) 연속 허용 횟수
+    # 0이면 비활성화. 단일 판정 실행은 1로 두어 Finding 기록 뒤의 과잉 호출을 막는다.
+    stop_after_findings: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +118,9 @@ class HarnessConfig:
                 repeat_call_limit=_int(env, "HARNESS_REPEAT_CALL_LIMIT", d_loop.repeat_call_limit),
                 max_truncated_retries=_int(
                     env, "HARNESS_MAX_TRUNCATED_RETRIES", d_loop.max_truncated_retries, minimum=0
+                ),
+                stop_after_findings=_int(
+                    env, "HARNESS_STOP_AFTER_FINDINGS", d_loop.stop_after_findings, minimum=0
                 ),
             ),
             tools=ToolLimits(

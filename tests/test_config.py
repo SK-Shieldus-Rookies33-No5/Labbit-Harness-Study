@@ -18,11 +18,13 @@ def test_env_overrides():
         {
             "LLM_MODEL": "m",
             "HARNESS_MAX_STEPS": "3",
+            "HARNESS_STOP_AFTER_FINDINGS": "1",
             "HARNESS_ALLOWED_HOSTS": "a.test, b.test:8080 ,",
         }
     )
     assert config.model.model == "m"
     assert config.loop.max_steps == 3
+    assert config.loop.stop_after_findings == 1
     assert config.policy.allowed_hosts == ("a.test", "b.test:8080")
 
 
@@ -37,6 +39,7 @@ def test_empty_allowlist_is_explicit():
         {"HARNESS_MAX_STEPS": "x"},
         {"HARNESS_APPROVALS_FILE": "/nonexistent/approvals.json"},
         {"HARNESS_TOOL_TIMEOUT": "-1"},
+        {"HARNESS_STOP_AFTER_FINDINGS": "-1"},
     ],
 )
 def test_invalid_values_fail_loud(env):

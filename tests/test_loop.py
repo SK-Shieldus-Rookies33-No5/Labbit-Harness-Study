@@ -164,6 +164,7 @@ def test_completes_without_tools() -> None:
         "max_tool_calls": 30,
         "repeat_call_limit": 3,
         "max_truncated_retries": 2,
+        "stop_after_findings": 0,
     }
     assert result.log_path == ""
 
@@ -337,6 +338,37 @@ def test_findings_are_collected_and_emitted() -> None:
     assert loop.run("task").findings == (recorded,)
     assert sink.data(EventType.FINDING) == [{"call_id": "c1", "finding": recorded}]
     assert sink.data(EventType.RUN_END)[0]["findings"] == 1
+
+
+def test_finding_limit_stops_without_another_model_turn() -> None:
+    recorded = finding()
+    loop, model, executor, sink = setup_loop(
+        [response(call("record")), response(call("must-not-run"))],
+        results=[ToolResult("record", "probe", ToolStatus.OK, "saved", (recorded,))],
+        limits=LoopLimits(stop_after_findings=1),
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.COMPLETED
+    assert result.findings == (recorded,)
+    assert result.steps == result.tool_calls == 1
+    assert len(model.requests) == len(executor.calls) == 1
+    assert sink.data(EventType.RUN_END)[0]["stop_reason"] is StopReason.COMPLETED
+
+
+def test_finding_limit_skips_later_calls_in_same_batch() -> None:
+    recorded = finding()
+    loop, model, executor, sink = setup_loop(
+        [response(call("record"), call("extra", n=2))],
+        results=[ToolResult("record", "probe", ToolStatus.OK, "saved", (recorded,))],
+        limits=LoopLimits(stop_after_findings=1),
+    )
+    result = loop.run("task")
+    assert result.stop_reason is StopReason.COMPLETED
+    assert [item.id for item in executor.calls] == ["record"]
+    tool_messages = [message for message in model.live_messages if message.role == "tool"]
+    assert [message.tool_call_id for message in tool_messages] == ["record", "extra"]
+    assert "finding limit reached" in tool_messages[-1].content
+    assert sink.data(EventType.GUARD) == [{"kind": "finding_limit", "limit": 1}]
 
 
 def test_usage_sums_all_counters_and_remembers_last_nonempty_model() -> None:

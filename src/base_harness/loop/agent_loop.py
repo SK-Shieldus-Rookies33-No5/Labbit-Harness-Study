@@ -123,7 +123,13 @@ class AgentLoop:
             if not response.message.tool_calls:
                 reason = StopReason.COMPLETED
                 break
-            if self._execute_batch(state, response.message.tool_calls):
+            budget_exhausted, finding_limit_reached = self._execute_batch(
+                state, response.message.tool_calls
+            )
+            if finding_limit_reached:
+                reason = StopReason.COMPLETED
+                break
+            if budget_exhausted:
                 reason = StopReason.MAX_TOOL_CALLS
                 break
         return self._finish(state, task, reason, started_at)
@@ -177,8 +183,9 @@ class AgentLoop:
         self._sink.emit(EventType.GUARD, kind="truncated_output", step=state.steps)
         return state.truncated_count > self._limits.max_truncated_retries
 
-    def _execute_batch(self, state: _RunState, calls: tuple[ToolCall, ...]) -> bool:
+    def _execute_batch(self, state: _RunState, calls: tuple[ToolCall, ...]) -> tuple[bool, bool]:
         budget_exhausted = False
+        finding_limit_reached = False
         for call in calls:
             key = (
                 call.name,
@@ -187,7 +194,17 @@ class AgentLoop:
                 else call.raw_arguments,
             )
             count = state.repeats.get(key, 0)
-            if state.tool_calls >= self._limits.max_tool_calls:
+            if self._finding_limit_reached(state):
+                finding_limit_reached = True
+                result = self._skipped(
+                    call, "finding limit reached; no more tool calls are allowed for this run"
+                )
+                self._sink.emit(
+                    EventType.GUARD,
+                    kind="finding_limit",
+                    limit=self._limits.stop_after_findings,
+                )
+            elif state.tool_calls >= self._limits.max_tool_calls:
                 budget_exhausted = True
                 result = self._skipped(call, "tool call budget exhausted")
                 self._sink.emit(EventType.GUARD, kind="max_tool_calls")
@@ -202,8 +219,14 @@ class AgentLoop:
                 state.repeats[key] = count + 1
                 state.tool_calls += 1
                 result = self._execute(state, call)
+                if self._finding_limit_reached(state):
+                    finding_limit_reached = True
             self._append_result(state, call, result)
-        return budget_exhausted
+        return budget_exhausted, finding_limit_reached
+
+    def _finding_limit_reached(self, state: _RunState) -> bool:
+        limit = self._limits.stop_after_findings
+        return limit > 0 and len(state.findings) >= limit
 
     def _execute(self, state: _RunState, call: ToolCall) -> ToolResult:
         self._sink.emit(
