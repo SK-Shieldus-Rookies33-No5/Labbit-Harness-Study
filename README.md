@@ -278,6 +278,9 @@ JSON Schema Draft 2020-12로 계약을 명시했다.
 | `schemas/report-v2.schema.json` | 기존 단일 실행 보고서: run/summary/findings/final_text |
 | `schemas/scan-v1.schema.json` | 통합 보고서: scan_id/summary/coverage/findings/runs |
 
+공통 수집·보고 계층과 취약점별 planner/verifier의 경계, 실제 구현 범위와 안정성 테스트 매핑은
+[`docs/day4-integration-contract.md`](docs/day4-integration-contract.md)에 정리했다.
+
 기존 schema_version 2 보고서 형식을 유지하며 통합 보고서는 별도의 `schema_version: "scan-1"`을
 사용한다. `findings`는 항목 종류와 무관하게 check, verdict, title, target, rationale, evidence,
 remediation, reason_code, missing_evidence, limitations, next_checks를 공유한다.

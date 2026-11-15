@@ -61,6 +61,9 @@ def _request_tool(
     store: TransactionStore, limits: ToolLimits, transport: httpx.BaseTransport | None
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        duplicate = _duplicate_transaction(store, context)
+        if duplicate is not None:
+            return duplicate
         record = _exchange(arguments, None, context, limits, transport)
         store.add(context.run_id, record)
         return ToolOutput(_summary(record), is_error=record["response"] is None)
@@ -91,6 +94,9 @@ def _send_tool(
     store: TransactionStore, limits: ToolLimits, transport: httpx.BaseTransport | None
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        duplicate = _duplicate_transaction(store, context)
+        if duplicate is not None:
+            return duplicate
         record = _exchange(arguments, arguments.get("body", ""), context, limits, transport)
         store.add(context.run_id, record)
         text = _summary(record)
@@ -122,6 +128,18 @@ def _send_tool(
         handler=handler,
         mutating=True,
         url_params=("url",),
+    )
+
+
+def _duplicate_transaction(
+    store: TransactionStore, context: ToolContext
+) -> ToolOutput | None:
+    """동일 실행의 call_id 재사용으로 원본이 덮어써지는 것을 전송 전에 막는다."""
+    if store.get(context.run_id, context.call_id) is None:
+        return None
+    return ToolOutput(
+        f"duplicate transaction_id in this run: {context.call_id}; use a unique tool call id",
+        is_error=True,
     )
 
 

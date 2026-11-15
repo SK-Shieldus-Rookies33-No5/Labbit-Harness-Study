@@ -66,7 +66,11 @@ class TransactionStore:
         self._runs: dict[str, dict[str, Record]] = {}
 
     def add(self, run_id: str, record: Record) -> None:
-        self._runs.setdefault(run_id, {})[record["transaction_id"]] = record
+        records = self._runs.setdefault(run_id, {})
+        transaction_id = record["transaction_id"]
+        if transaction_id in records:
+            raise ValueError(f"duplicate transaction_id in run {run_id!r}: {transaction_id!r}")
+        records[transaction_id] = record
 
     def get(self, run_id: str, transaction_id: str) -> Record | None:
         return self._runs.get(run_id, {}).get(transaction_id)

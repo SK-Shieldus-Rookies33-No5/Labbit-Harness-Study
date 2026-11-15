@@ -1,0 +1,95 @@
+# Day 4 웹/API 점검 통합 계약
+
+이 문서는 현재 코드가 실제로 제공하는 공통 수집·보고 계층과 취약점별 판정 계층의 경계를
+고정한다. `Finding.check`의 예시 문자열이나 통합 보고서 테스트에 등장하는 이름은 해당
+취약점 구현이 존재한다는 뜻이 아니다.
+
+## 현재 구현 목록
+
+| 구분 | 실제 구현 | 책임 |
+| --- | --- | --- |
+| 공통 도구 계약 | `ToolSpec`, `ToolContext`, `ToolOutput`, `ToolResult` | JSON Schema 인자, 정책 메타데이터, 실행 문맥과 결과 |
+| 공통 HTTP 수집 | `http_request`, `http_send` | 정책을 거친 요청과 원본 트랜잭션 저장 |
+| 공통 증거 조회 | `http_extract`, `http_compare` | 저장된 응답을 재요청 없이 추출·비교 |
+| 공통 원본 저장 | `TransactionStore` | `(run_id, transaction_id)`별 요청·응답·실행 정보 보관 및 마스킹 내보내기 |
+| 공통 판정 기록 | `report_finding` | 성공한 같은 실행의 증거 ID와 선택적 원문 인용 검증 |
+| 공통 결과 계약 | `Finding`, `EvidenceRef`, `RunResult`, `ScanRequest` | 취약점 종류와 무관한 판정·근거·실행·계획 구조 |
+| 공통 보고 | 단일 JSON/Markdown, `scan-1` JSON/Markdown | 계획 대비 coverage, 원본 증거 줄 연결, 미완료의 REVIEW 처리 |
+| 전용 취약점 구현 | `sqli_plan`, `sqli_verify` | 좁은 SQLite JSON GET query 프로필의 9건 계획과 결정적 판정 |
+
+전용 XSS, BOLA/IDOR, SSRF planner/verifier는 현재 없다. `tests/test_scan.py`의 `xss`는
+통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다. BOLA/IDOR와
+SSRF 이름은 `Finding` 주석의 예시 외에 실행 코드가 없고, 보안 헤더도 현재는 공통 HTTP
+도구와 `report_finding`을 쓰는 일반 점검이지 전용 verifier가 아니다.
+
+## 계층 경계
+
+공통 계층은 수집, 실행 통제, 증거 보존, 판정 형식과 보고만 책임진다. 응답 차이, HTTP 200,
+오류 문자열을 취약점의 증명으로 해석하지 않는다. 취약점별 계층은 계획의 완결성, 반례,
+인증 문맥, 재현 조건과 의미론을 검사하고 `Finding`을 만든다.
+
+```text
+ScanRequest
+  → 선택적 <check>_plan
+  → 공통 http_request/http_send
+  → TransactionStore + http_extract/http_compare
+  → report_finding(일반 점검) 또는 <check>_verify(전용 점검)
+  → Finding
+  → 단일 보고서 + scan-1 coverage/evidence_links
+```
+
+전용 verifier가 있는 점검의 PASS/FAIL은 모델이 `report_finding`으로 우회해 정하지 못해야
+한다. 현재 이 강제는 SQLi에만 구현되어 있다.
+
+## 취약점별 의도된 흐름과 준비 상태
+
+| 점검 | 계획과 수집의 최소 조건 | 전용 verifier가 확인해야 할 것 | 현재 상태 |
+| --- | --- | --- | --- |
+| SQLi | 한 파라미터의 baseline→mutation→restoration을 3세트, 동일 헤더로 순서대로 수집 | 9건 전체·순서·복원·캐시·잘림·인증 변화·SQLite JSON 응답 계약과 반례 | **구현됨.** GET query/SQLite 오류·입력 검증 프로필만 지원 |
+| XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | **미구현.** DOM/브라우저 수집 계약과 verifier/fixture 없음 |
+| BOLA/IDOR | 최소 두 주체의 분리된 인증 문맥에서 동일 객체를 소유자/비소유자로 조회, ID와 요청 문맥 보존 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 401/403/404 및 캐시·세션 혼선 | **미구현.** 계정/자격 증명 문맥 관리와 전용 verifier/fixture 없음 |
+| SSRF | 고유 상관 토큰을 쓴 통제된 canary 또는 내부 테스트 대상과 baseline 수집 | 프런트 응답 차이가 아닌 서버 측 fetch/OAST 상관 증거, 리다이렉트·DNS·캐시 반례 | **미구현.** callback/OAST 수집기와 전용 verifier/fixture 없음 |
+
+따라서 공통 `run_scan`이 이 네 종류의 `check` 값을 운반할 수 있다는 사실과 전용 점검이
+통합되었다는 주장은 구분해야 한다.
+
+## 새 전용 점검이 재사용할 인터페이스
+
+1. `tools/builtin/<check>.py`에서 `TransactionStore`를 받아 `list[ToolSpec]`을 반환한다.
+   URL·경로 인자는 각각 `url_params`/`path_params`, 상태 변경은 `mutating=True`로 선언한다.
+2. planner는 선택 사항이며 요청 계획만 구조화해 반환한다. 네트워크 수집은 정책·크기 제한과
+   원본 형식을 보존하도록 기존 `http_request`/`http_send`를 사용한다.
+3. verifier 입력은 점검 파라미터와 `transaction_ids`다. 모델이 정하는 `verdict` 인자는
+   받지 않는다. `ToolContext.run_id`와 `evidence_ids`, `TransactionStore.get/ids`로 같은 실행의
+   성공한 전체 표본, 순서와 누락을 검증한다.
+4. verifier는 예외나 자유 텍스트 판정 대신 `ToolOutput(findings=(Finding(...),))`을 반환한다.
+   불완전·모순·관찰 불가는 FAIL/PASS로 추정하지 않고 REVIEW와 `missing_evidence`로 남긴다.
+5. `EvidenceRef.call_id`는 원본 `http_request`/`http_send` ID를 우선 사용한다. `quote`는
+   `field`가 가리키는 저장 원문과 일치해야 한다. `Finding.check`와 `target`은 대응하는
+   `ScanRequest` 값과 정확히 같아야 coverage가 완료된다.
+6. `default_tools`에 등록하고 이름/스키마/정책 메타데이터를 ToolRegistry 테스트로 검증한다.
+   전용 verifier를 추가하면 일반 `report_finding`을 통한 해당 점검의 PASS/FAIL 우회도 함께
+   차단하고 회귀 테스트를 추가한다.
+7. 각 판정 분기와 최소 한 개의 반례·누락·다른 실행 증거·cherry-pick 사례를 네트워크 없는
+   fixture로 테스트한다. 실제 모델 호출은 계약 검증의 대체물이 아니다.
+
+## 공통 안정성 요구사항과 자동화 근거
+
+| 안정성 요구사항 | 현재 자동화 근거 | 남은 실제 공백 |
+| --- | --- | --- |
+| 도구 이름·JSON Schema·scope 인자·등록 순서가 유효하다 | `test_tools.py::test_registry_*`, `test_default_tools_register` | plan/verifier의 의미론적 짝은 Registry가 알지 못함 |
+| 실행기는 인자 오류·차단·예외·timeout·출력 상한을 상태값으로 반환한다 | `test_tools.py::test_executor_*` | timeout 난 handler가 백그라운드에서 끝날 때까지 동작할 수 있음 |
+| URL/경로 범위와 상태 변경 승인이 fail-closed다 | `test_policy.py`, `test_app.py::test_out_of_scope_target_is_blocked_and_logged`, `test_state_change_needs_matching_approval` | DNS 재해석과 실행 중 대화형 승인은 지원하지 않음 |
+| HTTP 원본은 리다이렉트 미추적, 크기 제한, 실패 기록, 마스킹을 유지한다 | `test_http_tools.py`의 request/redirect/cap/error/export 테스트 | 트랜잭션 JSON Schema가 없고 본문 비밀은 마스킹하지 않음 |
+| 같은 실행의 transaction_id는 원본을 덮어쓰지 않는다 | `test_duplicate_transaction_id_is_rejected_before_second_request` | 비 HTTP 도구의 중복 call_id는 전역에서 선제 차단하지 않음 |
+| 실행 간 저장소와 증거 ID가 격리된다 | `test_store_is_scoped_by_run_and_exports_masked_jsonl`, `test_runs_do_not_share_state`, `test_cannot_reuse_another_run_or_invent_evidence` | 없음(현재 인메모리 단일 프로세스 범위) |
+| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 전용 verifier 우회 차단이 SQLi 이름에만 하드코딩됨 |
+| SQLi 전용 판정은 완결성·복원·반례를 코드로 강제한다 | `test_sqli.py` 전체 | 현재 좁은 SQLite 프로필 외 SQLi 기법 및 XSS/BOLA/SSRF 없음 |
+| 단일 보고서가 `report-v2` 구조와 판정 수를 보존한다 | `test_report.py`, `test_scan.py`의 `report-v2` schema 검증 | dataclass와 JSON Schema는 수동으로 함께 변경해야 함 |
+| 통합 보고서는 누락·오류·계획 불일치·증거 연결 실패를 PASS로 만들지 않는다 | `test_scan.py`의 model failure, wrong target, missing evidence, unplanned FAIL, derived evidence 테스트 | check/target은 의도적으로 문자열 완전 일치만 사용함 |
+| 모듈 경계와 환경 설정 단일 진입점이 유지된다 | `test_architecture.py` | 문서에 적은 취약점별 의미론은 정적 의존 검사 대상이 아님 |
+
+별도 범용 conformance framework는 아직 두지 않는다. 현재 구현된 전용 점검이 SQLi 하나라
+추상 계층을 만들 근거가 부족하며, 공통 구조 오류는 ToolRegistry와 위 테스트가 잡는다. 다만
+실제로 발견된 동일 run/call ID 원본 덮어쓰기는 Registry 범위 밖이므로 저장소 guard와 회귀
+테스트로 막는다.

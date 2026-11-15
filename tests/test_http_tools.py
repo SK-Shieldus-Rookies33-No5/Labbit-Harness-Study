@@ -106,6 +106,27 @@ def test_connection_error_is_recorded() -> None:
     assert record["response"] is None and record["execution"]["timeout"] is False
 
 
+def test_duplicate_transaction_id_is_rejected_before_second_request() -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=str(request.url))
+
+    kit = Kit(respond)
+    first = kit.call("http_request", "same", url="http://localhost/first")
+    duplicate = kit.call("http_request", "same", url="http://localhost/second")
+
+    assert not first.is_error
+    assert duplicate.is_error and "duplicate transaction_id" in duplicate.content
+    assert len(requests) == 1
+    assert kit.store.get("run", "same")["request"]["url"] == "http://localhost/first"
+    with pytest.raises(ValueError, match="duplicate transaction_id"):
+        kit.store.add("run", {"transaction_id": "same"})
+    kit.store.add("other-run", {"transaction_id": "same"})
+    assert kit.store.get("other-run", "same") == {"transaction_id": "same"}
+
+
 def test_send_records_body_and_marks_timeout_indeterminate() -> None:
     def ok(request: httpx.Request) -> httpx.Response:
         assert (request.method, request.content) == ("POST", b"a=1")
