@@ -1,17 +1,21 @@
 """하네스 설정.
 
-값의 출처는 환경 변수 하나다(`.env` 지원). 기본값은 이 파일에만 둔다. 다른 모듈은
-`os.environ`을 직접 읽지 않고 여기서 만든 설정 객체를 주입받는다.
+모델 설정은 strict provider JSON과 환경 변수(`.env` 지원)를 결합한다. 기본값은
+이 파일에만 둔다. 다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정
+객체를 주입받는다.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -24,12 +28,14 @@ class ModelConfig:
 
     base_url: str = "http://localhost:1234/v1"
     model: str = "qwen/qwen3.8-27b"
-    api_key: str = "lm-studio"
+    api_key: str = field(default="lm-studio", repr=False)
     timeout_s: float = 600.0
     temperature: float = 0.0
     max_tokens: int = 2048
     reasoning_effort: str = "none"  # 빈 문자열이면 요청에 넣지 않는다
     max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
+    api_key_env: str = field(default="LLM_API_KEY", compare=False)
+    provider_file: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,17 +107,12 @@ class HarnessConfig:
             ToolLimits(),
             PolicyConfig(),
         )
+        provider_file = env.get("LLM_PROVIDER_FILE", "").strip()
+        model = (
+            _provider_model(env, provider_file) if provider_file else _legacy_model(env, d_model)
+        )
         return cls(
-            model=ModelConfig(
-                base_url=env.get("LLM_BASE_URL", d_model.base_url),
-                model=env.get("LLM_MODEL", d_model.model),
-                api_key=env.get("LLM_API_KEY", d_model.api_key),
-                timeout_s=_float(env, "LLM_TIMEOUT", d_model.timeout_s),
-                temperature=_float(env, "LLM_TEMPERATURE", d_model.temperature, minimum=0.0),
-                max_tokens=_int(env, "LLM_MAX_TOKENS", d_model.max_tokens),
-                reasoning_effort=env.get("LLM_REASONING_EFFORT", d_model.reasoning_effort),
-                max_retries=_int(env, "LLM_MAX_RETRIES", d_model.max_retries, minimum=0),
-            ),
+            model=model,
             loop=LoopLimits(
                 max_steps=_int(env, "HARNESS_MAX_STEPS", d_loop.max_steps),
                 max_tool_calls=_int(env, "HARNESS_MAX_TOOL_CALLS", d_loop.max_tool_calls),
@@ -139,6 +140,149 @@ class HarnessConfig:
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
         )
+
+
+def _legacy_model(env: Mapping[str, str], default: ModelConfig) -> ModelConfig:
+    """기존 LLM_* 변수를 유지한다. provider 파일이 있으면 이 경로는 쓰지 않는다."""
+    return ModelConfig(
+        base_url=env.get("LLM_BASE_URL", default.base_url),
+        model=env.get("LLM_MODEL", default.model),
+        api_key=env.get("LLM_API_KEY", default.api_key),
+        timeout_s=_float(env, "LLM_TIMEOUT", default.timeout_s),
+        temperature=_float(env, "LLM_TEMPERATURE", default.temperature, minimum=0.0),
+        max_tokens=_int(env, "LLM_MAX_TOKENS", default.max_tokens),
+        reasoning_effort=env.get("LLM_REASONING_EFFORT", default.reasoning_effort),
+        max_retries=_int(env, "LLM_MAX_RETRIES", default.max_retries, minimum=0),
+    )
+
+
+_PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})
+_PROVIDER_OPTIONAL = frozenset(
+    {"timeout_s", "temperature", "max_tokens", "reasoning_effort", "max_retries"}
+)
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+class _StrictJSONError(ValueError):
+    """JSON 문법은 맞지만 strict provider 문서로는 잘못된 경우."""
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    document: dict[str, object] = {}
+    for key, value in pairs:
+        if key in document:
+            raise _StrictJSONError(f"duplicate field {key!r}")
+        document[key] = value
+    return document
+
+
+def _invalid_json_constant(value: str) -> object:
+    raise _StrictJSONError(f"non-finite number {value!r} is not valid")
+
+
+def _provider_model(env: Mapping[str, str], path: str) -> ModelConfig:
+    """strict JSON provider 설정과 가리킨 환경 변수의 비밀값을 결합한다."""
+    try:
+        document = json.loads(
+            Path(path).read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_json_constant,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError, _StrictJSONError) as exc:
+        raise ConfigError(f"LLM_PROVIDER_FILE {path!r} is not valid strict JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ConfigError("LLM_PROVIDER_FILE must contain one JSON object")
+    if "api_key" in document:
+        raise ConfigError(
+            "LLM_PROVIDER_FILE field 'api_key' is forbidden; use 'api_key_env' instead"
+        )
+    unknown = sorted(set(document) - _PROVIDER_REQUIRED - _PROVIDER_OPTIONAL)
+    missing = sorted(_PROVIDER_REQUIRED - set(document))
+    if missing or unknown:
+        raise ConfigError(f"LLM_PROVIDER_FILE: missing {missing}, unknown {unknown}")
+
+    schema_version = _provider_string(document, "schema_version")
+    if schema_version != "provider-1":
+        raise ConfigError("LLM_PROVIDER_FILE schema_version must be 'provider-1'")
+    base_url = _provider_string(document, "base_url")
+    parsed_url = urlsplit(base_url)
+    if (
+        parsed_url.scheme not in {"http", "https"}
+        or not parsed_url.netloc
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+    ):
+        raise ConfigError(
+            "LLM_PROVIDER_FILE base_url must be an http(s) URL without credentials, "
+            "query, or fragment"
+        )
+    model = _provider_string(document, "model")
+    api_key_env = _provider_string(document, "api_key_env")
+    if not _ENV_NAME.fullmatch(api_key_env):
+        raise ConfigError("LLM_PROVIDER_FILE api_key_env must be an environment variable name")
+    api_key = env.get(api_key_env)
+    if api_key is None or not api_key.strip():
+        raise ConfigError(
+            f"environment variable {api_key_env!r} named by api_key_env is missing or empty"
+        )
+
+    defaults = ModelConfig()
+    reasoning_effort = (
+        _provider_string(document, "reasoning_effort") if "reasoning_effort" in document else ""
+    )
+    return ModelConfig(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout_s=_provider_number(document, "timeout_s", defaults.timeout_s, minimum=0.0),
+        temperature=_provider_number(
+            document, "temperature", defaults.temperature, minimum=0.0, inclusive=True
+        ),
+        max_tokens=_provider_integer(document, "max_tokens", defaults.max_tokens, minimum=1),
+        reasoning_effort=reasoning_effort,
+        max_retries=_provider_integer(document, "max_retries", defaults.max_retries, minimum=0),
+        api_key_env=api_key_env,
+        provider_file=path,
+    )
+
+
+def _provider_string(document: Mapping[str, object], key: str) -> str:
+    value = document.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be a nonempty string")
+    return value
+
+
+def _provider_number(
+    document: Mapping[str, object],
+    key: str,
+    default: float,
+    *,
+    minimum: float,
+    inclusive: bool = False,
+) -> float:
+    if key not in document:
+        return default
+    value = document[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be a finite number")
+    if value < minimum or (value == minimum and not inclusive):
+        operator = ">=" if inclusive else ">"
+        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be {operator} {minimum:g}")
+    return float(value)
+
+
+def _provider_integer(
+    document: Mapping[str, object], key: str, default: int, *, minimum: int
+) -> int:
+    if key not in document:
+        return default
+    value = document[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be an integer >= {minimum}")
+    return value
 
 
 def _int(env: Mapping[str, str], key: str, default: int, *, minimum: int = 1) -> int:

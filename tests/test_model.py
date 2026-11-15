@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -156,15 +157,16 @@ def test_reasoning_effort_and_empty_argument_fallback() -> None:
     assert payload["messages"][0]["tool_calls"][0]["function"]["arguments"] == "{}"
 
 
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
 @pytest.mark.parametrize("attribute", [True, False])
-def test_reasoning_and_missing_ids_and_usage(attribute: bool) -> None:
+def test_reasoning_and_missing_ids_and_usage(field: str, attribute: bool) -> None:
     message = SimpleNamespace(
         content=None,
         tool_calls=[SimpleNamespace(function=SimpleNamespace(name="inspect", arguments="{}"))],
-        model_extra={} if attribute else {"reasoning_content": "thinking"},
+        model_extra={} if attribute else {field: "thinking"},
     )
     if attribute:
-        message.reasoning_content = "thinking"
+        setattr(message, field, "thinking")
     response = SimpleNamespace(
         choices=[SimpleNamespace(message=message, finish_reason="stop")], model="fake", usage=None
     )
@@ -261,7 +263,9 @@ def test_empty_choices() -> None:
 
 
 def test_constructs_sdk_with_explicit_config() -> None:
-    config = ModelConfig(base_url="https://example.test/v1", api_key="test-key", timeout_s=12)
+    config = ModelConfig(
+        base_url="https://example.test/v1", api_key=secrets.token_urlsafe(), timeout_s=12
+    )
     with patch("base_harness.model.openai_compat.openai.OpenAI") as constructor:
         OpenAICompatClient(config)
     constructor.assert_called_once_with(

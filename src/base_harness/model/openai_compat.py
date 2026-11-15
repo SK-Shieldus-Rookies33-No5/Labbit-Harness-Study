@@ -141,6 +141,7 @@ def _normalize(response: Any, latency_s: float, used_ids: set[str]) -> ModelResp
     extras = getattr(message, "model_extra", None) or {}
     reasoning = (
         getattr(message, "reasoning_content", None)
+        or getattr(message, "reasoning", None)
         or extras.get("reasoning_content", "")
         or extras.get("reasoning", "")
     )

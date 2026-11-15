@@ -131,9 +131,7 @@ def _send_tool(
     )
 
 
-def _duplicate_transaction(
-    store: TransactionStore, context: ToolContext
-) -> ToolOutput | None:
+def _duplicate_transaction(store: TransactionStore, context: ToolContext) -> ToolOutput | None:
     """동일 실행의 call_id 재사용으로 원본이 덮어써지는 것을 전송 전에 막는다."""
     if store.get(context.run_id, context.call_id) is None:
         return None

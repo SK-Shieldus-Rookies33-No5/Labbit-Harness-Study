@@ -8,10 +8,55 @@
 ```sh
 uv sync                      # 의존성 설치
 cp .env.example .env         # 엔드포인트·모델·허용 범위 설정
+uv run base-harness --provider-preflight  # 네트워크 없이 provider 설정/계약 확인
 uv run base-harness "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"   # 결과는 runs/ 에 저장
 uv run pytest                # 테스트 (네트워크·LLM 불필요)
 uv run ruff check .          # 린트
 ```
+
+### Provider JSON과 Spark 전환 준비
+
+권장 경로는 `.env`의 `LLM_PROVIDER_FILE`이 strict JSON 파일을 가리키게 하는
+것이다. JSON은 `schema_version`, `base_url`, `model`, `api_key_env`를 필수로 받고,
+`timeout_s`, `temperature`, `max_tokens`, `reasoning_effort`, `max_retries`만 선택적으로
+받는다. 누락·알 수 없는 필드·중복 키·잘못된 타입·잘못된 URL은 시작 시점에
+거부한다. `api_key` 필드는 명시적으로 금지된다.
+
+`api_key_env`는 비밀값이 아니라 비밀값을 읽을 환경 변수 이름이다. 실제 API 키는
+프로세스 환경 또는 git에 추적되지 않는 `.env`에만 둔다. JSON에서 가리킨 변수가
+비었거나 없으면 실행하지 않는다. `ModelConfig` 표현에서도 API 키는 제외된다.
+
+우선순위는 다음과 같다.
+
+1. 이미 설정된 프로세스 환경이 `.env`보다 우선한다(`python-dotenv` 기본 동작).
+2. `LLM_PROVIDER_FILE`이 비어 있지 않으면 JSON이 모든 모델 설정의 권위 있는 소스다.
+   혼란을 막기 위해 같은 환경의 기존 `LLM_BASE_URL`, `LLM_MODEL` 등은 무시한다.
+3. `LLM_PROVIDER_FILE`이 비어 있을 때만 기존 `LLM_*` 설정을 그대로 사용한다.
+
+```dotenv
+# 현재 OpenAI 호환/Basalt 예시. 실제 키도 git에 추적되지 않는 .env에만 설정한다.
+LLM_PROVIDER_FILE=examples/providers/basalt.example.json
+BASALT_API_KEY=<set-locally>
+```
+
+```sh
+# 설정·wire 계약만 확인. API 클라이언트를 만들거나 provider에 접속하지 않는다.
+uv run base-harness --provider-preflight
+```
+
+preflight 출력은 Tool Calling 요청/응답 wire, JSON object 도구 인자와 하네스
+JSON 보고서, `reasoning_content`/`reasoning` 응답의 `ModelResponse.reasoning` 정규화,
+`reasoning_effort` 요청 필드의 포함/생략 여부를 표시한다. 이것은 로컬 계약
+점검이며 provider 구현의 실제 호환성을 인증하지 않으므로 `provider_verified`는
+`false`다. 하네스는 native `response_format`을 요청하지 않는다.
+
+`examples/providers/basalt.example.json`은 현재 Basalt 외부 엔드포인트
+`https://basalt.ctype.cloud/v1`을 사용한다. Cloudflare Tunnel 내부에서만
+`http://127.0.0.1:8080`으로 전달한다. `examples/providers/spark-qwen3.8-27b.example.json`은
+미래 Spark Qwen3.8-27B 전환용 준비 파일이다. 아직 지원이 확인되지 않은
+`reasoning_effort`를 생략했고, 하네스도 요청에서 해당 필드를 생략한다. Spark 예시의
+엔드포인트만 접속할 수 없는 `.invalid` placeholder이며, 이 준비 단계에서 Spark를
+배포하거나 접촉하지 않는다.
 
 ## 구조
 
@@ -20,7 +65,7 @@ src/base_harness/
   types.py        공유 데이터 계약 (Message, ToolCall, ToolSpec, ToolResult, Finding, RunResult ...)
   protocols.py    모듈 경계 (ModelClient, ToolCatalog, ToolExecutor, PolicyGuard, EventSink, Reporter)
   errors.py       예외 계층
-  config.py       환경 변수 → 설정 객체 (기본값의 유일한 위치)
+  config.py       strict provider JSON + 환경 변수 → 설정 객체 (기본값의 유일한 위치)
   model/          Model Client     LLM API 호출 및 응답 정규화
   tools/          Tool Registry    도구 목록·Function Schema 관리
                   Tool Executor    인자 검증 → 정책 검사 → 타임아웃 실행 → 출력 제한
@@ -155,9 +200,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 # 실제 로컬 HTTP + ScriptedClient: LLM 없이 전체 Harness·로그·보고서 검증
 uv run python examples/run_sqli_check.py
 
-# Basalt 실제 LLM: 키는 환경변수로 전달한다.
-LLM_BASE_URL=http://127.0.0.1:8080/v1 LLM_MODEL=qwen3.8-flash-next \
-LLM_API_KEY="$BASALT_API_KEY" \
+# Basalt 실제 LLM: .env의 provider 파일과 BASALT_API_KEY를 사용한다.
 uv run python examples/run_sqli_check.py --live --out runs/sqli-step3-live
 
 # 기존 CLI로 승인된 로컬 대상을 점검할 때 반복 수집 한도를 설정한다.
@@ -254,8 +297,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 uv run python examples/run_scan.py
 
 # Basalt에서 실제 Tool Calling으로 SQLi + 보안 헤더 점검
-LLM_BASE_URL=http://127.0.0.1:8080/v1 LLM_MODEL=qwen3.8-flash-next \
-LLM_API_KEY="$BASALT_API_KEY" \
+# (.env의 LLM_PROVIDER_FILE과 JSON이 가리킨 BASALT_API_KEY를 사용)
 uv run python examples/run_scan.py --live --out runs/scan-step4-live
 
 # 기존 fixture_target.py를 18081에서 실행한 상태에서 계획 파일 사용

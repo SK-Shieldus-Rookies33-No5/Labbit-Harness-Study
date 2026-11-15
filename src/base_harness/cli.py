@@ -26,10 +26,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("task", nargs="?", help="점검 요청 (자연어)")
     parser.add_argument("--out-dir", type=Path, help="로그·보고서 디렉터리 (기본: HARNESS_LOG_DIR)")
     parser.add_argument("--plan", type=Path, help="JSON 점검 계획 (requests 배열)")
+    parser.add_argument(
+        "--provider-preflight",
+        action="store_true",
+        help="provider 설정과 wire 호환성을 네트워크 없이 점검",
+    )
     args = parser.parse_args(argv)
-    if bool(args.task) == bool(args.plan):
-        parser.error("provide either task or --plan")
+    if sum((bool(args.task), bool(args.plan), args.provider_preflight)) != 1:
+        parser.error("provide exactly one of task, --plan, or --provider-preflight")
     try:
+        config = HarnessConfig.from_env()
+        if args.provider_preflight:
+            _print_provider_preflight(config)
+            return EXIT_OK
         if args.plan:
             document = json.loads(args.plan.read_text(encoding="utf-8"))
             if not isinstance(document, dict) or set(document) != {"requests"}:
@@ -45,9 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ):
                     raise ValueError("each request needs nonempty id/check/target/task strings")
                 requests.append(ScanRequest(**item))
-            paths, report = Harness(HarnessConfig.from_env()).run_scan(
-                requests, out_dir=args.out_dir
-            )
+            paths, report = Harness(config).run_scan(requests, out_dir=args.out_dir)
             print(
                 json.dumps(
                     {
@@ -58,12 +65,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return EXIT_INCOMPLETE if report["summary"]["incomplete"] else EXIT_OK
-        output = Harness(HarnessConfig.from_env()).run(args.task, out_dir=args.out_dir)
+        output = Harness(config).run(args.task, out_dir=args.out_dir)
     except (HarnessError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     _print_summary(output)
     return EXIT_OK if output.result.stop_reason is StopReason.COMPLETED else EXIT_INCOMPLETE
+
+
+def _print_provider_preflight(config: HarnessConfig) -> None:
+    """비밀값을 출력하거나 provider에 연결하지 않고 로컬 계약만 출력한다."""
+    model = config.model
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "network_contacted": False,
+                "provider": {
+                    "source": "provider_json" if model.provider_file else "legacy_llm_env",
+                    "base_url": model.base_url,
+                    "model": model.model,
+                    "api_key_env": model.api_key_env,
+                },
+                "compatibility": {
+                    "tool_calling": {
+                        "request_and_response_wire_supported": True,
+                        "provider_verified": False,
+                    },
+                    "json_output": {
+                        "tool_arguments_object_supported": True,
+                        "harness_reports_supported": True,
+                        "native_response_format": "not_requested",
+                        "provider_verified": False,
+                    },
+                    "reasoning": {
+                        "accepted_response_fields": ["reasoning_content", "reasoning"],
+                        "normalized_as": "reasoning",
+                    },
+                    "reasoning_effort": {
+                        "request_field": "included" if model.reasoning_effort else "omitted"
+                    },
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
 
 
 def _print_summary(output: RunOutput) -> None:
