@@ -55,6 +55,27 @@ def test_missing_scope_arguments() -> None:
     assert guard.check(spec(url_params=("url",), path_params=("path",)), {}).allowed
 
 
+@pytest.mark.parametrize(
+    "path, allowed",
+    [
+        ("/api/exact", True),
+        ("/api/exact/child", False),
+        ("/objects", True),
+        ("/objects/123", True),
+        ("/other", False),
+    ],
+)
+def test_url_path_scope(path: str, allowed: bool) -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(
+            allowed_hosts=("example.test",),
+            allowed_url_paths=("/api/exact", "/objects/**"),
+        )
+    )
+    result = guard.check(spec(url_params=("url",)), {"url": f"https://example.test{path}"})
+    assert result.allowed is allowed
+
+
 def test_multiple_urls_are_all_checked() -> None:
     guard = DefaultPolicyGuard(PolicyConfig())
     assert not guard.check(

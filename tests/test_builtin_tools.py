@@ -29,6 +29,12 @@ def test_default_tools_register() -> None:
         "sqli_verify",
         "blind_sqli_plan",
         "blind_sqli_verify",
+        "discover_endpoints",
+        "bola_find_candidates",
+        "bola_replay_plan",
+        "bola_plan",
+        "bola_verify",
+        "bola_verify_case",
     ]
 
 

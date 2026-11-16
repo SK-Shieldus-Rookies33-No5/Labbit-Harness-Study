@@ -173,3 +173,41 @@ def test_markdown_shows_reason_quote_and_follow_ups() -> None:
     assert "- 부족한 증거:\n  - 정상 기준 응답" in text
     assert "- 후속 확인:\n  - 기준 요청 수집" in text
     assert "- 한계:" not in text
+
+
+def test_markdown_compacts_repeated_non_failure_bola_cases() -> None:
+    findings = tuple(
+        Finding(
+            check="bola",
+            verdict=Verdict.REVIEW if index < 4 else Verdict.PASS,
+            title="BOLA/IDOR 범용 객체 수준 인가 점검",
+            target=f"https://bank.example/accounts/{index}",
+            rationale="교차 응답에서 대상 객체 노출을 확정하지 못함",
+            evidence=(EvidenceRef(f"case-{index}", "교차 요청"),),
+            reason_code="SUSPECTED_UNCONFIRMED" if index < 4 else "BOLA_CASE_DENIED_IN_SCOPE",
+        )
+        for index in range(6)
+    )
+    text = MarkdownReporter().render(replace(result(), findings=findings))
+
+    assert text.count("### BOLA/IDOR 범용 객체 수준 인가 점검") == 1
+    assert "개별 점검 결과: 6건" in text
+    assert "| REVIEW | SUSPECTED_UNCONFIRMED | 4 |" in text
+    assert "| PASS | BOLA_CASE_DENIED_IN_SCOPE | 2 |" in text
+    assert "case-0 — 교차 요청" not in text
+
+
+def test_markdown_keeps_bola_failures_as_detailed_cases() -> None:
+    failure = Finding(
+        check="bola",
+        verdict=Verdict.FAIL,
+        title="BOLA/IDOR 범용 객체 수준 인가 점검",
+        target="https://bank.example/accounts/owner-account",
+        rationale="비소유자 인증으로 소유자 객체가 반환됨",
+        evidence=(EvidenceRef("cross", "교차 요청"),),
+        reason_code="BOLA_CASE_READ_CONFIRMED",
+    )
+    text = MarkdownReporter().render(replace(result(), findings=(failure,)))
+
+    assert "### BOLA/IDOR 범용 객체 수준 인가 점검 — 취약 사례 1" in text
+    assert "cross — 교차 요청" in text

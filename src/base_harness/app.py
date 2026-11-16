@@ -20,7 +20,7 @@ from base_harness.protocols import ModelClient
 from base_harness.report import write_reports
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
-from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools import AuthContextStore, DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import RunResult, ScanRequest, ToolSpec
@@ -46,6 +46,7 @@ class Harness:
         model: ModelClient | None = None,
         tools: Sequence[ToolSpec] | None = None,
         store: TransactionStore | None = None,
+        auth_store: AuthContextStore | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
@@ -56,9 +57,12 @@ class Harness:
         self._config = config
         self._model = model if model is not None else OpenAICompatClient(config.model)
         self._store = store if store is not None else TransactionStore()
+        self._auth_store = auth_store if auth_store is not None else AuthContextStore()
         self._registry = ToolRegistry()
         self._registry.register_all(
-            tools if tools is not None else default_tools(self._store, config.tools)
+            tools
+            if tools is not None
+            else default_tools(self._store, config.tools, auth_store=self._auth_store)
         )
         self._executor = DefaultToolExecutor(
             self._registry, DefaultPolicyGuard(config.policy), config.tools
@@ -66,7 +70,37 @@ class Harness:
         self._output_guard = PatternOutputGuard()
         self._system_prompt = system_prompt
 
-    def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
+    def register_auth_context(
+        self,
+        context_id: str,
+        *,
+        origin: str,
+        headers: dict[str, str],
+        principal_id: str = "",
+        owned_object_ids: frozenset[str] | None = None,
+        delegated_object_ids: frozenset[str] | None = None,
+    ) -> None:
+        """Token·Cookie를 로그나 모델 문맥에 넣지 않고 메모리에 등록한다."""
+        self._auth_store.register(
+            context_id,
+            origin=origin,
+            headers=headers,
+            principal_id=principal_id,
+            owned_object_ids=owned_object_ids,
+            delegated_object_ids=delegated_object_ids,
+        )
+
+    def clear_auth_contexts(self) -> None:
+        """등록된 실행용 인증정보를 즉시 폐기한다."""
+        self._auth_store.clear()
+
+    def run(
+        self,
+        task: str,
+        *,
+        out_dir: Path | None = None,
+        include_json_report: bool = True,
+    ) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
         out_dir = out_dir if out_dir is not None else self._config.log_dir
         run_id = uuid4().hex
@@ -92,7 +126,7 @@ class Harness:
             result=result,
             log_path=log_path,
             transactions_path=transactions_path,
-            reports=write_reports(result, out_dir),
+            reports=write_reports(result, out_dir, include_json=include_json_report),
         )
 
     def run_scan(

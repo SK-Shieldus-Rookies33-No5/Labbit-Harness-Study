@@ -15,7 +15,10 @@ _STRINGS = {"type": "array", "items": {"type": "string"}, "default": []}
 
 
 def report_finding_tool(
-    store: TransactionStore | None = None, *, require_sqli_verifier: bool = False
+    store: TransactionStore | None = None,
+    *,
+    require_sqli_verifier: bool = False,
+    require_bola_verifier: bool = False,
 ) -> ToolSpec:
     """증거 참조와 판정의 일관성을 검사하는 도구를 만든다.
 
@@ -32,6 +35,17 @@ def report_finding_tool(
             return ToolOutput(
                 "SQLi PASS/FAIL must be recorded by a deterministic program-level verifier: "
                 "sqli_verify or blind_sqli_verify",
+                is_error=True,
+            )
+        if (
+            require_bola_verifier
+            and arguments["check"].lower().replace(" ", "").replace("/", "")
+            in {"bola", "idor", "bolaidor"}
+            and arguments["verdict"] != "REVIEW"
+        ):
+            return ToolOutput(
+                "BOLA/IDOR PASS/FAIL must be recorded by a deterministic verifier: "
+                "bola_verify or bola_verify_case",
                 is_error=True,
             )
         evidence = tuple(

@@ -3,10 +3,14 @@
 import httpx
 
 from base_harness.config import ToolLimits
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
 from .blind_sqli import blind_sqli_tools
+from .bola import bola_tools
+from .bola_case import bola_case_tools
+from .bola_discovery import bola_discovery_tools
 from .files import read_file_tool
 from .findings import report_finding_tool
 from .http import http_tools
@@ -15,6 +19,9 @@ from .sqlmap import sqlmap_scan_tool
 
 __all__ = [
     "blind_sqli_tools",
+    "bola_tools",
+    "bola_case_tools",
+    "bola_discovery_tools",
     "default_tools",
     "http_tools",
     "read_file_tool",
@@ -27,13 +34,20 @@ def default_tools(
     store: TransactionStore,
     limits: ToolLimits,
     *,
+    auth_store: AuthContextStore | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
+    auth_store = auth_store if auth_store is not None else AuthContextStore()
     return [
-        *http_tools(store, limits, transport=transport),
+        *http_tools(store, limits, auth_store=auth_store, transport=transport),
         read_file_tool(),
-        report_finding_tool(store, require_sqli_verifier=True),
+        report_finding_tool(
+            store, require_sqli_verifier=True, require_bola_verifier=True
+        ),
         *sqli_tools(store),
         *blind_sqli_tools(store),
+        *bola_discovery_tools(store),
+        *bola_tools(store, auth_store),
+        *bola_case_tools(store, auth_store),
     ]

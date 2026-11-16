@@ -1,6 +1,10 @@
 """실행 결과와 판정 근거를 한국어 Markdown으로 출력한다."""
 
-from base_harness.types import RunResult, StopReason, Verdict
+from collections import defaultdict
+
+from base_harness.types import Finding, RunResult, StopReason, Verdict
+
+BOLA_CASE_TITLE = "BOLA/IDOR 범용 객체 수준 인가 점검"
 
 
 def _cell(value: object) -> str:
@@ -49,33 +53,87 @@ class MarkdownReporter:
         if not result.findings:
             lines.extend(["등록된 점검 결과가 없습니다.", ""])
         order = {Verdict.FAIL: 0, Verdict.REVIEW: 1, Verdict.PASS: 2}
-        for finding in sorted(result.findings, key=lambda item: order[item.verdict]):
-            lines.extend(
-                [
-                    f"### {_cell(finding.title)}",
-                    "",
-                    f"- 점검 항목: {_cell(finding.check)}",
-                    f"- 판정: {finding.verdict.value}"
-                    + (f" ({_cell(finding.reason_code)})" if finding.reason_code else ""),
-                    f"- 대상: {_cell(finding.target)}",
-                    f"- 판단 근거: {_cell(finding.rationale)}",
-                    "- 증거:",
-                ]
-            )
-            for ref in finding.evidence:
-                lines.append(f"  - {_cell(ref.call_id)} — {_cell(ref.note)}")
-                if ref.quote:
-                    lines.append(f"    - 인용 `{_cell(ref.field)}`: {_cell(ref.quote)}")
-            if not finding.evidence:
-                lines.append("  - 없음")
-            for label, items in (
-                ("부족한 증거", finding.missing_evidence),
-                ("한계", finding.limitations),
-                ("후속 확인", finding.next_checks),
-            ):
-                if items:
-                    lines.append(f"- {label}:")
-                    lines.extend(f"  - {_cell(item)}" for item in items)
-            lines.extend([f"- 개선 방안: {_cell(finding.remediation)}", ""])
+        ordered = sorted(result.findings, key=lambda item: order[item.verdict])
+        compact_bola = tuple(
+            item
+            for item in ordered
+            if item.title == BOLA_CASE_TITLE and item.verdict is not Verdict.FAIL
+        )
+        summary_written = False
+        bola_failure_number = 0
+        for finding in ordered:
+            if finding in compact_bola:
+                if not summary_written:
+                    lines.extend(_compact_bola_cases(compact_bola))
+                    summary_written = True
+                continue
+            title = finding.title
+            if finding.title == BOLA_CASE_TITLE:
+                bola_failure_number += 1
+                title = f"{finding.title} — 취약 사례 {bola_failure_number}"
+            lines.extend(_finding_lines(finding, title=title))
         lines.extend(["## 모델 최종 응답", "", result.final_text, ""])
         return "\n".join(lines)
+
+
+def _finding_lines(finding: Finding, *, title: str) -> list[str]:
+    lines = [
+        f"### {_cell(title)}",
+        "",
+        f"- 점검 항목: {_cell(finding.check)}",
+        f"- 판정: {finding.verdict.value}"
+        + (f" ({_cell(finding.reason_code)})" if finding.reason_code else ""),
+        f"- 대상: {_cell(finding.target)}",
+        f"- 판단 근거: {_cell(finding.rationale)}",
+        "- 증거:",
+    ]
+    for ref in finding.evidence:
+        lines.append(f"  - {_cell(ref.call_id)} — {_cell(ref.note)}")
+        if ref.quote:
+            lines.append(f"    - 인용 `{_cell(ref.field)}`: {_cell(ref.quote)}")
+    if not finding.evidence:
+        lines.append("  - 없음")
+    for label, items in (
+        ("부족한 증거", finding.missing_evidence),
+        ("한계", finding.limitations),
+        ("후속 확인", finding.next_checks),
+    ):
+        if items:
+            lines.append(f"- {label}:")
+            lines.extend(f"  - {_cell(item)}" for item in items)
+    lines.extend([f"- 개선 방안: {_cell(finding.remediation)}", ""])
+    return lines
+
+
+def _compact_bola_cases(findings: tuple[Finding, ...]) -> list[str]:
+    groups: dict[tuple[Verdict, str], list[Finding]] = defaultdict(list)
+    for finding in findings:
+        groups[(finding.verdict, finding.reason_code)].append(finding)
+    lines = [
+        f"### {BOLA_CASE_TITLE} 요약",
+        "",
+        f"- 개별 점검 결과: {len(findings)}건",
+        "- PASS·REVIEW 반복 사례는 아래 표로 묶었습니다. 개별 판정과 증거 ID는 "
+        "`events.jsonl`, HTTP 원문은 `transactions.jsonl`에 그대로 보존됩니다.",
+        "",
+        "| 판정 | 사유 코드 | 건수 | 대표 대상 | 판단 요약 |",
+        "| --- | --- | ---: | --- | --- |",
+    ]
+    verdict_order = {Verdict.REVIEW: 0, Verdict.PASS: 1}
+    for (verdict, reason_code), items in sorted(
+        groups.items(), key=lambda item: (verdict_order[item[0][0]], item[0][1])
+    ):
+        targets = list(dict.fromkeys(item.target for item in items))
+        examples = targets[:3]
+        target_text = "<br>".join(_cell(target) for target in examples)
+        if len(targets) > len(examples):
+            target_text += f"<br>외 {len(targets) - len(examples)}개"
+        rationale = items[0].rationale
+        if len(rationale) > 160:
+            rationale = rationale[:157] + "..."
+        lines.append(
+            f"| {verdict.value} | {_cell(reason_code or '-')} | {len(items)} | "
+            f"{target_text} | {_cell(rationale)} |"
+        )
+    lines.append("")
+    return lines
