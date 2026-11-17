@@ -1,4 +1,9 @@
-"""Execute the fixed 20x3 pilot sequentially, without loading evaluator labels."""
+"""Execute the fixed 20x3 pilot sequentially, without loading evaluator labels.
+
+Model settings come only from a provider-1 JSON chosen by --provider-file (wins) or
+LLM_PROVIDER_FILE (e.g. providers/basalt-lan.example.json). The key file supplies only
+BASALT_API_KEY, passed through an isolated environment mapping.
+"""
 
 import argparse
 import hashlib
@@ -9,8 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from benchmark_capture import CaptureTransport, JournalStore
-from dotenv import dotenv_values
-from remote_model import curl_model
+from remote_model import curl_model, isolated_env
 
 from base_harness.app import Harness
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
@@ -33,31 +37,31 @@ After benchmark_verify records a finding, stop with plain text.
 )
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--provider-file", help="provider-1 JSON (wins over LLM_PROVIDER_FILE)")
     p.add_argument("--experiment", type=Path, required=True)
     p.add_argument("--plan", type=Path, required=True)
     p.add_argument("--key-file", type=Path, required=True)
     p.add_argument("--preflight", action="store_true")
-    args = p.parse_args()
+    return p.parse_args(argv)
+
+
+def load_base(args, environ=None):
+    """Return (secret, base HarnessConfig) from the key file and the selected provider JSON."""
+    env = isolated_env(args.key_file, environ)
+    return env["BASALT_API_KEY"], HarnessConfig.from_env(env, provider_file=args.provider_file)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     out = args.experiment.resolve()
     cases = json.loads((out / "plans/cases.json").read_text())
     plans = {item["id"]: item for item in json.loads(args.plan.read_text())}
     for case in cases:
         if plans[case["id"]]["target"] != case["url"]:
             raise ValueError("Plan/case endpoint mismatch")
-    secret = dotenv_values(args.key_file)["BASALT_API_KEY"]
-    base = HarnessConfig.from_env(
-        {
-            "LLM_API_KEY": secret,
-            "LLM_BASE_URL": "http://192.168.50.199:8080/v1",
-            "LLM_MODEL": "qwen3.8-flash-next",
-            "LLM_REASONING_EFFORT": "none",
-            "LLM_TIMEOUT": "600",
-            "LLM_TEMPERATURE": "0",
-            "LLM_MAX_TOKENS": "4096",
-        }
-    )
+    secret, base = load_base(args)
     (out / "reports").mkdir(exist_ok=True)
     (out / "system-prompt.txt").write_text(PROMPT)
     if args.preflight:

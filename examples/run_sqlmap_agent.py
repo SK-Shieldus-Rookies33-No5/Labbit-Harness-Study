@@ -1,4 +1,9 @@
-"""Run a model-driven generic boolean SQLi experiment with complete evidence capture."""
+"""Run a model-driven generic boolean SQLi experiment with complete evidence capture.
+
+Every model setting comes from the provider-1 JSON chosen by --provider-file (wins) or
+LLM_PROVIDER_FILE (e.g. providers/basalt-lan.example.json); nothing is overridden here. The key
+file supplies only BASALT_API_KEY through an isolated environment mapping.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +17,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from benchmark_capture import JournalStore
-from dotenv import dotenv_values
-from remote_model import curl_model
+from remote_model import curl_model, isolated_env
 
 from base_harness.app import Harness
 from base_harness.config import (
@@ -23,6 +27,8 @@ from base_harness.config import (
     ModelConfig,
     PolicyConfig,
     ToolLimits,
+    load_model_config,
+    resolve_provider_file,
 )
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT
 from base_harness.tools.builtin import sqlmap_scan_tool
@@ -40,31 +46,34 @@ Tool returns, summarize its recorded verdict and stop with plain text.
 )
 
 
-def options() -> argparse.Namespace:
+def options(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", type=Path, required=True)
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--sqlmap", type=Path, required=True)
     parser.add_argument("--ca-bundle", type=Path, required=True)
     parser.add_argument("--key-file", type=Path, required=True)
-    parser.add_argument("--base-url", default="http://192.168.50.199:8080/v1")
-    parser.add_argument("--model", default="qwen3.8-flash-next")
+    parser.add_argument("--provider-file", help="provider-1 JSON (wins over LLM_PROVIDER_FILE)")
     parser.add_argument("--variant-note", default="user reports refusal reaction removed")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--max-requests", type=int, default=40)
     parser.add_argument("--scan-timeout", type=float, default=120)
-    parser.add_argument("--model-timeout", type=float, default=600)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    args = options()
+def load_model(args, environ=None) -> ModelConfig:
+    """Strictly parse the selected provider-1 JSON; no overrides."""
+    env = isolated_env(args.key_file, environ)
+    return load_model_config(resolve_provider_file(env, args.provider_file), env)
+
+
+def main(argv=None) -> None:
+    args = options(argv)
     if args.repeats < 1 or args.max_requests < 1 or args.scan_timeout <= 0:
         raise ValueError("repeats, max-requests, and timeouts must be positive")
-    secret = dotenv_values(args.key_file).get("BASALT_API_KEY")
-    if not secret:
-        raise ValueError("key file has no BASALT_API_KEY")
+    model_config = load_model(args)
+    secret = model_config.api_key
     experiment = args.experiment.resolve()
     experiment.mkdir(parents=True, exist_ok=False)
     (experiment / "plans").mkdir()
@@ -78,29 +87,24 @@ def main() -> None:
         json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (experiment / "system-prompt.txt").write_text(SYSTEM_PROMPT, encoding="utf-8")
-    model_config = ModelConfig(
-        base_url=args.base_url,
-        model=args.model,
-        api_key=secret,
-        timeout_s=args.model_timeout,
-        temperature=0,
-        max_tokens=4096,
-        reasoning_effort="none",
-        max_retries=0,
-    )
     runner_config = {
         "schema_version": "generic-sqli-agent-experiment-1",
         "created_at": datetime.now(UTC).isoformat(),
-        "model_id": args.model,
+        "model_id": model_config.model,
         "model_variant_note": args.variant_note,
-        "base_url": args.base_url,
+        "base_url": model_config.base_url,
+        "provider_file": model_config.provider_file,
         "technique": "boolean",
         "time_based_enabled": False,
         "repeats": args.repeats,
         "cases": len(cases),
         "max_requests": args.max_requests,
         "scan_timeout_s": args.scan_timeout,
-        "model_timeout_s": args.model_timeout,
+        "model_timeout_s": model_config.timeout_s,
+        "temperature": model_config.temperature,
+        "max_tokens": model_config.max_tokens,
+        "reasoning_effort": model_config.reasoning_effort,
+        "max_retries": model_config.max_retries,
         "ca_bundle": str(args.ca_bundle.resolve()),
         "sqlmap_commit": subprocess.check_output(
             ["git", "-C", str(args.sqlmap.resolve().parent), "rev-parse", "HEAD"], text=True

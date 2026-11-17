@@ -27,6 +27,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, help="로그·보고서 디렉터리 (기본: HARNESS_LOG_DIR)")
     parser.add_argument("--plan", type=Path, help="JSON 점검 계획 (requests 배열)")
     parser.add_argument(
+        "--provider-file",
+        type=Path,
+        help="provider-1 JSON 모델 설정 (LLM_PROVIDER_FILE보다 우선)",
+    )
+    parser.add_argument(
         "--provider-preflight",
         action="store_true",
         help="provider 설정과 wire 호환성을 네트워크 없이 점검",
@@ -35,9 +40,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if sum((bool(args.task), bool(args.plan), args.provider_preflight)) != 1:
         parser.error("provide exactly one of task, --plan, or --provider-preflight")
     try:
-        config = HarnessConfig.from_env()
+        config = HarnessConfig.from_env(provider_file=args.provider_file)
         if args.provider_preflight:
-            _print_provider_preflight(config)
+            _print_provider_preflight(config, args.provider_file)
             return EXIT_OK
         if args.plan:
             document = json.loads(args.plan.read_text(encoding="utf-8"))
@@ -73,7 +78,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     return EXIT_OK if output.result.stop_reason is StopReason.COMPLETED else EXIT_INCOMPLETE
 
 
-def _print_provider_preflight(config: HarnessConfig) -> None:
+def _print_provider_preflight(config: HarnessConfig, provider_file: Path | None) -> None:
     """비밀값을 출력하거나 provider에 연결하지 않고 로컬 계약만 출력한다."""
     model = config.model
     print(
@@ -82,7 +87,9 @@ def _print_provider_preflight(config: HarnessConfig) -> None:
                 "ok": True,
                 "network_contacted": False,
                 "provider": {
-                    "source": "provider_json" if model.provider_file else "legacy_llm_env",
+                    "source": "provider_json",
+                    "provider_file": model.provider_file,
+                    "selected_by": "argument" if provider_file else "LLM_PROVIDER_FILE",
                     "base_url": model.base_url,
                     "model": model.model,
                     "api_key_env": model.api_key_env,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import http.server
 import io
 import json
@@ -28,10 +29,10 @@ from uuid import uuid4
 
 import httpx
 import openai
-from dotenv import dotenv_values
 
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
+from base_harness.errors import ConfigError
 from base_harness.model import OpenAICompatClient
 from base_harness.protocols import ModelClient
 from base_harness.report.exporter import DefaultRunExporter
@@ -312,9 +313,7 @@ class BackendAcceptanceOfflineModel:
                                 {
                                     "url": f"{self._base_url}/",
                                     "method": "GET",
-                                    "headers": {
-                                        "Authorization": f"Bearer {OFFLINE_AUTH_SECRET}"
-                                    },
+                                    "headers": {"Authorization": f"Bearer {OFFLINE_AUTH_SECRET}"},
                                 },
                             ),
                         ),
@@ -536,11 +535,7 @@ def sanitize_completion_metadata(
         "response_format_type": (
             str(payload["response_format"].get("type", ""))
             if isinstance(payload.get("response_format"), Mapping)
-            else (
-                type(payload["response_format"]).__name__
-                if "response_format" in payload
-                else ""
-            )
+            else (type(payload["response_format"]).__name__ if "response_format" in payload else "")
         ),
         "timeout_s": config.timeout_s,
         "max_retries": config.max_retries,
@@ -784,300 +779,88 @@ def _probe_openai_endpoint(
     return False, f"models endpoint returned HTTP {resp.status_code}"
 
 
-def _bounded_doc_candidate(
-    source: str,
-    doc: Mapping[str, Any],
-    api_key_env: str,
-    api_key: str,
-) -> tuple[
-    str, str, str, str, str, float, float, int, str, int, dict[str, Any], dict[str, Any]
-]:
-    raw_timeout = float(doc.get("timeout_s", 45.0))
-    raw_temperature = float(doc.get("temperature", 0.0))
-    raw_max_tokens = int(doc.get("max_tokens", 2048))
-    raw_reasoning = str(doc.get("reasoning_effort", ""))
-    raw_retries = int(doc.get("max_retries", 1))
-    file_config = {
-        "timeout_s": raw_timeout,
-        "temperature": raw_temperature,
-        "max_tokens": raw_max_tokens,
-        "reasoning_effort": raw_reasoning,
-        "max_retries": raw_retries,
+LIVE_SMOKE_CAPS: dict[str, Any] = {
+    "timeout_s": 45.0,
+    "max_tokens": 2048,
+    "reasoning_effort": "none",
+    "max_retries": 0,
+}
+"""Bounded live-smoke caps applied over the strictly parsed provider-1 file.
+
+``timeout_s`` and ``max_tokens`` are upper bounds (``min(file, cap)``); ``reasoning_effort`` and
+``max_retries`` are forced. ``base_url``, ``model``, ``temperature`` and the key come from the file
+unchanged. ``file_config`` vs ``effective_config`` in the probe result reports the difference.
+"""
+
+
+def _tunables(cfg: ModelConfig) -> dict[str, Any]:
+    return {
+        "timeout_s": cfg.timeout_s,
+        "temperature": cfg.temperature,
+        "max_tokens": cfg.max_tokens,
+        "reasoning_effort": cfg.reasoning_effort,
+        "max_retries": cfg.max_retries,
     }
-    timeout_s = min(raw_timeout, 45.0)
-    temperature = raw_temperature
-    max_tokens = min(raw_max_tokens, 2048)
-    reasoning_effort = "none"
-    max_retries = 0
-    effective_config = {
-        "timeout_s": timeout_s,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "reasoning_effort": reasoning_effort,
-        "max_retries": max_retries,
-    }
-    return (
-        source,
-        str(doc.get("base_url", "")),
-        str(doc.get("model", "")),
-        api_key_env,
-        api_key,
-        timeout_s,
-        temperature,
-        max_tokens,
-        reasoning_effort,
-        max_retries,
-        file_config,
-        effective_config,
+
+
+def _apply_live_smoke_caps(cfg: ModelConfig) -> ModelConfig:
+    """Apply the documented live-smoke caps to a strictly parsed ModelConfig."""
+    return dataclasses.replace(
+        cfg,
+        timeout_s=min(cfg.timeout_s, LIVE_SMOKE_CAPS["timeout_s"]),
+        max_tokens=min(cfg.max_tokens, LIVE_SMOKE_CAPS["max_tokens"]),
+        reasoning_effort=LIVE_SMOKE_CAPS["reasoning_effort"],
+        max_retries=LIVE_SMOKE_CAPS["max_retries"],
     )
 
 
 def inspect_live_provider(
     *,
-    repo_root: Path | None = None,
-    provider_file: Path | None = None,
+    provider_file: str | os.PathLike[str] | None = None,
     probe: bool = True,
 ) -> tuple[ProviderProbeResult, ModelConfig | None]:
-    """Resolve an available live ModelConfig safely without printing or exposing secret values."""
-    root = repo_root or Path(__file__).resolve().parents[1]
+    """Resolve the live ModelConfig without printing or exposing secret values.
 
-    candidates: list[
-        tuple[
-            str, str, str, str, str, float, float, int, str, int, dict[str, Any], dict[str, Any]
-        ]
-    ] = []
-
-    if provider_file is not None:
-        if not provider_file.is_file():
-            return (
-                ProviderProbeResult(
-                    available=False,
-                    source=str(provider_file),
-                    base_url="",
-                    model="",
-                    api_key_env="",
-                    api_key_present=False,
-                    reason="provider file does not exist",
-                ),
-                None,
-            )
-        doc = json.loads(provider_file.read_text(encoding="utf-8"))
-        env_name = str(doc.get("api_key_env", ""))
-        key_val = os.environ.get(env_name, "") or str(
-            dotenv_values(root.parent / ".env").get(env_name, "")
-        )
-        candidates.append(_bounded_doc_candidate(str(provider_file), doc, env_name, key_val))
-    else:
-        if os.environ.get("LLM_PROVIDER_FILE", "").strip():
-            try:
-                cfg = HarnessConfig.from_env()
-                file_cfg = {
-                    "timeout_s": cfg.model.timeout_s,
-                    "temperature": cfg.model.temperature,
-                    "max_tokens": cfg.model.max_tokens,
-                    "reasoning_effort": cfg.model.reasoning_effort,
-                    "max_retries": cfg.model.max_retries,
-                }
-                eff_timeout = min(cfg.model.timeout_s, 45.0)
-                eff_max_tokens = min(cfg.model.max_tokens, 2048)
-                eff_reasoning = cfg.model.reasoning_effort or "none"
-                eff_retries = 0
-                candidates.append(
-                    (
-                        "env:LLM_PROVIDER_FILE",
-                        cfg.model.base_url,
-                        cfg.model.model,
-                        cfg.model.api_key_env or "LLM_PROVIDER_FILE",
-                        cfg.model.api_key,
-                        eff_timeout,
-                        cfg.model.temperature,
-                        eff_max_tokens,
-                        eff_reasoning,
-                        eff_retries,
-                        file_cfg,
-                        {
-                            "timeout_s": eff_timeout,
-                            "temperature": cfg.model.temperature,
-                            "max_tokens": eff_max_tokens,
-                            "reasoning_effort": eff_reasoning,
-                            "max_retries": eff_retries,
-                        },
-                    )
-                )
-            except Exception as exc:
-                return (
-                    ProviderProbeResult(
-                        available=False,
-                        source="env:LLM_PROVIDER_FILE",
-                        base_url="",
-                        model="",
-                        api_key_env="LLM_PROVIDER_FILE",
-                        api_key_present=False,
-                        reason=f"{type(exc).__name__}: {exc}",
-                    ),
-                    None,
-                )
-
-        if os.environ.get("LLM_BASE_URL", "").strip() and os.environ.get("LLM_API_KEY", "").strip():
-            eff_cfg = {
-                "timeout_s": 45.0,
-                "temperature": 0.0,
-                "max_tokens": 2048,
-                "reasoning_effort": os.environ.get("LLM_REASONING_EFFORT", "") or "none",
-                "max_retries": 0,
-            }
-            candidates.append(
-                (
-                    "env:LLM_*",
-                    os.environ["LLM_BASE_URL"].strip(),
-                    os.environ.get("LLM_MODEL", "gpt-4o-mini").strip(),
-                    "LLM_API_KEY",
-                    os.environ["LLM_API_KEY"].strip(),
-                    eff_cfg["timeout_s"],
-                    eff_cfg["temperature"],
-                    eff_cfg["max_tokens"],
-                    eff_cfg["reasoning_effort"],
-                    eff_cfg["max_retries"],
-                    {},
-                    eff_cfg,
-                )
-            )
-
-        spark_json = root / "examples" / "providers" / "spark-vllm-27b.json"
-        if spark_json.is_file():
-            doc = json.loads(spark_json.read_text(encoding="utf-8"))
-            env_name = str(doc.get("api_key_env", "VLLM_API_KEY"))
-            spark_env = dotenv_values(root.parent / ".env")
-            key_val = os.environ.get(env_name, "") or str(spark_env.get(env_name, ""))
-            candidates.append(
-                _bounded_doc_candidate(
-                    "examples/providers/spark-vllm-27b.json", doc, env_name, key_val
-                )
-            )
-
-        parent_env_path = root.parent / ".env"
-        if parent_env_path.is_file():
-            vals = dotenv_values(parent_env_path)
-            if vals.get("LLM_BASE_URL") and vals.get("LLM_API_KEY"):
-                eff_cfg = {
-                    "timeout_s": 45.0,
-                    "temperature": 0.0,
-                    "max_tokens": 2048,
-                    "reasoning_effort": str(vals.get("LLM_REASONING_EFFORT") or "none"),
-                    "max_retries": 0,
-                }
-                candidates.append(
-                    (
-                        "../.env",
-                        str(vals["LLM_BASE_URL"]),
-                        str(vals.get("LLM_MODEL") or "qwen/qwen3.8-27b"),
-                        "LLM_API_KEY",
-                        str(vals["LLM_API_KEY"]),
-                        eff_cfg["timeout_s"],
-                        eff_cfg["temperature"],
-                        eff_cfg["max_tokens"],
-                        eff_cfg["reasoning_effort"],
-                        eff_cfg["max_retries"],
-                        {},
-                        eff_cfg,
-                    )
-                )
-
-        local_env_path = root / ".env"
-        if local_env_path.is_file():
-            vals = dotenv_values(local_env_path)
-            if vals.get("LLM_BASE_URL") and vals.get("LLM_API_KEY"):
-                eff_cfg = {
-                    "timeout_s": 45.0,
-                    "temperature": 0.0,
-                    "max_tokens": 2048,
-                    "reasoning_effort": str(vals.get("LLM_REASONING_EFFORT") or "none"),
-                    "max_retries": 0,
-                }
-                candidates.append(
-                    (
-                        ".env",
-                        str(vals["LLM_BASE_URL"]),
-                        str(vals.get("LLM_MODEL") or ""),
-                        "LLM_API_KEY",
-                        str(vals["LLM_API_KEY"]),
-                        eff_cfg["timeout_s"],
-                        eff_cfg["temperature"],
-                        eff_cfg["max_tokens"],
-                        eff_cfg["reasoning_effort"],
-                        eff_cfg["max_retries"],
-                        {},
-                        eff_cfg,
-                    )
-                )
-
-    last_probe = ProviderProbeResult(
-        available=False,
-        source="none",
-        base_url="",
-        model="",
-        api_key_env="",
-        api_key_present=False,
-        reason="no configured provider with API key found",
-    )
-
-    for (
-        source,
-        base_url,
-        model_name,
-        api_key_env,
-        api_key,
-        timeout_s,
-        temperature,
-        max_tokens,
-        reasoning_effort,
-        max_retries,
-        file_config,
-        effective_config,
-    ) in candidates:
-        if not base_url or not model_name or not api_key:
-            last_probe = ProviderProbeResult(
+    Selection is the explicit ``provider_file`` argument, else ``LLM_PROVIDER_FILE``; there is no
+    fallback or scanning. Parsing is only ``HarnessConfig.from_env`` (process env, then ``.env``);
+    any ConfigError (missing selection, bad file, legacy ``LLM_*`` model variables, missing key)
+    yields ``available=False`` with its text as the reason.
+    """
+    try:
+        file_model = HarnessConfig.from_env(provider_file=provider_file).model
+    except ConfigError as exc:
+        source = os.fspath(provider_file) if provider_file else "none"
+        return (
+            ProviderProbeResult(
                 available=False,
                 source=source,
-                base_url=base_url,
-                model=model_name,
-                api_key_env=api_key_env,
-                api_key_present=bool(api_key),
-                reason="missing base_url, model, or api_key",
-                file_config=file_config,
-                effective_config=effective_config,
-            )
-            continue
-        ok, detail = _probe_openai_endpoint(base_url, api_key) if probe else (True, "probe skipped")
-        probe_res = ProviderProbeResult(
-            available=ok,
-            source=source,
-            base_url=base_url,
-            model=model_name,
-            api_key_env=api_key_env,
-            api_key_present=True,
-            reason=detail,
-            file_config=file_config,
-            effective_config=effective_config,
+                base_url="",
+                model="",
+                api_key_env="",
+                api_key_present=False,
+                reason=f"ConfigError: {exc}",
+            ),
+            None,
         )
-        if ok:
-            return (
-                probe_res,
-                ModelConfig(
-                    base_url=base_url,
-                    model=model_name,
-                    api_key=api_key,
-                    timeout_s=timeout_s,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    reasoning_effort=reasoning_effort,
-                    max_retries=max_retries,
-                    api_key_env=api_key_env,
-                ),
-            )
-        last_probe = probe_res
 
-    return last_probe, None
+    model_cfg = _apply_live_smoke_caps(file_model)
+    ok, detail = (
+        _probe_openai_endpoint(model_cfg.base_url, model_cfg.api_key)
+        if probe
+        else (True, "probe skipped")
+    )
+    result = ProviderProbeResult(
+        available=ok,
+        source=file_model.provider_file,
+        base_url=model_cfg.base_url,
+        model=model_cfg.model,
+        api_key_env=model_cfg.api_key_env,
+        api_key_present=True,
+        reason=detail,
+        file_config=_tunables(file_model),
+        effective_config=_tunables(model_cfg),
+    )
+    return result, (model_cfg if ok else None)
 
 
 def _execute_acceptance_run(
@@ -1139,9 +922,7 @@ def _execute_acceptance_run(
                 },
             )
             if start_resp.status_code != 201:
-                raise RuntimeError(
-                    f"POST /runs failed: {start_resp.status_code} {start_resp.text}"
-                )
+                raise RuntimeError(f"POST /runs failed: {start_resp.status_code} {start_resp.text}")
 
             try:
                 final_snap = manager.wait(run_id, timeout_s=wait_timeout_s)
@@ -1229,9 +1010,7 @@ def _execute_acceptance_run(
             # Fetch server results, artifacts, paginated events, SSE stream, and exports
             res_resp = client.get(f"/runs/{run_id}/results")
             art_resp = client.get(f"/runs/{run_id}/artifacts")
-            ev_resp = client.get(
-                f"/runs/{run_id}/events", params={"after_seq": 0, "limit": 100}
-            )
+            ev_resp = client.get(f"/runs/{run_id}/events", params={"after_seq": 0, "limit": 100})
             sse_resp = client.get(
                 f"/runs/{run_id}/events/stream",
                 params={"after_seq": 0},
@@ -1256,9 +1035,7 @@ def _execute_acceptance_run(
                 ("export_zip", zip_resp),
             ):
                 if resp.status_code != 200:
-                    raise RuntimeError(
-                        f"GET/POST {name} failed: {resp.status_code} {resp.text}"
-                    )
+                    raise RuntimeError(f"GET/POST {name} failed: {resp.status_code} {resp.text}")
 
             traffic_http_payload = traffic_resp.json()
             server_text_blob_extra = traffic_resp.text + report_resp.text + reval_resp.text
@@ -1477,9 +1254,7 @@ def _execute_acceptance_run(
         manager.shutdown()
 
 
-def run_offline_acceptance(
-    out_dir: Path, *, run_id: str | None = None
-) -> dict[str, Any]:
+def run_offline_acceptance(out_dir: Path, *, run_id: str | None = None) -> dict[str, Any]:
     """Run deterministic offline acceptance suite end-to-end against local loopback fixture."""
     out_dir.mkdir(parents=True, exist_ok=True)
     effective_run_id = run_id or f"backend_offline_{uuid4().hex[:8]}"
@@ -1512,7 +1287,7 @@ def run_offline_acceptance(
 def run_live_smoke(
     out_dir: Path,
     *,
-    provider_file: Path | None = None,
+    provider_file: str | os.PathLike[str] | None = None,
     run_id: str | None = None,
     model: ModelClient | None = None,
     total_deadline_s: float = 180.0,
@@ -1638,7 +1413,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--provider-file",
         type=Path,
         default=None,
-        help="Optional provider-1 JSON config for --live mode.",
+        help=(
+            "provider-1 JSON config for --live mode. Wins over LLM_PROVIDER_FILE; with neither "
+            "set, --live reports the provider unavailable (no implicit discovery)."
+        ),
     )
     parser.add_argument("--out-dir", type=Path, default=Path("/tmp/harness-backend-demo"))
     args = parser.parse_args(list(argv) if argv is not None else None)

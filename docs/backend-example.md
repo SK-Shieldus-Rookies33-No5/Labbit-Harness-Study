@@ -21,18 +21,37 @@ Exits `0` and prints a JSON verification summary to stdout.
 
 ### Bounded Live-Provider Smoke (`--live`)
 
-Resolves an OpenAI-compatible provider config safely (without printing secret values) and runs a
-bounded live-model run **strictly scoped to the local loopback `SyntheticBackendServer`**,
-budgeted for up to 4 planner rounds and 3 total intents (`max_rounds=4`, `max_intents_per_round=1`,
+Loads one strict `provider-1` JSON file (without printing secret values) and runs a bounded
+live-model run **strictly scoped to the local loopback `SyntheticBackendServer`**, budgeted for up to
+4 planner rounds and 3 total intents (`max_rounds=4`, `max_intents_per_round=1`,
 `max_total_intents=3`, `max_total_steps=20`, `max_total_tool_calls=16`,
 `LoopLimits(max_steps=6, max_tool_calls=6)`, `total_deadline_s=180.0`) so two work rounds leave
 headroom for Round 3 `planner_completed`:
 
 ```sh
-uv run python examples/run_backend.py --live --out-dir /tmp/harness-backend-live
-# Optional explicit provider-1 JSON file:
-uv run python examples/run_backend.py --live --provider-file examples/providers/spark-vllm-27b.json --out-dir /tmp/harness-backend-live
+uv run python examples/run_backend.py --live --provider-file providers/basalt.json --out-dir /tmp/harness-backend-live
+# or select the file through the environment instead of the flag:
+LLM_PROVIDER_FILE=providers/basalt.json uv run python examples/run_backend.py --live
 ```
+
+**Provider selection precedence** (no fallback, no directory scanning):
+
+1. `--provider-file PATH` (wins over everything below, including a conflicting `LLM_PROVIDER_FILE`).
+2. `LLM_PROVIDER_FILE` from the process environment (or `.env`).
+3. Otherwise `live_status="unavailable"` with the reason `no model provider file selected: ...`.
+
+Relative paths resolve against the current working directory. The file is parsed only by the
+library (`HarnessConfig.from_env(provider_file=...)`): the API key comes from the environment
+variable named by `api_key_env` (process environment first, then `.env`). Any `ConfigError`
+(malformed JSON, duplicate key, literal `api_key`, missing key variable, or a nonempty legacy
+`LLM_BASE_URL`/`LLM_MODEL`/... model variable) reports `live_status="unavailable"` with that
+reason. Nothing else is consulted: no `spark-vllm-27b.json`, no `.env` model values.
+
+**Live-smoke caps** (`LIVE_SMOKE_CAPS`, applied with `dataclasses.replace` over the parsed file):
+`timeout_s=min(file, 45)`, `max_tokens=min(file, 2048)`, `reasoning_effort="none"`,
+`max_retries=0`. `base_url`, `model`, `temperature` and the key are taken from the file. The
+result's `provider.file_config` shows the file values and `provider.effective_config` the capped
+values (plus `planner_response_format="json_object"`, `worker_response_format="none"`).
 
 `live_status="ok"` requires `planner_completed=True` (`status="completed"`,
 `stop_reason="planner_completed"`), `round2_feedback_with_prior_summaries=True`,
@@ -51,6 +70,9 @@ content of every evidence-ZIP member.
 uv run pytest -v tests/test_backend_e2e.py
 uv run ruff check examples/run_backend.py tests/test_backend_e2e.py
 ```
+
+The tests isolate provider selection from the real `.env` (`load_dotenv` is stubbed and
+`LLM_PROVIDER_FILE` / legacy `LLM_*` model variables are removed).
 
 ---
 
@@ -99,7 +121,11 @@ SyntheticBackendServer (127.0.0.1:0, /, /api/items?id=1, /api/legacy?id=1)
 
 ---
 
-## 3. Observed Verification Results
+## 3. Observed Verification Results (historical)
+
+> Everything in this section is a dated record of earlier runs. It predates JSON-only provider
+> selection: the runs auto-selected `examples/providers/spark-vllm-27b.json` through implicit
+> discovery, which no longer exists. Current behavior is described in section 1.
 
 ### Offline CLI (`uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo`)
 
@@ -126,7 +152,7 @@ SyntheticBackendServer (127.0.0.1:0, /, /api/items?id=1, /api/legacy?id=1)
 ### Live Provider Probe & Runs (Loopback Target Only)
 
 Safe metadata probe summary (zero secret values printed or stored):
-- Selected reachable provider: `source="examples/providers/spark-vllm-27b.json"`, `base_url="http://192.168.23.210:11434/v1"`, `model="orcarouter/Qwen3.8-27B-Uncensored-FP8"`, `api_key_env="VLLM_API_KEY"` (`api_key_present=True`, `/models` HTTP `200`).
+- Selected reachable provider (historical, implicit discovery since removed): `source="examples/providers/spark-vllm-27b.json"`, `base_url="http://192.168.23.210:11434/v1"`, `model="orcarouter/Qwen3.8-27B-Uncensored-FP8"`, `api_key_env="VLLM_API_KEY"` (`api_key_present=True`, `/models` HTTP `200`).
 - **Provider file vs. effective runtime config differences** (`examples/providers/spark-vllm-27b.json` left unmodified):
   - File defaults: `timeout_s=600.0`, `temperature=0.0`, `max_tokens=8192`, `reasoning_effort="medium"`, `max_retries=1`.
   - Effective `--live` runtime config (`inspect_live_provider` + `run_live_smoke`): `timeout_s=45.0`, `temperature=0.0`, `max_tokens=2048`, `reasoning_effort="none"`, `max_retries=0`, `planner_response_format="json_object"`, `worker_response_format="none"`.

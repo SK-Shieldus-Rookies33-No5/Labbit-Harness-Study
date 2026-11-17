@@ -178,6 +178,19 @@ def test_plan_schema_and_cli_validation(tmp_path):
 def test_cli_runs_plan_and_prints_report_paths(tmp_path, monkeypatch, capsys):
     h = harness(tmp_path, script())
     monkeypatch.setattr("base_harness.cli.Harness", lambda config: h)
+    provider = tmp_path / "provider.json"
+    provider.write_text(
+        json.dumps(
+            {
+                "schema_version": "provider-1",
+                "base_url": "https://provider.example.invalid/v1",
+                "model": "m",
+                "api_key_env": "SCAN_TEST_KEY",
+            }
+        )
+    )
+    monkeypatch.setenv("LLM_PROVIDER_FILE", str(provider))
+    monkeypatch.setenv("SCAN_TEST_KEY", "k-test")
     path = tmp_path / "plan.json"
     path.write_text(
         json.dumps(

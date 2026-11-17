@@ -1,4 +1,5 @@
-"""Offline iterative exploration + RunManager UI usage demo (--live uses env provider)."""
+"""Offline iterative exploration + RunManager UI usage demo (--live uses a provider-1 JSON
+from --provider-file or LLM_PROVIDER_FILE; the flag wins; offline never reads it)."""
 
 from __future__ import annotations
 
@@ -194,18 +195,22 @@ def _mock_transport(request: httpx.Request) -> httpx.Response:
     return httpx.Response(404, json={"error": "not found"})
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--provider-file",
+        help="provider-1 JSON for --live (wins over LLM_PROVIDER_FILE)",
+    )
     parser.add_argument(
         "--objective",
         default="Discover endpoints on http://127.0.0.1:18080/ and check security headers",
     )
     parser.add_argument("--out-dir", type=Path, default=Path("runs/iterative-example"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.live:
-        harness = Harness(HarnessConfig.from_env())
+        harness = Harness(HarnessConfig.from_env(provider_file=args.provider_file))
         spec = ObjectiveSpec(
             objective=args.objective,
             constraints=RunConstraints(max_rounds=4, max_concurrency=2),
@@ -263,8 +268,7 @@ def main() -> int:
             f"events={total_events}"
         )
         print(
-            f"runs_listed={len(manager.list_runs())} "
-            f"report_json={artifacts['reports'].get('json')}"
+            f"runs_listed={len(manager.list_runs())} report_json={artifacts['reports'].get('json')}"
         )
         return objective_exit_code(result.objective_outcome)
     finally:

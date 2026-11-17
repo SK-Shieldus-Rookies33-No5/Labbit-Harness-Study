@@ -55,7 +55,8 @@ Run the offline example without credentials or network:
 uv run python examples/run_planner.py --out-dir /tmp/harness-planner-demo
 ```
 
-For a real model, configure the existing provider and policy environment variables as
+For a real model, select a provider-1 JSON file (`LLM_PROVIDER_FILE` or `--provider-file`; model
+settings live only in that JSON) and set the policy environment variables as
 for the normal harness, then run:
 
 ```sh
@@ -73,7 +74,10 @@ from base_harness.app import Harness, PlanOutput
 from base_harness.config import HarnessConfig
 from base_harness.planner import PlannerLimits
 
-harness = Harness(HarnessConfig.from_env(), tools=my_tool_specs)
+harness = Harness(
+    HarnessConfig.from_env(provider_file="providers/basalt.example.json"),
+    tools=my_tool_specs,
+)
 limits = PlannerLimits(max_tasks=3, max_total_steps=18, max_total_tool_calls=30)
 plan = harness.plan("Inspect the authorized API", limits=limits)
 # Inspect or save dataclasses.asdict(plan) here if desired.
@@ -286,7 +290,7 @@ from base_harness.app import Harness
 from base_harness.config import HarnessConfig
 from base_harness.types import ObjectiveSpec, RunConstraints, ScopeSpec
 
-harness = Harness(HarnessConfig.from_env())
+harness = Harness(HarnessConfig.from_env(provider_file="providers/basalt.example.json"))
 spec = ObjectiveSpec(
     objective="Discover endpoints and check security headers",
     scope=ScopeSpec(allowed_hosts=("127.0.0.1:8080",)),

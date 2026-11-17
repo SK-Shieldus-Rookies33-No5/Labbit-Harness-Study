@@ -5,11 +5,13 @@ day2 실험은 사례 JSON을 프롬프트에 직접 넣고 JSON 답을 받았�
 기록한다. 정답 라벨 디렉터리는 허용 경로에 넣지 않으므로 모델이 읽을 수 없다.
 
 실행:  uv run python examples/run_day2_dataset.py <day2 과제 디렉터리> <출력 디렉터리> [반복 횟수]
+          --provider-file PATH
+모델 설정은 --provider-file(우선) 또는 LLM_PROVIDER_FILE이 가리키는 provider-1 JSON에서만 읽는다.
 이미 끝난 (사례, 반복)은 건너뛰므로 중단 후 같은 명령으로 재개할 수 있다.
 """
 
+import argparse
 import json
-import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -63,15 +65,24 @@ def sqli_finding_tool():
     )
 
 
-def main() -> None:
-    day2, out_dir = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-    repeats = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("day2", type=Path, help="day2 과제 디렉터리")
+    parser.add_argument("out_dir", type=Path, help="출력 디렉터리")
+    parser.add_argument("repeats", type=int, nargs="?", default=3, help="반복 횟수 (기본 3)")
+    parser.add_argument("--provider-file", help="provider-1 JSON (LLM_PROVIDER_FILE보다 우선)")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    day2, out_dir, repeats = args.day2.resolve(), args.out_dir.resolve(), args.repeats
     inputs = day2 / "data" / "inputs"
     labels = {
         item["case_id"]: item
         for item in json.loads((day2 / "evaluator" / "labels.json").read_text(encoding="utf-8"))
     }
-    base = HarnessConfig.from_env()
+    base = HarnessConfig.from_env(provider_file=args.provider_file)
     config = replace(base, policy=PolicyConfig(allowed_hosts=(), allowed_paths=(str(inputs),)))
     harness = Harness(
         config,

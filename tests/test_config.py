@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 from pathlib import Path
 from unittest.mock import patch
@@ -6,7 +7,12 @@ from unittest.mock import patch
 import pytest
 
 from base_harness.cli import main
-from base_harness.config import HarnessConfig
+from base_harness.config import (
+    LEGACY_MODEL_ENV,
+    HarnessConfig,
+    load_model_config,
+    resolve_provider_file,
+)
 from base_harness.errors import ConfigError
 
 PROVIDER = {
@@ -17,30 +23,40 @@ PROVIDER = {
 }
 
 
-def test_defaults_when_env_empty():
-    config = HarnessConfig.from_env({})
+def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    """HARNESS_*만 검증하는 테스트용: provider-1 파일과 키를 갖춘 격리 env."""
+    return {
+        "LLM_PROVIDER_FILE": str(_provider_file(tmp_path)),
+        "PROVIDER_API_KEY": secrets.token_urlsafe(),
+        **extra,
+    }
+
+
+def test_defaults_when_env_empty(tmp_path):
+    config = HarnessConfig.from_env(_env(tmp_path))
     assert config.loop.max_steps == 12
     assert config.policy.allowed_hosts == ("127.0.0.1", "localhost")
     assert config.policy.approvals == ()
 
 
-def test_env_overrides():
+def test_env_overrides(tmp_path):
     config = HarnessConfig.from_env(
-        {
-            "LLM_MODEL": "m",
-            "HARNESS_MAX_STEPS": "3",
-            "HARNESS_STOP_AFTER_FINDINGS": "1",
-            "HARNESS_ALLOWED_HOSTS": "a.test, b.test:8080 ,",
-        }
+        _env(
+            tmp_path,
+            HARNESS_MAX_STEPS="3",
+            HARNESS_STOP_AFTER_FINDINGS="1",
+            HARNESS_ALLOWED_HOSTS="a.test, b.test:8080 ,",
+        )
     )
-    assert config.model.model == "m"
+    assert config.model.model == "open-model"
     assert config.loop.max_steps == 3
     assert config.loop.stop_after_findings == 1
     assert config.policy.allowed_hosts == ("a.test", "b.test:8080")
 
 
-def test_empty_allowlist_is_explicit():
-    assert HarnessConfig.from_env({"HARNESS_ALLOWED_HOSTS": ""}).policy.allowed_hosts == ()
+def test_empty_allowlist_is_explicit(tmp_path):
+    config = HarnessConfig.from_env(_env(tmp_path, HARNESS_ALLOWED_HOSTS=""))
+    assert config.policy.allowed_hosts == ()
 
 
 def _provider_file(tmp_path: Path, payload: object = PROVIDER) -> Path:
@@ -49,7 +65,7 @@ def _provider_file(tmp_path: Path, payload: object = PROVIDER) -> Path:
     return path
 
 
-def test_provider_file_loads_key_from_named_environment_and_wins_precedence(tmp_path):
+def test_provider_file_loads_key_from_named_environment(tmp_path):
     runtime_key = secrets.token_urlsafe()
     path = _provider_file(
         tmp_path,
@@ -65,9 +81,6 @@ def test_provider_file_loads_key_from_named_environment_and_wins_precedence(tmp_
         {
             "LLM_PROVIDER_FILE": str(path),
             "PROVIDER_API_KEY": runtime_key,
-            "LLM_BASE_URL": "https://ignored.example.invalid/v1",
-            "LLM_MODEL": "ignored",
-            "LLM_REASONING_EFFORT": "ignored",
         }
     )
 
@@ -139,14 +152,12 @@ def test_provider_requires_named_environment_value(tmp_path):
         HarnessConfig.from_env({"LLM_PROVIDER_FILE": str(path)})
 
 
-def test_example_provider_files_are_secret_free_and_spark_omits_reasoning_effort():
-    examples = Path(__file__).resolve().parent.parent / "examples" / "providers"
-    basalt = json.loads((examples / "basalt.example.json").read_text(encoding="utf-8"))
-    spark = json.loads((examples / "spark-qwen3.8-27b.example.json").read_text(encoding="utf-8"))
-    assert "api_key" not in basalt and "api_key" not in spark
-    assert basalt["api_key_env"] == "BASALT_API_KEY"
-    assert spark["api_key_env"] == "SPARK_API_KEY"
-    assert "reasoning_effort" not in spark
+def test_example_provider_files_are_secret_free():
+    providers = Path(__file__).resolve().parent.parent / "providers"
+    for path in sorted(providers.glob("*.example.json")):
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert "api_key" not in document, path.name
+        assert document["schema_version"] == "provider-1", path.name
 
 
 def test_provider_preflight_is_network_free_and_never_prints_key(tmp_path, monkeypatch, capsys):
@@ -163,6 +174,8 @@ def test_provider_preflight_is_network_free_and_never_prints_key(tmp_path, monke
     result = json.loads(raw)
     assert result["network_contacted"] is False
     assert result["provider"]["source"] == "provider_json"
+    assert result["provider"]["selected_by"] == "LLM_PROVIDER_FILE"
+    assert result["provider"]["provider_file"] == str(path)
     assert result["compatibility"]["tool_calling"]["provider_verified"] is False
     assert result["compatibility"]["json_output"]["native_response_format"] == "not_requested"
     assert result["compatibility"]["reasoning"]["accepted_response_fields"] == [
@@ -173,7 +186,7 @@ def test_provider_preflight_is_network_free_and_never_prints_key(tmp_path, monke
 
 
 @pytest.mark.parametrize(
-    "env",
+    "extra",
     [
         {"HARNESS_MAX_STEPS": "0"},
         {"HARNESS_MAX_STEPS": "x"},
@@ -182,15 +195,15 @@ def test_provider_preflight_is_network_free_and_never_prints_key(tmp_path, monke
         {"HARNESS_STOP_AFTER_FINDINGS": "-1"},
     ],
 )
-def test_invalid_values_fail_loud(env):
+def test_invalid_values_fail_loud(tmp_path, extra):
     with pytest.raises(ConfigError):
-        HarnessConfig.from_env(env)
+        HarnessConfig.from_env(_env(tmp_path, **extra))
 
 
 def _approvals_file(tmp_path, payload):
     path = tmp_path / "approvals.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
-    return {"HARNESS_APPROVALS_FILE": str(path)}
+    return _env(tmp_path, HARNESS_APPROVALS_FILE=str(path))
 
 
 def test_approvals_file_is_loaded(tmp_path):
@@ -222,3 +235,146 @@ BASE = {"approval_ref": "A", "tool": "t", "method": "POST", "url": "u"}
 def test_malformed_approvals_fail_loud(tmp_path, payload):
     with pytest.raises(ConfigError):
         HarnessConfig.from_env(_approvals_file(tmp_path, payload))
+
+
+def test_from_env_without_provider_selection_fails(tmp_path):
+    with pytest.raises(ConfigError, match="no model provider file selected"):
+        HarnessConfig.from_env({})
+    with pytest.raises(ConfigError, match="no model provider file selected"):
+        HarnessConfig.from_env({"LLM_PROVIDER_FILE": "  "})
+
+
+def test_explicit_provider_file_wins_over_env_selector(tmp_path):
+    explicit = _provider_file(tmp_path, {**PROVIDER, "model": "explicit-model"})
+    config = HarnessConfig.from_env(
+        {
+            "LLM_PROVIDER_FILE": str(tmp_path / "missing.json"),
+            "PROVIDER_API_KEY": secrets.token_urlsafe(),
+        },
+        provider_file=explicit,
+    )
+    assert config.model.model == "explicit-model"
+    assert resolve_provider_file({"LLM_PROVIDER_FILE": "a.json"}, "b.json") == Path("b.json")
+    assert resolve_provider_file({"LLM_PROVIDER_FILE": " a.json "}, "") == Path("a.json")
+
+
+def test_relative_provider_path_resolves_against_cwd(tmp_path, monkeypatch):
+    _provider_file(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    key = secrets.token_urlsafe()
+    for config in (
+        HarnessConfig.from_env({"LLM_PROVIDER_FILE": "provider.json", "PROVIDER_API_KEY": key}),
+        HarnessConfig.from_env({"PROVIDER_API_KEY": key}, provider_file="provider.json"),
+    ):
+        assert config.model.model == "open-model"
+        assert config.model.provider_file == "provider.json"
+
+
+def test_missing_and_invalid_json_errors_are_clear(tmp_path):
+    env = {"PROVIDER_API_KEY": secrets.token_urlsafe()}
+    missing = tmp_path / "nope.json"
+    with pytest.raises(ConfigError, match=r"provider file .*nope\.json.* not found"):
+        load_model_config(missing, env)
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"provider file .*bad\.json.* not valid strict JSON"):
+        load_model_config(bad, env)
+    with pytest.raises(ConfigError, match="cannot be read"):
+        load_model_config(tmp_path, env)  # 디렉터리
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_numbers_rejected(tmp_path, literal):
+    path = tmp_path / "provider.json"
+    path.write_text(json.dumps(PROVIDER)[:-1] + f', "temperature": {literal}}}', encoding="utf-8")
+    with pytest.raises(ConfigError, match="non-finite"):
+        load_model_config(path, {"PROVIDER_API_KEY": secrets.token_urlsafe()})
+
+
+def test_literal_api_key_field_rejected_without_leaking_it(tmp_path):
+    literal = secrets.token_urlsafe()
+    path = _provider_file(tmp_path, {**PROVIDER, "api_key": literal})
+    with pytest.raises(ConfigError, match="api_key.*forbidden") as info:
+        load_model_config(path, {"PROVIDER_API_KEY": secrets.token_urlsafe()})
+    assert literal not in str(info.value)
+
+
+@pytest.mark.parametrize("name", LEGACY_MODEL_ENV)
+def test_nonempty_legacy_model_env_is_rejected_and_never_overrides(tmp_path, name):
+    env = _env(tmp_path, **{name: "https://ignored.example.invalid/v1"})
+    with pytest.raises(ConfigError, match=name) as info:
+        HarnessConfig.from_env(env)
+    assert "provider-1 JSON" in str(info.value)
+
+
+def test_legacy_error_lists_all_names_and_empty_values_are_ignored(tmp_path):
+    env = _env(tmp_path, LLM_MODEL="x", LLM_BASE_URL="http://x/v1", LLM_TIMEOUT="")
+    with pytest.raises(ConfigError) as info:
+        HarnessConfig.from_env(env)
+    assert "LLM_MODEL" in str(info.value) and "LLM_BASE_URL" in str(info.value)
+    assert "LLM_TIMEOUT" not in str(info.value)
+
+    empty = _env(tmp_path, **{name: "" for name in LEGACY_MODEL_ENV})
+    config = HarnessConfig.from_env(empty)
+    assert config.model.model == "open-model"
+    assert config.model.base_url == PROVIDER["base_url"]
+
+
+def test_llm_api_key_is_an_ordinary_secret_usable_via_api_key_env(tmp_path):
+    key = secrets.token_urlsafe()
+    path = _provider_file(tmp_path, {**PROVIDER, "api_key_env": "LLM_API_KEY"})
+    config = HarnessConfig.from_env({"LLM_PROVIDER_FILE": str(path), "LLM_API_KEY": key})
+    assert config.model.api_key == key
+    assert config.model.api_key_env == "LLM_API_KEY"
+
+
+def test_explicit_env_mapping_is_isolated_from_os_environ_and_dotenv(tmp_path, monkeypatch):
+    path = _provider_file(tmp_path)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("PROVIDER_API_KEY=dotenv-key\nLLM_MODEL=from-dotenv\n", encoding="utf-8")
+    monkeypatch.setenv("PROVIDER_API_KEY", "process-key")
+    monkeypatch.setenv("LLM_MODEL", "from-process")
+    monkeypatch.setenv("HARNESS_MAX_STEPS", "99")
+    mapping_key = secrets.token_urlsafe()
+    config = HarnessConfig.from_env(
+        {"LLM_PROVIDER_FILE": str(path), "PROVIDER_API_KEY": mapping_key},
+        dotenv_path=dotenv,
+    )
+    assert config.model.api_key == mapping_key
+    assert config.loop.max_steps == 12
+    # .env는 읽히지 않았으므로 os.environ도 오염되지 않는다
+    assert os.environ["PROVIDER_API_KEY"] == "process-key"
+
+
+def test_process_env_beats_dotenv_when_env_is_none(tmp_path, monkeypatch):
+    path = _provider_file(tmp_path)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        f"LLM_PROVIDER_FILE={path}\nPROVIDER_API_KEY=dotenv-key\nHARNESS_MAX_STEPS=7\n",
+        encoding="utf-8",
+    )
+    # load_dotenv가 os.environ에 쓰는 이름은 먼저 monkeypatch에 등록해 테스트 뒤 원복한다.
+    for name in ("LLM_PROVIDER_FILE", "HARNESS_MAX_STEPS", *LEGACY_MODEL_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("PROVIDER_API_KEY", "process-key")
+    config = HarnessConfig.from_env(dotenv_path=dotenv)
+    assert config.model.api_key == "process-key"
+    assert config.loop.max_steps == 7  # process에 없으면 .env 값을 쓴다
+    assert config.model.provider_file == str(path)
+
+
+def test_harness_settings_still_read_from_env(tmp_path):
+    config = HarnessConfig.from_env(
+        _env(
+            tmp_path,
+            HARNESS_MAX_TOOL_CALLS="5",
+            HARNESS_TOOL_TIMEOUT="2.5",
+            HARNESS_LOG_DIR="logs-x",
+            HARNESS_ALLOWED_PATHS="/a, /b",
+        )
+    )
+    assert config.loop.max_tool_calls == 5
+    assert config.tools.timeout_s == 2.5
+    assert config.log_dir == Path("logs-x")
+    assert config.policy.allowed_paths == ("/a", "/b")

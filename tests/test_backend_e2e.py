@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from base_harness.app import Harness
-from base_harness.config import HarnessConfig, ModelConfig, PolicyConfig
+from base_harness.config import LEGACY_MODEL_ENV, HarnessConfig, ModelConfig, PolicyConfig
 from base_harness.model import OpenAICompatClient
 from base_harness.report.exporter import DefaultRunExporter
 from base_harness.server import LocalRunServer, ServerConfig
@@ -31,6 +31,14 @@ from base_harness.types import (
     ScopeSpec,
     ToolCall,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_model_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never read a real .env or inherit provider selection / legacy model variables."""
+    monkeypatch.setattr("base_harness.config.load_dotenv", lambda *a, **k: False)
+    for name in ("LLM_PROVIDER_FILE", *LEGACY_MODEL_ENV):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _load_backend_module() -> Any:
@@ -129,11 +137,12 @@ def test_revalidation_error_inconclusive_cross_run_isolation_and_cancel(tmp_path
         )
 
         try:
-            with LocalRunServer(
-                manager, ServerConfig(host="127.0.0.1", port=0), exporter=exporter
-            ) as server, httpx.Client(
-                base_url=server.url, trust_env=False, timeout=15.0
-            ) as client:
+            with (
+                LocalRunServer(
+                    manager, ServerConfig(host="127.0.0.1", port=0), exporter=exporter
+                ) as server,
+                httpx.Client(base_url=server.url, trust_env=False, timeout=15.0) as client,
+            ):
                 for run_id in ("iso_run_a", "iso_run_b"):
                     resp = client.post(
                         "/runs",
@@ -218,11 +227,14 @@ def test_revalidation_error_inconclusive_cross_run_isolation_and_cancel(tmp_path
                     use_http_proxy=True,
                 )
                 try:
-                    with LocalRunServer(
-                        cancel_mgr, ServerConfig(host="127.0.0.1", port=0), exporter=exporter
-                    ) as cancel_srv, httpx.Client(
-                        base_url=cancel_srv.url, trust_env=False, timeout=10.0
-                    ) as cancel_client:
+                    with (
+                        LocalRunServer(
+                            cancel_mgr, ServerConfig(host="127.0.0.1", port=0), exporter=exporter
+                        ) as cancel_srv,
+                        httpx.Client(
+                            base_url=cancel_srv.url, trust_env=False, timeout=10.0
+                        ) as cancel_client,
+                    ):
                         c_start = cancel_client.post(
                             "/runs",
                             json={
@@ -285,6 +297,7 @@ def test_provider_inspection_masks_secrets_and_blocks_external_tool_targets(
 
     # Even with a remote inference URL, tool scope remains strictly restricted to loopback
     with mod.SyntheticBackendServer() as fixture:
+
         class _ExternalAttemptModel:
             def complete(
                 self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -320,9 +333,7 @@ def test_provider_inspection_masks_secrets_and_blocks_external_tool_targets(
                     return ModelResponse(
                         Message(
                             "assistant",
-                            json.dumps(
-                                {"action": "complete", "summary": "Done", "intents": []}
-                            ),
+                            json.dumps({"action": "complete", "summary": "Done", "intents": []}),
                         ),
                         FinishReason.STOP,
                     )
@@ -416,6 +427,181 @@ def test_inspect_live_provider_applies_bounded_overrides_for_provider_file(
         "max_retries": 0,
     }
     assert secret_val not in json.dumps(probe.to_safe_dict())
+
+
+def _provider_doc(**overrides: Any) -> str:
+    doc: dict[str, Any] = {
+        "schema_version": "provider-1",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "file-model",
+        "api_key_env": "SEL_TEST_API_KEY",
+        "timeout_s": 600,
+        "temperature": 0,
+        "max_tokens": 8192,
+        "reasoning_effort": "medium",
+        "max_retries": 2,
+    }
+    doc.update(overrides)
+    return json.dumps(doc)
+
+
+def _no_network(monkeypatch: pytest.MonkeyPatch, mod: Any) -> list[str]:
+    calls: list[str] = []
+
+    def _fail(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        calls.append("probe")
+        raise AssertionError("network probe must not run")
+
+    monkeypatch.setattr(mod, "_probe_openai_endpoint", _fail)
+    return calls
+
+
+def test_explicit_provider_file_wins_over_env_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_backend_module()
+    calls = _no_network(monkeypatch, mod)
+    secret = "sk-selection-secret-value"
+    monkeypatch.setenv("SEL_TEST_API_KEY", secret)
+    explicit = tmp_path / "explicit.json"
+    explicit.write_text(_provider_doc(model="explicit-model"), encoding="utf-8")
+    other = tmp_path / "other.json"
+    other.write_text(_provider_doc(model="env-model"), encoding="utf-8")
+    monkeypatch.setenv("LLM_PROVIDER_FILE", str(other))
+
+    probe, cfg = mod.inspect_live_provider(provider_file=explicit, probe=False)
+    assert probe.available is True and cfg is not None
+    assert cfg.model == "explicit-model"
+    assert probe.model == "explicit-model"
+    assert probe.source == str(explicit)
+    assert secret not in json.dumps(probe.to_safe_dict())
+
+    # Without the argument, the environment selector is used.
+    probe2, cfg2 = mod.inspect_live_provider(probe=False)
+    assert cfg2 is not None and cfg2.model == "env-model"
+    assert calls == []
+
+
+def test_no_selection_is_unavailable_and_consults_no_other_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_backend_module()
+    calls = _no_network(monkeypatch, mod)
+    monkeypatch.setenv("SEL_TEST_API_KEY", "sk-decoy-key-value")
+    # Decoys that the old implicit discovery would have picked up.
+    for rel in ("providers/spark-vllm-27b.json", "examples/providers/spark-vllm-27b.json"):
+        decoy = tmp_path / rel
+        decoy.parent.mkdir(parents=True, exist_ok=True)
+        decoy.write_text(_provider_doc(model="decoy-model"), encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "LLM_BASE_URL=http://decoy.invalid/v1\nLLM_API_KEY=decoy-key\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    probe, cfg = mod.inspect_live_provider(probe=True)
+    assert cfg is None
+    assert probe.available is False
+    assert "no model provider file selected" in probe.reason
+    assert "decoy" not in json.dumps(probe.to_safe_dict())
+    assert calls == []
+
+    summary = mod.run_live_smoke(tmp_path / "out")
+    assert summary["live_status"] == "unavailable"
+    assert "no model provider file selected" in summary["provider"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("{not json", "not valid strict JSON"),
+        (
+            '{"schema_version": "provider-1", "schema_version": "provider-1"}',
+            "duplicate field",
+        ),
+        (
+            '{"schema_version":"provider-1","base_url":"http://127.0.0.1:1/v1","model":"m",'
+            '"api_key_env":"SEL_TEST_API_KEY","api_key":"sk-literal-in-file-value"}',
+            "'api_key' is forbidden",
+        ),
+    ],
+)
+def test_invalid_provider_file_is_unavailable_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str, expected: str
+) -> None:
+    mod = _load_backend_module()
+    calls = _no_network(monkeypatch, mod)
+    monkeypatch.setenv("SEL_TEST_API_KEY", "sk-env-key-value")
+    good = tmp_path / "good.json"
+    good.write_text(_provider_doc(), encoding="utf-8")
+    monkeypatch.setenv("LLM_PROVIDER_FILE", str(good))  # must not be used as a fallback
+    bad = tmp_path / "bad.json"
+    bad.write_text(content, encoding="utf-8")
+
+    probe, cfg = mod.inspect_live_provider(provider_file=bad, probe=True)
+    assert cfg is None
+    assert probe.available is False
+    assert expected in probe.reason
+    assert "sk-literal-in-file-value" not in json.dumps(probe.to_safe_dict())
+    assert calls == []
+
+
+def test_legacy_model_env_makes_provider_unavailable_and_never_changes_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_backend_module()
+    calls = _no_network(monkeypatch, mod)
+    monkeypatch.setenv("SEL_TEST_API_KEY", "sk-env-key-value")
+    provider = tmp_path / "provider.json"
+    provider.write_text(_provider_doc(model="json-model"), encoding="utf-8")
+    monkeypatch.setenv("LLM_MODEL", "legacy-override-model")
+
+    probe, cfg = mod.inspect_live_provider(provider_file=provider, probe=True)
+    assert cfg is None
+    assert probe.available is False
+    assert "LLM_MODEL" in probe.reason
+    assert "legacy-override-model" not in json.dumps(probe.to_safe_dict())
+    assert calls == []
+
+    monkeypatch.setenv("LLM_MODEL", "")  # empty values are ignored
+    probe2, cfg2 = mod.inspect_live_provider(provider_file=provider, probe=False)
+    assert cfg2 is not None and cfg2.model == "json-model"
+
+
+def test_caps_are_applied_reported_and_probe_false_stays_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_backend_module()
+    calls = _no_network(monkeypatch, mod)
+    secret = "sk-caps-secret-value"
+    monkeypatch.setenv("SEL_TEST_API_KEY", secret)
+    provider = tmp_path / "provider.json"
+    provider.write_text(_provider_doc(), encoding="utf-8")
+
+    probe, cfg = mod.inspect_live_provider(provider_file=provider, probe=False)
+    assert probe.available is True and cfg is not None
+    assert (cfg.timeout_s, cfg.max_tokens, cfg.reasoning_effort, cfg.max_retries) == (
+        45.0,
+        2048,
+        "none",
+        0,
+    )
+    assert cfg.model == "file-model" and cfg.base_url == "http://127.0.0.1:11434/v1"
+    assert probe.file_config == {
+        "timeout_s": 600.0,
+        "temperature": 0.0,
+        "max_tokens": 8192,
+        "reasoning_effort": "medium",
+        "max_retries": 2,
+    }
+    assert probe.effective_config["timeout_s"] == 45.0
+    assert probe.reason == "probe skipped"
+    assert secret not in json.dumps(probe.to_safe_dict())
+    assert calls == []
+
+    # Values already below the caps are kept.
+    provider.write_text(_provider_doc(timeout_s=10, max_tokens=512), encoding="utf-8")
+    _, small = mod.inspect_live_provider(provider_file=provider, probe=False)
+    assert small is not None and small.timeout_s == 10.0 and small.max_tokens == 512
 
 
 def test_metadata_capturing_wrapper_sanitizes_completion_and_excludes_raw_text() -> None:
@@ -591,9 +777,7 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                 return ModelResponse(
                     Message(
                         "assistant",
-                        tool_calls=(
-                            ToolCall(f"c_{self._seq}", "http_request", {"url": url}),
-                        ),
+                        tool_calls=(ToolCall(f"c_{self._seq}", "http_request", {"url": url}),),
                     ),
                     FinishReason.TOOL_CALLS,
                 )
@@ -621,9 +805,7 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                     return ModelResponse(
                         Message(
                             "assistant",
-                            json.dumps(
-                                {"action": "complete", "summary": "done", "intents": []}
-                            ),
+                            json.dumps({"action": "complete", "summary": "done", "intents": []}),
                         ),
                         FinishReason.STOP,
                     )
@@ -796,9 +978,7 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
                     }
                 else:
                     decision = {"action": "complete", "summary": "Completed", "intents": []}
-                return ModelResponse(
-                    Message("assistant", json.dumps(decision)), FinishReason.STOP
-                )
+                return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
 
             url = messages[0].content.split("Assigned target: ")[1].splitlines()[0].strip()
             tool_msgs = [m for m in messages if m.role == "tool"]

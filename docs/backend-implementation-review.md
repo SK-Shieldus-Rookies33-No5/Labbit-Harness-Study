@@ -159,7 +159,7 @@ Registered and resolved in [iterative-engine-report.md](iterative-engine-report.
 ```sh
 uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo
 uv run python examples/run_backend.py --live \
-  --provider-file examples/providers/spark-vllm-27b.json \
+  --provider-file providers/spark-vllm-27b.json \
   --out-dir /tmp/harness-backend-live
 ```
 

@@ -1,22 +1,26 @@
 """Audited curl model transport; secrets never enter argv or dataset files."""
 
 import json
+import os
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import openai
+from dotenv import dotenv_values
 
 from base_harness.config import ModelConfig
 from base_harness.model import OpenAICompatClient
 
 
 class CurlTransport(httpx.BaseTransport):
-    def __init__(self, archive: Path):
+    def __init__(self, archive: Path, max_time_s: float = 600.0):
         self.archive = archive
+        self.max_time_s = max_time_s
         archive.mkdir(parents=True, exist_ok=True)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -47,7 +51,7 @@ class CurlTransport(httpx.BaseTransport):
                 "--connect-timeout",
                 "15",
                 "--max-time",
-                "600",
+                str(self.max_time_s),
                 "--request",
                 request.method,
                 "--header",
@@ -98,6 +102,18 @@ def curl_model(config: ModelConfig, archive: Path) -> OpenAICompatClient:
         base_url=config.base_url,
         timeout=config.timeout_s,
         max_retries=0,
-        http_client=httpx.Client(transport=CurlTransport(archive)),
+        http_client=httpx.Client(transport=CurlTransport(archive, config.timeout_s)),
     )
     return OpenAICompatClient(config, client=client)
+
+
+def isolated_env(key_file: Path, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Key-file examples: only BASALT_API_KEY plus the LLM_PROVIDER_FILE selector, nothing else."""
+    secret = dotenv_values(key_file).get("BASALT_API_KEY")
+    if not secret:
+        raise ValueError("key file has no BASALT_API_KEY")
+    env = {"BASALT_API_KEY": secret}
+    selected = (os.environ if environ is None else environ).get("LLM_PROVIDER_FILE")
+    if selected:
+        env["LLM_PROVIDER_FILE"] = selected
+    return env

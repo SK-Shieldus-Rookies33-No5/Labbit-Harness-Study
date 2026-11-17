@@ -1,8 +1,8 @@
 """하네스 설정.
 
-모델 설정은 strict provider JSON과 환경 변수(`.env` 지원)를 결합한다. 기본값은
-이 파일에만 둔다. 다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정
-객체를 주입받는다.
+모델 설정은 strict provider-1 JSON에서만 읽는다. 환경 변수(`.env` 지원)는 비밀값,
+HARNESS_* 설정, `LLM_PROVIDER_FILE` 선택자만 제공한다. 기본값은 이 파일에만 둔다.
+다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정 객체를 주입받는다.
 """
 
 from __future__ import annotations
@@ -95,22 +95,30 @@ class HarnessConfig:
 
     @classmethod
     def from_env(
-        cls, env: Mapping[str, str] | None = None, *, dotenv_path: Path | None = None
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        dotenv_path: Path | None = None,
+        provider_file: str | os.PathLike[str] | None = None,
     ) -> HarnessConfig:
-        """환경 변수에서 설정을 만든다. `env`를 주면 그 매핑만 읽는다(테스트용)."""
+        """환경 변수와 provider-1 JSON에서 설정을 만든다.
+
+        `env=None`이면 `.env`를 덮어쓰지 않고 읽은 뒤(프로세스 환경이 우선) `os.environ`을
+        읽는다. `env`를 주면 그 매핑만 읽는다(`.env`와 `os.environ` 모두 무시). 모델 설정은
+        provider JSON에서만 오며, 비어 있지 않은 레거시 LLM_* 모델 변수는 오류다.
+        """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
             env = os.environ
-        d_model, d_loop, d_tools, d_policy = (
-            ModelConfig(),
-            LoopLimits(),
-            ToolLimits(),
-            PolicyConfig(),
-        )
-        provider_file = env.get("LLM_PROVIDER_FILE", "").strip()
-        model = (
-            _provider_model(env, provider_file) if provider_file else _legacy_model(env, d_model)
-        )
+        legacy = [name for name in LEGACY_MODEL_ENV if env.get(name, "").strip()]
+        if legacy:
+            raise ConfigError(
+                f"legacy model environment variables are no longer supported: {', '.join(legacy)}; "
+                "model settings are read only from the provider-1 JSON file; move them into the "
+                "JSON and remove them from the environment/.env"
+            )
+        model = load_model_config(resolve_provider_file(env, provider_file), env)
+        d_loop, d_tools, d_policy = LoopLimits(), ToolLimits(), PolicyConfig()
         return cls(
             model=model,
             loop=LoopLimits(
@@ -142,17 +150,29 @@ class HarnessConfig:
         )
 
 
-def _legacy_model(env: Mapping[str, str], default: ModelConfig) -> ModelConfig:
-    """기존 LLM_* 변수를 유지한다. provider 파일이 있으면 이 경로는 쓰지 않는다."""
-    return ModelConfig(
-        base_url=env.get("LLM_BASE_URL", default.base_url),
-        model=env.get("LLM_MODEL", default.model),
-        api_key=env.get("LLM_API_KEY", default.api_key),
-        timeout_s=_float(env, "LLM_TIMEOUT", default.timeout_s),
-        temperature=_float(env, "LLM_TEMPERATURE", default.temperature, minimum=0.0),
-        max_tokens=_int(env, "LLM_MAX_TOKENS", default.max_tokens),
-        reasoning_effort=env.get("LLM_REASONING_EFFORT", default.reasoning_effort),
-        max_retries=_int(env, "LLM_MAX_RETRIES", default.max_retries, minimum=0),
+LEGACY_MODEL_ENV: tuple[str, ...] = (
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_TIMEOUT",
+    "LLM_TEMPERATURE",
+    "LLM_MAX_TOKENS",
+    "LLM_REASONING_EFFORT",
+    "LLM_MAX_RETRIES",
+)
+
+
+def resolve_provider_file(
+    env: Mapping[str, str], provider_file: str | os.PathLike[str] | None = None
+) -> Path:
+    """인자가 우선, 없으면 env['LLM_PROVIDER_FILE']. 상대 경로는 열 때 CWD 기준이다."""
+    if provider_file is not None and os.fspath(provider_file) != "":
+        return Path(provider_file)
+    selected = env.get("LLM_PROVIDER_FILE", "").strip()
+    if selected:
+        return Path(selected)
+    raise ConfigError(
+        "no model provider file selected: pass provider_file/--provider-file "
+        "or set LLM_PROVIDER_FILE to a provider-1 JSON file"
     )
 
 
@@ -180,31 +200,37 @@ def _invalid_json_constant(value: str) -> object:
     raise _StrictJSONError(f"non-finite number {value!r} is not valid")
 
 
-def _provider_model(env: Mapping[str, str], path: str) -> ModelConfig:
-    """strict JSON provider 설정과 가리킨 환경 변수의 비밀값을 결합한다."""
+def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, str]) -> ModelConfig:
+    """유일한 strict provider-1 파서. 비밀값은 env[api_key_env]에서만 읽는다."""
+    path = str(provider_file)
+    where = f"provider file {path!r}"
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ConfigError(f"{where} not found") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ConfigError(f"{where} cannot be read: {exc}") from exc
     try:
         document = json.loads(
-            Path(path).read_text(encoding="utf-8"),
+            text,
             object_pairs_hook=_unique_object,
             parse_constant=_invalid_json_constant,
         )
-    except (OSError, UnicodeError, json.JSONDecodeError, _StrictJSONError) as exc:
-        raise ConfigError(f"LLM_PROVIDER_FILE {path!r} is not valid strict JSON: {exc}") from exc
+    except (json.JSONDecodeError, _StrictJSONError) as exc:
+        raise ConfigError(f"{where} is not valid strict JSON: {exc}") from exc
     if not isinstance(document, dict):
-        raise ConfigError("LLM_PROVIDER_FILE must contain one JSON object")
+        raise ConfigError(f"{where} must contain one JSON object")
     if "api_key" in document:
-        raise ConfigError(
-            "LLM_PROVIDER_FILE field 'api_key' is forbidden; use 'api_key_env' instead"
-        )
+        raise ConfigError(f"{where} field 'api_key' is forbidden; use 'api_key_env' instead")
     unknown = sorted(set(document) - _PROVIDER_REQUIRED - _PROVIDER_OPTIONAL)
     missing = sorted(_PROVIDER_REQUIRED - set(document))
     if missing or unknown:
-        raise ConfigError(f"LLM_PROVIDER_FILE: missing {missing}, unknown {unknown}")
+        raise ConfigError(f"{where}: missing {missing}, unknown {unknown}")
 
-    schema_version = _provider_string(document, "schema_version")
+    schema_version = _provider_string(document, where, "schema_version")
     if schema_version != "provider-1":
-        raise ConfigError("LLM_PROVIDER_FILE schema_version must be 'provider-1'")
-    base_url = _provider_string(document, "base_url")
+        raise ConfigError(f"{where} schema_version must be 'provider-1'")
+    base_url = _provider_string(document, where, "base_url")
     parsed_url = urlsplit(base_url)
     if (
         parsed_url.scheme not in {"http", "https"}
@@ -215,48 +241,53 @@ def _provider_model(env: Mapping[str, str], path: str) -> ModelConfig:
         or parsed_url.fragment
     ):
         raise ConfigError(
-            "LLM_PROVIDER_FILE base_url must be an http(s) URL without credentials, "
-            "query, or fragment"
+            f"{where} base_url must be an http(s) URL without credentials, query, or fragment"
         )
-    model = _provider_string(document, "model")
-    api_key_env = _provider_string(document, "api_key_env")
+    model = _provider_string(document, where, "model")
+    api_key_env = _provider_string(document, where, "api_key_env")
     if not _ENV_NAME.fullmatch(api_key_env):
-        raise ConfigError("LLM_PROVIDER_FILE api_key_env must be an environment variable name")
+        raise ConfigError(f"{where} api_key_env must be an environment variable name")
     api_key = env.get(api_key_env)
     if api_key is None or not api_key.strip():
         raise ConfigError(
-            f"environment variable {api_key_env!r} named by api_key_env is missing or empty"
+            f"{where}: environment variable {api_key_env!r} named by api_key_env "
+            "is missing or empty"
         )
 
     defaults = ModelConfig()
     reasoning_effort = (
-        _provider_string(document, "reasoning_effort") if "reasoning_effort" in document else ""
+        _provider_string(document, where, "reasoning_effort")
+        if "reasoning_effort" in document
+        else ""
     )
     return ModelConfig(
         base_url=base_url,
         model=model,
         api_key=api_key,
-        timeout_s=_provider_number(document, "timeout_s", defaults.timeout_s, minimum=0.0),
+        timeout_s=_provider_number(document, where, "timeout_s", defaults.timeout_s, minimum=0.0),
         temperature=_provider_number(
-            document, "temperature", defaults.temperature, minimum=0.0, inclusive=True
+            document, where, "temperature", defaults.temperature, minimum=0.0, inclusive=True
         ),
-        max_tokens=_provider_integer(document, "max_tokens", defaults.max_tokens, minimum=1),
+        max_tokens=_provider_integer(document, where, "max_tokens", defaults.max_tokens, minimum=1),
         reasoning_effort=reasoning_effort,
-        max_retries=_provider_integer(document, "max_retries", defaults.max_retries, minimum=0),
+        max_retries=_provider_integer(
+            document, where, "max_retries", defaults.max_retries, minimum=0
+        ),
         api_key_env=api_key_env,
         provider_file=path,
     )
 
 
-def _provider_string(document: Mapping[str, object], key: str) -> str:
+def _provider_string(document: Mapping[str, object], where: str, key: str) -> str:
     value = document.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be a nonempty string")
+        raise ConfigError(f"{where} {key} must be a nonempty string")
     return value
 
 
 def _provider_number(
     document: Mapping[str, object],
+    where: str,
     key: str,
     default: float,
     *,
@@ -267,21 +298,21 @@ def _provider_number(
         return default
     value = document[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be a finite number")
+        raise ConfigError(f"{where} {key} must be a finite number")
     if value < minimum or (value == minimum and not inclusive):
         operator = ">=" if inclusive else ">"
-        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be {operator} {minimum:g}")
+        raise ConfigError(f"{where} {key} must be {operator} {minimum:g}")
     return float(value)
 
 
 def _provider_integer(
-    document: Mapping[str, object], key: str, default: int, *, minimum: int
+    document: Mapping[str, object], where: str, key: str, default: int, *, minimum: int
 ) -> int:
     if key not in document:
         return default
     value = document[key]
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ConfigError(f"LLM_PROVIDER_FILE {key} must be an integer >= {minimum}")
+        raise ConfigError(f"{where} {key} must be an integer >= {minimum}")
     return value
 
 

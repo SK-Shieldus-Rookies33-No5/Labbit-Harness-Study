@@ -1,0 +1,85 @@
+import json
+import secrets
+from pathlib import Path
+
+import pytest
+
+from base_harness.cli import main
+from base_harness.config import LEGACY_MODEL_ENV
+
+PROVIDER = {
+    "schema_version": "provider-1",
+    "base_url": "https://provider.example.invalid/v1",
+    "model": "open-model",
+    "api_key_env": "PROVIDER_API_KEY",
+}
+
+
+@pytest.fixture
+def key(monkeypatch):
+    for name in ("LLM_PROVIDER_FILE", *LEGACY_MODEL_ENV):
+        monkeypatch.delenv(name, raising=False)
+    value = secrets.token_urlsafe()
+    monkeypatch.setenv("PROVIDER_API_KEY", value)
+    return value
+
+
+@pytest.fixture
+def no_client(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("model client must not be built")
+
+    monkeypatch.setattr("openai.OpenAI", boom)
+    monkeypatch.setattr("base_harness.model.openai_compat.OpenAICompatClient", boom)
+
+
+def _write(tmp_path: Path, name: str = "p.json") -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps(PROVIDER), encoding="utf-8")
+    return path
+
+
+def test_preflight_with_provider_file_flag(tmp_path, key, no_client, capsys, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER_FILE", str(tmp_path / "ignored.json"))
+    path = _write(tmp_path)
+    assert main(["--provider-file", str(path), "--provider-preflight"]) == 0
+    raw = capsys.readouterr().out
+    assert key not in raw
+    provider = json.loads(raw)["provider"]
+    assert json.loads(raw)["network_contacted"] is False
+    assert provider["source"] == "provider_json"
+    assert provider["selected_by"] == "argument"
+    assert provider["provider_file"] == str(path)
+
+
+def test_preflight_with_env_selector_and_relative_path(
+    tmp_path, key, no_client, capsys, monkeypatch
+):
+    _write(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER_FILE", "p.json")
+    assert main(["--provider-preflight"]) == 0
+    raw = capsys.readouterr().out
+    assert key not in raw
+    result = json.loads(raw)
+    assert result["network_contacted"] is False
+    assert result["provider"]["selected_by"] == "LLM_PROVIDER_FILE"
+    assert result["provider"]["provider_file"] == "p.json"
+
+
+def test_no_provider_selected_exits_2(key, capsys):
+    assert main(["--provider-preflight"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: no model provider file selected")
+    assert "--provider-file" in captured.err and "LLM_PROVIDER_FILE" in captured.err
+
+
+def test_legacy_env_exits_2_and_missing_file_exits_2(tmp_path, key, capsys, monkeypatch):
+    path = _write(tmp_path)
+    monkeypatch.setenv("LLM_MODEL", "legacy")
+    assert main(["--provider-file", str(path), "--provider-preflight"]) == 2
+    assert "LLM_MODEL" in capsys.readouterr().err
+    monkeypatch.delenv("LLM_MODEL")
+    assert main(["--provider-file", str(tmp_path / "nope.json"), "--provider-preflight"]) == 2
+    assert "not found" in capsys.readouterr().err

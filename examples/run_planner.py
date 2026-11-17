@@ -1,4 +1,5 @@
-"""Offline demo by default; --live uses HarnessConfig.from_env and registered default tools."""
+"""Offline demo by default; --live uses the provider-1 JSON from --provider-file or
+LLM_PROVIDER_FILE (flag wins) and registered default tools. Offline never reads it."""
 
 import argparse
 import json
@@ -10,16 +11,20 @@ from base_harness.model import ScriptedClient
 from base_harness.types import FinishReason, Message, ModelResponse
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--provider-file",
+        help="provider-1 JSON for --live (wins over LLM_PROVIDER_FILE)",
+    )
     parser.add_argument(
         "--objective", default="Explain the scope and evidence needed for an API audit"
     )
     parser.add_argument("--out-dir", type=Path, default=Path("runs/planner-example"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.live:
-        harness = Harness(HarnessConfig.from_env())
+        harness = Harness(HarnessConfig.from_env(provider_file=args.provider_file))
     else:
         # No credentials, network, or tool handlers needed for the default smoke test.
         tasks = [

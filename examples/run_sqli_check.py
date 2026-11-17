@@ -1,4 +1,8 @@
-"""SQLi 3단계 로컬 통합 실행. --live는 환경변수로 설정한 실제 LLM을 사용한다."""
+"""SQLi 3단계 로컬 통합 실행.
+
+--live는 --provider-file(또는 LLM_PROVIDER_FILE)의 provider-1 JSON으로 실제 LLM을 쓴다.
+기본(오프라인) 모드는 provider 파일을 읽지 않는다.
+"""
 
 import argparse
 import json
@@ -36,13 +40,19 @@ def positive_int(value: str) -> int:
     return parsed
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--provider-file",
+        help="provider-1 JSON for --live (wins over LLM_PROVIDER_FILE)",
+    )
     parser.add_argument("--out", type=Path, default=Path("runs/sqli-step3"))
     parser.add_argument("--repeats", type=positive_int, default=1)
-    args = parser.parse_args()
-    base = HarnessConfig.from_env() if args.live else HarnessConfig()
+    args = parser.parse_args(argv)
+    base = (
+        HarnessConfig.from_env(provider_file=args.provider_file) if args.live else HarnessConfig()
+    )
     observations = []
     with running_fixture() as server:
         origin = f"http://127.0.0.1:{server.server_port}"

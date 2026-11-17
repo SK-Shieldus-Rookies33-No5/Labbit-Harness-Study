@@ -1,4 +1,8 @@
-"""임시 로컬 서버에서 SQLi + 보안 헤더 점검을 통합 실행. --live는 실제 LLM 사용."""
+"""임시 로컬 서버에서 SQLi + 보안 헤더 점검을 통합 실행.
+
+--live는 실제 LLM을 쓰며 --provider-file(또는 LLM_PROVIDER_FILE)의 provider-1 JSON이 필요하다.
+기본(오프라인) 모드는 provider 파일을 읽지 않는다.
+"""
 
 import argparse
 import json
@@ -15,12 +19,20 @@ from base_harness.tools.builtin.sqli import probe_urls
 from base_harness.types import FinishReason, Message, ModelResponse, ScanRequest, ToolCall
 
 
-def main():
+def main(argv=None, *, env=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--provider-file",
+        help="provider-1 JSON for --live (wins over LLM_PROVIDER_FILE)",
+    )
     parser.add_argument("--out", type=Path, default=Path("runs/scan-step4"))
-    args = parser.parse_args()
-    base = HarnessConfig.from_env() if args.live else HarnessConfig()
+    args = parser.parse_args(argv)
+    base = (
+        HarnessConfig.from_env(env, provider_file=args.provider_file)
+        if args.live
+        else HarnessConfig()
+    )
     with running_fixture() as server:
         host = f"127.0.0.1:{server.server_port}"
         url = f"http://{host}/f?id=alpha"
