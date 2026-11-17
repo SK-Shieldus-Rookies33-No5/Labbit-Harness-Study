@@ -11,8 +11,19 @@ from base_harness.config import HarnessConfig, LoopLimits
 from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
 from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, PlannerLimits
+from base_harness.planner.iterative import build_decision_messages, compute_budgets
 from base_harness.tools import ToolRegistry
-from base_harness.types import FinishReason, Message, ModelResponse, StopReason, ToolCall, ToolSpec
+from base_harness.types import (
+    ExplorationState,
+    FinishReason,
+    Message,
+    ModelResponse,
+    ObjectiveSpec,
+    RunConstraints,
+    StopReason,
+    ToolCall,
+    ToolSpec,
+)
 
 
 def text(value):
@@ -249,3 +260,34 @@ def test_planner_discovers_injected_tool_without_builtin_names():
     assert plan.tasks[0].tools == ("custom_review",)
     assert "Review custom evidence" in model.calls[0][0][0].content
     assert model.calls[0][1] == []
+
+
+def test_iterative_decision_prompt_forbids_markdown_and_retains_strict_validation():
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    state = ExplorationState(run_id="r1")
+
+    spec_no_tools = ObjectiveSpec("check")
+    budgets = compute_budgets(spec_no_tools, state, None, None, None)
+    msgs_no_tools = build_decision_messages(
+        spec_no_tools, state, registry, LoopLimits(), 1, budgets
+    )
+    assert "without markdown" in msgs_no_tools[0].content
+
+    spec_with_tools = ObjectiveSpec("check", constraints=RunConstraints(planner_tools=("read",)))
+    msgs_with_tools = build_decision_messages(
+        spec_with_tools, state, registry, LoopLimits(), 1, budgets
+    )
+    assert "without markdown" in msgs_with_tools[0].content
+
+    for bad_response in (
+        text('```json\n{"action":"complete","summary":"done","intents":[]}\n```'),
+        text(""),
+        text("Here is the plan: {\"action\":\"complete\",\"summary\":\"done\",\"intents\":[]}"),
+        ModelResponse(
+            Message("assistant", json.dumps({"action": "complete", "summary": "x", "intents": []})),
+            FinishReason.LENGTH,
+        ),
+    ):
+        with pytest.raises(PlannerError):
+            Planner(ScriptedClient([bad_response]), registry).decide("check")

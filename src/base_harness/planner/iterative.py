@@ -170,9 +170,12 @@ def build_decision_messages(
     )
     planner_instruction = (
         "You may inspect context using only the supplied planner tools before returning the "
-        "final JSON decision."
+        "final JSON object matching the schema, without markdown."
         if planner_tool_names
-        else "Do not invoke any tools; return only the JSON decision."
+        else (
+            "Do not invoke any tools; return only a JSON object matching the schema, "
+            "without markdown."
+        )
     )
     system_prompt = (
         "You are an iterative exploration planner. Decide the next action based on the objective, "

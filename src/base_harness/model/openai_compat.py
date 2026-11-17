@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from threading import Lock
 from typing import Any
@@ -26,8 +27,22 @@ class OpenAICompatClient:
         *,
         client: openai.OpenAI | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        response_format: Mapping[str, Any] | None = None,
     ) -> None:
+        """Create a client; `client` injects a preconfigured SDK object (not closed here).
+
+        `response_format` is an opt-in, per-client OpenAI `response_format` value such as
+        `{"type": "json_object"}`. It is unset by default and is sent only on tool-free
+        requests: a `complete()` call that passes `tools` never carries it, so a client
+        configured this way cannot constrain tool-calling turns. It is a provider-side
+        output hint only; callers must still validate the returned content themselves.
+        """
+        if response_format is not None and (
+            not isinstance(response_format, Mapping) or not response_format
+        ):
+            raise ValueError("response_format must be a nonempty mapping")
         self._config = config
+        self._response_format = copy.deepcopy(dict(response_format)) if response_format else None
         self._client = (
             client
             if client is not None
@@ -55,6 +70,8 @@ class OpenAICompatClient:
         }
         if tools:
             payload["tools"] = list(tools)
+        elif self._response_format is not None:
+            payload["response_format"] = copy.deepcopy(self._response_format)
         if self._config.reasoning_effort:
             payload["reasoning_effort"] = self._config.reasoning_effort
         started = time.monotonic()

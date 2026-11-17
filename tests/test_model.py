@@ -292,3 +292,22 @@ def test_scripted_order_recording_and_exhaustion() -> None:
     with pytest.raises(ModelError, match="exhausted"):
         client.complete([], [])
     assert len(client.calls) == 4
+
+
+def test_response_format_scoped_to_tool_free_calls_and_validated() -> None:
+    fake, create = fake_client(completion(content='{"ok": true}'), completion())
+    client = OpenAICompatClient(
+        ModelConfig(), client=fake, response_format={"type": "json_object"}
+    )
+    client.complete([Message("user", "plan")], [])
+    assert create.call_args_list[0].kwargs["response_format"] == {"type": "json_object"}
+
+    tools = [{"type": "function", "function": {"name": "inspect"}}]
+    client.complete([Message("user", "work")], tools)
+    assert "response_format" not in create.call_args_list[1].kwargs
+    assert create.call_args_list[1].kwargs["tools"] == tools
+
+    with pytest.raises(ValueError, match="response_format"):
+        OpenAICompatClient(ModelConfig(), client=fake, response_format={})
+    with pytest.raises(ValueError, match="response_format"):
+        OpenAICompatClient(ModelConfig(), client=fake, response_format=cast(Any, "json_object"))
