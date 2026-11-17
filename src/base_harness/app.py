@@ -10,12 +10,13 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from base_harness.audit import JsonlEventLog
-from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig
+from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.errors import ModelError
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
@@ -30,6 +31,7 @@ from base_harness.planner import (
 )
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.protocols import (
+    IntentWorker,
     ModelClient,
     RunExporter,
     ToolCatalog,
@@ -37,11 +39,23 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.report import write_reports
+from base_harness.report.exporter import (
+    DefaultRunExporter,
+    atomic_write_bytes,
+    render_report_json,
+    render_report_markdown,
+)
+from base_harness.report.reporter import TrafficReporter
+from base_harness.report.revalidation import (
+    DEFAULT_REQUIRED_SECURITY_HEADERS,
+    SafeHttpVulnerabilityRevalidator,
+)
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
+from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
 from base_harness.types import (
     EngineEvent,
     EngineRunResult,
@@ -102,14 +116,22 @@ class Harness:
         tools: Sequence[ToolSpec] | None = None,
         store: TransactionStore | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        use_http_proxy: bool = False,
+        proxy_config: ProxyConfig | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
         직접 만든 도구가 HTTP 원본을 남기려면 같은 `store`를 도구와 여기에 함께 넘긴다.
         `system_prompt`는 점검 항목별 판정 기준을 담은 프롬프트로 바꿀 때 쓴다.
         """
+        if (use_http_proxy or proxy_config is not None) and tools is not None:
+            raise ValueError(
+                "use_http_proxy / proxy_config requires default tools (tools must be None)"
+            )
         self._custom_tools = tuple(tools) if tools is not None else None
         self._config = config
+        self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
+        self._proxy_config = proxy_config
         self._model = model if model is not None else OpenAICompatClient(config.model)
         self._store = store if store is not None else TransactionStore()
         self._registry = ToolRegistry()
@@ -122,8 +144,53 @@ class Harness:
         self._output_guard = PatternOutputGuard()
         self._system_prompt = system_prompt
 
+    def open_traffic_store(self, path: Path | str) -> TrafficStore:
+        """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
+        return TrafficStore(
+            path, max_body_bytes=max(1, self._config.tools.max_response_bytes)
+        )
+
     def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
+        if self._custom_tools is None and self._use_http_proxy:
+            target_dir = out_dir if out_dir is not None else self._config.log_dir
+            run_id = uuid4().hex
+            traffic_store = self.open_traffic_store(target_dir / f"{run_id}.traffic.sqlite3")
+            proxy_policy = _proxy_policy(self._config.policy)
+            proxy: HttpForwardProxy | None = None
+            try:
+                proxy = HttpForwardProxy(
+                    traffic_store,
+                    policy=proxy_policy,
+                    guard=DefaultPolicyGuard(proxy_policy),
+                    run_id=run_id,
+                    config=self._proxy_config,
+                ).start()
+                run_store = TransactionStore(durable_sink=traffic_store)
+                run_registry = ToolRegistry()
+                run_registry.register_all(
+                    default_tools(run_store, self._config.tools, proxy=proxy.proxy_url)
+                )
+                run_executor = DefaultToolExecutor(
+                    run_registry, DefaultPolicyGuard(self._config.policy), self._config.tools
+                )
+                return self._run(
+                    task,
+                    out_dir=target_dir,
+                    catalog=run_registry,
+                    executor=run_executor,
+                    limits=self._config.loop,
+                    system_prompt=self._system_prompt,
+                    store=run_store,
+                    run_id=run_id,
+                )
+            finally:
+                try:
+                    if proxy is not None:
+                        proxy.close()
+                finally:
+                    traffic_store.close()
+
         return self._run(
             task,
             out_dir=out_dir,
@@ -142,13 +209,16 @@ class Harness:
         executor: ToolExecutor,
         limits: LoopLimits,
         system_prompt: str,
+        store: TransactionStore | None = None,
+        run_id: str | None = None,
     ) -> RunOutput:
         out_dir = out_dir if out_dir is not None else self._config.log_dir
-        run_id = uuid4().hex
-        log_path = out_dir / f"{run_id}.events.jsonl"
-        transactions_path = out_dir / f"{run_id}.transactions.jsonl"
+        effective_run_id = run_id if run_id is not None else uuid4().hex
+        active_store = store if store is not None else self._store
+        log_path = out_dir / f"{effective_run_id}.events.jsonl"
+        transactions_path = out_dir / f"{effective_run_id}.transactions.jsonl"
         try:
-            with JsonlEventLog(log_path, run_id) as sink:
+            with JsonlEventLog(log_path, effective_run_id) as sink:
                 loop = AgentLoop(
                     self._model,
                     catalog,
@@ -158,10 +228,10 @@ class Harness:
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                 )
-                result = loop.run(task, run_id=run_id)
-            self._store.export(run_id, transactions_path)
+                result = loop.run(task, run_id=effective_run_id)
+            active_store.export(effective_run_id, transactions_path)
         finally:
-            self._store.discard(run_id)
+            active_store.discard(effective_run_id)
         result = replace(result, log_path=str(log_path))
         return RunOutput(
             result=result,
@@ -298,6 +368,8 @@ class Harness:
         cancel_token: CancellationToken | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
+        use_http_proxy: bool | None = None,
+        proxy_config: ProxyConfig | None = None,
     ) -> EngineRunResult:
         """Run iterative Planner -> Intent Workers -> State Feedback -> Planner exploration."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
@@ -318,6 +390,8 @@ class Harness:
             planner_model=planner_model,
             revalidator=revalidator,
             exporter=exporter,
+            use_http_proxy=use_http_proxy,
+            proxy_config=proxy_config,
         )
         result = engine.run(
             objective_spec,
@@ -336,9 +410,23 @@ class Harness:
         max_concurrent_runs: int = 4,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
+        use_http_proxy: bool | None = None,
+        proxy_config: ProxyConfig | None = None,
     ) -> RunManager:
         """Create a framework-independent RunManager for concurrent UI/service lifecycle control."""
         base_dir = out_dir if out_dir is not None else self._config.log_dir
+        cleanup_lock = Lock()
+        pending_cleanups: dict[Path, Callable[[], None]] = {}
+
+        def register_cleanup(run_dir: Path, cleanup_fn: Callable[[], None]) -> None:
+            with cleanup_lock:
+                pending_cleanups[run_dir] = cleanup_fn
+
+        def run_cleanup(run_dir: Path) -> None:
+            with cleanup_lock:
+                fn = pending_cleanups.pop(run_dir, None)
+            if fn is not None:
+                fn()
 
         def factory(spec: ObjectiveSpec, run_dir: Path) -> ExplorationEngine:
             return self._build_engine(
@@ -347,6 +435,10 @@ class Harness:
                 planner_model=planner_model,
                 revalidator=revalidator,
                 exporter=exporter,
+                use_http_proxy=use_http_proxy,
+                proxy_config=proxy_config,
+                register_cleanup=register_cleanup,
+                pop_cleanup=run_cleanup,
             )
 
         def on_complete(result: EngineRunResult, run_dir: Path) -> tuple[dict[str, str], str]:
@@ -354,13 +446,206 @@ class Harness:
             reports = _write_engine_reports(result, run_dir, events_path=events_path)
             return reports, events_path
 
+        def revalidate_cb(
+            result: EngineRunResult, run_dir: Path, **options: Any
+        ) -> EngineRunResult:
+            return self.revalidate_run(
+                result,
+                run_dir,
+                use_http_proxy=use_http_proxy,
+                proxy_config=proxy_config,
+                **options,
+            )
+
+        effective_exporter = exporter if exporter is not None else DefaultRunExporter()
         return RunManager(
             factory,
             out_dir=base_dir,
             max_concurrent_runs=max_concurrent_runs,
-            exporter=exporter,
+            exporter=effective_exporter,
             on_run_complete=on_complete,
+            update_report=self.update_report,
+            revalidate=revalidate_cb,
+            search_traffic=self.search_traffic,
+            on_run_cleanup=run_cleanup,
         )
+
+    def search_traffic(
+        self, run_id: str, run_dir: Path, **filters: Any
+    ) -> tuple[TrafficEntry, ...]:
+        """Search masked durable traffic strictly scoped to `run_id` inside `run_dir`."""
+        allowed_keys = {
+            "intent_id",
+            "worker_run_id",
+            "transaction_id",
+            "call_id",
+            "source",
+            "method",
+            "url_prefix",
+            "target",
+            "status_code",
+            "text_query",
+            "limit",
+            "offset",
+        }
+        unknown = sorted(set(filters) - allowed_keys)
+        if unknown:
+            raise ValueError(f"unsupported search_traffic filter(s): {unknown}")
+        db_path = Path(run_dir) / "traffic.sqlite3"
+        if not db_path.exists():
+            return ()
+
+        text_query = filters.get("text_query")
+        with self.open_traffic_store(db_path) as traffic_store:
+            entries = traffic_store.search(
+                run_id=run_id,
+                intent_id=filters.get("intent_id"),
+                worker_run_id=filters.get("worker_run_id"),
+                transaction_id=filters.get("transaction_id"),
+                call_id=filters.get("call_id"),
+                source=filters.get("source"),
+                method=filters.get("method"),
+                url_prefix=filters.get("url_prefix"),
+                target=filters.get("target"),
+                status_code=filters.get("status_code"),
+                limit=filters.get("limit"),
+                offset=filters.get("offset", 0),
+            )
+        if text_query:
+            needle = str(text_query).lower()
+            entries = tuple(
+                entry
+                for entry in entries
+                if needle in json.dumps(to_jsonable(entry.record), ensure_ascii=False).lower()
+            )
+        return entries
+
+    def update_report(
+        self, result: EngineRunResult, run_dir: Path, **options: Any
+    ) -> EngineRunResult:
+        """Bind durable traffic evidence and persist an atomic report revision."""
+        allowed_keys = {
+            "bindings_by_vulnerability",
+            "auto_discover",
+            "note",
+            "strict",
+            "include_persisted_revalidation",
+        }
+        unknown = sorted(set(options) - allowed_keys)
+        if unknown:
+            raise ValueError(f"unsupported update_report option(s): {unknown}")
+
+        run_path = Path(run_dir)
+        db_path = run_path / "traffic.sqlite3"
+        with self.open_traffic_store(db_path) as traffic_store:
+            reporter = TrafficReporter(traffic_store)
+            revision = reporter.verify_and_bind(
+                result,
+                bindings_by_vulnerability=options.get("bindings_by_vulnerability"),
+                auto_discover=options.get("auto_discover", True),
+                out_dir=run_path,
+                note=options.get("note", ""),
+                strict=options.get("strict", False),
+                include_persisted_revalidation=options.get(
+                    "include_persisted_revalidation", True
+                ),
+            )
+        updated = revision.result
+        if db_path.exists() and "traffic_db" not in updated.reports:
+            updated = replace(
+                updated, reports={**dict(updated.reports), "traffic_db": str(db_path)}
+            )
+        return updated
+
+    def revalidate_run(
+        self,
+        result: EngineRunResult,
+        run_dir: Path,
+        *,
+        use_http_proxy: bool | None = None,
+        proxy_config: ProxyConfig | None = None,
+        **options: Any,
+    ) -> EngineRunResult:
+        """Perform fresh guarded revalidation, persist fresh evidence, and update report."""
+        allowed_keys = {"required_headers", "note", "strict"}
+        unknown = sorted(set(options) - allowed_keys)
+        if unknown:
+            raise ValueError(f"unsupported revalidate_run option(s): {unknown}")
+
+        effective_proxy = (
+            self._use_http_proxy
+            if use_http_proxy is None
+            else bool(use_http_proxy or proxy_config is not None)
+        )
+        effective_proxy_cfg = proxy_config if proxy_config is not None else self._proxy_config
+        if (effective_proxy or effective_proxy_cfg is not None) and self._custom_tools is not None:
+            raise ValueError(
+                "use_http_proxy / proxy_config requires default tools (tools must be None)"
+            )
+
+        run_path = Path(run_dir)
+        db_path = run_path / "traffic.sqlite3"
+        scoped_policy = _scoped_policy(self._config.policy, result.objective.scope)
+        required_headers = options.get("required_headers") or DEFAULT_REQUIRED_SECURITY_HEADERS
+        note = str(options.get("note", "") or "Independent revalidation and report revision")
+        strict = bool(options.get("strict", False))
+
+        with self.open_traffic_store(db_path) as traffic_store:
+            proxy_server: HttpForwardProxy | None = None
+            try:
+                if effective_proxy and self._custom_tools is None:
+                    proxy_policy = _proxy_policy(scoped_policy)
+                    proxy_server = HttpForwardProxy(
+                        traffic_store,
+                        policy=proxy_policy,
+                        scope=result.objective.scope,
+                        guard=DefaultPolicyGuard(proxy_policy),
+                        config=effective_proxy_cfg,
+                    ).start()
+                reval_store = TransactionStore(durable_sink=traffic_store)
+                reval_registry = ToolRegistry()
+                reval_registry.register_all(
+                    default_tools(
+                        reval_store,
+                        self._config.tools,
+                        proxy=proxy_server.proxy_url if proxy_server is not None else None,
+                    )
+                )
+                reval_guard = DefaultPolicyGuard(scoped_policy)
+                reval_executor = DefaultToolExecutor(
+                    reval_registry, reval_guard, self._config.tools
+                )
+                revalidator = SafeHttpVulnerabilityRevalidator(
+                    reval_executor,
+                    transaction_store=reval_store,
+                    traffic_store=traffic_store,
+                    policy_guard=reval_guard,
+                    catalog=reval_registry,
+                    out_dir=run_path,
+                    expected_run_id=result.run_id,
+                    required_headers=required_headers,
+                )
+                reval_report = revalidator.revalidate_run(result, out_dir=run_path)
+            finally:
+                if proxy_server is not None:
+                    proxy_server.close()
+
+            revalidated_result = _merge_revalidation_snapshots(reval_report.result, reval_report)
+            revision = TrafficReporter(traffic_store).verify_and_bind(
+                revalidated_result,
+                revalidation=reval_report,
+                out_dir=run_path,
+                note=note,
+                strict=strict,
+                include_persisted_revalidation=True,
+            )
+
+        updated = revision.result
+        if db_path.exists() and "traffic_db" not in updated.reports:
+            updated = replace(
+                updated, reports={**dict(updated.reports), "traffic_db": str(db_path)}
+            )
+        return updated
 
     def _build_engine(
         self,
@@ -370,16 +655,62 @@ class Harness:
         planner_model: ModelClient | None,
         revalidator: VulnerabilityRevalidator | None,
         exporter: RunExporter | None,
+        use_http_proxy: bool | None = None,
+        proxy_config: ProxyConfig | None = None,
+        register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
+        pop_cleanup: Callable[[Path], None] | None = None,
     ) -> ExplorationEngine:
+        effective_proxy = (
+            self._use_http_proxy
+            if use_http_proxy is None
+            else bool(use_http_proxy or proxy_config is not None)
+        )
+        effective_proxy_cfg = proxy_config if proxy_config is not None else self._proxy_config
+        if (effective_proxy or effective_proxy_cfg is not None) and self._custom_tools is not None:
+            raise ValueError(
+                "use_http_proxy / proxy_config requires default tools (tools must be None)"
+            )
+
         scoped_policy = _scoped_policy(self._config.policy, spec.scope)
-        if self._custom_tools is None:
-            run_store = TransactionStore()
-            run_registry = ToolRegistry()
-            run_registry.register_all(default_tools(run_store, self._config.tools))
-        else:
+        if self._custom_tools is not None:
             run_store = self._store
             run_registry = self._registry
+            run_executor = DefaultToolExecutor(
+                run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+            )
+            planner = Planner(
+                planner_model if planner_model is not None else self._model,
+                run_registry,
+                loop_limits=self._config.loop,
+            )
+            worker = _LoopIntentWorker(
+                model=self._model,
+                registry=run_registry,
+                executor=run_executor,
+                store=run_store,
+                config=self._config,
+                system_prompt=self._system_prompt,
+                output_guard=self._output_guard,
+                run_dir=run_dir,
+            )
+            return ExplorationEngine(
+                planner,
+                worker,
+                planner_executor=run_executor,
+                revalidator=revalidator,
+                exporter=exporter,
+            )
 
+        run_store = TransactionStore()
+        active_proxy_url: str | None = None
+
+        def proxy_url_source() -> str | None:
+            return active_proxy_url
+
+        run_registry = ToolRegistry()
+        run_registry.register_all(
+            default_tools(run_store, self._config.tools, proxy=proxy_url_source)
+        )
         run_executor = DefaultToolExecutor(
             run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
         )
@@ -398,13 +729,106 @@ class Harness:
             output_guard=self._output_guard,
             run_dir=run_dir,
         )
-        return ExplorationEngine(
-            planner,
-            worker,
+
+        def open_resources() -> Callable[[], None]:
+            nonlocal active_proxy_url
+            traffic_store = self.open_traffic_store(run_dir / "traffic.sqlite3")
+            proxy_server: HttpForwardProxy | None = None
+            closed_flag = False
+            close_lock = Lock()
+            try:
+                run_store.set_durable_sink(traffic_store)
+                if effective_proxy:
+                    proxy_policy = _proxy_policy(scoped_policy)
+                    proxy_server = HttpForwardProxy(
+                        traffic_store,
+                        policy=proxy_policy,
+                        scope=spec.scope,
+                        guard=DefaultPolicyGuard(proxy_policy),
+                        config=effective_proxy_cfg,
+                    ).start()
+                    active_proxy_url = proxy_server.proxy_url
+            except Exception:
+                active_proxy_url = None
+                run_store.set_durable_sink(None)
+                if proxy_server is not None:
+                    proxy_server.close()
+                traffic_store.close()
+                raise
+
+            def close_resources() -> None:
+                nonlocal active_proxy_url, closed_flag
+                with close_lock:
+                    if closed_flag:
+                        return
+                    closed_flag = True
+                active_proxy_url = None
+                run_store.set_durable_sink(None)
+                try:
+                    if proxy_server is not None:
+                        proxy_server.close()
+                finally:
+                    traffic_store.close()
+
+            if register_cleanup is not None:
+                register_cleanup(run_dir, close_resources)
+
+            def release_and_close() -> None:
+                if pop_cleanup is not None:
+                    pop_cleanup(run_dir)
+                else:
+                    close_resources()
+
+            return release_and_close
+
+        return _ResourceScopedEngine(
+            planner=planner,
+            worker=worker,
             planner_executor=run_executor,
             revalidator=revalidator,
             exporter=exporter,
+            on_open_resources=open_resources,
         )
+
+
+def _proxy_policy(policy: PolicyConfig) -> PolicyConfig:
+    """Mirror `http_send` approvals onto `http_proxy` for independent proxy enforcement."""
+    proxy_approvals: list[Approval] = []
+    for item in policy.approvals:
+        proxy_approvals.append(item)
+        if item.tool == "http_send":
+            proxy_approvals.append(replace(item, tool="http_proxy"))
+    return replace(policy, approvals=tuple(proxy_approvals))
+
+
+class _ResourceScopedEngine(ExplorationEngine):
+    """ExplorationEngine subclass that opens and closes run-local traffic/proxy resources."""
+
+    def __init__(
+        self,
+        *,
+        planner: Planner,
+        worker: IntentWorker,
+        planner_executor: ToolExecutor | None,
+        revalidator: VulnerabilityRevalidator | None,
+        exporter: RunExporter | None,
+        on_open_resources: Callable[[], Callable[[], None]],
+    ) -> None:
+        super().__init__(
+            planner,
+            worker,
+            planner_executor=planner_executor,
+            revalidator=revalidator,
+            exporter=exporter,
+        )
+        self._on_open_resources = on_open_resources
+
+    def run(self, spec: ObjectiveSpec | str, **kwargs: Any) -> EngineRunResult:
+        close_resources = self._on_open_resources()
+        try:
+            return super().run(spec, **kwargs)
+        finally:
+            close_resources()
 
 
 def _parse_scope_host(entry: str) -> tuple[str, int | None]:
@@ -613,7 +1037,10 @@ class _LoopIntentWorker:
 
         masked_transactions: dict[str, dict[str, Any]] = {}
         try:
-            with JsonlEventLog(log_path, worker_run_id) as raw_sink:
+            with (
+                self._store.worker_binding(worker_run_id, run_id, intent.id),
+                JsonlEventLog(log_path, worker_run_id) as raw_sink,
+            ):
                 sink = _ForwardingEventSink(raw_sink, worker_run_id, event_callback)
                 loop = AgentLoop(
                     _CancellableModelClient(self._model, cancel_check),
@@ -746,57 +1173,38 @@ def _summarize_worker(
     )
 
 
+def _merge_revalidation_snapshots(
+    result: EngineRunResult, reval_report: Any
+) -> EngineRunResult:
+    """Append any fresh revalidation snapshots onto `result` without altering originals."""
+    merged = list(result.evidence_snapshots)
+    seen = {snap.snapshot_id for snap in merged}
+    added = False
+    for outcome in getattr(reval_report, "outcomes", ()):
+        fresh = getattr(outcome, "fresh_snapshot", None)
+        if fresh is not None and fresh.run_id == result.run_id and fresh.snapshot_id not in seen:
+            merged.append(fresh)
+            seen.add(fresh.snapshot_id)
+            added = True
+    return replace(result, evidence_snapshots=tuple(merged)) if added else result
+
+
 def _write_engine_reports(
     result: EngineRunResult, run_dir: Path, *, events_path: str = ""
 ) -> dict[str, str]:
     run_dir.mkdir(parents=True, exist_ok=True)
-    json_path = run_dir / "run.report.json"
-    md_path = run_dir / "run.report.md"
-    reports = {"json": str(json_path), "markdown": str(md_path)}
     enriched = replace(
         result,
         events_path=events_path or result.events_path,
-        reports=reports,
     )
-    json_path.write_text(
-        json.dumps(to_jsonable(enriched), indent=2, ensure_ascii=False), encoding="utf-8"
+    json_path = atomic_write_bytes(
+        run_dir, "run.report.json", render_report_json(enriched).encode("utf-8")
     )
-    lines = [
-        "# Iterative Exploration Report",
-        "",
-        f"- **Run ID:** `{result.run_id}`",
-        f"- **Status:** `{result.status.value}`",
-        f"- **Stop Reason:** `{result.stop_reason.value}`",
-        f"- **Objective:** {result.objective.objective}",
-        f"- **Rounds:** {result.state.round_index}",
-        f"- **Intents Executed:** {result.state.intents_executed}",
-        f"- **Total Steps Used (Planner + Workers):** {result.state.steps_used} "
-        f"(planner={result.state.planner_steps_used})",
-        f"- **Total Tool Calls Used (Planner + Workers):** {result.state.tool_calls_used} "
-        f"(planner={result.state.planner_tool_calls_used})",
-        f"- **Vulnerabilities Recorded:** {len(result.vulnerabilities)}",
-        f"- **Evidence Snapshots:** {len(result.evidence_snapshots)}",
-    ]
-    if result.error:
-        lines.append(f"- **Error:** {result.error}")
-    if result.skipped_intent_ids:
-        lines.append(f"- **Skipped Intents:** {', '.join(result.skipped_intent_ids)}")
-    lines.extend(["", "## Vulnerabilities", ""])
-    if not result.vulnerabilities:
-        lines.append("No vulnerabilities recorded.")
-    else:
-        for vuln in result.vulnerabilities:
-            lines.append(
-                f"- `{vuln.vulnerability_id}` [{vuln.finding.verdict.value}] "
-                f"**{vuln.finding.check}** on `{vuln.finding.target}` "
-                f"(status={vuln.status.value}, revalidation={vuln.revalidation_status.value}, "
-                f"snapshots={len(vuln.snapshot_ids)})"
-            )
-    lines.extend(["", "## Intent Summaries", ""])
-    for summary in result.state.summaries:
-        lines.append(
-            f"- Round {summary.round_index} `{summary.intent_id}` ({summary.stop_reason.value}): "
-            f"{summary.final_text[:200]}"
-        )
-    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    md_path = atomic_write_bytes(
+        run_dir, "run.report.md", render_report_markdown(enriched).encode("utf-8")
+    )
+    reports = {"json": str(json_path), "markdown": str(md_path)}
+    traffic_db_path = run_dir / "traffic.sqlite3"
+    if traffic_db_path.exists():
+        reports["traffic_db"] = str(traffic_db_path)
     return reports

@@ -1,0 +1,1558 @@
+"""Bounded, loopback-only local HTTP API and SSE event streaming over `RunManager`."""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import json
+import re
+import select
+import socket
+import stat
+import threading
+import time
+import zipfile
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from base_harness.engine import RunManager
+from base_harness.errors import EngineError, HarnessError, PlanningError
+from base_harness.protocols import RunExporter
+from base_harness.redaction import (
+    MASK,
+    is_sensitive_name,
+    mask_text,
+    mask_transaction_record,
+    mask_url,
+)
+from base_harness.types import (
+    EngineEvent,
+    EngineRunResult,
+    EventPage,
+    ExplorationState,
+    ExportArtifact,
+    ExportFormat,
+    ObjectiveSpec,
+    RunConstraints,
+    RunLifecycleStatus,
+    RunSnapshot,
+    ScopeSpec,
+    redact_event_data,
+    to_jsonable,
+)
+
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])("
+    r"(?:access_token|refresh_token|api_key|apikey|client_secret|"
+    r"password|passwd|secret|session_id|sid|token)="
+    r")([^&\s\"';<>]+)"
+)
+_JSON_PAIR_SECRET_RE = re.compile(
+    r"(?i)(\"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|"
+    r"api_key|apikey|password|passwd|secret|token|access_token|refresh_token|"
+    r"client_secret|session_id|sid)\"\s*:\s*)\"([^\"\\]*(?:\\.[^\"\\]*)*)\""
+)
+_HOST_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s'\"(=:]))"
+    r"(?:/(?:Users|home|tmp|var|private|etc|opt|srv|root)/[^\s'\",;)}>]+|"
+    r"[A-Za-z]:\\[^\s'\",;)}>]+)"
+)
+_FORBIDDEN_LOG_SUFFIXES = (".events.jsonl", ".transactions.jsonl", ".jsonl", ".log")
+_PATH_KEYS = frozenset({"out_dir", "events_path", "log_path", "transactions_path"})
+_CONSTRAINT_POS_INTS = (
+    "max_rounds",
+    "max_intents_per_round",
+    "max_total_intents",
+    "max_total_steps",
+    "max_total_tool_calls",
+    "max_concurrency",
+    "max_no_progress_rounds",
+    "max_planner_steps_per_round",
+    "max_plan_chars",
+)
+
+
+@runtime_checkable
+class RunManagerProtocol(Protocol):
+    """Structural contract matching `base_harness.engine.RunManager`."""
+
+    def start_run(
+        self,
+        spec: ObjectiveSpec | str,
+        *,
+        run_id: str | None = None,
+        out_dir: Path | None = None,
+        background: bool = False,
+    ) -> RunSnapshot: ...
+
+    def list_runs(self, *, status: RunLifecycleStatus | None = None) -> tuple[RunSnapshot, ...]: ...
+    def get_snapshot(self, run_id: str) -> RunSnapshot: ...
+    def cancel_run(self, run_id: str, *, reason: str = "cancelled by caller") -> RunSnapshot: ...
+    def get_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+        intent_id: str | None = None,
+    ) -> EventPage: ...
+    def get_state(self, run_id: str) -> ExplorationState: ...
+    def get_result(self, run_id: str) -> EngineRunResult | None: ...
+    def get_artifacts(self, run_id: str) -> Mapping[str, Any]: ...
+    def search_traffic(self, run_id: str, **filters: Any) -> Any: ...
+    def update_report(self, run_id: str, **options: Any) -> EngineRunResult: ...
+    def revalidate_run(self, run_id: str, **options: Any) -> EngineRunResult: ...
+    def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact: ...
+    def shutdown(self, *, wait: bool = True) -> None: ...
+
+
+class ServerError(HarnessError):
+    """Raised on local HTTP server configuration or lifecycle violations."""
+
+
+class _HttpApiError(Exception):
+    def __init__(
+        self, status: int, code: str, message: str, *, headers: dict[str, str] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.headers = headers or {}
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().removeprefix("[").removesuffix("]")
+    if not cleaned:
+        return False
+    if cleaned.lower() in {"localhost", "localhost."}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _pos_int(value: Any, name: str) -> None:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+def _pos_num(value: Any, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f"{name} must be a positive number")
+
+
+@dataclass(frozen=True, slots=True)
+class ServerConfig:
+    """Configuration and bounds for `LocalRunServer` (loopback single-user trust scope)."""
+
+    host: str = "127.0.0.1"
+    port: int = 0
+    owns_manager: bool = False
+    allow_non_loopback: bool = False
+    max_request_body_bytes: int = 65_536
+    max_concurrent_connections: int = 16
+    max_concurrent_streams: int = 8
+    max_stream_duration_s: float = 30.0
+    stream_poll_interval_s: float = 0.05
+    stream_heartbeat_interval_s: float = 5.0
+    request_timeout_s: float = 10.0
+    max_events_limit: int = 500
+    default_events_limit: int = 100
+    max_export_bytes: int = 10_485_760
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError("host must not be blank")
+        cleaned_host = self.host.strip()
+        object.__setattr__(self, "host", cleaned_host)
+        if type(self.port) is not int or not (0 <= self.port <= 65_535):
+            raise ValueError("port must be an integer between 0 and 65535")
+        if type(self.owns_manager) is not bool or type(self.allow_non_loopback) is not bool:
+            raise ValueError("owns_manager and allow_non_loopback must be booleans")
+        if not self.allow_non_loopback and not _is_loopback_host(cleaned_host):
+            raise ValueError(
+                f"non-loopback bind host {cleaned_host!r} rejected; "
+                "use loopback or set allow_non_loopback=True"
+            )
+        for key in (
+            "max_request_body_bytes",
+            "max_concurrent_connections",
+            "max_concurrent_streams",
+            "max_events_limit",
+            "default_events_limit",
+            "max_export_bytes",
+        ):
+            _pos_int(getattr(self, key), key)
+        for key in (
+            "max_stream_duration_s",
+            "stream_poll_interval_s",
+            "stream_heartbeat_interval_s",
+            "request_timeout_s",
+        ):
+            _pos_num(getattr(self, key), key)
+        if self.default_events_limit > self.max_events_limit:
+            raise ValueError("default_events_limit must not exceed max_events_limit")
+
+
+def _mask_text_full(text: str, *, redact_paths: bool = False) -> str:
+    if not text:
+        return text
+    masked = mask_text(text)
+    masked = _KV_SECRET_RE.sub(rf"\1{MASK}", masked)
+    masked = _JSON_PAIR_SECRET_RE.sub(rf'\1"{MASK}"', masked)
+    return _HOST_PATH_RE.sub("[path]", masked) if redact_paths else masked
+
+
+def _sanitize_json(value: Any, *, strip_paths: bool = True) -> Any:
+    return _sanitize_node(to_jsonable(value), strip_paths=strip_paths)
+
+
+def _sanitize_node(node: Any, *, strip_paths: bool) -> Any:
+    if isinstance(node, str):
+        stripped = node.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(
+                    _sanitize_node(parsed, strip_paths=strip_paths), ensure_ascii=False
+                )
+        return _mask_text_full(node, redact_paths=strip_paths)
+    if isinstance(node, list):
+        return [_sanitize_node(item, strip_paths=strip_paths) for item in node]
+    if isinstance(node, dict):
+        if "request" in node or "response" in node:
+            tx_masked = mask_transaction_record(node)
+            return {
+                k: (
+                    _sanitize_node(v, strip_paths=strip_paths)
+                    if k not in {"request", "response", "execution"}
+                    else v
+                )
+                for k, v in tx_masked.items()
+                if not (strip_paths and k in _PATH_KEYS)
+            }
+        out: dict[str, Any] = {}
+        for key, item in node.items():
+            key_str = str(key)
+            if strip_paths and key_str in _PATH_KEYS:
+                continue
+            if strip_paths and key_str == "reports" and isinstance(item, dict):
+                out[key_str] = {
+                    str(k): Path(str(v)).name if isinstance(v, str) and v else v
+                    for k, v in item.items()
+                    if v
+                }
+            elif strip_paths and key_str == "exports" and isinstance(item, list):
+                out[key_str] = [_sanitize_export_entry(e) for e in item]
+            elif is_sensitive_name(key_str) and isinstance(item, (str, int, float, bool)):
+                out[key_str] = MASK
+            elif key_str == "url" and isinstance(item, str):
+                out[key_str] = mask_url(_mask_text_full(item))
+            else:
+                out[key_str] = _sanitize_node(item, strip_paths=strip_paths)
+        return out
+    return node
+
+
+def _sanitize_export_entry(entry: Any) -> Any:
+    if not isinstance(entry, dict):
+        return _sanitize_node(entry, strip_paths=True)
+    cleaned = {k: _sanitize_node(v, strip_paths=True) for k, v in entry.items() if k != "path"}
+    raw_path = entry.get("path")
+    if isinstance(raw_path, str) and raw_path:
+        cleaned["filename"] = Path(raw_path).name
+    return cleaned
+
+
+def _serialize_snapshot(snap: RunSnapshot) -> dict[str, Any]:
+    payload = _sanitize_json(snap, strip_paths=True)
+    assert isinstance(payload, dict)
+    payload["is_terminal"] = snap.status.is_terminal
+    return payload
+
+
+def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
+    payload = _sanitize_json(result, strip_paths=True)
+    assert isinstance(payload, dict)
+    payload["completed"] = result.completed
+    return payload
+
+
+def _serialize_event(event: EngineEvent) -> dict[str, Any]:
+    return {
+        "seq": event.seq,
+        "ts": event.ts,
+        "run_id": event.run_id,
+        "event": event.event,
+        "round_index": event.round_index,
+        "intent_id": event.intent_id,
+        "worker_run_id": event.worker_run_id,
+        "data": _sanitize_json(redact_event_data(event.data), strip_paths=True),
+    }
+
+
+def _no_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "duplicate_json_key", f"duplicate key: {key!r}"
+            )
+        obj[key] = val
+    return obj
+
+
+def _parse_json_object(raw: bytes) -> dict[str, Any]:
+    if not raw:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "empty_body", "request body must be a JSON object"
+        )
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_keys)
+    except UnicodeDecodeError as exc:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_utf8", "body must be valid UTF-8"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_json", f"malformed JSON: {exc.msg}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_json_type", "body must be a JSON object"
+        )
+    return parsed
+
+
+def _check_keys(obj: dict[str, Any], allowed: set[str] | frozenset[str], ctx: str) -> None:
+    unknown = sorted(set(obj) - set(allowed))
+    if unknown:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "unknown_field", f"unknown {ctx} fields: {', '.join(unknown)}"
+        )
+
+
+def _validate_run_id(raw_seg: str, decoded: str) -> str:
+    low = raw_seg.lower()
+    if "%2f" in low or "%5c" in low or "%00" in low:
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_run_id", "invalid run_id encoding")
+    if not decoded or ".." in decoded or not _RUN_ID_RE.match(decoded):
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_run_id", "invalid run_id format")
+    return decoded
+
+
+def _parse_str_list(raw: Any, field_name: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or any(not isinstance(x, str) or not x.strip() for x in raw):
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_request", f"{field_name} must be nonempty strings"
+        )
+    return tuple(x.strip() for x in raw)
+
+
+def _parse_scope_spec(raw: Any) -> ScopeSpec:
+    if raw is None:
+        return ScopeSpec()
+    if not isinstance(raw, dict):
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_scope", "scope must be an object")
+    _check_keys(raw, {"allowed_hosts", "allowed_paths", "target_urls", "notes"}, "scope")
+    hosts = (
+        _parse_str_list(raw["allowed_hosts"], "scope.allowed_hosts")
+        if "allowed_hosts" in raw
+        else ()
+    )
+    paths = (
+        _parse_str_list(raw["allowed_paths"], "scope.allowed_paths")
+        if "allowed_paths" in raw
+        else ()
+    )
+    urls = _parse_str_list(raw["target_urls"], "scope.target_urls") if "target_urls" in raw else ()
+    notes = raw.get("notes", "")
+    if not isinstance(notes, str):
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_scope", "scope.notes must be a string")
+    for host in hosts:
+        if "*" in host or "://" in host or "@" in host or any(c in host for c in "/?# \t\n\r\x00"):
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_scope", f"invalid host: {host!r}")
+        p = urlsplit(f"//{host}")
+        if (
+            not p.hostname
+            or p.username is not None
+            or p.password is not None
+            or p.path
+            or p.query
+            or p.fragment
+        ):
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_scope", f"invalid host: {host!r}")
+    for url in urls:
+        p = urlsplit(url)
+        if (
+            "*" in url
+            or "\x00" in url
+            or p.scheme not in {"http", "https"}
+            or not p.hostname
+            or p.username
+            or p.password
+        ):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_scope", f"invalid target_url: {url!r}"
+            )
+    for p_item in paths:
+        if "*" in p_item or "\\" in p_item or "\x00" in p_item or ".." in Path(p_item).parts:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_scope", f"invalid path: {p_item!r}"
+            )
+    return ScopeSpec(allowed_hosts=hosts, allowed_paths=paths, target_urls=urls, notes=notes)
+
+
+def _parse_constraints(raw: Any) -> RunConstraints:
+    if raw is None:
+        return RunConstraints()
+    if not isinstance(raw, dict):
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_constraints", "constraints must be an object"
+        )
+    allowed = {
+        *_CONSTRAINT_POS_INTS,
+        "max_planner_tool_calls_per_round",
+        "stop_on_worker_failure",
+        "planner_tools",
+    }
+    _check_keys(raw, allowed, "constraints")
+    kwargs: dict[str, Any] = {}
+    for k in _CONSTRAINT_POS_INTS:
+        if k in raw:
+            if type(raw[k]) is not int or raw[k] < 1:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_constraints", f"{k} must be int >= 1"
+                )
+            kwargs[k] = raw[k]
+    if "max_planner_tool_calls_per_round" in raw:
+        v = raw["max_planner_tool_calls_per_round"]
+        if type(v) is not int or v < 0:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_constraints", "invalid planner tool cap"
+            )
+        kwargs["max_planner_tool_calls_per_round"] = v
+    if "stop_on_worker_failure" in raw:
+        if type(raw["stop_on_worker_failure"]) is not bool:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_constraints", "stop_on_worker_failure must be bool"
+            )
+        kwargs["stop_on_worker_failure"] = raw["stop_on_worker_failure"]
+    if "planner_tools" in raw:
+        kwargs["planner_tools"] = _parse_str_list(raw["planner_tools"], "constraints.planner_tools")
+    return RunConstraints(**kwargs)
+
+
+def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None, bool]:
+    _check_keys(
+        payload,
+        {"objective", "scope", "constraints", "metadata", "spec", "run_id", "background"},
+        "request",
+    )
+    src = payload
+    if "spec" in payload:
+        if any(k in payload for k in ("objective", "scope", "constraints", "metadata")):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "conflicting_fields", "cannot mix spec and top-level fields"
+            )
+        if not isinstance(payload["spec"], dict):
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "spec must be an object")
+        _check_keys(payload["spec"], {"objective", "scope", "constraints", "metadata"}, "spec")
+        src = payload["spec"]
+    obj = src.get("objective")
+    if not isinstance(obj, str) or not obj.strip():
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_request", "objective must be a nonempty string"
+        )
+    meta = src.get("metadata", {})
+    if not isinstance(meta, dict) or any(
+        not isinstance(k, str) or not isinstance(v, str) for k, v in meta.items()
+    ):
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_request", "metadata must map strings to strings"
+        )
+    run_id = None
+    if payload.get("run_id") is not None:
+        if not isinstance(payload["run_id"], str):
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_run_id", "run_id must be a string")
+        run_id = _validate_run_id(payload["run_id"], payload["run_id"])
+    bg = payload.get("background", True)
+    if type(bg) is not bool:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_request", "background must be a boolean"
+        )
+    if not bg:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST,
+            "sync_run_not_supported",
+            "synchronous runs (background=false) are not supported over HTTP; use background=true",
+        )
+    spec = ObjectiveSpec(
+        objective=obj.strip(),
+        scope=_parse_scope_spec(src.get("scope")),
+        constraints=_parse_constraints(src.get("constraints")),
+        metadata=meta,
+    )
+    return spec, run_id, bg
+
+
+def _parse_non_neg_int(raw: str, name: str) -> int:
+    if not raw or not re.fullmatch(r"[0-9]+", raw):
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_query_param", f"{name} must be int >= 0"
+        )
+    return int(raw)
+
+
+def _parse_int_range(raw: str, name: str, lo: int, hi: int) -> int:
+    val = _parse_non_neg_int(raw, name)
+    if not (lo <= val <= hi):
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_query_param", f"{name} must be in {lo}..{hi}"
+        )
+    return val
+
+
+def _validate_zip_member(arcname: str) -> None:
+    if not arcname or any(c in arcname for c in ("\\", "\x00", "\r", "\n")):
+        raise _HttpApiError(HTTPStatus.FORBIDDEN, "unsafe_export_archive", "unsafe ZIP member name")
+    if (
+        arcname.startswith("/")
+        or _WINDOWS_DRIVE_RE.match(arcname)
+        or any(s in {"", ".", ".."} for s in arcname.split("/"))
+    ):
+        raise _HttpApiError(HTTPStatus.FORBIDDEN, "unsafe_export_archive", "unsafe ZIP member path")
+    if arcname.lower().endswith(_FORBIDDEN_LOG_SUFFIXES):
+        raise _HttpApiError(
+            HTTPStatus.FORBIDDEN, "unsafe_export_archive", "raw logs cannot be exported"
+        )
+
+
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        manager: RunManagerProtocol,
+        config: ServerConfig,
+        exporter: RunExporter | None,
+        stop_event: threading.Event,
+    ) -> None:
+        self.manager = manager
+        self.config = config
+        self.exporter = exporter
+        self.stop_event = stop_event
+        self.connection_sem = threading.BoundedSemaphore(config.max_concurrent_connections)
+        self.stream_sem = threading.BoundedSemaphore(config.max_concurrent_streams)
+        self._active_lock = threading.Lock()
+        self._active_sockets: set[Any] = set()
+        self._active_threads: set[threading.Thread] = set()
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if self.stop_event.is_set():
+            self.shutdown_request(request)
+            return
+        if not self.connection_sem.acquire(blocking=False):
+            try:
+                body = json.dumps(
+                    {
+                        "error": {
+                            "code": "too_many_connections",
+                            "message": "connection limit reached",
+                        }
+                    }
+                ).encode()
+                hdr = (
+                    "HTTP/1.1 503 Service Unavailable\r\n"
+                    "Content-Type: application/json; charset=utf-8\r\n"
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\nRetry-After: 1\r\n\r\n"
+                ).encode("ascii")
+                request.sendall(hdr + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            thread = threading.Thread(
+                target=self.process_request_thread,
+                args=(request, client_address),
+                daemon=True,
+            )
+            with self._active_lock:
+                if self.stop_event.is_set():
+                    raise RuntimeError("server stopping")
+                self._active_sockets.add(request)
+                self._active_threads.add(thread)
+            thread.start()
+        except Exception:
+            with self._active_lock:
+                self._active_sockets.discard(request)
+                self._active_threads.discard(thread)
+            self.shutdown_request(request)
+            self.connection_sem.release()
+            if not self.stop_event.is_set():
+                raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        current = threading.current_thread()
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active_sockets.discard(request)
+                self._active_threads.discard(current)
+            self.connection_sem.release()
+
+    def close_active_connections(self, wait_s: float) -> None:
+        """Unblock active request sockets via shutdown(SHUT_RDWR) and join worker threads."""
+        with self._active_lock:
+            sockets = list(self._active_sockets)
+            threads = list(self._active_threads)
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        deadline = time.monotonic() + max(0.0, wait_s)
+        current = threading.current_thread()
+        for thread in threads:
+            if thread is current:
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+
+
+class _RunHttpHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _BoundedHTTPServer
+
+    def setup(self) -> None:
+        super().setup()
+        self.request.settimeout(self.server.config.request_timeout_s)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
+    def _dispatch(self, method: str) -> None:
+        self.close_connection = True
+        try:
+            parsed = urlsplit(self.path)
+            raw_segs = [s for s in parsed.path.split("/") if s]
+            segs = [unquote(s) for s in raw_segs]
+            if any(".." in s or "\\" in s or "\x00" in s for s in segs):
+                raise _HttpApiError(
+                    HTTPStatus.FORBIDDEN, "invalid_path", "path traversal is forbidden"
+                )
+            query = parse_qs(parsed.query, keep_blank_values=True)
+
+            if segs == ["runs"]:
+                if method == "POST":
+                    self._handle_start_run(query)
+                    return
+                if method == "GET":
+                    self._handle_list_runs(query)
+                    return
+                raise _HttpApiError(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                    "method not allowed",
+                    headers={"Allow": "GET, POST"},
+                )
+
+            if len(segs) >= 2 and segs[0] == "runs":
+                run_id = _validate_run_id(raw_segs[1], segs[1])
+                tail = segs[2:]
+                routes: dict[tuple[str, ...], tuple[str, Any]] = {
+                    (): ("GET", lambda: self._handle_get_snapshot(run_id, query)),
+                    ("cancel",): ("POST", lambda: self._handle_cancel_run(run_id, query)),
+                    ("result",): ("GET", lambda: self._handle_get_result(run_id, query)),
+                    ("results",): ("GET", lambda: self._handle_get_result(run_id, query)),
+                    ("state",): ("GET", lambda: self._handle_get_state(run_id, query)),
+                    ("artifacts",): ("GET", lambda: self._handle_get_artifacts(run_id, query)),
+                    ("events",): ("GET", lambda: self._handle_get_events(run_id, query)),
+                    ("events", "stream"): (
+                        "GET",
+                        lambda: self._handle_stream_events(run_id, query),
+                    ),
+                    ("traffic",): ("GET", lambda: self._handle_search_traffic(run_id, query)),
+                    ("report",): ("POST", lambda: self._handle_update_report(run_id, query)),
+                    ("revalidate",): ("POST", lambda: self._handle_revalidate_run(run_id, query)),
+                    ("export",): ("GET", lambda: self._handle_export_query(run_id, query)),
+                    ("exports",): ("POST", lambda: self._handle_export_post(run_id, query)),
+                }
+                tail_key = tuple(tail)
+                if tail_key in routes:
+                    expected_method, handler = routes[tail_key]
+                    if method != expected_method:
+                        raise _HttpApiError(
+                            HTTPStatus.METHOD_NOT_ALLOWED,
+                            "method_not_allowed",
+                            f"method {method} not allowed",
+                            headers={"Allow": expected_method},
+                        )
+                    handler()
+                    return
+                if len(tail) == 2 and tail[0] == "exports":
+                    if method != "GET":
+                        raise _HttpApiError(
+                            HTTPStatus.METHOD_NOT_ALLOWED,
+                            "method_not_allowed",
+                            "method not allowed",
+                            headers={"Allow": "GET"},
+                        )
+                    self._handle_export_run(run_id, tail[1], query)
+                    return
+
+            raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        except _HttpApiError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message, headers=exc.headers)
+        except (PlanningError, ValueError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "validation_error", str(exc))
+        except EngineError as exc:
+            self._send_engine_error(exc)
+        except NotImplementedError as exc:
+            self._send_error_json(HTTPStatus.NOT_IMPLEMENTED, "not_implemented", str(exc))
+        except Exception:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
+            )
+
+    def _require_query(
+        self, query: dict[str, list[str]], allowed: set[str] | frozenset[str] = frozenset()
+    ) -> None:
+        unknown = sorted(set(query) - set(allowed))
+        if unknown:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_query_param",
+                f"unexpected query params: {', '.join(unknown)}",
+            )
+
+    def _query_one(
+        self, query: dict[str, list[str]], name: str, *, required: bool = False
+    ) -> str | None:
+        vals = query.get(name)
+        if vals is None:
+            if required:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "missing_query_param", f"missing query param: {name}"
+                )
+            return None
+        if len(vals) != 1:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_query_param", f"duplicate query param: {name}"
+            )
+        return vals[0]
+
+    def _read_body(self, *, allow_empty: bool = False) -> bytes:
+        if self.headers.get("Transfer-Encoding", "").strip():
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "unsupported_transfer_encoding", "Content-Length required"
+            )
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            if allow_empty:
+                return b""
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "missing_content_length", "Content-Length required"
+            )
+        if not re.fullmatch(r"[0-9]+", raw_len.strip()):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_content_length", "invalid Content-Length"
+            )
+        length = int(raw_len.strip())
+        if length > self.server.config.max_request_body_bytes:
+            raise _HttpApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                "payload_too_large",
+                f"request body exceeds {self.server.config.max_request_body_bytes} bytes",
+            )
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "incomplete_body", "request body truncated")
+        return data
+
+    def _read_optional_json_object(self) -> dict[str, Any]:
+        raw = self._read_body(allow_empty=True)
+        if not raw:
+            return {}
+        if (
+            self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            != "application/json"
+        ):
+            raise _HttpApiError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Content-Type must be application/json",
+            )
+        return _parse_json_object(raw)
+
+    def _require_json_object(self) -> dict[str, Any]:
+        if (
+            self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            != "application/json"
+        ):
+            raise _HttpApiError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Content-Type must be application/json",
+            )
+        return _parse_json_object(self._read_body(allow_empty=False))
+
+    def _require_not_shutting_down(self) -> None:
+        if self.server.stop_event.is_set():
+            raise _HttpApiError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "server_shutting_down",
+                "server is shutting down",
+            )
+
+    def _handle_start_run(self, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        spec, run_id, background = _parse_start_run(self._require_json_object())
+        self._require_not_shutting_down()
+        snap = self.server.manager.start_run(spec, run_id=run_id, background=background)
+        self._send_json(HTTPStatus.CREATED, _serialize_snapshot(snap))
+
+    def _handle_list_runs(self, query: dict[str, list[str]]) -> None:
+        self._require_query(query, {"status"})
+        raw_status = self._query_one(query, "status")
+        status_filter = None
+        if raw_status:
+            try:
+                status_filter = RunLifecycleStatus(raw_status)
+            except ValueError as exc:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_status", f"invalid status: {raw_status!r}"
+                ) from exc
+        runs = [_serialize_snapshot(s) for s in self.server.manager.list_runs(status=status_filter)]
+        self._send_json(HTTPStatus.OK, {"runs": runs, "total": len(runs)})
+
+    def _handle_get_snapshot(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        self._send_json(
+            HTTPStatus.OK, _serialize_snapshot(self.server.manager.get_snapshot(run_id))
+        )
+
+    def _handle_cancel_run(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        payload = self._read_optional_json_object()
+        _check_keys(payload, {"reason"}, "cancel")
+        reason = payload.get("reason", "cancelled by caller")
+        if not isinstance(reason, str) or not reason.strip():
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "reason must be a nonempty string"
+            )
+        self._require_not_shutting_down()
+        snap = self.server.manager.cancel_run(run_id, reason=reason.strip())
+        self._send_json(HTTPStatus.OK, _serialize_snapshot(snap))
+
+    def _handle_get_result(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        result = self.server.manager.get_result(run_id)
+        if result is None:
+            raise _HttpApiError(
+                HTTPStatus.CONFLICT, "run_not_finished", f"run {run_id!r} has not finished"
+            )
+        self._send_json(HTTPStatus.OK, _serialize_result(result))
+
+    def _handle_get_state(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        self._send_json(
+            HTTPStatus.OK, _sanitize_json(self.server.manager.get_state(run_id), strip_paths=True)
+        )
+
+    def _handle_get_artifacts(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        raw = self.server.manager.get_artifacts(run_id)
+        formats: set[str] = {"json", "markdown"}
+        for candidate in (self.server.exporter, getattr(self.server.manager, "_exporter", None)):
+            if isinstance(candidate, RunExporter):
+                formats.update(fmt.value for fmt in candidate.supported_formats())
+        payload = _sanitize_json(raw, strip_paths=True)
+        assert isinstance(payload, dict)
+        payload["available_export_formats"] = sorted(formats)
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_search_traffic(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(
+            query,
+            {
+                "intent_id",
+                "worker_run_id",
+                "transaction_id",
+                "target",
+                "status_code",
+                "text_query",
+                "limit",
+                "offset",
+            },
+        )
+        filters: dict[str, Any] = {}
+        for key in ("intent_id", "worker_run_id", "transaction_id", "target", "text_query"):
+            val = self._query_one(query, key)
+            if val is not None:
+                if not val.strip():
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_query_param", f"{key} must not be blank"
+                    )
+                filters[key] = val.strip()
+        if (raw_code := self._query_one(query, "status_code")) is not None:
+            filters["status_code"] = _parse_int_range(raw_code, "status_code", 100, 599)
+        if (raw_limit := self._query_one(query, "limit")) is not None:
+            filters["limit"] = _parse_int_range(
+                raw_limit, "limit", 1, self.server.config.max_events_limit
+            )
+        if (raw_offset := self._query_one(query, "offset")) is not None:
+            filters["offset"] = _parse_non_neg_int(raw_offset, "offset")
+
+        raw = self.server.manager.search_traffic(run_id, **filters)
+        if isinstance(raw, Mapping):
+            sanitized = _sanitize_json(raw, strip_paths=True)
+            if isinstance(sanitized, dict) and sanitized.get("run_id") not in (None, "", run_id):
+                raise _HttpApiError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "cross_run_traffic", "cross-run traffic"
+                )
+            self._send_json(HTTPStatus.OK, sanitized)
+            return
+
+        entries = _sanitize_json(list(raw), strip_paths=True)
+        for item in entries:
+            if isinstance(item, dict) and item.get("run_id") not in (None, "", run_id):
+                raise _HttpApiError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "cross_run_traffic", "cross-run traffic"
+                )
+        self._send_json(
+            HTTPStatus.OK, {"run_id": run_id, "entries": entries, "total": len(entries)}
+        )
+
+    def _handle_update_report(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        payload = self._read_optional_json_object()
+        _check_keys(
+            payload, {"auto_discover", "note", "strict", "include_persisted_revalidation"}, "report"
+        )
+        options: dict[str, Any] = {}
+        for key in ("auto_discover", "strict", "include_persisted_revalidation"):
+            if key in payload:
+                if type(payload[key]) is not bool:
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_request", f"{key} must be bool"
+                    )
+                options[key] = payload[key]
+        if "note" in payload:
+            if not isinstance(payload["note"], str) or len(payload["note"]) > 1000:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_request", "note must be str <= 1000 chars"
+                )
+            options["note"] = payload["note"]
+        self._require_not_shutting_down()
+        updated = self.server.manager.update_report(run_id, **options)
+        self._send_json(HTTPStatus.OK, _serialize_result(updated))
+
+    def _handle_revalidate_run(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        payload = self._read_optional_json_object()
+        _check_keys(
+            payload,
+            {"note", "auto_discover", "strict", "required_headers", "timeout_s"},
+            "revalidate",
+        )
+        options: dict[str, Any] = {}
+        for key in ("auto_discover", "strict"):
+            if key in payload:
+                if type(payload[key]) is not bool:
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_request", f"{key} must be bool"
+                    )
+                options[key] = payload[key]
+        if "note" in payload:
+            if not isinstance(payload["note"], str) or len(payload["note"]) > 1000:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_request", "note must be str <= 1000 chars"
+                )
+            options["note"] = payload["note"]
+        if "timeout_s" in payload:
+            t = payload["timeout_s"]
+            if isinstance(t, bool) or not isinstance(t, (int, float)) or not (0 < t <= 60.0):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_request", "timeout_s must be in (0, 60]"
+                )
+            options["timeout_s"] = float(t)
+        if "required_headers" in payload:
+            hdrs = _parse_str_list(payload["required_headers"], "required_headers")
+            if len(hdrs) > 32 or any(not _HEADER_NAME_RE.match(h) for h in hdrs):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_request", "invalid required_headers"
+                )
+            options["required_headers"] = tuple(h.lower() for h in hdrs)
+        self._require_not_shutting_down()
+        updated = self.server.manager.revalidate_run(run_id, **options)
+        self._send_json(HTTPStatus.OK, _serialize_result(updated))
+
+    def _handle_get_events(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query, {"after_seq", "limit", "intent_id", "stream"})
+        raw_stream = self._query_one(query, "stream")
+        wants_sse = "text/event-stream" in self.headers.get("Accept", "").lower()
+        if raw_stream is not None:
+            low = raw_stream.strip().lower()
+            if low in {"1", "true", "yes"}:
+                wants_sse = True
+            elif low in {"0", "false", "no"}:
+                wants_sse = False
+            else:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_query_param", "stream must be bool"
+                )
+        if wants_sse:
+            self._handle_stream_events(run_id, {k: v for k, v in query.items() if k != "stream"})
+            return
+
+        after_seq = (
+            _parse_non_neg_int(raw, "after_seq")
+            if (raw := self._query_one(query, "after_seq")) is not None
+            else 0
+        )
+        limit = (
+            _parse_int_range(raw_lim, "limit", 1, self.server.config.max_events_limit)
+            if (raw_lim := self._query_one(query, "limit")) is not None
+            else self.server.config.default_events_limit
+        )
+        intent_id = self._query_one(query, "intent_id") or None
+        page = self.server.manager.get_events(
+            run_id, after_seq=after_seq, limit=limit, intent_id=intent_id
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "run_id": page.run_id,
+                "events": [_serialize_event(ev) for ev in page.events],
+                "next_cursor": page.next_cursor,
+                "has_more": page.has_more,
+            },
+        )
+
+    def _parse_stream_cursor(self, query: dict[str, list[str]]) -> int:
+        a = (
+            _parse_non_neg_int(raw, "after_seq")
+            if (raw := self._query_one(query, "after_seq")) is not None
+            else None
+        )
+        c = (
+            _parse_non_neg_int(raw, "cursor")
+            if (raw := self._query_one(query, "cursor")) is not None
+            else None
+        )
+        if a is not None and c is not None and a != c:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_query_param", "conflicting cursor params"
+            )
+        if a is not None or c is not None:
+            return a if a is not None else c  # type: ignore[return-value]
+        last_id = self.headers.get("Last-Event-ID")
+        return (
+            _parse_non_neg_int(last_id.strip(), "Last-Event-ID")
+            if last_id and last_id.strip()
+            else 0
+        )
+
+    def _handle_stream_events(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query, {"after_seq", "cursor", "intent_id"})
+        cursor = self._parse_stream_cursor(query)
+        intent_id = self._query_one(query, "intent_id") or None
+        self.server.manager.get_snapshot(run_id)
+        if not self.server.stream_sem.acquire(blocking=False):
+            raise _HttpApiError(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                "too_many_streams",
+                "concurrent SSE stream limit reached",
+                headers={"Retry-After": "1"},
+            )
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+
+            cfg = self.server.config
+            deadline = time.monotonic() + cfg.max_stream_duration_s
+            next_hb = time.monotonic() + cfg.stream_heartbeat_interval_s
+
+            while not self.server.stop_event.is_set() and not self._is_client_disconnected():
+                if time.monotonic() >= deadline:
+                    self._emit_sse_timeout(run_id, cursor)
+                    break
+                cursor, had_more, timed_out, stopped = self._flush_sse_events(
+                    run_id,
+                    cursor,
+                    intent_id=intent_id,
+                    limit=cfg.max_events_limit,
+                    deadline=deadline,
+                )
+                if stopped:
+                    break
+                if timed_out or time.monotonic() >= deadline:
+                    self._emit_sse_timeout(run_id, cursor)
+                    break
+                if had_more:
+                    continue
+                snap = self.server.manager.get_snapshot(run_id)
+                if snap.status.is_terminal:
+                    drain_timed_out = False
+                    while (
+                        not self.server.stop_event.is_set() and not self._is_client_disconnected()
+                    ):
+                        if time.monotonic() >= deadline:
+                            drain_timed_out = True
+                            break
+                        cursor, extra, d_timed_out, d_stopped = self._flush_sse_events(
+                            run_id,
+                            cursor,
+                            intent_id=intent_id,
+                            limit=cfg.max_events_limit,
+                            deadline=deadline,
+                        )
+                        if d_stopped:
+                            return
+                        if d_timed_out:
+                            drain_timed_out = True
+                            break
+                        if not extra:
+                            break
+                    if drain_timed_out or time.monotonic() >= deadline:
+                        self._emit_sse_timeout(run_id, cursor)
+                    else:
+                        self._set_remaining_socket_timeout(deadline)
+                        self._write_sse_frame(
+                            "stream_end",
+                            {
+                                "run_id": run_id,
+                                "status": snap.status.value,
+                                "stop_reason": snap.stop_reason.value if snap.stop_reason else None,
+                                "last_seq": cursor,
+                                "reason": "terminal",
+                            },
+                            event_id=cursor,
+                        )
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    self._emit_sse_timeout(run_id, cursor)
+                    break
+                if now >= next_hb:
+                    self._set_remaining_socket_timeout(deadline)
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    next_hb = now + cfg.stream_heartbeat_interval_s
+                self.server.stop_event.wait(
+                    min(cfg.stream_poll_interval_s, max(0.005, deadline - now))
+                )
+        except (
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            TimeoutError,
+            OSError,
+        ):
+            return
+        finally:
+            self.server.stream_sem.release()
+
+    def _set_remaining_socket_timeout(self, deadline: float) -> None:
+        remaining = max(
+            0.005, min(self.server.config.request_timeout_s, deadline - time.monotonic())
+        )
+        self.request.settimeout(remaining)
+
+    def _emit_sse_timeout(self, run_id: str, cursor: int) -> None:
+        self.request.settimeout(min(self.server.config.request_timeout_s, 0.25))
+        self._write_sse_frame(
+            "stream_timeout",
+            {
+                "run_id": run_id,
+                "next_cursor": cursor,
+                "reason": "max_stream_duration_reached",
+            },
+            event_id=cursor,
+        )
+
+    def _is_client_disconnected(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0.0)
+            if readable and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            return True
+        return False
+
+    def _flush_sse_events(
+        self,
+        run_id: str,
+        cursor: int,
+        *,
+        intent_id: str | None,
+        limit: int,
+        deadline: float,
+    ) -> tuple[int, bool, bool, bool]:
+        batch_limit = min(limit, 32)
+        page = self.server.manager.get_events(
+            run_id, after_seq=cursor, limit=batch_limit, intent_id=intent_id
+        )
+        for ev in page.events:
+            if self.server.stop_event.is_set() or self._is_client_disconnected():
+                return cursor, False, False, True
+            if time.monotonic() >= deadline:
+                return cursor, True, True, False
+            self._set_remaining_socket_timeout(deadline)
+            self._write_sse_frame(ev.event, _serialize_event(ev), event_id=ev.seq)
+            cursor = ev.seq
+        if time.monotonic() >= deadline:
+            return cursor, page.has_more, True, False
+        return cursor, page.has_more, False, False
+
+    def _write_sse_frame(self, event_name: str, data: Mapping[str, Any], *, event_id: int) -> None:
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        self.wfile.write(f"id: {event_id}\nevent: {event_name}\ndata: {encoded}\n\n".encode())
+        self.wfile.flush()
+
+    def _handle_export_query(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query, {"format"})
+        raw_fmt = self._query_one(query, "format", required=True)
+        assert raw_fmt is not None
+        self._handle_export_run(run_id, raw_fmt, {})
+
+    def _handle_export_post(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        payload = self._require_json_object()
+        _check_keys(payload, {"format"}, "export")
+        raw_fmt = payload.get("format")
+        if not isinstance(raw_fmt, str) or not raw_fmt.strip():
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "format must be a nonempty string"
+            )
+        self._handle_export_run(run_id, raw_fmt.strip(), {})
+
+    def _handle_export_run(self, run_id: str, raw_format: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        try:
+            fmt = ExportFormat(raw_format.lower())
+        except ValueError as exc:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_export_format", f"invalid format: {raw_format!r}"
+            ) from exc
+
+        snap = self.server.manager.get_snapshot(run_id)
+        result = self.server.manager.get_result(run_id)
+        if result is None:
+            raise _HttpApiError(
+                HTTPStatus.CONFLICT, "run_not_finished", f"run {run_id!r} has not finished"
+            )
+
+        self._require_not_shutting_down()
+        try:
+            artifact = self.server.manager.export_run(run_id, fmt)
+        except NotImplementedError:
+            exporter = self.server.exporter
+            if exporter is not None and fmt in exporter.supported_formats():
+                if not snap.out_dir or Path(snap.out_dir).is_symlink():
+                    raise _HttpApiError(
+                        HTTPStatus.FORBIDDEN, "unsafe_export_path", "unsafe run_dir"
+                    ) from None
+                artifact = exporter.export(result, fmt, Path(snap.out_dir))
+            else:
+                raise
+
+        raw_bytes = self._read_safe_export_bytes(artifact, snap.out_dir)
+        safe_bytes, ctype, suffix = self._prepare_served_export(fmt, raw_bytes, result)
+        safe_id = _SAFE_FILENAME_RE.sub("_", run_id).strip("._") or "run"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(safe_bytes)))
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_id}.{suffix}"')
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(safe_bytes)
+
+    def _read_safe_export_bytes(self, artifact: ExportArtifact, run_out_dir: str) -> bytes:
+        if not artifact.path or not run_out_dir:
+            raise _HttpApiError(HTTPStatus.FORBIDDEN, "unsafe_export_path", "export path missing")
+        root_raw, art_raw = Path(run_out_dir), Path(artifact.path)
+        if root_raw.is_symlink() or art_raw.is_symlink():
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "unsafe_export_path", "symlink export rejected"
+            )
+        if not art_raw.exists() or not art_raw.is_file():
+            raise _HttpApiError(HTTPStatus.NOT_FOUND, "export_missing", "export file unavailable")
+        resolved = art_raw.resolve()
+        if not resolved.is_relative_to(root_raw.resolve()):
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "unsafe_export_path", "export escapes run directory"
+            )
+        if resolved.name.lower().endswith(_FORBIDDEN_LOG_SUFFIXES):
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "unsafe_export_path", "raw logs cannot be exported"
+            )
+        if resolved.stat().st_size > self.server.config.max_export_bytes:
+            raise _HttpApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "export_too_large", "export exceeds limit"
+            )
+        return resolved.read_bytes()
+
+    def _prepare_served_export(
+        self, fmt: ExportFormat, raw_bytes: bytes, result: EngineRunResult
+    ) -> tuple[bytes, str, str]:
+        if fmt is ExportFormat.CSV:
+            return (
+                _mask_text_full(raw_bytes.decode("utf-8", errors="replace")).encode(),
+                "text/csv; charset=utf-8",
+                "vulnerabilities.csv",
+            )
+        if fmt is ExportFormat.MARKDOWN:
+            return (
+                _mask_text_full(
+                    raw_bytes.decode("utf-8", errors="replace"), redact_paths=True
+                ).encode(),
+                "text/markdown; charset=utf-8",
+                "report.md",
+            )
+        if fmt is ExportFormat.JSON:
+            out = (
+                json.dumps(_serialize_result(result), indent=2, ensure_ascii=False) + "\n"
+            ).encode()
+            return out, "application/json; charset=utf-8", "report.json"
+        if fmt is ExportFormat.EVIDENCE_ZIP:
+            try:
+                with zipfile.ZipFile(BytesIO(raw_bytes), mode="r") as zf:
+                    for info in zf.infolist():
+                        _validate_zip_member(info.filename)
+                        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+                            raise _HttpApiError(
+                                HTTPStatus.FORBIDDEN, "unsafe_export_archive", "symlink ZIP entry"
+                            )
+            except _HttpApiError:
+                raise
+            except (zipfile.BadZipFile, OSError) as exc:
+                raise _HttpApiError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "invalid_export_archive", "corrupt ZIP"
+                ) from exc
+            return raw_bytes, "application/zip", "evidence.zip"
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_export_format", f"invalid format: {fmt!r}"
+        )
+
+    def _send_engine_error(self, exc: EngineError) -> None:
+        msg, low = str(exc), str(exc).lower()
+        if "unknown run_id" in low:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "run_not_found", msg)
+        elif "already exists" in low:
+            self._send_error_json(HTTPStatus.CONFLICT, "run_already_exists", msg)
+        elif "has not finished" in low:
+            self._send_error_json(HTTPStatus.CONFLICT, "run_not_finished", msg)
+        elif "has not settled" in low:
+            self._send_error_json(HTTPStatus.CONFLICT, "run_not_settled", msg)
+        elif "shut down" in low:
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "manager_shutdown", msg)
+        else:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "engine_error", msg)
+
+    def _send_error_json(
+        self, status: int, code: str, message: str, *, headers: Mapping[str, str] | None = None
+    ) -> None:
+        self._send_json(
+            status,
+            {"error": {"code": code, "message": _mask_text_full(message, redact_paths=True)}},
+            headers=headers,
+        )
+
+    def _send_json(
+        self, status: int, payload: Any, *, headers: Mapping[str, str] | None = None
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+
+class LocalRunServer:
+    """Bounded local HTTP API & SSE server wrapping an existing `RunManager`.
+
+    Caller retains ownership of `manager` by default (`owns_manager=False`).
+    """
+
+    def __init__(
+        self,
+        manager: RunManager | RunManagerProtocol,
+        config: ServerConfig | None = None,
+        *,
+        exporter: RunExporter | None = None,
+        owns_manager: bool | None = None,
+    ) -> None:
+        if not isinstance(manager, (RunManager, RunManagerProtocol)):
+            raise TypeError("manager must satisfy RunManagerProtocol")
+        if exporter is not None and not isinstance(exporter, RunExporter):
+            raise TypeError("exporter must satisfy RunExporter")
+        cfg = config if config is not None else ServerConfig()
+        if owns_manager is not None:
+            if type(owns_manager) is not bool:
+                raise ValueError("owns_manager must be a boolean")
+            cfg = replace(cfg, owns_manager=owns_manager)
+        self._manager = manager
+        self._config = cfg
+        self._exporter = exporter
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._httpd: _BoundedHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._manager_shut_down = False
+
+    @property
+    def config(self) -> ServerConfig:
+        return self._config
+
+    @property
+    def host(self) -> str:
+        with self._lock:
+            return str(self._httpd.server_address[0]) if self._httpd else self._config.host
+
+    @property
+    def port(self) -> int:
+        with self._lock:
+            return int(self._httpd.server_address[1]) if self._httpd else self._config.port
+
+    @property
+    def url(self) -> str:
+        h = self.host
+        return f"http://{f'[{h}]' if ':' in h and not h.startswith('[') else h}:{self.port}"
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._httpd is not None and not self._closed
+
+    def start(self) -> LocalRunServer:
+        """Bind socket and start serving HTTP/SSE requests on a daemon thread."""
+        with self._lock:
+            if self._closed:
+                raise ServerError("server has been shut down")
+            if self._httpd is not None:
+                raise ServerError("server is already running")
+            self._stop_event.clear()
+            httpd = _BoundedHTTPServer(
+                (self._config.host, self._config.port),
+                _RunHttpHandler,
+                manager=self._manager,
+                config=self._config,
+                exporter=self._exporter,
+                stop_event=self._stop_event,
+            )
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                name=f"base-harness-server-{httpd.server_address[1]}",
+                daemon=True,
+            )
+            self._httpd, self._thread = httpd, thread
+            thread.start()
+        return self
+
+    def close(self, *, shutdown_manager: bool | None = None, wait_s: float = 5.0) -> None:
+        """Stop HTTP server, wake active SSE streams, and optionally shut down manager."""
+        with self._lock:
+            self._closed = True
+            self._stop_event.set()
+            httpd, thread = self._httpd, self._thread
+            self._httpd, self._thread = None, None
+            should_shutdown = (
+                self._config.owns_manager if shutdown_manager is None else bool(shutdown_manager)
+            )
+            run_mgr_shutdown = should_shutdown and not self._manager_shut_down
+            if run_mgr_shutdown:
+                self._manager_shut_down = True
+        deadline = time.monotonic() + max(0.0, wait_s)
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            finally:
+                try:
+                    httpd.close_active_connections(max(0.0, deadline - time.monotonic()))
+                finally:
+                    httpd.server_close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if run_mgr_shutdown:
+            self._manager.shutdown(wait=True)
+
+    def shutdown(self, *, wait: bool = True, shutdown_manager: bool | None = None) -> None:
+        """Stop server matching `RunManager.shutdown` naming."""
+        self.close(shutdown_manager=shutdown_manager, wait_s=5.0 if wait else 0.2)
+
+    def __enter__(self) -> LocalRunServer:
+        if not self.is_running:
+            self.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+__all__ = [
+    "MASK",
+    "LocalRunServer",
+    "RunManagerProtocol",
+    "ServerConfig",
+    "ServerError",
+]

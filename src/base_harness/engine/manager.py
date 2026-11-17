@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -52,6 +53,7 @@ class _ManagedRun:
     cancel_token: CancellationToken
     done_event: Event = field(default_factory=Event)
     lock: RLock = field(default_factory=RLock)
+    operation_lock: RLock = field(default_factory=RLock)
     status: RunLifecycleStatus = RunLifecycleStatus.QUEUED
     stop_reason: EngineStopReason | None = None
     state: ExplorationState = field(init=False)
@@ -118,6 +120,10 @@ class RunManager:
         max_concurrent_runs: int = 4,
         exporter: RunExporter | None = None,
         on_run_complete: CompletionHook | None = None,
+        update_report: Callable[..., EngineRunResult] | None = None,
+        revalidate: Callable[..., EngineRunResult] | None = None,
+        search_traffic: Callable[..., Any] | None = None,
+        on_run_cleanup: Callable[[Path], None] | None = None,
     ) -> None:
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
             raise ValueError("max_concurrent_runs must be a positive integer")
@@ -129,6 +135,10 @@ class RunManager:
         self._out_dir = Path(out_dir)
         self._exporter = exporter
         self._on_run_complete = on_run_complete
+        self._update_report = update_report
+        self._revalidate = revalidate
+        self._search_traffic = search_traffic
+        self._on_run_cleanup = on_run_cleanup
         self._runs: dict[str, _ManagedRun] = {}
         self._table_lock = RLock()
         self._pool = ThreadPoolExecutor(max_workers=max_concurrent_runs)
@@ -145,8 +155,10 @@ class RunManager:
         """Register and execute an isolated iterative run synchronously or in the background."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         effective_run_id = run_id if run_id is not None else uuid4().hex
-        if not effective_run_id.strip():
-            raise ValueError("run_id must not be blank")
+        if not isinstance(effective_run_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", effective_run_id
+        ):
+            raise ValueError("run_id must be a safe identifier of 1 to 128 characters")
         base_dir = Path(out_dir) if out_dir is not None else self._out_dir
         run_dir = base_dir / effective_run_id
 
@@ -332,12 +344,66 @@ class RunManager:
                 )
             )
 
+    def search_traffic(self, run_id: str, **filters: Any) -> Any:
+        """Search durable traffic using the composition root's scoped reader."""
+        entry = self._require(run_id)
+        if self._search_traffic is None:
+            raise NotImplementedError("traffic search is not configured")
+        return copy.deepcopy(self._search_traffic(run_id, entry.run_dir, **filters))
+
+    def update_report(self, run_id: str, **options: Any) -> EngineRunResult:
+        """Bind evidence and persist a new report revision after a run settles."""
+        return self._update_result(run_id, self._update_report, "report_updated", options)
+
+    def revalidate_run(self, run_id: str, **options: Any) -> EngineRunResult:
+        """Independently revalidate a settled run and retain evidence history."""
+        return self._update_result(run_id, self._revalidate, "revalidation_completed", options)
+
+    def _update_result(
+        self, run_id: str, callback: Callable[..., EngineRunResult] | None,
+        event_name: str, options: Mapping[str, Any],
+    ) -> EngineRunResult:
+        entry = self._require(run_id)
+        if callback is None:
+            raise NotImplementedError(f"{event_name} is not configured")
+        with entry.operation_lock:
+            with entry.lock:
+                if not entry.done_event.is_set() or entry.result is None:
+                    raise EngineError(f"run {run_id!r} has not settled")
+                original = copy.deepcopy(entry.result)
+            updated = callback(original, entry.run_dir, **options)
+            if (
+                updated.run_id != original.run_id
+                or updated.objective != original.objective
+                or updated.status != original.status
+                or updated.stop_reason != original.stop_reason
+            ):
+                raise EngineError("post-run operation changed run identity or lifecycle")
+            snapshots = {s.snapshot_id: s for s in updated.evidence_snapshots}
+            if any(snapshots.get(s.snapshot_id) != s for s in original.evidence_snapshots):
+                raise EngineError("post-run operation removed or altered original evidence")
+            with entry.lock:
+                event = EngineEvent(
+                    seq=(entry.events[-1].seq if entry.events else 0) + 1,
+                    ts=_utc_now_iso(), run_id=run_id, event=event_name,
+                    data={"vulnerabilities_count": len(updated.vulnerabilities),
+                          "evidence_snapshots_count": len(updated.evidence_snapshots)},
+                )
+                with entry.events_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(to_jsonable(event), ensure_ascii=False) + "\n")
+                entry.events.append(event)
+                entry.exports.clear()
+                entry.result = replace(updated, exports=())
+                entry.vulnerabilities = updated.vulnerabilities
+                entry.evidence_snapshots = updated.evidence_snapshots
+                return copy.deepcopy(entry.result)
+
     def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact:
         """Retrieve a concrete report or invoke an injected RunExporter extension."""
         entry = self._require(run_id)
-        with entry.lock:
+        with entry.operation_lock, entry.lock:
             result = entry.result
-            if result is None:
+            if result is None or not entry.done_event.is_set():
                 raise EngineError(f"run {run_id!r} has not finished")
             if fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN} and fmt.value in result.reports:
                 return ExportArtifact(
@@ -443,13 +509,15 @@ class RunManager:
                     ts=ended,
                     run_id=entry.run_id,
                     event=EngineEventType.ENGINE_RUN_FINISHED.value,
-                    data={"status": RunLifecycleStatus.FAILED.value, "error": str(exc)},
+                    data=redact_event_data(
+                        {"status": RunLifecycleStatus.FAILED.value, "error": str(exc)}
+                    ),
                 )
                 entry.events.append(err_event)
                 entry.status = RunLifecycleStatus.FAILED
                 entry.stop_reason = stop_reason
                 entry.ended_at = ended
-                entry.error = str(exc) or type(exc).__name__
+                entry.error = str(redact_event_data(str(exc) or type(exc).__name__))
                 entry.active_intent_ids = ()
                 entry.result = EngineRunResult(
                     run_id=entry.run_id,
@@ -465,4 +533,16 @@ class RunManager:
                     error=entry.error,
                 )
         finally:
-            entry.done_event.set()
+            try:
+                if self._on_run_cleanup is not None:
+                    self._on_run_cleanup(entry.run_dir)
+            except Exception as exc:
+                with entry.lock:
+                    entry.status = RunLifecycleStatus.FAILED
+                    entry.error = str(redact_event_data(str(exc)))
+                    if entry.result is not None:
+                        entry.result = replace(
+                            entry.result, status=entry.status, error=entry.error,
+                        )
+            finally:
+                entry.done_event.set()
