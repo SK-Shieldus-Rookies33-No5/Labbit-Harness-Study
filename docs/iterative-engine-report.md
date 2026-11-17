@@ -83,7 +83,7 @@ flowchart TD
 | 사용자 목표·범위·제약 | 구현 | `ObjectiveSpec`, `ScopeSpec`, `RunConstraints`; 범위 축소·예산·안전한 run ID 검증 |
 | Server / Manager | 구현 | 로컬 HTTP 시작·목록·상태·취소·결과·산출물 API, 커서 이벤트와 SSE; 단일 사용자 loopback 기본값, UI 없음 |
 | Engine | 구현 | 반복 실행, 동시성, 전체 예산, 협력적 취소·무진행 종료; 오프라인 회귀 검증 |
-| Planner | 구현 | `Planner.decide` 결과 피드백; 오프라인 3라운드 완료, 실제 provider 다중 라운드는 아래 검증 한계 참조 |
+| Planner | 구현 | `Planner.decide` 결과 피드백; 오프라인 및 실제 provider 3라운드 완료; live JSON 모드 및 보안 재검증 범위는 아래 참조 |
 | Intent → Worker N개 | 구현 | 기존 `AgentLoop`, 작업별 도구·예산, 격리된 worker ID |
 | Guard / Intercept | 구현 (지원 범위) | 공통 정책 검사 및 실제 HTTP 프록시의 대상·변경 요청 승인 검사, 연결 수·시간 제한 |
 | 도메인 도구·Skill·MCP·셸·HTTP | 구현 (지원 범위) | 기존 도구 + 로컬 Skill 조합, stdio MCP, opt-in argv allowlist 셸; 프로세스 그룹 정리, 원격 MCP/OS sandbox 미지원 |
@@ -96,7 +96,7 @@ flowchart TD
 | 서버 내보내기 + 포매터 | 구현 | Manager 기본 `DefaultRunExporter`, HTTP export endpoint; 원시 로그·임의 경로 제외 |
 | Markdown·CSV·증거 ZIP | 구현 | JSON/Markdown, formula-safe CSV, 마스킹 증거 ZIP·manifest; 원본 및 재검증 증거 포함 |
 
-오프라인 전체 경로는 `examples/run_backend.py`와 `tests/test_backend_e2e.py`에서 3라운드·2 intent·실제 프록시 수집·Reporter·재검증·HTTP/SSE·네 가지 export로 검증한다. 실제 Spark vLLM provider의 단일 라운드 HTTP 수집 및 예산 종료는 확인했다. 다중 라운드 실제 provider 시도는 첫 계획 응답의 잘못된 JSON으로 `planner_error` 종료되어 **실제 모델의 다중 라운드 피드백/목표 완료는 아직 미검증**이다. 이 실패를 성공으로 간주하지 않는다. 최종 전체 테스트 수와 명령별 종료 코드는 [통합 검토 보고서](backend-implementation-review.md), provider별 증거는 [backend-example.md](backend-example.md)를 참조한다.
+오프라인 전체 경로는 `examples/run_backend.py`와 `tests/test_backend_e2e.py`에서 3라운드·2 intent·실제 프록시 수집·Reporter·재검증·HTTP/SSE·네 가지 export로 검증한다. 실제 Spark vLLM의 후속 3회 제한 진단에서 원인은 Markdown fence가 붙은 정상 종료 응답으로 확인했다. Planner 전용 JSON 응답 모드와 완료 판단 예산 수정 후 `backend_live_324d833b`가 3라운드·2 intent·후속 endpoint 탐색·`planner_completed`를 달성했다. 단, 해당 live 실행에서 합성 cookie 값이 보고서 문장에 유출되어 당시 `ok` 판정은 잘못된 것이었다. 모델 표시 헤더 및 worker 출력 경계의 수정은 오프라인 회귀로 검증했으며, 수정 후 live 재실행은 하지 않았다. 최종 전체 테스트 수와 명령별 종료 코드는 [통합 검토 보고서](backend-implementation-review.md), provider별 증거는 [backend-example.md](backend-example.md)를 참조한다.
 
 **Residual Limitations:**
 1. **Daemon-thread tool timeouts vs terminal status:** `DefaultToolExecutor` executes each tool handler inside a daemon thread bounded by `ToolLimits.timeout_s`. An unresponsive blocking I/O or external socket call inside a timed-out handler can outlive its timeout in the background until OS/I/O returns. Consequently, terminal status (`COMPLETED`, `CANCELLED`, `FAILED`) confirms that engine/worker orchestration stopped and artifacts finalized—not that any timed-out background handler thread's external side effects were forcibly terminated.

@@ -407,3 +407,18 @@ cooperative semantics. The caller owns Manager lifecycle unless explicitly trans
 comes from structured immutable snapshots, never arbitrary raw log files. Subprocess/MCP
 adapters own their resources through context managers; the caller retains ownership of adapters
 injected as ToolSpecs. Their cwd/environment restrictions are not an operating-system sandbox.
+
+### Live provider compatibility and observed-credential masking
+
+For providers supporting JSON mode, a separate planner client may be injected with
+`OpenAICompatClient(model_config, response_format={"type": "json_object"})` via
+`create_manager(planner_model=...)`. The option is sent only on tool-free requests; unsupported
+providers may reject it. Strict local JSON/schema validation remains mandatory. The live backend
+example uses this planner-only mode and verifies completion rather than budget termination.
+
+Iterative workers additionally mask exact occurrences of observed credential values (8+ characters)
+in outgoing findings, final text, and events. HTTP credential header values are masked in tool
+presentation while raw in-memory exchanges remain available for verification. This is not general
+secret detection: transformed, unknown, short, or body-only free-text secrets may remain; response
+bodies stay model-visible, and single-loop `Harness.run` has only the header presentation change.
+See the dated live diagnosis and offline leak regression in [backend-example.md](backend-example.md).

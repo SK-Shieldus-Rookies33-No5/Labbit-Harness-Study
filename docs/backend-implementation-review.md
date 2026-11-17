@@ -1,6 +1,6 @@
 # Backend implementation and integration review
 
-Status: **backend implementation integrated; live multi-round acceptance incomplete**, 2026-11-17. Baseline: `d3ea043`; no commits or pushes made for this task. Historical 451-test evidence in `iterative-engine-report.md` belongs to that baseline, not this implementation.
+Status: **live multi-round traversal verified; observed leak fixed and verified offline**, 2026-11-17. Baseline: `d3ea043`. The coordinator subsequently committed the integrated backend in six feature commits (`0b0ac14`, `d2567c5`, `e46df28`, `01d66ea`, `dec61cb`, `841ecee`); this reviewer made no commits or pushes. Historical 451-test evidence in `iterative-engine-report.md` belongs to that baseline, not this implementation.
 
 ## Scope and ownership
 
@@ -28,7 +28,7 @@ Existing user changes to `.gitignore`, provider examples, `examples/run_iterativ
 7. Initial reports could retain credentials before Reporter ran. Review required sanitization before initial persistence as well as in revisions/exports.
 8. Manager now rejects unsafe run identifiers and preserves run identity/original snapshots during post-run updates. Same-run mutations and exports serialize while snapshots remain available.
 
-## Final verification
+## Initial integration verification (historical 543-test baseline)
 
 All implementation workers settled; the reviewer then ran the complete integrated suite once:
 
@@ -56,26 +56,74 @@ cooperative cancellation, monotonic events/SSE settlement, and all four artifact
 revalidation snapshots are included in results and evidence ZIP, while initial finding references
 remain unchanged. No raw log files are included in exports.
 
-## Actual-provider evidence and remaining acceptance gap
+## Follow-up diagnosis, live evidence, and offline leak fix
 
-The configured Spark vLLM provider (`orcarouter/Qwen3.8-27B-Uncensored-FP8`) was reachable.
-Earlier bounded single-round runs exercised real planner/worker HTTP requests through the proxy,
-including one finding, and stopped on `max_total_intents` / `max_total_steps`. Those are evidence
-of live traversal and budget enforcement, **not objective completion or iterative feedback**.
+Exactly three additional bounded attempts were authorized and used; no further live requests were
+made after attempt 3. All tool traffic targeted the authorized loopback fixture. Metadata-only SDK
+instrumentation recorded field presence/types, lengths, finish reasons, usage, JSON validity,
+planner round index, and prior-summary count; private response/reasoning text is excluded from
+these diagnostics and this report.
 
-One subsequent bounded attempt allowed 3 rounds, 2 total intents, 16 total steps, and 10 total tool
-calls, with an explicit discover → inspect discovered endpoint → complete objective. Run
-`backend_live_f79d17cc` failed before executing any intent with
-`malformed plan JSON: Expecting value: line 1 column 1 (char 0)`; `multi_round_feedback_verified=False`.
-No retry/tuning loop followed. The example used documented in-memory provider overrides
-(`reasoning_effort="none"`, `timeout_s=60`, `max_tokens=2048`); no provider files were changed.
+1. A diagnostic planner call with reasoning enabled returned valid JSON (`content_length=1017`,
+   `reasoning_length=405`, `finish_reason=stop`). Normalization already separated reasoning and
+   final content correctly; no reasoning-to-answer fallback was needed.
+2. `backend_live_98d4adde` reproduced the error with non-empty Markdown-fenced content
+   (`content_length=957`, `finish_reason=stop`, no reasoning, no truncation). The plain JSON
+   parser correctly rejected the fence at character zero. This establishes a response-format
+   compatibility problem rather than an unavailable provider or token-exhaustion explanation.
+3. `backend_live_324d833b` used planner-only `response_format={"type":"json_object"}` and
+   completed **3 rounds / 2 intents / 11 steps / 8 tool calls** with `planner_completed`.
+   Round 2 received one prior summary and fetched `/api/items?id=1` after Round 1 fetched `/`;
+   Round 3 received two summaries and one finding and chose complete. Worker requests omitted
+   response_format. This is actual multi-round feedback and objective-completion evidence.
 
-Consequently **the complete requested live-provider acceptance is not achieved**. There is no known
-failing offline implementation test; the unresolved validation dependency is a provider response
-that satisfies the planner JSON contract across multiple rounds. A future bounded run with a
-compliant configuration/provider must establish that evidence. Full observed run details and
-commands are retained in [backend-example.md](backend-example.md). This report does not treat the
-failed live attempt as successful completion.
+The narrow client addition is opt-in and only sends response_format for tool-free requests;
+strict planner JSON/schema validation still rejects empty, fenced, prose-prefixed, and truncated
+responses. The example now leaves a third-intent budget slot available for the final planner
+completion decision and requires real completion/feedback/second-endpoint evidence instead of
+accepting any terminal budget stop. Explicit provider-file inputs now consistently receive bounded
+runtime overrides (45-second call timeout, 2048 tokens, no retries, reasoning disabled) without
+editing provider files. Detailed safe evidence is in [backend-example.md](backend-example.md).
+
+**Attempt 3 was not a clean security acceptance run:** its old predicate printed `ok` despite
+`server.secrets_masked=False`. The model copied the synthetic Set-Cookie value from raw HTTP tool
+output into free-text rationale, limitations, and final text. Name-based export masks could not
+recognize that bare value. Historical results are retained with this correction; no post-fix live
+rerun is claimed.
+
+The delegated leak-fix worker (`ctx_a0973cec721c`) exhausted quota and closed failed before edits.
+The user supplied the replacement offline implementation, which the reviewer inspected and
+accepted, including the `app.py` change: `_LoopIntentWorker` is the existing composition boundary
+where the raw per-worker store and all outgoing results meet. Model-facing HTTP header summaries,
+extracts, and comparisons now mask credential values. The worker harvests actually observed
+credential values in memory and masks exact occurrences in outgoing findings/final text/events
+before reports and engine state receive them; raw transactions remain available for quote
+verification. Shared helpers own the masking rules. SDK ownership is closed explicitly.
+
+A meaningful offline regression recreates the observed live finding shape, including the bare
+quoted cookie in limitations. It verifies model-facing outputs, every run file, HTTP results,
+artifacts, SSE, Markdown/JSON/CSV, and decoded ZIP members; non-secret finding text, evidence quote,
+and original snapshots remain. The supplied implementation was mutation-checked by its author
+against disabling either masking layer. The live predicate now rejects either traffic or server
+masking failure as `failed:secrets_not_masked` with exit 1.
+
+Residual limits: exact-match prose masking applies to observed credentials of at least eight
+characters in recognized locations. Transformed/short/previously unknown secrets and body-only
+free-text secrets are outside that guarantee. Response bodies remain model-visible. Single-loop
+`Harness.run` receives header masking but not this iterative-worker output boundary. No broad
+claim that arbitrary secrets are removed is made.
+
+### Follow-up verification
+
+Reviewer ran `uv run pytest -ra`: **552 passed in 38.15s**, exit 0, with no failures or skips
+(log: `/tmp/base-harness-backend-task/pytest-followup.log`). Full-repository `uv run ruff check .`
+and `git diff --check` passed (exit 0); the supplied offline CLI run exited 0. No additional live attempt
+was made. The remaining post-baseline files for the coordinator's subsequent feature commit are:
+`src/base_harness/{app,redaction}.py`, `src/base_harness/model/openai_compat.py`,
+`src/base_harness/planner/iterative.py`, `src/base_harness/tools/builtin/http.py`,
+`tests/test_{http_tools,model,planner,backend_e2e}.py`, `examples/run_backend.py`,
+`docs/backend-example.md`, and reviewer updates to `docs/backend-implementation-review.md`,
+`docs/iterative-engine-report.md`, and `docs/planner.md`. Unrelated working-tree edits remain excluded.
 
 ## Public usage
 
@@ -124,7 +172,7 @@ contracts and lifecycle ownership.
 Existing `.gitignore`, provider examples, and `examples/run_iterative.py` edits belong to other
 work and were not authored by this task. The user's target Mermaid diagram is preserved verbatim;
 its 15-row implementation checklist is updated with supported protocol/check boundaries and the
-live-validation gap. No commits, pushes, remote settings changes, UI, or whole-branch merges.
+dated live evidence and offline leak-fix boundaries. The parent coordinator committed the baseline; no reviewer commits/pushes, remote settings changes, UI, or whole-branch merges were performed.
 
 ## Ownership and limits
 
