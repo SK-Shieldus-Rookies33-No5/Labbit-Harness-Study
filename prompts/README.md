@@ -1,0 +1,56 @@
+# prompts/
+
+모델에 전달되는 **정적 지시문의 유일한 원본**이다. 코드는 `base_harness.prompts.load_prompt`로 읽는다.
+동적 값(스키마 JSON, 도구 목록, 사용자 목표·제약)은 파일에 넣지 않고 코드가 치환한다.
+
+## 폴더 규칙
+
+- 공통/역할 프롬프트: `prompts/<역할>/` (`worker/`, `planner/`, 필요 시 `common/`).
+- 도구 전용: `prompts/tools/<tool-name>/...` — 도구 파일을 루트에 평평하게 두지 않는다.
+- 프로필 전용: `prompts/profiles/<profile-name>/...` — 실제로 쓰일 때만 만든다.
+- 파일은 UTF-8, 끝의 개행 하나는 로드할 때 제거된다. 빈 파일은 오류다.
+
+## 파일 → 사용처 → 자리표시자
+
+| 파일 | 사용 코드 | 자리표시자 |
+|---|---|---|
+| `worker/system.md` | `loop/prompts.py` `DEFAULT_SYSTEM_PROMPT` | `sqli_verdict` |
+| `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (SQLi 판정 규칙) | 없음 |
+| `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
+| `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
+| `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
+| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
+| `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |
+| `planner/finalize_system.md` | `build_finalize_messages` | 없음 |
+| `planner/plan_system.md` | `planner/planning.py` `Planner.plan` | `schema`, `limits`, `tool_schemas` |
+
+코드에 남긴 것: 반복 호출 경고(`loop/agent_loop.py`), 도구 출력 경계/경고 줄, user 메시지의 JSON payload —
+런타임 값으로 조립되는 하네스 출력이다.
+
+## 사용법
+
+```python
+from base_harness.prompts import load_prompt
+
+text = load_prompt("planner/plan_system.md", schema=..., limits=..., tool_schemas=...)
+```
+
+- 자리표시자는 `{{name}}`. 단일 패스 치환이라 JSON 중괄호와 값 속의 `{{...}}`는 그대로 둔다.
+- 값 누락·미사용, 파일 없음/비어 있음, 경로 탈출(`..`, 절대 경로, 심볼릭 링크)은 `PromptError`
+  (파일명과 자리표시자를 포함). 내장 사본으로의 조용한 대체는 없다.
+- 이름은 `prompts/` 기준 `/` 구분 상대 경로이고 하위 폴더를 허용한다.
+
+## 디렉터리 해석과 재정의
+
+1. `load_prompt(..., prompts_dir=Path)` 인자(명시한 경우만, 환경 변수는 쓰지 않는다)
+2. 설치된 패키지의 `base_harness/_prompt_files` (wheel 빌드가 루트 `prompts/`를 복사)
+3. 소스 체크아웃의 루트 `prompts/` (editable 설치)
+
+작업 디렉터리와 무관하다.
+
+## 패키징
+
+빌드 백엔드는 hatchling이다 (`uv_build`는 module-root 밖 디렉터리를 wheel에 넣을 수 없다).
+`pyproject.toml`의 `force-include`가 `prompts` → `base_harness/_prompt_files`로 매핑하므로
+복사본을 손으로 관리하지 않는다. sdist에도 `prompts/`가 포함된다.

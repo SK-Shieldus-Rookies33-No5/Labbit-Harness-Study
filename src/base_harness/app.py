@@ -30,6 +30,7 @@ from base_harness.planner import (
     RestrictedExecutor,
 )
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     IntentWorker,
     ModelClient,
@@ -312,10 +313,12 @@ class Harness:
                 ),
                 system_prompt=(
                     self._system_prompt
-                    + "\n\nAssigned specialist task: "
-                    + task.id
-                    + "\n"
-                    + task.instructions
+                    + "\n\n"
+                    + load_prompt(
+                        "worker/specialist_task.md",
+                        task_id=task.id,
+                        instructions=task.instructions,
+                    )
                 ),
             )
             outputs[task.id] = output
@@ -1146,10 +1149,10 @@ class _LoopIntentWorker:
         )
         prompt_parts = [
             self._system_prompt,
-            f"Assigned exploration intent ({intent.id}): {intent.intent}",
+            load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
         ]
         if intent.target:
-            prompt_parts.append(f"Assigned target: {intent.target}")
+            prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
         prompt_parts.append(intent.instructions)
         system_prompt = "\n\n".join(prompt_parts)
 

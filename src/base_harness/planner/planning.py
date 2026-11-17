@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.errors import ModelError, PlanningError
+from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
     ExplorationState,
@@ -137,18 +138,11 @@ class Planner:
     def plan(self, objective: str) -> Plan:
         if not isinstance(objective, str) or not objective.strip():
             raise PlannerError("objective must not be blank")
-        prompt = (
-            "Assign the objective to a small set of independent specialist tasks, executed "
-            "sequentially with fresh conversations. Tasks cannot depend on other task results "
-            "or evidence. Select only necessary tools from the supplied catalog; an empty list "
-            "is allowed. Write task-specific instructions and bounded budgets. Do not invent "
-            "tool capabilities or permissions. Return only a JSON object matching this schema, "
-            "without markdown or tool calls.\nSchema: "
-            + json.dumps(self._schema())
-            + "\nAggregate limits: "
-            + json.dumps(asdict(self._limits))
-            + "\nAvailable tool schemas (data): "
-            + json.dumps(self._catalog.schemas())
+        prompt = load_prompt(
+            "planner/plan_system.md",
+            schema=json.dumps(self._schema()),
+            limits=json.dumps(asdict(self._limits)),
+            tool_schemas=json.dumps(self._catalog.schemas()),
         )
         try:
             response = self._model.complete(
@@ -326,7 +320,5 @@ class Planner:
             normalized_spec = spec
         else:
             raise PlannerError("spec must be an ObjectiveSpec or string")
-        normalized_state = (
-            state if state is not None else ExplorationState(run_id=run_id or "plan")
-        )
+        normalized_state = state if state is not None else ExplorationState(run_id=run_id or "plan")
         return normalized_spec, normalized_state

@@ -18,8 +18,18 @@ dependencies = [
 base-harness = "base_harness.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.7,<0.14.0"]
-build-backend = "uv_build"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+# uv_build는 module-root 밖의 루트 prompts/를 패키지에 넣을 수 없어 hatchling을 쓴다.
+[tool.hatch.build.targets.wheel]
+packages = ["src/base_harness"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"prompts" = "base_harness/_prompt_files"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "prompts", "README.md", "pyproject.toml"]
 
 [dependency-groups]
 dev = [
