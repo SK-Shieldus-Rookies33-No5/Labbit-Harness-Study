@@ -1,0 +1,193 @@
+# 실행 한도 (Execution limits)
+
+이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
+근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
+
+- 시간 예산: `types.py` `RunConstraints`, `deadline.py`, `engine/runtime.py` 모듈 독스트링
+- 루프·도구·모델: `config.py`, `loop/agent_loop.py`, `tools/executor.py`, `model/openai_compat.py`
+- 실험 JSON: `experiment.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
+
+## 1. 한도의 출처와 우선순위
+
+| 한도 | 실험 JSON (`experiment-1`) | HTTP `POST /runs` `constraints` | 라이브러리 객체 | 환경 변수 (`.env`) |
+|---|---|---|---|---|
+| 라운드·intent·전체 예산·동시성·무진전·플래너 도구 | `budgets.*` | `constraints.*` | `RunConstraints` | 없음 |
+| 실행 시간 (`max_run_seconds`, `planner_round_timeout_s`, `request_timeout_s`, `finalize_reserve_s`) | `timeouts.run_s` / `planner_round_s` / `request_s` / `finalize_reserve_s` | `constraints.max_run_seconds` 등 | `RunConstraints` | 없음 |
+| 워커 루프 (`max_steps`, `max_tool_calls`, `repeat_call_limit`, `max_truncated_retries`, `stop_after_findings`) | `loop.*` | 없음 | `LoopLimits` | `HARNESS_MAX_STEPS`, `HARNESS_MAX_TOOL_CALLS`, `HARNESS_REPEAT_CALL_LIMIT`, `HARNESS_MAX_TRUNCATED_RETRIES`, `HARNESS_STOP_AFTER_FINDINGS` |
+| 도구 호출 타임아웃·출력 크기 | `timeouts.tool_s` | 없음 | `ToolLimits` | `HARNESS_TOOL_TIMEOUT`, `HARNESS_MAX_TOOL_OUTPUT_CHARS`, `HARNESS_MAX_RESPONSE_BYTES` |
+| 모델 호출 타임아웃·출력 상한·재시도·추론 | 없음 | 없음 | `ModelConfig` | provider JSON만: `timeout_s`, `max_output_tokens`, `reasoning.effort`, `max_retries` |
+| 매니저 대기 한도 | `timeouts.run_wait_s` | 없음 | 없음 (`RunManager.wait(timeout_s=)`) | 없음 |
+
+**우선순위**
+
+- 실험 러너(`base_harness.experiment`)는 JSON을 완전한 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 `target.allowed_hosts`만 넘기고 경로 허용과 승인은 비운 상태다. 모델은 provider 파일에서만 온다.
+- HTTP 요청은 `constraints`에 없는 키를 `400 invalid_constraints`로 거부한다. 생략한 키는 `RunConstraints` 기본값이다.
+- 라이브러리는 명시한 인자가 기본값보다 우선한다. `HarnessConfig.from_env()`는 `LoopLimits`와 `ToolLimits`만 `HARNESS_*`에서 읽는다. `RunConstraints`에는 환경 변수가 없다.
+- provider 파일 선택: `--provider-file` > JSON의 `provider_file` > 환경 `LLM_PROVIDER_FILE`. 셋 다 없으면 `no model provider file selected` 오류이며 대체 값은 없다.
+
+### 기본값 (정본)
+
+**RunConstraints** (`types.py`)
+
+| 필드 | 기본값 | 의미 |
+|---|---|---|
+| `max_rounds` | 4 | 플래너 라운드 상한 |
+| `max_intents_per_round` | 4 | 라운드당 intent 상한 |
+| `max_total_intents` | 8 | 실행 전체 intent 상한 |
+| `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커) |
+| `max_total_tool_calls` | 60 | 실행 전체 도구 호출 상한 |
+| `max_concurrency` | 2 | 라운드 안 워커 동시 실행 수 |
+| `max_no_progress_rounds` | 2 | 연속 무진전 라운드 상한 |
+| `stop_on_worker_failure` | `False` | 워커 실패 시 나머지 intent 중단 |
+| `planner_tools` | `()` | 플래너에 허용하는 도구 이름 (빈 값이면 플래너 도구 없음) |
+| `max_planner_steps_per_round` | 8 | 플래너 한 결정의 모델 단계 상한 |
+| `max_planner_tool_calls_per_round` | 8 | 플래너 한 결정의 도구 호출 상한 (`planner_tools`일 때만 의미) |
+| `max_plan_chars` | 32,000 | 플래너 계획(JSON)과 최종 합성 텍스트의 글자 수 상한 |
+| `max_run_seconds` | 1800 | 실행 전체 벽시계 한도 (`None` = 무제한) |
+| `planner_round_timeout_s` | 300 | 플래너 결정 1회의 한도 (`None` = 비활성) |
+| `request_timeout_s` | `None` | 모델 호출 1회의 추가 상한 (`None`이면 provider `timeout_s`만 적용) |
+| `finalize_reserve_s` | 120 | 최종 합성용으로 `max_run_seconds`에서 떼어 두는 시간 |
+
+기본값 변경 기록: `max_run_seconds` 1800초는 이전에 시간 제한이 없던 라이브러리 호출자에게 새 동작이다. 30분을 넘는 실행은 `deadline_exceeded`로 끝난다. 무제한이 필요하면 `None`(실험 JSON은 `run_s: null`)을 쓴다. 플래너 라운드 상한 `max_planner_steps_per_round`·`max_planner_tool_calls_per_round`의 기본값은 예전 2/2에서 8/8로 바뀌었다. 2/2는 플래너 도구 사용을 사실상 막았다.
+
+**LoopLimits** (워커 한 intent의 루프, `config.py`)
+
+| 필드 | 기본값 | 의미 |
+|---|---|---|
+| `max_steps` | 12 | 모델 호출 횟수 상한 |
+| `max_tool_calls` | 30 | 도구 호출 상한 |
+| `repeat_call_limit` | 3 | 같은 (도구, 인자) 호출을 이 횟수째부터 실행하지 않음 |
+| `max_truncated_retries` | 2 | 잘린 응답(`finish_reason=length`)을 연속 허용하는 횟수 |
+| `stop_after_findings` | 0 | 0이면 비활성. 양수면 그 수만큼 Finding이 쌓이면 중단 |
+
+**ToolLimits** (`config.py`)
+
+| 필드 | 기본값 | 의미 |
+|---|---|---|
+| `timeout_s` | 30 | 도구 호출 1회의 타임아웃 (단, 도구 스펙이 자체 `timeout_s`를 가지면 그 값) |
+| `max_output_chars` | 20,000 | 모델에 전달하는 도구 출력 상한 (초과분은 잘림 표시) |
+| `max_response_bytes` | 1,000,000 | HTTP 응답 본문 수신 상한 |
+
+**ModelConfig** (`config.py`, provider JSON)
+
+| JSON 키 | 기본값 | 의미 |
+|---|---|---|
+| `timeout_s` | 600 | 모델 HTTP 요청 1회의 타임아웃 (0은 거부) |
+| `max_output_tokens` | 2048 | 응답 1회의 출력 토큰 상한 |
+| `reasoning.effort` | 키 생략 시 **요청에 `reasoning` 객체를 넣지 않음** | 값이 있으면 `reasoning: {effort}` 전송 |
+| `max_retries` | 2 | 일시 오류 재시도 횟수 (연결·타임아웃·429·5xx) |
+| `temperature` | 0.0 | 샘플링 온도 |
+
+참고: `ModelConfig()`를 직접 만들면 `reasoning_effort`의 기본값은 `"none"`이지만, provider JSON에서 읽으면 `reasoning`을 생략할 때 빈 값이 된다.
+
+**실험 JSON `timeouts`** (`experiment.py`)
+
+| 키 | 기본값 | 대응 필드 | 비고 |
+|---|---|---|---|
+| `run_s` | 1800 | `max_run_seconds` | `null` 허용 (무제한) |
+| `planner_round_s` | 300 | `planner_round_timeout_s` | `null` 허용 |
+| `request_s` | `null` | `request_timeout_s` | `null` 허용 |
+| `finalize_reserve_s` | 120 | `finalize_reserve_s` | |
+| `tool_s` | 30 | `ToolLimits.timeout_s` | |
+| `run_wait_s` | `run_s` + 60 (`run_s`가 `null`이면 86400) | 매니저 대기 한도 | 초과하면 취소 |
+
+실험 JSON 관계 검사: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s + 1`. 위반하면 설정 오류(종료 코드 64)다. 키별 허용 범위는 [experiments/README.md](../experiments/README.md)의 표를 본다.
+
+## 2. 범위와 단위
+
+| 범위 | 한도 | 단위 | 적용 대상 |
+|---|---|---|---|
+| 실행 전체 | `max_run_seconds` | 초 (단조 시계) | 실행 시작부터 끝까지. 작업 마감은 `max_run_seconds − finalize_reserve_s` |
+| 플래너 라운드 | `planner_round_timeout_s` | 초 | 플래너 `decide()` 1회 (도구 호출 포함) |
+| 워커 intent | `LoopLimits.max_steps`, `max_tool_calls` 등 | 개수 | intent 1개의 `AgentLoop`. 플래너가 낸 intent 값은 `LoopLimits`를 넘을 수 없다 |
+| 모델 요청 | `request_timeout_s`, provider `timeout_s` | 초 | HTTP 요청 1회. 재시도마다 새로 적용 |
+| 도구 호출 | `ToolLimits.timeout_s` (또는 `ToolSpec.timeout_s`) | 초 | 도구 핸들러 1회 |
+| 최종 합성 | `finalize_reserve_s` | 초 | 작업이 멈춘 뒤 받는 새 마감 (합성 호출 1회) |
+
+## 3. 남은 시간에 따른 자르기
+
+시간 한도는 **실행을 강제로 죽이지 않는다.** 새 단계의 시작을 막고, 대기와 I/O 타임아웃을 남은 시간으로 줄인다.
+
+- **작업 마감** `W = 시작 + max_run_seconds − finalize_reserve_s`. 라운드·intent·워커는 시작 전에 `W`까지 남은 시간이 `MIN_PHASE_SECONDS`(1초) 이상인지 확인한다. 부족하면 시작하지 않고 `IncompleteWork`(`timeout`)을 남긴다.
+- **라운드 마감** `R = min(planner_round_timeout_s, W 남은 시간)`. 라운드 마감을 넘기면 그 라운드만이 아니라 **실행 전체가 `deadline_exceeded`로 끝난다**(이후 합성 시도). 기록은 `round_timeout`이다.
+- **모델 요청** `timeout = min(provider timeout_s, request_timeout_s, 남은 시간)`. 남은 시간이 0 이하이면 호출하지 않는다.
+- **재시도 대기** 지수 백오프 1초, 2초, 4초(`2^attempt`). 남은 시간이 대기 시간 이하이면 재시도하지 않고 `DeadlineExceeded`로 끝난다.
+- **도구 호출** `timeout = min(도구 타임아웃, 남은 시간)`. 도구 타임아웃은 `ToolSpec.timeout_s`가 있으면 그 값이 `ToolLimits.timeout_s`(`HARNESS_TOOL_TIMEOUT`, 실험 `tool_s`)를 **대체**한다(더 길 수도 있다). `request_timeout_s`는 도구에 적용하지 않는다. 남은 시간이 없으면 정책 검사 전에 `timeout`으로 끝난다.
+- **워커 루프**는 단계 사이마다 마감을 확인하고, 지났으면 `StopReason.TIMEOUT`으로 끝난다.
+- **최종 합성**은 작업이 멈춘 뒤 새 `finalize_reserve_s`를 받는다. 합성이 시간을 넘기면 `synthesis_status=failed`이며, 실행은 정상 종료한다.
+- **벽시계 상한**: 전체 소요 ≤ `max_run_seconds` + 약 2 × `ABANDON_GRACE_SECONDS`(1초) + 폴링 주기(0.02초). 작업 중단 뒤에도 합성에 예약분을 한 번 더 주기 때문이다.
+
+## 4. 비용 보호 (호출·토큰)
+
+| 한도 | 기본값 | 범위 | 동작 |
+|---|---|---|---|
+| `max_total_intents` | 8 | 실행 전체 | 라운드 시작 때 예약한다. 넘치는 intent는 `budget`으로 버린다 |
+| `max_total_steps` | 24 | 실행 전체 (플래너 + 워커) | 예약 방식이라 동시 워커도 넘지 못한다. 0 이하가 되면 `max_total_steps`로 끝난다 |
+| `max_total_tool_calls` | 60 | 실행 전체 | 같은 방식. 0 이하가 되면 `max_total_tool_calls`로 끝난다 |
+| `max_rounds` | 4 | 실행 | 라운드 수 도달 시 `max_rounds`로 끝난다 |
+| `max_intents_per_round` | 4 | 라운드 | 플래너 결정의 intent 수 상한 |
+| `max_planner_steps_per_round` | 8 | 플래너 결정 1회 | 전체 남은 단계 수로도 줄어든다 |
+| `max_planner_tool_calls_per_round` | 8 | 플래너 결정 1회 | `planner_tools`가 있을 때만 쓰인다 |
+| `max_plan_chars` | 32,000 | 계획·합성 텍스트 | 넘으면 파싱 오류(플래너 실패 또는 합성 실패) |
+| `max_output_tokens` | 2048 | 모델 응답 1회 | 요청에 실린다. 워커 루프에서 잘린 응답(`finish_reason=length`)은 `max_truncated_retries`만큼 재시도한 뒤 `output_truncated`로 끝난다 |
+
+**토큰 회계**: 실행 전체의 입력·출력 토큰 합산과 토큰 예산은 **없다.** 응답의 `usage`는 응답 객체에만 기록되며, 엔진이나 루프가 합산하거나 한도로 쓰지 않는다. 따라서 총 토큰은 호출 상한(단계·도구 호출·라운드)과 응답 1회 상한(`max_output_tokens`)의 곱으로만 간접적으로 제한된다.
+
+## 5. 무진전과 동시성
+
+- **무진전** (`max_no_progress_rounds`, 기본 2): 라운드가 새 상태(새 Finding, 새 자산, 새 OK 관찰, 새 도구 없는 결론)를 만들지 못하면 카운터가 오른다. 연속으로 이 값에 이르면 `no_progress`로 끝난다(상태 `COMPLETED`, 목표 `incomplete`, 종료 코드 2). 의미 정의는 [planner.md](planner.md)를 본다.
+- **워커 동시성** (`max_concurrency`, 기본 2): 라운드마다 만드는 워커 풀 크기는 `min(max_concurrency, intent 수)`다.
+- **실행 동시성** (`RunManager(max_concurrent_runs=…)`, `Harness.create_manager()` 기본 4): 백그라운드 실행을 담는 풀 크기다. `RunConstraints`의 값이 아니다.
+- 한 워커 안의 도구 호출은 순차 실행한다.
+
+## 6. 결과: 중단 사유, 목표 결과, 종료 코드
+
+**EngineStopReason → ObjectiveOutcome → 종료 코드** (`derive_objective_outcome`, `objective_exit_code`)
+
+| 중단 사유 (`stop_reason`) | 목표 결과 (`objective_outcome`) | 종료 코드 |
+|---|---|---|
+| `planner_completed` | `achieved` | 0 |
+| `planner_aborted`, `planner_error`, `worker_failed` | `failed` | 1 |
+| 실행 상태 `FAILED` | `failed` | 1 |
+| `max_rounds`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`, `no_progress`, `deadline_exceeded` | `incomplete` | 2 |
+| `cancelled` (또는 실행 상태 `CANCELLED`) | `cancelled` | 130 |
+
+- 플래너가 `COMPLETE`를 선언했다면 중간에 intent가 버려졌어도 `achieved`다.
+- 목표 결과가 없거나 종료되지 않았으면 `failed`(1)로 본다.
+- **합성 상태** (`synthesis_status`): `not_attempted`(합성 조건 아님: 플래너 완료, 실패, 취소 등), `completed`, `unavailable`(플래너에 합성 기능이 없거나 단계 예산이 없음), `failed`(호출 실패, 시간 초과, 빈 텍스트).
+
+**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
+
+**워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `output_truncated`, `timeout`.
+
+**이벤트**: `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`), `cancel_requested`, `engine_run_finished`.
+
+**CLI 종료 코드** (`python -m base_harness.experiment run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
+
+## 7. 취소와 버려진 작업
+
+- `cancel_run()`: 아직 시작하지 않은 실행은 즉시 `CANCELLED`가 된다. 실행 중이면 상태가 `CANCEL_REQUESTED`가 되고 취소 토큰이 세워진다.
+- 엔진은 플래너·합성·워커 대기에서 취소를 본다. 끝나지 않은 호출은 **실시간 1초 유예** 뒤 버려지고, 실행은 시간 예산을 기다리지 않고 `CANCELLED`(130)로 끝난다.
+- **Python 스레드와 원격 HTTP 요청은 강제로 죽일 수 없다.** 시간 한도와 취소는 대기와 I/O 타임아웃만 줄인다.
+- 버려진 스레드가 나중에 돌려준 결과는 버린다. 실행이 열려 있으면 `late_result_discarded`를 남기고, 이미 끝났으면 조용히 센다. 결과·상태·보고서·엔진 이벤트는 바뀌지 않는다.
+- **원시 기록은 예외다.** 버려진 워커의 트래픽·트랜잭션 기록은 I/O가 끝날 때까지 실행 종료 뒤에도 추가될 수 있다. 이 기록은 실제로 보낸 요청의 증거이며 정상 결과에 합치지 않는다.
+- `RunManager.wait(run_id, timeout_s=…)`는 시간이 지나면 `TimeoutError`만 던지고 실행을 취소하지 않는다. 실험 러너는 `run_wait_s`가 지나면 취소하고 15초를 더 기다린 뒤, 그때도 끝나지 않았으면 현재 스냅샷으로 종료 코드 1을 돌려준다(트레이스백 없음).
+
+## 8. 도메인별 한도 (각 문서가 정본)
+
+| 영역 | 한도 예 | 문서 |
+|---|---|---|
+| 트래픽 캡처 프록시 | `max_request_body_bytes`, `upstream_timeout_s`, `client_timeout_s`, `max_request_duration_s`, `max_total_requests` | [traffic.md](traffic.md) |
+| 로컬 HTTP 제어면·SSE | `max_concurrent_connections`, `max_concurrent_streams`, `request_timeout_s`, `max_stream_duration_s`, 이벤트 페이지 크기 | [server.md](server.md) |
+| 도구 어댑터 | `ShellAdapter`·`MCPAdapter`의 `timeout_s`, 출력 크기 | [adapters.md](adapters.md) |
+| 상태 변경 승인 | 승인 기록의 `max_calls`, `expires_at` | [README](../README.md#상태-변경-요청의-승인) |
+
+## 9. 설정 예
+
+```json
+"budgets": {"max_total_tool_calls": 40, "max_planner_steps_per_round": 4},
+"loop": {"max_steps": 8, "max_tool_calls": 15},
+"timeouts": {"run_s": 900, "planner_round_s": 180, "finalize_reserve_s": 90, "tool_s": 20}
+```
+
+위 값은 예시일 뿐 권장값이 아니다. `check` 명령으로 검증하고 유효 설정(`experiment.effective.json`)을 확인한다.

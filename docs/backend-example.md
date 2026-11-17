@@ -1,8 +1,11 @@
 # End-to-End Backend Acceptance Example & Test Guide
 
-`examples/run_backend.py` and `tests/test_backend_e2e.py` demonstrate and verify the
+`tests/support/backend_acceptance.py` (maintainer acceptance CLI, moved from the
+removed `examples/run_backend.py`) and `tests/test_backend_e2e.py` demonstrate and verify the
 `base-harness` backend execution pipeline against an isolated loopback HTTP fixture
-(`SyntheticBackendServer`) with no external network access.
+(`SyntheticBackendServer`) with no external network access. For the user-facing staged
+scripts (HTTP tools, proxy evidence, planner rounds, reporting; real APIs against your own
+authorized target, no bundled server or fake model) see [`examples/README.md`](../examples/README.md).
 
 ---
 
@@ -14,7 +17,7 @@ Runs the full multi-round pipeline end-to-end against `SyntheticBackendServer` (
 using `BackendAcceptanceOfflineModel` (no external LLM or network dependency):
 
 ```sh
-uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo
+uv run python tests/support/backend_acceptance.py --out-dir /tmp/harness-backend-demo
 ```
 
 Exits `0` and prints a JSON verification summary to stdout.
@@ -29,9 +32,9 @@ live-model run **strictly scoped to the local loopback `SyntheticBackendServer`*
 headroom for Round 3 `planner_completed`:
 
 ```sh
-uv run python examples/run_backend.py --live --provider-file providers/basalt.json --out-dir /tmp/harness-backend-live
+uv run python tests/support/backend_acceptance.py --live --provider-file providers/basalt.json --out-dir /tmp/harness-backend-live
 # or select the file through the environment instead of the flag:
-LLM_PROVIDER_FILE=providers/basalt.json uv run python examples/run_backend.py --live
+LLM_PROVIDER_FILE=providers/basalt.json uv run python tests/support/backend_acceptance.py --live
 ```
 
 **Provider selection precedence** (no fallback, no directory scanning):
@@ -68,7 +71,7 @@ content of every evidence-ZIP member.
 
 ```sh
 uv run pytest -v tests/test_backend_e2e.py
-uv run ruff check examples/run_backend.py tests/test_backend_e2e.py
+uv run ruff check tests/support/backend_acceptance.py tests/test_backend_e2e.py
 ```
 
 The tests isolate provider selection from the real `.env` (`load_dotenv` is stubbed and
@@ -94,7 +97,7 @@ SyntheticBackendServer (127.0.0.1:0, /, /api/items?id=1, /api/legacy?id=1)
 ### Native Manager Wiring (Zero Fallback Patches)
 
 - `Harness(..., use_http_proxy=True)` and `Harness.create_manager(..., exporter=DefaultRunExporter(), use_http_proxy=True)` (`src/base_harness/app.py`) natively wire `search_traffic`, `update_report`, `revalidate_run`, `on_run_complete`, and `on_run_cleanup`.
-- `examples/run_backend.py` and `tests/test_backend_e2e.py` contain zero private callback patches or fallback shims and invoke `manager.search_traffic(...)`, `manager.update_report(...)`, `manager.revalidate_run(...)`, and `LocalRunServer` endpoints directly (`tests/test_backend_e2e.py` explicitly asserts `ensure_manager_callbacks` and `_narrow_policy_for_objective` do not exist).
+- `tests/support/backend_acceptance.py` and `tests/test_backend_e2e.py` contain zero private callback patches or fallback shims and invoke `manager.search_traffic(...)`, `manager.update_report(...)`, `manager.revalidate_run(...)`, and `LocalRunServer` endpoints directly (`tests/test_backend_e2e.py` explicitly asserts `ensure_manager_callbacks` and `_narrow_policy_for_objective` do not exist).
 - `LocalRunServer` (`src/base_harness/server/api.py`) serves `POST /runs`, `GET /runs`, `GET /runs/{id}`, `POST /runs/{id}/cancel`, `GET /runs/{id}/results`, `GET /runs/{id}/artifacts`, `GET /runs/{id}/traffic`, `POST /runs/{id}/report`, `POST /runs/{id}/revalidate`, `GET /runs/{id}/events`, `GET /runs/{id}/events/stream` (`text/event-stream` ending with `event: stream_end`), and `GET /runs/{id}/exports/{markdown,json,csv,evidence_zip}`.
 
 ### Verification Assertions
@@ -127,7 +130,7 @@ SyntheticBackendServer (127.0.0.1:0, /, /api/items?id=1, /api/legacy?id=1)
 > selection: the runs auto-selected `examples/providers/spark-vllm-27b.json` through implicit
 > discovery, which no longer exists. Current behavior is described in section 1.
 
-### Offline CLI (`uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo`)
+### Offline CLI (`uv run python tests/support/backend_acceptance.py --out-dir /tmp/harness-backend-demo`)
 
 - Exited `0` (`run_id="backend_offline_58afe493"`, `status="completed"`, `stop_reason="planner_completed"`, `completed=True`, `objective_completed=True`).
 - **Rounds & budgets:** `rounds=3`, `intents_executed=2`, `steps_used=9`, `tool_calls_used=5`, `planner_steps_used=3` within `budgets={"max_rounds": 4, "max_intents_per_round": 2, "max_total_intents": 4, "max_total_steps": 16, "max_total_tool_calls": 12}`.
@@ -147,7 +150,7 @@ SyntheticBackendServer (127.0.0.1:0, /, /api/items?id=1, /api/legacy?id=1)
   - `test_inspect_live_provider_applies_bounded_overrides_for_provider_file`
   - `test_metadata_capturing_wrapper_sanitizes_completion_and_excludes_raw_text`
   - `test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion`
-- `uv run ruff check examples/run_backend.py tests/test_backend_e2e.py`: **All checks passed!**
+- `uv run ruff check tests/support/backend_acceptance.py tests/test_backend_e2e.py`: **All checks passed!**
 
 ### Live Provider Probe & Runs (Loopback Target Only)
 

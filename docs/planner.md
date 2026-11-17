@@ -5,6 +5,9 @@ validates the entire plan, then creates a fresh `AgentLoop` for each task in pla
 Each loop gets its own instructions, conversation, run ID, tool allowlist and budgets.
 Existing single-run and `run_scan` behavior is unchanged.
 
+Execution limits (budgets, time clipping, stop reasons, exit codes) are defined once in
+[execution-limits.md](execution-limits.md).
+
 ## 실행 구조
 
 `run_planned`는 아래 계획 생성과 실행을 연결한다. `plan`과 `run_plan`을 따로 호출하면
@@ -49,22 +52,20 @@ flowchart LR
 단계들은 하나의 작업 루프 안에 배치한다. `COMPLETED`는 루프의 정상 종료이며,
 보안 판정의 PASS나 모든 도구 호출의 성공을 뜻하지 않는다.
 
-Run the offline example without credentials or network:
+Run the planner example against your own authorized target (see
+[examples/README.md](../examples/README.md); the former `examples/run_planner.py` was removed
+in the examples cleanup). It needs a real provider; there is no offline or scripted-model mode.
+Select a provider-1 JSON file (`--provider-file` > `LLM_PROVIDER_FILE`; model settings live only in
+that JSON) and export the key named by its `api_key_env`:
 
 ```sh
-uv run python examples/run_planner.py --out-dir /tmp/harness-planner-demo
+uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:8080/ \
+  --provider-file providers/<name>.json --out-dir runs/examples/planner
 ```
 
-For a real model, select a provider-1 JSON file (`LLM_PROVIDER_FILE` or `--provider-file`; model
-settings live only in that JSON) and set the policy environment variables as
-for the normal harness, then run:
-
-```sh
-uv run python examples/run_planner.py --live \
-  --objective 'Review security headers on the authorized local API'
-```
-
-The live example uses registered default tools. Host/path scope and mutation approval
+The same run can be described declaratively with `experiments/*.json`
+(`uv run python -m base_harness.experiment check|run`, see [experiments/README.md](../experiments/README.md)).
+Live model/provider paths were not verified in the 2026-11-17 maintenance. The example uses registered default tools. Host/path scope and mutation approval
 remain the normal policy configuration; a plan cannot grant permissions.
 
 ## Public API
@@ -214,21 +215,19 @@ flowchart TD
     CHK -->|max_rounds reached| MAXR["RunLifecycleStatus.COMPLETED (MAX_ROUNDS)"]
 ```
 
-## Offline and live examples
+## Examples and acceptance
 
-Run the offline 3-round iterative + `RunManager` demo without credentials or network:
-
-```sh
-uv run python examples/run_iterative.py --out-dir /tmp/harness-iterative-demo
-```
-
-For a live model against an authorized local target:
+`examples/run_iterative.py` was removed in the examples cleanup; see
+[examples/README.md](../examples/README.md). Multi-round planner runs against your own authorized
+target use a real provider (no offline/scripted mode in the examples):
 
 ```sh
-uv run python examples/run_iterative.py --live \
-  --objective "Inspect authorized local endpoint headers" \
-  --out-dir runs/iterative-live
+uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:8080/ \
+  --provider-file providers/<name>.json
 ```
+
+The `RunManager` + HTTP/SSE flow is documented in [server.md](server.md); maintainers verify it
+offline with `tests/support/backend_acceptance.py` and `tests/test_backend_e2e.py`.
 
 ## Public API & contracts
 
@@ -240,19 +239,12 @@ uv run python examples/run_iterative.py --live \
   When `target_urls` are provided without `allowed_hosts`, `PolicyConfig.allowed_hosts` is
   narrowed to those target `host:port` entries so `DefaultPolicyGuard` enforces them on every
   tool execution.
-- `RunConstraints`:
-  - `max_rounds: int = 4`
-  - `max_intents_per_round: int = 4`
-  - `max_total_intents: int = 8`
-  - `max_total_steps: int = 24` (global steps across planner rounds and workers)
-  - `max_total_tool_calls: int = 60` (global tool calls across planner rounds and workers)
-  - `max_concurrency: int = 2`
-  - `max_no_progress_rounds: int = 2`
-  - `stop_on_worker_failure: bool = False`
-  - `planner_tools: tuple[str, ...] = ()`
-  - `max_planner_steps_per_round: int = 2`
-  - `max_planner_tool_calls_per_round: int = 2`
-  - `max_plan_chars: int = 32_000`
+- `RunConstraints`: the field list, defaults, time-budget semantics, and cost caps are defined
+  once in [execution-limits.md](execution-limits.md) (§1, §3, §4). Fields: `max_rounds`,
+  `max_intents_per_round`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`,
+  `max_concurrency`, `max_no_progress_rounds`, `stop_on_worker_failure`, `planner_tools`,
+  `max_planner_steps_per_round`, `max_planner_tool_calls_per_round`, `max_plan_chars`,
+  `max_run_seconds`, `planner_round_timeout_s`, `request_timeout_s`, `finalize_reserve_s`.
 - `ObjectiveSpec(objective, scope=ScopeSpec(), constraints=RunConstraints(), metadata={})`
 - `IntentTask(id, intent, task, instructions, tools, max_steps, max_tool_calls, target="", rationale="")`
 - `PlannerAction`: `continue | complete | abort`
@@ -338,6 +330,9 @@ manager.shutdown()
 
 ## Ownership, concurrency, and cancellation limitations
 
+Time budgets, cancellation grace, abandoned threads, and the wall-clock bound are specified in
+[execution-limits.md](execution-limits.md) (§3, §7); the bullets below keep only planner-specific detail.
+
 - **State & run isolation:** Each `RunManager` run owns its own `_ManagedRun` lock,
   `CancellationToken`, monotonic event sequence (`engine.events.jsonl`), output directory,
   scoped `DefaultPolicyGuard` / `ApprovalLedger`, and `TransactionStore` (when using default tools).
@@ -361,12 +356,10 @@ manager.shutdown()
   immediately marks non-terminal runs `CANCEL_REQUESTED` and sets `CancellationToken`.
   Queued tasks never started by the pool transition directly to `CANCELLED`; running tasks
   remain `CANCEL_REQUESTED` until owned orchestration stops and artifacts settle.
-  **Blocking I/O inside an already-executing tool handler or model call is not forcibly
-  terminated**: `DefaultToolExecutor` runs each handler in a daemon thread bounded by
-  `ToolLimits.timeout_s`, so timed-out handler threads can outlive timeout in the background
-  until their underlying I/O completes. Terminal status (`COMPLETED`, `CANCELLED`, `FAILED`)
-  means engine/worker orchestration stopped and artifacts were finalized, not that an
-  unresponsive OS/socket call inside a timed-out tool thread had all external side effects killed.
+  Blocking I/O inside a running handler or model call is not forcibly terminated; abandoned
+  threads are described in [execution-limits.md §7](execution-limits.md). Terminal status
+  (`COMPLETED`, `CANCELLED`, `FAILED`) means orchestration stopped and artifacts were finalized,
+  not that external side effects of an abandoned tool call were stopped.
 - **Terminal status preservation:** Once a run reaches `COMPLETED`, `CANCELLED`, or `FAILED`,
   subsequent `cancel_run()` calls preserve that terminal status without mutating it.
 - **Stable no-progress semantics:** Progress is evaluated strictly on stable semantic state

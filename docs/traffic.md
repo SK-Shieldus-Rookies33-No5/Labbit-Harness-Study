@@ -1,5 +1,9 @@
 # Durable Traffic Storage, Shared Redaction & HTTP Forward Proxy
 
+Proxy and store limits below are specific to this subsystem. Run-level limits (time budgets,
+cancellation, abandoned threads, raw-record behaviour after a run settles) are defined in
+[execution-limits.md](execution-limits.md).
+
 The traffic and redaction subsystem provides:
 
 1. **Shared Redaction (`base_harness.redaction`)** ([`src/base_harness/redaction.py`](../src/base_harness/redaction.py)): Single source of truth for credential redaction and UTF-8 body bounding across `TrafficStore`, `TransactionStore`, and `Reporter`/revalidation modules.

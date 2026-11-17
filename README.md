@@ -3,16 +3,53 @@
 웹·API 취약점 점검용 최소 기능 Agent Harness. LLM의 판단과 실제 도구 실행을 분리하고,
 실행 권한은 프로그램(Policy Guard)이 통제한다.
 
-## 실행
+## 디렉터리 지도
+
+| 위치 | 역할 |
+|---|---|
+| `src/base_harness/` | 라이브러리와 CLI (`base-harness`, `base-harness-experiment`) |
+| [experiments/](experiments/README.md) | 실험 설정 JSON(입력 전용). 러너: `python -m base_harness.experiment` |
+| [examples/](examples/README.md) | 한국어 매뉴얼과 단계별 사용법 스크립트 4개 (`01_http_tools` … `04_reporting`), CLI 입력 `scan-plan.json`·`approvals.example.json` |
+| `providers/` | 모델 설정 `provider-1` JSON (비밀값 없음, `api_key_env`는 환경 변수 **이름**) |
+| [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
+| `runs/` | 생성되는 산출물 (git 비추적) |
+| `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
+| `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
+| `docs/` | 정본 문서: [execution-limits](docs/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/planner.md), [traffic](docs/traffic.md), [reporter](docs/reporter.md), [server](docs/server.md), [adapters](docs/adapters.md), [backend-example](docs/backend-example.md), [day4-integration-contract](docs/day4-integration-contract.md) |
+
+## 빠른 시작
 
 ```sh
-uv sync                      # 의존성 설치
-cp .env.example .env         # LLM_PROVIDER_FILE·API 키·허용 범위 설정 (모델은 provider JSON)
-uv run base-harness --provider-preflight  # 네트워크 없이 provider 설정/계약 확인
-uv run base-harness "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"   # 결과는 runs/ 에 저장
-uv run pytest                # 테스트 (네트워크·LLM 불필요)
-uv run ruff check .          # 린트
+uv sync                                                    # 의존성 설치
+uv run pytest                                              # 테스트 (네트워크·LLM 불필요)
+uv run ruff check .                                        # 린트
+uv run python -m base_harness.experiment check experiments/local-baseline.json
+                                                           # 실험 설정 검증 + 마스킹된 유효 설정 출력 (모델·네트워크 없음)
 ```
+
+모델이 필요한 실행(선택)의 준비물:
+
+1. **점검 권한이 있는 로컬 대상**을 직접 띄운다. 하네스는 대상을 띄우지 않으며 데모 서버나
+   가짜 모델도 없다. `experiments/local-baseline.json`의 `http://127.0.0.1:8080/`는 자리 표시자이므로
+   본인 대상으로 바꾼다.
+2. `providers/<name>.json`을 고르고, 그 `api_key_env`가 가리키는 환경 변수(또는 `.env`)에 키를 둔다.
+
+```sh
+uv run base-harness --provider-preflight --provider-file providers/<name>.json   # 네트워크 없는 설정 점검
+uv run python -m base_harness.experiment run experiments/local-baseline.json \
+    --provider-file providers/<name>.json [--out-dir runs/my-run]                # live 실행, 산출물은 runs/ 아래
+uv run base-harness "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"               # 단일 CLI 실행 (결과는 runs/)
+```
+
+학습용 단계별 스크립트(HTTP 도구 → 프록시 증거 → planner 라운드 → 보고서 내보내기)는
+[examples/README.md](examples/README.md)를 본다. 모두 사용자가 지정한 `--target`에 실제 API를 호출한다.
+실험 스키마와 경로·우선순위 규칙은 [experiments/README.md](experiments/README.md),
+프롬프트 구조는 [prompts/README.md](prompts/README.md)에 있다.
+
+검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
+실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
+유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
+([docs/backend-example.md](docs/backend-example.md))다.
 
 ### 모델 설정: provider JSON 전용
 
@@ -93,10 +130,9 @@ uv run base-harness --provider-preflight --provider-file providers/basalt.json
 - `spark-vllm-27b.json`, `spark-qwen3.8-27b.json`: Spark 제공자 설정.
 - `openai-gpt-6-luna.json`: OpenAI `gpt-6-luna`, `reasoning: {"effort": "medium"}`.
 
-**예시 스크립트**: live/외부 예시는 모두 `--provider-file PATH`를 받는다(플래그 >
-`LLM_PROVIDER_FILE` > 오류). `--live` 없이 실행하는 오프라인 데모는
-`HarnessConfig()`를 쓰므로 provider 파일을 읽지 않으며 영향이 없다.
-프로그램에서 `HarnessConfig()`/`ModelConfig(...)`를 직접 생성하는 방식(테스트,
+**예시 스크립트·실험**: 모델을 쓰는 `examples/03_planner/planner_rounds.py`와
+`experiment run`은 `--provider-file PATH`를 받는다(플래그 > 설정 JSON `provider_file`(실험만) >
+`LLM_PROVIDER_FILE` > 오류). 프로그램에서 `HarnessConfig()`/`ModelConfig(...)`를 직접 생성하는 방식(테스트,
 ScriptedClient)도 그대로 지원한다.
 
 #### 기존 `LLM_*` `.env` 마이그레이션
@@ -134,6 +170,8 @@ src/base_harness/
   engine/         반복 탐색 엔진(`ExplorationEngine`), 협력적 취소(`CancellationToken`), UI용 실행 관리자(`RunManager`)
   app.py          조립 루트        설정으로 위 구현들을 묶는 유일한 곳
   cli.py          명령행 진입점
+  prompts.py      루트 prompts/ 로더 (`load_prompt`)
+  experiment.py   experiment-1 JSON 검증·실행기 (`python -m base_harness.experiment`)
 tests/            모듈별 test_<module>.py
 ```
 
@@ -187,6 +225,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 ## 실행 통제
 
 한도와 범위는 모두 프로그램이 강제한다. 모델의 판단에 맡기는 통제는 없다.
+실행 시간·호출 예산·무진전·동시성·종료 코드·취소의 정본은 [docs/execution-limits.md](docs/execution-limits.md)다.
 
 | 통제 | 위치 | 설정 |
 |---|---|---|
@@ -245,29 +284,26 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | 공통 수집 레코드 (proposal-2) | `tools/transactions.py` 레코드 (부분집합: request, response, timing, execution) |
 | 자동 호출·상태 변경 요청 정책 (보고서 6.3) | 읽기 메서드만 기본 허용, 승인 기록, 호출 예산, 재시도 금지 |
 | 응답 비교 관찰값 (보고서 7.2) | `http_compare` |
-| SQLi 픽스처 (`fixture_app.py`) | `examples/sqli_fixture.py` (원본 복사), `examples/fixture_target.py` |
+| SQLi 픽스처 (`fixture_app.py`) | `tests/support/sqli_fixture.py` (원본 복사, 테스트 전용) |
 
 3번(점검 기능 연결)에는 day2의 오류 재현·입력 검증 기준을 좁힌 SQLite JSON API
 프로필을 구현했다. 전체 day2 판정 기법을 자동화한 것은 아니다.
 
 ### 3단계 SQLi 실행
 
+> 오프라인 흐름은 `uv run pytest tests/test_sqli_example.py`(실제 로컬 HTTP + ScriptedClient)로
+> 재현한다. 과거 단독 SQLi 점검 스크립트는 예제 정리에서 제거되었다(historical).
+
 ```sh
-# 실제 로컬 HTTP + ScriptedClient: LLM 없이 전체 Harness·로그·보고서 검증
-uv run python examples/run_sqli_check.py
-
-# Basalt 실제 LLM: LLM_PROVIDER_FILE(또는 --provider-file)의 JSON과 BASALT_API_KEY를 사용한다.
-uv run python examples/run_sqli_check.py --live --out runs/sqli-step3-live
-
 # 기존 CLI로 승인된 로컬 대상을 점검할 때 반복 수집 한도를 설정한다.
 HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
 uv run base-harness "http://127.0.0.1:18081/f?id=alpha 에 sqli_plan과 sqli_verify로 id 점검"
 ```
 
-실행 예제는 임시 SQLite DB와 loopback HTTP 서버를 시작하고 끝나면 정리한다.
-`--live`에서만 설정된 LLM을 호출한다. 각 요청은 기존 `http_request`와 Policy Guard를
+테스트는 임시 SQLite DB와 loopback HTTP 서버를 시작하고 끝나면 정리한다.
+각 요청은 기존 `http_request`와 Policy Guard를
 거치므로 요청별 호출 예산·타임아웃·응답 크기 제한과 HTTP 원본 로그가 유지된다.
-기본 반복 제한 3은 반복 실험을 막으므로 예제는 7로 설정한다(정상·복원 합계 6회).
+기본 반복 제한 3은 반복 실험을 막으므로 테스트는 7로 설정한다(정상·복원 합계 6회).
 
 1. `sqli_plan(url, parameter)`은 정상 URL의 단일 쿼리 값에 따옴표를 붙이는 변조를 만든다.
 2. LLM은 정상→변조→복원 순으로 3세트, 총 9개 요청을 실행한다.
@@ -294,8 +330,11 @@ Basalt `qwen3.8-flash-next` 각각 3개 사례에서 PASS/FAIL/REVIEW가 기대�
 
 ## 로컬 대상으로 실행해 보기
 
+이 저장소는 대상 서버를 제공하지 않는다. 직접 띄운 **점검 권한이 있는 로컬 대상**이 있을 때
+다음처럼 CLI를 쓴다(포트는 예시). 모델 없이 도구·프록시·보고서를 단계별로 보려면
+[예제 매뉴얼](examples/README.md)을 따른다.
+
 ```sh
-uv run python examples/fixture_target.py 18081 &        # day2 SQLi 픽스처 + /inject, /orders
 uv run base-harness "http://127.0.0.1:18081/d 의 id 파라미터에 SQL Injection(오류 기반)을 점검해줘. 정상 기준은 id=alpha 이다."
 HARNESS_APPROVALS_FILE=examples/approvals.example.json \
   uv run base-harness "http://127.0.0.1:18081/orders 에 POST 로 주문을 생성해줘."
@@ -308,7 +347,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 | 점검 도구 추가 | `tools/builtin/`에 `ToolSpec`을 만드는 함수 추가 → `default_tools`에 포함. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
 | 정책 규칙 추가 | `policy/rules.py`에 규칙 추가 → `policy/guard.py`의 `_rules`에 한 줄 |
 | 인젝션 신호 추가 | `safety/injection.py`의 `SIGNALS`에 한 줄 |
-| 시스템 프롬프트 교체 | `AgentLoop(system_prompt=…)` (점검 항목별 프롬프트) |
+| 시스템 프롬프트 교체 | `AgentLoop(system_prompt=…)` 또는 루트 `prompts/` 파일 수정 — [prompts/README.md](prompts/README.md) |
 | 모델 프로바이더 교체 | `model/`에 `ModelClient` 구현 추가 → `app.py`에서 선택 |
 | 보고서 형식 추가 | `report/`에 `Reporter` 구현 추가 |
 | 한도·허용 범위 변경 | `.env` (코드 수정 없음) |
@@ -325,7 +364,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 
 ## 알려진 제한
 
-- 실제 모델 검증은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 `examples/fixture_target.py`로
+- 실제 모델 검증은 `qwen3.8-flash-next`(로컬 Basalt 서버)와 당시의 로컬 픽스처 스크립트(historical, 제거됨)로
   시나리오 5건을 한 번씩 돌린 것이다(2026-11-13): 보안 헤더, SQLi 오류 기반 FAIL, 인젝션
   페이지, 승인 없는 POST 차단, 승인 1회 허용 후 예산 소진. 판정 정확도와 반복 일관성은
   검증하지 않았다.
@@ -337,6 +376,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
   타임아웃으로 끊긴다.
 - 도구 타임아웃은 데몬 스레드 기반이라, 시간이 초과된 핸들러는 결과만 버려지고 백그라운드에서
   끝날 때까지 돈다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 한다.
+  (버려진 스레드의 동작은 [docs/execution-limits.md](docs/execution-limits.md) §7)
 - 도구 호출은 순차 실행이다. 병렬 실행은 넣지 않았다.
 - 컨텍스트 압축이 없다. `max_steps`와 출력 크기 제한으로 길이를 통제한다.
 
@@ -349,14 +389,8 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 사용한다. 통합 기능 자체가 XSS/BOLA/SSRF 전용 검증기를 제공하는 것은 아니다.
 
 ```sh
-# LLM 없이 실제 HTTP와 ScriptedClient로 통합 흐름 확인
-uv run python examples/run_scan.py
-
-# Basalt에서 실제 Tool Calling으로 SQLi + 보안 헤더 점검
-# (LLM_PROVIDER_FILE 또는 --provider-file의 JSON과 BASALT_API_KEY를 사용)
-uv run python examples/run_scan.py --live --out runs/scan-step4-live
-
-# 기존 fixture_target.py를 18081에서 실행한 상태에서 계획 파일 사용
+# 승인된 로컬 대상이 18081에서 실행 중일 때 계획 파일 사용
+# (오프라인 통합 흐름은 `uv run pytest tests/test_scan_integration.py`로 확인한다.)
 HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
 uv run base-harness --plan examples/scan-plan.json --out-dir runs/scan
 ```
@@ -428,7 +462,6 @@ CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미
 
 - **One-shot planner:** `Harness.run_planned(objective)` (and `Harness.plan` / `Harness.run_plan`)
   creates validated independent tasks with specialist prompts, restricted tools, and bounded loops.
-  Run the offline example with `uv run python examples/run_planner.py`.
 - **Iterative engine & UI-ready manager:** `Harness.run_iterative(spec)` and
   `Harness.create_manager()` run iterative `Planner -> Intent Workers -> State Feedback -> Planner`
   rounds with finite budgets (`RunConstraints`), bounded concurrency (`max_concurrency`),
@@ -449,11 +482,9 @@ flowchart LR
 See [docs/planner.md](docs/planner.md) for the full target vs actual Mermaid diagrams,
 public contracts, defaults, extension protocols (`VulnerabilityRevalidator`, `RunExporter`),
 and limitations (including daemon-thread tool timeouts and cooperative cancellation).
-
-Run the offline multi-round + `RunManager` example without credentials or network:
-
-```sh
-uv run python examples/run_iterative.py --out-dir /tmp/harness-iterative-demo
-```
-
-Add `--live` to run with the configured model and registered tools.
+The execution-limit semantics (budgets, time clipping, outcomes, exit codes) are defined in
+[docs/execution-limits.md](docs/execution-limits.md).
+Real-model planner rounds against your own authorized target:
+`uv run python examples/03_planner/planner_rounds.py --target URL --provider-file providers/<name>.json`
+(see [examples/README.md](examples/README.md)); the `RunManager` HTTP/SSE flow is covered by
+[docs/server.md](docs/server.md) and the maintainer acceptance CLI.

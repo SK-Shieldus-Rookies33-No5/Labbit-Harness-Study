@@ -6,7 +6,7 @@ Status: **live multi-round traversal verified; observed leak fixed and verified 
 
 Implementation was distributed through Orca to Antigravity workers using the explicitly selected `gemini-pro-orchestrator-g1-pro` model. The reviewer owned common integration contracts, Manager operations, architecture checks, acceptance review, and this report. Implementation workers owned disjoint traffic/proxy, Reporter/revalidation, adapters, HTTP/export, and acceptance-example modules. App composition was assigned exclusively to the traffic worker during integration; no concurrent app writers were authorized.
 
-Existing user changes to `.gitignore`, provider examples, `examples/run_iterative.py`, and the target diagram/checklist were preserved. Baseline working-tree patches were captured outside the repository at `/tmp/base-harness-backend-task/`.
+Existing user changes to `.gitignore`, provider examples, `examples/run_iterative.py` (historical; removed in the 2026-11-17 examples cleanup), and the target diagram/checklist were preserved. Baseline working-tree patches were captured outside the repository at `/tmp/base-harness-backend-task/`.
 
 ## Integrated backend slices
 
@@ -37,7 +37,7 @@ All implementation workers settled; the reviewer then ran the complete integrate
 | `uv run pytest -ra` | **543 passed in 32.79s**, no skips/failures | 0 |
 | `uv run ruff check .` | All checks passed | 0 |
 | `git diff --check` | Clean | 0 |
-| `uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo` (worker evidence) | 3 rounds, 2 intents, `planner_completed`, objective completed | 0 |
+| `uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo` (historical command; now `tests/support/backend_acceptance.py`) (worker evidence) | 3 rounds, 2 intents, `planner_completed`, objective completed | 0 |
 | `uv run pytest -v tests/test_backend_e2e.py` (worker evidence) | 3 passed after removing callback shims | 0 |
 | Bounded multi-round `--live --provider-file examples/providers/spark-vllm-27b.json` (worker evidence) | `planner_error`: malformed plan JSON; 0 intents, no second planning round | **1** |
 
@@ -121,7 +121,7 @@ and `git diff --check` passed (exit 0); the supplied offline CLI run exited 0. N
 was made. The remaining post-baseline files for the coordinator's subsequent feature commit are:
 `src/base_harness/{app,redaction}.py`, `src/base_harness/model/openai_compat.py`,
 `src/base_harness/planner/iterative.py`, `src/base_harness/tools/builtin/http.py`,
-`tests/test_{http_tools,model,planner,backend_e2e}.py`, `examples/run_backend.py`,
+`tests/test_{http_tools,model,planner,backend_e2e}.py`, `examples/run_backend.py` (historical; now `tests/support/backend_acceptance.py`),
 `docs/backend-example.md`, and reviewer updates to `docs/backend-implementation-review.md`,
 `docs/iterative-engine-report.md`, and `docs/planner.md`. Unrelated working-tree edits remain excluded.
 
@@ -148,7 +148,7 @@ Registered and resolved in [iterative-engine-report.md](iterative-engine-report.
 
 - **Budget fit (PLAN-001):** planner sees remaining budget net of its own maximum cost; over-budget decisions are fitted (boundary clamp, later intents dropped as `incomplete_work`, zero-tool intents valid, `CONTINUE` with zero intents still `planner_error`); `planner_decision_adjusted` event.
 - **Cross-worker reads (PLAN-002):** `http_extract` `source_worker_run_id`, `http_compare` `baseline_source_worker_run_id`/`test_source_worker_run_id`; read-only, scope-checked, cached `reference` results; `source='reference'` entries re-verified by the reporter (`REFERENCE_PROVENANCE_INVALID`); cross-run isolation preserved.
-- **Objective outcome (PLAN-003):** `objective_outcome` (`achieved`/`incomplete`/`failed`/`cancelled`), `exit_code` (0/2/1/130), `incomplete_work`, one bounded tool-free `finalize` synthesis (`synthesis_status`, `final_synthesis`), exposed in snapshots (outcome), results, SSE `stream_end`, exports and revision reports. `examples/run_iterative.py` now returns the objective exit code (two small hunks to merge later with the parent's unrelated edits to that file).
+- **Objective outcome (PLAN-003):** `objective_outcome` (`achieved`/`incomplete`/`failed`/`cancelled`), `exit_code` (0/2/1/130), `incomplete_work`, one bounded tool-free `finalize` synthesis (`synthesis_status`, `final_synthesis`), exposed in snapshots (outcome), results, SSE `stream_end`, exports and revision reports. `examples/run_iterative.py` returned the objective exit code (historical; script removed in examples cleanup, see examples/README.md).
 - **Reporter/HTTP corrections:** `POST /runs/{id}/revalidate` accepts only `note`, `strict`, `required_headers` (`auto_discover`/`timeout_s` → `400`); report responses carry exactly the `report_revision` produced by their own call (via `RunManager.update_report_operation`/`revalidate_run_operation`, returning `RunOperationResult(result, revision)`; `report_revision_available` is false only when no revision was produced); history includes baseline revision `0` when pre-existing reports are archived; `Harness.update_report`/`revalidate_run` now return `ReportRevisionResult`.
 - **Added tests:** `tests/test_planner_defects.py`, `tests/test_cross_worker_traffic.py`, `tests/test_reporter_workflow.py`, plus updates to `tests/test_engine.py`, `tests/test_exports.py`, `tests/test_manager_operations.py`, `tests/test_server.py`, `tests/test_reporter.py`.
 - **Limitations:** locking is in-process; auto-discovered snapshots without a quote are observation-only and never change verdicts; no replay; the lifecycle `completed` does not imply an achieved objective.
@@ -156,9 +156,12 @@ Registered and resolved in [iterative-engine-report.md](iterative-engine-report.
 
 ## Public usage
 
+Maintainer acceptance (formerly `examples/run_backend.py`; now `tests/support/backend_acceptance.py`).
+User-facing staged scripts: [examples/README.md](../examples/README.md) (real APIs, user-supplied target); declarative runs: [experiments/README.md](../experiments/README.md).
+
 ```sh
-uv run python examples/run_backend.py --out-dir /tmp/harness-backend-demo
-uv run python examples/run_backend.py --live \
+uv run python tests/support/backend_acceptance.py --out-dir /tmp/harness-backend-demo
+uv run python tests/support/backend_acceptance.py --live \
   --provider-file providers/spark-vllm-27b.json \
   --out-dir /tmp/harness-backend-live
 ```
@@ -195,10 +198,10 @@ contracts and lifecycle ownership.
   `src/base_harness/report/exporter.py`, `tests/test_{server,exports}.py`, `docs/server.md`.
 - Adapters: new `src/base_harness/tools/adapters/{__init__,shell,skill,mcp}.py`,
   `tests/test_adapters.py`, `docs/adapters.md`.
-- Acceptance/docs: `examples/run_backend.py`, `tests/test_backend_e2e.py`, `docs/backend-example.md`,
+- Acceptance/docs: `examples/run_backend.py` (historical; now `tests/support/backend_acceptance.py`), `tests/test_backend_e2e.py`, `docs/backend-example.md`,
   `docs/backend-implementation-review.md`, `docs/planner.md`, `docs/iterative-engine-report.md`.
 
-Existing `.gitignore`, provider examples, and `examples/run_iterative.py` edits belong to other
+Existing `.gitignore`, provider examples, and `examples/run_iterative.py` (historical) edits belong to other
 work and were not authored by this task. The user's target Mermaid diagram is preserved verbatim;
 its 15-row implementation checklist is updated with supported protocol/check boundaries and the
 dated live evidence and offline leak-fix boundaries. The parent coordinator committed the baseline; no reviewer commits/pushes, remote settings changes, UI, or whole-branch merges were performed.
@@ -208,3 +211,43 @@ dated live evidence and offline leak-fix boundaries. The parent coordinator comm
 Cancellation remains cooperative for model calls and arbitrary tool I/O; terminal engine status is not a claim of OS-level termination. Shell/MCP adapters own their subprocess-group cleanup, but their working directory and environment restrictions are not an OS filesystem/network sandbox. Report revision writes are atomic per file, not a multi-file transaction; one process/Manager must own each run directory. UI is intentionally excluded. No tests contact `bank.ctype.cloud` or other external targets; configured inference providers may be contacted only to drive authorized loopback fixtures.
 
 Traffic retention and run cleanup are caller/operator responsibilities; schema version checks fail closed on incompatible databases rather than silently migrating unknown formats. HTTP proxy support excludes TLS interception/CONNECT and is opt-in for default HTTP tools. The local API is not a multi-tenant service. Raw local worker audit logs retain their existing trust boundary and are excluded from API export paths.
+
+## Examples/prompts maintenance (2026-11-17)
+
+Obsolete example scripts were deleted and replaced by a Korean manual with four focused stage
+scripts that call the real public APIs against a user-supplied authorized target (no bundled
+server, fake model or offline simulation). Real experiments are described as JSON under
+`experiments/`, and system prompts moved to an authoritative root `prompts/` directory with a
+loader. Earlier sections of this report that cite the removed scripts are historical evidence.
+
+| Removed (`examples/`) | Now |
+|---|---|
+| `run_backend.py` | `tests/support/backend_acceptance.py` (maintainer offline acceptance CLI, opt-in `--live`) |
+| `sqli_fixture.py`, `fixture_target.py` | `tests/support/sqli_fixture.py`, `tests/support/example_target.py` (test-only loopback fixtures) |
+| `run_sqli_check.py`, `run_scan.py` | `tests/test_sqli_example.py`, `tests/test_scan_integration.py` |
+| `run_planner.py`, `run_iterative.py` | `examples/03_planner/planner_rounds.py`; declarative: `experiments/local-baseline.json` + `python -m base_harness.experiment` |
+| `benchmark_capture.py`, `hash_artifacts.py`, `prepare_owasp.py`, `remote_model.py`, `run_day2_dataset.py`, `run_owasp.py`, `run_remote_smoke.py`, `run_sqlmap_agent.py`, `run_sqlmap_baseline.py`, `run_sqlmap_scan.py`, `summarize_day2_results.py`, `summarize_owasp.py`, `supervise_owasp.py` | removed without replacement (historical experiments; core SQLi/sqlmap/owasp tool modules in `src/` are untouched) |
+
+New layout: `examples/01_http_tools/http_tools.py`, `02_proxy_evidence/proxy_evidence.py`,
+`03_planner/planner_rounds.py`, `04_reporting/reporter_workflow.py` (manual: `examples/README.md`);
+retained CLI inputs `examples/scan-plan.json`, `examples/approvals.example.json`;
+`experiments/` (`local-baseline.json`, `README.md`; runner `uv run python -m base_harness.experiment check|run`,
+console script `base-harness-experiment`); `providers/*.json` model configs; `runs/` outputs (gitignored).
+Prompts: root `prompts/` (`worker/`, `planner/`, `tools/sqli/`; see [prompts/README.md](../prompts/README.md)),
+loaded via `base_harness.prompts.load_prompt`; packaged with hatchling `force-include`.
+
+Known limitations of this maintenance:
+
+- The worker `events.jsonl` logs model-supplied tool-call arguments (for example an `Authorization`
+  header the model put in a request) unmasked. This is a library gap and was not fixed here.
+- The `04_reporting` example reconstructs state from a finished run's `run.report.json` because no
+  public API reloads a finished run into `RunManager`.
+- Live model/provider paths (`experiment run`, `planner_rounds.py`, `backend_acceptance.py --live`)
+  were not verified; only offline tests, `--help`, `experiment check` and `--provider-preflight` apply.
+
+검증 결과 (2026-11-17, Opus 통합 검증): `uv run pytest` 799 passed; `uv run ruff check .` 통과;
+`git diff --check`와 새 파일 공백 검사 통과; README·docs·examples·experiments·prompts의 상대 링크 모두 해석됨;
+`examples/0N_*/*.py --help`를 저장소 밖 cwd에서 실행해 4개 모두 성공; `uv run python -m base_harness.experiment check
+experiments/local-baseline.json` 종료 코드 0(네트워크·모델 호출 없음). 시간 예산(`docs/execution-limits.md`)은
+가짜 시계 기반 결정적 테스트(`tests/test_time_budgets.py`)로만 검증했다. 실제 모델·provider를 쓰는 경로
+(`experiment run`, `03_planner`, `backend_acceptance.py --live`)는 실행하지 않았다.

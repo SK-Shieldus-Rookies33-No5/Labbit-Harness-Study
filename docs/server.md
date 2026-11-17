@@ -69,14 +69,17 @@ Request body (strictly validated; unknown keys rejected with `400`):
     "max_no_progress_rounds": 2,
     "stop_on_worker_failure": false,
     "planner_tools": [],
-    "max_planner_steps_per_round": 2,
-    "max_planner_tool_calls_per_round": 2,
+    "max_planner_steps_per_round": 8,
+    "max_planner_tool_calls_per_round": 8,
     "max_plan_chars": 32000
   },
   "metadata": {"ticket": "LOCAL-1"},
   "background": true
 }
 ```
+
+The `constraints` keys, their defaults, and the time-budget rules are defined in
+[execution-limits.md](execution-limits.md) (§1, §3, §4); unknown keys are rejected with `400`.
 
 Alternatively, `objective`/`scope`/`constraints`/`metadata` may be nested under `"spec": {...}` (cannot be combined with top-level spec fields). `background` defaults to `true`; `"background": false` is rejected with `400` (`sync_run_not_supported`) so HTTP request handlers do not block indefinitely on run completion. Returns `201 Created` with sanitized `RunSnapshot` (`409` on duplicate `run_id`, `413` on oversized body, `415` on non-JSON `Content-Type`).
 
