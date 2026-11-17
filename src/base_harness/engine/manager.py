@@ -26,10 +26,12 @@ from base_harness.types import (
     ExplorationState,
     ExportArtifact,
     ExportFormat,
+    ObjectiveOutcome,
     ObjectiveSpec,
     RunLifecycleStatus,
     RunSnapshot,
     VulnerabilityRecord,
+    derive_objective_outcome,
     freeze_mapping,
     redact_event_data,
     to_jsonable,
@@ -43,6 +45,49 @@ CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+_EVENT_ADDED_SNAPSHOTS_CAP = 50
+_EVENT_OUTCOMES_CAP = 100
+
+
+def _revision_event_summary(revision: Any) -> dict[str, Any]:
+    """Capped, JSON-safe summary of a duck-typed report revision for event payloads."""
+    outcomes = []
+    for outcome in tuple(getattr(revision, "vulnerability_outcomes", ()) or ())[
+        :_EVENT_OUTCOMES_CAP
+    ]:
+        status = getattr(outcome, "status", "")
+        outcomes.append(
+            {
+                "vulnerability_id": str(getattr(outcome, "vulnerability_id", "")),
+                "status": str(getattr(status, "value", status)),
+                "accepted_count": int(getattr(outcome, "accepted_count", 0) or 0),
+                "rejected_count": int(getattr(outcome, "rejected_count", 0) or 0),
+            }
+        )
+    added_ids = [
+        str(getattr(s, "snapshot_id", s))
+        for s in tuple(getattr(revision, "added_snapshots", ()) or ())[:_EVENT_ADDED_SNAPSHOTS_CAP]
+    ]
+    return {
+        "revision": int(getattr(revision, "revision", 0) or 0),
+        "added_snapshot_ids": added_ids,
+        "vulnerability_outcomes": outcomes,
+        "issues_count": len(tuple(getattr(revision, "issues", ()) or ())),
+    }
+
+
+@dataclass(frozen=True)
+class RunOperationResult:
+    """Outcome of one post-run operation: its result and the revision it produced.
+
+    `revision` is a duck-typed report revision object (or None when the operation's
+    callback returned a bare EngineRunResult), captured atomically with `result`.
+    """
+
+    result: EngineRunResult
+    revision: Any | None = None
 
 
 @dataclass
@@ -63,6 +108,7 @@ class _ManagedRun:
     events: list[EngineEvent] = field(default_factory=list)
     events_path: Path = field(init=False)
     result: EngineRunResult | None = None
+    last_report_revision: Any | None = None
     exports: list[ExportArtifact] = field(default_factory=list)
     started_at: str = ""
     ended_at: str = ""
@@ -81,6 +127,7 @@ class _ManagedRun:
                 objective=self.objective,
                 status=self.status,
                 stop_reason=self.stop_reason,
+                objective_outcome=derive_objective_outcome(self.status, self.stop_reason),
                 round_index=self.state.round_index,
                 steps_used=self.state.steps_used,
                 tool_calls_used=self.state.tool_calls_used,
@@ -120,9 +167,10 @@ class RunManager:
         max_concurrent_runs: int = 4,
         exporter: RunExporter | None = None,
         on_run_complete: CompletionHook | None = None,
-        update_report: Callable[..., EngineRunResult] | None = None,
-        revalidate: Callable[..., EngineRunResult] | None = None,
+        update_report: Callable[..., Any] | None = None,
+        revalidate: Callable[..., Any] | None = None,
         search_traffic: Callable[..., Any] | None = None,
+        report_history: Callable[[str, Path], Any] | None = None,
         on_run_cleanup: Callable[[Path], None] | None = None,
     ) -> None:
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
@@ -138,6 +186,7 @@ class RunManager:
         self._update_report = update_report
         self._revalidate = revalidate
         self._search_traffic = search_traffic
+        self._report_history = report_history
         self._on_run_cleanup = on_run_cleanup
         self._runs: dict[str, _ManagedRun] = {}
         self._table_lock = RLock()
@@ -239,6 +288,7 @@ class RunManager:
                     data={
                         "status": RunLifecycleStatus.CANCELLED.value,
                         "stop_reason": EngineStopReason.CANCELLED.value,
+                        "objective_outcome": ObjectiveOutcome.CANCELLED.value,
                     },
                 )
                 entry.events.extend([cancel_event, finish_event])
@@ -315,6 +365,9 @@ class RunManager:
                         "run_id": entry.run_id,
                         "status": entry.status,
                         "stop_reason": entry.stop_reason,
+                        "objective_outcome": derive_objective_outcome(
+                            entry.status, entry.stop_reason
+                        ),
                         "out_dir": str(entry.run_dir),
                         "events_path": result.events_path
                         if result is not None and result.events_path
@@ -344,25 +397,82 @@ class RunManager:
                 )
             )
 
-    def search_traffic(self, run_id: str, **filters: Any) -> Any:
-        """Search durable traffic using the composition root's scoped reader."""
+    def search_traffic(
+        self, run_id: str, *, vulnerability_id: str | None = None, **filters: Any
+    ) -> Any:
+        """Search durable traffic using the composition root's scoped reader.
+
+        `vulnerability_id` derives intent/worker/target scope from that vulnerability record and
+        cannot be combined with explicit intent_id/worker_run_id/target filters.
+        """
         entry = self._require(run_id)
         if self._search_traffic is None:
             raise NotImplementedError("traffic search is not configured")
+        if vulnerability_id is not None:
+            scope_keys = ("intent_id", "worker_run_id", "target")
+            if any(filters.get(key) is not None for key in scope_keys):
+                raise ValueError(
+                    "vulnerability_id cannot be combined with intent_id, worker_run_id, or target"
+                )
+            with entry.lock:
+                records = entry.result.vulnerabilities if entry.result else entry.vulnerabilities
+                record = next(
+                    (v for v in records if v.vulnerability_id == vulnerability_id), None
+                )
+            if record is None:
+                raise EngineError(f"unknown vulnerability_id: {vulnerability_id}")
+            filters = {
+                **filters,
+                "intent_id": record.intent_id or None,
+                "worker_run_id": record.worker_run_id or None,
+                "target": record.finding.target or None,
+            }
+            filters = {k: v for k, v in filters.items() if v is not None}
         return copy.deepcopy(self._search_traffic(run_id, entry.run_dir, **filters))
+
+    def get_report_revision(self, run_id: str) -> Any | None:
+        """Return the LATEST report revision recorded by this manager (deep copy).
+
+        Intended for UI polling only. It is shared latest state, not per-call correlation:
+        use `update_report_operation` / `revalidate_run_operation` to get the revision
+        produced by one specific operation.
+        """
+        entry = self._require(run_id)
+        with entry.lock:
+            return copy.deepcopy(entry.last_report_revision)
+
+    def get_report_history(self, run_id: str) -> Any:
+        """Return the durable report revision history via the injected loader."""
+        entry = self._require(run_id)
+        if self._report_history is None:
+            raise NotImplementedError("report history is not configured")
+        with entry.operation_lock:
+            return copy.deepcopy(self._report_history(run_id, entry.run_dir))
 
     def update_report(self, run_id: str, **options: Any) -> EngineRunResult:
         """Bind evidence and persist a new report revision after a run settles."""
-        return self._update_result(run_id, self._update_report, "report_updated", options)
+        return self.update_report_operation(run_id, **options).result
+
+    def update_report_operation(self, run_id: str, **options: Any) -> RunOperationResult:
+        """Like `update_report`, also returning the revision produced by THIS call."""
+        return self._update_result(
+            run_id, self._update_report, EngineEventType.REPORT_UPDATED.value, options
+        )
 
     def revalidate_run(self, run_id: str, **options: Any) -> EngineRunResult:
         """Independently revalidate a settled run and retain evidence history."""
-        return self._update_result(run_id, self._revalidate, "revalidation_completed", options)
+        return self.revalidate_run_operation(run_id, **options).result
+
+    def revalidate_run_operation(self, run_id: str, **options: Any) -> RunOperationResult:
+        """Like `revalidate_run`, also returning the revision produced by THIS call."""
+        return self._update_result(
+            run_id, self._revalidate, EngineEventType.REVALIDATION_COMPLETED.value, options
+        )
 
     def _update_result(
-        self, run_id: str, callback: Callable[..., EngineRunResult] | None,
+        self, run_id: str, callback: Callable[..., Any] | None,
         event_name: str, options: Mapping[str, Any],
-    ) -> EngineRunResult:
+    ) -> RunOperationResult:
         entry = self._require(run_id)
         if callback is None:
             raise NotImplementedError(f"{event_name} is not configured")
@@ -371,7 +481,14 @@ class RunManager:
                 if not entry.done_event.is_set() or entry.result is None:
                     raise EngineError(f"run {run_id!r} has not settled")
                 original = copy.deepcopy(entry.result)
-            updated = callback(original, entry.run_dir, **options)
+            returned = callback(original, entry.run_dir, **options)
+            revision: Any | None = None
+            updated = returned
+            if not isinstance(returned, EngineRunResult):
+                inner = getattr(returned, "result", None)
+                if not isinstance(inner, EngineRunResult):
+                    raise EngineError("post-run operation returned an unsupported result")
+                revision, updated = returned, inner
             if (
                 updated.run_id != original.run_id
                 or updated.objective != original.objective
@@ -382,12 +499,17 @@ class RunManager:
             snapshots = {s.snapshot_id: s for s in updated.evidence_snapshots}
             if any(snapshots.get(s.snapshot_id) != s for s in original.evidence_snapshots):
                 raise EngineError("post-run operation removed or altered original evidence")
+            data: dict[str, Any] = {
+                "vulnerabilities_count": len(updated.vulnerabilities),
+                "evidence_snapshots_count": len(updated.evidence_snapshots),
+            }
+            if revision is not None:
+                data.update(_revision_event_summary(revision))
             with entry.lock:
                 event = EngineEvent(
                     seq=(entry.events[-1].seq if entry.events else 0) + 1,
                     ts=_utc_now_iso(), run_id=run_id, event=event_name,
-                    data={"vulnerabilities_count": len(updated.vulnerabilities),
-                          "evidence_snapshots_count": len(updated.evidence_snapshots)},
+                    data=redact_event_data(data),
                 )
                 with entry.events_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(to_jsonable(event), ensure_ascii=False) + "\n")
@@ -396,7 +518,12 @@ class RunManager:
                 entry.result = replace(updated, exports=())
                 entry.vulnerabilities = updated.vulnerabilities
                 entry.evidence_snapshots = updated.evidence_snapshots
-                return copy.deepcopy(entry.result)
+                if revision is not None:
+                    entry.last_report_revision = copy.deepcopy(revision)
+                return RunOperationResult(
+                    result=copy.deepcopy(entry.result),
+                    revision=copy.deepcopy(revision),
+                )
 
     def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact:
         """Retrieve a concrete report or invoke an injected RunExporter extension."""
@@ -510,7 +637,12 @@ class RunManager:
                     run_id=entry.run_id,
                     event=EngineEventType.ENGINE_RUN_FINISHED.value,
                     data=redact_event_data(
-                        {"status": RunLifecycleStatus.FAILED.value, "error": str(exc)}
+                        {
+                            "status": RunLifecycleStatus.FAILED.value,
+                            "stop_reason": stop_reason.value,
+                            "objective_outcome": ObjectiveOutcome.FAILED.value,
+                            "error": str(exc),
+                        }
                     ),
                 )
                 entry.events.append(err_event)

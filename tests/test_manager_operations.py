@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -104,4 +105,113 @@ def test_active_run_cannot_update_and_cleanup_precedes_wait(tmp_path):
         assert cleaned.is_set()
     finally:
         release.set()
+        manager.shutdown()
+
+
+class _Revision:
+    def __init__(self, result, number=1):
+        self.result = result
+        self.revision = number
+        self.added_snapshots = tuple(
+            SimpleNamespace(snapshot_id=f"s{i}") for i in range(60)
+        )
+        self.issues = ("careful",)
+        self.vulnerability_outcomes = (
+            SimpleNamespace(
+                vulnerability_id="v1", status="bound", accepted_count=1, rejected_count=2,
+                detail="Bearer secret-token-XYZ",
+            ),
+        )
+
+
+def test_operation_methods_return_result_and_own_revision(tmp_path):
+    counter = iter(range(1, 10))
+    manager = RunManager(
+        lambda *_: FinishedEngine(), out_dir=tmp_path,
+        update_report=lambda result, *_, **o: _Revision(result, next(counter)),
+        revalidate=lambda result, *_, **o: result,
+    )
+    try:
+        manager.run("test", run_id="one")
+        first = manager.update_report_operation("one")
+        second = manager.update_report_operation("one")
+        assert isinstance(first.result, EngineRunResult)
+        assert (first.revision.revision, second.revision.revision) == (1, 2)
+        assert first.revision is not manager.get_report_revision("one")  # deep copies
+        assert manager.get_report_revision("one").revision == 2
+        plain = manager.revalidate_run_operation("one")
+        assert plain.revision is None and isinstance(plain.result, EngineRunResult)
+        assert isinstance(manager.update_report("one"), EngineRunResult)
+        assert isinstance(manager.revalidate_run("one"), EngineRunResult)
+    finally:
+        manager.shutdown()
+
+
+def test_revision_result_is_unwrapped_recorded_and_summarised_in_event(tmp_path):
+    manager = RunManager(
+        lambda *_: FinishedEngine(), out_dir=tmp_path,
+        update_report=lambda result, *_: _Revision(result, 3),
+        report_history=lambda run_id, path: {"run_id": run_id, "dir": path.name},
+    )
+    try:
+        manager.run("test", run_id="one")
+        assert manager.get_report_revision("one") is None
+        returned = manager.update_report("one")
+        assert isinstance(returned, EngineRunResult)
+        rev = manager.get_report_revision("one")
+        assert rev.revision == 3
+        event = manager.get_events("one").events[-1]
+        assert event.event == "report_updated"
+        assert event.data["revision"] == 3
+        assert len(event.data["added_snapshot_ids"]) == 50
+        assert list(event.data["vulnerability_outcomes"]) == [
+            {"vulnerability_id": "v1", "status": "bound", "accepted_count": 1, "rejected_count": 2}
+        ]
+        assert event.data["issues_count"] == 1
+        assert manager.get_report_history("one") == {"run_id": "one", "dir": "one"}
+    finally:
+        manager.shutdown()
+
+
+def test_unsupported_callback_return_and_missing_history_callback(tmp_path):
+    manager = RunManager(
+        lambda *_: FinishedEngine(), out_dir=tmp_path, update_report=lambda *_: object()
+    )
+    try:
+        manager.run("test", run_id="one")
+        with pytest.raises(EngineError, match="unsupported"):
+            manager.update_report("one")
+        with pytest.raises(NotImplementedError):
+            manager.get_report_history("one")
+    finally:
+        manager.shutdown()
+
+
+def test_search_traffic_by_vulnerability_derives_scope(tmp_path):
+    seen = []
+    vuln = SimpleNamespace(
+        vulnerability_id="v1", intent_id="i1", worker_run_id="w1",
+        finding=SimpleNamespace(target="http://x/a"),
+    )
+
+    class VulnEngine(FinishedEngine):
+        def run(self, spec, *, run_id, **kwargs):
+            return replace(super().run(spec, run_id=run_id), vulnerabilities=(vuln,))
+
+    manager = RunManager(
+        lambda *_: VulnEngine(), out_dir=tmp_path,
+        search_traffic=lambda run_id, path, **f: seen.append((run_id, f)) or (),
+    )
+    try:
+        manager.run("test", run_id="one")
+        manager.search_traffic("one", vulnerability_id="v1", limit=5)
+        assert seen[-1] == (
+            "one",
+            {"limit": 5, "intent_id": "i1", "worker_run_id": "w1", "target": "http://x/a"},
+        )
+        with pytest.raises(EngineError, match="unknown vulnerability_id"):
+            manager.search_traffic("one", vulnerability_id="zzz")
+        with pytest.raises(ValueError):
+            manager.search_traffic("one", vulnerability_id="v1", intent_id="i2")
+    finally:
         manager.shutdown()

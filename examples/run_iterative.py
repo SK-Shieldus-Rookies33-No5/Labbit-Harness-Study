@@ -23,6 +23,7 @@ from base_harness.types import (
     RunConstraints,
     ScopeSpec,
     ToolCall,
+    objective_exit_code,
 )
 
 
@@ -253,7 +254,8 @@ def main() -> int:
         artifacts = manager.get_artifacts(snapshot.run_id)
         print(
             f"run={final_snapshot.run_id} status={final_snapshot.status.value} "
-            f"stop_reason={final_snapshot.stop_reason}"
+            f"stop_reason={final_snapshot.stop_reason} "
+            f"objective_outcome={result.objective_outcome.value}"
         )
         print(
             f"rounds={result.state.round_index} intents={result.state.intents_executed} "
@@ -264,7 +266,7 @@ def main() -> int:
             f"runs_listed={len(manager.list_runs())} "
             f"report_json={artifacts['reports'].get('json')}"
         )
-        return 0 if result.completed else 1
+        return objective_exit_code(result.objective_outcome)
     finally:
         manager.shutdown()
 

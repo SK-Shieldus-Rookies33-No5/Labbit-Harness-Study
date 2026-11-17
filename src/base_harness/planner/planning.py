@@ -16,13 +16,16 @@ from base_harness.types import (
     Message,
     ObjectiveSpec,
     PlannerDecision,
+    PlannerFinalization,
 )
 
 from .iterative import (
     build_decision_messages,
+    build_finalize_messages,
     compute_budgets,
     decision_to_json,
     parse_strict_json,
+    run_finalize_call,
     run_planner_conversation,
     validate_decision_payload,
 )
@@ -226,37 +229,36 @@ class Planner:
             run_id=normalized_state.run_id,
             error_cls=PlannerError,
         )
-        post_steps = (
-            max(
-                0,
-                normalized_spec.constraints.max_total_steps
-                - normalized_state.steps_used
-                - planner_steps,
-            )
-            if remaining_steps is None
-            else max(0, remaining_steps - (planner_steps - 1))
-        )
-        post_tools = (
-            max(
-                0,
-                normalized_spec.constraints.max_total_tool_calls
-                - normalized_state.tool_calls_used
-                - planner_tool_calls,
-            )
-            if remaining_tool_calls is None
-            else max(0, remaining_tool_calls - planner_tool_calls)
-        )
         return self.parse_decision(
             normalized_spec,
             content,
             normalized_state,
             remaining_intents=remaining_intents,
-            remaining_steps=post_steps,
-            remaining_tool_calls=post_tools,
+            remaining_steps=remaining_steps,
+            remaining_tool_calls=remaining_tool_calls,
             round_index=round_index,
             planner_steps=planner_steps,
             planner_tool_calls=planner_tool_calls,
         )
+
+    def finalize(
+        self,
+        spec: ObjectiveSpec | str,
+        state: ExplorationState | None = None,
+        *,
+        remaining_steps: int | None = None,
+        event_sink: EventSink | None = None,
+        run_id: str = "",
+    ) -> PlannerFinalization:
+        """One tool-free synthesis model call: text only, no intents/tools/findings."""
+        normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
+        messages = build_finalize_messages(
+            normalized_spec, normalized_state, remaining_steps=remaining_steps
+        )
+        text = run_finalize_call(
+            self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError
+        )
+        return PlannerFinalization(text=text, planner_steps=1, planner_tool_calls=0)
 
     def parse_decision(
         self,

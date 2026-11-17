@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from base_harness.report.reporter import (
     EvidenceBindingError,
     EvidenceBindingSpec,
     TrafficReporter,
+    VulnerabilityEvidenceStatus,
     load_report_history,
 )
 from base_harness.report.revalidation import SafeHttpVulnerabilityRevalidator
@@ -883,5 +884,405 @@ def test_report_history_run_id_validation_query_masking_and_concurrent_revisions
         history = load_report_history(run_dir, expected_run_id="run-1")
         assert [r.revision for r in history.revisions] == [1, 2, 3, 4, 5, 6, 7]
         assert sorted(rev_nums) == [2, 3, 4, 5, 6, 7]
+    finally:
+        traffic.close()
+
+
+# --- Evidence workflow outcomes -------------------------------------------------------------
+
+_ST = VulnerabilityEvidenceStatus
+
+
+def _tx(tx_id: str, path: str, text: str = "ok", *, response: bool = True) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "transaction_id": tx_id,
+        "request": {"method": "GET", "url": f"http://127.0.0.1:18080{path}", "headers": []},
+    }
+    if response:
+        record["response"] = {
+            "status": 200,
+            "reason": "OK",
+            "headers": [],
+            "body": {"state": "captured", "text": text, "bytes": len(text), "truncated": False},
+        }
+    return record
+
+
+def _multi_result(
+    specs: list[tuple[str, str, str]],
+    *,
+    out_dir: Path | None = None,
+    run_id: str = "run-1",
+) -> EngineRunResult:
+    """specs: (vulnerability_id, worker_run_id, path)."""
+    base = _sample_engine_result(run_id=run_id, out_dir=out_dir)
+    vulns = []
+    for vid, worker, path in specs:
+        finding = replace(base.vulnerabilities[0].finding, target=f"http://127.0.0.1:18080{path}")
+        vulns.append(
+            replace(
+                base.vulnerabilities[0],
+                vulnerability_id=vid,
+                worker_run_id=worker,
+                finding=finding,
+            )
+        )
+    return replace(base, vulnerabilities=tuple(vulns))
+
+
+def _store(tmp_path: Path) -> _LocalDurableTrafficStore:
+    return _LocalDurableTrafficStore(tmp_path / "traffic.sqlite3")
+
+
+def test_multi_vulnerability_each_searches_own_scope_and_no_hit(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        for tx_id, worker, path in (
+            ("tx-a", "worker-a", "/a"),
+            ("tx-b", "worker-b", "/b"),
+        ):
+            traffic.append(
+                run_id="run-1", intent_id="intent-headers", worker_run_id=worker,
+                record=_tx(tx_id, path),
+            )
+        result = _multi_result(
+            [("v-a", "worker-a", "/a"), ("v-b", "worker-b", "/b"), ("v-c", "worker-c", "/c")]
+        )
+        rev = TrafficReporter(traffic)(result)
+        by_id = {o.vulnerability_id: o for o in rev.vulnerability_outcomes}
+        assert [o.vulnerability_id for o in rev.vulnerability_outcomes] == ["v-a", "v-b", "v-c"]
+        assert by_id["v-a"].status is _ST.BOUND
+        assert by_id["v-b"].status is _ST.BOUND
+        assert by_id["v-c"].status is _ST.NO_EVIDENCE
+        assert by_id["v-c"].searched and by_id["v-c"].discovered_count == 0
+        assert by_id["v-a"].search_filters["worker_run_id"] == "worker-a"
+        assert {s.transaction_id for s in rev.added_snapshots} == {"tx-a", "tx-b"}
+        assert by_id["v-a"].added_snapshot_ids != by_id["v-b"].added_snapshot_ids
+        assert by_id["v-a"].bound_snapshot_ids == by_id["v-a"].added_snapshot_ids
+        # verdicts untouched
+        assert all(v.finding.verdict is Verdict.FAIL for v in rev.result.vulnerabilities)
+    finally:
+        traffic.close()
+
+
+def test_auto_discovery_disabled_without_candidates_is_no_evidence(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a"),
+        )
+        rev = TrafficReporter(traffic)(
+            _multi_result([("v-a", "worker-a", "/a")]), auto_discover=False
+        )
+        (outcome,) = rev.vulnerability_outcomes
+        assert outcome.status is _ST.NO_EVIDENCE
+        assert not outcome.searched
+        assert not rev.added_snapshots
+    finally:
+        traffic.close()
+
+
+def test_all_candidates_rejected_is_rejected_with_reason_codes(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a", "hello"),
+        )
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-other",
+            record=_tx("tx-other", "/a"),
+        )
+        traffic.append(
+            run_id="run-2", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-x-run", "/a"),
+        )
+        result = _multi_result([("v-a", "worker-a", "/a")], out_dir=tmp_path / "out")
+        rev = TrafficReporter(traffic)(
+            result,
+            auto_discover=False,
+            bindings_by_vulnerability={
+                "v-a": [
+                    EvidenceBindingSpec(transaction_id="tx-x-run"),
+                    EvidenceBindingSpec(transaction_id="tx-a", quote="absent"),
+                    {"transaction_id": "tx-other"},
+                ]
+            },
+        )
+        (outcome,) = rev.vulnerability_outcomes
+        assert outcome.status is _ST.REJECTED
+        assert outcome.rejected_count == 3 and outcome.accepted_count == 0
+        assert outcome.reason_codes == tuple(
+            sorted({"CROSS_RUN_OR_MISSING_TRAFFIC", "QUOTE_MISMATCH", "WORKER_SCOPE_MISMATCH"})
+        )
+        assert not rev.added_snapshots and outcome.bound_snapshot_ids == ()
+        md = (tmp_path / "out" / "run.report.md").read_text(encoding="utf-8")
+        assert "All candidate evidence rejected" in md
+    finally:
+        traffic.close()
+
+
+def test_vulnerability_ids_selects_subset_and_rejects_unknown(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        for tx_id, worker, path in (("tx-a", "worker-a", "/a"), ("tx-b", "worker-b", "/b")):
+            traffic.append(
+                run_id="run-1", intent_id="intent-headers", worker_run_id=worker,
+                record=_tx(tx_id, path),
+            )
+        out = tmp_path / "out"
+        result = _multi_result([("v-a", "worker-a", "/a"), ("v-b", "worker-b", "/b")], out_dir=out)
+        reporter = TrafficReporter(traffic)
+        with pytest.raises(ValueError, match="unknown vulnerability_ids"):
+            reporter(result, vulnerability_ids=["v-a", "nope"])
+        assert not out.exists()
+        rev = reporter(result, vulnerability_ids=["v-a"])
+        by_id = {o.vulnerability_id: o for o in rev.vulnerability_outcomes}
+        assert by_id["v-a"].status is _ST.BOUND
+        assert by_id["v-b"].status is _ST.SKIPPED
+        assert not by_id["v-b"].searched
+        skipped = next(v for v in rev.result.vulnerabilities if v.vulnerability_id == "v-b")
+        assert skipped == result.vulnerabilities[1]
+        assert [s.transaction_id for s in rev.added_snapshots] == ["tx-a"]
+    finally:
+        traffic.close()
+
+
+def test_max_auto_candidates_truncation_and_validation(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        for i in range(4):
+            traffic.append(
+                run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+                record=_tx(f"tx-{i}", "/a"),
+            )
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-noresp", "/a", response=False),
+        )
+        reporter = TrafficReporter(traffic)
+        result = _multi_result([("v-a", "worker-a", "/a")])
+        for bad in (0, 51, True, "3"):
+            with pytest.raises(ValueError, match="max_auto_candidates"):
+                reporter(result, max_auto_candidates=bad)  # type: ignore[arg-type]
+        rev = reporter(result, max_auto_candidates=3)
+        (outcome,) = rev.vulnerability_outcomes
+        assert outcome.search_truncated and outcome.discovered_count == 3
+        assert len(rev.added_snapshots) == 3
+        assert outcome.search_filters["limit"] == 3
+        exact = reporter(result, max_auto_candidates=4)
+        assert not exact.vulnerability_outcomes[0].search_truncated
+        assert exact.vulnerability_outcomes[0].discovered_count == 4
+    finally:
+        traffic.close()
+
+
+def test_repeated_invocation_is_already_bound_without_duplicates(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a"),
+        )
+        out = tmp_path / "out"
+        reporter = TrafficReporter(traffic)
+        first = reporter(_multi_result([("v-a", "worker-a", "/a")], out_dir=out))
+        second = reporter(first.result)
+        assert first.revision == 1 and second.revision == 2
+        o1, o2 = first.vulnerability_outcomes[0], second.vulnerability_outcomes[0]
+        assert o1.status is _ST.BOUND and o2.status is _ST.ALREADY_BOUND
+        assert not o2.searched and not second.added_snapshots
+        assert o2.bound_snapshot_ids == o1.bound_snapshot_ids
+        assert len(second.result.evidence_snapshots) == len(first.result.evidence_snapshots) == 1
+        history = load_report_history(out, expected_run_id="run-1")
+        assert [r.vulnerability_outcomes[0].status for r in history.revisions if r.revision] == [
+            _ST.BOUND,
+            _ST.ALREADY_BOUND,
+        ]
+    finally:
+        traffic.close()
+
+
+def test_mapping_bindings_validated(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a", "needle text"),
+        )
+        reporter = TrafficReporter(traffic)
+        result = _multi_result([("v-a", "worker-a", "/a")])
+        rev = reporter(
+            result,
+            auto_discover=False,
+            bindings_by_vulnerability={
+                "v-a": [{"transaction_id": "tx-a", "quote": "needle", "note": "n"}]
+            },
+        )
+        snap = rev.added_snapshots[0]
+        assert snap.quote == "needle" and snap.field == "/response/body/text"
+        for bad in ({"transaction_id": "tx-a", "bogus": "x"}, {"transaction_id": 5}):
+            with pytest.raises(ValueError):
+                reporter(result, bindings_by_vulnerability={"v-a": [bad]})
+    finally:
+        traffic.close()
+
+
+def test_history_round_trip_and_old_history_compat(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a?token=abc"),
+        )
+        out = tmp_path / "out"
+        rev = TrafficReporter(traffic)(
+            _multi_result([("v-a", "worker-a", "/a")], out_dir=out), auto_discover=True
+        )
+        loaded = load_report_history(out, expected_run_id="run-1")
+        assert loaded.revisions[-1].vulnerability_outcomes == rev.vulnerability_outcomes
+        doc = json.loads((out / "run.report.json").read_text(encoding="utf-8"))
+        assert doc["vulnerability_outcomes"][0]["status"] in {"bound", "no_evidence"}
+        assert doc["summary"]["evidence_workflow_statuses"]["bound"] + doc["summary"][
+            "evidence_workflow_statuses"
+        ]["no_evidence"] == 1
+        md = (out / "run.report.md").read_text(encoding="utf-8")
+        assert "Evidence Workflow" in md
+
+        hist_path = out / "revisions" / "report.history.json"
+        raw = json.loads(hist_path.read_text(encoding="utf-8"))
+        for item in raw["revisions"]:
+            item.pop("vulnerability_outcomes", None)
+        hist_path.write_text(json.dumps(raw), encoding="utf-8")
+        old = load_report_history(out, expected_run_id="run-1")
+        assert all(r.vulnerability_outcomes == () for r in old.revisions)
+
+        raw["revisions"][-1]["vulnerability_outcomes"] = [
+            {"vulnerability_id": "v-a", "status": "mystery"}
+        ]
+        hist_path.write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(EvidenceBindingError):
+            load_report_history(out, expected_run_id="run-1")
+    finally:
+        traffic.close()
+
+
+def test_snapshot_id_collision_is_avoided(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a"),
+        )
+        # Existing unrelated snapshot already occupies the id the scheme would generate next.
+        squatter = EvidenceSnapshot(
+            snapshot_id="snap-worker-a-3",
+            run_id="run-1",
+            intent_id="intent-headers",
+            worker_run_id="worker-a",
+            call_id="other",
+            transaction_id="other",
+            finding_check="x",
+            finding_target="http://127.0.0.1:18080/z",
+        )
+        base = _multi_result([("v-a", "worker-a", "/a")])
+        result = replace(base, evidence_snapshots=(squatter, replace(squatter, snapshot_id="s2")))
+        rev = TrafficReporter(traffic)(result)
+        ids = [s.snapshot_id for s in rev.result.evidence_snapshots]
+        assert len(ids) == len(set(ids)) == 3
+        assert rev.added_snapshots[0].snapshot_id == "snap-worker-a-4"
+    finally:
+        traffic.close()
+
+
+def test_bindings_for_unselected_known_vulnerability_raise(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        out = tmp_path / "out"
+        result = _multi_result([("v-a", "worker-a", "/a"), ("v-b", "worker-b", "/b")], out_dir=out)
+        with pytest.raises(ValueError, match="not selected"):
+            TrafficReporter(traffic)(
+                result,
+                vulnerability_ids=["v-a"],
+                bindings_by_vulnerability={"v-b": [{"transaction_id": "tx"}]},
+            )
+        assert not out.exists()
+    finally:
+        traffic.close()
+
+
+def test_auto_discovery_uses_bounded_single_pass_store_scan(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        for i in range(120):
+            traffic.append(
+                run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+                record=_tx(f"tx-{i}", "/a"),
+            )
+        calls: list[int] = []
+        real_search = traffic.search
+
+        def counting_search(**kwargs: Any) -> Any:
+            calls.append(kwargs["offset"])
+            return real_search(**kwargs)
+
+        traffic.search = counting_search  # type: ignore[method-assign]
+        rev = TrafficReporter(traffic)(
+            _multi_result([("v-a", "worker-a", "/a")]), max_auto_candidates=5
+        )
+        assert rev.vulnerability_outcomes[0].search_truncated
+        assert len(rev.added_snapshots) == 5
+        # 1 discovery page (6 usable hits found in first 50 rows); the rest are tx lookups
+        # via get(), which does not call search().
+        assert calls == [0]
+    finally:
+        traffic.close()
+
+
+def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path) -> None:
+    from base_harness.types import IncompleteWork, SynthesisStatus
+
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
+            record=_tx("tx-a", "/a"),
+        )
+        out = tmp_path / "out"
+        base = _multi_result([("v-a", "worker-a", "/a")], out_dir=out)
+        state = replace(
+            base.state,
+            incomplete_work=(IncompleteWork("probe_1", 1, "tool_errors", "boom", 2),),
+            final_synthesis="SQLi was NOT performed. Authorization: Bearer topsecret-token-123",
+            synthesis_status=SynthesisStatus.COMPLETED,
+        )
+        result = replace(
+            base,
+            status=RunLifecycleStatus.COMPLETED,
+            stop_reason=EngineStopReason.NO_PROGRESS,
+            state=state,
+        )
+        revision = TrafficReporter(traffic)(result)
+        assert revision.revision == 1
+        files = {p.name: p for p in out.rglob("run.report*")}
+        for name in ("run.report.rev-0001.json", "run.report.json"):
+            doc = json.loads(files[name].read_text(encoding="utf-8"))
+            assert doc["status"] == "completed"
+            assert doc["objective_outcome"] == "incomplete"
+            assert doc["exit_code"] == 2
+            assert doc["synthesis_status"] == "completed"
+            assert "SQLi was NOT performed" in doc["final_synthesis"]
+            assert "topsecret-token-123" not in json.dumps(doc)
+            assert doc["incomplete_work"][0]["intent_id"] == "probe_1"
+            assert doc["summary"]["objective_outcome"] == "incomplete"
+            assert doc["summary"]["incomplete_work_total"] == 1
+        for name in ("run.report.rev-0001.md", "run.report.md"):
+            md = files[name].read_text(encoding="utf-8")
+            assert "| Objective Outcome | `incomplete` |" in md
+            assert "## Incomplete Work" in md and "probe_1" in md
+            assert "## Final Synthesis (completed)" in md
+            assert "not that the objective succeeded" in md
+            assert "topsecret-token-123" not in md
     finally:
         traffic.close()

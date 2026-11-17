@@ -1,0 +1,804 @@
+"""Offline scripted regressions for PLAN-001 (budget overflow) and PLAN-003 (false completion)."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from threading import Lock
+from typing import Any
+
+import httpx
+import pytest
+
+from base_harness.app import Harness
+from base_harness.config import HarnessConfig
+from base_harness.engine import CancellationToken, ExplorationEngine
+from base_harness.model import ScriptedClient
+from base_harness.report.exporter import (
+    DefaultRunExporter,
+    render_report_json,
+    render_report_markdown,
+)
+from base_harness.server import LocalRunServer, ServerConfig
+from base_harness.types import (
+    EngineEvent,
+    EngineEventType,
+    EngineStopReason,
+    ExplorationState,
+    ExportFormat,
+    FinishReason,
+    IntentTask,
+    Message,
+    ModelResponse,
+    ObjectiveOutcome,
+    ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
+    PlannerFinalization,
+    RunConstraints,
+    RunLifecycleStatus,
+    RunResult,
+    StopReason,
+    SynthesisStatus,
+    ToolActivitySummary,
+    ToolCall,
+    ToolSpec,
+    ToolStatus,
+    WorkerExecutionArtifact,
+    derive_objective_outcome,
+    fit_intents_to_budget,
+    objective_exit_code,
+)
+
+# ----------------------------------------------------------------------------- fakes
+
+
+def _task(intent_id: str, steps: int = 3, tools: int = 1) -> IntentTask:
+    return IntentTask(intent_id, f"i-{intent_id}", "task", "inst", (), steps, tools)
+
+
+class _FakePlanner:
+    """Scripted IntentPlanner (+ optional finalize) that consumes configurable planner steps."""
+
+    def __init__(
+        self,
+        decisions: list[PlannerDecision],
+        *,
+        planner_steps: int = 1,
+        planner_tool_calls: int = 0,
+        finalize: Any = "synthesis text",
+    ) -> None:
+        self._decisions = list(decisions)
+        self._planner_steps = planner_steps
+        self._planner_tool_calls = planner_tool_calls
+        self._finalize = finalize
+        self.decide_kwargs: list[dict[str, Any]] = []
+        self.finalize_calls = 0
+        self.finalize_states: list[ExplorationState] = []
+
+    def decide(self, spec, state, **kwargs):
+        self.decide_kwargs.append(kwargs)
+        decision = self._decisions.pop(0)
+        return replace(
+            decision,
+            planner_steps=self._planner_steps,
+            planner_tool_calls=self._planner_tool_calls,
+        )
+
+    def finalize(self, spec, state, *, remaining_steps=None, event_sink=None, run_id=""):
+        self.finalize_calls += 1
+        self.finalize_states.append(state)
+        if isinstance(self._finalize, Exception):
+            raise self._finalize
+        return PlannerFinalization(text=self._finalize)
+
+
+class _NoFinalizePlanner:
+    def __init__(self, decisions: list[PlannerDecision]) -> None:
+        self._decisions = list(decisions)
+
+    def decide(self, spec, state, **kwargs):
+        return self._decisions.pop(0)
+
+
+class _FakeWorker:
+    def __init__(
+        self,
+        *,
+        text: str = "ok",
+        steps: int = 1,
+        tool_calls: int = 0,
+        activities: tuple[ToolActivitySummary, ...] = (),
+    ) -> None:
+        self.executed: list[IntentTask] = []
+        self._lock = Lock()
+        self._text = text
+        self._steps = steps
+        self._tool_calls = tool_calls
+        self._activities = activities
+
+    def execute_intent(self, intent: IntentTask, *, run_id: str, round_index: int, **kwargs):
+        from base_harness.types import IntentExecutionSummary
+
+        with self._lock:
+            self.executed.append(intent)
+        text = f"{self._text}:{intent.id}"
+        result = RunResult(
+            "w", intent.task, StopReason.COMPLETED, text, (), self._steps, self._tool_calls, "", ""
+        )
+        summary = IntentExecutionSummary(
+            intent_id=intent.id,
+            worker_run_id=f"w-{intent.id}",
+            round_index=round_index,
+            intent=intent.intent,
+            target=intent.target,
+            stop_reason=StopReason.COMPLETED,
+            final_text=text,
+            steps=self._steps,
+            tool_calls=self._tool_calls,
+            tool_activities=self._activities,
+            progressed=True,
+        )
+        return WorkerExecutionArtifact(intent.id, f"w-{intent.id}", result, "", "", summary=summary)
+
+
+def _continue(round_index: int, *intents: IntentTask) -> PlannerDecision:
+    return PlannerDecision(round_index, PlannerAction.CONTINUE, "go", tuple(intents))
+
+
+def _complete() -> PlannerDecision:
+    return PlannerDecision(0, PlannerAction.COMPLETE, "done")
+
+
+def _run(planner, worker, constraints: RunConstraints):
+    events: list[EngineEvent] = []
+    engine = ExplorationEngine(planner, worker)
+    result = engine.run(ObjectiveSpec("Goal", constraints=constraints), on_event=events.append)
+    return result, events
+
+
+def _events(events: list[EngineEvent], name: EngineEventType) -> list[EngineEvent]:
+    return [e for e in events if e.event == name.value]
+
+
+# ----------------------------------------------------------------------------- PLAN-001
+
+
+def test_fit_function_clamps_boundary_drops_rest_and_keeps_order():
+    fit = fit_intents_to_budget(
+        (_task("a", 3, 2), _task("b", 3, 2), _task("c", 3, 2)),
+        remaining_intents=5,
+        remaining_steps=5,
+        remaining_tool_calls=3,
+    )
+    assert [i.id for i in fit.kept] == ["a", "b"]
+    assert [(i.max_steps, i.max_tool_calls) for i in fit.kept] == [(3, 2), (2, 1)]
+    assert [i.id for i in fit.dropped] == ["c"]
+    assert [c.intent_id for c in fit.clamped] == ["b"]
+    assert fit.clamped[0].original_max_steps == 3 and fit.clamped[0].max_steps == 2
+    assert fit.adjusted
+    # Nothing to adjust when everything fits.
+    same = fit_intents_to_budget(
+        (_task("a", 2, 1),), remaining_intents=1, remaining_steps=2, remaining_tool_calls=1
+    )
+    assert not same.adjusted and same.kept == (_task("a", 2, 1),)
+
+
+def test_zero_tool_intent_stays_valid_and_never_needs_a_tool_call():
+    zero = _task("synth", 1, 0)
+    fit = fit_intents_to_budget(
+        (zero,), remaining_intents=1, remaining_steps=1, remaining_tool_calls=0
+    )
+    assert fit.kept == (zero,) and not fit.adjusted
+    # A tool-wanting intent cannot be clamped to zero tools: it is dropped instead.
+    fit = fit_intents_to_budget(
+        (_task("t", 2, 2),), remaining_intents=1, remaining_steps=5, remaining_tool_calls=0
+    )
+    assert fit.kept == () and [i.id for i in fit.dropped] == ["t"]
+    # An intent always needs >= 1 step.
+    fit = fit_intents_to_budget(
+        (zero,), remaining_intents=1, remaining_steps=0, remaining_tool_calls=9
+    )
+    assert fit.kept == ()
+
+
+def test_engine_keeps_zero_tool_intent_when_tool_budget_is_exhausted():
+    planner = _FakePlanner([_continue(1, _task("synth", 1, 0)), _complete()])
+    worker = _FakeWorker()
+    result, events = _run(
+        planner, worker, RunConstraints(max_total_tool_calls=1, max_rounds=3)
+    )
+    assert [i.id for i in worker.executed] == ["synth"]
+    assert not _events(events, EngineEventType.PLANNER_DECISION_ADJUSTED)
+    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED
+
+
+def test_plan001_planner_overspend_clamps_boundary_intent_and_run_continues():
+    # Planner consumed 2 steps although the engine only assumed 1 -> post-planning remaining is
+    # 10 - 2 = 8 while the decision asks 3+3+3 = 9. Previously: FAILED/planner_error.
+    planner = _FakePlanner(
+        [_continue(1, _task("a"), _task("b"), _task("c")), _complete()], planner_steps=2
+    )
+    worker = _FakeWorker()
+    result, events = _run(
+        planner,
+        worker,
+        RunConstraints(max_total_steps=10, max_intents_per_round=3, max_rounds=3),
+    )
+    assert result.status is RunLifecycleStatus.COMPLETED
+    assert [(i.id, i.max_steps) for i in worker.executed] == [("a", 3), ("b", 3), ("c", 2)]
+    adjusted = _events(events, EngineEventType.PLANNER_DECISION_ADJUSTED)
+    assert len(adjusted) == 1
+    data = adjusted[0].data
+    assert list(data["clamped_ids"]) == ["c"] and list(data["dropped_ids"]) == []
+    assert list(data["kept_ids"]) == ["a", "b", "c"]
+    assert [i["max_steps"] for i in data["original_intents"]] == [3, 3, 3]
+    assert [i["max_steps"] for i in data["effective_intents"]] == [3, 3, 2]
+    assert data["remaining"]["steps"] == 8
+    assert result.state.steps_used <= 10
+    # The state records the EFFECTIVE decision (post-clamp), not the planner's original.
+    assert [i.max_steps for i in result.state.decisions[0].intents] == [3, 3, 2]
+
+
+def test_plan001_dropped_intents_are_skipped_budget_and_make_outcome_incomplete():
+    planner = _FakePlanner(
+        [_continue(1, _task("a"), _task("b"), _task("c"), _task("d"))], planner_steps=2
+    )
+    worker = _FakeWorker()
+    result, events = _run(
+        planner,
+        worker,
+        RunConstraints(
+            max_total_steps=9, max_intents_per_round=4, max_total_intents=8, max_rounds=1
+        ),
+    )
+    # post-planning remaining = 9 - 2 = 7 -> a(3), b(3), c clamped to 1, d dropped.
+    assert [(i.id, i.max_steps) for i in worker.executed] == [("a", 3), ("b", 3), ("c", 1)]
+    skipped = _events(events, EngineEventType.INTENT_SKIPPED)
+    assert [(e.intent_id, e.data["reason"]) for e in skipped] == [("d", "budget")]
+    assert "d" in result.skipped_intent_ids
+    assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [("d", "budget")]
+    assert result.stop_reason is EngineStopReason.MAX_ROUNDS
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    assert result.exit_code == 2
+    assert result.state.steps_used <= 9
+    finish = _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0]
+    assert finish.data["objective_outcome"] == "incomplete"
+
+
+def test_plan001_zero_feasible_intents_stop_on_budget_not_planner_error():
+    planner = _FakePlanner([_continue(1, _task("a"))], planner_steps=1)
+    worker = _FakeWorker()
+    result, events = _run(planner, worker, RunConstraints(max_total_steps=1))
+    assert result.status is RunLifecycleStatus.COMPLETED
+    assert result.stop_reason is EngineStopReason.MAX_TOTAL_STEPS
+    assert worker.executed == []
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [("a", "budget")]
+    assert _events(events, EngineEventType.PLANNER_DECISION_ADJUSTED)
+    # No budget left -> no extra unmetered model call.
+    assert planner.finalize_calls == 0
+    assert result.synthesis_status is SynthesisStatus.UNAVAILABLE
+
+
+def test_plan001_zero_feasible_tool_budget_uses_tool_call_stop_reason():
+    planner = _FakePlanner([_continue(1, _task("a", 2, 2))], planner_tool_calls=1)
+    result, _ = _run(
+        planner,
+        _FakeWorker(),
+        RunConstraints(
+            max_total_tool_calls=1, planner_tools=("x",), max_planner_tool_calls_per_round=1
+        ),
+    )
+    assert result.stop_reason is EngineStopReason.MAX_TOTAL_TOOL_CALLS
+    assert result.status is RunLifecycleStatus.COMPLETED
+
+
+def test_plan001_planner_sees_remaining_budget_net_of_its_own_max_cost():
+    planner = _FakePlanner([_complete()])
+    _run(planner, _FakeWorker(), RunConstraints(max_total_steps=20, max_total_tool_calls=60))
+    assert planner.decide_kwargs[0]["remaining_steps"] == 19  # 1 planner step reserved
+    assert planner.decide_kwargs[0]["remaining_tool_calls"] == 60
+
+    planner = _FakePlanner([_complete()])
+    _run(
+        planner,
+        _FakeWorker(),
+        RunConstraints(
+            max_total_steps=20,
+            max_total_tool_calls=60,
+            planner_tools=("x",),
+            max_planner_steps_per_round=3,
+            max_planner_tool_calls_per_round=2,
+        ),
+    )
+    assert planner.decide_kwargs[0]["remaining_steps"] == 17
+    assert planner.decide_kwargs[0]["remaining_tool_calls"] == 58
+
+
+def test_plan001_intent_count_over_per_round_cap_is_fitted_not_fatal():
+    planner = _FakePlanner(
+        [_continue(1, _task("a", 1, 0), _task("b", 1, 0), _task("c", 1, 0))]
+    )
+    worker = _FakeWorker()
+    result, events = _run(planner, worker, RunConstraints(max_intents_per_round=2, max_rounds=1))
+    assert [i.id for i in worker.executed] == ["a", "b"]
+    adjusted = _events(events, EngineEventType.PLANNER_DECISION_ADJUSTED)
+    assert list(adjusted[0].data["dropped_ids"]) == ["c"]
+    skipped = _events(events, EngineEventType.INTENT_SKIPPED)
+    assert [(e.intent_id, e.data["reason"]) for e in skipped] == [("c", "budget")]
+    assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [("c", "budget")]
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+
+
+def test_plan001_intent_count_over_remaining_intents_is_fitted():
+    planner = _FakePlanner([_continue(1, _task("a", 1, 0), _task("b", 1, 0))])
+    worker = _FakeWorker()
+    result, _ = _run(
+        planner, worker, RunConstraints(max_total_intents=1, max_intents_per_round=2, max_rounds=1)
+    )
+    assert [i.id for i in worker.executed] == ["a"]
+    assert [w.intent_id for w in result.state.incomplete_work] == ["b"]
+
+
+def test_planner_validator_accepts_more_intents_than_per_round_cap():
+    from base_harness.planner import Planner
+    from base_harness.tools import ToolRegistry
+
+    def item(i):
+        return {
+            "id": i, "intent": "x", "task": "t", "instructions": "i",
+            "tools": [], "max_steps": 1, "max_tool_calls": 0,
+        }
+
+    content = json.dumps(
+        {"action": "continue", "summary": "s", "intents": [item("a"), item("b"), item("c")]}
+    )
+    spec = ObjectiveSpec("Goal", constraints=RunConstraints(max_intents_per_round=1))
+    decision = Planner(ScriptedClient([]), ToolRegistry()).parse_decision(spec, content)
+    assert [i.id for i in decision.intents] == ["a", "b", "c"]
+
+
+# ----------------------------------------------------------------------------- PLAN-003 (engine)
+
+
+def test_objective_outcome_mapping_and_exit_codes_are_centralised():
+    S, R = RunLifecycleStatus, EngineStopReason
+    table = [
+        (S.COMPLETED, R.PLANNER_COMPLETED, ObjectiveOutcome.ACHIEVED, 0),
+        (S.COMPLETED, R.NO_PROGRESS, ObjectiveOutcome.INCOMPLETE, 2),
+        (S.COMPLETED, R.MAX_ROUNDS, ObjectiveOutcome.INCOMPLETE, 2),
+        (S.COMPLETED, R.MAX_TOTAL_STEPS, ObjectiveOutcome.INCOMPLETE, 2),
+        (S.COMPLETED, R.MAX_TOTAL_TOOL_CALLS, ObjectiveOutcome.INCOMPLETE, 2),
+        (S.COMPLETED, R.MAX_TOTAL_INTENTS, ObjectiveOutcome.INCOMPLETE, 2),
+        (S.FAILED, R.PLANNER_ERROR, ObjectiveOutcome.FAILED, 1),
+        (S.FAILED, R.PLANNER_ABORTED, ObjectiveOutcome.FAILED, 1),
+        (S.FAILED, R.WORKER_FAILED, ObjectiveOutcome.FAILED, 1),
+        (S.CANCELLED, R.CANCELLED, ObjectiveOutcome.CANCELLED, 130),
+    ]
+    for status, reason, outcome, code in table:
+        assert derive_objective_outcome(status, reason) is outcome
+        assert objective_exit_code(outcome) == code
+    assert derive_objective_outcome(S.RUNNING, None) is None
+    assert objective_exit_code(None) == 1
+
+
+def test_planner_complete_is_achieved_exit_zero_and_no_finalize_call():
+    planner = _FakePlanner([_continue(1, _task("a", 1, 0)), _complete()])
+    result, events = _run(planner, _FakeWorker(), RunConstraints())
+    assert result.completed
+    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED and result.exit_code == 0
+    assert planner.finalize_calls == 0
+    assert result.synthesis_status is SynthesisStatus.NOT_ATTEMPTED
+    finish = _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0]
+    assert finish.data["objective_outcome"] == "achieved"
+
+
+def test_planner_complete_stays_achieved_even_with_earlier_budget_dropped_work():
+    planner = _FakePlanner(
+        [_continue(1, _task("a"), _task("b"), _task("c")), _complete()], planner_steps=2
+    )
+    result, _ = _run(
+        planner,
+        _FakeWorker(),
+        RunConstraints(max_total_steps=7, max_intents_per_round=3, max_rounds=3),
+    )
+    assert [w.intent_id for w in result.state.incomplete_work] == ["c"]  # dropped work recorded
+    # ...but the planner's own COMPLETE is never overridden by recovery prose.
+    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED
+
+
+def test_failure_and_cancel_outcomes_and_exit_codes():
+    abort = PlannerDecision(0, PlannerAction.ABORT, "blocked", stop_reason="blocked")
+    result, _ = _run(_FakePlanner([abort]), _FakeWorker(), RunConstraints())
+    assert result.objective_outcome is ObjectiveOutcome.FAILED and result.exit_code == 1
+
+    token = CancellationToken()
+    token.cancel("stop")
+    engine = ExplorationEngine(_FakePlanner([_complete()]), _FakeWorker())
+    cancelled = engine.run(ObjectiveSpec("Goal"), cancel_token=token)
+    assert cancelled.objective_outcome is ObjectiveOutcome.CANCELLED
+    assert cancelled.exit_code == 130
+
+
+def test_finalize_called_once_on_no_progress_and_stored_without_changing_outcome():
+    same = _task("x", 1, 0)
+    planner = _FakePlanner(
+        [
+            _continue(1, same),
+            _continue(2, replace(same, id="y")),
+            _continue(3, replace(same, id="z")),
+        ],
+        finalize="final: SQLi verification was NOT performed",
+    )
+    worker = _FakeWorker(text="same")  # text differs by intent id => novel; force sameness below
+    worker._text = "same"
+
+    class _Same(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            art = super().execute_intent(intent, **kwargs)
+            summary = replace(art.summary, final_text="identical", progressed=True)
+            return replace(art, summary=summary)
+
+    result, events = _run(
+        planner, _Same(), RunConstraints(max_rounds=6, max_no_progress_rounds=2)
+    )
+    assert result.stop_reason is EngineStopReason.NO_PROGRESS
+    assert result.status is RunLifecycleStatus.COMPLETED  # historical lifecycle meaning kept
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE and result.exit_code == 2
+    assert planner.finalize_calls == 1
+    assert result.final_synthesis == "final: SQLi verification was NOT performed"
+    assert result.synthesis_status is SynthesisStatus.COMPLETED
+    synth = _events(events, EngineEventType.FINAL_SYNTHESIS)
+    assert len(synth) == 1 and synth[0].data["status"] == "completed"
+    # Finalize cost is metered into the shared planner budget (3 rounds + 1 finalize).
+    assert result.state.planner_steps_used == 4
+    assert result.state.steps_used == result.state.planner_steps_used + 3
+    # Finalize runs before the finished event.
+    order = [e.event for e in events]
+    assert order.index("final_synthesis") < order.index("engine_run_finished")
+
+
+def test_finalize_failure_and_missing_capability_keep_outcome_incomplete():
+    failing = _FakePlanner([_continue(1, _task("a", 1, 0))], finalize=RuntimeError("model down"))
+    result, events = _run(failing, _FakeWorker(), RunConstraints(max_rounds=1))
+    assert result.synthesis_status is SynthesisStatus.FAILED and result.final_synthesis == ""
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    assert failing.finalize_calls == 1  # exactly one attempt, never retried
+    # the failed attempt still consumed its metered planner step
+    assert result.state.planner_steps_used == 2
+
+    none = _NoFinalizePlanner([_continue(1, _task("a", 1, 0))])
+    result, _ = _run(none, _FakeWorker(), RunConstraints(max_rounds=1))
+    assert result.synthesis_status is SynthesisStatus.UNAVAILABLE
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+
+
+def test_finalize_unavailable_when_step_budget_is_exhausted():
+    planner = _FakePlanner([_continue(1, _task("a", 1, 0))])
+    # 1 planner step + 1 worker step = 2 = the whole step budget.
+    result, _ = _run(planner, _FakeWorker(), RunConstraints(max_total_steps=2, max_rounds=1))
+    assert result.state.steps_used == 2
+    assert planner.finalize_calls == 0
+    assert result.synthesis_status is SynthesisStatus.UNAVAILABLE
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+
+
+def test_repeated_tool_errors_are_incomplete_work_not_progress():
+    err = (ToolActivitySummary("c1", "http_request", ToolStatus.ERROR, "t", "boom"),)
+    planner = _FakePlanner(
+        [_continue(1, _task("e1", 2, 1)), _continue(2, _task("e2", 2, 1))], finalize="partial"
+    )
+    worker = _FakeWorker(text="tool failed", steps=2, tool_calls=1, activities=err)
+    result, events = _run(
+        planner, worker, RunConstraints(max_rounds=6, max_no_progress_rounds=2)
+    )
+    assert result.stop_reason is EngineStopReason.NO_PROGRESS
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    assert [(w.intent_id, w.reason, w.tool_error_count) for w in result.state.incomplete_work] == [
+        ("e1", "tool_errors", 1),
+        ("e2", "tool_errors", 1),
+    ]
+    assert [s.tool_error_count for s in result.state.summaries] == [1, 1]
+    assert all(
+        e.data["progressed"] is False and e.data["tool_errors"] == 1
+        for e in _events(events, EngineEventType.INTENT_COMPLETED)
+    )
+    # ... and the finalize call saw the errors in its state.
+    assert len(planner.finalize_states[0].incomplete_work) == 2
+
+
+# ------------------------------------------------------------------- PLAN-003 (end to end)
+
+
+class _Model:
+    """Planner/worker/finalize fake model; counts calls per role."""
+
+    def __init__(self, planner_fn, worker_fn=None) -> None:
+        self._planner_fn = planner_fn
+        self._worker_fn = worker_fn or (lambda messages: _text("same observation"))
+        self._lock = Lock()
+        self.planner_calls = 0
+        self.finalize_calls = 0
+        self.worker_calls = 0
+        self.planner_states: list[dict[str, Any]] = []
+
+    def complete(self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]):
+        with self._lock:
+            if "iterative exploration planner" in messages[0].content:
+                payload = json.loads(messages[-1].content)
+                if payload.get("mode") == "finalize":
+                    self.finalize_calls += 1
+                    assert list(tools) == []
+                    return _text("Final: round summary. SQLi validation was not performed.")
+                self.planner_calls += 1
+                self.planner_states.append(payload)
+                return self._planner_fn(payload)
+            self.worker_calls += 1
+        return self._worker_fn(messages)
+
+    @property
+    def total_calls(self) -> int:
+        return self.planner_calls + self.finalize_calls + self.worker_calls
+
+
+def _text(value: str) -> ModelResponse:
+    return ModelResponse(Message("assistant", value), FinishReason.STOP)
+
+
+def _tool_calls(call_id: str, name: str, args: dict[str, Any]) -> ModelResponse:
+    return ModelResponse(
+        Message("assistant", tool_calls=(ToolCall(call_id, name, args),)),
+        FinishReason.TOOL_CALLS,
+    )
+
+
+def _intent_json(intent_id: str, *, tools: list[str], steps: int = 3, calls: int = 0) -> dict:
+    return {
+        "id": intent_id,
+        "intent": f"Explore {intent_id}",
+        "task": f"Do {intent_id}",
+        "instructions": "inspect",
+        "tools": tools,
+        "max_steps": steps,
+        "max_tool_calls": calls,
+    }
+
+
+def _stalled_planner(payload: dict[str, Any]) -> ModelResponse:
+    r = payload["round_index"]
+    return _text(
+        json.dumps(
+            {
+                "action": "continue",
+                "summary": f"round {r}",
+                "intents": [_intent_json(f"try_{r}", tools=[], steps=1, calls=0)],
+            }
+        )
+    )
+
+
+def _basic_harness(tmp_path: Path, model: Any, tools: list[ToolSpec] | None = None) -> Harness:
+    return Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=tools or [])
+
+
+def test_plan003_basalt_shape_no_progress_with_budget_left_is_incomplete_end_to_end(
+    tmp_path: Path,
+):
+    model = _Model(_stalled_planner)
+    harness = _basic_harness(tmp_path, model)
+    manager = harness.create_manager(exporter=DefaultRunExporter())
+    spec = ObjectiveSpec(
+        "Discover, validate SQLi, then give a final JSON assessment",
+        constraints=RunConstraints(max_rounds=6, max_no_progress_rounds=2),
+    )
+    try:
+        snap = manager.start_run(spec, background=True)
+        final = manager.wait(snap.run_id, timeout_s=20.0)
+        result = manager.get_result(snap.run_id)
+        assert result is not None
+        # lifecycle keeps historical meaning; the objective does not claim success
+        assert final.status is RunLifecycleStatus.COMPLETED
+        assert final.stop_reason is EngineStopReason.NO_PROGRESS
+        assert final.objective_outcome is ObjectiveOutcome.INCOMPLETE
+        assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+        assert result.exit_code == 2 and not result.completed
+        # budget remained, so exactly ONE finalize call was made and stored
+        assert model.finalize_calls == 1
+        assert "SQLi validation was not performed" in result.final_synthesis
+        assert result.synthesis_status is SynthesisStatus.COMPLETED
+        assert result.state.steps_used < spec.constraints.max_total_steps
+        # events
+        page = manager.get_events(snap.run_id)
+        finished = [e for e in page.events if e.event == "engine_run_finished"][-1]
+        assert finished.data["objective_outcome"] == "incomplete"
+        assert finished.data["synthesis_status"] == "completed"
+        # artifacts + exports
+        assert manager.get_artifacts(snap.run_id)["objective_outcome"] == "incomplete"
+        assert manager.get_snapshot(snap.run_id).objective_outcome is ObjectiveOutcome.INCOMPLETE
+        payload = json.loads(render_report_json(result))
+        assert payload["objective_outcome"] == "incomplete"
+        assert payload["exit_code"] == 2
+        assert payload["synthesis_status"] == "completed"
+        assert "SQLi validation was not performed" in payload["final_synthesis"]
+        markdown = render_report_markdown(result)
+        assert "Objective Outcome:** `incomplete`" in markdown
+        assert "## Final Synthesis (completed)" in markdown
+        exported = manager.export_run(snap.run_id, ExportFormat.JSON)
+        assert exported.path
+    finally:
+        manager.shutdown()
+
+
+def test_plan003_http_result_and_snapshot_expose_objective_outcome(tmp_path: Path):
+    model = _Model(_stalled_planner)
+    harness = _basic_harness(tmp_path, model)
+    manager = harness.create_manager()
+    try:
+        with (
+            LocalRunServer(manager, ServerConfig()) as server,
+            httpx.Client(base_url=server.url, trust_env=False, timeout=10.0) as client,
+        ):
+            resp = client.post(
+                "/runs",
+                json={
+                    "run_id": "plan003",
+                    "objective": "Check things",
+                    "constraints": {"max_rounds": 6, "max_no_progress_rounds": 2},
+                    "background": True,
+                },
+            )
+            assert resp.status_code == 201
+            deadline = time.monotonic() + 15.0
+            snap = resp.json()
+            while not snap["is_terminal"]:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+                snap = client.get("/runs/plan003").json()
+            assert snap["status"] == "completed"
+            assert snap["objective_outcome"] == "incomplete"
+            result = client.get("/runs/plan003/result").json()
+            assert result["objective_outcome"] == "incomplete"
+            assert result["completed"] is False
+            assert result["exit_code"] == 2
+            assert result["synthesis_status"] == "completed"
+            assert "SQLi validation was not performed" in result["final_synthesis"]
+            assert client.get("/runs/plan003/artifacts").json()["objective_outcome"] == (
+                "incomplete"
+            )
+    finally:
+        manager.shutdown()
+
+
+def test_plan003_budget_exhausted_makes_no_extra_model_call(tmp_path: Path):
+    model = _Model(_stalled_planner)
+    harness = _basic_harness(tmp_path, model)
+    # 1 planner step + 1 worker step per round; total 4 -> budget fully consumed after 2 rounds.
+    result = harness.run_iterative(
+        ObjectiveSpec(
+            "Goal",
+            constraints=RunConstraints(max_rounds=6, max_total_steps=4, max_no_progress_rounds=5),
+        )
+    )
+    assert result.stop_reason is EngineStopReason.MAX_TOTAL_STEPS
+    assert result.state.steps_used == 4
+    assert model.finalize_calls == 0
+    assert model.total_calls == 4  # 2 planner + 2 worker; nothing unmetered afterwards
+    assert result.synthesis_status is SynthesisStatus.UNAVAILABLE
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+
+
+def test_plan003_tool_errors_are_visible_to_planner_and_not_counted_as_progress(tmp_path: Path):
+    def boom(_args, _ctx):
+        raise RuntimeError("upstream exploded")
+
+    tools = [ToolSpec("probe", "failing probe", {"type": "object"}, boom)]
+
+    def planner_fn(payload: dict[str, Any]) -> ModelResponse:
+        r = payload["round_index"]
+        return _text(
+            json.dumps(
+                {
+                    "action": "continue",
+                    "summary": f"retry {r}",
+                    "intents": [_intent_json(f"probe_{r}", tools=["probe"], steps=3, calls=2)],
+                }
+            )
+        )
+
+    def worker_fn(messages: Sequence[Message]) -> ModelResponse:
+        if messages[-1].role == "user":
+            return _tool_calls(f"c_{len(messages)}", "probe", {})
+        return _text("probe failed")
+
+    model = _Model(planner_fn, worker_fn)
+    harness = _basic_harness(tmp_path, model, tools)
+    result = harness.run_iterative(
+        ObjectiveSpec("Probe", constraints=RunConstraints(max_rounds=6, max_no_progress_rounds=2))
+    )
+    assert result.stop_reason is EngineStopReason.NO_PROGRESS
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    reasons = [(w.intent_id, w.reason) for w in result.state.incomplete_work]
+    assert reasons == [("probe_1", "tool_errors"), ("probe_2", "tool_errors")]
+    assert all(s.tool_error_count >= 1 for s in result.state.summaries)
+    # round 2's planner state already showed round 1's failure
+    round2 = model.planner_states[1]
+    assert round2["incomplete_work"][0]["intent_id"] == "probe_1"
+    assert round2["prior_summaries"][0]["tool_error_count"] >= 1
+    assert model.finalize_calls == 1
+
+
+def test_plan003_planner_complete_is_achieved_exit_zero_end_to_end(tmp_path: Path):
+    def planner_fn(payload: dict[str, Any]) -> ModelResponse:
+        if payload["round_index"] == 1:
+            return _stalled_planner(payload)
+        return _text(json.dumps({"action": "complete", "summary": "done", "intents": []}))
+
+    model = _Model(planner_fn)
+    result = _basic_harness(tmp_path, model).run_iterative(ObjectiveSpec("Goal"))
+    assert result.completed
+    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED and result.exit_code == 0
+    assert model.finalize_calls == 0
+
+
+def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_fatal(
+    tmp_path: Path,
+):
+    """Regression for the Spark discovery run: planner asks for more than remains."""
+
+    def planner_fn(payload: dict[str, Any]) -> ModelResponse:
+        r = payload["round_index"]
+        if r == 1:
+            intents = [
+                _intent_json("probe_a", tools=[], steps=4, calls=0),
+                _intent_json("probe_b", tools=[], steps=4, calls=0),
+                _intent_json("probe_c", tools=[], steps=4, calls=0),
+            ]
+            return _text(json.dumps({"action": "continue", "summary": "wide", "intents": intents}))
+        return _text(json.dumps({"action": "complete", "summary": "done", "intents": []}))
+
+    model = _Model(planner_fn)
+    result = _basic_harness(tmp_path, model).run_iterative(
+        ObjectiveSpec(
+            "Goal",
+            constraints=RunConstraints(
+                max_rounds=3, max_intents_per_round=3, max_total_steps=7, max_concurrency=1
+            ),
+        )
+    )
+    assert result.status is RunLifecycleStatus.COMPLETED
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED  # run kept going, not FAILED
+    assert result.state.steps_used <= 7
+    assert result.state.incomplete_work or len(result.state.summaries) == 3
+    assert any(i.max_steps < 4 for i in result.state.decisions[0].intents) or (
+        len(result.state.decisions[0].intents) < 3
+    )
+
+
+# ----------------------------------------------------------------------------- finalize (Planner)
+
+
+def test_planner_finalize_is_tool_free_text_only_and_rejects_tool_calls():
+    from base_harness.planner import Planner, PlannerError
+    from base_harness.tools import ToolRegistry
+
+    ok = ScriptedClient([_text("all good")])
+    planner = Planner(ok, ToolRegistry())
+    out = planner.finalize(ObjectiveSpec("Goal"), ExplorationState(run_id="r"))
+    assert out.text == "all good" and out.planner_steps == 1 and out.planner_tool_calls == 0
+    messages, tools = ok.calls[0]
+    assert tools == []
+    assert json.loads(messages[-1].content)["mode"] == "finalize"
+    assert "NOT performed" in messages[0].content  # never claim unperformed verification
+
+    bad = ScriptedClient([_tool_calls("c", "x", {})])
+    with pytest.raises(PlannerError):
+        Planner(bad, ToolRegistry()).finalize(ObjectiveSpec("Goal"), ExplorationState(run_id="r"))
+    blank = ScriptedClient([_text("   ")])
+    with pytest.raises(PlannerError):
+        Planner(blank, ToolRegistry()).finalize(
+            ObjectiveSpec("Goal"), ExplorationState(run_id="r")
+        )

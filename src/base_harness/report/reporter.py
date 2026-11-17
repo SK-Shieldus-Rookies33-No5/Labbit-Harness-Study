@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
@@ -41,6 +42,8 @@ from .revalidation import (
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
 DEFAULT_QUOTE_FIELD = "/response/body/text"
+REFERENCE_SOURCE = "reference"
+REFERENCE_KEY = "reference"
 
 
 class EvidenceBindingError(HarnessError, ValueError):
@@ -170,6 +173,43 @@ class EvidenceBindingOutcome:
     snapshot_id: str = ""
 
 
+class VulnerabilityEvidenceStatus(StrEnum):
+    """Per-vulnerability evidence workflow outcome for one reporter invocation."""
+
+    BOUND = "bound"
+    ALREADY_BOUND = "already_bound"
+    NO_EVIDENCE = "no_evidence"
+    REJECTED = "rejected"
+    SKIPPED = "skipped"
+
+
+@dataclass(frozen=True, slots=True)
+class VulnerabilityEvidenceOutcome:
+    """Observable evidence-workflow result for exactly one vulnerability."""
+
+    vulnerability_id: str
+    status: VulnerabilityEvidenceStatus
+    searched: bool = False
+    search_filters: Mapping[str, Any] = field(default_factory=dict)
+    discovered_count: int = 0
+    search_truncated: bool = False
+    accepted_count: int = 0
+    rejected_count: int = 0
+    added_snapshot_ids: tuple[str, ...] = ()
+    bound_snapshot_ids: tuple[str, ...] = ()
+    reason_codes: tuple[str, ...] = ()
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "status", VulnerabilityEvidenceStatus(self.status))
+        object.__setattr__(
+            self,
+            "search_filters",
+            freeze_mapping(mask_record(dict(self.search_filters))),
+        )
+        object.__setattr__(self, "detail", mask_text(self.detail))
+
+
 @dataclass(frozen=True, slots=True)
 class ReportRevisionMetadata:
     """Metadata describing one persisted report revision."""
@@ -185,6 +225,7 @@ class ReportRevisionMetadata:
     added_snapshot_ids: tuple[str, ...] = ()
     binding_outcomes: tuple[EvidenceBindingOutcome, ...] = ()
     revalidation_statuses: Mapping[str, str] = field(default_factory=dict)
+    vulnerability_outcomes: tuple[VulnerabilityEvidenceOutcome, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -219,6 +260,7 @@ class ReportRevisionResult:
     binding_outcomes: tuple[EvidenceBindingOutcome, ...] = ()
     history: ReportHistory = field(default_factory=ReportHistory)
     issues: tuple[str, ...] = ()
+    vulnerability_outcomes: tuple[VulnerabilityEvidenceOutcome, ...] = ()
 
 
 def _extract_attr(raw: Any, name: str, default: Any = "") -> Any:
@@ -309,6 +351,11 @@ def _url_in_scope(tx_url: str, scope: ScopeSpec | None) -> tuple[bool, str]:
         return False, f"transaction host {host}:{port} is outside ObjectiveSpec.scope.target_urls"
 
     return True, ""
+
+
+def url_in_scope(url: str, scope: ScopeSpec | None) -> tuple[bool, str]:
+    """공개 별칭: 요청 URL이 ObjectiveSpec 범위 안인지 `(허용 여부, 거부 사유)`로 답한다."""
+    return _url_in_scope(url, scope)
 
 
 def _targets_match(
@@ -430,6 +477,38 @@ def _deserialize_report_history(
             for o in (item.get("binding_outcomes") or ())
             if isinstance(o, Mapping)
         )
+        vuln_outcomes: list[VulnerabilityEvidenceOutcome] = []
+        for vo in item.get("vulnerability_outcomes") or ():
+            if not isinstance(vo, Mapping):
+                raise EvidenceBindingError(
+                    f"invalid vulnerability outcome in report revision {item.get('revision')!r}"
+                )
+            try:
+                vuln_outcomes.append(
+                    VulnerabilityEvidenceOutcome(
+                        vulnerability_id=str(vo.get("vulnerability_id", "")),
+                        status=VulnerabilityEvidenceStatus(str(vo.get("status", ""))),
+                        searched=bool(vo.get("searched", False)),
+                        search_filters=dict(vo.get("search_filters") or {}),
+                        discovered_count=int(vo.get("discovered_count", 0)),
+                        search_truncated=bool(vo.get("search_truncated", False)),
+                        accepted_count=int(vo.get("accepted_count", 0)),
+                        rejected_count=int(vo.get("rejected_count", 0)),
+                        added_snapshot_ids=tuple(
+                            str(x) for x in (vo.get("added_snapshot_ids") or ())
+                        ),
+                        bound_snapshot_ids=tuple(
+                            str(x) for x in (vo.get("bound_snapshot_ids") or ())
+                        ),
+                        reason_codes=tuple(str(x) for x in (vo.get("reason_codes") or ())),
+                        detail=str(vo.get("detail", "")),
+                    )
+                )
+            except (ValueError, TypeError) as exc:
+                raise EvidenceBindingError(
+                    f"invalid vulnerability outcome in report revision "
+                    f"{item.get('revision')!r}: {exc}"
+                ) from exc
         revisions.append(
             ReportRevisionMetadata(
                 revision=int(item.get("revision", 0)),
@@ -448,6 +527,7 @@ def _deserialize_report_history(
                     str(k): str(v)
                     for k, v in (item.get("revalidation_statuses") or {}).items()
                 },
+                vulnerability_outcomes=tuple(vuln_outcomes),
             )
         )
     return ReportHistory(
@@ -500,6 +580,7 @@ def _render_revision_json(
     created_at: str,
     note: str,
     binding_outcomes: tuple[EvidenceBindingOutcome, ...],
+    vulnerability_outcomes: tuple[VulnerabilityEvidenceOutcome, ...] = (),
     revalidation_entries: tuple[RevalidationHistoryEntry, ...],
     history: ReportHistory,
     issues: tuple[str, ...],
@@ -517,13 +598,26 @@ def _render_revision_json(
         r.value: sum(1 for vuln in result.vulnerabilities if vuln.revalidation_status is r)
         for r in RevalidationStatus
     }
+    masked_synthesis = mask_text(result.final_synthesis)
+    if isinstance(base_payload.get("state"), dict):
+        base_payload["state"]["final_synthesis"] = masked_synthesis
     payload = {
         "schema_version": REPORT_REVISION_SCHEMA_VERSION,
         "revision": revision,
         "generated_at": created_at,
         "note": note,
         **base_payload,
+        # Lifecycle `status` COMPLETED only means the engine settled; objective_outcome says
+        # whether the objective was met (same semantics as the initial exporter report).
+        "objective_outcome": result.objective_outcome.value,
+        "exit_code": result.exit_code,
+        "synthesis_status": result.synthesis_status.value,
+        "final_synthesis": masked_synthesis,
+        "incomplete_work": _mask_report_payload_urls(to_jsonable(result.incomplete_work)),
         "summary": {
+            "objective_outcome": result.objective_outcome.value,
+            "synthesis_status": result.synthesis_status.value,
+            "incomplete_work_total": len(result.incomplete_work),
             "vulnerabilities_total": len(result.vulnerabilities),
             "evidence_snapshots_total": len(result.evidence_snapshots),
             "verdicts": verdict_counts,
@@ -531,13 +625,46 @@ def _render_revision_json(
             "revalidation_statuses": reval_counts,
             "binding_accepted": sum(1 for o in binding_outcomes if o.accepted),
             "binding_rejected": sum(1 for o in binding_outcomes if not o.accepted),
+            "evidence_workflow_statuses": {
+                st.value: sum(1 for o in vulnerability_outcomes if o.status is st)
+                for st in VulnerabilityEvidenceStatus
+            },
         },
         "binding_outcomes": to_jsonable(binding_outcomes),
+        "vulnerability_outcomes": to_jsonable(vulnerability_outcomes),
         "revalidation_history": to_jsonable(revalidation_entries),
         "revision_history": to_jsonable(history.revisions),
         "issues": list(issues),
     }
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+
+def _render_workflow_lines(outcome: VulnerabilityEvidenceOutcome) -> list[str]:
+    parts = [
+        f"status `{outcome.status.value}`",
+        f"searched={'yes' if outcome.searched else 'no'}",
+        f"discovered={outcome.discovered_count}",
+        f"truncated={'yes' if outcome.search_truncated else 'no'}",
+        f"accepted={outcome.accepted_count}",
+        f"rejected={outcome.rejected_count}",
+    ]
+    if outcome.reason_codes:
+        parts.append("reason codes " + ", ".join(f"`{c}`" for c in outcome.reason_codes))
+    lines = [f"- **Evidence Workflow:** {_cell('; '.join(parts))}"]
+    if outcome.search_filters:
+        filters = json.dumps(
+            to_jsonable(outcome.search_filters), ensure_ascii=False, sort_keys=True
+        )
+        lines.append(f"  - Search filters: `{_cell(mask_text(filters))}`")
+    if outcome.added_snapshot_ids:
+        lines.append(f"  - Added snapshots: {', '.join(outcome.added_snapshot_ids)}")
+    if outcome.status is VulnerabilityEvidenceStatus.NO_EVIDENCE:
+        lines.append("  - No verified evidence found")
+    elif outcome.status is VulnerabilityEvidenceStatus.REJECTED:
+        lines.append("  - All candidate evidence rejected")
+    if outcome.detail:
+        lines.append(f"  - Detail: {_cell(outcome.detail)}")
+    return lines
 
 
 def _render_revision_markdown(
@@ -547,6 +674,7 @@ def _render_revision_markdown(
     created_at: str,
     note: str,
     binding_outcomes: tuple[EvidenceBindingOutcome, ...],
+    vulnerability_outcomes: tuple[VulnerabilityEvidenceOutcome, ...] = (),
     revalidation_entries: tuple[RevalidationHistoryEntry, ...],
     history: ReportHistory,
     issues: tuple[str, ...],
@@ -566,6 +694,7 @@ def _render_revision_markdown(
         f"| Generated At | {_cell(created_at)} |",
         f"| Status | `{_cell(result.status.value)}` |",
         f"| Stop Reason | `{_cell(result.stop_reason.value)}` |",
+        f"| Objective Outcome | `{result.objective_outcome.value}` |",
         f"| Objective | {_cell(result.objective.objective)} |",
         f"| Rounds | {result.state.round_index} |",
         f"| Intents Executed | {result.state.intents_executed} |",
@@ -593,10 +722,30 @@ def _render_revision_markdown(
         count = sum(1 for v in result.vulnerabilities if v.revalidation_status is rstatus)
         lines.append(f"| Revalidation | {rstatus.value} | {count} |")
 
+    lines.extend(
+        [
+            "",
+            "> Status `completed` means the engine settled normally, not that the objective "
+            "succeeded; see Objective Outcome.",
+        ]
+    )
+    if result.incomplete_work:
+        lines.extend(["", "## Incomplete Work", ""])
+        for work in result.incomplete_work:
+            lines.append(
+                f"- Round {work.round_index} `{_cell(work.intent_id)}` "
+                f"({_cell(work.reason)}): {_cell(mask_text(work.detail))}"
+            )
+    lines.extend(["", f"## Final Synthesis ({result.synthesis_status.value})", ""])
+    lines.append(
+        _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "Not available."
+    )
+
     if issues:
         lines.extend(["", "## Issues & Warnings", ""])
         lines.extend(f"- {_cell(issue)}" for issue in issues)
 
+    outcomes_by_vuln = {o.vulnerability_id: o for o in vulnerability_outcomes}
     lines.extend(["", "## Vulnerabilities & Scoped Evidence", ""])
     if not result.vulnerabilities:
         lines.append("No vulnerabilities recorded.")
@@ -624,6 +773,9 @@ def _render_revision_markdown(
                     f"- **Missing Evidence:** {', '.join(finding.missing_evidence)}"
                 )
             lines.append(f"- **Bound Snapshot IDs:** {', '.join(vuln.snapshot_ids) or 'none'}")
+            workflow = outcomes_by_vuln.get(vuln.vulnerability_id)
+            if workflow is not None:
+                lines.extend(_render_workflow_lines(workflow))
 
             lines.append("- **Bound Evidence Snapshots:**")
             if not vuln.snapshot_ids:
@@ -651,6 +803,14 @@ def _render_revision_markdown(
                         f"  - `{snap.snapshot_id}` (tx=`{snap.transaction_id}`, "
                         f"worker=`{snap.worker_run_id}`): {req_line} -> {resp_status}"
                     )
+                    ref = tx.get(REFERENCE_KEY) if isinstance(tx, Mapping) else None
+                    if isinstance(ref, Mapping):
+                        lines.append(
+                            "    - **Referenced capture (not a fresh request):** "
+                            f"source worker `{_cell(str(ref.get('source_worker_run_id', '')))}`, "
+                            f"intent `{_cell(str(ref.get('source_intent_id', '')))}`, "
+                            f"tx `{_cell(str(ref.get('source_transaction_id', '')))}`"
+                        )
                     if snap.note:
                         lines.append(f"    - Note: {snap.note}")
                     if snap.field or snap.quote:
@@ -729,6 +889,43 @@ def _render_revision_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+_BINDING_MAPPING_KEYS = frozenset(
+    {"transaction_id", "worker_run_id", "intent_id", "field", "quote", "note"}
+)
+MAX_AUTO_CANDIDATES_LIMIT = 50
+_AUTO_SEARCH_PAGE = 50
+_AUTO_SEARCH_MAX_SCAN = 2000
+
+
+def _binding_spec_from_mapping(item: Mapping[Any, Any]) -> EvidenceBindingSpec:
+    unknown = sorted(str(k) for k in item if k not in _BINDING_MAPPING_KEYS)
+    if unknown:
+        raise ValueError(f"unsupported binding keys: {unknown}")
+    for key, value in item.items():
+        if not isinstance(value, str):
+            raise ValueError(f"binding field {key!r} must be a string")
+    return EvidenceBindingSpec(**{str(k): v for k, v in item.items()})
+
+
+def _normalize_bindings(
+    bindings: Mapping[str, Sequence[Any]] | None,
+) -> dict[str, list[EvidenceBindingSpec | EvidenceRef]]:
+    normalized: dict[str, list[EvidenceBindingSpec | EvidenceRef]] = {}
+    for vuln_id, items in (bindings or {}).items():
+        if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+            raise ValueError(f"bindings for {vuln_id!r} must be a sequence")
+        out: list[EvidenceBindingSpec | EvidenceRef] = []
+        for item in items:
+            if isinstance(item, (EvidenceBindingSpec, EvidenceRef)):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(_binding_spec_from_mapping(item))
+            else:
+                raise TypeError(f"unsupported binding spec type {type(item).__name__!r}")
+        normalized[vuln_id] = out
+    return normalized
+
+
 class TrafficReporter:
     """Callable Reporter for durable traffic search, evidence binding, and atomic revisions."""
 
@@ -758,6 +955,8 @@ class TrafficReporter:
         note: str = "",
         strict: bool = False,
         include_persisted_revalidation: bool = True,
+        vulnerability_ids: Sequence[str] | None = None,
+        max_auto_candidates: int = 5,
     ) -> ReportRevisionResult:
         return self.verify_and_bind(
             result,
@@ -768,6 +967,8 @@ class TrafficReporter:
             note=note,
             strict=strict,
             include_persisted_revalidation=include_persisted_revalidation,
+            vulnerability_ids=vulnerability_ids,
+            max_auto_candidates=max_auto_candidates,
         )
 
     def search_traffic(
@@ -866,8 +1067,40 @@ class TrafficReporter:
         note: str = "",
         strict: bool = False,
         include_persisted_revalidation: bool = True,
+        vulnerability_ids: Sequence[str] | None = None,
+        max_auto_candidates: int = 5,
     ) -> ReportRevisionResult:
         """Verify scoped traffic evidence, create new immutable snapshots, and persist revisions."""
+        if (
+            isinstance(max_auto_candidates, bool)
+            or not isinstance(max_auto_candidates, int)
+            or not 1 <= max_auto_candidates <= MAX_AUTO_CANDIDATES_LIMIT
+        ):
+            raise ValueError(
+                f"max_auto_candidates must be an int in 1..{MAX_AUTO_CANDIDATES_LIMIT}"
+            )
+        selected_ids: frozenset[str] | None = None
+        if vulnerability_ids is not None:
+            if isinstance(vulnerability_ids, (str, bytes)):
+                raise ValueError("vulnerability_ids must be a sequence of strings")
+            selected_ids = frozenset(vulnerability_ids)
+            known = {v.vulnerability_id for v in result.vulnerabilities}
+            unknown_ids = sorted(str(i) for i in selected_ids - known)
+            if unknown_ids:
+                raise ValueError(f"unknown vulnerability_ids: {unknown_ids}")
+        normalized_bindings = _normalize_bindings(bindings_by_vulnerability)
+        if selected_ids is not None:
+            known_ids = {v.vulnerability_id for v in result.vulnerabilities}
+            unselected = sorted(
+                str(k) for k in normalized_bindings if k in known_ids and k not in selected_ids
+            )
+            if unselected:
+                raise ValueError(
+                    f"bindings_by_vulnerability given for vulnerabilities not selected by "
+                    f"vulnerability_ids: {unselected}"
+                )
+        bindings_by_vulnerability = normalized_bindings
+
         effective_out_dir = self._resolve_out_dir(result, out_dir)
         revalidation_entries = self._collect_revalidation_entries(
             result.run_id,
@@ -887,6 +1120,7 @@ class TrafficReporter:
         binding_outcomes: list[EvidenceBindingOutcome] = []
         issues: list[str] = []
         updated_vulns: list[VulnerabilityRecord] = []
+        vuln_outcomes: list[VulnerabilityEvidenceOutcome] = []
 
         known_vuln_ids = {v.vulnerability_id for v in result.vulnerabilities}
         if bindings_by_vulnerability:
@@ -911,6 +1145,19 @@ class TrafficReporter:
                         raise EvidenceBindingError(msg)
 
         for vuln in result.vulnerabilities:
+            if selected_ids is not None and vuln.vulnerability_id not in selected_ids:
+                updated_vulns.append(vuln)
+                vuln_outcomes.append(
+                    VulnerabilityEvidenceOutcome(
+                        vulnerability_id=vuln.vulnerability_id,
+                        status=VulnerabilityEvidenceStatus.SKIPPED,
+                        bound_snapshot_ids=tuple(vuln.snapshot_ids),
+                        detail="not selected by vulnerability_ids; record unchanged",
+                    )
+                )
+                continue
+            outcomes_start = len(binding_outcomes)
+            vuln_added_ids: list[str] = []
             vuln_snap_ids = list(vuln.snapshot_ids)
             vuln_evidence = list(vuln.finding.evidence)
 
@@ -970,25 +1217,68 @@ class TrafficReporter:
                         f"unsupported binding spec type {type(item).__name__!r}"
                     )
 
+            had_populated = bool(populated_keys)
+            searched = False
+            search_filters: dict[str, Any] = {}
+            discovered_count = 0
+            search_truncated = False
+
             # 3. Auto-discover scoped traffic if vulnerability has no populated snapshot yet.
             if auto_discover and not populated_keys and not candidates:
-                discovered = self.search_traffic(
-                    run_id=result.run_id,
-                    intent_id=vuln.intent_id or None,
-                    worker_run_id=vuln.worker_run_id or None,
-                    target=vuln.finding.target,
-                    limit=50,
-                )
-                for entry in discovered:
-                    if isinstance(entry.masked_record.get("response"), Mapping):
-                        candidates.append(
-                            EvidenceBindingSpec(
-                                transaction_id=entry.transaction_id,
-                                worker_run_id=vuln.worker_run_id,
-                                intent_id=vuln.intent_id,
-                                note="Auto-bound from durable traffic store",
-                            )
+                searched = True
+                search_filters = {
+                    "run_id": result.run_id,
+                    "intent_id": vuln.intent_id,
+                    "worker_run_id": vuln.worker_run_id,
+                    "target": _mask_target_or_text(vuln.finding.target),
+                    "limit": max_auto_candidates,
+                }
+                usable: list[TrafficEntryView] = []
+                store_max = int(getattr(self._store, "_max_search_limit", 500) or 500)
+                batch_size = max(1, min(_AUTO_SEARCH_PAGE, store_max))
+                scanned = 0
+                while len(usable) <= max_auto_candidates and scanned < _AUTO_SEARCH_MAX_SCAN:
+                    raw_batch = list(
+                        self._store.search(
+                            run_id=result.run_id,
+                            intent_id=vuln.intent_id or None,
+                            worker_run_id=vuln.worker_run_id or None,
+                            limit=batch_size,
+                            offset=scanned,
                         )
+                    )
+                    if not raw_batch:
+                        break
+                    for raw in raw_batch:
+                        view = _normalize_traffic_entry(raw, fallback_run_id=result.run_id)
+                        if view.run_id != result.run_id:
+                            continue
+                        if not _matches_search_filters(
+                            view,
+                            target=vuln.finding.target,
+                            status_code=None,
+                            text_query=None,
+                        ):
+                            continue
+                        if isinstance(view.masked_record.get("response"), Mapping):
+                            usable.append(view)
+                            if len(usable) > max_auto_candidates:
+                                break
+                    scanned += len(raw_batch)
+                    if len(raw_batch) < batch_size:
+                        break
+                search_truncated = len(usable) > max_auto_candidates
+                usable = usable[:max_auto_candidates]
+                discovered_count = len(usable)
+                for entry in usable:
+                    candidates.append(
+                        EvidenceBindingSpec(
+                            transaction_id=entry.transaction_id,
+                            worker_run_id=vuln.worker_run_id,
+                            intent_id=vuln.intent_id,
+                            note="Auto-bound from durable traffic store",
+                        )
+                    )
 
             for spec in candidates:
                 outcome, new_snap = self._verify_single_binding(
@@ -997,6 +1287,7 @@ class TrafficReporter:
                     spec=spec,
                     existing_keys=populated_keys,
                     next_seq=len(all_snapshots) + 1,
+                    taken_ids=existing_snaps_by_id,
                 )
                 binding_outcomes.append(outcome)
                 if not outcome.accepted:
@@ -1008,6 +1299,7 @@ class TrafficReporter:
                     all_snapshots.append(new_snap)
                     existing_snaps_by_id[new_snap.snapshot_id] = new_snap
                     added_snapshots.append(new_snap)
+                    vuln_added_ids.append(new_snap.snapshot_id)
                     if new_snap.snapshot_id not in vuln_snap_ids:
                         vuln_snap_ids.append(new_snap.snapshot_id)
                     populated_keys.add(
@@ -1056,6 +1348,45 @@ class TrafficReporter:
             )
             updated_vulns.append(updated_vuln)
 
+            own = binding_outcomes[outcomes_start:]
+            accepted_n = sum(1 for o in own if o.accepted)
+            rejected_n = len(own) - accepted_n
+            already_accepted = any(o.reason_code == "ALREADY_BOUND" for o in own)
+            if vuln_added_ids:
+                status = VulnerabilityEvidenceStatus.BOUND
+                detail = f"bound {len(vuln_added_ids)} new snapshot(s)"
+            elif had_populated or already_accepted:
+                status = VulnerabilityEvidenceStatus.ALREADY_BOUND
+                detail = "vulnerability already has verified snapshot(s); nothing new bound"
+            elif not own:
+                status = VulnerabilityEvidenceStatus.NO_EVIDENCE
+                detail = (
+                    "search returned no usable traffic"
+                    if searched
+                    else "no candidate evidence and auto-discovery disabled"
+                )
+            else:
+                status = VulnerabilityEvidenceStatus.REJECTED
+                detail = f"all {len(own)} candidate evidence item(s) rejected"
+            if search_truncated:
+                detail += f"; search truncated at {max_auto_candidates} candidates"
+            vuln_outcomes.append(
+                VulnerabilityEvidenceOutcome(
+                    vulnerability_id=vuln.vulnerability_id,
+                    status=status,
+                    searched=searched,
+                    search_filters=search_filters,
+                    discovered_count=discovered_count,
+                    search_truncated=search_truncated,
+                    accepted_count=accepted_n,
+                    rejected_count=rejected_n,
+                    added_snapshot_ids=tuple(vuln_added_ids),
+                    bound_snapshot_ids=tuple(updated_vuln.snapshot_ids),
+                    reason_codes=tuple(sorted({o.reason_code for o in own})),
+                    detail=detail,
+                )
+            )
+
         for rev_entry in revalidation_entries:
             fresh_snap = rev_entry.fresh_snapshot
             if (
@@ -1098,6 +1429,7 @@ class TrafficReporter:
                 note=note or "Traffic verification and report revision",
                 added_snapshot_ids=tuple(s.snapshot_id for s in added_snapshots),
                 binding_outcomes=tuple(binding_outcomes),
+                vulnerability_outcomes=tuple(vuln_outcomes),
                 revalidation_entries=revalidation_entries,
                 issues=tuple(issues),
             )
@@ -1115,6 +1447,7 @@ class TrafficReporter:
             binding_outcomes=tuple(binding_outcomes),
             history=history,
             issues=tuple(issues),
+            vulnerability_outcomes=tuple(vuln_outcomes),
         )
 
     def _verify_single_binding(
@@ -1125,6 +1458,7 @@ class TrafficReporter:
         spec: EvidenceBindingSpec,
         existing_keys: set[tuple[str, str, str, str]],
         next_seq: int,
+        taken_ids: Mapping[str, Any] | None = None,
     ) -> tuple[EvidenceBindingOutcome, EvidenceSnapshot | None]:
         effective_field = spec.field or (DEFAULT_QUOTE_FIELD if spec.quote else "")
 
@@ -1215,6 +1549,10 @@ class TrafficReporter:
                 f"traffic entry intent_id {entry.intent_id!r} != {vuln.intent_id!r}",
             )
 
+        provenance_error = self._reference_provenance_error(entry, result)
+        if provenance_error:
+            return reject("REFERENCE_PROVENANCE_INVALID", provenance_error)
+
         response = entry.masked_record.get("response")
         if not isinstance(response, Mapping):
             return reject(
@@ -1274,7 +1612,11 @@ class TrafficReporter:
                 None,
             )
 
-        snap_id = f"snap-{vuln.worker_run_id[:8]}-{next_seq}"
+        seq = next_seq
+        snap_id = f"snap-{vuln.worker_run_id[:8]}-{seq}"
+        while taken_ids is not None and snap_id in taken_ids:
+            seq += 1
+            snap_id = f"snap-{vuln.worker_run_id[:8]}-{seq}"
         snapshot = EvidenceSnapshot(
             snapshot_id=snap_id,
             run_id=result.run_id,
@@ -1305,6 +1647,58 @@ class TrafficReporter:
             ),
             snapshot,
         )
+
+    def _reference_provenance_error(
+        self, entry: TrafficEntryView, result: EngineRunResult
+    ) -> str:
+        """`source='reference'` 항목의 출처를 코드로 검증한다. 문제가 없으면 빈 문자열.
+
+        출처는 같은 실행의 다른 워커가 실제로 캡처한(참조가 아닌) 항목이어야 하고, 원본 요청
+        URL이 실행 범위 안이며, 마스킹된 요청·응답이 원본과 동일해야 한다. 출처 표기가 있는데
+        source가 'reference'가 아닌 레코드도 위조로 거부한다.
+        """
+        claimed = entry.masked_record.get(REFERENCE_KEY)
+        if entry.source != REFERENCE_SOURCE:
+            if claimed is not None:
+                return "record claims reference provenance but is not a code-written reference"
+            return ""
+        if not isinstance(claimed, Mapping):
+            return "reference entry has no provenance"
+        src_worker = claimed.get("source_worker_run_id")
+        src_intent = claimed.get("source_intent_id")
+        src_tx = claimed.get("source_transaction_id")
+        if not all(isinstance(v, str) and v for v in (src_worker, src_tx)) or not isinstance(
+            src_intent, str
+        ):
+            return "reference provenance is incomplete"
+        if src_worker == entry.worker_run_id:
+            return "reference provenance points at the reading worker itself"
+        try:
+            source = self._store.get(
+                run_id=result.run_id, worker_run_id=src_worker, transaction_id=src_tx
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            return f"reference source lookup failed: {exc}"
+        if source is None:
+            return "reference source transaction does not exist in this run"
+        src_view = _normalize_traffic_entry(source, fallback_run_id=result.run_id)
+        if src_view.run_id != result.run_id:
+            return "reference source belongs to another run"
+        if src_view.source == REFERENCE_SOURCE:
+            return "reference source must be an original capture, not another reference"
+        if src_view.intent_id != src_intent:
+            return "reference source intent_id does not match provenance"
+        src_req = src_view.masked_record.get("request")
+        src_url = str(src_req.get("url", "")) if isinstance(src_req, Mapping) else ""
+        in_scope, scope_err = _url_in_scope(src_url, result.objective.scope)
+        if not in_scope:
+            return f"reference source is out of scope: {scope_err}"
+        for part in ("request", "response"):
+            if to_jsonable(src_view.masked_record.get(part)) != to_jsonable(
+                entry.masked_record.get(part)
+            ):
+                return f"reference {part} differs from the original capture"
+        return ""
 
     def _resolve_out_dir(
         self, result: EngineRunResult, out_dir: Path | None
@@ -1365,6 +1759,7 @@ class TrafficReporter:
         binding_outcomes: tuple[EvidenceBindingOutcome, ...],
         revalidation_entries: tuple[RevalidationHistoryEntry, ...],
         issues: tuple[str, ...],
+        vulnerability_outcomes: tuple[VulnerabilityEvidenceOutcome, ...] = (),
     ) -> tuple[
         EngineRunResult,
         int,
@@ -1457,6 +1852,7 @@ class TrafficReporter:
                 evidence_snapshots_count=len(enriched_result.evidence_snapshots),
                 added_snapshot_ids=added_snapshot_ids,
                 binding_outcomes=binding_outcomes,
+                vulnerability_outcomes=vulnerability_outcomes,
                 revalidation_statuses={
                     v.vulnerability_id: v.revalidation_status.value
                     for v in enriched_result.vulnerabilities
@@ -1474,6 +1870,7 @@ class TrafficReporter:
                 created_at=created_at,
                 note=note,
                 binding_outcomes=binding_outcomes,
+                vulnerability_outcomes=vulnerability_outcomes,
                 revalidation_entries=revalidation_entries,
                 history=updated_history,
                 issues=issues,
@@ -1484,6 +1881,7 @@ class TrafficReporter:
                 created_at=created_at,
                 note=note,
                 binding_outcomes=binding_outcomes,
+                vulnerability_outcomes=vulnerability_outcomes,
                 revalidation_entries=revalidation_entries,
                 history=updated_history,
                 issues=issues,

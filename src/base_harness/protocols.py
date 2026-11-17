@@ -21,6 +21,7 @@ from base_harness.types import (
     ModelResponse,
     ObjectiveSpec,
     PlannerDecision,
+    PlannerFinalization,
     PolicyDecision,
     RevalidationResult,
     RunResult,
@@ -124,6 +125,28 @@ class IntentPlanner(Protocol):
         event_sink: EventSink | None = None,
         run_id: str = "",
     ) -> PlannerDecision: ...
+
+
+@runtime_checkable
+class IntentFinalizer(Protocol):
+    """Optional planner capability: ONE bounded, tool-free final synthesis call.
+
+    `decide` semantics: the `remaining_steps` passed to IntentPlanner.decide is already net of
+    the maximum planner cost for the round (planner steps/tool calls are reserved by the engine).
+    finalize may run after a max_rounds stop, but is metered as 1 step and skipped when no step
+    remains. A planner without `finalize` simply yields synthesis_status=unavailable. The engine
+    meters the call (>=1 step) and ignores anything but text: no intents, tools, or findings.
+    """
+
+    def finalize(
+        self,
+        spec: ObjectiveSpec,
+        state: ExplorationState,
+        *,
+        remaining_steps: int | None = None,
+        event_sink: EventSink | None = None,
+        run_id: str = "",
+    ) -> PlannerFinalization: ...
 
 
 @runtime_checkable

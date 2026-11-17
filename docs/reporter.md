@@ -2,8 +2,8 @@
 
 This document describes the concrete `TrafficReporter` and `SafeHttpVulnerabilityRevalidator`
 implementations in `src/base_harness/report/reporter.py` and
-`src/base_harness/report/revalidation.py`, along with exact integration recommendations for
-`RunManager`, `Harness`, and future HTTP server endpoints.
+`src/base_harness/report/revalidation.py`, and how they are integrated into `RunManager`,
+`Harness`, and the local HTTP API (section 3).
 
 ---
 
@@ -46,12 +46,16 @@ flowchart TD
 - **`TrafficReporter(traffic_store, *, clock=...)`** (aliases: `CallableReporter`, `EvidenceReporter`):
   - `search_traffic(*, run_id, intent_id=None, worker_run_id=None, transaction_id=None, target=None, status_code=None, text_query=None, limit=100, offset=0) -> tuple[TrafficEntryView, ...]`
     - Requires non-empty `run_id`, enforces `entry.run_id == run_id`, and returns immutable masked `TrafficEntryView` items even after `TransactionStore.discard()`.
-  - `verify_and_bind(result, *, bindings_by_vulnerability=None, auto_discover=True, revalidation=None, out_dir=None, note="", strict=False, include_persisted_revalidation=True) -> ReportRevisionResult`
+  - `verify_and_bind(result, *, bindings_by_vulnerability=None, auto_discover=True, revalidation=None, out_dir=None, note="", strict=False, include_persisted_revalidation=True, vulnerability_ids=None, max_auto_candidates=5) -> ReportRevisionResult`
+    - `vulnerability_ids`: `None` selects all; unknown ids raise `ValueError` before any write. Unselected vulnerabilities are copied unchanged (`skipped`, no search, no binding).
+    - `max_auto_candidates` (1..50, default 5): auto-discovery requests at most `max_auto_candidates + 1` usable hits (within the bounded scan), binds at most `max_auto_candidates`, and sets `search_truncated` when more existed.
+    - `bindings_by_vulnerability` items may be `EvidenceBindingSpec`, `EvidenceRef`, or plain mappings with keys from `{transaction_id, worker_run_id, intent_id, field, quote, note}` (all `str`); other keys/types raise `ValueError`.
   - `__call__(...)` delegates directly to `verify_and_bind(...)`.
 - **Scoped Binding Rules (`EvidenceBindingOutcome`):**
   - Verifies `vuln.run_id == result.run_id == entry.run_id` (`CROSS_RUN_OR_MISSING_TRAFFIC`).
   - Verifies `entry.worker_run_id == vuln.worker_run_id` (`WORKER_SCOPE_MISMATCH`) and `intent_id` scope (`INTENT_SCOPE_MISMATCH`).
   - Verifies transaction `request.url` matches `vuln.finding.target` and respects `ObjectiveSpec.scope` (`TARGET_MISMATCH`).
+  - For `source='reference'` entries (cross-worker reads, see below) re-verifies provenance in code (`REFERENCE_PROVENANCE_INVALID`).
   - Verifies non-`None` `response` (`MISSING_RESPONSE`), RFC 6901 JSON Pointer (`INVALID_POINTER`), and quote match via `verify_quote_in_value()` (`QUOTE_MISMATCH`).
   - If `strict=True`, any rejected candidate raises `EvidenceBindingError`.
 - **Per-File Atomic Revisions & Retained History:**
@@ -85,79 +89,52 @@ flowchart TD
 
 ---
 
-## 3. Exact Integration Recommendations (For Integration Owner)
+## 3. Per-Vulnerability Evidence Workflow Outcomes
 
-The files below are owned by the orchestrator/integration owner (`contracts.txt`) and were intentionally not modified by this module:
+Every vulnerability in a `ReportRevisionResult` has exactly one `VulnerabilityEvidenceOutcome` (in `ReportRevisionResult.vulnerability_outcomes`, persisted in `ReportRevisionMetadata.vulnerability_outcomes` / `report.history.json`, and in the revision JSON as top-level `vulnerability_outcomes` with per-status summary counts). The Markdown report prints an "Evidence Workflow" entry per vulnerability, with explicit "No verified evidence found" / "All candidate evidence rejected" text.
 
-### A. `src/base_harness/report/__init__.py`
-Re-export the public symbols so callers can import directly from `base_harness.report`:
-```python
-from .reporter import (
-    CallableReporter,
-    EvidenceBindingError,
-    EvidenceBindingOutcome,
-    EvidenceBindingSpec,
-    EvidenceReporter,
-    ReportHistory,
-    ReportRevisionMetadata,
-    ReportRevisionResult,
-    TrafficEntryView,
-    TrafficReporter,
-    load_report_history,
-)
-from .revalidation import (
-    CallableRevalidator,
-    IndependentRevalidator,
-    RevalidationError,
-    RevalidationHistory,
-    RevalidationHistoryEntry,
-    RunRevalidationReport,
-    SafeHttpVulnerabilityRevalidator,
-    load_revalidation_history,
-)
-```
+| Status | Meaning |
+|---|---|
+| `bound` | at least one new snapshot was verified and bound in this invocation |
+| `already_bound` | no new snapshot; the vulnerability already has populated verified snapshots (no search is run, so repeated invocations are stable and never duplicate snapshots) |
+| `no_evidence` | search ran with zero usable hits, or search is disabled and there were no candidates |
+| `rejected` | candidates existed, all were rejected, and nothing was previously bound |
+| `skipped` | not selected via `vulnerability_ids`; record copied unchanged |
 
-### B. `src/base_harness/engine/manager.py` (`RunManager`)
-Add optional `traffic_store: Any | None = None`, `reporter: TrafficReporter | None = None`, and `revalidator: SafeHttpVulnerabilityRevalidator | VulnerabilityRevalidator | None = None` dependencies (or per-run factories) to `RunManager.__init__`, plus the following thread-safe methods:
+Outcome fields: `vulnerability_id`, `status`, `searched`, `search_filters` (run/intent/worker/target masked/limit), `discovered_count`, `search_truncated`, `accepted_count`, `rejected_count`, `added_snapshot_ids`, `bound_snapshot_ids`, `reason_codes` (sorted distinct binding reason codes), `detail` (masked). New snapshot ids never collide with existing ones (`snap-{worker[:8]}-{seq}` increments until unique). Old `report.history.json` files without `vulnerability_outcomes` still load; unknown status values are rejected fail-closed. The reporter never changes `finding.verdict` or `status`.
 
-1. **`search_traffic(self, run_id: str, *, intent_id: str | None = None, worker_run_id: str | None = None, transaction_id: str | None = None, target: str | None = None, status_code: int | None = None, text_query: str | None = None, limit: int = 100, offset: int = 0) -> tuple[TrafficEntryView, ...]`**
-   - Validate run exists via `self._require(run_id)`.
-   - Delegate to `TrafficReporter(self._traffic_store).search_traffic(run_id=run_id, ...)` so `run_id` isolation and masking are strictly enforced.
+## 4. Integrated API
 
-2. **`rebind_evidence(self, run_id: str, *, bindings_by_vulnerability: Mapping[str, Sequence[EvidenceBindingSpec | EvidenceRef]] | None = None, auto_discover: bool = True, note: str = "", strict: bool = False) -> ReportRevisionResult`**
-   - Require `entry = self._require(run_id)` and verify `entry.result is not None` (terminal/completed result exists; raise `EngineError` if still running).
-   - Run `TrafficReporter(self._traffic_store).verify_and_bind(current_result, bindings_by_vulnerability=bindings_by_vulnerability, auto_discover=auto_discover, out_dir=entry.run_dir, note=note, strict=strict)`.
-   - Under `with entry.lock:`:
-     - Replace `entry.vulnerabilities = rev.result.vulnerabilities`
-     - Replace `entry.evidence_snapshots = rev.result.evidence_snapshots` (contains all originals plus newly added snapshots)
-     - Replace `entry.result = rev.result`
-     - Append an `EngineEvent` (e.g. `report_revised` / `evidence_bound`) with redacted summary (`revision`, `added_snapshot_ids`, `issues`).
-   - Return `copy.deepcopy(rev)`.
+### Manager (`RunManager`, `src/base_harness/engine/manager.py`)
+`RunManager` does not import `base_harness.report` (architecture test); callbacks are injected by `Harness.create_manager`.
+- `update_report(run_id, **options) -> EngineRunResult` and `revalidate_run(run_id, **options) -> EngineRunResult` (return types unchanged). The injected callbacks may return an `EngineRunResult` or an object with `.result` (a `ReportRevisionResult`); the manager unwraps it, keeps run identity/original-snapshot checks, and records the latest revision.
+- `get_report_revision(run_id) -> Any | None`: deep copy of the latest revision object produced through this manager.
+- `get_report_history(run_id) -> Any`: durable revision history via the injected `report_history` callback (`NotImplementedError` if absent). Harness wires it to `load_report_history(run_dir, expected_run_id=run_id)` and returns an empty `ReportHistory` when no history file exists.
+- `search_traffic(run_id, *, vulnerability_id=None, **filters)`: with `vulnerability_id`, the vulnerability must exist in the run (otherwise `EngineError("unknown vulnerability_id: ...")`); combining it with `intent_id`/`worker_run_id`/`target` raises `ValueError`; scope filters are derived from the vulnerability record.
 
-3. **`revalidate_run(self, run_id: str, *, vulnerability_ids: Sequence[str] | None = None, revise_report: bool = True) -> RunRevalidationReport`**
-   - Require `entry = self._require(run_id)` and verify `entry.result is not None`.
-   - Use a run-scoped `SafeHttpVulnerabilityRevalidator` built with that run's scoped `DefaultToolExecutor` (enforcing `ObjectiveSpec.scope` via `DefaultPolicyGuard`), `TransactionStore`, `TrafficStore`, and `out_dir=entry.run_dir`.
-   - Call `revalidator.revalidate_run(current_result, out_dir=entry.run_dir)` (or filter target `vulnerability_ids` and merge statuses into updated `VulnerabilityRecord` copies while keeping `snapshot_ids` & `evidence_snapshots` unchanged).
-   - Under `with entry.lock:`:
-     - Update `entry.vulnerabilities = reval_report.result.vulnerabilities`
-     - Update `entry.result = reval_report.result`
-     - Append an `EngineEvent` summarizing revalidation counts (`confirmed`, `refuted`, `inconclusive`).
-   - If `revise_report=True` and `self._traffic_store is not None`, invoke `self.rebind_evidence(run_id, auto_discover=False, note="Updated after independent revalidation")` so `run.report.json` / `run.report.md` receive an atomic new revision with the revalidation history section.
+### Harness callbacks (`src/base_harness/app.py`)
+- `Harness.update_report(...)` / `Harness.revalidate_run(...)` return the `ReportRevisionResult`. New options: `vulnerability_ids`, `max_auto_candidates`. With a `traffic_db` configured, the report is augmented on the revision result.
+- `Harness.search_traffic` applies `text_query` before pagination over a bounded scan (earlier it filtered an already-limited page).
 
-4. **`get_report_history(self, run_id: str) -> ReportHistory` & `get_revalidation_history(self, run_id: str) -> RevalidationHistory`**
-   - Require `entry = self._require(run_id)` and return `load_report_history(entry.run_dir)` and `load_revalidation_history(entry.run_dir / "revalidation.history.json")`.
+### HTTP endpoints (`LocalRunServer`; see [server.md](server.md))
+- `GET /runs/{id}/traffic?vulnerability_id=...`: combining it with `intent_id`/`worker_run_id`/`target` returns `400 invalid_query_param`; an unknown vulnerability returns `404 vulnerability_not_found`.
+- `POST /runs/{id}/report`: options `auto_discover`, `note`, `strict`, `include_persisted_revalidation`, `vulnerability_ids` (1..200 unique non-blank), `max_auto_candidates` (1..50, not bool), `bindings` (`{vuln_id: [{transaction_id, field?, quote?, note?}]}`; ≤50 vulnerabilities, ≤20 items each, strings ≤2000 chars, `field` empty or starting with `/`, unknown keys → `400`). The server maps `bindings` to `bindings_by_vulnerability`; sending the `bindings_by_vulnerability` key itself is rejected.
+- `POST /runs/{id}/revalidate`: only `note`, `strict` and `required_headers` are accepted; `auto_discover` and `timeout_s` now return `400` (this corrects an earlier contract that allowed them).
+- Both POST responses carry the serialized result plus `report_revision_available`. `report_revision` (`revision`, `created_at`, `added_snapshot_ids`, `vulnerability_outcomes`, `binding_outcomes`, `issues`; no filesystem paths) also carries `note` and is exactly the revision produced by that call (`RunManager.update_report_operation` / `revalidate_run_operation` return a `RunOperationResult(result, revision)` atomically), so concurrent calls never receive each other's revision; `report_revision_available` is `false` only when the manager has no operation methods or the operation produced no revision. `get_report_revision()` remains the latest-revision getter for UI polling, not per-call correlation.
+- `GET /runs/{id}/report/revisions` → `{"run_id", "revisions": [...]}` sanitized metadata. When pre-existing `run.report.*` files are archived before the first revision, the history includes baseline revision `0` (`revisions/run.report.rev-0000.*`).
 
-5. **Recommended HTTP Server Endpoints (for future `server` layer):**
-   - `GET /runs/{run_id}/traffic` -> `RunManager.search_traffic(...)`
-   - `POST /runs/{run_id}/report/revisions` -> `RunManager.rebind_evidence(...)`
-   - `GET /runs/{run_id}/report/revisions` -> `RunManager.get_report_history(run_id)`
-   - `POST /runs/{run_id}/revalidate` -> `RunManager.revalidate_run(...)`
-   - `GET /runs/{run_id}/revalidation/history` -> `RunManager.get_revalidation_history(run_id)`
+### Events
+`report_updated` (`EngineEventType.REPORT_UPDATED`) and `revalidation_completed` (`REVALIDATION_COMPLETED`) carry `vulnerabilities_count`, `evidence_snapshots_count` and, when a revision object was returned, `revision`, `added_snapshot_ids` (≤50), `vulnerability_outcomes` (≤100 entries of `vulnerability_id`/`status`/`accepted_count`/`rejected_count`) and `issues_count`. All event data is redacted.
 
-### C. `src/base_harness/app.py` (`Harness`)
-1. In `Harness.__init__` / `_build_engine`:
-   - Accept or initialize the durable `TrafficStore(base_dir / "traffic.sqlite3")` (with explicit lifecycle `close()` on shutdown).
-   - Bind worker `TransactionStore` sink to `TrafficStore` (`bind_worker(worker_run_id, run_id, intent.id)` / `unbind` in `finally` around `loop.run(...)`).
-   - When `revalidator` is not explicitly provided to `run_iterative` / `create_manager`, construct a `SafeHttpVulnerabilityRevalidator(run_executor, transaction_store=run_store, traffic_store=traffic_store, out_dir=run_dir)` if the caller enables default safe revalidation, ensuring it shares the run's `_scoped_policy`.
-2. In `Harness.run_iterative` and `RunManager` `on_complete`:
-   - After `_write_engine_reports` writes the initial `run.report.{json,md}`, optionally invoke `TrafficReporter(traffic_store).verify_and_bind(...)` to archive `rev-0000` and produce `rev-0001` with verified durable traffic bindings and detailed Markdown/JSON output.
+### Cross-worker transaction reads
+A later-round worker may pass an earlier worker's transaction id of the **same run** to `http_extract` (and `http_compare`). `TransactionStore.resolve_reference` reads it from the durable `TrafficStore` using the code-bound run id; the tool argument is only a selector: `http_extract.source_worker_run_id`, `http_compare.baseline_source_worker_run_id` / `test_source_worker_run_id`. The selector is required only when the id is ambiguous (captured by several workers). Rules: no request is sent; the result is a labeled read-only masked reference cached per worker; a worker's own transactions win; another run's ids stay unknown; sources outside the objective scope, unscoped workers and re-pointing a cached id to another worker are refused. When a finding cites a referenced transaction, `report_finding` persists it as a `source='reference'` entry owned by the reading worker with provenance (`source_worker_run_id`, `source_intent_id`, `source_transaction_id`). The reporter re-verifies it (original capture in this run, same intent, in scope, identical masked request/response, not a reference of a reference, no forged provenance on non-reference records) and otherwise rejects with `REFERENCE_PROVENANCE_INVALID`. Markdown reports label reference snapshots.
+
+### Objective outcome fields in reports
+Revision JSON/Markdown include `objective_outcome`, `exit_code`, `synthesis_status`, `final_synthesis` and `incomplete_work` (see [iterative-engine-report.md](iterative-engine-report.md)). Lifecycle `completed` only means the run settled.
+
+### Limitations
+- Auto-discovered snapshots without a `quote` are observation evidence only and never change verdicts; verdict-relevant evidence needs an explicit, verified `field`/`quote` binding.
+- No replay: only stored traffic is searched; revalidation remains the existing fresh safe GET for supported header checks.
+- `report_revision` may be omitted from a response (`report_revision_available: false`) when it cannot be proven to match.
+- Locking is in-process; one Manager/process must own each run directory. Revision writes are ordered per-file atomic, not a multi-file transaction.
+- Verification of this feature is offline-only (deterministic local fixtures, no live model or network). Historical live evidence is unchanged: the live 3-round traversal succeeded earlier, and the credential-masking fix is only offline-verified.

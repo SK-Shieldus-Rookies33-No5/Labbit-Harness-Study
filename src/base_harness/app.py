@@ -46,7 +46,13 @@ from base_harness.report.exporter import (
     render_report_json,
     render_report_markdown,
 )
-from base_harness.report.reporter import TrafficReporter
+from base_harness.report.reporter import (
+    ReportHistory,
+    ReportRevisionResult,
+    TrafficReporter,
+    load_report_history,
+    url_in_scope,
+)
 from base_harness.report.revalidation import (
     DEFAULT_REQUIRED_SECURITY_HEADERS,
     SafeHttpVulnerabilityRevalidator,
@@ -81,6 +87,24 @@ from base_harness.types import (
 )
 
 
+def _with_traffic_db(revision: ReportRevisionResult, db_path: Path) -> ReportRevisionResult:
+    """Augment the revision's result reports with the durable traffic DB path."""
+    updated = revision.result
+    if db_path.exists() and "traffic_db" not in updated.reports:
+        updated = replace(
+            updated, reports={**dict(updated.reports), "traffic_db": str(db_path)}
+        )
+        return replace(revision, result=updated)
+    return revision
+
+
+def _load_history(run_id: str, run_dir: Path) -> ReportHistory:
+    """Load persisted report history, or an empty history when no revision exists yet."""
+    if not (Path(run_dir) / "revisions" / "report.history.json").exists():
+        return ReportHistory(run_id=run_id)
+    return load_report_history(Path(run_dir), expected_run_id=run_id)
+
+
 @dataclass(frozen=True, slots=True)
 class RunOutput:
     """실행 결과와 산출물 경로."""
@@ -104,6 +128,10 @@ class PlanOutput:
         return not self.skipped_task_ids and all(
             output.result.stop_reason is StopReason.COMPLETED for output in self.outputs.values()
         )
+
+
+_TEXT_QUERY_MAX_SCAN = 5000
+_TEXT_QUERY_MAX_MATCHES = 500
 
 
 class Harness:
@@ -449,7 +477,7 @@ class Harness:
 
         def revalidate_cb(
             result: EngineRunResult, run_dir: Path, **options: Any
-        ) -> EngineRunResult:
+        ) -> ReportRevisionResult:
             return self.revalidate_run(
                 result,
                 run_dir,
@@ -468,6 +496,7 @@ class Harness:
             update_report=self.update_report,
             revalidate=revalidate_cb,
             search_traffic=self.search_traffic,
+            report_history=_load_history,
             on_run_cleanup=run_cleanup,
         )
 
@@ -497,36 +526,52 @@ class Harness:
             return ()
 
         text_query = filters.get("text_query")
+        limit = filters.get("limit")
+        offset = filters.get("offset", 0)
+        scope = {
+            key: filters.get(key)
+            for key in (
+                "intent_id", "worker_run_id", "transaction_id", "call_id", "source",
+                "method", "url_prefix", "target", "status_code",
+            )
+        }
         with self.open_traffic_store(db_path) as traffic_store:
-            entries = traffic_store.search(
-                run_id=run_id,
-                intent_id=filters.get("intent_id"),
-                worker_run_id=filters.get("worker_run_id"),
-                transaction_id=filters.get("transaction_id"),
-                call_id=filters.get("call_id"),
-                source=filters.get("source"),
-                method=filters.get("method"),
-                url_prefix=filters.get("url_prefix"),
-                target=filters.get("target"),
-                status_code=filters.get("status_code"),
-                limit=filters.get("limit"),
-                offset=filters.get("offset", 0),
-            )
-        if text_query:
+            if not text_query:
+                return traffic_store.search(
+                    run_id=run_id, **scope, limit=limit, offset=offset
+                )
+            # Apply text_query BEFORE pagination over a bounded scan, so pages are correct.
             needle = str(text_query).lower()
-            entries = tuple(
-                entry
-                for entry in entries
-                if needle in json.dumps(to_jsonable(entry.record), ensure_ascii=False).lower()
-            )
-        return entries
+            batch = min(int(getattr(traffic_store, "_max_search_limit", 500) or 500), 200)
+            wanted = offset + (limit if limit is not None else _TEXT_QUERY_MAX_MATCHES)
+            matched: list[TrafficEntry] = []
+            scanned = 0
+            while scanned < _TEXT_QUERY_MAX_SCAN and len(matched) < wanted:
+                page = traffic_store.search(
+                    run_id=run_id, **scope, limit=batch, offset=scanned
+                )
+                if not page:
+                    break
+                scanned += len(page)
+                matched.extend(
+                    entry
+                    for entry in page
+                    if needle
+                    in json.dumps(to_jsonable(entry.record), ensure_ascii=False).lower()
+                )
+                if len(page) < batch:
+                    break
+        end = offset + limit if limit is not None else None
+        return tuple(matched[offset:end])
 
     def update_report(
         self, result: EngineRunResult, run_dir: Path, **options: Any
-    ) -> EngineRunResult:
+    ) -> ReportRevisionResult:
         """Bind durable traffic evidence and persist an atomic report revision."""
         allowed_keys = {
             "bindings_by_vulnerability",
+            "vulnerability_ids",
+            "max_auto_candidates",
             "auto_discover",
             "note",
             "strict",
@@ -543,6 +588,8 @@ class Harness:
             revision = reporter.verify_and_bind(
                 result,
                 bindings_by_vulnerability=options.get("bindings_by_vulnerability"),
+                vulnerability_ids=options.get("vulnerability_ids"),
+                max_auto_candidates=options.get("max_auto_candidates", 5),
                 auto_discover=options.get("auto_discover", True),
                 out_dir=run_path,
                 note=options.get("note", ""),
@@ -551,12 +598,7 @@ class Harness:
                     "include_persisted_revalidation", True
                 ),
             )
-        updated = revision.result
-        if db_path.exists() and "traffic_db" not in updated.reports:
-            updated = replace(
-                updated, reports={**dict(updated.reports), "traffic_db": str(db_path)}
-            )
-        return updated
+        return _with_traffic_db(revision, db_path)
 
     def revalidate_run(
         self,
@@ -566,7 +608,7 @@ class Harness:
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
         **options: Any,
-    ) -> EngineRunResult:
+    ) -> ReportRevisionResult:
         """Perform fresh guarded revalidation, persist fresh evidence, and update report."""
         allowed_keys = {"required_headers", "note", "strict"}
         unknown = sorted(set(options) - allowed_keys)
@@ -641,12 +683,7 @@ class Harness:
                 include_persisted_revalidation=True,
             )
 
-        updated = revision.result
-        if db_path.exists() and "traffic_db" not in updated.reports:
-            updated = replace(
-                updated, reports={**dict(updated.reports), "traffic_db": str(db_path)}
-            )
-        return updated
+        return _with_traffic_db(revision, db_path)
 
     def _build_engine(
         self,
@@ -693,6 +730,7 @@ class Harness:
                 system_prompt=self._system_prompt,
                 output_guard=self._output_guard,
                 run_dir=run_dir,
+                scope=spec.scope,
             )
             return ExplorationEngine(
                 planner,
@@ -729,6 +767,7 @@ class Harness:
             system_prompt=self._system_prompt,
             output_guard=self._output_guard,
             run_dir=run_dir,
+            scope=spec.scope,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -868,6 +907,15 @@ def _host_covered_by(host: str, port: int | None, base_hosts: tuple[str, ...]) -
 
 def _format_host_port(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _scope_check(scope: ScopeSpec) -> Callable[[str], tuple[bool, str]]:
+    """실행 ObjectiveSpec 범위로 URL을 검사하는 코드 측 바인딩(Reporter와 같은 판정 함수)."""
+
+    def check(url: str) -> tuple[bool, str]:
+        return url_in_scope(url, scope)
+
+    return check
 
 
 def _scoped_policy(base: PolicyConfig, scope: ScopeSpec) -> PolicyConfig:
@@ -1062,7 +1110,9 @@ class _LoopIntentWorker:
         system_prompt: str,
         output_guard: PatternOutputGuard,
         run_dir: Path,
+        scope: ScopeSpec | None = None,
     ) -> None:
+        self._scope = scope
         self._model = model
         self._registry = registry
         self._executor = executor
@@ -1106,7 +1156,12 @@ class _LoopIntentWorker:
         masked_transactions: dict[str, dict[str, Any]] = {}
         try:
             with (
-                self._store.worker_binding(worker_run_id, run_id, intent.id),
+                self._store.worker_binding(
+                    worker_run_id,
+                    run_id,
+                    intent.id,
+                    _scope_check(self._scope) if self._scope is not None else None,
+                ),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):
                 known_secrets = _WorkerSecrets(self._store, worker_run_id)
