@@ -206,9 +206,7 @@ def test_proxy_forwards_http_strips_internal_headers_and_captures_durably(
                 ),
             ),
         )
-        with HttpForwardProxy(
-            store, policy=policy, guard=DefaultPolicyGuard(policy)
-        ) as proxy:
+        with HttpForwardProxy(store, policy=policy, guard=DefaultPolicyGuard(policy)) as proxy:
             with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
                 resp_get = client.get(
                     f"http://{authority}/items?tag=a&tag=b",
@@ -425,21 +423,18 @@ def test_proxy_rejects_unsupported_protocols_non_loopback_and_does_not_follow_re
             upstream_state.redirect_location = f"http://{redir_target_auth}/steal"
 
             with HttpForwardProxy(store, allowed_hosts=(upstream_auth,), run_id="r-proto") as proxy:
-                # CONNECT tunnel explicitly rejected with 501
+                # CONNECT accepts TLS inspection
                 conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
                 try:
                     conn.request("CONNECT", f"{upstream_auth}")
                     connect_resp = conn.getresponse()
-                    assert connect_resp.status == 501
-                    connect_resp.read()
+                    assert connect_resp.status == 200
+
                 finally:
                     conn.close()
 
-                # Unsupported scheme (https:// or ftp:// in absolute-form) returns 501
-                for unsupported_url in (
-                    f"https://{upstream_auth}/tls",
-                    f"ftp://{upstream_auth}/file",
-                ):
+                # Unsupported FTP scheme returns 501
+                for unsupported_url in (f"ftp://{upstream_auth}/file",):
                     conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
                     try:
                         conn.request("GET", unsupported_url, headers={"Host": upstream_auth})
@@ -808,3 +803,70 @@ def test_proxy_close_settles_active_handlers_before_store_close(tmp_path: Path) 
         assert result_codes in ([504], [-1])
         with TrafficStore(tmp_path / "settle.sqlite3") as reopened:
             assert reopened.count(run_id="r-settle") == 1
+
+
+def test_https_inspection_and_certificate_verification(tmp_path: Path) -> None:
+    from base_harness.traffic.tls import ProxyTLS
+
+    tls = ProxyTLS()
+    state = _FixtureState()
+    server = _LocalUpstreamServer(state)
+    server.socket = tls.server_context("127.0.0.1").wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    authority = f"127.0.0.1:{server.server_port}"
+    try:
+        with TrafficStore(tmp_path / "tls.sqlite3") as store:
+            with HttpForwardProxy(
+                store,
+                allowed_hosts=(authority,),
+                run_id="tls",
+                config=ProxyConfig(upstream_ca_file=tls.ca_file),
+            ) as proxy:
+                with httpx.Client(
+                    proxy=proxy.proxy_url,
+                    verify=proxy.client_ssl_context(),
+                    timeout=5,
+                ) as client:
+                    response = client.get(f"https://{authority}/hello")
+                    assert response.status_code == 200
+                    assert client.post(f"https://{authority}/write").status_code == 403
+                from base_harness.config import ToolLimits
+                from base_harness.tools.builtin import http_tools
+                from base_harness.tools.transactions import TransactionStore
+                from base_harness.types import ToolContext
+
+                transactions = TransactionStore()
+                request = http_tools(transactions, ToolLimits(), proxy=lambda: proxy)[0]
+                result = request.handler(
+                    {"url": f"https://{authority}/tool"},
+                    ToolContext("tls", "tls-tool", timeout_s=5),
+                )
+                assert not result.is_error
+                assert transactions.get("tls", "tls-tool")["response"]["status"] == 200
+                entries = store.search(run_id="tls")
+                assert len(entries) == 2
+                assert entries[0].record["request"]["url"] == f"https://{authority}/hello"
+                assert entries[0].record["response"]["status"] == 200
+                with (
+                    httpx.Client(proxy=proxy.proxy_url, timeout=5) as client,
+                    pytest.raises(httpx.ConnectError),
+                ):
+                    client.get(f"https://{authority}/hello")
+            with HttpForwardProxy(
+                store,
+                allowed_hosts=(authority,),
+                run_id="untrusted",
+            ) as proxy:
+                with httpx.Client(
+                    proxy=proxy.proxy_url,
+                    verify=proxy.client_ssl_context(),
+                    timeout=5,
+                ) as client:
+                    assert client.get(f"https://{authority}/hello").status_code == 502
+                assert store.search(run_id="untrusted")[0].record["response"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        tls.close()

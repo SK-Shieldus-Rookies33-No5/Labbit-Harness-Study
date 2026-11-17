@@ -1,6 +1,5 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
-from collections.abc import Callable
 
 import httpx
 
@@ -11,7 +10,7 @@ from base_harness.types import ToolSpec
 from .blind_sqli import blind_sqli_tools
 from .files import read_file_tool
 from .findings import report_finding_tool
-from .http import http_tools
+from .http import ProxySource, http_tools
 from .sqli import sqli_tools
 from .sqlmap import sqlmap_scan_tool
 
@@ -30,7 +29,7 @@ def default_tools(
     limits: ToolLimits,
     *,
     transport: httpx.BaseTransport | None = None,
-    proxy: str | Callable[[], str | None] | None = None,
+    proxy: ProxySource | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     return [

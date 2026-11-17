@@ -488,3 +488,11 @@ Real-model planner rounds against your own authorized target:
 `uv run python examples/03_planner/planner_rounds.py --target URL --provider-file providers/<name>.json`
 (see [examples/README.md](examples/README.md)); the `RunManager` HTTP/SSE flow is covered by
 [docs/server.md](docs/server.md) and the maintainer acceptance CLI.
+
+HTTPS 프록시는 CONNECT 연결의 TLS를 종료하여 HTTP와 동일한 요청별 정책 검사,
+민감정보 마스킹 및 트래픽 기록을 적용합니다. 공용 HTTP 도구는 실행 중인
+프록시 인스턴스의 임시 CA를 자동으로 신뢰합니다. 외부 클라이언트는
+`proxy.ca_file`을 신뢰 저장소에 추가하거나 Python에서
+`httpx.Client(proxy=proxy.proxy_url, verify=proxy.client_ssl_context())`를 사용합니다.
+CA는 프록시 인스턴스마다 생성되고 종료 시 삭제됩니다. 원격 HTTPS 서버의 인증서는
+계속 검증하며, 사설 CA 서버는 `ProxyConfig(upstream_ca_file="ca.pem")`으로 지정합니다.

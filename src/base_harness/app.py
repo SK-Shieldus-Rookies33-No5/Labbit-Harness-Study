@@ -199,7 +199,7 @@ class Harness:
                 run_store = TransactionStore(durable_sink=traffic_store)
                 run_registry = ToolRegistry()
                 run_registry.register_all(
-                    default_tools(run_store, self._config.tools, proxy=proxy.proxy_url)
+                    default_tools(run_store, self._config.tools, proxy=proxy)
                 )
                 run_executor = DefaultToolExecutor(
                     run_registry, DefaultPolicyGuard(self._config.policy), self._config.tools
@@ -654,7 +654,7 @@ class Harness:
                     default_tools(
                         reval_store,
                         self._config.tools,
-                        proxy=proxy_server.proxy_url if proxy_server is not None else None,
+                        proxy=proxy_server if proxy_server is not None else None,
                     )
                 )
                 reval_guard = DefaultPolicyGuard(scoped_policy)
@@ -744,9 +744,9 @@ class Harness:
             )
 
         run_store = TransactionStore()
-        active_proxy_url: str | None = None
+        active_proxy_url: HttpForwardProxy | None = None
 
-        def proxy_url_source() -> str | None:
+        def proxy_url_source() -> HttpForwardProxy | None:
             return active_proxy_url
 
         run_registry = ToolRegistry()
@@ -790,7 +790,7 @@ class Harness:
                         guard=DefaultPolicyGuard(proxy_policy),
                         config=effective_proxy_cfg,
                     ).start()
-                    active_proxy_url = proxy_server.proxy_url
+                    active_proxy_url = proxy_server
             except Exception:
                 active_proxy_url = None
                 run_store.set_durable_sink(None)

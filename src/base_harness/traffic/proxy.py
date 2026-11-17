@@ -9,6 +9,7 @@ import ipaddress
 import json
 import math
 import socket
+import ssl
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -28,6 +29,7 @@ from base_harness.traffic.store import (
     TrafficError,
     TrafficStore,
 )
+from base_harness.traffic.tls import ProxyTLS
 from base_harness.types import ScopeSpec, ToolOutput, ToolSpec
 
 CORRELATION_HEADER_RUN_ID = "X-Harness-Run-Id"
@@ -83,6 +85,7 @@ class ProxyConfig:
     client_timeout_s: float = 10.0
     max_request_duration_s: float = 15.0
     max_total_requests: int | None = None
+    upstream_ca_file: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.bind_host, str) or not self.bind_host.strip():
@@ -209,8 +212,10 @@ def _resolve_allowed_hosts(
                 or parsed.password is not None
             ):
                 raise ProxyConfigError(f"invalid scope target_url: {raw_url!r}")
-            port = parsed.port if parsed.port is not None else (
-                443 if parsed.scheme == "https" else 80
+            port = (
+                parsed.port
+                if parsed.port is not None
+                else (443 if parsed.scheme == "https" else 80)
             )
             host_lower = parsed.hostname.lower()
             if not _host_covered_by(host_lower, port, effective):
@@ -340,6 +345,15 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
         return super().getresponse()
 
 
+class _DeadlineHTTPSConnection(_DeadlineHTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        self.sock.settimeout(
+            min(self._per_read_timeout_s, max(0.001, self._deadline - time.monotonic()))
+        )
+        self.sock = self.tls_context.wrap_socket(self.sock, server_hostname=self.host)
+
+
 class _ProxyState:
     def __init__(
         self,
@@ -353,6 +367,7 @@ class _ProxyState:
         default_intent_id: str,
         default_worker_run_id: str,
     ) -> None:
+        self.tls = ProxyTLS()
         self.store = store
         self.config = config
         self.allowed_hosts = allowed_hosts
@@ -528,7 +543,9 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         config = self.server.state.config
-        self._request_deadline = time.monotonic() + config.max_request_duration_s
+        self._request_deadline = getattr(
+            self, "_request_deadline", time.monotonic() + config.max_request_duration_s
+        )
         old_rfile = self.rfile
         self.rfile = io.BufferedReader(
             _DeadlineRawSocketIO(
@@ -574,9 +591,43 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_CONNECT(self) -> None:
         self.close_connection = True
-        self._send_json_error(
-            501, "HTTPS CONNECT tunneling is not supported by this HTTP forward proxy"
-        )
+        if hasattr(self, "_tls_target"):
+            self._send_json_error(400, "nested CONNECT is not supported")
+            return
+        try:
+            host, port = _parse_scope_host(self.path)
+            if port is None or not 1 <= port <= 65535:
+                raise ValueError("CONNECT requires an explicit port")
+        except ValueError:
+            self._send_json_error(400, "invalid CONNECT authority")
+            return
+        state = self.server.state
+        if state.has_host_allowlist and not _host_covered_by(host, port, state.allowed_hosts):
+            self._send_json_error(403, "CONNECT target is outside proxy allowed_hosts")
+            return
+        context = state.tls.server_context(host)
+        self.send_response_only(200, "Connection Established")
+        self.end_headers()
+        self.wfile.flush()
+        self.connection.settimeout(max(0.001, self._request_deadline - time.monotonic()))
+        original = self.connection
+        secured = context.wrap_socket(original, server_side=True, do_handshake_on_connect=False)
+        with state._lock:
+            state._active_sockets.discard(original)
+            state._active_sockets.add(secured)
+        try:
+            secured.do_handshake()
+            self.rfile.close()
+            self.wfile.close()
+            self.connection = self.request = secured
+            self._tls_target = (host, port)
+            self.setup()
+            self.handle_one_request()
+        finally:
+            self.close_connection = True
+            with state._lock:
+                state._active_sockets.discard(secured)
+            secured.close()
 
     def do_GET(self) -> None:
         self._handle_forward()
@@ -628,14 +679,33 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(501, f"unsupported HTTP method {self.command!r}")
             return
 
-        parsed = urlsplit(self.path)
+        target = self.path
+        tls_target = getattr(self, "_tls_target", None)
+        if tls_target and target.startswith("/") and not target.startswith("//"):
+            host, port = tls_target
+            authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            target = f"https://{authority}{target}"
+        parsed = urlsplit(target)
+        if tls_target:
+            try:
+                matches = (
+                    parsed.scheme == "https"
+                    and parsed.hostname == tls_target[0]
+                    and (parsed.port or 443) == tls_target[1]
+                )
+            except ValueError:
+                matches = False
+            if not matches:
+                self._send_json_error(403, "HTTPS target must match CONNECT authority")
+                return
         if not parsed.scheme:
             self._send_json_error(400, "forward proxy requires an absolute http:// target URL")
             return
-        if parsed.scheme.lower() != "http":
+        if parsed.scheme.lower() not in {"http", "https"}:
             self._send_json_error(
                 501,
-                f"unsupported protocol scheme {parsed.scheme!r}; only plain http:// is supported",
+                f"unsupported protocol scheme {parsed.scheme!r}; "
+                "only http:// and https:// are supported",
             )
             return
         if not parsed.hostname:
@@ -646,12 +716,18 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
-            target_port = parsed.port if parsed.port is not None else 80
+            target_port = (
+                parsed.port
+                if parsed.port is not None
+                else (443 if parsed.scheme == "https" else 80)
+            )
         except ValueError:
             self._send_json_error(400, "target URL has an invalid port")
             return
         target_host = parsed.hostname
         target_authority = _format_authority(target_host, target_port)
+        if parsed.scheme == "https" and target_port == 80:
+            target_authority += ":80"
 
         raw_headers = list(self.headers.items())
         if len(raw_headers) > config.max_header_count:
@@ -669,7 +745,11 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if host_headers:
             host_parsed = urlsplit(f"//{host_headers[0].strip()}")
             try:
-                header_port = host_parsed.port if host_parsed.port is not None else 80
+                header_port = (
+                    host_parsed.port
+                    if host_parsed.port is not None
+                    else (443 if parsed.scheme == "https" else 80)
+                )
             except ValueError:
                 self._send_json_error(400, "invalid Host header")
                 return
@@ -766,10 +846,15 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         dynamic_hop = _connection_header_tokens(raw_headers)
-        strip_names = _HOP_BY_HOP_HEADERS | _INTERNAL_CORRELATION_HEADERS | dynamic_hop | {
-            "host",
-            "content-length",
-        }
+        strip_names = (
+            _HOP_BY_HOP_HEADERS
+            | _INTERNAL_CORRELATION_HEADERS
+            | dynamic_hop
+            | {
+                "host",
+                "content-length",
+            }
+        )
         forwarded_headers: list[tuple[str, str]] = [("Host", target_authority)]
         for name, value in raw_headers:
             lowered = name.lower()
@@ -786,11 +871,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         req_charset = self.headers.get_content_charset() or "utf-8"
         req_body_text = req_body.decode(req_charset, errors="replace") if req_body else ""
-        body_state = (
-            "not_applicable"
-            if not req_body and method in _READ_METHODS
-            else "captured"
-        )
+        body_state = "not_applicable" if not req_body and method in _READ_METHODS else "captured"
         record: dict[str, Any] = {
             "schema_version": RECORD_SCHEMA_VERSION,
             "transaction_id": transaction_id,
@@ -821,12 +902,17 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         started = time.monotonic()
         upstream_deadline = min(self._request_deadline, started + config.upstream_timeout_s)
-        conn = _DeadlineHTTPConnection(
+        connection_type = (
+            _DeadlineHTTPSConnection if parsed.scheme == "https" else _DeadlineHTTPConnection
+        )
+        conn = connection_type(
             target_host,
             target_port,
             deadline=upstream_deadline,
             per_read_timeout_s=config.upstream_timeout_s,
         )
+        if isinstance(conn, _DeadlineHTTPSConnection):
+            conn.tls_context = ssl.create_default_context(cafile=config.upstream_ca_file)
         upstream_status = 502
         upstream_reason = "Bad Gateway"
         relay_headers: list[tuple[str, str]] = []
@@ -1044,6 +1130,13 @@ class HttpForwardProxy:
         formatted = f"[{host}]" if ":" in host else host
         return f"http://{formatted}:{port}"
 
+    @property
+    def ca_file(self) -> str:
+        return self._state.tls.ca_file
+
+    def client_ssl_context(self) -> ssl.SSLContext:
+        return self._state.tls.client_context()
+
     def start(self) -> HttpForwardProxy:
         """Bind the listening socket and start the proxy server thread."""
         with self._lifecycle_lock:
@@ -1074,6 +1167,7 @@ class HttpForwardProxy:
         if thread is not None:
             thread.join(timeout=5.0)
         self._settle_active_handlers()
+        self._state.tls.close()
 
     def _settle_active_handlers(self) -> None:
         deadline = time.monotonic() + 2.0

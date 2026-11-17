@@ -28,6 +28,7 @@ from base_harness.tools.transactions import (
     TransactionStore,
     resolve_pointer,
 )
+from base_harness.traffic.proxy import HttpForwardProxy
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 READ_METHODS = ("GET", "HEAD", "OPTIONS")  # day2 6.3: 자동 전송 기본 허용 메서드
@@ -62,7 +63,8 @@ _INTERNAL_HEADER_NAMES = frozenset(
         "x-harness-call-id",
     }
 )
-ProxySource = str | Callable[[], str | None]
+
+ProxySource = str | HttpForwardProxy | Callable[[], str | HttpForwardProxy | None]
 
 
 def http_tools(
@@ -201,6 +203,9 @@ def _exchange(
     url = arguments["url"]
     headers = dict(arguments.get("headers", {}))
     proxy_url = (proxy() if callable(proxy) else proxy) if transport is None else None
+    proxy_instance = proxy_url if isinstance(proxy_url, HttpForwardProxy) else None
+    if proxy_instance is not None:
+        proxy_url = proxy_instance.proxy_url
     wire_headers = dict(headers)
     if proxy_url:
         wire_headers = {
@@ -253,6 +258,8 @@ def _exchange(
     }
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
+        if proxy_instance is not None:
+            client_kwargs["verify"] = proxy_instance.client_ssl_context()
         client_kwargs["trust_env"] = False
     try:
         with (
@@ -338,9 +345,7 @@ def _summary(record: Record) -> str:
 
 def _header_lines(response: Record) -> list[str]:
     """모델에 보여 줄 응답 헤더. 자격 증명 헤더 값은 가리고 원본은 저장소에만 남긴다."""
-    return [
-        f"{h['name']}: {mask_header_value(h['name'], h['value'])}" for h in response["headers"]
-    ]
+    return [f"{h['name']}: {mask_header_value(h['name'], h['value'])}" for h in response["headers"]]
 
 
 # --------------------------------------------------------------------------- 추출
@@ -498,9 +503,9 @@ def _compare_tool(store: TransactionStore) -> ToolSpec:
             return ToolOutput(error, is_error=True)
         baseline, test = baseline_rec["response"], test_rec["response"]
         timing = [baseline_rec["timing"]["duration_ms"], test_rec["timing"]["duration_ms"]]
-        labels = [
-            f"baseline: {label}" for label in (_reference_label(baseline_rec),) if label
-        ] + [f"test: {label}" for label in (_reference_label(test_rec),) if label]
+        labels = [f"baseline: {label}" for label in (_reference_label(baseline_rec),) if label] + [
+            f"test: {label}" for label in (_reference_label(test_rec),) if label
+        ]
         prefix = "".join(labels)
         return ToolOutput(prefix + _compare(baseline, test, timing))
 
