@@ -371,3 +371,39 @@ manager.shutdown()
   tool-free `(target, final_text)` conclusions—never wall-clock timestamps, `worker_run_id`,
   or `transaction_id`. Consecutive rounds without new semantic state increment
   `no_progress_rounds` and stop at `max_no_progress_rounds` (`EngineStopReason.NO_PROGRESS`).
+
+## Backend extensions added after d3ea043 (2026-11-17)
+
+The earlier target-versus-actual diagrams and deferred-component table above describe the
+`d3ea043` baseline. The backend integration now adds concrete implementations; see
+[backend implementation review](backend-implementation-review.md) for final acceptance status
+and [traffic](traffic.md), [Reporter/revalidation](reporter.md), [server/exports](server.md),
+and [adapters](adapters.md) for exact supported behavior.
+
+`Harness(..., use_http_proxy=True)` opts default iterative HTTP tools into the local HTTP
+forward proxy. Each default iterative run persists masked traffic in `traffic.sqlite3` beneath
+its run directory. HTTPS CONNECT/MITM is unsupported; custom injected tool handlers must
+arrange their own capture. Durable traffic remains searchable after worker memory is discarded.
+
+Manager adds:
+
+- `search_traffic(run_id, **filters)`: scoped, bounded durable queries.
+- `update_report(run_id, **options)`: verified evidence binding and a persisted report revision.
+- `revalidate_run(run_id, **options)`: fresh supported safe HTTP checks, retained history,
+  and fresh immutable snapshots alongside original evidence.
+
+Post-run mutations require settlement, serialize with exports for the same run, preserve run
+identity and original snapshots, and append `report_updated` / `revalidation_completed` events.
+They do not restart or change the completed engine lifecycle. Revalidation is a deliberately
+limited security-header check; unsupported checks are inconclusive. A finding's original
+snapshot references remain intact. Run directories require a single owning process/Manager.
+
+`base_harness.server.LocalRunServer(manager)` provides local HTTP run lifecycle/results/artifacts,
+traffic/report/revalidation endpoints, and SSE cursor streaming. It has no UI or multi-tenant
+authentication; loopback single-user use is the default. Server cancellation retains Manager's
+cooperative semantics. The caller owns Manager lifecycle unless explicitly transferred.
+
+`DefaultRunExporter` supports CSV and evidence ZIP as well as JSON and Markdown. ZIP evidence
+comes from structured immutable snapshots, never arbitrary raw log files. Subprocess/MCP
+adapters own their resources through context managers; the caller retains ownership of adapters
+injected as ToolSpecs. Their cwd/environment restrictions are not an operating-system sandbox.

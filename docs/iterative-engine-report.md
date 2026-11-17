@@ -1,5 +1,7 @@
 # Iterative Exploration Engine & RunManager Implementation Report
 
+Sections 1–2 and 4–5 record baseline `d3ea043`. Section 3 is updated for the 2026-11-17 backend implementation; final review and validation are in [backend-implementation-review.md](backend-implementation-review.md).
+
 ## 1. Files Modified and Added
 
 ### Core & Contracts
@@ -42,18 +44,59 @@
 
 ## 3. Implemented vs Deferred Target Architecture & Residual Limitations
 
-| Target Component | Status | Notes |
+### 목표 구조도
+
+아래는 목표 구조이며, 모든 노드가 구현 완료된 것은 아니다. 실제 구현 범위는 다음 점검표를 따른다.
+
+```mermaid
+flowchart TD
+    U[사용자 목표·범위·제약] --> S[Server / Manager]
+    S --> E[Engine 실행·동시성·종료 관리]
+    E --> P[Planner 계획과 후속 작업 결정]
+    P --> I[Intent 탐색 작업]
+    I --> W[Worker N개]
+    P -->|도구 호출| G[Guard / Intercept 훅]
+    W -->|도구 호출| G
+    G --> T[도메인 도구·Skill·MCP·셸·HTTP]
+    T --> R[실행 결과]
+    R --> D[(탐색 그래프·자산·활동)]
+    D --> P
+    T --> H[(프록시 경유 HTTP 트래픽)]
+    T -->|report_finding| V[취약점 기록]
+    V -->|기록 시 트래픽 참조| C[(증거 스냅샷)]
+    H --> RP[Reporter: 트래픽 검색·증거 바인딩·상세 보고서 갱신]
+    V --> RP
+    RP --> C
+    V --> Q[별도 재검증 실행]
+    Q --> V
+    V --> X[서버 내보내기 + report 포매터]
+    C --> X
+    X --> F[Markdown·CSV·증거 ZIP]
+```
+
+### 구체적인 구현 범위 점검표
+
+기준 구현 `d3ea043` 이후 백엔드 통합 상태 (2026-11-17). 아래의 구현 표시는 명시된 지원 범위에 한정된다. UI는 이번 범위에 포함하지 않았다.
+
+| 구조도 구성요소 | 상태 | 현재 구현 범위 및 검증 |
 |---|---|---|
-| Objective / Scope / Constraints -> Manager -> Engine -> Planner -> N Workers | **Implemented** | `ObjectiveSpec`, `RunManager`, `ExplorationEngine`, `Planner.decide`, `_LoopIntentWorker` |
-| Common Guard / Intercept on Planner & Worker tool calls | **Implemented** | `RestrictedCatalog` + `RestrictedExecutor` + `DefaultToolExecutor` + `DefaultPolicyGuard` |
-| Dynamic Tool Discovery | **Implemented** | `ToolCatalog` schemas injected at runtime; no hardcoded domain tool names |
-| Exploration Graph / Assets / Activity -> Planner | **Implemented** | `ExplorationState` nodes, edges, discovered assets, activity records, redacted previews |
-| Traffic Store -> Vulnerability Records -> Evidence Snapshots | **Implemented** | `TransactionStore` (per-run isolated, masked) -> `VulnerabilityRecord` -> `EvidenceSnapshot` |
-| JSON & Markdown Reports | **Implemented** | Per-worker reports via `write_reports` + engine `run.report.json` & `run.report.md` |
-| External Proxy Traffic Store / Intercept | **Deferred** | Per-run `TransactionStore` stores HTTP tool traffic; external MITM proxy daemon omitted |
-| Separate Revalidation | **Extension Contract** | `VulnerabilityRevalidator` protocol wired into `ExplorationEngine`; concrete revalidator deferred |
-| Server HTTP/WS API & CSV / Evidence ZIP Exports | **Extension Contract** | `RunManager` provides framework-independent API; `RunExporter` handles `CSV`/`EVIDENCE_ZIP` (`NotImplementedError` without exporter) |
-| Skill / MCP / Shell Runners | **Deferred / Injectable** | Any tool can be injected via `ToolSpec` without changing planner/engine |
+| 사용자 목표·범위·제약 | 구현 | `ObjectiveSpec`, `ScopeSpec`, `RunConstraints`; 범위 축소·예산·안전한 run ID 검증 |
+| Server / Manager | 구현 | 로컬 HTTP 시작·목록·상태·취소·결과·산출물 API, 커서 이벤트와 SSE; 단일 사용자 loopback 기본값, UI 없음 |
+| Engine | 구현 | 반복 실행, 동시성, 전체 예산, 협력적 취소·무진행 종료; 오프라인 회귀 검증 |
+| Planner | 구현 | `Planner.decide` 결과 피드백; 오프라인 3라운드 완료, 실제 provider 다중 라운드는 아래 검증 한계 참조 |
+| Intent → Worker N개 | 구현 | 기존 `AgentLoop`, 작업별 도구·예산, 격리된 worker ID |
+| Guard / Intercept | 구현 (지원 범위) | 공통 정책 검사 및 실제 HTTP 프록시의 대상·변경 요청 승인 검사, 연결 수·시간 제한 |
+| 도메인 도구·Skill·MCP·셸·HTTP | 구현 (지원 범위) | 기존 도구 + 로컬 Skill 조합, stdio MCP, opt-in argv allowlist 셸; 프로세스 그룹 정리, 원격 MCP/OS sandbox 미지원 |
+| 실행 결과 → 탐색 그래프·자산·활동 → Planner | 구현 | `ExplorationState` 누적 및 후속 계획; 오프라인 discover → audit → complete 검증 |
+| 프록시 경유 HTTP 트래픽 | 구현 (HTTP 한정) | `HttpForwardProxy` 실제 전달·수집, SQLite `TrafficStore`, run/intent/worker/request 상관관계·검색·재시작 조회; HTTPS MITM/CONNECT 미지원 |
+| 취약점 기록 | 구현 | `VulnerabilityRecord`, 원본 finding 보존, 독립 재검증 상태 갱신 |
+| 증거 스냅샷 | 구현 | 불변 마스킹 사본, Reporter 검증 바인딩, 원본과 새 재검증 증거 동시 보존 |
+| Reporter | 구현 | `TrafficReporter` 검색 → 범위·pointer·quote 검증 → 상세 Markdown/JSON revision/history; 교차 run 바인딩 거부 |
+| 별도 재검증 | 구현 (안전한 헤더 검사 한정) | fresh GET 및 명시적 지원 헤더 규칙, 결과·상태·새 증거 이력; unsupported/error/redirect는 inconclusive |
+| 서버 내보내기 + 포매터 | 구현 | Manager 기본 `DefaultRunExporter`, HTTP export endpoint; 원시 로그·임의 경로 제외 |
+| Markdown·CSV·증거 ZIP | 구현 | JSON/Markdown, formula-safe CSV, 마스킹 증거 ZIP·manifest; 원본 및 재검증 증거 포함 |
+
+오프라인 전체 경로는 `examples/run_backend.py`와 `tests/test_backend_e2e.py`에서 3라운드·2 intent·실제 프록시 수집·Reporter·재검증·HTTP/SSE·네 가지 export로 검증한다. 실제 Spark vLLM provider의 단일 라운드 HTTP 수집 및 예산 종료는 확인했다. 다중 라운드 실제 provider 시도는 첫 계획 응답의 잘못된 JSON으로 `planner_error` 종료되어 **실제 모델의 다중 라운드 피드백/목표 완료는 아직 미검증**이다. 이 실패를 성공으로 간주하지 않는다. 최종 전체 테스트 수와 명령별 종료 코드는 [통합 검토 보고서](backend-implementation-review.md), provider별 증거는 [backend-example.md](backend-example.md)를 참조한다.
 
 **Residual Limitations:**
 1. **Daemon-thread tool timeouts vs terminal status:** `DefaultToolExecutor` executes each tool handler inside a daemon thread bounded by `ToolLimits.timeout_s`. An unresponsive blocking I/O or external socket call inside a timed-out handler can outlive its timeout in the background until OS/I/O returns. Consequently, terminal status (`COMPLETED`, `CANCELLED`, `FAILED`) confirms that engine/worker orchestration stopped and artifacts finalized—not that any timed-out background handler thread's external side effects were forcibly terminated.
@@ -71,7 +114,7 @@
 
 ---
 
-## 5. Verification Commands & Results
+## 5. Historical Verification Commands & Results — baseline d3ea043
 
 - `uv run pytest`: **451 passed** (all existing 414 tests including `test_architecture.py` and `test_planner.py`, plus 37 tests in `tests/test_engine.py`).
 - `uv run ruff check .`: **All checks passed!**
