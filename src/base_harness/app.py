@@ -1277,7 +1277,10 @@ def _summarize_worker(
         if finding.target.strip():
             add_asset(finding.target.strip())
 
-    progressed = result.stop_reason is StopReason.COMPLETED and (
+    # A budget stop describes why the worker stopped, not whether the work it
+    # completed before stopping produced evidence.  The engine performs the
+    # authoritative, cross-round novelty check when it records this summary.
+    progressed = (
         bool(result.findings)
         or bool(masked_transactions)
         or bool(discovered_assets)

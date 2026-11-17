@@ -657,9 +657,10 @@ class ActivityRecord:
 class IncompleteWork:
     """Work the run could not finish: tool-error-only intents, budget-dropped or cancelled intents.
 
-    `reason` is one of: tool_errors, budget, cancelled, worker_error, worker_stopped, skipped,
-    timeout (time budget exhausted before/while the intent ran), round_timeout (the planner
-    round did not produce a decision in time; `intent_id` is `planner-round-<n>`).
+    `reason` is one of: tool_errors, no_progress (candidate produced no new evidence), budget,
+    cancelled, worker_error, worker_stopped, skipped, timeout (time budget exhausted before/while
+    the intent ran), round_timeout (the planner round did not produce a decision in time;
+    `intent_id` is `planner-round-<n>`).
     """
 
     intent_id: str

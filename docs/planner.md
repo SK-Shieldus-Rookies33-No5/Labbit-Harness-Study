@@ -362,12 +362,15 @@ Time budgets, cancellation grace, abandoned threads, and the wall-clock bound ar
   not that external side effects of an abandoned tool call were stopped.
 - **Terminal status preservation:** Once a run reaches `COMPLETED`, `CANCELLED`, or `FAILED`,
   subsequent `cancel_run()` calls preserve that terminal status without mutating it.
-- **Stable no-progress semantics:** Progress is evaluated strictly on stable semantic state
-  advancement—new findings `(check, verdict, target, reason_code, title)`, new `DiscoveredAsset`
+- **Stable no-progress semantics:** Progress is evaluated from new findings
+  `(check, verdict, target, reason_code, title)`, captured transactions, new `DiscoveredAsset`
   `(kind, value)`, new `OK` tool observations `(tool_name, target, preview)`, or novel
-  tool-free `(target, final_text)` conclusions—never wall-clock timestamps, `worker_run_id`,
-  or `transaction_id`. Consecutive rounds without new semantic state increment
-  `no_progress_rounds` and stop at `max_no_progress_rounds` (`EngineStopReason.NO_PROGRESS`).
+  `(target, final_text)` conclusions. Worker `max_steps`/`max_tool_calls` termination does not
+  cancel evidence already collected; it is recorded separately in `incomplete_work`. A candidate
+  with no new evidence is exposed to the next planner call in `failed_candidates`, with its failure
+  reason and guidance to switch. Different fallback candidates do not accumulate one shared
+  no-progress streak; only a repeated semantically identical ineffective action reaches
+  `max_no_progress_rounds` (`EngineStopReason.NO_PROGRESS`).
 
 ## Backend extensions added after d3ea043 (2026-11-17)
 

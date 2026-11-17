@@ -462,6 +462,92 @@ def test_finalize_called_once_on_no_progress_and_stored_without_changing_outcome
     assert order.index("final_synthesis") < order.index("engine_run_finished")
 
 
+def test_budget_stopped_worker_with_new_evidence_is_progress_and_remains_incomplete():
+    from base_harness.types import IntentExecutionSummary
+
+    planner = _FakePlanner([_continue(1, _task("budgeted", 2, 1)), _complete()])
+
+    class _BudgetWorker:
+        def execute_intent(self, intent, *, run_id, round_index, **kwargs):
+            result = RunResult(
+                "worker-budget",
+                intent.task,
+                StopReason.MAX_STEPS,
+                "",
+                (),
+                2,
+                1,
+                "",
+                "step budget reached",
+            )
+            summary = IntentExecutionSummary(
+                intent_id=intent.id,
+                worker_run_id="worker-budget",
+                round_index=round_index,
+                intent=intent.intent,
+                target=intent.target,
+                stop_reason=StopReason.MAX_STEPS,
+                final_text="",
+                steps=2,
+                tool_calls=1,
+                tool_activities=(
+                    ToolActivitySummary("http-1", "http_request", ToolStatus.OK, "/api/new", "200"),
+                ),
+                transaction_ids=("http-1",),
+                discovered_assets=("https://example.test/api/new",),
+                error="step budget reached",
+                progressed=False,  # engine novelty, not this legacy hint, is authoritative
+            )
+            return WorkerExecutionArtifact(
+                intent.id, "worker-budget", result, "", "", summary=summary
+            )
+
+    result, events = _run(planner, _BudgetWorker(), RunConstraints(max_no_progress_rounds=1))
+
+    assert result.completed
+    assert result.state.no_progress_rounds == 0
+    assert result.state.assets[-1].value == "https://example.test/api/new"
+    assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [
+        ("budgeted", "worker_stopped")
+    ]
+    completed = _events(events, EngineEventType.INTENT_COMPLETED)[0]
+    assert completed.data["progressed"] is True
+
+
+def test_distinct_failed_candidate_gets_next_planner_round_before_no_progress_stop():
+    from base_harness.types import IntentExecutionSummary
+
+    first = replace(_task("first", 1, 0), target="/api/first")
+    second = replace(_task("second", 1, 0), target="/api/second")
+    planner = _FakePlanner([_continue(1, first), _continue(2, second), _complete()])
+
+    class _EmptyWorker:
+        def execute_intent(self, intent, *, run_id, round_index, **kwargs):
+            result = RunResult(
+                f"w-{intent.id}", intent.task, StopReason.COMPLETED, "", (), 1, 0, "", ""
+            )
+            summary = IntentExecutionSummary(
+                intent.id,
+                f"w-{intent.id}",
+                round_index,
+                intent.intent,
+                intent.target,
+                StopReason.COMPLETED,
+                "",
+                1,
+                0,
+            )
+            return WorkerExecutionArtifact(
+                intent.id, f"w-{intent.id}", result, "", "", summary=summary
+            )
+
+    result, _ = _run(planner, _EmptyWorker(), RunConstraints(max_no_progress_rounds=2))
+
+    assert result.completed
+    assert [w.reason for w in result.state.incomplete_work] == ["no_progress", "no_progress"]
+    assert result.state.round_index == 3
+
+
 def test_finalize_failure_and_missing_capability_keep_outcome_incomplete():
     failing = _FakePlanner([_continue(1, _task("a", 1, 0))], finalize=RuntimeError("model down"))
     result, events = _run(failing, _FakeWorker(), RunConstraints(max_rounds=1))
@@ -727,6 +813,9 @@ def test_plan003_tool_errors_are_visible_to_planner_and_not_counted_as_progress(
     # round 2's planner state already showed round 1's failure
     round2 = model.planner_states[1]
     assert round2["incomplete_work"][0]["intent_id"] == "probe_1"
+    assert round2["failed_candidates"][0]["intent_id"] == "probe_1"
+    assert round2["failed_candidates"][0]["reason"] == "tool_errors"
+    assert "Do not retry" in round2["candidate_guidance"]
     assert round2["prior_summaries"][0]["tool_error_count"] >= 1
     assert model.finalize_calls == 1
 

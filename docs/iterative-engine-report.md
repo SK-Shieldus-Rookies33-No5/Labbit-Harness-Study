@@ -101,7 +101,12 @@ flowchart TD
 **Residual Limitations:**
 1. **Daemon-thread tool timeouts vs terminal status:** `DefaultToolExecutor` executes each tool handler inside a daemon thread bounded by `ToolLimits.timeout_s`. An unresponsive blocking I/O or external socket call inside a timed-out handler can outlive its timeout in the background until OS/I/O returns. Consequently, terminal status (`COMPLETED`, `CANCELLED`, `FAILED`) confirms that engine/worker orchestration stopped and artifacts finalized—not that any timed-out background handler thread's external side effects were forcibly terminated.
 2. **Cooperative cancellation:** `cancel_run()` marks non-terminal runs `CANCEL_REQUESTED` immediately; queued tasks never started transition directly to `CANCELLED`, while active runs settle to `CANCELLED` once owned orchestration finishes.
-3. **No-progress protection:** Stops after `max_no_progress_rounds` consecutive rounds without new findings, new `DiscoveredAsset`s, new `OK` tool observation `(tool_name, target, preview)` tuples, or novel tool-free `(target, final_text)` conclusions.
+3. **No-progress protection:** A worker budget stop is independent from progress. New findings,
+   transactions, `DiscoveredAsset`s, `OK` tool observations `(tool_name, target, preview)`, or
+   `(target, final_text)` conclusions count as progress even when the worker stops at `max_steps`
+   or `max_tool_calls`. A no-evidence candidate is recorded and shown to the next planner round;
+   `NO_PROGRESS` is reached only when the same ineffective candidate action repeats for
+   `max_no_progress_rounds`, not merely because different fallback candidates failed.
 
 ---
 
@@ -133,7 +138,7 @@ Consolidated from the retired parallel-contract audit and offline example verifi
 | Global budgets: planner round cost is capped by remaining budget and deducted; worker budgets are pre-reserved before concurrent submission; an over-budget custom planner fails with `PLANNER_ERROR` before any worker starts | `engine/runtime.py`, `planner/planning.py`, `planner/iterative.py` | `test_finite_total_budgets_and_max_rounds_terminate_run`, `test_pre_schedule_budget_reservation_blocks_concurrent_overshoot` |
 | UI events/previews pass `redact_event_data`; read-only `freeze_mapping`; `RunManager` returns deep copies | `types.py`, `engine/manager.py`, `app.py` | `test_ui_events_redact_secrets_and_manager_returns_defensive_copies` |
 | `OpenAICompatClient`, `ScriptedClient`, `TransactionStore`, `ApprovalLedger` are thread-safe; each run has its own approval ledger and guard | respective modules, `Harness._build_engine` | `test_model_clients_thread_safety_under_concurrency`, `test_concurrent_runs_isolate_approval_ledger_and_builtin_exports` |
-| Semantic no-progress: a round counts only if it yields new assets, new `OK` observations, new finding signatures or novel tool-free text; stops with `NO_PROGRESS` after `max_no_progress_rounds` | `engine/runtime.py` | `test_no_progress_protection_stops_stalled_rounds`, `test_no_progress_with_repeated_ok_tool_observations` |
+| Semantic no-progress: findings, transactions, assets, `OK` observations or final text are novelty regardless of worker stop reason; failed candidates are recorded and distinct fallbacks do not share one no-progress streak | `engine/runtime.py`, `planner/iterative.py` | `test_budget_stopped_worker_with_new_evidence_is_progress_and_remains_incomplete`, `test_distinct_failed_candidate_gets_next_planner_round_before_no_progress_stop`, `test_no_progress_with_repeated_ok_tool_observations` |
 | Round N+1 planning receives round N worker summaries; event `seq` is strictly `1..N` | `planner/iterative.py`, `engine/runtime.py` | `tests/test_engine.py`, `examples/run_iterative.py` offline run (historical, removed) |
 | `EvidenceSnapshot` keeps a masked transaction copy after the worker `TransactionStore` is discarded | `_LoopIntentWorker`, `_RunAccumulator` | `test_evidence_isolation_snapshots_and_concurrent_runs` |
 
@@ -144,7 +149,7 @@ Consolidated from the retired parallel-contract audit and offline example verifi
 - **Lifecycle vs objective.** `RunLifecycleStatus.COMPLETED` only means the engine settled. Success is `objective_outcome`, derived in one place (`derive_objective_outcome`) from lifecycle status and `EngineStopReason`: `planner_completed` → `achieved`; `no_progress`, `max_rounds` and the `max_total_*` budget stops → `incomplete`; `planner_error`, `planner_aborted`, `worker_failed` or lifecycle `failed` → `failed`; cancellation → `cancelled`; `None` while the run is not terminal. A planner `COMPLETE` stays `achieved` even if earlier intents were dropped or errored, because the planner's final judgement is not overridden (the dropped work is still listed in `incomplete_work`).
 - **Exit codes** (`objective_exit_code`, used by the removed `examples/run_iterative.py`; historical): `0` achieved, `2` incomplete, `1` failed (or non-terminal), `130` cancelled.
 - **Exposed fields.** `objective_outcome` is on `RunSnapshot`, the SSE `stream_end` frame and the `engine_run_finished` event; `exit_code`, `synthesis_status`, `final_synthesis` and `incomplete_work` are on `EngineRunResult`/`ExplorationState` and the HTTP result, exports and revision reports.
-- **`incomplete_work`** entries (`intent_id`, `round_index`, `reason`, `detail`, `tool_error_count`) are recorded for reasons `budget` (dropped to fit), `cancelled`, `worker_error`, `skipped`, `tool_errors` (a worker whose tool calls only errored, with no finding and no OK observation; not counted as progress) and `worker_stopped`.
+- **`incomplete_work`** entries (`intent_id`, `round_index`, `reason`, `detail`, `tool_error_count`) are recorded for reasons `budget` (dropped to fit), `cancelled`, `worker_error`, `skipped`, `tool_errors` (a worker whose tool calls only errored, with no finding and no OK observation; not counted as progress), `worker_stopped`, and `no_progress` (an executed candidate produced no new evidence). A budget-stopped worker remains incomplete even when its evidence counts as progress.
 - **Final synthesis.** When the run settles as `COMPLETED` for a reason other than `planner_completed`, the engine makes at most one tool-free `finalize` call on a planner that supports it. It is metered as one planner step, may also run after a `max_rounds` stop (it is not a planning round), and is skipped (`synthesis_status=unavailable`, no model call) when no step remains or the planner has no `finalize`. A failed or blank synthesis is `failed`. The text is stored only as `final_synthesis`; it cannot add intents, tool calls or findings and does not change the outcome. Statuses: `not_attempted`, `completed`, `failed`, `unavailable`.
 - **Planner budget.** The planner is shown remaining steps/tool calls net of its own maximum per-round cost, and its actual cost is charged once per decision.
 - **Fit order** (`fit_intents_to_budget`, applied to the planned intents after the planner call): intents are kept in order while they fit the remaining intent, step and tool-call budgets (intent count is also capped by `max_intents_per_round`); the first partly-fitting intent is clamped (steps to at least 1, tool calls to at least 0, values only shrink); that boundary intent's later siblings are dropped and recorded as `incomplete_work` with reason `budget` plus `intent_skipped`; order is never reshuffled; zero-tool intents (`max_tool_calls == 0`) stay valid with no tool budget; an intent that needs tools is dropped when no tool budget remains. Any adjustment emits `planner_decision_adjusted`. If nothing fits, the run stops with `max_total_intents`/`max_total_steps`/`max_total_tool_calls` (lifecycle `completed`, outcome `incomplete`). A `CONTINUE` with zero intents is still `planner_error` (`failed`). Hard caps are never exceeded.
@@ -153,7 +158,7 @@ Consolidated from the retired parallel-contract audit and offline example verifi
 
 ## Known integration defects
 
-Retained defect register. Entries are never deleted: once fixed they are marked **Resolved** with their fix evidence. All three are now Resolved offline; the earlier live observations and the live-run history are unchanged: the historical live 3-round traversal succeeded, and the credential-masking fix is only offline-verified. Source for all three entries is a user-provided experiment summary of actual-provider runs; the original run IDs, dates and log paths were not supplied and are not recorded here. Root causes come from offline code reading by a reviewer on base `2e0dcbd`, not from re-running the providers.
+Retained defect register. Entries are never deleted: once fixed they are marked **Resolved** with their fix evidence. PLAN-001..003 retain their historical provenance below. PLAN-004 was reported and code-verified on 2026-11-17 (Asia/Seoul) from a Basalt two-round termination analysis. Fix verification is offline unless an entry explicitly says otherwise.
 
 ### PLAN-001 — Planner does not adapt to remaining total budget
 
@@ -187,3 +192,39 @@ Retained defect register. Entries are never deleted: once fixed they are marked 
 - **Expected behavior:** lifecycle settlement is separate from objective success. Incomplete or erroring work is reported as such, a bounded final synthesis step runs, and no findings are invented to fill the gap.
 - **Fix summary:** lifecycle settlement is separated from `objective_outcome` with centralized exit codes (0/2/1/130); tool-error-only workers and dropped/cancelled intents are recorded as `incomplete_work` and are not progress; a bounded tool-free final synthesis runs once for non-planner stops; `examples/run_iterative.py` (historical, removed) exited with the objective exit code. See section 7.
 - **Fix evidence:** `tests/test_planner_defects.py` (`test_objective_outcome_mapping_and_exit_codes_are_centralised`, `test_planner_complete_stays_achieved_even_with_earlier_budget_dropped_work`, `test_finalize_called_once_on_no_progress_and_stored_without_changing_outcome`, `test_finalize_unavailable_when_step_budget_is_exhausted`, `test_repeated_tool_errors_are_incomplete_work_not_progress`, `test_plan003_basalt_shape_no_progress_with_budget_left_is_incomplete_end_to_end`, `test_plan003_http_result_and_snapshot_expose_objective_outcome`) and updated `tests/test_engine.py`. Verification is offline deterministic scripted-provider only; it has **not** been re-verified against live Spark or Basalt providers.
+
+### PLAN-004 — Budget-stopped evidence is misclassified as no progress
+
+- **Status:** Resolved — fixed and offline-verified on 2026-11-17 (Asia/Seoul).
+- **Discovered:** 2026-11-17 (Asia/Seoul), while diagnosing a Basalt run that terminated after two rounds.
+- **Source:** user-provided Basalt execution analysis. The run found successful HTTP observations and new path/API candidates before each worker exhausted its local step/tool-call budget.
+- **Observation:** a worker discovered new routes and API candidates, then stopped at `max_steps` or `max_tool_calls`. The engine classified the round as no progress. After two such classifications, it stopped with `no_progress` before the planner could select another candidate. This was not “no candidates remain”; it was “new evidence was discarded by the progress classifier.”
+- **Code-verified root cause:** worker summarization required normal completion before any evidence could count:
+
+  ```python
+  progressed = result.stop_reason is StopReason.COMPLETED and (
+      has_findings
+      or has_transactions
+      or has_assets
+      or has_successful_tool_activity
+      or has_final_text
+  )
+  ```
+
+  `_RunAccumulator.record_summary` then gated its own semantic novelty result on that boolean. The engine also accumulated no-progress strikes across different candidates, so switching from one failed candidate to another could still exhaust the global streak. Although prior summaries and `incomplete_work` were present, the planner received no explicit excluded-candidate list or instruction to switch.
+- **Impact:** valid observations and discovered attack surface were retained in artifacts but did not advance engine state for termination purposes. The run could stop early with budget remaining, suppressing candidate fallback and later validation work.
+- **Rejected workaround:** increasing `max_no_progress_rounds` only delays the same incorrect classification and increases cost; it does not repair progress semantics or candidate selection.
+- **Resolution:** progress is now derived from novel findings, transactions, assets, successful observations, or final text without requiring `StopReason.COMPLETED`. A budget stop remains in `incomplete_work`, but evidence collected before the stop counts as progress. The engine overwrites the legacy summary hint with its authoritative novelty result. No-evidence executions are recorded as `no_progress`; planner payloads include `failed_candidates`, their reasons, and guidance to choose a different candidate. The no-progress streak is candidate-specific: a distinct fallback starts a new streak, while a semantically identical action (ignoring regenerated intent IDs) increments the existing streak. Exhaustion is therefore decided by planner `complete`/`abort`, hard budgets, or repeated ineffective behavior—not by two unrelated candidate failures.
+- **Correct progress rule:** conceptually:
+
+  ```python
+  progressed = (
+      has_new_findings
+      or has_new_transactions
+      or has_new_assets
+      or has_new_successful_observations
+      or has_new_final_text
+  )
+  ```
+
+- **Fix evidence:** `tests/test_planner_defects.py` adds `test_budget_stopped_worker_with_new_evidence_is_progress_and_remains_incomplete` and `test_distinct_failed_candidate_gets_next_planner_round_before_no_progress_stop`; the existing tool-error planner-state regression now verifies `failed_candidates` and candidate-switch guidance. On 2026-11-17 the complete pytest suite, full Ruff check, and `git diff --check` passed. The fix has **not** yet been re-verified against the live Basalt provider.

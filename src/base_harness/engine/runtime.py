@@ -597,8 +597,17 @@ class ExplorationEngine:
 
             if round_outcome.progressed:
                 acc.no_progress_rounds = 0
+                acc.last_no_progress_candidates = None
             else:
-                acc.no_progress_rounds += 1
+                candidate_key = _round_candidate_key(fit.kept)
+                if candidate_key == acc.last_no_progress_candidates:
+                    acc.no_progress_rounds += 1
+                else:
+                    # A different candidate is a fallback, not another strike
+                    # against the previous candidate.  Keep the first failed
+                    # attempt visible while allowing the planner to switch.
+                    acc.no_progress_rounds = 1
+                    acc.last_no_progress_candidates = candidate_key
                 if acc.no_progress_rounds >= constraints.max_no_progress_rounds:
                     final_status = RunLifecycleStatus.COMPLETED
                     final_reason = EngineStopReason.NO_PROGRESS
@@ -927,9 +936,12 @@ class ExplorationEngine:
                 continue
 
             summary = _ensure_summary(item, artifact, round_index)
+            made_progress = acc.record_summary(item, summary)
+            if summary.progressed is not made_progress:
+                summary = replace(summary, progressed=made_progress)
+                acc.summaries[-1] = summary
             artifact = replace(artifact, summary=summary)
             acc.worker_artifacts[item.id] = artifact
-            made_progress = acc.record_summary(item, summary)
             if made_progress:
                 round_progressed = True
             if summary.stop_reason is StopReason.TIMEOUT:
@@ -1007,9 +1019,7 @@ def _ensure_summary(
     if artifact.summary is not None:
         return _with_tool_error_count(artifact.summary)
     result = artifact.result
-    progressed = result.stop_reason is StopReason.COMPLETED and (
-        bool(result.findings) or bool(result.final_text.strip()) or result.tool_calls > 0
-    )
+    progressed = bool(result.findings) or bool(result.final_text.strip()) or result.tool_calls > 0
     return IntentExecutionSummary(
         intent_id=intent.id,
         worker_run_id=artifact.worker_run_id,
@@ -1042,6 +1052,25 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
     )
 
 
+def _candidate_text(value: str, intent_id: str) -> str:
+    """Remove a planner-generated id while retaining the candidate's semantics."""
+    return " ".join(value.replace(intent_id, "<intent_id>").split())
+
+
+def _round_candidate_key(intents: tuple[IntentTask, ...]) -> tuple[tuple[Any, ...], ...]:
+    """Stable identity for detecting a repeated ineffective action across rounds."""
+    return tuple(
+        (
+            _candidate_text(item.intent, item.id),
+            _candidate_text(item.task, item.id),
+            _candidate_text(item.instructions, item.id),
+            item.target.strip(),
+            tuple(item.tools),
+        )
+        for item in intents
+    )
+
+
 class _RunAccumulator:
     """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
 
@@ -1057,6 +1086,7 @@ class _RunAccumulator:
         self.reserved_steps = 0
         self.reserved_tool_calls = 0
         self.no_progress_rounds = 0
+        self.last_no_progress_candidates: tuple[tuple[Any, ...], ...] | None = None
         self.decisions: list[PlannerDecision] = []
         self.summaries: list[IntentExecutionSummary] = []
         self.assets: list[DiscoveredAsset] = []
@@ -1083,6 +1113,7 @@ class _RunAccumulator:
         self._seen_edges: set[tuple[str, str, str]] = set()
         self._seen_text_signatures: set[tuple[str, str]] = set()
         self._seen_tool_observations: set[tuple[str, str, str]] = set()
+        self._seen_transactions: set[tuple[str, str]] = set()
         self._seen_finding_signatures: set[tuple[str, str, str, str, str]] = set()
 
         objective_node = f"objective:{run_id}"
@@ -1212,6 +1243,13 @@ class _RunAccumulator:
                 if obs_sig not in self._seen_tool_observations:
                     self._seen_tool_observations.add(obs_sig)
                     new_observations = True
+
+        new_transactions = False
+        for transaction_id in summary.transaction_ids:
+            tx_sig = (summary.worker_run_id, transaction_id)
+            if tx_sig not in self._seen_transactions:
+                self._seen_transactions.add(tx_sig)
+                new_transactions = True
         if not summary.tool_activities:
             self.activity.append(
                 ActivityRecord(
@@ -1238,11 +1276,10 @@ class _RunAccumulator:
                 new_findings = True
 
         novel_text = False
-        if not summary.tool_activities:
-            text_sig = (summary.target.strip(), summary.final_text.strip())
-            if text_sig[1] and text_sig not in self._seen_text_signatures:
-                self._seen_text_signatures.add(text_sig)
-                novel_text = True
+        text_sig = (summary.target.strip(), summary.final_text.strip())
+        if text_sig[1] and text_sig not in self._seen_text_signatures:
+            self._seen_text_signatures.add(text_sig)
+            novel_text = True
 
         if summary.tool_error_count and _only_tool_errors(summary):
             self.add_incomplete(
@@ -1261,9 +1298,27 @@ class _RunAccumulator:
                 summary.error or summary.stop_reason.value,
                 summary.tool_error_count,
             )
-        if not summary.progressed:
-            return False
-        return new_findings or new_assets or new_observations or novel_text
+        progressed = (
+            new_findings
+            or new_transactions
+            or new_assets
+            or new_observations
+            or novel_text
+        )
+        if not progressed and summary.stop_reason is StopReason.COMPLETED:
+            candidate = summary.target.strip() or summary.intent.strip()
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "no_progress",
+                (
+                    f"candidate produced no new evidence: {candidate}"
+                    if candidate
+                    else "candidate produced no new evidence"
+                ),
+                summary.tool_error_count,
+            )
+        return progressed
 
     def record_findings_and_snapshots(
         self,

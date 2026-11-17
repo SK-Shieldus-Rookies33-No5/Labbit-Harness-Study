@@ -135,7 +135,7 @@
 
 ## 5. 무진전과 동시성
 
-- **무진전** (`max_no_progress_rounds`, 기본 2): 라운드가 새 상태(새 Finding, 새 자산, 새 OK 관찰, 새 도구 없는 결론)를 만들지 못하면 카운터가 오른다. 연속으로 이 값에 이르면 `no_progress`로 끝난다(상태 `COMPLETED`, 목표 `incomplete`, 종료 코드 2). 의미 정의는 [planner.md](planner.md)를 본다.
+- **무진전** (`max_no_progress_rounds`, 기본 2): 새 Finding, 트랜잭션, 자산, OK 관찰 또는 최종 텍스트가 있으면 워커가 `max_steps`/`max_tool_calls`로 끝나도 진전이다. 증거 없는 후보는 실패 이유와 함께 다음 planner 라운드에 전달되며 다른 후보로 전환하면 기존 후보의 무진전 streak를 이어받지 않는다. 의미상 같은 행동이 이 값만큼 반복될 때 `no_progress`로 끝난다(상태 `COMPLETED`, 목표 `incomplete`, 종료 코드 2). 의미 정의와 2026-11-17 결함 기록은 [planner.md](planner.md)와 [iterative-engine-report.md](iterative-engine-report.md#plan-004--budget-stopped-evidence-is-misclassified-as-no-progress)를 본다.
 - **워커 동시성** (`max_concurrency`, 기본 2): 라운드마다 만드는 워커 풀 크기는 `min(max_concurrency, intent 수)`다.
 - **실행 동시성** (`RunManager(max_concurrent_runs=…)`, `Harness.create_manager()` 기본 4): 백그라운드 실행을 담는 풀 크기다. `RunConstraints`의 값이 아니다.
 - 한 워커 안의 도구 호출은 순차 실행한다.

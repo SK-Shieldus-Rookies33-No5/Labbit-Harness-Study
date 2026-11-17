@@ -187,6 +187,25 @@ def build_decision_messages(
             planner_tool_schemas=json.dumps(advertised_catalog.schemas()),
         )
 
+    summaries_by_id = {summary.intent_id: summary for summary in state.summaries}
+    failed_candidates = []
+    for work in state.incomplete_work:
+        summary = summaries_by_id.get(work.intent_id)
+        # Incomplete work can still have produced novel evidence (for example a
+        # max-steps stop).  It remains in incomplete_work but is not an excluded
+        # candidate; only executed candidates with no novel result belong here.
+        if summary is None or summary.progressed:
+            continue
+        failed_candidates.append(
+            {
+                "intent_id": work.intent_id,
+                "target": summary.target,
+                "intent": summary.intent,
+                "reason": work.reason,
+                "detail": work.detail,
+            }
+        )
+
     user_payload = {
         "objective": spec.objective,
         "scope": to_jsonable(spec.scope),
@@ -215,6 +234,12 @@ def build_decision_messages(
         "discovered_assets": to_jsonable(state.assets),
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
+        "failed_candidates": failed_candidates,
+        "candidate_guidance": (
+            "Do not retry failed_candidates unchanged. Select a different candidate from the "
+            "remaining scope or discovered assets; complete or abort only when alternatives are "
+            "exhausted or continuation is impossible."
+        ),
         "exploration_graph": {
             "nodes": len(state.nodes),
             "edges": len(state.edges),
