@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from base_harness.redaction import MASK, mask_record
+from base_harness.redaction import MASK, mask_record, mask_text
 
 SCHEMA_VERSION = "base-harness-tx-1"
 TIMING_DEFINITION = (
@@ -22,6 +22,12 @@ TIMING_DEFINITION = (
 )
 
 Record = dict[str, Any]
+ScopeCheck = Callable[[str], tuple[bool, str]]
+"""요청 URL이 실행의 ObjectiveSpec 범위 안인지 `(허용 여부, 거부 사유)`로 답하는 코드 측 바인딩."""
+
+REFERENCE_SOURCE = "reference"
+REFERENCE_KEY = "reference"
+_MAX_CANDIDATES = 20
 
 
 class PointerError(LookupError):
@@ -70,6 +76,10 @@ class TransactionStore:
         self._durable_sink: Any | None = durable_sink if durable_sink is not None else traffic_store
         self._runs: dict[str, dict[str, Record]] = {}
         self._worker_bindings: dict[str, tuple[str, str]] = {}
+        self._worker_scopes: dict[str, ScopeCheck | None] = {}
+        # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
+        self._references: dict[str, dict[str, Record]] = {}
+        self._persisted_references: set[tuple[str, str]] = set()
         self._lock = Lock()
 
     @property
@@ -87,8 +97,18 @@ class TransactionStore:
         with self._lock:
             self._durable_sink = sink
 
-    def bind_worker(self, worker_run_id: str, run_id: str, intent_id: str = "") -> None:
-        """워커 실행 ID를 상위 `(run_id, intent_id)` 상관관계에 명시적으로 바인딩한다."""
+    def bind_worker(
+        self,
+        worker_run_id: str,
+        run_id: str,
+        intent_id: str = "",
+        scope_check: ScopeCheck | None = None,
+    ) -> None:
+        """워커 실행 ID를 상위 `(run_id, intent_id)` 상관관계에 명시적으로 바인딩한다.
+
+        `scope_check`는 같은 실행의 이전 워커 트랜잭션을 참조(읽기)할 때 원본 요청 URL이
+        실행 범위 안인지 검사하는 코드 측 바인딩이다. 없으면 교차 워커 참조는 거부된다.
+        """
         if not isinstance(worker_run_id, str) or not worker_run_id.strip():
             raise ValueError("worker_run_id must be a nonempty string")
         if not isinstance(run_id, str) or not run_id.strip():
@@ -103,11 +123,14 @@ class TransactionStore:
                     f"worker_run_id {worker_run_id!r} is already bound to {existing!r}"
                 )
             self._worker_bindings[worker_run_id] = target
+            if scope_check is not None:
+                self._worker_scopes[worker_run_id] = scope_check
 
     def unbind_worker(self, worker_run_id: str) -> None:
         """워커 실행 ID의 상위 상관관계 바인딩을 해제한다(멱등)."""
         with self._lock:
             self._worker_bindings.pop(worker_run_id, None)
+            self._worker_scopes.pop(worker_run_id, None)
 
     def unbind(self, worker_run_id: str) -> None:
         """`unbind_worker`의 별칭."""
@@ -120,16 +143,22 @@ class TransactionStore:
 
     @contextmanager
     def worker_binding(
-        self, worker_run_id: str, run_id: str, intent_id: str = ""
+        self,
+        worker_run_id: str,
+        run_id: str,
+        intent_id: str = "",
+        scope_check: ScopeCheck | None = None,
     ) -> Iterator[None]:
         """블록 실행 동안 워커 상관관계를 바인딩하고 종료 시 해제한다."""
-        self.bind_worker(worker_run_id, run_id, intent_id)
+        self.bind_worker(worker_run_id, run_id, intent_id, scope_check)
         try:
             yield
         finally:
             self.unbind_worker(worker_run_id)
 
     def add(self, run_id: str, record: Record) -> None:
+        if REFERENCE_KEY in record:
+            raise ValueError("'reference' provenance is written by code only, not by captures")
         with self._lock:
             records = self._runs.setdefault(run_id, {})
             transaction_id = record["transaction_id"]
@@ -198,12 +227,149 @@ class TransactionStore:
         with self._lock:
             self._runs.pop(run_id, None)
             self._worker_bindings.pop(run_id, None)
+            self._worker_scopes.pop(run_id, None)
+            self._references.pop(run_id, None)
+            self._persisted_references = {
+                key for key in self._persisted_references if key[0] != run_id
+            }
+
+    # ------------------------------------------------------------------ 교차 워커 참조
+
+    def get_reference(self, worker_run_id: str, transaction_id: str) -> Record | None:
+        """이 워커가 이미 읽은 참조 레코드(마스킹 사본). 영구 저장소를 조회하지 않는다."""
+        with self._lock:
+            return self._references.get(worker_run_id, {}).get(transaction_id)
+
+    def resolve_reference(
+        self,
+        worker_run_id: str,
+        transaction_id: str,
+        source_worker_run_id: str | None = None,
+    ) -> tuple[Record | None, str]:
+        """워커 로컬에 없는 트랜잭션을 **같은 실행**의 영구 트래픽에서 읽기 전용으로 찾는다.
+
+        run_id와 범위 검사는 `bind_worker`의 코드 측 바인딩에서만 오며 도구 인자는 선택자
+        (`source_worker_run_id`)뿐이다. 성공하면 `reference` 출처 정보가 코드로 기록된
+        마스킹 사본을 돌려주고 워커별로 캐시한다(재조회 없음). 실패하면 `(None, 사유)`.
+        """
+        with self._lock:
+            cached = self._references.get(worker_run_id, {}).get(transaction_id)
+            binding = self._worker_bindings.get(worker_run_id)
+            scope_check = self._worker_scopes.get(worker_run_id)
+            sink = self._durable_sink
+        if cached is not None:
+            cached_source = cached[REFERENCE_KEY]["source_worker_run_id"]
+            if source_worker_run_id is not None and source_worker_run_id != cached_source:
+                return None, (
+                    f"transaction_id {transaction_id!r} was already referenced from worker "
+                    f"{mask_text(cached_source)}; it cannot be re-pointed to another worker"
+                )
+            return cached, ""
+        if binding is None or sink is None:
+            return None, (
+                f"unknown transaction_id {transaction_id!r} "
+                "(no earlier-round traffic is available to this worker)"
+            )
+        if scope_check is None:
+            return None, (
+                f"unknown transaction_id {transaction_id!r} "
+                "(cross-worker reads are unavailable: no objective scope is bound)"
+            )
+        run_id, intent_id = binding
+        if source_worker_run_id is not None and source_worker_run_id == worker_run_id:
+            return None, "source_worker_run_id is this worker; read its own transactions directly"
+
+        try:
+            if source_worker_run_id is not None:
+                found = sink.get(
+                    run_id=run_id,
+                    worker_run_id=source_worker_run_id,
+                    transaction_id=transaction_id,
+                )
+                candidates = [found] if found is not None else []
+            else:
+                candidates = list(
+                    sink.search(run_id=run_id, transaction_id=transaction_id, limit=_MAX_CANDIDATES)
+                )
+        except (ValueError, OSError, RuntimeError) as exc:
+            return None, f"durable traffic lookup failed: {mask_text(str(exc))}"
+        candidates = [
+            c
+            for c in candidates
+            if getattr(c, "source", "") != REFERENCE_SOURCE and c.worker_run_id != worker_run_id
+        ]
+        if not candidates:
+            return None, f"unknown transaction_id {transaction_id!r}"
+        if len(candidates) > 1:
+            listing = ", ".join(
+                f"{mask_text(c.worker_run_id)} (intent {mask_text(c.intent_id)})"
+                for c in candidates
+            )
+            return None, (
+                f"ambiguous transaction_id {transaction_id!r}: captured by several earlier "
+                f"workers in this run [{listing}]; pass source_worker_run_id to choose one"
+            )
+        entry = candidates[0]
+        source_record = mask_record(dict(entry.record))
+        request = source_record.get("request")
+        url = str(request.get("url", "")) if isinstance(request, dict) else ""
+        allowed, detail = scope_check(url)
+        if not allowed:
+            return None, (
+                f"source transaction {transaction_id!r} is outside this run's objective scope; "
+                f"{mask_text(detail)}"
+            )
+        reference = dict(source_record)
+        reference["run_id"] = worker_run_id
+        reference["transaction_id"] = transaction_id
+        reference[REFERENCE_KEY] = {
+            "kind": "read_only_reference",
+            "source_worker_run_id": entry.worker_run_id,
+            "source_intent_id": entry.intent_id,
+            "source_transaction_id": entry.transaction_id,
+            "note": "read-only reference to an earlier capture; no request was sent",
+        }
+        with self._lock:
+            self._references.setdefault(worker_run_id, {})[transaction_id] = reference
+        return reference, ""
+
+    def persist_reference(self, worker_run_id: str, transaction_id: str) -> str:
+        """읽은 참조를 이 워커 소속 `source='reference'` 영구 항목으로 남긴다(멱등).
+
+        Reporter가 출처(같은 실행·범위 안·동일 마스킹 요청/응답)를 검증한 뒤 증거로 묶는다.
+        성공하면 빈 문자열, 실패하면 사유.
+        """
+        with self._lock:
+            reference = self._references.get(worker_run_id, {}).get(transaction_id)
+            binding = self._worker_bindings.get(worker_run_id)
+            sink = self._durable_sink
+            if reference is None or binding is None or sink is None:
+                return f"no referenced transaction {transaction_id!r} to persist"
+            run_id, intent_id = binding
+            if (worker_run_id, transaction_id) in self._persisted_references:
+                return ""
+        try:
+            sink.append(
+                run_id=run_id,
+                intent_id=intent_id,
+                worker_run_id=worker_run_id,
+                record=reference,
+                source=REFERENCE_SOURCE,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            return f"could not persist reference: {mask_text(str(exc))}"
+        with self._lock:
+            self._persisted_references.add((worker_run_id, transaction_id))
+        return ""
 
 
 __all__ = [
     "MASK",
     "PointerError",
+    "REFERENCE_KEY",
+    "REFERENCE_SOURCE",
     "Record",
+    "ScopeCheck",
     "SCHEMA_VERSION",
     "TIMING_DEFINITION",
     "TransactionStore",

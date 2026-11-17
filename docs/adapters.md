@@ -103,9 +103,9 @@ for newline-delimited JSON-RPC 2.0 over stdio) and publishes only explicitly all
   - `chanhyeong/day4-common-contract` was already incorporated onto `main` as `a6640e1` (`docs/day4-integration-contract.md`, HTTP duplicate transaction ID protection); it defines the shared `ToolSpec` / `ToolContext` / `ToolOutput` / `ToolResult` contract and no adapter code.
 - **Reuse decision:** Reused existing contracts on `main` (`ToolSpec`, `ToolContext`, `ToolOutput`, `ToolResult`, `ToolStatus`, `ToolCall`, `Finding`, `freeze_mapping`, `redact_event_data` in `base_harness.types`; `PolicyGuard`, `ToolExecutor`, `ToolCatalog` in `base_harness.protocols`; `ToolLimits` in `base_harness.config`; `ToolRegistrationError` in `base_harness.errors`; `ToolRegistry`, `DefaultToolExecutor` in `base_harness.tools`) and the process-group termination pattern from `src/base_harness/tools/builtin/sqlmap.py`.
 
-## Integration Owner Handoff Notes
+## Integration Status and Optional Wiring
 
 - **No shared contract edits were required or made:** All three adapters register directly into `ToolRegistry` and `Harness(..., tools=...)` via `ToolSpec`.
-- **Optional future integration wiring (for integration owner only):**
+- **Not yet wired (optional future work):**
   1. Re-export adapter symbols in `src/base_harness/tools/__init__.py` if top-level `base_harness.tools` imports are desired.
   2. Add optional `Harness` / `RunManager` lifecycle cleanup hooks (e.g., closing caller-supplied `close()`-able adapters on shutdown) or config builders in `config.py` if adapters are later enabled via environment configuration.

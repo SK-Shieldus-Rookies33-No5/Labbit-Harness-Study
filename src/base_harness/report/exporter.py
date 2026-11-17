@@ -138,6 +138,7 @@ class EvidenceZipManifest:
     vulnerability_count: int
     snapshot_count: int
     members: tuple[EvidenceZipMember, ...]
+    objective_outcome: str = ""  # achieved | incomplete | failed | cancelled
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +379,11 @@ def render_report_json(result: EngineRunResult) -> str:
         "status": result.status.value,
         "stop_reason": result.stop_reason.value,
         "completed": result.completed,
+        "objective_outcome": result.objective_outcome.value,
+        "exit_code": result.exit_code,
+        "final_synthesis": mask_export_text(result.final_synthesis),
+        "synthesis_status": result.synthesis_status.value,
+        "incomplete_work": mask_export_mapping(result.incomplete_work),
         "objective": mask_export_mapping(result.objective),
         "started_at": result.started_at,
         "ended_at": result.ended_at,
@@ -425,6 +431,7 @@ def render_report_markdown(result: EngineRunResult) -> str:
         f"- **Run ID:** `{cell(result.run_id)}`",
         f"- **Status:** `{result.status.value}`",
         f"- **Stop Reason:** `{result.stop_reason.value}`",
+        f"- **Objective Outcome:** `{result.objective_outcome.value}`",
         f"- **Objective:** {cell(result.objective.objective)}",
         f"- **Rounds:** {result.state.round_index}",
         f"- **Intents Executed:** {result.state.intents_executed}",
@@ -441,6 +448,15 @@ def render_report_markdown(result: EngineRunResult) -> str:
         lines.append(
             "- **Skipped Intents:** " + ", ".join(cell(i) for i in result.skipped_intent_ids)
         )
+    if result.incomplete_work:
+        lines.extend(["", "## Incomplete Work", ""])
+        for work in result.incomplete_work:
+            lines.append(
+                f"- Round {work.round_index} `{cell(work.intent_id)}` "
+                f"({cell(work.reason)}): {cell(work.detail)}"
+            )
+    lines.extend(["", f"## Final Synthesis ({result.synthesis_status.value})", ""])
+    lines.append(cell(result.final_synthesis) if result.final_synthesis else "Not available.")
     lines.extend(["", "## Vulnerabilities", ""])
     if not result.vulnerabilities:
         lines.append("No vulnerabilities recorded.")
@@ -539,6 +555,7 @@ def build_evidence_zip_bytes(result: EngineRunResult) -> tuple[bytes, EvidenceZi
             run_id=result.run_id,
             status=result.status.value,
             stop_reason=result.stop_reason.value,
+            objective_outcome=result.objective_outcome.value,
             objective=mask_export_text(result.objective.objective),
             vulnerability_count=len(result.vulnerabilities),
             snapshot_count=len(result.evidence_snapshots),

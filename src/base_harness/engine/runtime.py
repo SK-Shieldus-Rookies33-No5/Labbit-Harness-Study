@@ -33,6 +33,7 @@ from base_harness.types import (
     ExplorationNode,
     ExplorationState,
     Finding,
+    IncompleteWork,
     IntentExecutionSummary,
     IntentTask,
     ObjectiveSpec,
@@ -40,11 +41,14 @@ from base_harness.types import (
     PlannerDecision,
     RunLifecycleStatus,
     StopReason,
+    SynthesisStatus,
     ToolStatus,
     Verdict,
     VulnerabilityRecord,
     VulnerabilityStatus,
     WorkerExecutionArtifact,
+    derive_objective_outcome,
+    fit_intents_to_budget,
     redact_event_data,
     to_jsonable,
 )
@@ -99,6 +103,10 @@ class _PlannerEventAdapter:
         else:
             kind = event.value
         self._emit(kind, round_index=self._round_index, **data)
+
+
+def _intent_budget(item: IntentTask) -> dict[str, Any]:
+    return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
 
 
 class ExplorationEngine:
@@ -255,13 +263,25 @@ class ExplorationEngine:
                     ),
                 ),
             )
+            # Reserve the planner's own MAXIMUM cost for this round so the budgets shown to (and
+            # used by) the planner are net of what it will consume; actual cost is <= this.
+            planner_max_steps = (
+                round_spec.constraints.max_planner_steps_per_round
+                if constraints.planner_tools
+                else 1
+            )
+            planner_max_tools = (
+                round_spec.constraints.max_planner_tool_calls_per_round
+                if constraints.planner_tools
+                else 0
+            )
             try:
                 decision = self._planner.decide(
                     round_spec,
                     current_state,
                     remaining_intents=rem_intents,
-                    remaining_steps=max(0, rem_steps - 1),
-                    remaining_tool_calls=rem_tools,
+                    remaining_steps=max(0, rem_steps - planner_max_steps),
+                    remaining_tool_calls=max(0, rem_tools - planner_max_tools),
                     executor=self._planner_executor,
                     event_sink=sink,
                     run_id=effective_run_id,
@@ -276,7 +296,7 @@ class ExplorationEngine:
                 break
 
             decision = replace(decision, round_index=round_index)
-            acc.record_decision(decision)
+            acc.record_planner_usage(decision)
             emit(
                 EngineEventType.PLANNER_DECISION,
                 round_index=round_index,
@@ -290,8 +310,10 @@ class ExplorationEngine:
             notify_state()
 
             if token.is_cancelled():
+                acc.record_decision(replace(decision, intents=()))
                 for pending in decision.intents:
                     acc.skipped_intent_ids.append(pending.id)
+                    acc.add_incomplete(pending.id, round_index, "cancelled")
                     emit(
                         EngineEventType.INTENT_SKIPPED,
                         round_index=round_index,
@@ -301,6 +323,8 @@ class ExplorationEngine:
                 handle_cancel()
                 break
 
+            if decision.action is not PlannerAction.CONTINUE:
+                acc.record_decision(decision)
             if decision.action is PlannerAction.COMPLETE:
                 final_status = RunLifecycleStatus.COMPLETED
                 final_reason = EngineStopReason.PLANNER_COMPLETED
@@ -319,29 +343,65 @@ class ExplorationEngine:
                 constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
             )
             planned_intents = len(decision.intents)
-            planned_steps = sum(item.max_steps for item in decision.intents)
-            planned_tools = sum(item.max_tool_calls for item in decision.intents)
-            if (
-                planned_intents == 0
-                or planned_intents > constraints.max_intents_per_round
-                or planned_intents > post_rem_intents
-                or planned_steps > post_rem_steps
-                or planned_tools > post_rem_tools
-            ):
+            if planned_intents == 0:
+                acc.record_decision(replace(decision, intents=()))
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ERROR
-                final_error = (
-                    "planner decision exceeds remaining global budget "
-                    f"(intents={planned_intents}/{post_rem_intents}, "
-                    f"steps={planned_steps}/{post_rem_steps}, "
-                    f"tools={planned_tools}/{post_rem_tools})"
-                )
+                final_error = "planner continue decision scheduled no intents"
                 break
 
+            # Intent COUNT is fitted too: first N within the per-round cap / remaining intents.
+            fit = fit_intents_to_budget(
+                decision.intents,
+                remaining_intents=min(post_rem_intents, constraints.max_intents_per_round),
+                remaining_steps=post_rem_steps,
+                remaining_tool_calls=post_rem_tools,
+            )
+            effective = replace(decision, intents=fit.kept)
+            acc.record_decision(effective)
+            if fit.adjusted:
+                emit(
+                    EngineEventType.PLANNER_DECISION_ADJUSTED,
+                    round_index=round_index,
+                    remaining={
+                        "intents": post_rem_intents,
+                        "steps": post_rem_steps,
+                        "tool_calls": post_rem_tools,
+                    },
+                    original_intents=[_intent_budget(i) for i in decision.intents],
+                    effective_intents=[_intent_budget(i) for i in fit.kept],
+                    kept_ids=[i.id for i in fit.kept],
+                    dropped_ids=[i.id for i in fit.dropped],
+                    clamped_ids=[c.intent_id for c in fit.clamped],
+                    clamps=list(fit.clamped),
+                )
+                for dropped in fit.dropped:
+                    acc.skipped_intent_ids.append(dropped.id)
+                    acc.add_incomplete(dropped.id, round_index, "budget", "dropped to fit budget")
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index,
+                        intent_id=dropped.id,
+                        reason="budget",
+                    )
+            if not fit.kept:
+                final_status = RunLifecycleStatus.COMPLETED
+                if post_rem_intents < 1:
+                    final_reason = EngineStopReason.MAX_TOTAL_INTENTS
+                elif post_rem_steps < 1:
+                    final_reason = EngineStopReason.MAX_TOTAL_STEPS
+                else:
+                    final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
+                notify_state()
+                break
+
+            planned_intents = len(fit.kept)
+            planned_steps = sum(item.max_steps for item in fit.kept)
+            planned_tools = sum(item.max_tool_calls for item in fit.kept)
             acc.reserve(planned_intents, planned_steps, planned_tools)
             round_outcome = self._execute_round_intents(
                 acc=acc,
-                intents=decision.intents,
+                intents=fit.kept,
                 run_id=effective_run_id,
                 round_index=round_index,
                 max_concurrency=constraints.max_concurrency,
@@ -376,12 +436,28 @@ class ExplorationEngine:
 
             notify_state()
 
+        if final_status is RunLifecycleStatus.COMPLETED and (
+            final_reason is not EngineStopReason.PLANNER_COMPLETED
+        ):
+            self._finalize_synthesis(
+                acc=acc,
+                objective_spec=objective_spec,
+                run_id=effective_run_id,
+                emit=emit,
+                sink=_PlannerEventAdapter(emit, acc.round_index),
+                stop_reason=final_reason,
+            )
+            notify_state()
+
         final_state = acc.build_state()
         ended_at = self._timestamp()
         emit(
             EngineEventType.ENGINE_RUN_FINISHED,
             status=final_status,
             stop_reason=final_reason,
+            objective_outcome=derive_objective_outcome(final_status, final_reason),
+            incomplete_work=len(final_state.incomplete_work),
+            synthesis_status=final_state.synthesis_status,
             rounds=final_state.round_index,
             intents_executed=final_state.intents_executed,
             steps_used=final_state.steps_used,
@@ -403,6 +479,64 @@ class ExplorationEngine:
             started_at=started_at,
             ended_at=ended_at,
             error=final_error,
+        )
+
+    def _finalize_synthesis(
+        self,
+        *,
+        acc: _RunAccumulator,
+        objective_spec: ObjectiveSpec,
+        run_id: str,
+        emit: Callable[..., EngineEvent],
+        sink: EventSink,
+        stop_reason: EngineStopReason,
+    ) -> None:
+        """At most ONE metered, tool-free planner call when stopping for a non-planner reason.
+
+        This may also run after a max_rounds stop (it is not a planning round), but it is metered
+        as 1 planner step and is skipped (status unavailable, no model call) when no step remains.
+        """
+        constraints = objective_spec.constraints
+        rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+        finalize = getattr(self._planner, "finalize", None)
+        status = SynthesisStatus.UNAVAILABLE
+        text = ""
+        detail = ""
+        if not callable(finalize):
+            detail = "planner does not support finalize"
+        elif rem_steps < 1:
+            detail = "no step budget remaining"
+        else:
+            steps = 1
+            try:
+                result = finalize(
+                    objective_spec,
+                    acc.build_state(),
+                    remaining_steps=rem_steps - 1,
+                    event_sink=sink,
+                    run_id=run_id,
+                )
+                steps = max(1, min(int(result.planner_steps), rem_steps))
+                text = str(result.text).strip()
+                if text:
+                    status = SynthesisStatus.COMPLETED
+                else:
+                    status = SynthesisStatus.FAILED
+                    detail = "final synthesis was blank"
+            except Exception as exc:
+                status = SynthesisStatus.FAILED
+                detail = str(exc) or type(exc).__name__
+            acc.record_planner_cost(steps, 0)
+        acc.final_synthesis = text
+        acc.synthesis_status = status
+        emit(
+            EngineEventType.FINAL_SYNTHESIS,
+            round_index=acc.round_index,
+            status=status,
+            stop_reason=stop_reason,
+            chars=len(text),
+            detail=detail,
+            text=text,
         )
 
     def _execute_round_intents(
@@ -502,6 +636,14 @@ class ExplorationEngine:
                     "cancelled" if token.is_cancelled() else "skipped after worker failure"
                 )
                 acc.skipped_intent_ids.append(item.id)
+                acc.add_incomplete(
+                    item.id,
+                    round_index,
+                    "cancelled"
+                    if token.is_cancelled()
+                    else ("worker_error" if item.id in worker_errors else "skipped"),
+                    reason,
+                )
                 emit(
                     EngineEventType.INTENT_SKIPPED,
                     round_index=round_index,
@@ -514,6 +656,7 @@ class ExplorationEngine:
                 continue
 
             summary = _ensure_summary(item, artifact, round_index)
+            artifact = replace(artifact, summary=summary)
             acc.worker_artifacts[item.id] = artifact
             made_progress = acc.record_summary(item, summary)
             if made_progress:
@@ -528,6 +671,7 @@ class ExplorationEngine:
                 steps=summary.steps,
                 tool_calls=summary.tool_calls,
                 findings=len(summary.findings),
+                tool_errors=summary.tool_error_count,
                 progressed=made_progress,
                 error=summary.error,
             )
@@ -579,7 +723,7 @@ def _ensure_summary(
     intent: IntentTask, artifact: WorkerExecutionArtifact, round_index: int
 ) -> IntentExecutionSummary:
     if artifact.summary is not None:
-        return artifact.summary
+        return _with_tool_error_count(artifact.summary)
     result = artifact.result
     progressed = result.stop_reason is StopReason.COMPLETED and (
         bool(result.findings) or bool(result.final_text.strip()) or result.tool_calls > 0
@@ -597,6 +741,22 @@ def _ensure_summary(
         findings=result.findings,
         error=result.error,
         progressed=progressed,
+    )
+
+
+def _with_tool_error_count(summary: IntentExecutionSummary) -> IntentExecutionSummary:
+    count = sum(1 for act in summary.tool_activities if act.status is ToolStatus.ERROR)
+    if count == summary.tool_error_count:
+        return summary
+    return replace(summary, tool_error_count=count)
+
+
+def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
+    """Tool activity happened, at least one tool errored, and nothing useful came out."""
+    return (
+        summary.tool_error_count > 0
+        and not summary.findings
+        and not any(act.status is ToolStatus.OK for act in summary.tool_activities)
     )
 
 
@@ -627,6 +787,9 @@ class _RunAccumulator:
         self.worker_artifacts: dict[str, WorkerExecutionArtifact] = {}
         self.skipped_intent_ids: list[str] = []
         self.active_intent_ids: set[str] = set()
+        self.incomplete_work: list[IncompleteWork] = []
+        self.final_synthesis = ""
+        self.synthesis_status = SynthesisStatus.NOT_ATTEMPTED
 
         self._seen_assets: set[tuple[str, str]] = set()
         self._seen_nodes: set[str] = set()
@@ -685,12 +848,31 @@ class _RunAccumulator:
         self.assets.append(asset)
         return True
 
-    def record_decision(self, decision: PlannerDecision) -> None:
+    def add_incomplete(
+        self,
+        intent_id: str,
+        round_index: int,
+        reason: str,
+        detail: str = "",
+        tool_error_count: int = 0,
+    ) -> None:
+        self.incomplete_work.append(
+            IncompleteWork(intent_id, round_index, reason, detail[:300], tool_error_count)
+        )
+
+    def record_planner_cost(self, steps: int, tool_calls: int) -> None:
+        self.planner_steps_used += steps
+        self.planner_tool_calls_used += tool_calls
+        self.steps_used += steps
+        self.tool_calls_used += tool_calls
+
+    def record_planner_usage(self, decision: PlannerDecision) -> None:
+        """Charge the planner's own steps/tool calls (once per decision)."""
         self.round_index = max(self.round_index, decision.round_index)
-        self.planner_steps_used += decision.planner_steps
-        self.planner_tool_calls_used += decision.planner_tool_calls
-        self.steps_used += decision.planner_steps
-        self.tool_calls_used += decision.planner_tool_calls
+        self.record_planner_cost(decision.planner_steps, decision.planner_tool_calls)
+
+    def record_decision(self, decision: PlannerDecision) -> None:
+        """Record the EFFECTIVE decision (post-fit intents) in state and the exploration graph."""
         self.decisions.append(decision)
         objective_node = f"objective:{self.run_id}"
         for item in decision.intents:
@@ -777,6 +959,23 @@ class _RunAccumulator:
                 self._seen_text_signatures.add(text_sig)
                 novel_text = True
 
+        if summary.tool_error_count and _only_tool_errors(summary):
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "tool_errors",
+                summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
+                summary.tool_error_count,
+            )
+            return False
+        if summary.stop_reason is not StopReason.COMPLETED:
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "worker_stopped",
+                summary.error or summary.stop_reason.value,
+                summary.tool_error_count,
+            )
         if not summary.progressed:
             return False
         return new_findings or new_assets or new_observations or novel_text
@@ -861,4 +1060,7 @@ class _RunAccumulator:
             edges=tuple(self.edges),
             activity=tuple(self.activity),
             findings=tuple(self.findings),
+            incomplete_work=tuple(self.incomplete_work),
+            final_synthesis=self.final_synthesis,
+            synthesis_status=self.synthesis_status,
         )

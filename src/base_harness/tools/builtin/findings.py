@@ -47,6 +47,15 @@ def report_finding_tool(
         problem = _problem(verdict, evidence, context, store)
         if problem:
             return ToolOutput(problem, is_error=True)
+        if store is not None:
+            for item in evidence:
+                if store.get(context.run_id, item.call_id) is None and (
+                    store.get_reference(context.run_id, item.call_id) is not None
+                ):
+                    # 참조 증거는 이 워커 소속 source='reference' 항목으로 남겨 Reporter가 검증한다.
+                    failure = store.persist_reference(context.run_id, item.call_id)
+                    if failure:
+                        return ToolOutput(failure, is_error=True)
         finding = Finding(
             check=arguments["check"],
             verdict=verdict,
@@ -71,7 +80,11 @@ def report_finding_tool(
             "Record one verdict (PASS, FAIL or REVIEW) for one check. PASS and FAIL need "
             "evidence from successful tool calls of this run; report anything unverified as "
             "REVIEW and list what is missing. An evidence quote must be an exact substring of "
-            "the stored transaction field (default field: /response/body/text)."
+            "the stored transaction field (default field: /response/body/text). "
+            "Evidence may also cite the transaction_id of an earlier worker's transaction "
+            "that you already read with http_extract/http_compare in this worker; it is "
+            "recorded as a read-only "
+            "reference to that earlier capture, not as a new request."
         ),
         parameters={
             "type": "object",
@@ -121,7 +134,12 @@ def _problem(
 ) -> str:
     """판정을 받아들일 수 없는 이유. 문제가 없으면 빈 문자열."""
     for item in evidence:
-        if item.call_id not in context.evidence_ids:
+        referenced = (
+            store is not None
+            and store.get(context.run_id, item.call_id) is None
+            and store.get_reference(context.run_id, item.call_id) is not None
+        )
+        if item.call_id not in context.evidence_ids and not referenced:
             return f"unknown evidence call_id: {item.call_id}; use a successful call from this run"
         if item.quote:
             problem = _quote_problem(item, context.run_id, store)
@@ -134,6 +152,8 @@ def _problem(
 
 def _quote_problem(item: EvidenceRef, run_id: str, store: TransactionStore | None) -> str:
     record = store.get(run_id, item.call_id) if store is not None else None
+    if record is None and store is not None:
+        record = store.get_reference(run_id, item.call_id)
     if record is None:
         return (
             f"call {item.call_id} has no stored HTTP transaction, so its quote cannot be "

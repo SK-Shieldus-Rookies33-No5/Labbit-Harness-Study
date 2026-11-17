@@ -280,7 +280,9 @@ def test_finite_total_budgets_and_max_rounds_terminate_run(
     assert not result.completed
     assert result.stop_reason is expected_reason
     assert result.state.round_index == expected_rounds
-    assert result.state.planner_steps_used == expected_rounds
+    # A non-planner stop with step budget left spends exactly one extra metered finalize step.
+    finalize_steps = 0 if expected_reason is EngineStopReason.MAX_TOTAL_STEPS else 1
+    assert result.state.planner_steps_used == expected_rounds + finalize_steps
     if expected_reason is EngineStopReason.MAX_TOTAL_STEPS:
         assert result.state.steps_used == 3
 
@@ -1121,10 +1123,10 @@ def test_pre_schedule_budget_reservation_blocks_concurrent_overshoot():
         constraints=RunConstraints(max_total_steps=5, max_concurrency=2),
     )
     result = engine.run(spec)
-    assert result.status is RunLifecycleStatus.FAILED
-    assert result.stop_reason is EngineStopReason.PLANNER_ERROR
-    assert "exceeds remaining global budget" in result.error
-    assert worker_calls == []
+    # Aggregate overflow is fitted (not fatal): 5 steps - 1 planner = 4 -> a keeps 3, b clamps to 1.
+    assert result.status is RunLifecycleStatus.COMPLETED
+    assert worker_calls[:2] == ["a", "b"]
+    assert result.state.steps_used <= 5
 
 
 def test_no_progress_with_repeated_ok_tool_observations(tmp_path: Path):

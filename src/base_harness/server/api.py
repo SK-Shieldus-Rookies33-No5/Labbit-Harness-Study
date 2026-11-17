@@ -290,6 +290,119 @@ def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     payload = _sanitize_json(result, strip_paths=True)
     assert isinstance(payload, dict)
     payload["completed"] = result.completed
+    payload["objective_outcome"] = result.objective_outcome.value
+    payload["exit_code"] = result.exit_code
+    payload["final_synthesis"] = result.final_synthesis
+    payload["synthesis_status"] = result.synthesis_status.value
+    payload["incomplete_work"] = _sanitize_json(result.incomplete_work, strip_paths=True)
+    return payload
+
+
+_MAX_REPORT_VULNS = 200
+_MAX_BINDING_VULNS = 50
+_MAX_BINDING_ITEMS = 20
+_MAX_BINDING_STR = 2000
+_BINDING_ITEM_KEYS = frozenset({"transaction_id", "field", "quote", "note"})
+
+
+def _bad_request(message: str) -> _HttpApiError:
+    return _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", message)
+
+
+def _parse_report_vulnerability_ids(raw: Any) -> tuple[str, ...]:
+    if (
+        not isinstance(raw, list)
+        or not 1 <= len(raw) <= _MAX_REPORT_VULNS
+        or any(not isinstance(x, str) or not x.strip() or len(x) > 256 for x in raw)
+    ):
+        raise _bad_request(
+            f"vulnerability_ids must be 1..{_MAX_REPORT_VULNS} nonblank strings"
+        )
+    ids = tuple(x.strip() for x in raw)
+    if len(set(ids)) != len(ids):
+        raise _bad_request("vulnerability_ids must be unique")
+    return ids
+
+
+def _parse_report_bindings(raw: Any) -> dict[str, list[dict[str, str]]]:
+    if not isinstance(raw, dict) or len(raw) > _MAX_BINDING_VULNS:
+        raise _bad_request(f"bindings must be an object with at most {_MAX_BINDING_VULNS} keys")
+    out: dict[str, list[dict[str, str]]] = {}
+    for vuln_id, items in raw.items():
+        if not isinstance(vuln_id, str) or not vuln_id.strip() or len(vuln_id) > 256:
+            raise _bad_request("bindings keys must be nonblank vulnerability ids")
+        if not isinstance(items, list) or len(items) > _MAX_BINDING_ITEMS:
+            raise _bad_request(f"bindings values must be lists of at most {_MAX_BINDING_ITEMS}")
+        parsed: list[dict[str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise _bad_request("binding items must be objects")
+            _check_keys(item, _BINDING_ITEM_KEYS, "binding")
+            tx = item.get("transaction_id")
+            if not isinstance(tx, str) or not tx.strip():
+                raise _bad_request("binding transaction_id must be a nonblank string")
+            clean: dict[str, str] = {"transaction_id": tx.strip()}
+            for key in ("field", "quote", "note"):
+                if key not in item:
+                    continue
+                value = item[key]
+                if not isinstance(value, str) or len(value) > _MAX_BINDING_STR:
+                    raise _bad_request(f"binding {key} must be str <= {_MAX_BINDING_STR} chars")
+                if key == "field" and value and not value.startswith("/"):
+                    raise _bad_request('binding field must be "" or a JSON pointer starting "/"')
+                clean[key] = value
+            if len(tx) > _MAX_BINDING_STR:
+                raise _bad_request("binding transaction_id too long")
+            parsed.append(clean)
+        out[vuln_id.strip()] = parsed
+    return out
+
+
+def _serialize_revision(revision: Any) -> dict[str, Any]:
+    """Sanitized, path-free summary of one ReportRevisionResult."""
+    history = getattr(revision, "history", None)
+    number = getattr(revision, "revision", 0)
+    created_at = ""
+    note = ""
+    for meta in tuple(getattr(history, "revisions", ()) or ()):
+        if getattr(meta, "revision", None) == number:
+            created_at = str(getattr(meta, "created_at", ""))
+            note = str(getattr(meta, "note", "") or "")
+    payload = _sanitize_json(
+        {
+            "revision": number,
+            "created_at": created_at,
+            "note": note,
+            "added_snapshot_ids": [
+                getattr(s, "snapshot_id", s) for s in getattr(revision, "added_snapshots", ())
+            ],
+            "vulnerability_outcomes": list(getattr(revision, "vulnerability_outcomes", ())),
+            "binding_outcomes": list(getattr(revision, "binding_outcomes", ())),
+            "issues": list(getattr(revision, "issues", ())),
+        },
+        strip_paths=True,
+    )
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _serialize_revision_metadata(meta: Any) -> dict[str, Any]:
+    payload = _sanitize_json(
+        {
+            "revision": getattr(meta, "revision", 0),
+            "run_id": getattr(meta, "run_id", ""),
+            "created_at": getattr(meta, "created_at", ""),
+            "note": getattr(meta, "note", ""),
+            "vulnerabilities_count": getattr(meta, "vulnerabilities_count", 0),
+            "evidence_snapshots_count": getattr(meta, "evidence_snapshots_count", 0),
+            "added_snapshot_ids": list(getattr(meta, "added_snapshot_ids", ())),
+            "binding_outcomes": list(getattr(meta, "binding_outcomes", ())),
+            "revalidation_statuses": dict(getattr(meta, "revalidation_statuses", {})),
+            "vulnerability_outcomes": list(getattr(meta, "vulnerability_outcomes", ())),
+        },
+        strip_paths=True,
+    )
+    assert isinstance(payload, dict)
     return payload
 
 
@@ -714,6 +827,10 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     ),
                     ("traffic",): ("GET", lambda: self._handle_search_traffic(run_id, query)),
                     ("report",): ("POST", lambda: self._handle_update_report(run_id, query)),
+                    ("report", "revisions"): (
+                        "GET",
+                        lambda: self._handle_report_revisions(run_id, query),
+                    ),
                     ("revalidate",): ("POST", lambda: self._handle_revalidate_run(run_id, query)),
                     ("export",): ("GET", lambda: self._handle_export_query(run_id, query)),
                     ("exports",): ("POST", lambda: self._handle_export_post(run_id, query)),
@@ -926,10 +1043,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 "text_query",
                 "limit",
                 "offset",
+                "vulnerability_id",
             },
         )
         filters: dict[str, Any] = {}
-        for key in ("intent_id", "worker_run_id", "transaction_id", "target", "text_query"):
+        if "vulnerability_id" in query and any(
+            k in query for k in ("intent_id", "worker_run_id", "target")
+        ):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_query_param",
+                "vulnerability_id cannot be combined with intent_id, worker_run_id, or target",
+            )
+        for key in (
+            "intent_id", "worker_run_id", "transaction_id", "target", "text_query",
+            "vulnerability_id",
+        ):
             val = self._query_one(query, key)
             if val is not None:
                 if not val.strip():
@@ -970,9 +1099,25 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         self._require_query(query)
         payload = self._read_optional_json_object()
         _check_keys(
-            payload, {"auto_discover", "note", "strict", "include_persisted_revalidation"}, "report"
+            payload,
+            {
+                "auto_discover", "note", "strict", "include_persisted_revalidation",
+                "vulnerability_ids", "max_auto_candidates", "bindings",
+            },
+            "report",
         )
         options: dict[str, Any] = {}
+        if "vulnerability_ids" in payload:
+            options["vulnerability_ids"] = _parse_report_vulnerability_ids(
+                payload["vulnerability_ids"]
+            )
+        if "max_auto_candidates" in payload:
+            mac = payload["max_auto_candidates"]
+            if type(mac) is not int or not 1 <= mac <= 50:
+                raise _bad_request("max_auto_candidates must be an int in 1..50")
+            options["max_auto_candidates"] = mac
+        if "bindings" in payload:
+            options["bindings_by_vulnerability"] = _parse_report_bindings(payload["bindings"])
         for key in ("auto_discover", "strict", "include_persisted_revalidation"):
             if key in payload:
                 if type(payload[key]) is not bool:
@@ -987,38 +1132,67 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 )
             options["note"] = payload["note"]
         self._require_not_shutting_down()
-        updated = self.server.manager.update_report(run_id, **options)
-        self._send_json(HTTPStatus.OK, _serialize_result(updated))
+        self._send_json(
+            HTTPStatus.OK, self._run_operation("update_report", run_id, options)
+        )
+
+    def _run_operation(
+        self, name: str, run_id: str, options: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Run a post-run operation; the revision comes only from that same call."""
+        manager = self.server.manager
+        operation = getattr(manager, f"{name}_operation", None)
+        if callable(operation):
+            outcome = operation(run_id, **options)
+            result, revision = outcome.result, outcome.revision
+        else:
+            result, revision = getattr(manager, name)(run_id, **options), None
+        body = _serialize_result(result)
+        if revision is not None:
+            body["report_revision"] = _serialize_revision(revision)
+            body["report_revision_available"] = True
+        else:
+            body["report_revision_available"] = False
+        return body
+
+    def _handle_report_revisions(self, run_id: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        getter = getattr(self.server.manager, "get_report_history", None)
+        if not callable(getter):
+            raise NotImplementedError("report history is not supported by this manager")
+        history = getter(run_id)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "run_id": run_id,
+                "revisions": [
+                    _serialize_revision_metadata(m)
+                    for m in tuple(getattr(history, "revisions", ()) or ())
+                ],
+            },
+        )
 
     def _handle_revalidate_run(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
         payload = self._read_optional_json_object()
         _check_keys(
             payload,
-            {"note", "auto_discover", "strict", "required_headers", "timeout_s"},
+            {"note", "strict", "required_headers"},
             "revalidate",
         )
         options: dict[str, Any] = {}
-        for key in ("auto_discover", "strict"):
-            if key in payload:
-                if type(payload[key]) is not bool:
-                    raise _HttpApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_request", f"{key} must be bool"
-                    )
-                options[key] = payload[key]
+        if "strict" in payload:
+            if type(payload["strict"]) is not bool:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_request", "strict must be bool"
+                )
+            options["strict"] = payload["strict"]
         if "note" in payload:
             if not isinstance(payload["note"], str) or len(payload["note"]) > 1000:
                 raise _HttpApiError(
                     HTTPStatus.BAD_REQUEST, "invalid_request", "note must be str <= 1000 chars"
                 )
             options["note"] = payload["note"]
-        if "timeout_s" in payload:
-            t = payload["timeout_s"]
-            if isinstance(t, bool) or not isinstance(t, (int, float)) or not (0 < t <= 60.0):
-                raise _HttpApiError(
-                    HTTPStatus.BAD_REQUEST, "invalid_request", "timeout_s must be in (0, 60]"
-                )
-            options["timeout_s"] = float(t)
         if "required_headers" in payload:
             hdrs = _parse_str_list(payload["required_headers"], "required_headers")
             if len(hdrs) > 32 or any(not _HEADER_NAME_RE.match(h) for h in hdrs):
@@ -1027,8 +1201,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 )
             options["required_headers"] = tuple(h.lower() for h in hdrs)
         self._require_not_shutting_down()
-        updated = self.server.manager.revalidate_run(run_id, **options)
-        self._send_json(HTTPStatus.OK, _serialize_result(updated))
+        self._send_json(
+            HTTPStatus.OK, self._run_operation("revalidate_run", run_id, options)
+        )
 
     def _handle_get_events(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query, {"after_seq", "limit", "intent_id", "stream"})
@@ -1172,6 +1347,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                                 "run_id": run_id,
                                 "status": snap.status.value,
                                 "stop_reason": snap.stop_reason.value if snap.stop_reason else None,
+                                "objective_outcome": (
+                                    snap.objective_outcome.value if snap.objective_outcome else None
+                                ),
                                 "last_seq": cursor,
                                 "reason": "terminal",
                             },
@@ -1388,6 +1566,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         msg, low = str(exc), str(exc).lower()
         if "unknown run_id" in low:
             self._send_error_json(HTTPStatus.NOT_FOUND, "run_not_found", msg)
+        elif "unknown vulnerability_id" in low:
+            self._send_error_json(HTTPStatus.NOT_FOUND, "vulnerability_not_found", msg)
         elif "already exists" in low:
             self._send_error_json(HTTPStatus.CONFLICT, "run_already_exists", msg)
         elif "has not finished" in low:

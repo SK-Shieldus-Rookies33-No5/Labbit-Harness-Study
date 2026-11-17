@@ -998,18 +998,19 @@ def test_traffic_report_and_revalidation_endpoints(tmp_path: Path):
             assert client.post("/runs/done_run/revalidate").status_code == 200
             rev_resp = client.post(
                 "/runs/done_run/revalidate",
-                json={"required_headers": ["Content-Security-Policy"], "timeout_s": 5.0},
+                json={"required_headers": ["Content-Security-Policy"], "note": "n", "strict": True},
             )
             assert rev_resp.status_code == 200
             assert rev_resp.json()["vulnerabilities"][0]["revalidation_status"] == "confirmed"
             assert seen_reval_opts[-1] == {
                 "required_headers": ("content-security-policy",),
-                "timeout_s": 5.0,
+                "note": "n",
+                "strict": True,
             }
-            assert (
-                client.post("/runs/done_run/revalidate", json={"timeout_s": True}).status_code
-                == 400
-            )
+            for rejected in ({"timeout_s": 5.0}, {"auto_discover": True}, {"strict": "yes"}):
+                assert (
+                    client.post("/runs/done_run/revalidate", json=rejected).status_code == 400
+                )
             assert (
                 client.post(
                     "/runs/done_run/revalidate", json={"url": "http://evil.invalid"}

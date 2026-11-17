@@ -125,6 +125,35 @@ was made. The remaining post-baseline files for the coordinator's subsequent fea
 `docs/backend-example.md`, and reviewer updates to `docs/backend-implementation-review.md`,
 `docs/iterative-engine-report.md`, and `docs/planner.md`. Unrelated working-tree edits remain excluded.
 
+## Reporter workflow feature review (branch `chanhyeong/reporter-workflow`, base `2e0dcbd`)
+
+Verification status: **offline-only**. Evidence is deterministic local fixtures and unit/acceptance tests; no live model, provider or network call was made, and nothing contacted any scan target. This does not change the dated distinction above: the historical live 3-round traversal succeeded, and the credential-masking fix is only offline-verified. Full-suite counts are the coordinator's final run, not recorded here.
+
+Gaps closed:
+1. No per-vulnerability outcome: a vulnerability with nothing found produced no record. Each vulnerability now gets a `VulnerabilityEvidenceOutcome` (`bound`, `already_bound`, `no_evidence`, `rejected`, `skipped`) with search filters, discovered/accepted/rejected counts, truncation and reason codes, persisted in revision JSON/Markdown and `report.history.json` (old histories still load).
+2. Auto-discovery was unbounded and its truncation invisible: now `max_auto_candidates` (1..50, default 5) with `search_truncated`. Snapshot ids cannot collide.
+3. Manager/HTTP dropped the revision result: callbacks may return a revision object; the manager records the latest revision, `get_report_revision`/`get_report_history` expose it, and `report_updated`/`revalidation_completed` events carry a redacted capped summary.
+4. HTTP could not submit explicit bindings or target a subset: `POST /runs/{id}/report` accepts `bindings`, `vulnerability_ids`, `max_auto_candidates`; responses include `report_revision`; `GET /runs/{id}/report/revisions` lists history.
+5. No per-vulnerability traffic search: `search_traffic(..., vulnerability_id=...)` and `GET /runs/{id}/traffic?vulnerability_id=`.
+6. `Harness.search_traffic` applied `text_query` after pagination: now applied before pagination over a bounded scan.
+7. The stale integration-recommendation section of [reporter.md](reporter.md) was replaced with the implemented "Integrated API".
+
+Tests: `tests/test_reporter.py` (multi-vulnerability scoped search, no-hit, all-rejected, skipped/unknown ids, truncation, repeated invocation, Mapping bindings, history round-trip/back-compat, id collision), `tests/test_manager_operations.py`, `tests/test_server.py`, and `tests/test_reporter_workflow.py` (real `Harness.create_manager` + `LocalRunServer`: invalid quote and cross-run transaction rejected, no-evidence, repeated POST, events and responses free of secrets).
+
+Limitations: auto-discovered snapshots without a `quote` are observation evidence only and never change verdicts; no replay of stored traffic; locking is in-process (one owner per run directory); revision writes are per-file atomic, not a multi-file transaction; revalidation remains limited to safe fresh GET security-header checks.
+
+### Follow-on changes on the same branch: planner defects (PLAN-001..003) and cross-worker reads
+
+Registered and resolved in [iterative-engine-report.md](iterative-engine-report.md) (Known integration defects, sections 6-7); offline deterministic scripted-provider verification only, **not** re-verified against live Spark/Basalt providers.
+
+- **Budget fit (PLAN-001):** planner sees remaining budget net of its own maximum cost; over-budget decisions are fitted (boundary clamp, later intents dropped as `incomplete_work`, zero-tool intents valid, `CONTINUE` with zero intents still `planner_error`); `planner_decision_adjusted` event.
+- **Cross-worker reads (PLAN-002):** `http_extract` `source_worker_run_id`, `http_compare` `baseline_source_worker_run_id`/`test_source_worker_run_id`; read-only, scope-checked, cached `reference` results; `source='reference'` entries re-verified by the reporter (`REFERENCE_PROVENANCE_INVALID`); cross-run isolation preserved.
+- **Objective outcome (PLAN-003):** `objective_outcome` (`achieved`/`incomplete`/`failed`/`cancelled`), `exit_code` (0/2/1/130), `incomplete_work`, one bounded tool-free `finalize` synthesis (`synthesis_status`, `final_synthesis`), exposed in snapshots (outcome), results, SSE `stream_end`, exports and revision reports. `examples/run_iterative.py` now returns the objective exit code (two small hunks to merge later with the parent's unrelated edits to that file).
+- **Reporter/HTTP corrections:** `POST /runs/{id}/revalidate` accepts only `note`, `strict`, `required_headers` (`auto_discover`/`timeout_s` → `400`); report responses carry exactly the `report_revision` produced by their own call (via `RunManager.update_report_operation`/`revalidate_run_operation`, returning `RunOperationResult(result, revision)`; `report_revision_available` is false only when no revision was produced); history includes baseline revision `0` when pre-existing reports are archived; `Harness.update_report`/`revalidate_run` now return `ReportRevisionResult`.
+- **Added tests:** `tests/test_planner_defects.py`, `tests/test_cross_worker_traffic.py`, `tests/test_reporter_workflow.py`, plus updates to `tests/test_engine.py`, `tests/test_exports.py`, `tests/test_manager_operations.py`, `tests/test_server.py`, `tests/test_reporter.py`.
+- **Limitations:** locking is in-process; auto-discovered snapshots without a quote are observation-only and never change verdicts; no replay; the lifecycle `completed` does not imply an achieved objective.
+- **Verification evidence:** whole suite, ruff and `git diff --check` pass offline on the uncommitted branch (exact counts in the final reviewer report); concurrent identical-state report/revalidate correlation is covered by `test_concurrent_report_posts_each_carry_their_own_revision` and `test_concurrent_revalidate_posts_each_carry_their_own_revision`, which were shown to fail against the former equality-based lookup. One unresolved observation: during PLAN-002 work a worker saw `tests/test_backend_e2e.py` fail once while other uncommitted engine changes were in progress, then pass on rerun. No failure output or traceback was captured and that worker's terminal has since been released, so no diagnostic evidence exists; it was not reproduced in later whole-suite runs and is recorded here as an unexplained, possibly flaky result rather than a confirmed pass or bug. All fixes are verified offline only (scripted providers, loopback fixtures); none were re-run against live Spark/Basalt providers.
+
 ## Public usage
 
 ```sh
@@ -147,7 +176,7 @@ artifact = manager.export_run(snapshot.run_id, ExportFormat.EVIDENCE_ZIP)
 manager.shutdown()
 ```
 
-`LocalRunServer` exposes start/list/snapshot/cancel/results/artifacts, traffic search, report update,
+`LocalRunServer` exposes start/list/snapshot/cancel/results/artifacts, traffic search (including per-vulnerability), report update with explicit bindings, report revision history,
 revalidation, paginated events/SSE, and exports. HTTP starts are asynchronous; synchronous starts
 are rejected. [server.md](server.md) documents request schemas and limits. [traffic.md](traffic.md),
 [reporter.md](reporter.md), [adapters.md](adapters.md), and [planner.md](planner.md) document public

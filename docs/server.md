@@ -88,13 +88,13 @@ Lists runs (`?status=queued|running|cancel_requested|completed|cancelled|failed`
 ```
 
 ### `GET /runs/{run_id}`
-Returns `200 OK` with the sanitized `RunSnapshot` (including `"is_terminal": bool`, excluding `out_dir`). Returns `404` for unknown `run_id`.
+Returns `200 OK` with the sanitized `RunSnapshot` (including `"is_terminal": bool` and `objective_outcome`, `null` until terminal; excluding `out_dir`). Returns `404` for unknown `run_id`.
 
 ### `POST /runs/{run_id}/cancel`
 Requests cooperative cancellation. Accepts an empty body or `{"reason": "..."}`. Returns `200 OK` with the updated `RunSnapshot` (preserving any already-terminal status).
 
 ### `GET /runs/{run_id}/result` (alias `GET /runs/{run_id}/results`)
-Returns `200 OK` with masked, host-path-free `EngineRunResult` JSON (`409 Conflict` with `run_not_finished` if still running, `404` if unknown).
+Returns `200 OK` with masked, host-path-free `EngineRunResult` JSON, including `completed`, `objective_outcome` (`achieved`/`incomplete`/`failed`/`cancelled`), `exit_code` (0/2/1/130), `synthesis_status`, `final_synthesis` and `incomplete_work`. Lifecycle `completed` only means the run settled; use `objective_outcome` for success (`409 Conflict` with `run_not_finished` if still running, `404` if unknown).
 
 ### `GET /runs/{run_id}/state`
 Returns `200 OK` with masked `ExplorationState` JSON.
@@ -112,24 +112,29 @@ Paginated cursor query:
 Server-Sent Events (`text/event-stream`) endpoint:
 - **Cursor resume:** Pass `after_seq=<int>`, `cursor=<int>`, or HTTP header `Last-Event-ID: <int>`. Emits only events with `seq > cursor`.
 - **Event frames:** `id: <seq>`, `event: <EngineEvent.event>`, `data: <JSON EngineEvent>`.
-- **Terminal completion:** Drains all events through terminal settlement, emits `event: stream_end` (`{"run_id", "status", "stop_reason", "last_seq", "reason": "terminal"}`), and closes the stream.
+- **Terminal completion:** Drains all events through terminal settlement, emits `event: stream_end` (`{"run_id", "status", "stop_reason", "objective_outcome", "last_seq", "reason": "terminal"}`), and closes the stream.
 - **Bounded duration:** `max_stream_duration_s` is enforced on every iteration, including continuous `has_more=true` event backlogs, terminal backlog drains, and socket write timeouts. When elapsed, emits `event: stream_timeout` (`{"run_id", "next_cursor", "reason": "max_stream_duration_reached"}`) and closes cleanly.
 - **Disconnect cleanup:** Detects client socket close / broken pipe and releases connection and stream semaphores immediately in `finally`.
 
 ### `GET /runs/{run_id}/traffic`
 Searches masked durable traffic strictly scoped to `run_id` via `RunManager.search_traffic(run_id, **filters)`.
-- Allowlisted query params: `intent_id`, `worker_run_id`, `transaction_id`, `target`, `status_code` (`100..599`), `text_query`, `limit` (`1..max_events_limit`), `offset` (`>= 0`). Unknown query params (including `run_id` or `path`) return `400 Bad Request`.
+- Allowlisted query params: `intent_id`, `worker_run_id`, `transaction_id`, `target`, `status_code` (`100..599`), `text_query`, `limit` (`1..max_events_limit`), `offset` (`>= 0`), `vulnerability_id`. Unknown query params (including `run_id` or `path`) return `400 Bad Request`.
+- `vulnerability_id` derives the intent/worker/target scope from that vulnerability record; it cannot be combined with `intent_id`, `worker_run_id` or `target` (`400 invalid_query_param`), and an unknown id returns `404 vulnerability_not_found`.
+- `text_query` is applied before `limit`/`offset` pagination.
 - Returns `200 OK` with `{"run_id": "...", "entries": [...], "total": N}` (`404` if unknown `run_id`, `501` if traffic search is not configured, `500` on cross-run entry leak).
 
 ### `POST /runs/{run_id}/report`
 Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
-- Accepts an empty body or JSON object with allowlisted options: `auto_discover` (`bool`), `note` (`str <= 1000`), `strict` (`bool`), `include_persisted_revalidation` (`bool`). Detailed `bindings_by_vulnerability` remains Python-only (`400` if supplied over HTTP).
-- Returns `200 OK` with sanitized `EngineRunResult` (`409` if run has not settled, `404` if unknown, `501` if not configured).
+- Accepts an empty body or JSON object with allowlisted options: `auto_discover` (`bool`), `note` (`str <= 1000`), `strict` (`bool`), `include_persisted_revalidation` (`bool`), `vulnerability_ids` (list of 1..200 unique non-blank strings; unknown ids are a `400`), `max_auto_candidates` (`int` 1..50, not bool), and `bindings` (`{vulnerability_id: [{"transaction_id": "...", "field"?: "/pointer", "quote"?: "...", "note"?: "..."}]}`; at most 50 vulnerabilities and 20 items each, strings `<= 2000` chars, `transaction_id` required and non-blank, `field` empty or starting with `/`, unknown item keys rejected with `400`). The server passes `bindings` to the reporter as `bindings_by_vulnerability`; sending that key directly is rejected with `400`. Rejected bindings (cross-run transaction, quote mismatch, `REFERENCE_PROVENANCE_INVALID`, ...) appear in `binding_outcomes` with reason codes and add no snapshot.
+- Returns `200 OK` with sanitized `EngineRunResult` plus `"report_revision_available"`. `"report_revision"` (`{revision, created_at, added_snapshot_ids, vulnerability_outcomes, binding_outcomes, issues}`, no filesystem paths) also carries `note` and is the exact revision produced by this call (taken from `RunManager.update_report_operation` / `revalidate_run_operation`, which return the result and revision atomically), so concurrent calls never receive each other's revision; `report_revision_available` is `false` only when the manager offers no operation methods or the operation produced no revision. (`409` if run has not settled, `404` if unknown, `501` if not configured.) Per-vulnerability outcome statuses are `bound`, `already_bound`, `no_evidence`, `rejected`, `skipped` (see [reporter.md](reporter.md)).
+
+### `GET /runs/{run_id}/report/revisions`
+Returns `200 OK` with `{"run_id": "...", "revisions": [...]}`: sanitized persisted revision metadata (including baseline revision `0` when pre-existing reports were archived) (revision, note, counts, added snapshot ids, binding and vulnerability outcomes, revalidation statuses) without filesystem paths. `404` if unknown run, `501` if report history is not configured.
 
 ### `POST /runs/{run_id}/revalidate`
 Triggers post-run independent safe HTTP revalidation via `RunManager.revalidate_run(run_id, **options)`.
-- Accepts an empty body or JSON object with allowlisted options: `note` (`str <= 1000`), `auto_discover` (`bool`), `strict` (`bool`), `required_headers` (list of up to 32 header names), `timeout_s` (`0 < timeout_s <= 60.0`).
-- Returns `200 OK` with sanitized `EngineRunResult` (`409` if run has not settled, `404` if unknown, `501` if not configured).
+- Accepts an empty body or JSON object with allowlisted options only: `note` (`str <= 1000`), `strict` (`bool`), `required_headers` (list of up to 32 header names). `auto_discover` and `timeout_s` are no longer accepted and return `400`.
+- Returns `200 OK` with sanitized `EngineRunResult` plus `report_revision_available` and, when it provably matches, `report_revision` (`409` if run has not settled, `404` if unknown, `501` if not configured).
 
 ### Export Endpoints
 - `GET /runs/{run_id}/exports/{format}` (`csv`, `evidence_zip`, `json`, `markdown`)
@@ -154,17 +159,9 @@ with LocalRunServer(manager, ServerConfig(host="127.0.0.1", port=0), exporter=ex
 
 Key guarantees:
 - **Structured dataclasses:** Returns `ExportArtifact` from `export()` and `ExportOperationResult` (with SHA-256, byte size, counts, and ZIP members) from `export_detailed()`.
+- **Objective outcome in exports:** JSON and Markdown exports include `objective_outcome`, `exit_code`, `synthesis_status`, `final_synthesis` (masked) and `incomplete_work`; each CSV row carries an `objective_outcome` column. Lifecycle `completed` alone does not mean the objective was achieved.
 - **Formula-safe CSV:** `sanitize_csv_cell` neutralizes leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, and leading whitespace followed by `=`, `+`, `-`, `@` with a leading `'`.
 - **Deterministic safe Evidence ZIP:** Fixed `ZipInfo` timestamps (`2026-01-01 00:00:00`), POSIX `0o644` mode, sanitized member filenames (`vulnerabilities.csv`, `vulnerabilities.json`, `vulnerabilities/<idx>_<safe_id>.json`, `evidence/<idx>_<safe_id>.json`, `manifest.json` with per-member SHA-256 digests).
 - **Masked immutable evidence only:** Reads exclusively from `EngineRunResult`, `VulnerabilityRecord`, and `EvidenceSnapshot` (validating `run_id` isolation across every record), never touching raw event or transaction `.jsonl` files.
 - **Atomic writes:** Writes to a temporary file inside the validated non-symlink output directory, flushes + `os.fsync`, and atomically swaps via `os.replace`.
 - **Revision integration seam:** `resolve_export_result` supports `result_resolver` hooks, explicit `revised_result=`, or concurrent reporter revision wrappers exposing `.revised_result` / `.result` without coupling `exporter.py` to `reporter.py`.
-
-## Proposed Shared Integration Notes (Not Edited Here)
-
-1. **`src/base_harness/app.py`:**
-   - Import `DefaultRunExporter` from `base_harness.report.exporter` (exact API: `DefaultRunExporter(formats=None, result_resolver=None)` implementing `RunExporter.supported_formats() -> tuple[ExportFormat, ...]` and `export(result: EngineRunResult, fmt: ExportFormat, out_dir: Any, *, revised_result: EngineRunResult | None = None) -> ExportArtifact`, plus `export_detailed(...) -> ExportOperationResult`).
-   - Default `exporter: RunExporter | None = None` in `Harness.create_manager(...)` to `DefaultRunExporter()` when omitted so `manager.export_run(..., ExportFormat.CSV | ExportFormat.EVIDENCE_ZIP)` works out of the box alongside wired `update_report`, `revalidate`, `search_traffic`, and `on_run_cleanup`.
-   - Optionally import `LocalRunServer`, `ServerConfig` from `base_harness.server` and expose `Harness.create_server(manager=None, *, config: ServerConfig | None = None, exporter: RunExporter | None = None) -> LocalRunServer`.
-2. **`src/base_harness/report/__init__.py`:**
-   - Optionally re-export `DefaultRunExporter` and `ExportOperationResult` in `__all__`.

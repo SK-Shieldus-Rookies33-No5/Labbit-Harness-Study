@@ -208,3 +208,7 @@ In [`tests/test_architecture.py`](../tests/test_architecture.py) (owned by the i
 SHARED = {"types", "protocols", "errors", "config", "redaction"}
 MODULES = ["model", "tools", "policy", "audit", "report", "loop", "safety", "planner", "engine", "traffic"]
 ```
+
+## Cross-worker reads of persisted traffic
+
+`TransactionStore.resolve_reference` lets `http_extract` / `http_compare` read a transaction captured by an earlier worker of the **same run** from the durable store (selectors `source_worker_run_id`, `baseline_source_worker_run_id`, `test_source_worker_run_id`). The result is a read-only, masked, scope-checked reference (no request is sent); other runs' ids stay unknown. Persisted references are stored with `source='reference'` and are re-verified by the Reporter (`REFERENCE_PROVENANCE_INVALID`); see [reporter.md](reporter.md).

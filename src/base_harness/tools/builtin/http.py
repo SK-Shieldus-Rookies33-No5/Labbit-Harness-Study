@@ -18,8 +18,9 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 
 from base_harness.config import ToolLimits
-from base_harness.redaction import mask_header_value
+from base_harness.redaction import mask_header_value, mask_text
 from base_harness.tools.transactions import (
+    REFERENCE_KEY,
     SCHEMA_VERSION,
     TIMING_DEFINITION,
     PointerError,
@@ -38,7 +39,20 @@ MAX_MATCHES = 20
 MAX_DIFFS = 50
 
 _HEADERS_SCHEMA = {"type": "object", "additionalProperties": {"type": "string"}}
-_ID_SCHEMA = {"type": "string", "description": "transaction_id of an earlier HTTP call"}
+_ID_SCHEMA = {
+    "type": "string",
+    "description": (
+        "transaction_id of an HTTP call of this worker or of an earlier worker/round of the "
+        "same run (read-only reference; no request is sent)"
+    ),
+}
+_SOURCE_SCHEMA = {
+    "type": "string",
+    "description": (
+        "worker_run_id that captured the transaction; needed only when the same "
+        "transaction_id was captured by several earlier workers (the error lists them)"
+    ),
+}
 _INTERNAL_HEADER_NAMES = frozenset(
     {
         "x-harness-run-id",
@@ -161,7 +175,10 @@ def _send_tool(
 
 def _duplicate_transaction(store: TransactionStore, context: ToolContext) -> ToolOutput | None:
     """동일 실행의 call_id 재사용으로 원본이 덮어써지는 것을 전송 전에 막는다."""
-    if store.get(context.run_id, context.call_id) is None:
+    if (
+        store.get(context.run_id, context.call_id) is None
+        and store.get_reference(context.run_id, context.call_id) is None
+    ):
         return None
     return ToolOutput(
         f"duplicate transaction_id in this run: {context.call_id}; use a unique tool call id",
@@ -331,25 +348,37 @@ def _header_lines(response: Record) -> list[str]:
 
 def _extract_tool(store: TransactionStore) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        response, error = _stored_response(store, context.run_id, arguments["transaction_id"])
-        if response is None:
+        record, error = _stored_record(
+            store,
+            context.run_id,
+            arguments["transaction_id"],
+            arguments.get("source_worker_run_id"),
+        )
+        if record is None:
             return ToolOutput(error, is_error=True)
+        label = _reference_label(record)
         try:
-            return ToolOutput(_extract(response, arguments))
+            text = _extract(record["response"], arguments)
         except (PointerError, ValueError, re.error) as exc:
-            return ToolOutput(f"extract failed: {exc}", is_error=True)
+            return ToolOutput(f"{label}extract failed: {exc}", is_error=True)
+        return ToolOutput(f"{label}{text}")
 
     return ToolSpec(
         name="http_extract",
         description=(
             "Read part of a stored HTTP response without sending a request. part: status | "
             "headers | header (needs name) | body (offset, length) | json (needs pointer, an "
-            "RFC 6901 JSON Pointer into the JSON body) | regex (needs pattern)."
+            "RFC 6901 JSON Pointer into the JSON body) | regex (needs pattern). The "
+            "transaction_id may be one of this worker's calls or a transaction captured by an "
+            "earlier worker/round of this run: it is then returned as a labeled read-only "
+            "reference (no request is sent; use source_worker_run_id only if the id is "
+            "ambiguous). Use this instead of refetching earlier responses."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "transaction_id": _ID_SCHEMA,
+                "source_worker_run_id": _SOURCE_SCHEMA,
                 "part": {
                     "type": "string",
                     "enum": ["status", "headers", "header", "body", "json", "regex"],
@@ -372,16 +401,38 @@ def _extract_tool(store: TransactionStore) -> ToolSpec:
     )
 
 
-def _stored_response(
-    store: TransactionStore, run_id: str, transaction_id: str
+def _stored_record(
+    store: TransactionStore,
+    run_id: str,
+    transaction_id: str,
+    source_worker_run_id: str | None = None,
 ) -> tuple[Record | None, str]:
+    """워커 로컬 → (미스 시) 같은 실행의 이전 워커 참조 순으로 응답이 있는 레코드를 찾는다.
+
+    선택자(`source_worker_run_id`)가 있으면 로컬을 건너뛰지 않되, 로컬 hit는 로컬이 우선한다.
+    """
     record = store.get(run_id, transaction_id)
     if record is None:
-        known = ", ".join(store.ids(run_id)) or "none"
-        return None, f"unknown transaction_id {transaction_id!r}; stored: {known}"
+        record, error = store.resolve_reference(run_id, transaction_id, source_worker_run_id)
+        if record is None:
+            local = ", ".join(store.ids(run_id)) or "none"
+            return None, f"{error}; stored: {local}"
     if record["response"] is None:
         return None, f"transaction {transaction_id} has no response: {record['execution']['error']}"
-    return record["response"], ""
+    return record, ""
+
+
+def _reference_label(record: Record) -> str:
+    """참조 레코드이면 신규 요청이 아님을 밝히는 머리말(아니면 빈 문자열)."""
+    ref = record.get(REFERENCE_KEY)
+    if not isinstance(ref, dict):
+        return ""
+    return (
+        "[read-only reference to an earlier capture; NO HTTP request was sent: "
+        f"source_worker_run_id={mask_text(str(ref['source_worker_run_id']))} "
+        f"intent_id={mask_text(str(ref['source_intent_id']))} "
+        f"transaction_id={mask_text(str(ref['source_transaction_id']))}]\n"
+    )
 
 
 def _extract(response: Record, arguments: dict[str, Any]) -> str:
@@ -429,27 +480,46 @@ def _required(arguments: dict[str, Any], key: str) -> str:
 
 def _compare_tool(store: TransactionStore) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        baseline, error = _stored_response(store, context.run_id, arguments["baseline_id"])
-        if baseline is None:
+        baseline_rec, error = _stored_record(
+            store,
+            context.run_id,
+            arguments["baseline_id"],
+            arguments.get("baseline_source_worker_run_id"),
+        )
+        if baseline_rec is None:
             return ToolOutput(error, is_error=True)
-        test, error = _stored_response(store, context.run_id, arguments["test_id"])
-        if test is None:
+        test_rec, error = _stored_record(
+            store,
+            context.run_id,
+            arguments["test_id"],
+            arguments.get("test_source_worker_run_id"),
+        )
+        if test_rec is None:
             return ToolOutput(error, is_error=True)
-        timing = [
-            store.get(context.run_id, arguments[key])["timing"]["duration_ms"]
-            for key in ("baseline_id", "test_id")
-        ]
-        return ToolOutput(_compare(baseline, test, timing))
+        baseline, test = baseline_rec["response"], test_rec["response"]
+        timing = [baseline_rec["timing"]["duration_ms"], test_rec["timing"]["duration_ms"]]
+        labels = [
+            f"baseline: {label}" for label in (_reference_label(baseline_rec),) if label
+        ] + [f"test: {label}" for label in (_reference_label(test_rec),) if label]
+        prefix = "".join(labels)
+        return ToolOutput(prefix + _compare(baseline, test, timing))
 
     return ToolSpec(
         name="http_compare",
         description=(
             "Compare two stored HTTP responses (baseline vs test): status, headers, body size "
-            "and content. A difference is an observation, not proof of a vulnerability."
+            "and content. A difference is an observation, not proof of a vulnerability. "
+            "Either id may be an earlier worker's transaction of this run (labeled read-only "
+            "reference; no request is sent)."
         ),
         parameters={
             "type": "object",
-            "properties": {"baseline_id": _ID_SCHEMA, "test_id": _ID_SCHEMA},
+            "properties": {
+                "baseline_id": _ID_SCHEMA,
+                "test_id": _ID_SCHEMA,
+                "baseline_source_worker_run_id": _SOURCE_SCHEMA,
+                "test_source_worker_run_id": _SOURCE_SCHEMA,
+            },
             "required": ["baseline_id", "test_id"],
             "additionalProperties": False,
         },

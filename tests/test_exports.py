@@ -302,6 +302,8 @@ def test_evidence_zip_deterministic_structure_redaction_and_safe_member_names(tm
         assert manifest_doc["run_id"] == "run-exp-1"
         assert manifest_doc["vulnerability_count"] == 1
         assert manifest_doc["snapshot_count"] == 1
+        assert manifest_doc["objective_outcome"] == manifest_1.objective_outcome
+        assert manifest_1.objective_outcome == malicious_res.objective_outcome.value
         assert "obj-secret" not in manifest_doc["objective"]
         for member_meta in manifest_doc["members"]:
             member_bytes = zf.read(member_meta["arcname"])

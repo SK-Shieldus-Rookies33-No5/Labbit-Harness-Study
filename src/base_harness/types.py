@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, fields, is_dataclass, replace
 from dataclasses import field as dc_field
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -561,6 +561,7 @@ class IntentExecutionSummary:
     discovered_assets: tuple[str, ...] = ()
     error: str = ""
     progressed: bool = False
+    tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,6 +609,101 @@ class ActivityRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class IncompleteWork:
+    """Work the run could not finish: tool-error-only intents, budget-dropped or cancelled intents.
+
+    `reason` is one of: tool_errors, budget, cancelled, worker_error, worker_stopped, skipped.
+    """
+
+    intent_id: str
+    round_index: int
+    reason: str
+    detail: str = ""
+    tool_error_count: int = 0
+
+
+class SynthesisStatus(StrEnum):
+    """Outcome of the single bounded final-synthesis planner call."""
+
+    NOT_ATTEMPTED = "not_attempted"  # run ended for a reason that does not trigger synthesis
+    COMPLETED = "completed"
+    UNAVAILABLE = "unavailable"  # no budget left or planner has no finalize capability
+    FAILED = "failed"  # the (metered) call was made but failed or returned unusable text
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerFinalization:
+    """Result of a planner finalize call: free text only, never intents/tools/findings."""
+
+    text: str
+    planner_steps: int = 1
+    planner_tool_calls: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class IntentBudgetClamp:
+    """One intent whose per-intent budgets were clamped to the remaining aggregate budget."""
+
+    intent_id: str
+    original_max_steps: int
+    original_max_tool_calls: int
+    max_steps: int
+    max_tool_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetFit:
+    """Result of fit_intents_to_budget: effective intents plus what was dropped/clamped."""
+
+    kept: tuple[IntentTask, ...]
+    dropped: tuple[IntentTask, ...]
+    clamped: tuple[IntentBudgetClamp, ...]
+
+    @property
+    def adjusted(self) -> bool:
+        return bool(self.dropped or self.clamped)
+
+
+def fit_intents_to_budget(
+    intents: Sequence[IntentTask],
+    *,
+    remaining_intents: int,
+    remaining_steps: int,
+    remaining_tool_calls: int,
+) -> BudgetFit:
+    """Shared pure fitting of ordered intents into remaining aggregate budgets.
+
+    Intents are kept in order while they fit. The first intent that only partly fits has its
+    per-intent budgets clamped (never raised) to what remains: steps to >=1, tool calls to >=0.
+    Zero-tool intents (max_tool_calls == 0) are valid and never need a tool call. An intent that
+    wants tools (max_tool_calls > 0) cannot be clamped to zero tools, so it is dropped when no
+    tool budget remains; it and every later intent are dropped (order is never reshuffled).
+    Per-intent schema caps (upper bounds) are preserved because values only shrink.
+    """
+    rem_i, rem_s, rem_t = max(0, remaining_intents), max(0, remaining_steps), max(
+        0, remaining_tool_calls
+    )
+    kept: list[IntentTask] = []
+    clamps: list[IntentBudgetClamp] = []
+    items = tuple(intents)
+    for index, item in enumerate(items):
+        if rem_i < 1 or rem_s < 1 or (item.max_tool_calls > 0 and rem_t < 1):
+            return BudgetFit(tuple(kept), items[index:], tuple(clamps))
+        steps = min(item.max_steps, rem_s)
+        tools = min(item.max_tool_calls, rem_t)
+        if steps != item.max_steps or tools != item.max_tool_calls:
+            clamps.append(
+                IntentBudgetClamp(item.id, item.max_steps, item.max_tool_calls, steps, tools)
+            )
+            item = replace(item, max_steps=steps, max_tool_calls=tools)
+        kept.append(item)
+        rem_i -= 1
+        rem_s -= steps
+        rem_t -= tools
+    return BudgetFit(tuple(kept), (), tuple(clamps))
+
+
+@dataclass(frozen=True, slots=True)
 class ExplorationState:
     """반복 탐색 누적 상태: 그래프·자산·활동·결정·워커 요약."""
 
@@ -626,6 +722,9 @@ class ExplorationState:
     edges: tuple[ExplorationEdge, ...] = ()
     activity: tuple[ActivityRecord, ...] = ()
     findings: tuple[Finding, ...] = ()
+    incomplete_work: tuple[IncompleteWork, ...] = ()
+    final_synthesis: str = ""
+    synthesis_status: SynthesisStatus = SynthesisStatus.NOT_ATTEMPTED
 
 
 @dataclass(frozen=True, slots=True)
@@ -702,6 +801,10 @@ class ExportArtifact:
 
 
 class RunLifecycleStatus(StrEnum):
+    """Engine/manager lifecycle. COMPLETED means only "the engine settled normally" (it may be
+    a budget/no-progress stop); it does NOT say the objective was achieved - see ObjectiveOutcome.
+    """
+
     QUEUED = "queued"
     RUNNING = "running"
     CANCEL_REQUESTED = "cancel_requested"
@@ -712,6 +815,20 @@ class RunLifecycleStatus(StrEnum):
     @property
     def is_terminal(self) -> bool:
         return self in {self.COMPLETED, self.CANCELLED, self.FAILED}
+
+
+class ObjectiveOutcome(StrEnum):
+    """Whether the objective was met, independent of the lifecycle status.
+
+    achieved: planner declared COMPLETE. incomplete: engine settled normally but stopped for
+    no_progress / max_rounds / a budget limit. failed: planner error/abort or worker failure.
+    cancelled: cooperative cancellation.
+    """
+
+    ACHIEVED = "achieved"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class EngineStopReason(StrEnum):
@@ -725,6 +842,41 @@ class EngineStopReason(StrEnum):
     WORKER_FAILED = "worker_failed"
     PLANNER_ERROR = "planner_error"
     CANCELLED = "cancelled"
+
+
+def derive_objective_outcome(
+    status: RunLifecycleStatus, stop_reason: EngineStopReason | None
+) -> ObjectiveOutcome | None:
+    """The ONE mapping from (lifecycle status, stop reason) to ObjectiveOutcome.
+
+    Returns None while the run is not terminal. A planner COMPLETE stays ACHIEVED even if earlier
+    intents were budget-dropped or errored: the planner's final judgement is not overridden.
+    """
+    if not status.is_terminal or stop_reason is None:
+        return None
+    if status is RunLifecycleStatus.CANCELLED or stop_reason is EngineStopReason.CANCELLED:
+        return ObjectiveOutcome.CANCELLED
+    if status is RunLifecycleStatus.FAILED:
+        return ObjectiveOutcome.FAILED
+    if stop_reason is EngineStopReason.PLANNER_COMPLETED:
+        return ObjectiveOutcome.ACHIEVED
+    if stop_reason in {EngineStopReason.PLANNER_ABORTED, EngineStopReason.PLANNER_ERROR,
+                       EngineStopReason.WORKER_FAILED}:
+        return ObjectiveOutcome.FAILED
+    return ObjectiveOutcome.INCOMPLETE
+
+
+def objective_exit_code(outcome: ObjectiveOutcome | None) -> int:
+    """The ONE process exit-code mapping: achieved 0, failed 1, incomplete 2, cancelled 130
+    (conventional SIGINT code). A missing/non-terminal outcome is treated as failed (1).
+    """
+    codes = {
+        ObjectiveOutcome.ACHIEVED: 0,
+        ObjectiveOutcome.FAILED: 1,
+        ObjectiveOutcome.INCOMPLETE: 2,
+        ObjectiveOutcome.CANCELLED: 130,
+    }
+    return codes.get(outcome, 1) if outcome is not None else 1
 
 
 class EngineEventType(StrEnum):
@@ -741,6 +893,10 @@ class EngineEventType(StrEnum):
     VULNERABILITY_RECORDED = "vulnerability_recorded"
     CANCEL_REQUESTED = "cancel_requested"
     ENGINE_RUN_FINISHED = "engine_run_finished"
+    PLANNER_DECISION_ADJUSTED = "planner_decision_adjusted"
+    FINAL_SYNTHESIS = "final_synthesis"
+    REPORT_UPDATED = "report_updated"
+    REVALIDATION_COMPLETED = "revalidation_completed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -778,6 +934,7 @@ class RunSnapshot:
     objective: ObjectiveSpec
     status: RunLifecycleStatus
     stop_reason: EngineStopReason | None = None
+    objective_outcome: ObjectiveOutcome | None = None  # None until terminal
     round_index: int = 0
     steps_used: int = 0
     tool_calls_used: int = 0
@@ -844,3 +1001,24 @@ class EngineRunResult:
             self.status is RunLifecycleStatus.COMPLETED
             and self.stop_reason is EngineStopReason.PLANNER_COMPLETED
         )
+
+    @property
+    def objective_outcome(self) -> ObjectiveOutcome:
+        outcome = derive_objective_outcome(self.status, self.stop_reason)
+        return outcome if outcome is not None else ObjectiveOutcome.FAILED
+
+    @property
+    def exit_code(self) -> int:
+        return objective_exit_code(self.objective_outcome)
+
+    @property
+    def incomplete_work(self) -> tuple[IncompleteWork, ...]:
+        return self.state.incomplete_work
+
+    @property
+    def final_synthesis(self) -> str:
+        return self.state.final_synthesis
+
+    @property
+    def synthesis_status(self) -> SynthesisStatus:
+        return self.state.synthesis_status
