@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 
 from base_harness.config import ToolLimits
+from base_harness.protocols import HttpProxy
 from base_harness.redaction import mask_header_value, mask_text
 from base_harness.tools.transactions import (
     REFERENCE_KEY,
@@ -28,7 +29,6 @@ from base_harness.tools.transactions import (
     TransactionStore,
     resolve_pointer,
 )
-from base_harness.traffic.proxy import HttpForwardProxy
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 READ_METHODS = ("GET", "HEAD", "OPTIONS")  # day2 6.3: 자동 전송 기본 허용 메서드
@@ -64,7 +64,7 @@ _INTERNAL_HEADER_NAMES = frozenset(
     }
 )
 
-ProxySource = str | HttpForwardProxy | Callable[[], str | HttpForwardProxy | None]
+ProxySource = str | HttpProxy | Callable[[], str | HttpProxy | None]
 
 
 def http_tools(
@@ -203,7 +203,7 @@ def _exchange(
     url = arguments["url"]
     headers = dict(arguments.get("headers", {}))
     proxy_url = (proxy() if callable(proxy) else proxy) if transport is None else None
-    proxy_instance = proxy_url if isinstance(proxy_url, HttpForwardProxy) else None
+    proxy_instance = proxy_url if isinstance(proxy_url, HttpProxy) else None
     if proxy_instance is not None:
         proxy_url = proxy_instance.proxy_url
     wire_headers = dict(headers)

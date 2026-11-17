@@ -1,5 +1,6 @@
 """예제 스크립트 검증: --help, 인자 검증(네트워크 없음), 그리고 tests/support 의 루프백 대상에 대한
-01·02·04 실동작 불변식(마스킹, 프록시 source, CONNECT 거절, 바인딩 거부/무증거). 모델 호출 없음."""
+01·02·04 실동작 불변식(마스킹, 프록시 source, 범위 밖 CONNECT 거절, 바인딩 거부/무증거).
+모델 호출 없음."""
 
 from __future__ import annotations
 
@@ -113,13 +114,13 @@ def proxy_run(tmp_path: Path, target: ExampleTarget) -> subprocess.CompletedProc
     )
 
 
-def test_proxy_captures_masks_binds_and_refuses_connect(tmp_path: Path) -> None:
+def test_proxy_captures_masks_binds_and_refuses_out_of_scope_connect(tmp_path: Path) -> None:
     with ExampleTarget() as target:
         proc = proxy_run(tmp_path, target)
         upstream = list(target.requests)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "source=proxy" in proc.stdout and "('Authorization', '[masked]')" in proc.stdout
-    assert "accepted=True BOUND" in proc.stdout and "501 Not Implemented" in proc.stdout
+    assert "accepted=True BOUND" in proc.stdout and "403 Forbidden" in proc.stdout
     assert upstream[0]["headers"]["authorization"].endswith(AUTH_SECRET)
     assert not [h for h in upstream[0]["headers"] if h.startswith("x-harness-")]
     with TrafficStore(tmp_path / "traffic.sqlite3") as store:

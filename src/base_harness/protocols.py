@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ssl
 from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
@@ -60,6 +61,16 @@ class ToolCatalog(Protocol):
     def schemas(self) -> list[dict[str, Any]]:
         """모델에 광고할 function schema 목록(등록 순서)."""
         ...
+
+
+@runtime_checkable
+class HttpProxy(Protocol):
+    """HTTP 도구에 프록시 주소와 HTTPS 검사 인증서 신뢰를 제공한다."""
+
+    @property
+    def proxy_url(self) -> str: ...
+
+    def client_ssl_context(self) -> ssl.SSLContext: ...
 
 
 @runtime_checkable

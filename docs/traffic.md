@@ -8,7 +8,7 @@ The traffic and redaction subsystem provides:
 
 1. **Shared Redaction (`base_harness.redaction`)** ([`src/base_harness/redaction.py`](../src/base_harness/redaction.py)): Single source of truth for credential redaction and UTF-8 body bounding across `TrafficStore`, `TransactionStore`, and `Reporter`/revalidation modules.
 2. **`TrafficStore` & `TrafficEntry`** ([`src/base_harness/traffic/store.py`](../src/base_harness/traffic/store.py)): SQLite-backed durable, thread-safe, run-scoped storage for masked and bounded HTTP transactions.
-3. **`HttpForwardProxy` & `ProxyConfig`** ([`src/base_harness/traffic/proxy.py`](../src/base_harness/traffic/proxy.py)): Concrete, loopback-default, policy-enforced HTTP/1.1 forward proxy that forwards allowed `http://` requests, enforces explicit `PolicyGuard` approval on mutating methods, bounds accepted connections and cumulative request duration, settles handlers cleanly on `close()`, and captures exchanges into `TrafficStore`.
+3. **`HttpForwardProxy` & `ProxyConfig`** ([`src/base_harness/traffic/proxy.py`](../src/base_harness/traffic/proxy.py)): Concrete, loopback-default, policy-enforced HTTP/1.1 forward proxy that forwards allowed HTTP and HTTPS requests, enforces explicit `PolicyGuard` approval on mutating methods, bounds accepted connections and cumulative request duration, settles handlers cleanly on `close()`, and captures exchanges into `TrafficStore`.
 4. **`TransactionStore` & `Harness` Integration** ([`src/base_harness/tools/transactions.py`](../src/base_harness/tools/transactions.py), [`src/base_harness/tools/builtin/http.py`](../src/base_harness/tools/builtin/http.py), [`src/base_harness/app.py`](../src/base_harness/app.py)): Persists per-run `traffic.sqlite3` automatically for default iterative tools, correlates worker calls via `worker_binding`, avoids duplicate keys when `HttpForwardProxy` and `http_tools` capture the same call, and settles all run-local resources deterministically in both `Harness.run_iterative` and `Harness.create_manager`.
 
 ---
@@ -23,7 +23,7 @@ The traffic and redaction subsystem provides:
 flowchart LR
     W["Worker Loop (worker_run_id)"] -->|raw record| TS["TransactionStore (worker-local)"]
     TS -->|worker_binding -> masked append| DB[("TrafficStore (traffic.sqlite3)")]
-    HT["http_request / http_send (opt-in proxy)"] -->|http:// + X-Harness-*| PRX["HttpForwardProxy (127.0.0.1:port)"]
+    HT["http_request / http_send (opt-in proxy)"] -->|HTTP/HTTPS + X-Harness-*| PRX["HttpForwardProxy (127.0.0.1:port)"]
     PRX -->|strip X-Harness-* & hop-by-hop| TGT["Allowed Target"]
     PRX -->|masked append source='proxy'| DB
     RPT["Reporter / Export / Restart"] -->|search / get (run_id required)| DB
@@ -168,7 +168,8 @@ with (
 - **Pre-handler connection/thread bounding:** `_ProxyHTTPServer.process_request` acquires a client slot before spawning any handler thread or reading headers; excess connections immediately receive `503` without consuming threads.
 - **Cumulative request duration bounding:** `_DeadlineRawSocketIO` enforces `max_request_duration_s` across slow-trickle client headers/bodies (`408`) and slow-trickle upstream headers/bodies (`504`, recorded with `timeout=True`).
 - **Clean handler settlement:** `HttpForwardProxy.close()` joins active handler threads (interrupting stalled sockets if needed) before returning so `TrafficStore.close()` can run safely afterward.
-- **Protocol & scope enforcement:** Plain `http://` only (`CONNECT` and non-`http://` schemes return `501`); empty `allowed_hosts` denies all (`403`); URL userinfo denied (`403`); `Host` mismatch denied (`400`); redirects never followed; hop-by-hop and internal `X-Harness-*` / `X-Base-Harness-*` headers stripped.
+- **Protocol & scope enforcement:** HTTP and inspected HTTPS are supported; unsupported schemes return `501`. CONNECT targets must be in `allowed_hosts` (`403` otherwise), and each decrypted request must match its CONNECT authority and pass the usual policy checks. Empty `allowed_hosts` denies all (`403`); URL userinfo denied (`403`); `Host` mismatch denied (`400`); redirects never followed; hop-by-hop and internal `X-Harness-*` / `X-Base-Harness-*` headers stripped.
+- **HTTPS certificate trust:** Each proxy creates an ephemeral CA and deletes its files on close. External clients can use `httpx.Client(proxy=proxy.proxy_url, verify=proxy.client_ssl_context())` or trust `proxy.ca_file`. Upstream certificates remain verified; set `ProxyConfig(upstream_ca_file="ca.pem")` for an upstream using a private CA.
 
 ---
 
@@ -201,7 +202,7 @@ manager = harness.create_manager(use_http_proxy=True)
   - `revalidate(result, run_dir, **options)`: opens `TrafficStore`, starts an opt-in scoped `HttpForwardProxy` if enabled, executes `SafeHttpVulnerabilityRevalidator.revalidate_run` with a fresh `TransactionStore`, merges fresh revalidation snapshots alongside retained originals, and runs `TrafficReporter.verify_and_bind`.
   - `exporter`: defaults to `DefaultRunExporter()` supporting `CSV`, `EVIDENCE_ZIP`, `JSON`, and `MARKDOWN`.
 - **Audit boundary:** Worker per-loop `.events.jsonl` logs remain local diagnostic logs and are never read or bundled by `DefaultRunExporter` or `RunManager` UI event/report APIs.
-- **Opt-in proxy transport on HTTP tools:** `default_tools(..., proxy=...)` and `http_tools(..., proxy=...)` accept a static URL or callable URL provider, send correlation headers (`X-Harness-Run-Id`, `X-Harness-Intent-Id`, `X-Harness-Worker-Run-Id`, `X-Harness-Transaction-Id`) with `trust_env=False`, and strip internal headers from stored tool request records. `Harness` mirrors `http_send` approvals onto `http_proxy` for independent proxy guard enforcement without double-spending `http_send`'s budget.
+- **Opt-in proxy transport on HTTP tools:** `default_tools(..., proxy=...)` and `http_tools(..., proxy=...)` accept a static URL, an `HttpProxy` object, or a callable returning either. Proxy objects supply automatic CA trust for inspected HTTPS; `Harness` passes its active proxy instance. Tools send correlation headers (`X-Harness-Run-Id`, `X-Harness-Intent-Id`, `X-Harness-Worker-Run-Id`, `X-Harness-Transaction-Id`) with `trust_env=False` and strip internal headers from stored tool request records. `Harness` mirrors `http_send` approvals onto `http_proxy` for independent proxy guard enforcement without double-spending `http_send`'s budget.
 - **Custom tools (`tools=...`):** Preserves prior behavior unchanged without creating `traffic.sqlite3`; passing `use_http_proxy=True` or `proxy_config` with custom tools raises `ValueError`.
 
 ### Remaining Shared Test Registry Note

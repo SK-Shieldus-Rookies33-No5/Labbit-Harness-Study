@@ -382,8 +382,9 @@ and [adapters](adapters.md) for exact supported behavior.
 
 `Harness(..., use_http_proxy=True)` opts default iterative HTTP tools into the local HTTP
 forward proxy. Each default iterative run persists masked traffic in `traffic.sqlite3` beneath
-its run directory. HTTPS CONNECT/MITM is unsupported; custom injected tool handlers must
-arrange their own capture. Durable traffic remains searchable after worker memory is discarded.
+its run directory. HTTPS CONNECT traffic is inspected with an ephemeral CA that default tools
+trust automatically; custom injected tool handlers must arrange their own capture. Durable
+traffic remains searchable after worker memory is discarded.
 
 Manager adds:
 

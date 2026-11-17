@@ -4,7 +4,7 @@
 경유로 보낸 뒤, 마스킹되어 저장된 트래픽을 `TrafficStore` 에서 검색하고 `TrafficReporter` 로
 증거 스냅샷을 만든다.
 
-준비: **권한이 있는 평문 http:// 대상**. 프록시는 HTTP 전용이다(HTTPS/CONNECT 미지원).
+준비: **권한이 있는 평문 http:// 대상**. 이 예제는 평문 HTTP 캡처를 다룬다.
 실행:  uv run python examples/02_proxy_evidence/proxy_evidence.py \
            --target http://127.0.0.1:8000/path \
            [--header "Authorization: Bearer ..."] [--out-dir DIR]
@@ -56,7 +56,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, default=Path("runs/examples/proxy_evidence"))
     args = p.parse_args(argv)
     if urlsplit(args.target).scheme != "http" or not urlsplit(args.target).hostname:
-        p.error("--target must be a plain http:// URL (the proxy cannot tunnel HTTPS)")
+        p.error("--target must be a plain http:// URL for this example")
     if args.timeout <= 0:
         p.error("--timeout must be > 0")
     if any(":" not in h for h in args.header):
@@ -144,7 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"snapshot {snap.snapshot_id}: frozen dataclass, read-only masked_transaction")
         print(f"report revision {revision.revision}: {revision.json_path}")
 
-        # HTTPS CONNECT 확인: 프록시에 직접 보낸다. 프록시가 거절하므로 외부로 나가지 않는다.
+        # 범위 밖 HTTPS CONNECT 확인: 허용 호스트 검사에서 거절되어 외부로 나가지 않는다.
         with socket.create_connection(proxy.address, timeout=args.timeout) as sock:
             sock.sendall(
                 b"CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n"
