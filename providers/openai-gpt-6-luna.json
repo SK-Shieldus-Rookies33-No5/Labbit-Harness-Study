@@ -1,0 +1,12 @@
+{
+  "schema_version": "provider-1",
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-6-luna",
+  "api_key_env": "OPENAI_API_KEY",
+  "timeout_s": 600,
+  "max_output_tokens": 8192,
+  "reasoning": {
+    "effort": "medium"
+  },
+  "max_retries": 2
+}

@@ -513,8 +513,8 @@ def sanitize_completion_metadata(
     latency_s: float = 0.0,
     error: BaseException | None = None,
 ) -> dict[str, Any]:
-    """Build sanitized metadata for one chat completion call without raw content or secrets."""
-    messages = payload.get("messages") or ()
+    """Build sanitized metadata for one Responses call without raw content or secrets."""
+    messages = payload.get("input") or ()
     first_content = ""
     if messages:
         first_msg = messages[0]
@@ -527,15 +527,14 @@ def sanitize_completion_metadata(
 
     request_meta: dict[str, Any] = {
         "model": str(payload.get("model", "")),
-        "temperature": payload.get("temperature"),
-        "max_tokens": payload.get("max_tokens"),
-        "reasoning_effort": str(payload.get("reasoning_effort", "")),
+        "max_output_tokens": payload.get("max_output_tokens"),
+        "reasoning": {"effort": str((payload.get("reasoning") or {}).get("effort", ""))},
         "tools_count": len(payload.get("tools") or ()),
-        "has_response_format": "response_format" in payload,
+        "has_response_format": "text" in payload,
         "response_format_type": (
-            str(payload["response_format"].get("type", ""))
-            if isinstance(payload.get("response_format"), Mapping)
-            else (type(payload["response_format"]).__name__ if "response_format" in payload else "")
+            str((payload["text"].get("format") or {}).get("type", ""))
+            if isinstance(payload.get("text"), Mapping)
+            else ""
         ),
         "timeout_s": config.timeout_s,
         "max_retries": config.max_retries,
@@ -568,97 +567,77 @@ def sanitize_completion_metadata(
         return record
 
     top_fields, top_non_null = _object_field_presence(response)
-    choices = getattr(response, "choices", None) or ()
+    output = getattr(response, "output", None) or ()
     resp_meta: dict[str, Any] = {
         "top_level_fields": top_fields,
         "top_level_non_null_fields": top_non_null,
-        "choices_count": len(choices),
+        "choices_count": len(output),
         "response_model": str(getattr(response, "model", "") or ""),
     }
-    if choices:
-        choice = choices[0]
-        finish_reason = getattr(choice, "finish_reason", None)
-        message = getattr(choice, "message", None)
-        msg_fields, msg_non_null = _object_field_presence(message)
-        raw_content = getattr(message, "content", None)
-        is_str = isinstance(raw_content, str)
-        content_len = len(raw_content) if is_str else 0
-        stripped = raw_content.strip() if is_str else ""
-        lstripped = raw_content.lstrip() if is_str else ""
-        rstripped = raw_content.rstrip() if is_str else ""
+    if output:
+        status = getattr(response, "status", None)
+        text_parts = [
+            getattr(part, "text", "")
+            for item in output
+            if getattr(item, "type", None) == "message"
+            for part in (getattr(item, "content", None) or ())
+            if getattr(part, "type", None) == "output_text"
+        ]
+        raw_content = "".join(part for part in text_parts if isinstance(part, str))
+        content_len = len(raw_content)
+        stripped = raw_content.strip()
+        lstripped = raw_content.lstrip()
+        rstripped = raw_content.rstrip()
 
         content_json_valid = False
         content_json_error = ""
-        if is_str:
-            try:
-                json.loads(raw_content)
-                content_json_valid = True
-            except json.JSONDecodeError as exc:
-                content_json_error = (
-                    f"JSONDecodeError: {exc.msg}: line {exc.lineno} column {exc.colno} "
-                    f"(char {exc.pos})"
-                )
-            except ValueError as exc:
-                content_json_error = type(exc).__name__
-        else:
-            content_json_error = f"non-string content ({type(raw_content).__name__})"
-
-        extras = getattr(message, "model_extra", None) or {}
-        reasoning_candidates = (
-            ("reasoning_content", getattr(message, "reasoning_content", None)),
-            ("reasoning", getattr(message, "reasoning", None)),
-            (
-                "model_extra.reasoning_content",
-                extras.get("reasoning_content") if isinstance(extras, Mapping) else None,
-            ),
-            (
-                "model_extra.reasoning",
-                extras.get("reasoning") if isinstance(extras, Mapping) else None,
-            ),
+        try:
+            json.loads(raw_content)
+            content_json_valid = True
+        except json.JSONDecodeError as exc:
+            content_json_error = (
+                f"JSONDecodeError: {exc.msg}: line {exc.lineno} column {exc.colno} (char {exc.pos})"
+            )
+        reasoning_items = [item for item in output if getattr(item, "type", None) == "reasoning"]
+        reasoning_length = sum(
+            len(getattr(part, "text", ""))
+            for item in reasoning_items
+            for part in (
+                *tuple(getattr(item, "summary", None) or ()),
+                *tuple(getattr(item, "content", None) or ()),
+            )
+            if isinstance(getattr(part, "text", None), str)
         )
-        reasoning_source = ""
-        reasoning_type = "NoneType"
-        reasoning_length = 0
-        reasoning_present = False
-        for src_name, src_val in reasoning_candidates:
-            if src_val is not None and src_val != "":
-                reasoning_present = True
-                reasoning_source = src_name
-                reasoning_type = type(src_val).__name__
-                reasoning_length = len(src_val) if isinstance(src_val, str) else 0
-                break
-        if not reasoning_present:
-            for src_name, src_val in reasoning_candidates:
-                if src_val is not None:
-                    reasoning_source = src_name
-                    reasoning_type = type(src_val).__name__
-                    break
-
-        raw_calls = getattr(message, "tool_calls", None) or ()
+        raw_calls = [item for item in output if getattr(item, "type", None) == "function_call"]
         usage = getattr(response, "usage", None)
         usage_counts: dict[str, int] = {}
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            val = getattr(usage, key, None)
+        for source, target in (
+            ("input_tokens", "prompt_tokens"),
+            ("output_tokens", "completion_tokens"),
+            ("total_tokens", "total_tokens"),
+        ):
+            val = getattr(usage, source, None)
             if isinstance(val, int) and not isinstance(val, bool):
-                usage_counts[key] = val
-        details = getattr(usage, "completion_tokens_details", None)
+                usage_counts[target] = val
+        details = getattr(usage, "output_tokens_details", None)
         reasoning_tokens = getattr(details, "reasoning_tokens", None)
         if isinstance(reasoning_tokens, int) and not isinstance(reasoning_tokens, bool):
             usage_counts["reasoning_tokens"] = reasoning_tokens
 
-        req_max_tokens = payload.get("max_tokens")
+        req_max_output_tokens = payload.get("max_output_tokens")
         completion_tokens = usage_counts.get("completion_tokens")
-        token_truncated = finish_reason == "length" or (
+        incomplete_reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        token_truncated = incomplete_reason == "max_output_tokens" or (
             isinstance(completion_tokens, int)
-            and isinstance(req_max_tokens, int)
-            and completion_tokens >= req_max_tokens
+            and isinstance(req_max_output_tokens, int)
+            and completion_tokens >= req_max_output_tokens
         )
 
         resp_meta.update(
             {
-                "finish_reason": finish_reason,
-                "message_fields": msg_fields,
-                "message_non_null_fields": msg_non_null,
+                "finish_reason": status,
+                "message_fields": [],
+                "message_non_null_fields": [],
                 "content_type": type(raw_content).__name__,
                 "content_length": content_len,
                 "content_stripped_length": len(stripped),
@@ -669,14 +648,12 @@ def sanitize_completion_metadata(
                 "content_ends_with_brace": rstripped.endswith("}"),
                 "content_json_valid": content_json_valid,
                 "content_json_error": content_json_error,
-                "reasoning_present": reasoning_present,
-                "reasoning_source": reasoning_source,
-                "reasoning_type": reasoning_type,
+                "reasoning_present": bool(reasoning_items),
+                "reasoning_source": "output.reasoning" if reasoning_items else "",
+                "reasoning_type": "list" if reasoning_items else "NoneType",
                 "reasoning_length": reasoning_length,
                 "tool_calls_count": len(raw_calls),
-                "tool_call_names": [
-                    str(getattr(getattr(tc, "function", None), "name", "")) for tc in raw_calls
-                ],
+                "tool_call_names": [str(getattr(tc, "name", "")) for tc in raw_calls],
                 "usage": usage_counts,
                 "token_truncated": token_truncated,
             }
@@ -685,17 +662,12 @@ def sanitize_completion_metadata(
     return record
 
 
-class _MetadataCapturingCompletions:
+class _MetadataCapturingResponses:
     def __init__(self, wrapper: _MetadataCapturingOpenAI) -> None:
         self._wrapper = wrapper
 
     def create(self, **payload: Any) -> Any:
-        return self._wrapper._create_completion(**payload)
-
-
-class _MetadataCapturingChat:
-    def __init__(self, wrapper: _MetadataCapturingOpenAI) -> None:
-        self.completions = _MetadataCapturingCompletions(wrapper)
+        return self._wrapper._create_response(**payload)
 
 
 class _MetadataCapturingOpenAI:
@@ -714,19 +686,19 @@ class _MetadataCapturingOpenAI:
         self._lock = threading.Lock()
         self._records: list[dict[str, Any]] = []
         self._counter = 0
-        self.chat = _MetadataCapturingChat(self)
+        self.responses = _MetadataCapturingResponses(self)
 
     def records(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(item) for item in self._records]
 
-    def _create_completion(self, **payload: Any) -> Any:
+    def _create_response(self, **payload: Any) -> Any:
         with self._lock:
             self._counter += 1
             call_index = self._counter
 
         if self._deadline_monotonic is not None and time.monotonic() >= self._deadline_monotonic:
-            url = self._config.base_url.rstrip("/") + "/chat/completions"
+            url = self._config.base_url.rstrip("/") + "/responses"
             err = openai.APITimeoutError(request=httpx.Request("POST", url))
             rec = sanitize_completion_metadata(
                 call_index=call_index,
@@ -740,7 +712,7 @@ class _MetadataCapturingOpenAI:
 
         started = time.monotonic()
         try:
-            response = self._inner.chat.completions.create(**payload)
+            response = self._inner.responses.create(**payload)
         except Exception as exc:
             rec = sanitize_completion_metadata(
                 call_index=call_index,
@@ -781,15 +753,15 @@ def _probe_openai_endpoint(
 
 LIVE_SMOKE_CAPS: dict[str, Any] = {
     "timeout_s": 45.0,
-    "max_tokens": 2048,
-    "reasoning_effort": "none",
+    "max_output_tokens": 2048,
+    "reasoning": {"effort": "none"},
     "max_retries": 0,
 }
 """Bounded live-smoke caps applied over the strictly parsed provider-1 file.
 
-``timeout_s`` and ``max_tokens`` are upper bounds (``min(file, cap)``); ``reasoning_effort`` and
-``max_retries`` are forced. ``base_url``, ``model``, ``temperature`` and the key come from the file
-unchanged. ``file_config`` vs ``effective_config`` in the probe result reports the difference.
+``timeout_s`` and ``max_output_tokens`` are upper bounds (``min(file, cap)``); ``reasoning.effort``
+and ``max_retries`` are forced. ``base_url``, ``model``, ``temperature`` and the key come from the
+file unchanged. ``file_config`` vs ``effective_config`` reports the difference.
 """
 
 
@@ -797,8 +769,8 @@ def _tunables(cfg: ModelConfig) -> dict[str, Any]:
     return {
         "timeout_s": cfg.timeout_s,
         "temperature": cfg.temperature,
-        "max_tokens": cfg.max_tokens,
-        "reasoning_effort": cfg.reasoning_effort,
+        "max_output_tokens": cfg.max_output_tokens,
+        "reasoning": {"effort": cfg.reasoning_effort},
         "max_retries": cfg.max_retries,
     }
 
@@ -808,8 +780,8 @@ def _apply_live_smoke_caps(cfg: ModelConfig) -> ModelConfig:
     return dataclasses.replace(
         cfg,
         timeout_s=min(cfg.timeout_s, LIVE_SMOKE_CAPS["timeout_s"]),
-        max_tokens=min(cfg.max_tokens, LIVE_SMOKE_CAPS["max_tokens"]),
-        reasoning_effort=LIVE_SMOKE_CAPS["reasoning_effort"],
+        max_output_tokens=min(cfg.max_output_tokens, LIVE_SMOKE_CAPS["max_output_tokens"]),
+        reasoning_effort=LIVE_SMOKE_CAPS["reasoning"]["effort"],
         max_retries=LIVE_SMOKE_CAPS["max_retries"],
     )
 

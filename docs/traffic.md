@@ -176,7 +176,7 @@ from base_harness.config import HarnessConfig
 from base_harness.traffic import ProxyConfig
 
 harness = Harness(
-    HarnessConfig.from_env(provider_file="providers/basalt.example.json"),
+    HarnessConfig.from_env(provider_file="providers/basalt.json"),
     use_http_proxy=True,            # opt-in proxy transport (default False)
     proxy_config=ProxyConfig(),     # optional custom proxy limits
 )

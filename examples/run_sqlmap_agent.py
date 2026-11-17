@@ -1,7 +1,7 @@
 """Run a model-driven generic boolean SQLi experiment with complete evidence capture.
 
 Every model setting comes from the provider-1 JSON chosen by --provider-file (wins) or
-LLM_PROVIDER_FILE (e.g. providers/basalt-lan.example.json); nothing is overridden here. The key
+LLM_PROVIDER_FILE (e.g. providers/basalt.json); nothing is overridden here. The key
 file supplies only BASALT_API_KEY through an isolated environment mapping.
 """
 
@@ -102,8 +102,8 @@ def main(argv=None) -> None:
         "scan_timeout_s": args.scan_timeout,
         "model_timeout_s": model_config.timeout_s,
         "temperature": model_config.temperature,
-        "max_tokens": model_config.max_tokens,
-        "reasoning_effort": model_config.reasoning_effort,
+        "max_output_tokens": model_config.max_output_tokens,
+        "reasoning": {"effort": model_config.reasoning_effort},
         "max_retries": model_config.max_retries,
         "ca_bundle": str(args.ca_bundle.resolve()),
         "sqlmap_commit": subprocess.check_output(

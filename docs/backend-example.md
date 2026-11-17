@@ -48,7 +48,7 @@ variable named by `api_key_env` (process environment first, then `.env`). Any `C
 reason. Nothing else is consulted: no `spark-vllm-27b.json`, no `.env` model values.
 
 **Live-smoke caps** (`LIVE_SMOKE_CAPS`, applied with `dataclasses.replace` over the parsed file):
-`timeout_s=min(file, 45)`, `max_tokens=min(file, 2048)`, `reasoning_effort="none"`,
+`timeout_s=min(file, 45)`, `max_output_tokens=min(file, 2048)`, `reasoning.effort="none"`,
 `max_retries=0`. `base_url`, `model`, `temperature` and the key are taken from the file. The
 result's `provider.file_config` shows the file values and `provider.effective_config` the capped
 values (plus `planner_response_format="json_object"`, `worker_response_format="none"`).
@@ -154,29 +154,29 @@ SyntheticBackendServer (127.0.0.1:0, /, /api/items?id=1, /api/legacy?id=1)
 Safe metadata probe summary (zero secret values printed or stored):
 - Selected reachable provider (historical, implicit discovery since removed): `source="examples/providers/spark-vllm-27b.json"`, `base_url="http://192.168.23.210:11434/v1"`, `model="orcarouter/Qwen3.8-27B-Uncensored-FP8"`, `api_key_env="VLLM_API_KEY"` (`api_key_present=True`, `/models` HTTP `200`).
 - **Provider file vs. effective runtime config differences** (`examples/providers/spark-vllm-27b.json` left unmodified):
-  - File defaults: `timeout_s=600.0`, `temperature=0.0`, `max_tokens=8192`, `reasoning_effort="medium"`, `max_retries=1`.
-  - Effective `--live` runtime config (`inspect_live_provider` + `run_live_smoke`): `timeout_s=45.0`, `temperature=0.0`, `max_tokens=2048`, `reasoning_effort="none"`, `max_retries=0`, `planner_response_format="json_object"`, `worker_response_format="none"`.
+  - File defaults: `timeout_s=600.0`, `temperature=0.0`, `max_output_tokens=8192`, `reasoning.effort="medium"`, `max_retries=1`.
+  - Effective `--live` runtime config (`inspect_live_provider` + `run_live_smoke`): `timeout_s=45.0`, `temperature=0.0`, `max_output_tokens=2048`, `reasoning.effort="none"`, `max_retries=0`, `planner_response_format="json_object"`, `worker_response_format="none"`.
 
 #### A. Prior Single-Round & Initial Failed Runs (Historical Baseline)
 
 - **`backend_live_bedbcd23`** (`max_total_intents=1`): stopped on `stop_reason="max_total_intents"` (`completed=False`) after Round 1 `inspect-root` (`/`). Under the old acceptance check, `status="completed"` falsely produced `live_status="ok"`.
 - **`backend_live_1cffb1f2`** (`max_total_intents=2`, `max_total_steps=6`): stopped on `stop_reason="max_total_steps"` after Round 1 `inspect-root` (`PASS`, `vuln-backend_-1`).
 - **`backend_live_f79d17cc`** (`--provider-file examples/providers/spark-vllm-27b.json`, `max_total_intents=2`): failed in Round 1 with `stop_reason="planner_error"`, `error="malformed plan JSON: Expecting value: line 1 column 1 (char 0)"`. Two pre-fix bugs contributed:
-  1. `inspect_live_provider` skipped runtime overrides when `--provider-file` was passed explicitly (sending `reasoning_effort="medium"`, `max_tokens=8192`, `timeout_s=600.0`).
+  1. `inspect_live_provider` skipped runtime overrides when `--provider-file` was passed explicitly (sending `reasoning.effort="medium"`, `max_output_tokens=8192`, `timeout_s=600.0`).
   2. `max_total_intents=2` exhausted `rem_intents` before Round 3, preventing any two-work-round run from reaching a Round 3 `planner_completed` decision.
 
 #### B. Follow-Up Bounded Diagnostic & Live Verification Attempts (3 Counted Attempts Total)
 
-All 3 attempts used `examples/providers/spark-vllm-27b.json`, `max_retries=0`, `timeout_s=45.0`, `max_tokens=2048`, `temperature=0.0`, `SyntheticBackendServer` loopback target only, and metadata-only SDK capture (no raw completions or reasoning text persisted):
+All 3 attempts used `examples/providers/spark-vllm-27b.json`, `max_retries=0`, `timeout_s=45.0`, `max_output_tokens=2048`, `temperature=0.0`, `SyntheticBackendServer` loopback target only, and metadata-only SDK capture (no raw completions or reasoning text persisted):
 
-1. **Attempt 1 (1 of 3) — Standalone Round 1 Diagnostic Probe (`reasoning_effort="medium"`, `has_response_format=False`):**
+1. **Attempt 1 (1 of 3) — Standalone Round 1 Diagnostic Probe (`reasoning.effort="medium"`, `has_response_format=False`):**
    - **Result:** `planner_outcome="ok"` (`action="continue"`, `intent_ids=["r1-discover-root"]`).
    - **Sanitized metadata:** `latency_s=22.8591`, `finish_reason="stop"`, `top_level_non_null_fields=["choices", "created", "id", "model", "object", "system_fingerprint", "usage"]`, `message_non_null_fields=["content", "model_extra.reasoning", "role"]`, `content_type="str"`, `content_length=1017`, `content_starts_with_fence=False`, `content_starts_with_brace=True`, `content_json_valid=True`, `reasoning_present=True`, `reasoning_source="reasoning"`, `reasoning_length=405`, `usage={"prompt_tokens": 2532, "completion_tokens": 391, "total_tokens": 2923}`, `token_truncated=False`.
-2. **Attempt 2 (2 of 3) — Bounded Live Run `backend_live_98d4adde` (`reasoning_effort="none"`, `has_response_format=False`, prompt `"without markdown"`):**
+2. **Attempt 2 (2 of 3) — Bounded Live Run `backend_live_98d4adde` (`reasoning.effort="none"`, `has_response_format=False`, prompt `"without markdown"`):**
    - **Result:** Exited `1` (`status="failed"`, `stop_reason="planner_error"`, `error="malformed plan JSON: Expecting value: line 1 column 1 (char 0)"`).
    - **Sanitized Round 1 metadata:** `latency_s=15.1674`, `finish_reason="stop"`, `message_non_null_fields=["content", "role"]`, `content_type="str"`, `content_length=957`, `content_is_blank=False`, `content_starts_with_fence=True`, `content_starts_with_brace=False`, `content_ends_with_brace=False`, `content_json_valid=False`, `content_json_error="JSONDecodeError: Expecting value: line 1 column 1 (char 0)"`, `reasoning_present=False`, `usage={"prompt_tokens": 2576, "completion_tokens": 292, "total_tokens": 2868}`, `token_truncated=False`.
-   - **Root cause confirmed:** Without `response_format`, Spark vLLM (`orcarouter/Qwen3.8-27B-Uncensored-FP8`) wrapped valid non-empty JSON inside Markdown code fences despite `reasoning_effort="none"` and `"without markdown"`, causing `parse_strict_json` (`json.loads`) to fail at char `0`.
-3. **Attempt 3 (3 of 3) — Bounded Multi-Round Live Run `backend_live_324d833b` (Planner-scoped `response_format={"type": "json_object"}`, `worker_response_format="none"`, `reasoning_effort="none"`, `max_total_intents=3`, `max_rounds=4`, `total_deadline_s=180.0`):**
+   - **Root cause confirmed:** Without `response_format`, Spark vLLM (`orcarouter/Qwen3.8-27B-Uncensored-FP8`) wrapped valid non-empty JSON inside Markdown code fences despite `reasoning.effort="none"` and `"without markdown"`, causing `parse_strict_json` (`json.loads`) to fail at char `0`.
+3. **Attempt 3 (3 of 3) — Bounded Multi-Round Live Run `backend_live_324d833b` (Planner-scoped `response_format={"type": "json_object"}`, `worker_response_format="none"`, `reasoning.effort="none"`, `max_total_intents=3`, `max_rounds=4`, `total_deadline_s=180.0`):**
    - **Result (as recorded at the time; the `live_status="ok"` verdict was wrong, see the secret-leak note below):** Exited **`0`** with `live_status="ok"`, `status="completed"`, **`stop_reason="planner_completed"`**, `completed=True`, `objective_completed=True`, `planner_completed=True`, `round2_feedback_with_prior_summaries=True`, `second_endpoint_observed=True`, `multi_round_feedback_verified=True`.
    - **Rounds & budgets:** `rounds=3`, `intents_executed=2`, `steps_used=11`, `tool_calls_used=8`, `planner_steps_used=3` within `{"max_rounds": 4, "max_intents_per_round": 1, "max_total_intents": 3, "max_total_steps": 20, "max_total_tool_calls": 16}`.
    - **Planner & worker feedback trace (11 total model calls):**

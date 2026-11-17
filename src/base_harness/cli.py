@@ -106,11 +106,9 @@ def _print_provider_preflight(config: HarnessConfig, provider_file: Path | None)
                         "provider_verified": False,
                     },
                     "reasoning": {
-                        "accepted_response_fields": ["reasoning_content", "reasoning"],
+                        "accepted_response_fields": ["summary", "content"],
                         "normalized_as": "reasoning",
-                    },
-                    "reasoning_effort": {
-                        "request_field": "included" if model.reasoning_effort else "omitted"
+                        "request_field": "included" if model.reasoning_effort else "omitted",
                     },
                 },
             },

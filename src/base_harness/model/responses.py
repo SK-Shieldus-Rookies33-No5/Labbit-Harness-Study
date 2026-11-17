@@ -1,0 +1,202 @@
+"""Translate the public message contract to stateless OpenAI Responses requests."""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Mapping, Sequence
+from threading import Lock
+from typing import Any
+from uuid import uuid4
+
+from base_harness.config import ModelConfig
+from base_harness.errors import ModelError
+from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
+
+
+class ResponsesAdapter:
+    def __init__(self, config: ModelConfig, response_format: Mapping[str, Any] | None) -> None:
+        self._config = config
+        self._response_format = response_format
+        self._lock = Lock()
+        self._used_ids: set[str] = set()
+        # Message deliberately has no provider-specific fields. Retain encrypted reasoning
+        # for tool continuations on this client, isolated by the normalized call IDs.
+        self._reasoning_items: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+
+    def payload(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        for message in messages:
+            if message.role == "tool":
+                if not message.tool_call_id:
+                    raise ModelError("Responses tool result requires tool_call_id")
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": message.tool_call_id,
+                        "output": message.content,
+                    }
+                )
+                continue
+            if message.tool_calls:
+                key = tuple(call.id for call in message.tool_calls)
+                with self._lock:
+                    items.extend(copy.deepcopy(self._reasoning_items.get(key, [])))
+            if message.content or not message.tool_calls:
+                items.append({"role": message.role, "content": message.content})
+            items.extend(
+                {
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": call.name,
+                    "arguments": call.raw_arguments or json.dumps(call.arguments or {}),
+                }
+                for call in message.tool_calls
+            )
+        payload: dict[str, Any] = {
+            "model": self._config.model,
+            "input": items,
+            "max_output_tokens": self._config.max_output_tokens,
+            "store": False,
+        }
+        effort = self._config.reasoning_effort
+        if effort:
+            payload["reasoning"] = {"effort": effort}
+        if effort == "none":
+            payload["temperature"] = self._config.temperature
+        else:
+            payload["include"] = ["reasoning.encrypted_content"]
+        if tools:
+            payload["tools"] = [_wire_tool(tool) for tool in tools]
+        elif self._response_format is not None:
+            fmt = copy.deepcopy(dict(self._response_format))
+            if fmt.get("type") == "json_schema":
+                fmt = {"type": "json_schema", **fmt["json_schema"]}
+            payload["text"] = {"format": fmt}
+        return payload
+
+    def normalize(self, response: Any, latency_s: float) -> ModelResponse:
+        status = getattr(response, "status", None)
+        error = getattr(response, "error", None)
+        if error is not None or status == "failed":
+            code = getattr(error, "code", "unknown")
+            raise ModelError(
+                f"Responses request failed ({code})",
+                retryable=code in {"server_error", "rate_limit_exceeded"},
+            )
+        if status not in {"completed", "incomplete"}:
+            raise ModelError(f"Unexpected Responses status: {status!r}")
+        output = getattr(response, "output", None)
+        if not isinstance(output, list):
+            raise ModelError("Malformed Responses output: expected a list")
+        texts: list[str] = []
+        calls: list[ToolCall] = []
+        reasoning: list[str] = []
+        reasoning_items: list[dict[str, Any]] = []
+        refused = False
+        for item in output:
+            kind = getattr(item, "type", None)
+            if kind == "function_call":
+                calls.append(self._tool_call(item))
+            elif kind == "message":
+                content = getattr(item, "content", None)
+                if not isinstance(content, list):
+                    raise ModelError("Malformed Responses message content")
+                for part in content:
+                    part_type = getattr(part, "type", None)
+                    if part_type == "output_text":
+                        texts.append(_string(part, "text"))
+                    elif part_type == "refusal":
+                        texts.append(_string(part, "refusal"))
+                        refused = True
+                    else:
+                        raise ModelError(f"Unsupported Responses content type: {part_type!r}")
+            elif kind == "reasoning":
+                for summary in getattr(item, "summary", None) or ():
+                    reasoning.append(_string(summary, "text"))
+                for part in getattr(item, "content", None) or ():
+                    reasoning.append(_string(part, "text"))
+                encrypted = getattr(item, "encrypted_content", None)
+                if isinstance(encrypted, str) and encrypted:
+                    reasoning_items.append(
+                        {
+                            "type": "reasoning",
+                            "id": _string(item, "id"),
+                            "summary": [],
+                            "encrypted_content": encrypted,
+                        }
+                    )
+            else:
+                raise ModelError(f"Unsupported Responses output type: {kind!r}")
+        if status == "completed" and not texts and not calls:
+            raise ModelError("Responses output has no message or function calls")
+        reason = FinishReason.TOOL_CALLS if calls else FinishReason.STOP
+        if status == "incomplete":
+            details = getattr(response, "incomplete_details", None)
+            reason = (
+                FinishReason.LENGTH
+                if getattr(details, "reason", None) == "max_output_tokens"
+                else FinishReason.OTHER
+            )
+        elif refused:
+            reason = FinishReason.OTHER
+        if calls and reasoning_items:
+            with self._lock:
+                self._reasoning_items[tuple(call.id for call in calls)] = reasoning_items
+        usage = getattr(response, "usage", None)
+        counts = {
+            target: value
+            for source, target in (
+                ("input_tokens", "prompt_tokens"),
+                ("output_tokens", "completion_tokens"),
+                ("total_tokens", "total_tokens"),
+            )
+            if type(value := getattr(usage, source, None)) is int
+        }
+        return ModelResponse(
+            message=Message("assistant", "".join(texts), tuple(calls)),
+            finish_reason=reason,
+            model=getattr(response, "model", "") or "",
+            latency_s=latency_s,
+            usage=counts,
+            reasoning="".join(reasoning),
+        )
+
+    def _tool_call(self, item: Any) -> ToolCall:
+        raw = _string(item, "arguments")
+        name = _string(item, "name")
+        raw_id = _string(item, "call_id")
+        if not name or not raw_id:
+            raise ModelError("Malformed Responses function call: missing name or call_id")
+        arguments = None
+        parse_error = None
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                arguments = parsed
+            else:
+                parse_error = "Tool arguments must be a JSON object"
+        except ValueError as exc:
+            parse_error = str(exc)
+        with self._lock:
+            call_id = raw_id if raw_id not in self._used_ids else f"call_{uuid4().hex}"
+            self._used_ids.add(call_id)
+        return ToolCall(call_id, name, arguments, raw, parse_error)
+
+
+def _string(item: Any, key: str) -> str:
+    value = getattr(item, key, None)
+    if not isinstance(value, str):
+        raise ModelError(f"Malformed Responses item: {key} must be a string")
+    return value
+
+
+def _wire_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    function = tool.get("function")
+    if tool.get("type") != "function" or not isinstance(function, dict):
+        raise ModelError("Responses mode supports function tool schemas only")
+    # Responses defaults to strict schemas. Existing tools allow optional properties;
+    # preserve that behavior unless the caller explicitly opts into strict validation.
+    return {"type": "function", "strict": False, **copy.deepcopy(function)}

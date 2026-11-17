@@ -1,7 +1,7 @@
 """Execute the fixed 20x3 pilot sequentially, without loading evaluator labels.
 
 Model settings come only from a provider-1 JSON chosen by --provider-file (wins) or
-LLM_PROVIDER_FILE (e.g. providers/basalt-lan.example.json). The key file supplies only
+LLM_PROVIDER_FILE (e.g. providers/basalt.json). The key file supplies only
 BASALT_API_KEY, passed through an isolated environment mapping.
 """
 

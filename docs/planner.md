@@ -75,7 +75,7 @@ from base_harness.config import HarnessConfig
 from base_harness.planner import PlannerLimits
 
 harness = Harness(
-    HarnessConfig.from_env(provider_file="providers/basalt.example.json"),
+    HarnessConfig.from_env(provider_file="providers/basalt.json"),
     tools=my_tool_specs,
 )
 limits = PlannerLimits(max_tasks=3, max_total_steps=18, max_total_tool_calls=30)
@@ -290,7 +290,7 @@ from base_harness.app import Harness
 from base_harness.config import HarnessConfig
 from base_harness.types import ObjectiveSpec, RunConstraints, ScopeSpec
 
-harness = Harness(HarnessConfig.from_env(provider_file="providers/basalt.example.json"))
+harness = Harness(HarnessConfig.from_env(provider_file="providers/basalt.json"))
 spec = ObjectiveSpec(
     objective="Discover endpoints and check security headers",
     scope=ScopeSpec(allowed_hosts=("127.0.0.1:8080",)),

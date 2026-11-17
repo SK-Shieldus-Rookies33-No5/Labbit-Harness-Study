@@ -5,5 +5,3 @@ __pycache__/
 runs/
 .pytest_cache/
 .ruff_cache/
-providers/*.json
-!providers/*.example.json

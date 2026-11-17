@@ -27,10 +27,19 @@ uv run ruff check .          # 린트
 | `model` | 필수 | 모델 이름 |
 | `api_key_env` | 필수 | 비밀값을 읽을 환경 변수 **이름** |
 | `timeout_s` | 선택 | `600` |
-| `temperature` | 선택 | `0` |
-| `max_tokens` | 선택 | `2048` |
-| `reasoning_effort` | 선택 | 생략하면 요청에 보내지 않음 |
+| `temperature` | 선택 | reasoning effort가 `"none"`인 경우에만 전송 |
+| `max_output_tokens` | 선택 | `2048` |
+| `reasoning` | 선택 | `{"effort": "medium"}` 등의 객체; 생략하면 요청에 보내지 않음 |
 | `max_retries` | 선택 | `2` |
+
+모델 호출은 SDK의 `/v1/responses`를 사용한다.
+`providers/openai-gpt-6-luna.json`은 `max_output_tokens: 8192`와
+`reasoning: {"effort": "medium"}`을 설정한다.
+`temperature`는 reasoning을 명시적으로 `"none"`으로 설정한 경우에만 전송한다.
+기존 function 도구와 도구 결과는 같은 `ModelClient` 계약으로 사용할 수 있다.
+요청은 `store: false`이며, reasoning 도구 호출의 암호화된 continuation 항목은 같은
+클라이언트 인스턴스의 메모리에 보관한다. 도구 결과를 이어 보낼 때 같은 클라이언트를
+사용해야 한다. `gpt-6-luna` 검증은 로컬 단위 테스트 범위이며 실제 API 호출은 검증하지 않았다.
 
 누락·알 수 없는 필드·중복 키·`NaN`/`Infinity`·잘못된 타입·잘못된 URL은 시작 시점에
 거부한다. 비밀값을 직접 넣는 `api_key` 리터럴 필드는 금지된다.
@@ -51,45 +60,38 @@ CWD 기준이 아님), `dotenv_path=`로 파일을 직접 지정할 수 있다. 
 매핑만 읽고 `.env`와 `os.environ`은 읽지 않는다(격리).
 
 ```dotenv
-LLM_PROVIDER_FILE=providers/basalt.example.json
+LLM_PROVIDER_FILE=providers/basalt.json
 BASALT_API_KEY=<set-locally>
 ```
 
 ```sh
 # 설정·wire 계약만 확인. 네트워크 접속과 모델 클라이언트 생성이 없다.
 uv run base-harness --provider-preflight
-uv run base-harness --provider-preflight --provider-file providers/basalt.example.json
+uv run base-harness --provider-preflight --provider-file providers/basalt.json
 ```
 
 `--provider-preflight`는 네트워크 없는 설정 점검이다. 출력의 `provider.source`는 항상
 `"provider_json"`이고 `provider.provider_file`, `provider.selected_by`(`"argument"` 또는
 `"LLM_PROVIDER_FILE"`)를 포함하며 키는 출력하지 않는다. 설정 오류는 stderr의
 `error: ...`와 종료 코드 2다. 또한 Tool Calling 요청/응답 wire, JSON object 도구
-인자와 하네스 JSON 보고서, `reasoning_content`/`reasoning` 응답의
-`ModelResponse.reasoning` 정규화, `reasoning_effort` 요청 필드의 포함/생략 여부를
+인자와 하네스 JSON 보고서, Responses reasoning summary/content의
+`ModelResponse.reasoning` 정규화, `reasoning` 요청 필드의 포함/생략 여부를
 표시한다. 로컬 계약 점검이며 provider 구현의 실제 호환성을 인증하지 않으므로
 `provider_verified`는 `false`이고, 하네스는 native `response_format`을 요청하지 않는다.
 
-**`providers/` 디렉터리**는 provider 설정의 유지 위치다. git에는 비밀 없는
-`providers/*.example.json`만 추적하고, 실제 파일(`providers/*.json`)은 `.gitignore`
-규칙(`providers/*.json`, `!providers/*.example.json`)으로 추적하지 않는다. 사용법:
-예시를 `providers/<name>.json`으로 복사하고 `--provider-file providers/<name>.json`
-(CWD 기준 상대 경로) 또는 절대 경로로 명시 선택한다. 예:
+**`providers/` 디렉터리**는 프로젝트의 실제 provider 설정 유지 위치다.
+`--provider-file providers/<name>.json` (CWD 기준 상대 경로) 또는 절대 경로로
+명시 선택한다. 예:
 `--provider-file /Users/ctype/workspace/LLMStudy/base-harness/providers/basalt.json`.
 디렉터리 스캔이나 자동 선택은 없으며, 파일은 `--provider-file`/`provider_file`/
 `LLM_PROVIDER_FILE`로 지정했을 때만 쓰인다.
 
-**유지되는 예시 provider 파일** (`providers/`):
+**프로젝트 provider 파일** (`providers/`):
 
-- `basalt.example.json`: Basalt 외부 엔드포인트 `https://basalt.ctype.cloud/v1`
+- `basalt.json`: Basalt 외부 엔드포인트 `https://basalt.ctype.cloud/v1`
   (Cloudflare Tunnel 내부에서만 `http://127.0.0.1:8080`으로 전달). 키: `BASALT_API_KEY`.
-- `basalt-lan.example.json`: LAN Basalt `http://192.168.50.199:8080/v1`,
-  `qwen3.8-flash-next`, `BASALT_API_KEY`, `timeout_s` 600, `max_tokens` 4096,
-  `reasoning_effort` `"none"`. 키 파일을 쓰는 예시(`run_owasp`, `run_remote_smoke`,
-  `run_sqlmap_agent`)가 사용한다.
-- `spark-qwen3.8-27b.example.json`: 미래 Spark Qwen3.8-27B 전환 준비 파일.
-  지원이 확인되지 않은 `reasoning_effort`를 생략했고 엔드포인트는 접속할 수 없는
-  `.invalid` placeholder다. Spark를 배포하거나 접촉하지 않는다.
+- `spark-vllm-27b.json`, `spark-qwen3.8-27b.json`: Spark 제공자 설정.
+- `openai-gpt-6-luna.json`: OpenAI `gpt-6-luna`, `reasoning: {"effort": "medium"}`.
 
 **예시 스크립트**: live/외부 예시는 모두 `--provider-file PATH`를 받는다(플래그 >
 `LLM_PROVIDER_FILE` > 오류). `--live` 없이 실행하는 오프라인 데모는
@@ -103,7 +105,7 @@ ScriptedClient)도 그대로 지원한다.
 `LLM_REASONING_EFFORT`, `LLM_MAX_RETRIES` 중 하나라도 비어 있지 않으면 더 이상
 폴백하지 않고 해당 변수 이름을 나열하며 시작 오류(종료 코드 2)가 난다. 해결:
 
-1. 값들을 `provider-1` JSON(예: `providers/basalt.example.json` 복사본)으로 옮긴다.
+1. 값들을 `providers/`의 `provider-1` JSON으로 옮긴다.
 2. `.env`에 `LLM_PROVIDER_FILE=<JSON 경로>`를 설정하거나 `--provider-file`을 쓴다.
 3. `.env`/환경에서 위 `LLM_*` 줄을 삭제한다(빈 값은 무시된다).
 4. 키는 JSON의 `api_key_env`가 가리키는 변수에 둔다. 기존 `LLM_API_KEY`는 비밀값이므로

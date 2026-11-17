@@ -16,7 +16,7 @@ from base_harness.app import Harness
 from base_harness.config import Approval, HarnessConfig, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.errors import EngineError, ModelError
-from base_harness.model import OpenAICompatClient, ScriptedClient
+from base_harness.model import ScriptedClient
 from base_harness.planner import Planner, PlannerError
 from base_harness.protocols import (
     IntentPlanner,
@@ -1230,7 +1230,7 @@ def test_model_clients_thread_safety_under_concurrency():
     from types import SimpleNamespace
 
     from base_harness.config import ModelConfig
-    from base_harness.model.openai_compat import _normalize
+    from base_harness.model.responses import ResponsesAdapter
 
     responses = [_text(f"resp-{i}") for i in range(16)]
     scripted = ScriptedClient(responses)
@@ -1242,20 +1242,15 @@ def test_model_clients_thread_safety_under_concurrency():
         outputs = list(pool.map(call_scripted, range(16)))
     assert len(outputs) == 16 and len(scripted.calls) == 16
 
-    client = OpenAICompatClient(ModelConfig())
+    adapter = ResponsesAdapter(ModelConfig(), None)
     fake_raw = SimpleNamespace(
-        choices=[
+        status="completed",
+        output=[
             SimpleNamespace(
-                finish_reason="tool_calls",
-                message=SimpleNamespace(
-                    content="",
-                    tool_calls=[
-                        SimpleNamespace(
-                            id="call_1",
-                            function=SimpleNamespace(name="read", arguments="{}"),
-                        )
-                    ],
-                ),
+                type="function_call",
+                call_id="call_1",
+                name="read",
+                arguments="{}",
             )
         ],
         usage=None,
@@ -1263,9 +1258,7 @@ def test_model_clients_thread_safety_under_concurrency():
     )
 
     def norm(_i: int) -> str:
-        return _normalize(fake_raw, 0.0, client._tool_call_ids, client._lock).message.tool_calls[
-            0
-        ].id
+        return adapter.normalize(fake_raw, 0.0).message.tool_calls[0].id
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         call_ids = list(pool.map(norm, range(20)))

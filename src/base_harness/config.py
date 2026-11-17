@@ -31,7 +31,7 @@ class ModelConfig:
     api_key: str = field(default="lm-studio", repr=False)
     timeout_s: float = 600.0
     temperature: float = 0.0
-    max_tokens: int = 2048
+    max_output_tokens: int = 2048
     reasoning_effort: str = "none"  # 빈 문자열이면 요청에 넣지 않는다
     max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
@@ -178,7 +178,13 @@ def resolve_provider_file(
 
 _PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})
 _PROVIDER_OPTIONAL = frozenset(
-    {"timeout_s", "temperature", "max_tokens", "reasoning_effort", "max_retries"}
+    {
+        "timeout_s",
+        "temperature",
+        "max_output_tokens",
+        "reasoning",
+        "max_retries",
+    }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
@@ -255,11 +261,16 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
         )
 
     defaults = ModelConfig()
-    reasoning_effort = (
-        _provider_string(document, where, "reasoning_effort")
-        if "reasoning_effort" in document
-        else ""
-    )
+    if "reasoning" in document:
+        reasoning = document["reasoning"]
+        if not isinstance(reasoning, dict) or set(reasoning) != {"effort"}:
+            raise ConfigError(f"{where} reasoning must contain only a nonempty effort string")
+        effort = reasoning["effort"]
+        if not isinstance(effort, str) or not effort.strip():
+            raise ConfigError(f"{where} reasoning must contain only a nonempty effort string")
+        reasoning_effort = effort.strip()
+    else:
+        reasoning_effort = ""
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -268,7 +279,9 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
         temperature=_provider_number(
             document, where, "temperature", defaults.temperature, minimum=0.0, inclusive=True
         ),
-        max_tokens=_provider_integer(document, where, "max_tokens", defaults.max_tokens, minimum=1),
+        max_output_tokens=_provider_integer(
+            document, where, "max_output_tokens", defaults.max_output_tokens, minimum=1
+        ),
         reasoning_effort=reasoning_effort,
         max_retries=_provider_integer(
             document, where, "max_retries", defaults.max_retries, minimum=0

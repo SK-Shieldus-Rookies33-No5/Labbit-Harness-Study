@@ -1,0 +1,372 @@
+"""Deterministic Responses coverage; all SDK calls use fakes or MockTransport."""
+
+from __future__ import annotations
+
+import copy
+import json
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import Mock, patch
+
+import httpx
+import openai
+import pytest
+from openai.types.responses import Response
+
+from base_harness.config import ModelConfig
+from base_harness.errors import ModelError
+from base_harness.model import OpenAICompatClient
+from base_harness.protocols import ModelClient
+from base_harness.types import FinishReason, Message, ToolCall
+
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "inspect",
+        "description": "Inspect a URL",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+    },
+}
+
+
+def response(*output: dict[str, Any], **extra: Any) -> Response:
+    return Response.model_validate(
+        {
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-6-luna",
+            "status": "completed",
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "output": list(output),
+            "usage": {
+                "input_tokens": 2,
+                "output_tokens": 3,
+                "total_tokens": 5,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 1},
+            },
+            **extra,
+        }
+    )
+
+
+def text(value: str = "hello") -> dict[str, Any]:
+    return {
+        "id": "msg_test",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": value, "annotations": []}],
+    }
+
+
+def function(arguments: str = '{"url": "https://example.test"}') -> dict[str, Any]:
+    return {
+        "id": "fc_item_id",
+        "type": "function_call",
+        "call_id": "call_test",
+        "name": "inspect",
+        "arguments": arguments,
+        "status": "completed",
+    }
+
+
+def fake_client(*results: Any) -> tuple[openai.OpenAI, Mock]:
+    create = Mock(side_effect=results)
+    return cast(openai.OpenAI, SimpleNamespace(responses=SimpleNamespace(create=create))), create
+
+
+def test_default_responses_text_protocol_usage_and_latency() -> None:
+    fake, create = fake_client(response(text("one"), text("two")))
+    client = OpenAICompatClient(ModelConfig(max_output_tokens=123), client=fake)
+    assert isinstance(client, ModelClient)
+    with patch("base_harness.model.openai_compat.time.monotonic", side_effect=[1.0, 1.5]):
+        result = client.complete([Message("system", "rules"), Message("user", "hi")], [])
+    assert result.message == Message("assistant", "onetwo")
+    assert result.finish_reason is FinishReason.STOP
+    assert result.model == "gpt-6-luna"
+    assert result.latency_s == 0.5
+    assert result.usage == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+    payload = create.call_args.kwargs
+    assert payload["input"] == [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": "hi"},
+    ]
+    assert payload["max_output_tokens"] == 123
+    assert not {"messages", "max_tokens", "reasoning_effort", "response_format"} & payload.keys()
+
+
+def test_medium_reasoning_function_and_tool_result_round_trip() -> None:
+    reasoning = {
+        "id": "rs_test",
+        "type": "reasoning",
+        "encrypted_content": "opaque-test-content",
+        "summary": [{"type": "summary_text", "text": "summary"}],
+    }
+    fake, create = fake_client(response(reasoning, function()), response(text("done")))
+    client = OpenAICompatClient(
+        ModelConfig(model="gpt-6-luna", reasoning_effort="medium", max_output_tokens=8192),
+        client=fake,
+    )
+    original = copy.deepcopy(TOOL)
+    first = client.complete([Message("user", "inspect")], [TOOL])
+    assert first.finish_reason is FinishReason.TOOL_CALLS
+    call = first.message.tool_calls[0]
+    assert call == ToolCall(
+        "call_test", "inspect", {"url": "https://example.test"}, '{"url": "https://example.test"}'
+    )
+    assert call.id != "fc_item_id"
+    assert first.reasoning == "summary"
+    assert (
+        client.complete(
+            [
+                Message("user", "inspect"),
+                first.message,
+                Message("tool", "result", tool_call_id=call.id, name=call.name),
+            ],
+            [TOOL],
+        ).message.content
+        == "done"
+    )
+    for sent in create.call_args_list:
+        payload = sent.kwargs
+        assert payload["reasoning"] == {"effort": "medium"}
+        assert payload["max_output_tokens"] == 8192
+        assert payload["store"] is False
+        assert payload["include"] == ["reasoning.encrypted_content"]
+        assert not {"temperature", "top_p", "logprobs", "max_tokens"} & payload.keys()
+        assert payload["tools"] == [{"type": "function", "strict": False, **TOOL["function"]}]
+    assert create.call_args.kwargs["input"] == [
+        {"role": "user", "content": "inspect"},
+        {**reasoning, "summary": []},
+        {
+            "type": "function_call",
+            "call_id": "call_test",
+            "name": "inspect",
+            "arguments": call.raw_arguments,
+        },
+        {"type": "function_call_output", "call_id": "call_test", "output": "result"},
+    ]
+    assert original == TOOL
+
+
+@pytest.mark.parametrize("effort", ["none", "", "medium", "high"])
+def test_reasoning_and_sampling_fields(effort: str) -> None:
+    fake, create = fake_client(response(text()))
+    OpenAICompatClient(ModelConfig(reasoning_effort=effort, temperature=0.7), client=fake).complete(
+        [], []
+    )
+    payload = create.call_args.kwargs
+    assert payload.get("reasoning") == ({"effort": effort} if effort else None)
+    assert ("temperature" in payload) == (effort == "none")
+    assert not {"top_p", "logprobs", "top_logprobs"} & payload.keys()
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", "null", '"text"'])
+def test_invalid_arguments_preserve_tool_error_contract(raw: str) -> None:
+    fake, _ = fake_client(response(function(raw)))
+    call = OpenAICompatClient(ModelConfig(), client=fake).complete([], []).message.tool_calls[0]
+    assert call.raw_arguments == raw
+    assert call.arguments is None
+    assert call.parse_error
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "expected"),
+    [
+        ("completed", None, FinishReason.TOOL_CALLS),
+        ("incomplete", "max_output_tokens", FinishReason.LENGTH),
+        ("incomplete", "content_filter", FinishReason.OTHER),
+    ],
+)
+def test_status_normalization_with_calls(status, detail, expected) -> None:
+    fake, _ = fake_client(
+        response(
+            function(), status=status, incomplete_details={"reason": detail} if detail else None
+        )
+    )
+    result = OpenAICompatClient(ModelConfig(), client=fake).complete([], [])
+    assert result.finish_reason is expected
+
+
+def test_empty_truncated_output_and_refusal() -> None:
+    refused = text()
+    refused["content"] = [{"type": "refusal", "refusal": "cannot comply"}]
+    fake, _ = fake_client(
+        response(status="incomplete", incomplete_details={"reason": "max_output_tokens"}),
+        response(refused),
+    )
+    client = OpenAICompatClient(ModelConfig(), client=fake)
+    assert client.complete([], []).finish_reason is FinishReason.LENGTH
+    result = client.complete([], [])
+    assert result.message.content == "cannot comply"
+    assert result.finish_reason is FinishReason.OTHER
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        SimpleNamespace(status="completed"),
+        SimpleNamespace(status="completed", output=[]),
+        SimpleNamespace(status="cancelled"),
+        SimpleNamespace(status="in_progress"),
+        SimpleNamespace(status="completed", output=[SimpleNamespace(type="function_call")]),
+        SimpleNamespace(status="completed", output=[SimpleNamespace(type="message", content=None)]),
+        SimpleNamespace(status="completed", output=[SimpleNamespace(type="unexpected")]),
+    ],
+)
+def test_malformed_responses_raise_model_error(malformed) -> None:
+    fake, create = fake_client(malformed)
+    with pytest.raises(ModelError) as caught:
+        OpenAICompatClient(ModelConfig(), client=fake).complete([], [])
+    assert not caught.value.retryable
+    assert create.call_count == 1
+
+
+@pytest.mark.parametrize("code", ["server_error", "rate_limit_exceeded", "invalid_prompt"])
+def test_failed_response_retry_and_exhaustion(code: str) -> None:
+    failed = SimpleNamespace(status="failed", error=SimpleNamespace(code=code))
+    fake, create = fake_client(failed, failed)
+    sleep = Mock()
+    with pytest.raises(ModelError) as caught:
+        OpenAICompatClient(ModelConfig(max_retries=1), client=fake, sleep=sleep).complete([], [])
+    retryable = code != "invalid_prompt"
+    assert caught.value.retryable is retryable
+    assert create.call_count == (2 if retryable else 1)
+    assert sleep.call_count == int(retryable)
+
+
+@pytest.mark.parametrize("kind", ["connection", "timeout", "rate", "internal", "bad_request"])
+def test_sdk_api_error_mapping(kind: str) -> None:
+    request = httpx.Request("POST", "https://provider.example.invalid/v1/responses")
+    if kind == "connection":
+        error = openai.APIConnectionError(request=request)
+    elif kind == "timeout":
+        error = openai.APITimeoutError(request=request)
+    else:
+        cls, status = {
+            "rate": (openai.RateLimitError, 429),
+            "internal": (openai.InternalServerError, 500),
+            "bad_request": (openai.BadRequestError, 400),
+        }[kind]
+        error = cls("test failure", response=httpx.Response(status, request=request), body=None)
+    fake, create = fake_client(error, response(text()))
+    sleep = Mock()
+    client = OpenAICompatClient(ModelConfig(max_retries=1), client=fake, sleep=sleep)
+    if kind == "bad_request":
+        with pytest.raises(ModelError) as caught:
+            client.complete([], [])
+        assert not caught.value.retryable
+        assert caught.value.__cause__ is error
+        assert create.call_count == 1
+    else:
+        assert client.complete([], []).message.content == "hello"
+        assert create.call_count == 2
+        sleep.assert_called_once_with(1.0)
+
+
+def test_duplicate_ids_and_fallback_arguments_in_history() -> None:
+    fake, create = fake_client(response(function()), response(function()), response(text()))
+    client = OpenAICompatClient(ModelConfig(), client=fake)
+    first = client.complete([], []).message
+    second = client.complete([], []).message
+    assert first.tool_calls[0].id != second.tool_calls[0].id
+    fallback = ToolCall("fallback", "inspect", {"a": 1})
+    client.complete([first, second, Message("assistant", "note", (fallback,))], [])
+    items = create.call_args.kwargs["input"]
+    assert items[1]["call_id"] == second.tool_calls[0].id
+    assert items[-2] == {"role": "assistant", "content": "note"}
+    assert json.loads(items[-1]["arguments"]) == {"a": 1}
+
+
+def test_reasoning_replay_is_isolated_when_provider_reuses_call_ids() -> None:
+    def reason(value: str) -> dict[str, Any]:
+        return {
+            "type": "reasoning",
+            "id": f"rs_{value}",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": value}],
+            "encrypted_content": f"encrypted_{value}",
+        }
+
+    fake, create = fake_client(
+        response(reason("first"), function()),
+        response(reason("second"), function()),
+        response(text()),
+        response(text()),
+    )
+    client = OpenAICompatClient(ModelConfig(reasoning_effort="medium"), client=fake)
+    first = client.complete([], [])
+    second = client.complete([], [])
+    assert first.reasoning == "first"
+    assert second.reasoning == "second"
+    for result in (first, second):
+        call = result.message.tool_calls[0]
+        client.complete([result.message, Message("tool", "result", tool_call_id=call.id)], [TOOL])
+        items = create.call_args.kwargs["input"]
+        assert items[0]["encrypted_content"] == f"encrypted_{result.reasoning}"
+        assert items[1]["call_id"] == call.id
+        assert items[2]["call_id"] == call.id
+
+
+def test_text_format_is_translated_and_scoped_to_tool_free_requests() -> None:
+    fmt = {
+        "type": "json_schema",
+        "json_schema": {"name": "plan", "schema": {"type": "object"}, "strict": True},
+    }
+    fake, create = fake_client(response(text()), response(text()))
+    client = OpenAICompatClient(ModelConfig(), client=fake, response_format=fmt)
+    client.complete([], [])
+    assert create.call_args.kwargs["text"] == {
+        "format": {"type": "json_schema", **fmt["json_schema"]}
+    }
+    client.complete([], [TOOL])
+    assert "text" not in create.call_args.kwargs
+
+
+def test_json_object_format_and_invalid_format() -> None:
+    fake, create = fake_client(response(text()))
+    client = OpenAICompatClient(ModelConfig(), client=fake, response_format={"type": "json_object"})
+    client.complete([], [])
+    assert create.call_args.kwargs["text"] == {"format": {"type": "json_object"}}
+    for invalid in ({}, "json_object"):
+        with pytest.raises(ValueError, match="response_format"):
+            OpenAICompatClient(ModelConfig(), client=fake, response_format=cast(Any, invalid))
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_sdk_retry_exhaustion(retries: int) -> None:
+    error = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+    fake, create = fake_client(*([error] * (retries + 1)))
+    sleep = Mock()
+    client = OpenAICompatClient(ModelConfig(max_retries=retries), client=fake, sleep=sleep)
+    with pytest.raises(ModelError) as caught:
+        client.complete([], [])
+    assert caught.value.retryable
+    assert caught.value.__cause__ is error
+    assert create.call_count == retries + 1
+    assert sleep.call_count == retries
+
+
+def test_sdk_routes_to_responses_endpoint_without_network() -> None:
+    seen: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=response(text()).model_dump(mode="json"))
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(transport)) as http_client,
+        openai.OpenAI(
+            api_key="test-only",
+            base_url="https://provider.example.invalid/v1",
+            http_client=http_client,
+            max_retries=0,
+        ) as sdk,
+    ):
+        assert OpenAICompatClient(ModelConfig(), client=sdk).complete([], []).message.content
+    assert seen[0].url.path == "/v1/responses"
+    assert json.loads(seen[0].content)["max_output_tokens"] == 2048

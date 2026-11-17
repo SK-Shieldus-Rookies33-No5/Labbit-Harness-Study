@@ -73,7 +73,7 @@ def test_provider_file_loads_key_from_named_environment(tmp_path):
             **PROVIDER,
             "timeout_s": 12.5,
             "temperature": 0.25,
-            "max_tokens": 512,
+            "max_output_tokens": 512,
             "max_retries": 0,
         },
     )
@@ -92,17 +92,34 @@ def test_provider_file_loads_key_from_named_environment(tmp_path):
     assert config.model.provider_file == str(path)
     assert config.model.timeout_s == 12.5
     assert config.model.temperature == 0.25
-    assert config.model.max_tokens == 512
+    assert config.model.max_output_tokens == 512
     assert config.model.max_retries == 0
     assert config.model.reasoning_effort == ""
 
 
-def test_provider_reasoning_effort_is_explicit_opt_in(tmp_path):
-    path = _provider_file(tmp_path, {**PROVIDER, "reasoning_effort": "high"})
+def test_provider_reasoning_is_explicit_opt_in(tmp_path):
+    path = _provider_file(tmp_path, {**PROVIDER, "reasoning": {"effort": "high"}})
     config = HarnessConfig.from_env(
         {"LLM_PROVIDER_FILE": str(path), "PROVIDER_API_KEY": secrets.token_urlsafe()}
     )
     assert config.model.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("key", ["api_mode", "max_tokens", "reasoning_effort"])
+def test_provider_rejects_legacy_settings(tmp_path, key):
+    with pytest.raises(ConfigError, match="unknown"):
+        load_model_config(
+            _provider_file(tmp_path, {**PROVIDER, key: "legacy"}),
+            {"PROVIDER_API_KEY": "test-only"},
+        )
+
+
+def test_luna_provider_selects_medium_responses():
+    path = Path(__file__).resolve().parent.parent / "providers" / "openai-gpt-6-luna.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    config = load_model_config(path, {document["api_key_env"]: "test-only"})
+    assert config.model == "gpt-6-luna"
+    assert config.reasoning_effort == "medium"
 
 
 @pytest.mark.parametrize(
@@ -119,9 +136,13 @@ def test_provider_reasoning_effort_is_explicit_opt_in(tmp_path):
         ({**PROVIDER, "timeout_s": True}, "timeout_s must be a finite number"),
         ({**PROVIDER, "timeout_s": 0}, "timeout_s must be > 0"),
         ({**PROVIDER, "temperature": -1}, "temperature must be >= 0"),
-        ({**PROVIDER, "max_tokens": 1.5}, "max_tokens must be an integer"),
+        ({**PROVIDER, "max_output_tokens": 1.5}, "max_output_tokens must be an integer"),
         ({**PROVIDER, "max_retries": -1}, "max_retries must be an integer"),
-        ({**PROVIDER, "reasoning_effort": ""}, "reasoning_effort must be a nonempty string"),
+        ({**PROVIDER, "reasoning": {"effort": ""}}, "reasoning must contain"),
+        ({**PROVIDER, "reasoning": {"effort": None}}, "reasoning must contain"),
+        ({**PROVIDER, "reasoning": "medium"}, "reasoning must contain"),
+        ({**PROVIDER, "reasoning": {}}, "reasoning must contain"),
+        ({**PROVIDER, "reasoning": {"effort": "medium", "other": 1}}, "reasoning must contain"),
     ],
 )
 def test_provider_file_validation_is_strict(tmp_path, payload, match):
@@ -152,9 +173,9 @@ def test_provider_requires_named_environment_value(tmp_path):
         HarnessConfig.from_env({"LLM_PROVIDER_FILE": str(path)})
 
 
-def test_example_provider_files_are_secret_free():
+def test_project_provider_files_are_secret_free():
     providers = Path(__file__).resolve().parent.parent / "providers"
-    for path in sorted(providers.glob("*.example.json")):
+    for path in sorted(providers.glob("*.json")):
         document = json.loads(path.read_text(encoding="utf-8"))
         assert "api_key" not in document, path.name
         assert document["schema_version"] == "provider-1", path.name
@@ -179,10 +200,10 @@ def test_provider_preflight_is_network_free_and_never_prints_key(tmp_path, monke
     assert result["compatibility"]["tool_calling"]["provider_verified"] is False
     assert result["compatibility"]["json_output"]["native_response_format"] == "not_requested"
     assert result["compatibility"]["reasoning"]["accepted_response_fields"] == [
-        "reasoning_content",
-        "reasoning",
+        "summary",
+        "content",
     ]
-    assert result["compatibility"]["reasoning_effort"]["request_field"] == "omitted"
+    assert result["compatibility"]["reasoning"]["request_field"] == "omitted"
 
 
 @pytest.mark.parametrize(

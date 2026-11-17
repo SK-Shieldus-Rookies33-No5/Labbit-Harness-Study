@@ -1,7 +1,7 @@
 """Run the existing SQLite scan with an audited curl model transport.
 
 Model settings come only from a provider-1 JSON selected by --provider-file (wins) or
-LLM_PROVIDER_FILE, e.g. providers/basalt-lan.example.json. The secret is read from the key file
+LLM_PROVIDER_FILE, e.g. providers/basalt.json. The secret is read from the key file
 into an isolated environment mapping; no other process environment value is used.
 """
 

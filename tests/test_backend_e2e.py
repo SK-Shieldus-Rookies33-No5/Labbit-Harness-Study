@@ -396,8 +396,8 @@ def test_inspect_live_provider_applies_bounded_overrides_for_provider_file(
                 "api_key_env": "BACKEND_OVERRIDE_API_KEY",
                 "timeout_s": 600,
                 "temperature": 0,
-                "max_tokens": 8192,
-                "reasoning_effort": "medium",
+                "max_output_tokens": 8192,
+                "reasoning": {"effort": "medium"},
                 "max_retries": 2,
             }
         ),
@@ -409,21 +409,21 @@ def test_inspect_live_provider_applies_bounded_overrides_for_provider_file(
     assert model_cfg is not None
     assert model_cfg.timeout_s == 45.0
     assert model_cfg.temperature == 0.0
-    assert model_cfg.max_tokens == 2048
+    assert model_cfg.max_output_tokens == 2048
     assert model_cfg.reasoning_effort == "none"
     assert model_cfg.max_retries == 0
     assert probe.file_config == {
         "timeout_s": 600.0,
         "temperature": 0.0,
-        "max_tokens": 8192,
-        "reasoning_effort": "medium",
+        "max_output_tokens": 8192,
+        "reasoning": {"effort": "medium"},
         "max_retries": 2,
     }
     assert probe.effective_config == {
         "timeout_s": 45.0,
         "temperature": 0.0,
-        "max_tokens": 2048,
-        "reasoning_effort": "none",
+        "max_output_tokens": 2048,
+        "reasoning": {"effort": "none"},
         "max_retries": 0,
     }
     assert secret_val not in json.dumps(probe.to_safe_dict())
@@ -437,8 +437,8 @@ def _provider_doc(**overrides: Any) -> str:
         "api_key_env": "SEL_TEST_API_KEY",
         "timeout_s": 600,
         "temperature": 0,
-        "max_tokens": 8192,
-        "reasoning_effort": "medium",
+        "max_output_tokens": 8192,
+        "reasoning": {"effort": "medium"},
         "max_retries": 2,
     }
     doc.update(overrides)
@@ -579,7 +579,7 @@ def test_caps_are_applied_reported_and_probe_false_stays_offline(
 
     probe, cfg = mod.inspect_live_provider(provider_file=provider, probe=False)
     assert probe.available is True and cfg is not None
-    assert (cfg.timeout_s, cfg.max_tokens, cfg.reasoning_effort, cfg.max_retries) == (
+    assert (cfg.timeout_s, cfg.max_output_tokens, cfg.reasoning_effort, cfg.max_retries) == (
         45.0,
         2048,
         "none",
@@ -589,8 +589,8 @@ def test_caps_are_applied_reported_and_probe_false_stays_offline(
     assert probe.file_config == {
         "timeout_s": 600.0,
         "temperature": 0.0,
-        "max_tokens": 8192,
-        "reasoning_effort": "medium",
+        "max_output_tokens": 8192,
+        "reasoning": {"effort": "medium"},
         "max_retries": 2,
     }
     assert probe.effective_config["timeout_s"] == 45.0
@@ -599,67 +599,66 @@ def test_caps_are_applied_reported_and_probe_false_stays_offline(
     assert calls == []
 
     # Values already below the caps are kept.
-    provider.write_text(_provider_doc(timeout_s=10, max_tokens=512), encoding="utf-8")
+    provider.write_text(_provider_doc(timeout_s=10, max_output_tokens=512), encoding="utf-8")
     _, small = mod.inspect_live_provider(provider_file=provider, probe=False)
-    assert small is not None and small.timeout_s == 10.0 and small.max_tokens == 512
+    assert small is not None and small.timeout_s == 10.0 and small.max_output_tokens == 512
 
 
 def test_metadata_capturing_wrapper_sanitizes_completion_and_excludes_raw_text() -> None:
     mod = _load_backend_module()
     planner_resp = SimpleNamespace(
-        id="resp_1",
-        object="chat.completion",
-        created=1,
+        status="completed",
         model="fake-qwen",
-        choices=[
+        output=[
             SimpleNamespace(
-                finish_reason="stop",
-                message=SimpleNamespace(
-                    role="assistant",
-                    content='```json\n{"action":"complete","summary":"done","intents":[]}\n```',
-                    tool_calls=None,
-                    model_extra={"reasoning": "SECRET_REASONING_TRACE"},
-                ),
-            )
+                type="reasoning",
+                summary=[SimpleNamespace(text="SECRET_REASONING_TRACE")],
+                content=[],
+                encrypted_content="encrypted-secret",
+                id="reasoning-1",
+            ),
+            SimpleNamespace(
+                type="message",
+                content=[
+                    SimpleNamespace(
+                        type="output_text",
+                        text='```json\n{"action":"complete","summary":"done","intents":[]}\n```',
+                    )
+                ],
+            ),
         ],
         usage=SimpleNamespace(
-            prompt_tokens=100,
-            completion_tokens=50,
+            input_tokens=100,
+            output_tokens=50,
             total_tokens=150,
-            completion_tokens_details=SimpleNamespace(reasoning_tokens=20),
+            output_tokens_details=SimpleNamespace(reasoning_tokens=20),
         ),
+        incomplete_details=None,
+        error=None,
     )
     worker_resp = SimpleNamespace(
-        id="resp_2",
-        object="chat.completion",
-        created=2,
+        status="completed",
         model="fake-qwen",
-        choices=[
+        output=[
             SimpleNamespace(
-                finish_reason="tool_calls",
-                message=SimpleNamespace(
-                    role="assistant",
-                    content="",
-                    tool_calls=[
-                        SimpleNamespace(
-                            id="call_1",
-                            function=SimpleNamespace(
-                                name="http_request",
-                                arguments='{"url":"http://127.0.0.1/SECRET_ARG"}',
-                            ),
-                        )
-                    ],
-                    model_extra={},
-                ),
+                type="function_call",
+                call_id="call_1",
+                name="http_request",
+                arguments='{"url":"http://127.0.0.1/SECRET_ARG"}',
             )
         ],
-        usage=SimpleNamespace(prompt_tokens=200, completion_tokens=2048, total_tokens=2248),
+        usage=SimpleNamespace(input_tokens=200, output_tokens=2048, total_tokens=2248),
+        incomplete_details=None,
+        error=None,
     )
     responses = iter([planner_resp, worker_resp])
-    fake_sdk = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_kw: next(responses)))
+    fake_sdk = SimpleNamespace(responses=SimpleNamespace(create=lambda **_kw: next(responses)))
+    cfg = ModelConfig(
+        model="fake-qwen",
+        max_output_tokens=2048,
+        reasoning_effort="none",
+        max_retries=0,
     )
-    cfg = ModelConfig(model="fake-qwen", max_tokens=2048, reasoning_effort="none", max_retries=0)
     wrapper = mod._MetadataCapturingOpenAI(fake_sdk, cfg)
 
     planner_client = OpenAICompatClient(
@@ -694,12 +693,12 @@ def test_metadata_capturing_wrapper_sanitizes_completion_and_excludes_raw_text()
     assert p_rec["request"]["response_format_type"] == "json_object"
     assert p_rec["request"]["planner_round_index"] == 2
     assert p_rec["request"]["prior_summaries_count"] == 1
-    assert p_rec["response"]["finish_reason"] == "stop"
+    assert p_rec["response"]["finish_reason"] == "completed"
     assert p_rec["response"]["content_starts_with_fence"] is True
     assert p_rec["response"]["content_json_valid"] is False
     assert p_rec["response"]["content_json_error"].startswith("JSONDecodeError")
     assert p_rec["response"]["reasoning_present"] is True
-    assert p_rec["response"]["reasoning_source"] == "model_extra.reasoning"
+    assert p_rec["response"]["reasoning_source"] == "output.reasoning"
     assert p_rec["response"]["reasoning_length"] == len("SECRET_REASONING_TRACE")
     assert p_rec["response"]["usage"]["reasoning_tokens"] == 20
     assert p_rec["response"]["token_truncated"] is False

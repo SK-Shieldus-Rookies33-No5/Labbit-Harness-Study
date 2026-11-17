@@ -57,8 +57,8 @@ def provider(path: Path, model: str, **extra: Any) -> str:
         "api_key_env": "BASALT_API_KEY",
         "timeout_s": 33,
         "temperature": 0.25,
-        "max_tokens": 777,
-        "reasoning_effort": "none",
+        "max_output_tokens": 777,
+        "reasoning": {"effort": "none"},
         "max_retries": 5,
         **extra,
     }
@@ -120,7 +120,7 @@ def test_live_flag_selects_provider_file(
         module.main([*live_argv(name, tmp_path), "--provider-file", files[0]])
     model = seen[0].model
     assert (model.model, model.provider_file, model.api_key) == ("model-a", files[0], KEY)
-    assert (model.timeout_s, model.max_tokens, model.max_retries) == (33, 777, 5)
+    assert (model.timeout_s, model.max_output_tokens, model.max_retries) == (33, 777, 5)
 
 
 @pytest.mark.parametrize("name", FROM_ENV_EXAMPLES)
@@ -294,8 +294,8 @@ def test_sqlmap_agent_records_effective_values_and_flag_wins(
     assert recorded["provider_file"] == files[0]
     assert recorded["base_url"] == "http://127.0.0.1:9/v1"
     assert recorded["model_timeout_s"] == 33
-    assert (recorded["temperature"], recorded["max_tokens"]) == (0.25, 777)
-    assert (recorded["reasoning_effort"], recorded["max_retries"]) == ("none", 5)
+    assert (recorded["temperature"], recorded["max_output_tokens"]) == (0.25, 777)
+    assert (recorded["reasoning"], recorded["max_retries"]) == ({"effort": "none"}, 5)
     assert KEY not in text
 
 
@@ -317,33 +317,22 @@ def test_sqlmap_agent_env_selector_without_flag(
     assert module.load_model(args).model == "model-b"
 
 
-def test_all_example_provider_files_are_secret_free_and_parse() -> None:
-    paths = sorted((ROOT / "providers").glob("*.example.json"))
+def test_all_project_provider_files_are_secret_free_and_parse() -> None:
+    paths = sorted((ROOT / "providers").glob("*.json"))
     assert {p.name for p in paths} >= {
-        "basalt.example.json",
-        "basalt-lan.example.json",
-        "spark-qwen3.8-27b.example.json",
+        "basalt.json",
+        "spark-vllm-27b.json",
+        "spark-qwen3.8-27b.json",
+        "openai-gpt-6-luna.json",
     }
     for path in paths:
         raw = json.loads(path.read_text(encoding="utf-8"))
         assert "api_key" not in raw
+        assert not {"api_mode", "max_tokens", "reasoning_effort"} & raw.keys()
+        if raw.get("reasoning", {}).get("effort") != "none":
+            assert "temperature" not in raw
         env_name = raw["api_key_env"]
         assert re.fullmatch(r"[A-Z][A-Z0-9_]*", env_name), path
         model = load_model_config(path, {env_name: "dummy"})
         assert model.api_key == "dummy"
         assert model.provider_file == str(path)
-
-
-def test_lan_example_matches_documented_values() -> None:
-    raw = json.loads((ROOT / "providers" / "basalt-lan.example.json").read_text(encoding="utf-8"))
-    assert raw == {
-        "schema_version": "provider-1",
-        "base_url": "http://192.168.50.199:8080/v1",
-        "model": "qwen3.8-flash-next",
-        "api_key_env": "BASALT_API_KEY",
-        "timeout_s": 600,
-        "temperature": 0,
-        "max_tokens": 4096,
-        "reasoning_effort": "none",
-        "max_retries": 2,
-    }
