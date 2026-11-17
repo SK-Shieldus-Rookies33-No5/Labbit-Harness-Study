@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from base_harness.config import ToolLimits
+from base_harness.redaction import harvest_record_secrets, mask_known_secrets
 from base_harness.tools.builtin import http_tools
 from base_harness.tools.transactions import (
     MASK,
@@ -209,6 +210,89 @@ def test_compare_identical_and_unknown() -> None:
     kit.call("http_request", "b", url="http://localhost")
     assert "body: identical" in kit.call("http_compare", baseline_id="a", test_id="b").content
     assert kit.call("http_compare", baseline_id="a", test_id="zzz").is_error
+
+
+def test_model_facing_header_output_masks_credentials_but_store_keeps_raw() -> None:
+    """Regression: a live worker copied a raw Set-Cookie value out of tool output into a finding."""
+    cookies = {"a": "session-secret-aaaa", "b": "session-secret-bbbb"}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        key = "b" if "second" in str(request.url) else "a"
+        return json_response(
+            {"items": [{"id": 1, "name": "alpha"}]},
+            **{
+                "Set-Cookie": f"sid={cookies[key]}; HttpOnly; Path=/",
+                "X-Auth-Token": "header-token-zzzz",
+                "X-Layer": "app",
+            },
+        )
+
+    kit = Kit(respond)
+    summary = kit.call("http_request", "c1", url="http://localhost/first").content
+    kit.call("http_request", "c2", url="http://localhost/second")
+    headers = kit.call("http_extract", "c3", transaction_id="c1", part="headers").content
+    cookie = kit.call(
+        "http_extract", "c4", transaction_id="c1", part="header", name="Set-Cookie"
+    ).content
+    compared = kit.call("http_compare", "c5", baseline_id="c1", test_id="c2").content
+
+    for shown in (summary, headers, cookie, compared):
+        assert "session-secret" not in shown and "header-token-zzzz" not in shown
+    # Cookie name and attributes stay inspectable; non-credential headers are untouched.
+    assert f"set-cookie: sid={MASK}; HttpOnly; Path=/" in summary
+    assert cookie == f"sid={MASK}; HttpOnly; Path=/"
+    assert "x-layer: app" in headers.lower() and '"alpha"' in summary
+    assert "header set-cookie:" in compared and "(masked values differ)" in compared
+
+    # The internal store still holds the original exchange for trusted evidence verification.
+    raw = kit.store.get("run", "c1")
+    raw_headers = {h["name"].lower(): h["value"] for h in raw["response"]["headers"]}
+    assert raw_headers["set-cookie"] == "sid=session-secret-aaaa; HttpOnly; Path=/"
+    assert raw_headers["x-auth-token"] == "header-token-zzzz"
+
+
+def test_known_secret_masking_uses_only_observed_structured_values() -> None:
+    record = {
+        "transaction_id": "t1",
+        "request": {
+            "url": "http://localhost/api?token=query-token-1234&page=2",
+            "headers": [{"name": "Authorization", "value": "Bearer bearer-token-5678"}],
+        },
+        "response": {
+            "headers": [
+                {"name": "Set-Cookie", "value": "sid=fixture-session-secret; HttpOnly"},
+                {"name": "Set-Cookie", "value": "theme=dark; Path=/"},
+                {"name": "Server", "value": "BaseHTTP/0.6"},
+            ],
+            "body": {"text": json.dumps({"password": "body-password-9", "name": "alpha"})},
+        },
+    }
+    secrets = harvest_record_secrets([record])
+    assert set(secrets) >= {
+        "fixture-session-secret",
+        "bearer-token-5678",
+        "query-token-1234",
+        "body-password-9",
+    }
+    # Short cookie values and non-credential content are not treated as secrets.
+    assert not {"dark", "alpha", "BaseHTTP/0.6", "2"} & set(secrets)
+
+    prose = {
+        "rationale": "A session cookie sid=fixture-session-secret is set with HttpOnly.",
+        "limitations": [
+            "Session cookie value 'fixture-session-secret' is exposed in the Set-Cookie header."
+        ],
+        "note": "theme is dark; server is BaseHTTP/0.6; name alpha",
+    }
+    masked = mask_known_secrets(prose, secrets)
+    assert masked["rationale"] == f"A session cookie sid={MASK} is set with HttpOnly."
+    assert masked["limitations"] == [
+        f"Session cookie value '{MASK}' is exposed in the Set-Cookie header."
+    ]
+    assert masked["note"] == prose["note"]
+    # A value never observed in a transaction cannot be inferred from prose: stated boundary.
+    assert mask_known_secrets("unseen-plain-secret-0000", secrets) == "unseen-plain-secret-0000"
+    assert mask_known_secrets(prose, ()) is prose
 
 
 def test_store_is_scoped_by_run_and_exports_masked_jsonl(tmp_path) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
@@ -119,6 +119,65 @@ def mask_url(url: str) -> str:
         if changed:
             query = "&".join(segments)
     return urlunsplit((parts.scheme, netloc, path, query, parts.fragment))
+
+
+def mask_header_value(name: str, value: str, secrets: Sequence[str] = ()) -> str:
+    """Mask one HTTP header value by header name.
+
+    `Set-Cookie` keeps the cookie name and attributes (so flags such as `HttpOnly` stay
+    inspectable) and masks only the cookie value. Other credential-bearing headers are
+    masked whole. Non-sensitive headers get `mask_text` applied.
+    """
+    lowered = name.lower()
+    if lowered == "set-cookie":
+        if "=" not in value:
+            return MASK
+        cookie_name, _, rest = value.partition("=")
+        _, separator, attributes = rest.partition(";")
+        return f"{cookie_name}={MASK}{separator}{attributes}"
+    if lowered in _SECRET_HEADERS or is_sensitive_name(name):
+        return MASK
+    return mask_text(value, secrets)
+
+
+def harvest_record_secrets(
+    records: Iterable[Mapping[str, Any]], *, min_length: int = 8
+) -> tuple[str, ...]:
+    """Collect credential values actually observed in raw HTTP transaction records.
+
+    Values come only from structurally identified locations (credential headers, cookie
+    values, sensitive query/JSON/form fields, URL userinfo); nothing is guessed from prose.
+    `min_length` limits collateral masking of short ordinary words when the result is
+    applied to free text with `mask_known_secrets`. Longest values are returned first.
+    """
+    found: dict[str, None] = {}
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        for secret in _harvest_secrets(record):
+            if len(secret) >= min_length:
+                found[secret] = None
+    return tuple(sorted(found, key=len, reverse=True))
+
+
+def mask_known_secrets(value: Any, secrets: Sequence[str]) -> Any:
+    """Replace exact occurrences of known secret values inside nested str/dict/list data.
+
+    Only literal matches of `secrets` are replaced; structure, keys and all other text are
+    returned unchanged. Tuples are returned as lists, mirroring `to_jsonable`.
+    """
+    if not secrets:
+        return value
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret and secret in value:
+                value = value.replace(secret, MASK)
+        return value
+    if isinstance(value, Mapping):
+        return {key: mask_known_secrets(item, secrets) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask_known_secrets(item, secrets) for item in value]
+    return value
 
 
 def _harvest_secrets(record: Mapping[str, Any]) -> list[str]:
@@ -323,19 +382,9 @@ def redact_traffic_record(
             for header in headers:
                 if not isinstance(header, dict):
                     continue
-                name = str(header.get("name", "")).lower()
+                name = str(header.get("name", ""))
                 raw_val = str(header.get("value", ""))
-                if name == "set-cookie":
-                    if "=" in raw_val:
-                        cookie_name, _, rest = raw_val.partition("=")
-                        _, separator, attributes = rest.partition(";")
-                        header["value"] = f"{cookie_name}={MASK}{separator}{attributes}"
-                    else:
-                        header["value"] = MASK
-                elif name in _SECRET_HEADERS or is_sensitive_name(name):
-                    header["value"] = MASK
-                else:
-                    header["value"] = mask_text(raw_val, secrets)
+                header["value"] = mask_header_value(name, raw_val, secrets)
         if section_name == "request":
             if isinstance(section.get("url"), str):
                 section["url"] = mask_url(section["url"])
@@ -390,7 +439,10 @@ def mask_transaction_record(
 __all__ = [
     "DEFAULT_MAX_BODY_BYTES",
     "MASK",
+    "harvest_record_secrets",
     "is_sensitive_name",
+    "mask_header_value",
+    "mask_known_secrets",
     "mask_record",
     "mask_text",
     "mask_transaction_record",

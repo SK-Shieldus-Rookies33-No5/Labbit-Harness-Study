@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 
 from base_harness.config import ToolLimits
+from base_harness.redaction import mask_header_value
 from base_harness.tools.transactions import (
     SCHEMA_VERSION,
     TIMING_DEFINITION,
@@ -88,7 +89,8 @@ def _request_tool(
         description=(
             "Send a read-only HTTP request (GET, HEAD or OPTIONS) to an allowed target and "
             "store the full exchange as a transaction. Redirects are not followed. Returns a "
-            "summary; use http_extract to read stored details."
+            "summary; use http_extract to read stored details. Credential header values "
+            "(e.g. Set-Cookie, Authorization) are shown as [masked]."
         ),
         parameters={
             "type": "object",
@@ -306,7 +308,7 @@ def _summary(record: Record) -> str:
         f"{response['http_version']} {response['status']} {response['reason']} "
         f"({record['timing']['duration_ms']} ms)"
     )
-    lines.extend(f"{h['name']}: {h['value']}" for h in response["headers"])
+    lines.extend(_header_lines(response))
     lines.extend(["", body["text"][:PREVIEW_CHARS]])
     notes = [f"body: {body['bytes']} bytes"]
     if body["truncated"]:
@@ -315,6 +317,13 @@ def _summary(record: Record) -> str:
         notes.append("preview shortened; use http_extract with this transaction_id for the rest")
     lines.append(f"[{'; '.join(notes)}]")
     return "\n".join(lines)
+
+
+def _header_lines(response: Record) -> list[str]:
+    """모델에 보여 줄 응답 헤더. 자격 증명 헤더 값은 가리고 원본은 저장소에만 남긴다."""
+    return [
+        f"{h['name']}: {mask_header_value(h['name'], h['value'])}" for h in response["headers"]
+    ]
 
 
 # --------------------------------------------------------------------------- 추출
@@ -381,10 +390,14 @@ def _extract(response: Record, arguments: dict[str, Any]) -> str:
     if part == "status":
         return f"{response['status']} {response['reason']}"
     if part == "headers":
-        return "\n".join(f"{h['name']}: {h['value']}" for h in response["headers"])
+        return "\n".join(_header_lines(response))
     if part == "header":
         name = _required(arguments, "name").lower()
-        values = [h["value"] for h in response["headers"] if h["name"].lower() == name]
+        values = [
+            mask_header_value(h["name"], h["value"])
+            for h in response["headers"]
+            if h["name"].lower() == name
+        ]
         return "\n".join(values) if values else f"header {name!r} is absent"
     if part == "body":
         offset = arguments.get("offset", 0)
@@ -453,8 +466,9 @@ def _compare(baseline: Record, test: Record, timing: list[int]) -> str:
     base_headers, test_headers = _header_map(baseline), _header_map(test)
     for name in sorted(base_headers.keys() | test_headers.keys()):
         if base_headers.get(name) != test_headers.get(name):
-            left, right = base_headers.get(name), test_headers.get(name)
-            lines.append(f"header {name}: baseline={left!r} test={right!r}")
+            left, right = _shown_values(name, base_headers), _shown_values(name, test_headers)
+            note = " (masked values differ)" if left == right else ""
+            lines.append(f"header {name}: baseline={left!r} test={right!r}{note}")
     base_text, test_text = baseline["body"]["text"], test["body"]["text"]
     if base_text == test_text:
         lines.append("body: identical")
@@ -479,6 +493,11 @@ def _header_map(response: Record) -> dict[str, list[str]]:
     for header in response["headers"]:
         headers.setdefault(header["name"].lower(), []).append(header["value"])
     return headers
+
+
+def _shown_values(name: str, headers: dict[str, list[str]]) -> list[str] | None:
+    values = headers.get(name)
+    return None if values is None else [mask_header_value(name, value) for value in values]
 
 
 def _json_diff(baseline: Any, test: Any, pointer: str) -> Any:

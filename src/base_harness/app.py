@@ -38,6 +38,7 @@ from base_harness.protocols import (
     ToolExecutor,
     VulnerabilityRevalidator,
 )
+from base_harness.redaction import harvest_record_secrets, mask_known_secrets
 from base_harness.report import write_reports
 from base_harness.report.exporter import (
     DefaultRunExporter,
@@ -935,21 +936,88 @@ class _CancellableModelClient:
         return self._inner.complete(messages, tools)
 
 
+class _WorkerSecrets:
+    """Credential values observed in one worker's raw HTTP transactions.
+
+    Values are harvested from the in-memory `TransactionStore` only while the worker runs and
+    are never persisted. They let worker-authored prose (findings, final text, event payloads)
+    be masked before it leaves the worker boundary, while the raw records stay available to
+    tools for evidence verification.
+    """
+
+    def __init__(self, store: TransactionStore, worker_run_id: str) -> None:
+        self._store = store
+        self._worker_run_id = worker_run_id
+        self._seen = -1
+        self._secrets: tuple[str, ...] = ()
+
+    def __call__(self) -> tuple[str, ...]:
+        ids = self._store.ids(self._worker_run_id)
+        if len(ids) != self._seen:
+            records = (self._store.get(self._worker_run_id, tx_id) for tx_id in ids)
+            self._secrets = harvest_record_secrets(r for r in records if r is not None)
+            self._seen = len(ids)
+        return self._secrets
+
+
+def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
+    """Mask observed credential values in model-authored text of a worker `RunResult`."""
+    if not secrets:
+        return result
+
+    def text(value: str) -> str:
+        return mask_known_secrets(value, secrets)
+
+    def texts(values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(text(value) for value in values)
+
+    findings = tuple(
+        replace(
+            finding,
+            title=text(finding.title),
+            target=text(finding.target),
+            rationale=text(finding.rationale),
+            remediation=text(finding.remediation),
+            evidence=tuple(
+                replace(ref, note=text(ref.note), quote=text(ref.quote))
+                for ref in finding.evidence
+            ),
+            missing_evidence=texts(finding.missing_evidence),
+            limitations=texts(finding.limitations),
+            next_checks=texts(finding.next_checks),
+        )
+        for finding in result.findings
+    )
+    return replace(
+        result,
+        final_text=text(result.final_text),
+        findings=findings,
+        error=text(result.error),
+    )
+
+
 class _ForwardingEventSink:
     def __init__(
         self,
         jsonl_sink: JsonlEventLog,
         worker_run_id: str,
         callback: Callable[[dict[str, Any]], None] | None,
+        known_secrets: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self._jsonl = jsonl_sink
         self._worker_run_id = worker_run_id
         self._callback = callback
+        self._known_secrets = known_secrets
         self.records: list[dict[str, Any]] = []
 
     def emit(self, event: EventType, **data: Any) -> None:
-        self._jsonl.emit(event, **data)
         raw_data = to_jsonable(data)
+        if self._known_secrets is not None:
+            raw_data = mask_known_secrets(raw_data, self._known_secrets())
+        if isinstance(raw_data, dict):
+            self._jsonl.emit(event, **raw_data)
+        else:
+            self._jsonl.emit(event, **data)
         if event is EventType.MODEL_RESPONSE and isinstance(raw_data, dict):
             raw_data = {
                 "step": raw_data.get("step"),
@@ -1041,7 +1109,10 @@ class _LoopIntentWorker:
                 self._store.worker_binding(worker_run_id, run_id, intent.id),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):
-                sink = _ForwardingEventSink(raw_sink, worker_run_id, event_callback)
+                known_secrets = _WorkerSecrets(self._store, worker_run_id)
+                sink = _ForwardingEventSink(
+                    raw_sink, worker_run_id, event_callback, known_secrets
+                )
                 loop = AgentLoop(
                     _CancellableModelClient(self._model, cancel_check),
                     catalog,
@@ -1051,7 +1122,9 @@ class _LoopIntentWorker:
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                 )
-                result = loop.run(intent.task, run_id=worker_run_id)
+                result = _mask_worker_result(
+                    loop.run(intent.task, run_id=worker_run_id), known_secrets()
+                )
             masked_transactions = self._store.records(worker_run_id)
             self._store.export(worker_run_id, transactions_path)
         finally:
