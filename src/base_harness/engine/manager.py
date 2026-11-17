@@ -1,0 +1,468 @@
+"""Framework-independent RunManager for starting, inspecting, cancelling, and reading runs."""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Event, RLock
+from typing import Any
+from uuid import uuid4
+
+from base_harness.errors import EngineError, PlanningError
+from base_harness.protocols import RunExporter
+from base_harness.types import (
+    EngineEvent,
+    EngineEventType,
+    EngineRunResult,
+    EngineStopReason,
+    EventPage,
+    EvidenceSnapshot,
+    ExplorationState,
+    ExportArtifact,
+    ExportFormat,
+    ObjectiveSpec,
+    RunLifecycleStatus,
+    RunSnapshot,
+    VulnerabilityRecord,
+    freeze_mapping,
+    redact_event_data,
+    to_jsonable,
+)
+
+from .runtime import CancellationToken, ExplorationEngine
+
+EngineFactory = Callable[[ObjectiveSpec, Path], ExplorationEngine]
+CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+@dataclass
+class _ManagedRun:
+    run_id: str
+    objective: ObjectiveSpec
+    run_dir: Path
+    cancel_token: CancellationToken
+    done_event: Event = field(default_factory=Event)
+    lock: RLock = field(default_factory=RLock)
+    status: RunLifecycleStatus = RunLifecycleStatus.QUEUED
+    stop_reason: EngineStopReason | None = None
+    state: ExplorationState = field(init=False)
+    vulnerabilities: tuple[VulnerabilityRecord, ...] = ()
+    evidence_snapshots: tuple[EvidenceSnapshot, ...] = ()
+    active_intent_ids: tuple[str, ...] = ()
+    events: list[EngineEvent] = field(default_factory=list)
+    events_path: Path = field(init=False)
+    result: EngineRunResult | None = None
+    exports: list[ExportArtifact] = field(default_factory=list)
+    started_at: str = ""
+    ended_at: str = ""
+    error: str = ""
+    future: Future[None] | None = None
+
+    def __post_init__(self) -> None:
+        self.state = ExplorationState(run_id=self.run_id)
+        self.events_path = self.run_dir / "engine.events.jsonl"
+
+    def snapshot(self) -> RunSnapshot:
+        with self.lock:
+            scheduled = sum(len(d.intents) for d in self.state.decisions)
+            return RunSnapshot(
+                run_id=self.run_id,
+                objective=self.objective,
+                status=self.status,
+                stop_reason=self.stop_reason,
+                round_index=self.state.round_index,
+                steps_used=self.state.steps_used,
+                tool_calls_used=self.state.tool_calls_used,
+                planner_steps_used=self.state.planner_steps_used,
+                planner_tool_calls_used=self.state.planner_tool_calls_used,
+                intents_scheduled=scheduled,
+                intents_completed=self.state.intents_executed,
+                active_intent_ids=self.active_intent_ids,
+                findings_count=len(self.state.findings),
+                vulnerabilities_count=len(self.vulnerabilities),
+                evidence_snapshots_count=len(self.evidence_snapshots),
+                last_event_seq=self.events[-1].seq if self.events else 0,
+                started_at=self.started_at,
+                ended_at=self.ended_at,
+                error=self.error,
+                out_dir=str(self.run_dir),
+            )
+
+
+class RunManager:
+    """Thread-safe, framework-independent service boundary for isolated iterative runs.
+
+    State ownership & concurrency semantics:
+    - Each run owns its own `_ManagedRun` lock, `CancellationToken`, event sequence, and directory.
+    - Background runs execute on a bounded `ThreadPoolExecutor(max_workers=max_concurrent_runs)`.
+    - Cancellation is cooperative: `cancel_run` immediately transitions non-terminal runs to
+      `CANCEL_REQUESTED` and signals `CancellationToken`; already terminal runs (`COMPLETED`,
+      `FAILED`, `CANCELLED`) preserve their terminal status. Blocking I/O inside an active
+      handler is not forcibly terminated by the runtime.
+    """
+
+    def __init__(
+        self,
+        engine_or_factory: ExplorationEngine | EngineFactory,
+        *,
+        out_dir: Path = Path("runs"),
+        max_concurrent_runs: int = 4,
+        exporter: RunExporter | None = None,
+        on_run_complete: CompletionHook | None = None,
+    ) -> None:
+        if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
+            raise ValueError("max_concurrent_runs must be a positive integer")
+        self._factory: EngineFactory = (
+            (lambda _spec, _dir: engine_or_factory)
+            if isinstance(engine_or_factory, ExplorationEngine)
+            else engine_or_factory
+        )
+        self._out_dir = Path(out_dir)
+        self._exporter = exporter
+        self._on_run_complete = on_run_complete
+        self._runs: dict[str, _ManagedRun] = {}
+        self._table_lock = RLock()
+        self._pool = ThreadPoolExecutor(max_workers=max_concurrent_runs)
+        self._closed = False
+
+    def start_run(
+        self,
+        spec: ObjectiveSpec | str,
+        *,
+        run_id: str | None = None,
+        out_dir: Path | None = None,
+        background: bool = False,
+    ) -> RunSnapshot:
+        """Register and execute an isolated iterative run synchronously or in the background."""
+        objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
+        effective_run_id = run_id if run_id is not None else uuid4().hex
+        if not effective_run_id.strip():
+            raise ValueError("run_id must not be blank")
+        base_dir = Path(out_dir) if out_dir is not None else self._out_dir
+        run_dir = base_dir / effective_run_id
+
+        with self._table_lock:
+            if self._closed:
+                raise EngineError("RunManager has been shut down")
+            if effective_run_id in self._runs:
+                raise EngineError(f"run already exists: {effective_run_id}")
+            entry = _ManagedRun(
+                run_id=effective_run_id,
+                objective=objective_spec,
+                run_dir=run_dir,
+                cancel_token=CancellationToken(),
+            )
+            self._runs[effective_run_id] = entry
+
+        if background:
+            entry.future = self._pool.submit(self._execute_run, entry)
+            return copy.deepcopy(entry.snapshot())
+
+        self._execute_run(entry)
+        return copy.deepcopy(entry.snapshot())
+
+    def run(
+        self,
+        spec: ObjectiveSpec | str,
+        *,
+        run_id: str | None = None,
+        out_dir: Path | None = None,
+    ) -> EngineRunResult:
+        """Start a synchronous run and return its final EngineRunResult."""
+        snapshot = self.start_run(spec, run_id=run_id, out_dir=out_dir, background=False)
+        result = self.get_result(snapshot.run_id)
+        assert result is not None
+        return result
+
+    def wait(self, run_id: str, *, timeout_s: float | None = None) -> RunSnapshot:
+        """Wait for a run to reach a terminal state and return its snapshot."""
+        entry = self._require(run_id)
+        if not entry.done_event.wait(timeout=timeout_s):
+            raise TimeoutError(f"run {run_id!r} did not finish within {timeout_s}s")
+        return copy.deepcopy(entry.snapshot())
+
+    def get_snapshot(self, run_id: str) -> RunSnapshot:
+        return copy.deepcopy(self._require(run_id).snapshot())
+
+    def list_runs(self, *, status: RunLifecycleStatus | None = None) -> tuple[RunSnapshot, ...]:
+        with self._table_lock:
+            entries = list(self._runs.values())
+        snapshots = [copy.deepcopy(entry.snapshot()) for entry in entries]
+        if status is not None:
+            snapshots = [snap for snap in snapshots if snap.status is status]
+        return tuple(snapshots)
+
+    def cancel_run(self, run_id: str, *, reason: str = "cancelled by caller") -> RunSnapshot:
+        """Request cooperative cancellation while preserving any already-terminal status."""
+        entry = self._require(run_id)
+        with entry.lock:
+            if entry.status.is_terminal:
+                return copy.deepcopy(entry.snapshot())
+            entry.cancel_token.cancel(reason)
+            entry.status = RunLifecycleStatus.CANCEL_REQUESTED
+            if entry.future is not None and entry.future.cancel():
+                ended = _utc_now_iso()
+                seq = (entry.events[-1].seq if entry.events else 0) + 1
+                cancel_event = EngineEvent(
+                    seq=seq,
+                    ts=ended,
+                    run_id=entry.run_id,
+                    event=EngineEventType.CANCEL_REQUESTED.value,
+                    data=redact_event_data({"reason": reason}),
+                )
+                finish_event = EngineEvent(
+                    seq=seq + 1,
+                    ts=ended,
+                    run_id=entry.run_id,
+                    event=EngineEventType.ENGINE_RUN_FINISHED.value,
+                    data={
+                        "status": RunLifecycleStatus.CANCELLED.value,
+                        "stop_reason": EngineStopReason.CANCELLED.value,
+                    },
+                )
+                entry.events.extend([cancel_event, finish_event])
+                entry.run_dir.mkdir(parents=True, exist_ok=True)
+                with entry.events_path.open("a", encoding="utf-8") as handle:
+                    for ev in (cancel_event, finish_event):
+                        handle.write(json.dumps(to_jsonable(ev), ensure_ascii=False) + "\n")
+                entry.status = RunLifecycleStatus.CANCELLED
+                entry.stop_reason = EngineStopReason.CANCELLED
+                entry.ended_at = ended
+                entry.error = reason
+                entry.result = EngineRunResult(
+                    run_id=entry.run_id,
+                    objective=entry.objective,
+                    status=RunLifecycleStatus.CANCELLED,
+                    stop_reason=EngineStopReason.CANCELLED,
+                    state=entry.state,
+                    events_path=str(entry.events_path),
+                    started_at=entry.started_at,
+                    ended_at=ended,
+                    error=reason,
+                )
+                entry.done_event.set()
+            return copy.deepcopy(entry.snapshot())
+
+    def get_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+        intent_id: str | None = None,
+    ) -> EventPage:
+        """Return ordered events after `after_seq`, optionally filtered by `intent_id`."""
+        if type(after_seq) is not int or after_seq < 0:
+            raise ValueError("after_seq must be a non-negative integer")
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("limit must be a positive integer")
+        entry = self._require(run_id)
+        with entry.lock:
+            filtered = [
+                copy.deepcopy(event)
+                for event in entry.events
+                if event.seq > after_seq and (intent_id is None or event.intent_id == intent_id)
+            ]
+        page = filtered[:limit] if limit is not None else filtered
+        has_more = len(filtered) > len(page)
+        next_cursor = page[-1].seq if page else after_seq
+        return EventPage(
+            run_id=run_id,
+            events=tuple(page),
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
+
+    def get_state(self, run_id: str) -> ExplorationState:
+        entry = self._require(run_id)
+        with entry.lock:
+            return copy.deepcopy(entry.state)
+
+    def get_result(self, run_id: str) -> EngineRunResult | None:
+        entry = self._require(run_id)
+        with entry.lock:
+            return copy.deepcopy(entry.result)
+
+    def get_artifacts(self, run_id: str) -> Mapping[str, Any]:
+        """Return JSON-serializable, defensively frozen paths and artifacts for UI inspection."""
+        entry = self._require(run_id)
+        with entry.lock:
+            result = entry.result
+            return freeze_mapping(
+                to_jsonable(
+                    {
+                        "run_id": entry.run_id,
+                        "status": entry.status,
+                        "stop_reason": entry.stop_reason,
+                        "out_dir": str(entry.run_dir),
+                        "events_path": result.events_path
+                        if result is not None and result.events_path
+                        else str(entry.events_path),
+                        "reports": dict(result.reports) if result is not None else {},
+                        "exports": list(entry.exports),
+                        "worker_artifacts": {
+                            intent_id: {
+                                "worker_run_id": art.worker_run_id,
+                                "log_path": art.log_path,
+                                "transactions_path": art.transactions_path,
+                                "reports": dict(art.reports),
+                            }
+                            for intent_id, art in (
+                                result.worker_artifacts.items() if result is not None else ()
+                            )
+                        },
+                        "vulnerabilities": list(
+                            result.vulnerabilities if result is not None else entry.vulnerabilities
+                        ),
+                        "evidence_snapshots": list(
+                            result.evidence_snapshots
+                            if result is not None
+                            else entry.evidence_snapshots
+                        ),
+                    }
+                )
+            )
+
+    def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact:
+        """Retrieve a concrete report or invoke an injected RunExporter extension."""
+        entry = self._require(run_id)
+        with entry.lock:
+            result = entry.result
+            if result is None:
+                raise EngineError(f"run {run_id!r} has not finished")
+            if fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN} and fmt.value in result.reports:
+                return ExportArtifact(
+                    format=fmt,
+                    path=result.reports[fmt.value],
+                    description=f"Engine {fmt.value} report",
+                )
+            if self._exporter is not None and fmt in self._exporter.supported_formats():
+                artifact = self._exporter.export(result, fmt, entry.run_dir)
+                entry.exports.append(artifact)
+                entry.result = replace(result, exports=tuple(entry.exports))
+                return artifact
+        raise NotImplementedError(
+            f"Export format {fmt.value!r} requires a RunExporter extension implementation"
+        )
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        with self._table_lock:
+            self._closed = True
+        self._pool.shutdown(wait=wait)
+
+    def _require(self, run_id: str) -> _ManagedRun:
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+        if entry is None:
+            raise EngineError(f"unknown run_id: {run_id}")
+        return entry
+
+    def _execute_run(self, entry: _ManagedRun) -> None:
+        try:
+            entry.run_dir.mkdir(parents=True, exist_ok=True)
+            with entry.lock:
+                if entry.status is RunLifecycleStatus.QUEUED:
+                    entry.status = (
+                        RunLifecycleStatus.CANCEL_REQUESTED
+                        if entry.cancel_token.is_cancelled()
+                        else RunLifecycleStatus.RUNNING
+                    )
+                entry.started_at = _utc_now_iso()
+
+            def on_event(event: EngineEvent) -> None:
+                with entry.lock:
+                    entry.events.append(event)
+                    with entry.events_path.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(to_jsonable(event), ensure_ascii=False) + "\n")
+
+            def on_state(
+                state: ExplorationState,
+                vulns: tuple[VulnerabilityRecord, ...],
+                snaps: tuple[EvidenceSnapshot, ...],
+                active: tuple[str, ...],
+            ) -> None:
+                with entry.lock:
+                    entry.state = state
+                    entry.vulnerabilities = vulns
+                    entry.evidence_snapshots = snaps
+                    entry.active_intent_ids = active
+
+            engine = self._factory(entry.objective, entry.run_dir)
+            result = engine.run(
+                entry.objective,
+                run_id=entry.run_id,
+                cancel_token=entry.cancel_token,
+                on_event=on_event,
+                on_state=on_state,
+            )
+
+            reports: Mapping[str, str] = {}
+            events_path = str(entry.events_path)
+            if self._on_run_complete is not None:
+                reports, custom_events_path = self._on_run_complete(result, entry.run_dir)
+                if custom_events_path:
+                    events_path = custom_events_path
+
+            final_result = replace(
+                result,
+                events_path=events_path,
+                reports=dict(reports),
+                exports=tuple(entry.exports),
+            )
+            with entry.lock:
+                entry.state = final_result.state
+                entry.vulnerabilities = final_result.vulnerabilities
+                entry.evidence_snapshots = final_result.evidence_snapshots
+                entry.active_intent_ids = ()
+                entry.status = final_result.status
+                entry.stop_reason = final_result.stop_reason
+                entry.started_at = final_result.started_at or entry.started_at
+                entry.ended_at = final_result.ended_at or _utc_now_iso()
+                entry.error = final_result.error
+                entry.result = final_result
+        except Exception as exc:
+            ended = _utc_now_iso()
+            stop_reason = (
+                EngineStopReason.PLANNER_ERROR
+                if isinstance(exc, PlanningError)
+                else EngineStopReason.PLANNER_ABORTED
+            )
+            with entry.lock:
+                seq = (entry.events[-1].seq if entry.events else 0) + 1
+                err_event = EngineEvent(
+                    seq=seq,
+                    ts=ended,
+                    run_id=entry.run_id,
+                    event=EngineEventType.ENGINE_RUN_FINISHED.value,
+                    data={"status": RunLifecycleStatus.FAILED.value, "error": str(exc)},
+                )
+                entry.events.append(err_event)
+                entry.status = RunLifecycleStatus.FAILED
+                entry.stop_reason = stop_reason
+                entry.ended_at = ended
+                entry.error = str(exc) or type(exc).__name__
+                entry.active_intent_ids = ()
+                entry.result = EngineRunResult(
+                    run_id=entry.run_id,
+                    objective=entry.objective,
+                    status=RunLifecycleStatus.FAILED,
+                    stop_reason=stop_reason,
+                    state=entry.state,
+                    vulnerabilities=entry.vulnerabilities,
+                    evidence_snapshots=entry.evidence_snapshots,
+                    events_path=str(entry.events_path) if entry.events_path.exists() else "",
+                    started_at=entry.started_at,
+                    ended_at=ended,
+                    error=entry.error,
+                )
+        finally:
+            entry.done_event.set()

@@ -1,0 +1,251 @@
+"""Offline behavior contracts for model plans and isolated, policy-protected loops."""
+
+import json
+from dataclasses import replace
+
+import pytest
+
+from base_harness.app import Harness
+from base_harness.audit import read_events
+from base_harness.config import HarnessConfig, LoopLimits
+from base_harness.errors import ModelError
+from base_harness.model import ScriptedClient
+from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, PlannerLimits
+from base_harness.tools import ToolRegistry
+from base_harness.types import FinishReason, Message, ModelResponse, StopReason, ToolCall, ToolSpec
+
+
+def text(value):
+    return ModelResponse(Message("assistant", value), FinishReason.STOP)
+
+
+def calls(*names):
+    return ModelResponse(
+        Message(
+            "assistant", tool_calls=tuple(ToolCall(str(i), n, {}) for i, n in enumerate(names))
+        ),
+        FinishReason.TOOL_CALLS,
+    )
+
+
+def task(id="first", tools=None, **changes):
+    return {
+        "id": id,
+        "task": f"Do {id}",
+        "instructions": f"Specialist for {id}",
+        "tools": ["read"] if tools is None else tools,
+        "max_steps": 3,
+        "max_tool_calls": 2,
+        **changes,
+    }
+
+
+def specs(executed):
+    return [
+        ToolSpec(
+            name,
+            f"Test {name}",
+            {"type": "object"},
+            lambda args, ctx, name=name: executed.append((name, ctx.run_id)) or name,
+            mutating=name == "write",
+        )
+        for name in ("read", "other", "write")
+    ]
+
+
+def planner(responses=(), **kwargs):
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    return Planner(ScriptedClient(responses), registry, **kwargs)
+
+
+def test_plan_runs_different_isolated_loops_and_preserves_artifacts(tmp_path):
+    executed = []
+    model = ScriptedClient(
+        [
+            text(json.dumps({"tasks": [task(), task("second", ["other"])]})),
+            calls("read"),
+            text("first result"),
+            calls("other"),
+            text("second result"),
+        ]
+    )
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    result = harness.run_planned("Two independent checks")
+    assert result.completed and not result.skipped_task_ids
+    assert list(result.outputs) == ["first", "second"]
+    assert [o.result.final_text for o in result.outputs.values()] == [
+        "first result",
+        "second result",
+    ]
+    assert [n for n, _ in executed] == ["read", "other"]
+    assert executed[0][1] != executed[1][1]
+    assert model.calls[0][1] == []  # planning cannot invoke tools
+    for index, name, id in ((1, "read", "first"), (3, "other", "second")):
+        messages, schemas = model.calls[index]
+        assert len(messages) == 2
+        assert f"Specialist for {id}" in messages[0].content
+        assert messages[1].content == f"Do {id}"
+        assert [s["function"]["name"] for s in schemas] == [name]
+        output = result.outputs[id]
+        assert output.log_path.exists() and output.transactions_path.exists()
+        assert all(p.exists() for p in output.reports.values())
+        start = next(e for e in read_events(output.log_path) if e["event"] == "run_start")
+        assert start["data"]["limits"]["max_steps"] == 3
+
+
+def test_unadvertised_tool_is_blocked_and_allowed_tool_still_passes_policy(tmp_path):
+    executed = []
+    model = ScriptedClient([calls("other", "write", "read"), text("done")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    plan = planner().parse(
+        "check", json.dumps({"tasks": [task(tools=["read", "write"], max_tool_calls=3)]})
+    )
+    output = harness.run_plan(plan)
+    assert output.completed
+    assert [n for n, _ in executed] == ["read"]
+    messages = model.calls[1][0]
+    blocked = [m.content for m in messages if m.role == "tool"]
+    assert "not allowed for this planned task" in blocked[0]
+    assert "blocked by policy" in blocked[1]
+    assert "status=ok" in blocked[2]
+
+
+@pytest.mark.parametrize(
+    "tasks",
+    [
+        [],
+        [task(), task()],
+        [task(tools=["missing"])],
+        [task(tools=["read", "read"])],
+        [task(max_steps=0)],
+        [task(max_steps=13)],
+        [task(max_steps=True)],
+        [task(max_steps=1.0)],
+        [task(max_tool_calls=-1)],
+        [task(max_tool_calls=31)],
+        [task(instructions=" ")],
+        [task(depends_on=["missing"])],
+        [task(id="../escape")],
+        [task(str(i)) for i in range(5)],
+        [task(str(i), max_steps=12) for i in range(3)],
+        [task(str(i), max_tool_calls=30) for i in range(3)],
+    ],
+)
+def test_invalid_plan_rejected_before_any_execution(tmp_path, tasks):
+    executed = []
+    model = ScriptedClient([text(json.dumps({"tasks": tasks}))])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    with pytest.raises(PlannerError):
+        harness.run_planned("check")
+    assert len(model.calls) == 1 and not executed
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        text("{"),
+        text('```json\n{"tasks": []}\n```'),
+        text('{"tasks":[],"tasks":[]}'),
+        ModelResponse(Message("assistant", json.dumps({"tasks": [task()]})), FinishReason.LENGTH),
+        calls("read"),
+        ModelError("offline failure"),
+        text("null"),
+    ],
+)
+def test_malformed_or_failed_model_plan_is_explicit(response):
+    with pytest.raises(PlannerError):
+        planner([response]).plan("check")
+
+
+@pytest.mark.parametrize(
+    ("responses", "changes", "reason"),
+    [
+        ([ModelError("offline failure")], {}, StopReason.MODEL_ERROR),
+        ([calls("read")], {"max_steps": 1}, StopReason.MAX_STEPS),
+        ([calls("read", "other")], {"max_tool_calls": 1}, StopReason.MAX_TOOL_CALLS),
+        (
+            [ModelResponse(Message("assistant", "partial"), FinishReason.LENGTH)],
+            {},
+            StopReason.OUTPUT_TRUNCATED,
+        ),
+    ],
+)
+def test_incomplete_loop_preserved_and_remaining_tasks_skipped(
+    tmp_path, responses, changes, reason
+):
+    executed = []
+    model = ScriptedClient(responses)
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    plan = planner().parse("check", json.dumps({"tasks": [task(**changes), task("second")]}))
+    output = harness.run_plan(plan)
+    assert not output.completed
+    assert output.skipped_task_ids == ("second",)
+    assert output.outputs["first"].result.stop_reason is reason
+    assert len(model.calls) == 1
+    if reason is StopReason.MODEL_ERROR:
+        assert output.outputs["first"].result.error == "offline failure"
+
+
+def test_empty_catalog_text_task_and_zero_tool_budget(tmp_path):
+    planning_model = ScriptedClient(
+        [text(json.dumps({"tasks": [task(tools=[], max_tool_calls=0)]}))]
+    )
+    model = ScriptedClient([text("reasoned answer")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=[])
+    result = harness.run_planned("think", planner_model=planning_model)
+    assert result.completed and model.calls[0][1] == []
+
+
+def test_caller_constructed_plan_revalidated_in_full(tmp_path):
+    model = ScriptedClient([text("must not run")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs([]))
+    first = PlannedTask("first", "task", "instructions", ("read",), 2, 1)
+    invalid = replace(first, id="second", tools=("missing",))
+    with pytest.raises(PlannerError):
+        harness.run_plan(Plan("check", (first, invalid)))
+    assert not model.calls
+
+
+def test_custom_caps_and_plan_size_are_enforced():
+    with pytest.raises(PlannerError, match="total step"):
+        planner(limits=PlannerLimits(max_total_steps=1)).parse(
+            "check", json.dumps({"tasks": [task()]})
+        )
+    with pytest.raises(PlannerError, match="max_plan_chars"):
+        planner(limits=PlannerLimits(max_plan_chars=5)).parse("check", " " * 6)
+    with pytest.raises(PlannerError):
+        planner(loop_limits=LoopLimits(max_steps=1)).parse("check", json.dumps({"tasks": [task()]}))
+    with pytest.raises(ValueError):
+        PlannerLimits(max_tasks=True)
+
+
+def test_zero_tool_budget_blocks_even_selected_tools(tmp_path):
+    executed = []
+    model = ScriptedClient([calls("read")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    plan = planner().parse("check", json.dumps({"tasks": [task(max_tool_calls=0)]}))
+    output = harness.run_plan(plan)
+    assert not executed
+    assert output.outputs["first"].result.stop_reason is StopReason.MAX_TOOL_CALLS
+    assert output.outputs["first"].result.tool_calls == 0
+
+
+def test_planner_discovers_injected_tool_without_builtin_names():
+    registry = ToolRegistry()
+    registry.register_all(
+        [
+            ToolSpec(
+                "custom_review",
+                "Review custom evidence",
+                {"type": "object"},
+                lambda args, ctx: "reviewed",
+            ),
+        ]
+    )
+    model = ScriptedClient([text(json.dumps({"tasks": [task(tools=["custom_review"])]}))])
+    plan = Planner(model, registry).plan("custom check")
+    assert plan.tasks[0].tools == ("custom_review",)
+    assert "Review custom evidence" in model.calls[0][0][0].content
+    assert model.calls[0][1] == []

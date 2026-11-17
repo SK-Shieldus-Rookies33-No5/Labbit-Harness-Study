@@ -76,6 +76,8 @@ src/base_harness/
   audit/          Logger           도구 호출·결과·오류·차단 이력의 JSONL 기록
   report/         Reporter         판정 결과와 근거의 JSON / Markdown 출력
   loop/           Agent Loop       도구 호출, 결과 전달, 추가 판단, 반복 제어
+  planner/        일회성 계획(`plan`/`parse`)과 반복 결정(`decide`), 도구 제한 뷰(`RestrictedCatalog`/`RestrictedExecutor`)
+  engine/         반복 탐색 엔진(`ExplorationEngine`), 협력적 취소(`CancellationToken`), UI용 실행 관리자(`RunManager`)
   app.py          조립 루트        설정으로 위 구현들을 묶는 유일한 곳
   cli.py          명령행 진입점
 tests/            모듈별 test_<module>.py
@@ -84,7 +86,7 @@ tests/            모듈별 test_<module>.py
 ## 의존 규칙
 
 1. `types`, `protocols`, `errors`, `config`는 서로와 표준 라이브러리만 import한다.
-2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`는 위 네 파일만 import한다. **서로를 import하지 않는다.**
+2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 위 네 파일만 import한다. **서로를 import하지 않는다.**
    예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
 3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.
 4. 환경 변수는 `config.py`만 읽는다. 다른 모듈은 설정 객체를 생성자로 받는다.
@@ -367,3 +369,37 @@ CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미
 모든 증거 연결 및 scan-1 스키마 검증을 확인했다. 재생성본은
 `runs/scan-step4-live/8a1676ac4e154154aa82cf72429a31ba/relinked/`에 있다.
 이는 새 AI 실행이 아니라 실제 수집 산출물의 재보고이며 원래 실행 보고서는 보존했다.
+
+## Model-driven planner and iterative engine
+
+- **One-shot planner:** `Harness.run_planned(objective)` (and `Harness.plan` / `Harness.run_plan`)
+  creates validated independent tasks with specialist prompts, restricted tools, and bounded loops.
+  Run the offline example with `uv run python examples/run_planner.py`.
+- **Iterative engine & UI-ready manager:** `Harness.run_iterative(spec)` and
+  `Harness.create_manager()` run iterative `Planner -> Intent Workers -> State Feedback -> Planner`
+  rounds with finite budgets (`RunConstraints`), bounded concurrency (`max_concurrency`),
+  cooperative cancellation (`CancellationToken`), no-progress protection (`max_no_progress_rounds`),
+  policy-guarded planner/worker tool execution, separated `ExplorationState` / `VulnerabilityRecord` /
+  `EvidenceSnapshot`, and cursor-paginated `EngineEvent` streams (`RunManager.get_events`).
+
+```mermaid
+flowchart LR
+    OBJ["ObjectiveSpec / ScopeSpec / RunConstraints"] --> RM["RunManager (UI-ready lifecycle, snapshots, cursor events)"]
+    RM --> EE["ExplorationEngine (rounds, budgets, max_concurrency, cancel, no-progress)"]
+    EE --> PD["Planner.decide (+ optional policy-guarded planner_tools)"]
+    PD -->|IntentTask batch| WRK["Bounded Workers (RestrictedCatalog + RestrictedExecutor + AgentLoop)"]
+    WRK --> ST["ExplorationState + VulnerabilityRecord + EvidenceSnapshot"]
+    ST --> PD
+```
+
+See [docs/planner.md](docs/planner.md) for the full target vs actual Mermaid diagrams,
+public contracts, defaults, extension protocols (`VulnerabilityRevalidator`, `RunExporter`),
+and limitations (including daemon-thread tool timeouts and cooperative cancellation).
+
+Run the offline multi-round + `RunManager` example without credentials or network:
+
+```sh
+uv run python examples/run_iterative.py --out-dir /tmp/harness-iterative-demo
+```
+
+Add `--live` to run with the configured model and registered tools.

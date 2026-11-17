@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from threading import Lock
 from typing import Any
 
 from base_harness.errors import ModelError
@@ -15,15 +16,17 @@ class ScriptedClient:
     def __init__(self, responses: Sequence[ModelResponse | Exception]) -> None:
         self._responses = iter(responses)
         self.calls: list[tuple[list[Message], list[dict[str, Any]]]] = []
+        self._lock = Lock()
 
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
     ) -> ModelResponse:
-        self.calls.append((list(messages), list(tools)))
-        try:
-            response = next(self._responses)
-        except StopIteration:
-            raise ModelError("Scripted responses exhausted") from None
+        with self._lock:
+            self.calls.append((list(messages), list(tools)))
+            try:
+                response = next(self._responses)
+            except StopIteration:
+                raise ModelError("Scripted responses exhausted") from None
         if isinstance(response, Exception):
             raise response
         return response

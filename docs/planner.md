@@ -1,0 +1,373 @@
+# Model-driven task planner
+
+`Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
+validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
+Each loop gets its own instructions, conversation, run ID, tool allowlist and budgets.
+Existing single-run and `run_scan` behavior is unchanged.
+
+## 실행 구조
+
+`run_planned`는 아래 계획 생성과 실행을 연결한다. `plan`과 `run_plan`을 따로 호출하면
+실행 전에 계획을 확인하거나 저장할 수 있다.
+
+```mermaid
+flowchart TD
+    A["목표 objective"] --> B["Harness.plan / Planner.plan"]
+    C["주입된 ToolCatalog의 도구 스키마"] --> B
+    B --> D["ModelClient: 계획 JSON 생성<br/>도구 실행 없는 모델 요청 1회"]
+    D --> E["Planner 검증<br/>형식 · ID · 도구 이름 · 작업별/전체 예산"]
+    E -->|유효| F["Plan: 독립적인 PlannedTask 목록"]
+    E -->|무효 또는 잘린 응답| X["PlannerError: 작업 실행 전 종료"]
+    F --> G["Harness.run_plan<br/>현재 카탈로그와 한도로 전체 계획 재검증"]
+    G -->|무효| X
+    G -->|유효| H["다음 작업의 새 AgentLoop 생성<br/>프롬프트 · 도구 목록 · 실행 한도 설정"]
+    H --> I["작업 루프 실행<br/>별도 대화 · run_id · 증거 상태"]
+    I --> J["RunOutput 저장<br/>결과 · 로그 · 트랜잭션 · 보고서"]
+    J --> K{"stop_reason == COMPLETED?"}
+    K -->|아니오| L["남은 작업을 skipped_task_ids에 기록"]
+    K -->|예| M{"남은 작업이 있는가?"}
+    M -->|예| H
+    M -->|아니오| N["PlanOutput 반환"]
+    L --> N
+```
+
+작업별 도구 제한은 모델에 보여주는 목록과 실제 실행 경로 모두에 적용된다.
+허용된 도구도 기존 실행기의 검증과 정책 검사를 거친다.
+
+```mermaid
+flowchart LR
+    C["RestrictedCatalog<br/>작업에 배정된 스키마만 제공"] --> L["AgentLoop / ModelClient"]
+    L -->|도구 호출| R{"RestrictedExecutor<br/>배정된 도구인가?"}
+    R -->|아니오| B["차단 결과"]
+    R -->|예| E["기존 ToolExecutor<br/>인자 검증 · PolicyGuard<br/>타임아웃 · 출력 제한"]
+    E --> T["ToolResult"]
+    B --> L
+    T --> L
+```
+
+작업 간 결과나 증거는 자동 전달되지 않는다. 수집 후 검증처럼 증거를 공유해야 하는
+단계들은 하나의 작업 루프 안에 배치한다. `COMPLETED`는 루프의 정상 종료이며,
+보안 판정의 PASS나 모든 도구 호출의 성공을 뜻하지 않는다.
+
+Run the offline example without credentials or network:
+
+```sh
+uv run python examples/run_planner.py --out-dir /tmp/harness-planner-demo
+```
+
+For a real model, configure the existing provider and policy environment variables as
+for the normal harness, then run:
+
+```sh
+uv run python examples/run_planner.py --live \
+  --objective 'Review security headers on the authorized local API'
+```
+
+The live example uses registered default tools. Host/path scope and mutation approval
+remain the normal policy configuration; a plan cannot grant permissions.
+
+## Public API
+
+```python
+from base_harness.app import Harness, PlanOutput
+from base_harness.config import HarnessConfig
+from base_harness.planner import PlannerLimits
+
+harness = Harness(HarnessConfig.from_env(), tools=my_tool_specs)
+limits = PlannerLimits(max_tasks=3, max_total_steps=18, max_total_tool_calls=30)
+plan = harness.plan("Inspect the authorized API", limits=limits)
+# Inspect or save dataclasses.asdict(plan) here if desired.
+output: PlanOutput = harness.run_plan(plan, limits=limits)
+# Or: harness.run_planned(objective, limits=limits)
+for task_id, run_output in output.outputs.items():
+    print(task_id, run_output.result.stop_reason, run_output.reports)
+```
+
+- `Harness.plan` optionally accepts a separate `planner_model: ModelClient`. Otherwise
+  planning and execution use the harness model. It makes one tool-free model request.
+- `Planner(model, catalog, limits=..., loop_limits=...)` is independently usable with any
+  injected `ToolCatalog`. `plan(objective)` returns an immutable `Plan`; `parse(objective,
+  json_text)` validates saved/model JSON, and `validate(plan)` revalidates constructed plans.
+- `Plan` contains `objective` and a tuple of `PlannedTask`. Each task requires `id`, `task`,
+  `instructions`, `tools` (tuple of names), `max_steps`, and `max_tool_calls`.
+- Model JSON is exactly `{"tasks": [{...}]}`. Unknown fields, dependencies, duplicate IDs
+  or tool names, unknown tools, blank instructions/tasks, malformed JSON, duplicate JSON
+  keys, noninteger or out-of-range budgets, tool-call responses and truncated responses
+  raise `PlannerError` before any task starts. Task IDs use 1–64 letters/digits/`_`/`-`.
+- Defaults: at most 4 tasks, 24 total task model steps, 60 total tool calls, and 32,000
+  characters of plan output. Per-task ceilings also respect `HarnessConfig.loop`.
+  Steps must be positive; tool calls may be zero. The planning request is additional to
+  the task step budget. Provider retries/timeouts and token limits remain model settings.
+- `run_plan` revalidates the *whole* plan against the current catalog and limits before
+  starting any loop, including plans built manually. Pass the same custom limits to
+  planning and execution. Other loop guards retain the harness configuration.
+- `PlanOutput.outputs` maps task IDs to existing `RunOutput` objects in execution order,
+  preserving results, errors, stop reasons, event logs, transactions and reports.
+  On the first non-`COMPLETED` loop, execution stops; `skipped_task_ids` names all remaining
+  tasks. `completed` means all loops finished normally, **not** that findings are PASS
+  or every tool call succeeded. Individual tool errors/blocks remain in normal loop
+  messages and audit logs and may be recovered from by the task model.
+
+## Invariants and extension points
+
+Planning/validation lives in `planner`; it depends only on shared contracts. `app.py`
+remains the composition root and constructs existing `AgentLoop` instances without
+copying loop logic. Architecture tests enforce this boundary.
+
+`RestrictedCatalog` advertises only assigned tools. `RestrictedExecutor` rejects any
+other call before delegating allowed calls to the existing executor, preserving schema
+validation, policy, timeout and output enforcement. The base system prompt and output
+injection guard are retained. Generated instructions are task guidance, never authority.
+
+New tools require only ordinary `ToolSpec` registration/injection into `Harness`, or a
+new catalog passed to `Planner`; no planner tool names or branch-specific knowledge
+need updating. Catalogs/executors are trusted host components, not model-controlled code.
+Keep injected catalogs stable while planning/executing.
+
+Tasks are deliberately independent and sequential: no dependencies, DAGs, result
+handoffs, shared evidence IDs, automatic retries/replanning, or synthesized final verdict.
+A task that needs a collection/verification chain must keep the whole chain and its tools
+inside one loop. Tool selection cannot prove semantic completeness of a check; dedicated
+verifiers retain that responsibility. No new vulnerability-specific verifier is implied.
+
+Plans and aggregate `PlanOutput` stay in memory; callers can persist their dataclasses.
+Task artifacts are written under a unique child output directory. The planning response
+itself has no task event log. Model output length is checked after receipt, so configure
+provider output-token/time limits as well when bounding request cost.
+
+---
+
+# Iterative exploration engine and UI-ready RunManager
+
+`Harness.run_iterative(spec)` and `Harness.create_manager()` extend the one-shot planner
+into a bounded iterative loop:
+
+`Engine -> Planner -> Intent Workers -> ExplorationState / VulnerabilityRecords / EvidenceSnapshots -> Planner`
+
+while preserving existing `Harness.run`, `Harness.plan`, `Harness.run_plan`,
+`Harness.run_planned`, and `Harness.run_scan` compatibility.
+
+## Target architecture vs implemented boundaries
+
+The full target architecture supplied for the platform separates exploration state,
+HTTP traffic capture, vulnerability records, immutable evidence snapshots, revalidation,
+and server exports. Solid/implemented nodes reflect concrete code in this repository;
+extension/deferred nodes mark explicit `Protocol` boundaries or future server features.
+
+```mermaid
+flowchart TD
+    OBJ["User Objective / Scope / Constraints (Implemented: ObjectiveSpec)"] --> MGR["Server / RunManager (Implemented: RunManager; HTTP API deferred)"]
+    MGR --> ENG["ExplorationEngine: rounds, budgets, concurrency, cancellation, no-progress (Implemented)"]
+    ENG --> PLN["Planner: initial & follow-up decisions (Implemented: Planner.decide)"]
+    PLN --> INT["Intent exploration tasks (Implemented: IntentTask)"]
+    INT --> WRK["N Isolated Workers (Implemented: AgentLoop via _LoopIntentWorker)"]
+
+    PLN -->|planner_tools| GRD["Common Guard / Intercept (Implemented: RestrictedExecutor + DefaultToolExecutor + DefaultPolicyGuard; External proxy intercept deferred)"]
+    WRK -->|worker tool calls| GRD
+
+    GRD --> DOM["Domain Tools / HTTP / File (Implemented) | Skill / MCP / Shell (Deferred / injectable via ToolSpec)"]
+    DOM --> RES["Execution Results & Masked Transactions (Implemented: RunResult, TransactionStore)"]
+    RES --> GPH["Exploration Graph / Assets / Activity (Implemented: ExplorationState)"]
+    GPH --> PLN
+
+    DOM --> PRX["Proxy Traffic Store (Implemented: per-run TransactionStore; External MITM proxy store deferred)"]
+    DOM -->|report_finding / verifiers| VREC["Vulnerability Records (Implemented: VulnerabilityRecord)"]
+    VREC --> ESNP["Evidence Snapshots referencing traffic (Implemented: EvidenceSnapshot)"]
+    PRX --> ESNP
+
+    RPT["Reporter / Evidence Binder (Implemented: run.report.json/md + scan.py; Traffic search/re-binding beyond run_id deferred)"] --> VREC
+    REV["Separate Revalidation (Extension Protocol: VulnerabilityRevalidator; concrete impl deferred)"] --> VREC
+    EXP["Server Export / Report Formatters (Implemented: JSON/Markdown; CSV & Evidence ZIP via RunExporter Protocol)"] --> OUT["Markdown / JSON (Implemented) | CSV / Evidence ZIP (Deferred)"]
+```
+
+## Actual implemented iterative flow
+
+```mermaid
+flowchart TD
+    U["ObjectiveSpec / ScopeSpec / RunConstraints"] --> RM["RunManager (start_run / cancel_run / get_snapshot / get_events / get_artifacts)"]
+    RM -->|per-run isolated dir & scoped PolicyGuard| EE["ExplorationEngine.run"]
+    EE --> CHK{"Cancelled or total budget exhausted?"}
+    CHK -->|Cancelled| CAN["RunLifecycleStatus.CANCELLED (EngineStopReason.CANCELLED)"]
+    CHK -->|Budget exhausted| LIM["RunLifecycleStatus.COMPLETED (MAX_TOTAL_INTENTS / STEPS / TOOL_CALLS)"]
+    CHK -->|Within budget| PD["Planner.decide(ObjectiveSpec, ExplorationState)"]
+
+    PD -->|optional planner_tools| PGUARD["RestrictedCatalog -> RestrictedExecutor -> DefaultToolExecutor -> PolicyGuard"]
+    PGUARD --> PD
+    PD -->|PlannerError / ModelError| ERR["RunLifecycleStatus.FAILED (PLANNER_ERROR)"]
+    PD -->|action=abort| ABRT["RunLifecycleStatus.FAILED (PLANNER_ABORTED)"]
+    PD -->|action=complete| DONE["RunLifecycleStatus.COMPLETED (PLANNER_COMPLETED)"]
+    PD -->|action=continue + IntentTasks| POOL["Bounded ThreadPoolExecutor(max_concurrency)"]
+
+    POOL --> WK["Worker per Intent: RestrictedCatalog -> RestrictedExecutor -> AgentLoop"]
+    WK --> TS["TransactionStore (worker_run_id isolated, masked before discard)"]
+    WK --> SUM["IntentExecutionSummary + ToolActivitySummary"]
+    SUM --> STATE["Update ExplorationState (nodes, edges, assets, activity, findings)"]
+    TS --> SNAP["Create EvidenceSnapshot + VulnerabilityRecord (+ optional VulnerabilityRevalidator)"]
+    STATE --> PROG{"Progress made or max_no_progress_rounds hit?"}
+    SNAP --> PROG
+    PROG -->|No progress limit| NOP["RunLifecycleStatus.COMPLETED (NO_PROGRESS)"]
+    PROG -->|Continue within max_rounds| CHK
+    CHK -->|max_rounds reached| MAXR["RunLifecycleStatus.COMPLETED (MAX_ROUNDS)"]
+```
+
+## Offline and live examples
+
+Run the offline 3-round iterative + `RunManager` demo without credentials or network:
+
+```sh
+uv run python examples/run_iterative.py --out-dir /tmp/harness-iterative-demo
+```
+
+For a live model against an authorized local target:
+
+```sh
+uv run python examples/run_iterative.py --live \
+  --objective "Inspect authorized local endpoint headers" \
+  --out-dir runs/iterative-live
+```
+
+## Public API & contracts
+
+### Input and decision contracts (`src/base_harness/types.py`)
+
+- `ScopeSpec(allowed_hosts=(), allowed_paths=(), target_urls=(), notes="")`:
+  Narrows configured `PolicyConfig` host/path allowlists per run. Rejects wildcards, schemes,
+  or any attempt to widen beyond `HarnessConfig.policy` with `PlannerError` before execution.
+  When `target_urls` are provided without `allowed_hosts`, `PolicyConfig.allowed_hosts` is
+  narrowed to those target `host:port` entries so `DefaultPolicyGuard` enforces them on every
+  tool execution.
+- `RunConstraints`:
+  - `max_rounds: int = 4`
+  - `max_intents_per_round: int = 4`
+  - `max_total_intents: int = 8`
+  - `max_total_steps: int = 24` (global steps across planner rounds and workers)
+  - `max_total_tool_calls: int = 60` (global tool calls across planner rounds and workers)
+  - `max_concurrency: int = 2`
+  - `max_no_progress_rounds: int = 2`
+  - `stop_on_worker_failure: bool = False`
+  - `planner_tools: tuple[str, ...] = ()`
+  - `max_planner_steps_per_round: int = 2`
+  - `max_planner_tool_calls_per_round: int = 2`
+  - `max_plan_chars: int = 32_000`
+- `ObjectiveSpec(objective, scope=ScopeSpec(), constraints=RunConstraints(), metadata={})`
+- `IntentTask(id, intent, task, instructions, tools, max_steps, max_tool_calls, target="", rationale="")`
+- `PlannerAction`: `continue | complete | abort`
+- `PlannerDecision(round_index, action, summary, intents=(), stop_reason="", planner_steps=1, planner_tool_calls=0)`
+
+### State, vulnerabilities, snapshots, and lifecycle (`src/base_harness/types.py`)
+
+- `ExplorationState`: tracks `round_index`, `steps_used`, `tool_calls_used`,
+  `planner_steps_used`, `planner_tool_calls_used`, `intents_executed`,
+  `no_progress_rounds`, `decisions`, `summaries`
+  (`IntentExecutionSummary` with redacted `ToolActivitySummary` previews), `assets`
+  (`DiscoveredAsset`), `nodes` (`ExplorationNode`), `edges` (`ExplorationEdge`),
+  `activity` (`ActivityRecord`), and `findings`.
+- `EvidenceSnapshot`: immutable snapshot preserving `snapshot_id`, `run_id`, `intent_id`,
+  `worker_run_id`, `call_id`, `transaction_id`, `finding_check`, `finding_target`, `note`,
+  `field`, `quote`, and `masked_transaction` (copied before `TransactionStore.discard`).
+- `VulnerabilityRecord`: tracks `vulnerability_id`, `run_id`, `intent_id`, `worker_run_id`,
+  `finding`, `status` (`open | review | passed`), `revalidation_status`
+  (`not_run | confirmed | inconclusive | refuted`), and `snapshot_ids`.
+- `RunLifecycleStatus`: `queued | running | cancel_requested | completed | cancelled | failed`
+  with `.is_terminal`.
+- `EngineStopReason`: `planner_completed | planner_aborted | max_rounds | max_total_intents | max_total_steps | max_total_tool_calls | no_progress | worker_failed | planner_error | cancelled`.
+- `EngineEvent` & `EventPage`: ordered events with monotonic `seq` (1..N), `ts`, `run_id`,
+  `event` (`EngineEventType`), `round_index`, `intent_id`, `worker_run_id`, `data`, and
+  cursor pagination (`next_cursor`, `has_more`).
+- `RunSnapshot`: live UI-ready status snapshot (`active_intent_ids`, counts, `last_event_seq`,
+  `stop_reason`, `error`, `out_dir`).
+- `EngineRunResult`: final run result with `completed` property (`True` only when
+  `status == completed` and `stop_reason == planner_completed`).
+
+### Manager & Harness API (`src/base_harness/engine/`, `src/base_harness/app.py`)
+
+```python
+from base_harness.app import Harness
+from base_harness.config import HarnessConfig
+from base_harness.types import ObjectiveSpec, RunConstraints, ScopeSpec
+
+harness = Harness(HarnessConfig.from_env())
+spec = ObjectiveSpec(
+    objective="Discover endpoints and check security headers",
+    scope=ScopeSpec(allowed_hosts=("127.0.0.1:8080",)),
+    constraints=RunConstraints(max_rounds=4, max_concurrency=2),
+)
+
+# Synchronous iterative run:
+result = harness.run_iterative(spec)
+
+# Or framework-independent RunManager for UI / server control:
+manager = harness.create_manager(max_concurrent_runs=4)
+snap = manager.start_run(spec, background=True)
+page = manager.get_events(snap.run_id, after_seq=0, limit=50)
+final = manager.wait(snap.run_id)
+artifacts = manager.get_artifacts(snap.run_id)
+manager.shutdown()
+```
+
+- `RunManager` methods:
+  - `start_run(spec, *, run_id=None, out_dir=None, background=False) -> RunSnapshot`
+  - `run(spec, *, run_id=None, out_dir=None) -> EngineRunResult`
+  - `wait(run_id, *, timeout_s=None) -> RunSnapshot`
+  - `get_snapshot(run_id) -> RunSnapshot`
+  - `list_runs(*, status=None) -> tuple[RunSnapshot, ...]`
+  - `cancel_run(run_id, *, reason="cancelled by caller") -> RunSnapshot`
+  - `get_events(run_id, *, after_seq=0, limit=None, intent_id=None) -> EventPage`
+  - `get_state(run_id) -> ExplorationState`
+  - `get_result(run_id) -> EngineRunResult | None`
+  - `get_artifacts(run_id) -> Mapping[str, Any]`
+  - `export_run(run_id, fmt: ExportFormat) -> ExportArtifact`
+  - `shutdown(*, wait=True) -> None`
+
+## Extension points & deferred target components
+
+| Target Component | Status | Boundary / Notes |
+|---|---|---|
+| `IntentPlanner` / `Planner.decide` | Implemented | Supports `planner_tools` via `RestrictedCatalog` + `RestrictedExecutor` + `DefaultToolExecutor` + `DefaultPolicyGuard` |
+| `IntentWorker` / `_LoopIntentWorker` | Implemented | Reuses `AgentLoop`, `JsonlEventLog`, `TransactionStore`, `PatternOutputGuard`, `write_reports` |
+| `ExplorationEngine` & `RunManager` | Implemented | Bounded rounds, global budget reservation (planner + concurrent workers), concurrency, cooperative cancellation, no-progress guard, redacted cursor events, defensive immutable copies |
+| External Proxy Traffic Capture | Deferred | Per-run `TransactionStore` captures HTTP tool traffic; an external MITM proxy daemon is not included |
+| `VulnerabilityRevalidator` (`protocols.py`) | Extension Contract | Optional hook invoked per recorded `VulnerabilityRecord` + `EvidenceSnapshot`s; no concrete revalidator shipped |
+| `RunExporter` (`protocols.py`) | Extension Contract | Built-in `JSON` and `MARKDOWN` engine reports work; `CSV` and `EVIDENCE_ZIP` raise `NotImplementedError` unless a `RunExporter` is injected |
+| Web/HTTP UI server | Deferred | `RunManager` provides the framework-independent state/event/artifact boundary; HTTP/WebSocket handlers are intentionally omitted |
+| Shell / MCP / Skill runners | Deferred | Any new tool can be injected via `ToolSpec` into `Harness(..., tools=...)` without planner or engine changes |
+
+## Ownership, concurrency, and cancellation limitations
+
+- **State & run isolation:** Each `RunManager` run owns its own `_ManagedRun` lock,
+  `CancellationToken`, monotonic event sequence (`engine.events.jsonl`), output directory,
+  scoped `DefaultPolicyGuard` / `ApprovalLedger`, and `TransactionStore` (when using default tools).
+  Within a run, each worker runs with its own `worker_run_id`, conversation, and `evidence_ids`,
+  preventing cross-intent evidence citation in `report_finding`. Shared `ModelClient`,
+  `ToolCatalog`, `PolicyGuard`, and `ToolExecutor` implementations must be thread-safe when
+  `max_concurrency > 1` or concurrent runs execute (`OpenAICompatClient`, `ScriptedClient`,
+  `TransactionStore`, and `ApprovalLedger` synchronize shared state with `threading.Lock`).
+- **Defensive immutability & UI event redaction:** `RunSnapshot`, `EngineEvent`,
+  `ExplorationState`, `EvidenceSnapshot`, `EngineRunResult`, and `RunManager` query methods
+  freeze nested mappings and return deep copies so callers cannot mutate engine internals.
+  UI `EngineEvent` payloads and `ToolActivitySummary` previews mask secret headers/keys
+  (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `Bearer`/`Basic`, `token`/`secret`)
+  and bound raw string lengths (`redact_event_data`).
+- **Global budget reservation:** Planner round costs (`planner_steps_used`,
+  `planner_tool_calls_used`) count toward `max_total_steps` and `max_total_tool_calls`.
+  Before launching a concurrent worker batch, `ExplorationEngine` validates and reserves
+  each scheduled `IntentTask`'s worst-case `max_steps`/`max_tool_calls` against remaining
+  global budgets, preventing parallel workers from overshooting aggregate caps.
+- **Cooperative cancellation & daemon-thread timeout residual limitation:** `cancel_run()`
+  immediately marks non-terminal runs `CANCEL_REQUESTED` and sets `CancellationToken`.
+  Queued tasks never started by the pool transition directly to `CANCELLED`; running tasks
+  remain `CANCEL_REQUESTED` until owned orchestration stops and artifacts settle.
+  **Blocking I/O inside an already-executing tool handler or model call is not forcibly
+  terminated**: `DefaultToolExecutor` runs each handler in a daemon thread bounded by
+  `ToolLimits.timeout_s`, so timed-out handler threads can outlive timeout in the background
+  until their underlying I/O completes. Terminal status (`COMPLETED`, `CANCELLED`, `FAILED`)
+  means engine/worker orchestration stopped and artifacts were finalized, not that an
+  unresponsive OS/socket call inside a timed-out tool thread had all external side effects killed.
+- **Terminal status preservation:** Once a run reaches `COMPLETED`, `CANCELLED`, or `FAILED`,
+  subsequent `cancel_run()` calls preserve that terminal status without mutating it.
+- **Stable no-progress semantics:** Progress is evaluated strictly on stable semantic state
+  advancement—new findings `(check, verdict, target, reason_code, title)`, new `DiscoveredAsset`
+  `(kind, value)`, new `OK` tool observations `(tool_name, target, preview)`, or novel
+  tool-free `(target, final_text)` conclusions—never wall-clock timestamps, `worker_run_id`,
+  or `transaction_id`. Consecutive rounds without new semantic state increment
+  `no_progress_rounds` and stop at `max_no_progress_rounds` (`EngineStopReason.NO_PROGRESS`).

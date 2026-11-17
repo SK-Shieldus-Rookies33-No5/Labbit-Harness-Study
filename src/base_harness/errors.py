@@ -25,3 +25,11 @@ class ModelError(HarnessError):
 
 class ToolRegistrationError(HarnessError):
     """도구 정의가 잘못됨(이름 중복, 스키마 오류). 등록 시점에 던진다."""
+
+
+class PlanningError(ValueError):
+    """계획 또는 결정 생성·검증 실패. `PlannerError`의 공유 기반 예외."""
+
+
+class EngineError(HarnessError):
+    """반복 탐색 엔진 또는 실행 관리자 오류."""

@@ -7,7 +7,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "base_harness"
 SHARED = {"types", "protocols", "errors", "config"}
-MODULES = ["model", "tools", "policy", "audit", "report", "loop", "safety"]
+MODULES = ["model", "tools", "policy", "audit", "report", "loop", "safety", "planner", "engine"]
 
 
 def _internal_imports(path: Path) -> set[str]:

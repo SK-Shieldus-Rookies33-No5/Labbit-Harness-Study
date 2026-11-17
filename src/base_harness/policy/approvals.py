@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -35,6 +36,7 @@ class ApprovalLedger:
         self._approvals = approvals
         self._used: dict[str, int] = {}
         self._clock = clock
+        self._lock = Lock()
 
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
         """상태 변경 도구가 아니면 의견 없음(None). 맞는 기록이 없으면 거부한다."""
@@ -56,14 +58,15 @@ class ApprovalLedger:
                 f"state-changing call {method} {url or spec.name} has no approval record; "
                 "do not retry — report that approval is required",
             )
-        now = self._clock()
-        reasons: list[str] = []
-        for approval in matches:
-            if approval.expires_at and datetime.fromisoformat(approval.expires_at) <= now:
-                reasons.append(f"{approval.approval_ref} expired")
-            elif self._used.get(approval.approval_ref, 0) >= approval.max_calls:
-                reasons.append(f"{approval.approval_ref} call budget exhausted")
-            else:
-                self._used[approval.approval_ref] = self._used.get(approval.approval_ref, 0) + 1
-                return PolicyDecision.allow(approval_ref=approval.approval_ref)
-        return PolicyDecision.deny(RULE, "; ".join(reasons))
+        with self._lock:
+            now = self._clock()
+            reasons: list[str] = []
+            for approval in matches:
+                if approval.expires_at and datetime.fromisoformat(approval.expires_at) <= now:
+                    reasons.append(f"{approval.approval_ref} expired")
+                elif self._used.get(approval.approval_ref, 0) >= approval.max_calls:
+                    reasons.append(f"{approval.approval_ref} call budget exhausted")
+                else:
+                    self._used[approval.approval_ref] = self._used.get(approval.approval_ref, 0) + 1
+                    return PolicyDecision.allow(approval_ref=approval.approval_ref)
+            return PolicyDecision.deny(RULE, "; ".join(reasons))

@@ -1,0 +1,864 @@
+"""Iterative exploration engine: planner rounds, bounded concurrency, budgets, and cancellation."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime
+from threading import Event, Lock
+from typing import Any
+from uuid import uuid4
+
+from base_harness.errors import ModelError, PlanningError
+from base_harness.protocols import (
+    EventSink,
+    IntentPlanner,
+    IntentWorker,
+    RunExporter,
+    ToolExecutor,
+    VulnerabilityRevalidator,
+)
+from base_harness.types import (
+    ActivityRecord,
+    DiscoveredAsset,
+    EngineEvent,
+    EngineEventType,
+    EngineRunResult,
+    EngineStopReason,
+    EventType,
+    EvidenceSnapshot,
+    ExplorationEdge,
+    ExplorationNode,
+    ExplorationState,
+    Finding,
+    IntentExecutionSummary,
+    IntentTask,
+    ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
+    RunLifecycleStatus,
+    StopReason,
+    ToolStatus,
+    Verdict,
+    VulnerabilityRecord,
+    VulnerabilityStatus,
+    WorkerExecutionArtifact,
+    redact_event_data,
+    to_jsonable,
+)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class CancellationToken:
+    """Thread-safe cooperative cancellation signal shared between caller, engine, and workers."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._cancelled = False
+        self._reason = ""
+
+    def cancel(self, reason: str = "cancelled by caller") -> bool:
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._cancelled = True
+            self._reason = reason
+            return True
+
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    @property
+    def reason(self) -> str:
+        with self._lock:
+            return self._reason
+
+
+class _PlannerEventAdapter:
+    """Adapts planner EventSink calls into ordered EngineEvent records."""
+
+    def __init__(
+        self,
+        emit_fn: Callable[..., EngineEvent],
+        round_index: int,
+    ) -> None:
+        self._emit = emit_fn
+        self._round_index = round_index
+
+    def emit(self, event: EventType, **data: Any) -> None:
+        if event is EventType.TOOL_CALL:
+            kind = EngineEventType.PLANNER_TOOL_CALL.value
+        elif event in {EventType.TOOL_RESULT, EventType.POLICY_BLOCK}:
+            kind = EngineEventType.PLANNER_TOOL_RESULT.value
+        else:
+            kind = event.value
+        self._emit(kind, round_index=self._round_index, **data)
+
+
+class ExplorationEngine:
+    """Executes iterative Planner -> Intent Workers -> State Feedback -> Planner rounds."""
+
+    def __init__(
+        self,
+        planner: IntentPlanner,
+        worker: IntentWorker,
+        *,
+        planner_executor: ToolExecutor | None = None,
+        revalidator: VulnerabilityRevalidator | None = None,
+        exporter: RunExporter | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        self._planner = planner
+        self._worker = worker
+        self._planner_executor = planner_executor
+        self._revalidator = revalidator
+        self._exporter = exporter
+        self._clock = clock
+
+    def _timestamp(self) -> str:
+        return self._clock().astimezone(UTC).isoformat()
+
+    def run(
+        self,
+        spec: ObjectiveSpec | str,
+        *,
+        run_id: str | None = None,
+        cancel_token: CancellationToken | None = None,
+        on_event: Callable[[EngineEvent], None] | None = None,
+        on_state: Callable[
+            [
+                ExplorationState,
+                tuple[VulnerabilityRecord, ...],
+                tuple[EvidenceSnapshot, ...],
+                tuple[str, ...],
+            ],
+            None,
+        ]
+        | None = None,
+    ) -> EngineRunResult:
+        """Run bounded iterative planning and execution until completion, limit, or cancel."""
+        objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
+        effective_run_id = run_id if run_id is not None else uuid4().hex
+        token = cancel_token if cancel_token is not None else CancellationToken()
+        started_at = self._timestamp()
+
+        event_lock = Lock()
+        seq_counter = 0
+
+        def emit(
+            event: EngineEventType | str,
+            *,
+            round_index: int = 0,
+            intent_id: str = "",
+            worker_run_id: str = "",
+            **data: Any,
+        ) -> EngineEvent:
+            nonlocal seq_counter
+            name = event.value if isinstance(event, EngineEventType) else str(event)
+            with event_lock:
+                seq_counter += 1
+                record = EngineEvent(
+                    seq=seq_counter,
+                    ts=self._timestamp(),
+                    run_id=effective_run_id,
+                    event=name,
+                    round_index=round_index,
+                    intent_id=intent_id,
+                    worker_run_id=worker_run_id,
+                    data=redact_event_data(to_jsonable(data)),
+                )
+                if on_event is not None:
+                    on_event(record)
+                return record
+
+        acc = _RunAccumulator(effective_run_id, objective_spec)
+        state_lock = Lock()
+
+        def notify_state() -> None:
+            if on_state is not None:
+                with state_lock:
+                    snapshot_state = acc.build_state()
+                    vulns = tuple(acc.vulnerabilities)
+                    snaps = tuple(acc.snapshots)
+                    active = tuple(sorted(acc.active_intent_ids))
+                on_state(snapshot_state, vulns, snaps, active)
+
+        emit(
+            EngineEventType.ENGINE_RUN_STARTED,
+            objective=objective_spec.objective,
+            constraints=objective_spec.constraints,
+            scope=objective_spec.scope,
+        )
+        notify_state()
+
+        constraints = objective_spec.constraints
+        final_status = RunLifecycleStatus.COMPLETED
+        final_reason = EngineStopReason.MAX_ROUNDS
+        final_error = ""
+        cancel_emitted = False
+
+        def handle_cancel() -> None:
+            nonlocal final_status, final_reason, final_error, cancel_emitted
+            final_status = RunLifecycleStatus.CANCELLED
+            final_reason = EngineStopReason.CANCELLED
+            final_error = token.reason or "cancelled"
+            if not cancel_emitted:
+                cancel_emitted = True
+                emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
+
+        for round_index in range(1, constraints.max_rounds + 1):
+            if token.is_cancelled():
+                handle_cancel()
+                break
+
+            rem_intents = (
+                constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
+            )
+            rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+            rem_tools = (
+                constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
+            )
+            if rem_intents <= 0:
+                final_reason = EngineStopReason.MAX_TOTAL_INTENTS
+                break
+            if rem_steps <= 0:
+                final_reason = EngineStopReason.MAX_TOTAL_STEPS
+                break
+            if rem_tools <= 0 and acc.tool_calls_used > 0:
+                final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
+                break
+
+            emit(
+                EngineEventType.PLANNER_ROUND_STARTED,
+                round_index=round_index,
+                remaining_intents=rem_intents,
+                remaining_steps=rem_steps,
+                remaining_tool_calls=rem_tools,
+            )
+            current_state = acc.build_state()
+            sink: EventSink = _PlannerEventAdapter(emit, round_index)
+            round_spec = replace(
+                objective_spec,
+                constraints=replace(
+                    constraints,
+                    max_planner_steps_per_round=min(
+                        constraints.max_planner_steps_per_round, rem_steps
+                    ),
+                    max_planner_tool_calls_per_round=min(
+                        constraints.max_planner_tool_calls_per_round, rem_tools
+                    ),
+                ),
+            )
+            try:
+                decision = self._planner.decide(
+                    round_spec,
+                    current_state,
+                    remaining_intents=rem_intents,
+                    remaining_steps=max(0, rem_steps - 1),
+                    remaining_tool_calls=rem_tools,
+                    executor=self._planner_executor,
+                    event_sink=sink,
+                    run_id=effective_run_id,
+                )
+            except (PlanningError, ModelError, Exception) as exc:
+                if token.is_cancelled():
+                    handle_cancel()
+                    break
+                final_status = RunLifecycleStatus.FAILED
+                final_reason = EngineStopReason.PLANNER_ERROR
+                final_error = str(exc) or type(exc).__name__
+                break
+
+            decision = replace(decision, round_index=round_index)
+            acc.record_decision(decision)
+            emit(
+                EngineEventType.PLANNER_DECISION,
+                round_index=round_index,
+                action=decision.action,
+                summary=decision.summary,
+                intent_ids=[item.id for item in decision.intents],
+                stop_reason=decision.stop_reason,
+                planner_steps=decision.planner_steps,
+                planner_tool_calls=decision.planner_tool_calls,
+            )
+            notify_state()
+
+            if token.is_cancelled():
+                for pending in decision.intents:
+                    acc.skipped_intent_ids.append(pending.id)
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index,
+                        intent_id=pending.id,
+                        reason="cancelled",
+                    )
+                handle_cancel()
+                break
+
+            if decision.action is PlannerAction.COMPLETE:
+                final_status = RunLifecycleStatus.COMPLETED
+                final_reason = EngineStopReason.PLANNER_COMPLETED
+                break
+            if decision.action is PlannerAction.ABORT:
+                final_status = RunLifecycleStatus.FAILED
+                final_reason = EngineStopReason.PLANNER_ABORTED
+                final_error = decision.stop_reason or decision.summary
+                break
+
+            post_rem_intents = (
+                constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
+            )
+            post_rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+            post_rem_tools = (
+                constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
+            )
+            planned_intents = len(decision.intents)
+            planned_steps = sum(item.max_steps for item in decision.intents)
+            planned_tools = sum(item.max_tool_calls for item in decision.intents)
+            if (
+                planned_intents == 0
+                or planned_intents > constraints.max_intents_per_round
+                or planned_intents > post_rem_intents
+                or planned_steps > post_rem_steps
+                or planned_tools > post_rem_tools
+            ):
+                final_status = RunLifecycleStatus.FAILED
+                final_reason = EngineStopReason.PLANNER_ERROR
+                final_error = (
+                    "planner decision exceeds remaining global budget "
+                    f"(intents={planned_intents}/{post_rem_intents}, "
+                    f"steps={planned_steps}/{post_rem_steps}, "
+                    f"tools={planned_tools}/{post_rem_tools})"
+                )
+                break
+
+            acc.reserve(planned_intents, planned_steps, planned_tools)
+            round_outcome = self._execute_round_intents(
+                acc=acc,
+                intents=decision.intents,
+                run_id=effective_run_id,
+                round_index=round_index,
+                max_concurrency=constraints.max_concurrency,
+                stop_on_worker_failure=constraints.stop_on_worker_failure,
+                token=token,
+                emit=emit,
+                state_lock=state_lock,
+                notify_state=notify_state,
+            )
+
+            if token.is_cancelled():
+                handle_cancel()
+                notify_state()
+                break
+
+            if round_outcome.worker_failed:
+                final_status = RunLifecycleStatus.FAILED
+                final_reason = EngineStopReason.WORKER_FAILED
+                final_error = round_outcome.failure_detail
+                notify_state()
+                break
+
+            if round_outcome.progressed:
+                acc.no_progress_rounds = 0
+            else:
+                acc.no_progress_rounds += 1
+                if acc.no_progress_rounds >= constraints.max_no_progress_rounds:
+                    final_status = RunLifecycleStatus.COMPLETED
+                    final_reason = EngineStopReason.NO_PROGRESS
+                    notify_state()
+                    break
+
+            notify_state()
+
+        final_state = acc.build_state()
+        ended_at = self._timestamp()
+        emit(
+            EngineEventType.ENGINE_RUN_FINISHED,
+            status=final_status,
+            stop_reason=final_reason,
+            rounds=final_state.round_index,
+            intents_executed=final_state.intents_executed,
+            steps_used=final_state.steps_used,
+            tool_calls_used=final_state.tool_calls_used,
+            vulnerabilities=len(acc.vulnerabilities),
+            error=final_error,
+        )
+        notify_state()
+        return EngineRunResult(
+            run_id=effective_run_id,
+            objective=objective_spec,
+            status=final_status,
+            stop_reason=final_reason,
+            state=final_state,
+            vulnerabilities=tuple(acc.vulnerabilities),
+            evidence_snapshots=tuple(acc.snapshots),
+            worker_artifacts=dict(acc.worker_artifacts),
+            skipped_intent_ids=tuple(acc.skipped_intent_ids),
+            started_at=started_at,
+            ended_at=ended_at,
+            error=final_error,
+        )
+
+    def _execute_round_intents(
+        self,
+        *,
+        acc: _RunAccumulator,
+        intents: tuple[IntentTask, ...],
+        run_id: str,
+        round_index: int,
+        max_concurrency: int,
+        stop_on_worker_failure: bool,
+        token: CancellationToken,
+        emit: Callable[..., EngineEvent],
+        state_lock: Lock,
+        notify_state: Callable[[], None],
+    ) -> _RoundOutcome:
+        for item in intents:
+            emit(
+                EngineEventType.INTENT_SCHEDULED,
+                round_index=round_index,
+                intent_id=item.id,
+                intent=item.intent,
+                target=item.target,
+                tools=item.tools,
+            )
+
+        abort_remaining = Event()
+        results: dict[str, WorkerExecutionArtifact | None] = {}
+        worker_errors: dict[str, str] = {}
+
+        def run_one(item: IntentTask) -> None:
+            if token.is_cancelled() or (stop_on_worker_failure and abort_remaining.is_set()):
+                results[item.id] = None
+                return
+
+            with state_lock:
+                acc.active_intent_ids.add(item.id)
+            notify_state()
+            emit(
+                EngineEventType.INTENT_STARTED,
+                round_index=round_index,
+                intent_id=item.id,
+                intent=item.intent,
+                target=item.target,
+            )
+
+            def on_worker_event(payload: dict[str, Any]) -> None:
+                emit(
+                    EngineEventType.WORKER_EVENT,
+                    round_index=round_index,
+                    intent_id=item.id,
+                    worker_run_id=str(payload.get("run_id", "")),
+                    worker_event=payload,
+                )
+
+            try:
+                artifact = self._worker.execute_intent(
+                    item,
+                    run_id=run_id,
+                    round_index=round_index,
+                    event_callback=on_worker_event,
+                    cancel_check=token.is_cancelled,
+                )
+                with state_lock:
+                    results[item.id] = artifact
+                if (
+                    stop_on_worker_failure
+                    and artifact.result.stop_reason is not StopReason.COMPLETED
+                ):
+                    abort_remaining.set()
+            except Exception as exc:
+                with state_lock:
+                    results[item.id] = None
+                    worker_errors[item.id] = f"{type(exc).__name__}: {exc}"
+                if stop_on_worker_failure:
+                    abort_remaining.set()
+            finally:
+                with state_lock:
+                    acc.active_intent_ids.discard(item.id)
+                notify_state()
+
+        pool_size = max(1, min(max_concurrency, len(intents)))
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            futures = [pool.submit(run_one, item) for item in intents]
+            for future in futures:
+                future.result()
+
+        round_progressed = False
+        worker_failed = False
+        failure_detail = ""
+
+        for item in intents:
+            acc.release_reservation(1, item.max_steps, item.max_tool_calls)
+            artifact = results.get(item.id)
+            if artifact is None:
+                reason = worker_errors.get(item.id) or (
+                    "cancelled" if token.is_cancelled() else "skipped after worker failure"
+                )
+                acc.skipped_intent_ids.append(item.id)
+                emit(
+                    EngineEventType.INTENT_SKIPPED,
+                    round_index=round_index,
+                    intent_id=item.id,
+                    reason=reason,
+                )
+                if item.id in worker_errors and stop_on_worker_failure and not worker_failed:
+                    worker_failed = True
+                    failure_detail = worker_errors[item.id]
+                continue
+
+            summary = _ensure_summary(item, artifact, round_index)
+            acc.worker_artifacts[item.id] = artifact
+            made_progress = acc.record_summary(item, summary)
+            if made_progress:
+                round_progressed = True
+
+            emit(
+                EngineEventType.INTENT_COMPLETED,
+                round_index=round_index,
+                intent_id=item.id,
+                worker_run_id=artifact.worker_run_id,
+                stop_reason=summary.stop_reason,
+                steps=summary.steps,
+                tool_calls=summary.tool_calls,
+                findings=len(summary.findings),
+                progressed=made_progress,
+                error=summary.error,
+            )
+
+            created_vulns = acc.record_findings_and_snapshots(
+                item, artifact, revalidator=self._revalidator
+            )
+            for vuln in created_vulns:
+                emit(
+                    EngineEventType.VULNERABILITY_RECORDED,
+                    round_index=round_index,
+                    intent_id=item.id,
+                    worker_run_id=artifact.worker_run_id,
+                    vulnerability_id=vuln.vulnerability_id,
+                    check=vuln.finding.check,
+                    verdict=vuln.finding.verdict,
+                    status=vuln.status,
+                    revalidation_status=vuln.revalidation_status,
+                    snapshot_ids=vuln.snapshot_ids,
+                )
+
+            if (
+                stop_on_worker_failure
+                and summary.stop_reason is not StopReason.COMPLETED
+                and not worker_failed
+            ):
+                worker_failed = True
+                failure_detail = (
+                    summary.error or f"worker {item.id} stopped with {summary.stop_reason.value}"
+                )
+
+        return _RoundOutcome(
+            progressed=round_progressed,
+            worker_failed=worker_failed,
+            failure_detail=failure_detail,
+        )
+
+
+class _RoundOutcome:
+    __slots__ = ("progressed", "worker_failed", "failure_detail")
+
+    def __init__(self, *, progressed: bool, worker_failed: bool, failure_detail: str) -> None:
+        self.progressed = progressed
+        self.worker_failed = worker_failed
+        self.failure_detail = failure_detail
+
+
+def _ensure_summary(
+    intent: IntentTask, artifact: WorkerExecutionArtifact, round_index: int
+) -> IntentExecutionSummary:
+    if artifact.summary is not None:
+        return artifact.summary
+    result = artifact.result
+    progressed = result.stop_reason is StopReason.COMPLETED and (
+        bool(result.findings) or bool(result.final_text.strip()) or result.tool_calls > 0
+    )
+    return IntentExecutionSummary(
+        intent_id=intent.id,
+        worker_run_id=artifact.worker_run_id,
+        round_index=round_index,
+        intent=intent.intent,
+        target=intent.target,
+        stop_reason=result.stop_reason,
+        final_text=result.final_text,
+        steps=result.steps,
+        tool_calls=result.tool_calls,
+        findings=result.findings,
+        error=result.error,
+        progressed=progressed,
+    )
+
+
+class _RunAccumulator:
+    """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
+
+    def __init__(self, run_id: str, spec: ObjectiveSpec) -> None:
+        self.run_id = run_id
+        self.round_index = 0
+        self.steps_used = 0
+        self.tool_calls_used = 0
+        self.planner_steps_used = 0
+        self.planner_tool_calls_used = 0
+        self.intents_executed = 0
+        self.reserved_intents = 0
+        self.reserved_steps = 0
+        self.reserved_tool_calls = 0
+        self.no_progress_rounds = 0
+        self.decisions: list[PlannerDecision] = []
+        self.summaries: list[IntentExecutionSummary] = []
+        self.assets: list[DiscoveredAsset] = []
+        self.nodes: list[ExplorationNode] = []
+        self.edges: list[ExplorationEdge] = []
+        self.activity: list[ActivityRecord] = []
+        self.findings: list[Finding] = []
+        self.vulnerabilities: list[VulnerabilityRecord] = []
+        self.snapshots: list[EvidenceSnapshot] = []
+        self.worker_artifacts: dict[str, WorkerExecutionArtifact] = {}
+        self.skipped_intent_ids: list[str] = []
+        self.active_intent_ids: set[str] = set()
+
+        self._seen_assets: set[tuple[str, str]] = set()
+        self._seen_nodes: set[str] = set()
+        self._seen_edges: set[tuple[str, str, str]] = set()
+        self._seen_text_signatures: set[tuple[str, str]] = set()
+        self._seen_tool_observations: set[tuple[str, str, str]] = set()
+        self._seen_finding_signatures: set[tuple[str, str, str, str, str]] = set()
+
+        objective_node = f"objective:{run_id}"
+        self._add_node(
+            ExplorationNode(
+                node_id=objective_node,
+                kind="objective",
+                label=spec.objective,
+                metadata=to_jsonable(spec.scope),
+            )
+        )
+        for url in spec.scope.target_urls:
+            self._add_asset(
+                DiscoveredAsset(kind="target", value=url, source_intent_id="scope"),
+                parent_node=objective_node,
+                relation="seeded",
+            )
+
+    def reserve(self, intents: int, steps: int, tool_calls: int) -> None:
+        self.reserved_intents += intents
+        self.reserved_steps += steps
+        self.reserved_tool_calls += tool_calls
+
+    def release_reservation(self, intents: int, steps: int, tool_calls: int) -> None:
+        self.reserved_intents = max(0, self.reserved_intents - intents)
+        self.reserved_steps = max(0, self.reserved_steps - steps)
+        self.reserved_tool_calls = max(0, self.reserved_tool_calls - tool_calls)
+
+    def _add_node(self, node: ExplorationNode) -> None:
+        if node.node_id not in self._seen_nodes:
+            self._seen_nodes.add(node.node_id)
+            self.nodes.append(node)
+
+    def _add_edge(self, source_id: str, target_id: str, relation: str) -> None:
+        key = (source_id, target_id, relation)
+        if key not in self._seen_edges:
+            self._seen_edges.add(key)
+            self.edges.append(ExplorationEdge(source_id, target_id, relation))
+
+    def _add_asset(
+        self, asset: DiscoveredAsset, *, parent_node: str, relation: str
+    ) -> bool:
+        key = (asset.kind, asset.value)
+        node_id = f"asset:{asset.kind}:{asset.value}"
+        self._add_node(ExplorationNode(node_id=node_id, kind="asset", label=asset.value))
+        self._add_edge(parent_node, node_id, relation)
+        if key in self._seen_assets:
+            return False
+        self._seen_assets.add(key)
+        self.assets.append(asset)
+        return True
+
+    def record_decision(self, decision: PlannerDecision) -> None:
+        self.round_index = max(self.round_index, decision.round_index)
+        self.planner_steps_used += decision.planner_steps
+        self.planner_tool_calls_used += decision.planner_tool_calls
+        self.steps_used += decision.planner_steps
+        self.tool_calls_used += decision.planner_tool_calls
+        self.decisions.append(decision)
+        objective_node = f"objective:{self.run_id}"
+        for item in decision.intents:
+            intent_node = f"intent:{item.id}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=intent_node,
+                    kind="intent",
+                    label=item.intent,
+                    metadata={"round": decision.round_index, "target": item.target},
+                )
+            )
+            self._add_edge(objective_node, intent_node, "scheduled")
+            if item.target:
+                self._add_asset(
+                    DiscoveredAsset(kind="target", value=item.target, source_intent_id=item.id),
+                    parent_node=intent_node,
+                    relation="targeted",
+                )
+
+    def record_summary(self, intent: IntentTask, summary: IntentExecutionSummary) -> bool:
+        self.steps_used += summary.steps
+        self.tool_calls_used += summary.tool_calls
+        self.intents_executed += 1
+        self.summaries.append(summary)
+
+        intent_node = f"intent:{intent.id}"
+        new_assets = False
+        for value in summary.discovered_assets:
+            kind = "url" if value.startswith(("http://", "https://")) else "asset"
+            if self._add_asset(
+                DiscoveredAsset(kind=kind, value=value, source_intent_id=intent.id),
+                parent_node=intent_node,
+                relation="observed",
+            ):
+                new_assets = True
+
+        new_observations = False
+        for act in summary.tool_activities:
+            self.activity.append(
+                ActivityRecord(
+                    round_index=summary.round_index,
+                    intent_id=summary.intent_id,
+                    worker_run_id=summary.worker_run_id,
+                    action=act.tool_name,
+                    status=act.status.value,
+                    detail=act.preview[:200],
+                )
+            )
+            if act.status is ToolStatus.OK:
+                obs_sig = (act.tool_name, act.target.strip(), act.preview.strip())
+                if obs_sig not in self._seen_tool_observations:
+                    self._seen_tool_observations.add(obs_sig)
+                    new_observations = True
+        if not summary.tool_activities:
+            self.activity.append(
+                ActivityRecord(
+                    round_index=summary.round_index,
+                    intent_id=summary.intent_id,
+                    worker_run_id=summary.worker_run_id,
+                    action="worker_finish",
+                    status=summary.stop_reason.value,
+                    detail=summary.error or summary.final_text[:200],
+                )
+            )
+
+        new_findings = False
+        for finding in summary.findings:
+            sig = (
+                finding.check,
+                finding.verdict.value,
+                finding.target,
+                finding.reason_code,
+                finding.title,
+            )
+            if sig not in self._seen_finding_signatures:
+                self._seen_finding_signatures.add(sig)
+                new_findings = True
+
+        novel_text = False
+        if not summary.tool_activities:
+            text_sig = (summary.target.strip(), summary.final_text.strip())
+            if text_sig[1] and text_sig not in self._seen_text_signatures:
+                self._seen_text_signatures.add(text_sig)
+                novel_text = True
+
+        if not summary.progressed:
+            return False
+        return new_findings or new_assets or new_observations or novel_text
+
+    def record_findings_and_snapshots(
+        self,
+        intent: IntentTask,
+        artifact: WorkerExecutionArtifact,
+        *,
+        revalidator: VulnerabilityRevalidator | None,
+    ) -> list[VulnerabilityRecord]:
+        created: list[VulnerabilityRecord] = []
+        intent_node = f"intent:{intent.id}"
+        for idx, finding in enumerate(artifact.result.findings):
+            self.findings.append(finding)
+            finding_node = f"finding:{artifact.worker_run_id}:{idx}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=finding_node,
+                    kind="finding",
+                    label=f"{finding.check} [{finding.verdict.value}] {finding.title}",
+                    metadata={"target": finding.target, "reason_code": finding.reason_code},
+                )
+            )
+            self._add_edge(intent_node, finding_node, "reported")
+
+            finding_snaps: list[EvidenceSnapshot] = []
+            for ref in finding.evidence:
+                tx = artifact.masked_transactions.get(ref.call_id)
+                snap = EvidenceSnapshot(
+                    snapshot_id=f"snap-{artifact.worker_run_id[:8]}-{len(self.snapshots) + 1}",
+                    run_id=self.run_id,
+                    intent_id=intent.id,
+                    worker_run_id=artifact.worker_run_id,
+                    call_id=ref.call_id,
+                    transaction_id=ref.call_id if tx is not None else "",
+                    finding_check=finding.check,
+                    finding_target=finding.target,
+                    note=ref.note,
+                    field=ref.field,
+                    quote=ref.quote,
+                    masked_transaction=copy.deepcopy(dict(tx)) if tx is not None else {},
+                )
+                self.snapshots.append(snap)
+                finding_snaps.append(snap)
+
+            status = {
+                Verdict.FAIL: VulnerabilityStatus.OPEN,
+                Verdict.REVIEW: VulnerabilityStatus.REVIEW,
+                Verdict.PASS: VulnerabilityStatus.PASSED,
+            }[finding.verdict]
+            record = VulnerabilityRecord(
+                vulnerability_id=f"vuln-{self.run_id[:8]}-{len(self.vulnerabilities) + 1}",
+                run_id=self.run_id,
+                intent_id=intent.id,
+                worker_run_id=artifact.worker_run_id,
+                finding=finding,
+                status=status,
+                snapshot_ids=tuple(s.snapshot_id for s in finding_snaps),
+            )
+            if revalidator is not None:
+                reval = revalidator.revalidate(record, finding_snaps)
+                record = replace(record, revalidation_status=reval.status)
+            self.vulnerabilities.append(record)
+            created.append(record)
+        return created
+
+    def build_state(self) -> ExplorationState:
+        return ExplorationState(
+            run_id=self.run_id,
+            round_index=self.round_index,
+            steps_used=self.steps_used,
+            tool_calls_used=self.tool_calls_used,
+            planner_steps_used=self.planner_steps_used,
+            planner_tool_calls_used=self.planner_tool_calls_used,
+            intents_executed=self.intents_executed,
+            no_progress_rounds=self.no_progress_rounds,
+            decisions=tuple(self.decisions),
+            summaries=tuple(self.summaries),
+            assets=tuple(self.assets),
+            nodes=tuple(self.nodes),
+            edges=tuple(self.edges),
+            activity=tuple(self.activity),
+            findings=tuple(self.findings),
+        )

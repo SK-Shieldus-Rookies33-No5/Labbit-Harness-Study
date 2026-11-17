@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 SCHEMA_VERSION = "base-harness-tx-1"
@@ -64,23 +65,36 @@ class TransactionStore:
 
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Record]] = {}
+        self._lock = Lock()
 
     def add(self, run_id: str, record: Record) -> None:
-        records = self._runs.setdefault(run_id, {})
-        transaction_id = record["transaction_id"]
-        if transaction_id in records:
-            raise ValueError(f"duplicate transaction_id in run {run_id!r}: {transaction_id!r}")
-        records[transaction_id] = record
+        with self._lock:
+            records = self._runs.setdefault(run_id, {})
+            transaction_id = record["transaction_id"]
+            if transaction_id in records:
+                raise ValueError(f"duplicate transaction_id in run {run_id!r}: {transaction_id!r}")
+            records[transaction_id] = record
 
     def get(self, run_id: str, transaction_id: str) -> Record | None:
-        return self._runs.get(run_id, {}).get(transaction_id)
+        with self._lock:
+            return self._runs.get(run_id, {}).get(transaction_id)
 
     def ids(self, run_id: str) -> list[str]:
-        return list(self._runs.get(run_id, {}))
+        with self._lock:
+            return list(self._runs.get(run_id, {}))
+
+    def records(self, run_id: str) -> dict[str, Record]:
+        """실행의 마스킹된 트랜잭션 사본을 반환한다."""
+        with self._lock:
+            return {
+                transaction_id: mask_record(record)
+                for transaction_id, record in self._runs.get(run_id, {}).items()
+            }
 
     def export(self, run_id: str, path: Path) -> int:
         """마스킹한 레코드를 JSONL로 쓰고 개수를 반환한다. 기록이 없어도 빈 파일을 만든다."""
-        records = self._runs.get(run_id, {}).values()
+        with self._lock:
+            records = list(self._runs.get(run_id, {}).values())
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as file:
             for record in records:
@@ -89,4 +103,5 @@ class TransactionStore:
 
     def discard(self, run_id: str) -> None:
         """끝난 실행의 레코드를 메모리에서 지운다."""
-        self._runs.pop(run_id, None)
+        with self._lock:
+            self._runs.pop(run_id, None)

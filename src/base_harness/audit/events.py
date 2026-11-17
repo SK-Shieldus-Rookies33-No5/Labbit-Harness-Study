@@ -1,46 +1,12 @@
 """이벤트 데이터를 JSON으로 변환하고 공통 레코드를 만든다."""
 
 import sys
-from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
-from enum import Enum
-from pathlib import Path
-from typing import Any
 
+from base_harness.types import to_jsonable
 
-def _safe_repr(value: Any) -> str:
-    try:
-        return repr(value)
-    except Exception:
-        return "<unrepresentable>"
-
-
-def to_jsonable(value: Any) -> Any:
-    """중첩 값과 알 수 없는 객체를 JSON 호환 값으로 바꾼다."""
-    try:
-        if isinstance(value, Enum):
-            return to_jsonable(value.value)
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        if isinstance(value, Path):
-            return str(value)
-        if is_dataclass(value) and not isinstance(value, type):
-            return {field.name: to_jsonable(getattr(value, field.name)) for field in fields(value)}
-        if isinstance(value, Mapping):
-            return {str(to_jsonable(key)): to_jsonable(item) for key, item in value.items()}
-        if isinstance(value, (set, frozenset)):
-            items = [to_jsonable(item) for item in value]
-            try:
-                return sorted(items)
-            except TypeError:
-                return sorted(items, key=_safe_repr)
-        if isinstance(value, (list, tuple)):
-            return [to_jsonable(item) for item in value]
-    except Exception:
-        return _safe_repr(value)
-    return _safe_repr(value)
+__all__ = ["timestamp", "to_jsonable", "utc_now", "warn"]
 
 
 def utc_now() -> datetime:

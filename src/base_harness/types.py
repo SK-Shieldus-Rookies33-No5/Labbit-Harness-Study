@@ -7,9 +7,13 @@ README의 "계약 변경 절차"를 따른다.
 
 from __future__ import annotations
 
+import copy
+import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from enum import StrEnum
+from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import field as dc_field
+from enum import Enum, StrEnum
+from pathlib import Path
 from typing import Any, Literal
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -61,7 +65,7 @@ class ModelResponse:
     finish_reason: FinishReason
     model: str = ""
     latency_s: float = 0.0
-    usage: Mapping[str, int] = field(default_factory=dict)  # prompt/completion/total_tokens
+    usage: Mapping[str, int] = dc_field(default_factory=dict)  # prompt/completion/total_tokens
     # reasoning_content 를 주는 모델(Qwen 등)용. 기록에만 쓰고 재전송하지 않는다.
     reasoning: str = ""
 
@@ -230,7 +234,7 @@ class RunResult:
     started_at: str  # ISO 8601 UTC
     ended_at: str
     model: str = ""
-    usage: Mapping[str, int] = field(default_factory=dict)
+    usage: Mapping[str, int] = dc_field(default_factory=dict)
     error: str = ""
     log_path: str = ""  # 이벤트 로그 파일 경로(있을 때)
 
@@ -262,3 +266,581 @@ class ScanRequest:
     check: str
     target: str
     task: str
+
+
+# --------------------------------------------------------------------------- JSON 직렬화
+
+
+def _safe_repr(value: Any) -> str:
+    try:
+        return repr(value)
+    except Exception:
+        return "<unrepresentable>"
+
+
+def to_jsonable(value: Any) -> Any:
+    """중첩 데이터 계약과 알 수 없는 객체를 JSON 호환 값으로 바꾼다."""
+    try:
+        if isinstance(value, Enum):
+            return to_jsonable(value.value)
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        if isinstance(value, Path):
+            return str(value)
+        if is_dataclass(value) and not isinstance(value, type):
+            return {
+                item.name: to_jsonable(getattr(value, item.name)) for item in fields(value)
+            }
+        if isinstance(value, Mapping):
+            return {str(to_jsonable(key)): to_jsonable(item) for key, item in value.items()}
+        if isinstance(value, (set, frozenset)):
+            items = [to_jsonable(item) for item in value]
+            try:
+                return sorted(items)
+            except TypeError:
+                return sorted(items, key=_safe_repr)
+        if isinstance(value, (list, tuple)):
+            return [to_jsonable(item) for item in value]
+    except Exception:
+        return _safe_repr(value)
+    return _safe_repr(value)
+
+
+class _FrozenDict(dict[str, Any]):
+    """Read-only dict view preserving json/asdict/deepcopy compatibility."""
+
+    def _readonly(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError("mapping is immutable")
+
+    __setitem__ = _readonly
+    __delitem__ = _readonly
+    clear = _readonly
+    pop = _readonly
+    popitem = _readonly
+    setdefault = _readonly
+    update = _readonly
+    __ior__ = _readonly
+
+    def __copy__(self) -> _FrozenDict:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FrozenDict:
+        return _FrozenDict({k: copy.deepcopy(v, memo) for k, v in self.items()})
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _FrozenDict({str(k): _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return a defensively deep-copied, recursively immutable mapping view."""
+    if not isinstance(value, Mapping):
+        raise ValueError("expected a mapping")
+    return _FrozenDict({str(k): _freeze_value(v) for k, v in value.items()})
+
+
+_SECRET_KEY_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+    }
+)
+_SECRET_HEADER_NAMES = frozenset(
+    {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+)
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*")
+_HEADER_LINE_RE = re.compile(
+    r"(?im)^((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)(.+)$"
+)
+
+
+def redact_event_data(value: Any, *, max_str_chars: int = 400) -> Any:
+    """Mask credential fields/headers and bound string lengths for UI event payloads."""
+    if isinstance(value, str):
+        masked = _BEARER_RE.sub(r"\1 [masked]", value)
+        masked = _HEADER_LINE_RE.sub(r"\1[masked]", masked)
+        if len(masked) > max_str_chars:
+            return masked[:max_str_chars] + f"... [truncated {len(masked) - max_str_chars} chars]"
+        return masked
+    if isinstance(value, Mapping):
+        header_name = value.get("name")
+        mask_header_value = (
+            isinstance(header_name, str)
+            and "value" in value
+            and header_name.lower() in _SECRET_HEADER_NAMES
+        )
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if (mask_header_value and key_str == "value") or key_str.lower() in _SECRET_KEY_NAMES:
+                redacted[key_str] = "[masked]"
+            else:
+                redacted[key_str] = redact_event_data(item, max_str_chars=max_str_chars)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [redact_event_data(item, max_str_chars=max_str_chars) for item in value]
+    return value
+
+
+# --------------------------------------------------------------------------- 반복 계획·실행·관리
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeSpec:
+    """반복 탐색 실행에 허용된 대상 범위(전역 PolicyConfig를 좁히는 용도만 가능)."""
+
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_paths: tuple[str, ...] = ()
+    target_urls: tuple[str, ...] = ()
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        for attr in ("allowed_hosts", "allowed_paths", "target_urls"):
+            raw = getattr(self, attr)
+            if not isinstance(raw, (tuple, list)) or any(
+                not isinstance(item, str) or not item.strip() for item in raw
+            ):
+                raise ValueError(f"{attr} must be a sequence of nonempty strings")
+            object.__setattr__(self, attr, tuple(item.strip() for item in raw))
+        if not isinstance(self.notes, str):
+            raise ValueError("notes must be a string")
+
+
+@dataclass(frozen=True, slots=True)
+class RunConstraints:
+    """반복 탐색 엔진의 유한 예산·동시성·무진전 보호·플래너 도구 제약."""
+
+    max_rounds: int = 4
+    max_intents_per_round: int = 4
+    max_total_intents: int = 8
+    max_total_steps: int = 24
+    max_total_tool_calls: int = 60
+    max_concurrency: int = 2
+    max_no_progress_rounds: int = 2
+    stop_on_worker_failure: bool = False
+    planner_tools: tuple[str, ...] = ()
+    max_planner_steps_per_round: int = 2
+    max_planner_tool_calls_per_round: int = 2
+    max_plan_chars: int = 32_000
+
+    def __post_init__(self) -> None:
+        positive_ints = (
+            "max_rounds",
+            "max_intents_per_round",
+            "max_total_intents",
+            "max_total_steps",
+            "max_total_tool_calls",
+            "max_concurrency",
+            "max_no_progress_rounds",
+            "max_planner_steps_per_round",
+            "max_plan_chars",
+        )
+        for key in positive_ints:
+            value = getattr(self, key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer")
+        if (
+            type(self.max_planner_tool_calls_per_round) is not int
+            or self.max_planner_tool_calls_per_round < 0
+        ):
+            raise ValueError("max_planner_tool_calls_per_round must be a non-negative integer")
+        if type(self.stop_on_worker_failure) is not bool:
+            raise ValueError("stop_on_worker_failure must be a boolean")
+        raw_tools = self.planner_tools
+        if not isinstance(raw_tools, (tuple, list)) or any(
+            not isinstance(name, str) or not name.strip() for name in raw_tools
+        ):
+            raise ValueError("planner_tools must be a sequence of nonempty strings")
+        tools = tuple(raw_tools)
+        if len(set(tools)) != len(tools):
+            raise ValueError("planner_tools must contain unique names")
+        object.__setattr__(self, "planner_tools", tools)
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectiveSpec:
+    """엔진 실행의 목표·범위·제약·메타데이터 계약."""
+
+    objective: str
+    scope: ScopeSpec = dc_field(default_factory=ScopeSpec)
+    constraints: RunConstraints = dc_field(default_factory=RunConstraints)
+    metadata: Mapping[str, str] = dc_field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.objective, str) or not self.objective.strip():
+            raise ValueError("objective must not be blank")
+        if not isinstance(self.scope, ScopeSpec):
+            raise ValueError("scope must be a ScopeSpec")
+        if not isinstance(self.constraints, RunConstraints):
+            raise ValueError("constraints must be a RunConstraints")
+        if not isinstance(self.metadata, Mapping) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in self.metadata.items()
+        ):
+            raise ValueError("metadata must be a mapping of string keys and values")
+        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
+
+
+@dataclass(frozen=True, slots=True)
+class IntentTask:
+    """플래너가 워커에 배정하는 단일 탐색 Intent 작업."""
+
+    id: str
+    intent: str
+    task: str
+    instructions: str
+    tools: tuple[str, ...]
+    max_steps: int
+    max_tool_calls: int
+    target: str = ""
+    rationale: str = ""
+
+
+class PlannerAction(StrEnum):
+    CONTINUE = "continue"
+    COMPLETE = "complete"
+    ABORT = "abort"
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerDecision:
+    """한 라운드의 플래너 결정. CONTINUE는 후속 Intent 목록을, COMPLETE/ABORT는 종료를 뜻한다."""
+
+    round_index: int
+    action: PlannerAction
+    summary: str
+    intents: tuple[IntentTask, ...] = ()
+    stop_reason: str = ""
+    planner_steps: int = 1
+    planner_tool_calls: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ToolActivitySummary:
+    """워커가 수행한 도구 호출의 요약. 다음 라운드 플래너 입력으로 전달된다."""
+
+    call_id: str
+    tool_name: str
+    status: ToolStatus
+    target: str = ""
+    preview: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class IntentExecutionSummary:
+    """워커 실행 1건의 구조화 요약."""
+
+    intent_id: str
+    worker_run_id: str
+    round_index: int
+    intent: str
+    target: str
+    stop_reason: StopReason
+    final_text: str
+    steps: int
+    tool_calls: int
+    tool_activities: tuple[ToolActivitySummary, ...] = ()
+    findings: tuple[Finding, ...] = ()
+    evidence_ids: tuple[str, ...] = ()
+    transaction_ids: tuple[str, ...] = ()
+    discovered_assets: tuple[str, ...] = ()
+    error: str = ""
+    progressed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredAsset:
+    """탐색 중 관측된 호스트·URL·파라미터·파일 자산."""
+
+    kind: str
+    value: str
+    source_intent_id: str
+    source_call_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ExplorationNode:
+    """탐색 그래프의 정점(objective / intent / asset / finding)."""
+
+    node_id: str
+    kind: str
+    label: str
+    metadata: Mapping[str, Any] = dc_field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
+
+
+@dataclass(frozen=True, slots=True)
+class ExplorationEdge:
+    """탐색 그래프의 방향 간선."""
+
+    source_id: str
+    target_id: str
+    relation: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityRecord:
+    """워커 활동 이력 레코드."""
+
+    round_index: int
+    intent_id: str
+    worker_run_id: str
+    action: str
+    status: str
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ExplorationState:
+    """반복 탐색 누적 상태: 그래프·자산·활동·결정·워커 요약."""
+
+    run_id: str
+    round_index: int = 0
+    steps_used: int = 0
+    tool_calls_used: int = 0
+    planner_steps_used: int = 0
+    planner_tool_calls_used: int = 0
+    intents_executed: int = 0
+    no_progress_rounds: int = 0
+    decisions: tuple[PlannerDecision, ...] = ()
+    summaries: tuple[IntentExecutionSummary, ...] = ()
+    assets: tuple[DiscoveredAsset, ...] = ()
+    nodes: tuple[ExplorationNode, ...] = ()
+    edges: tuple[ExplorationEdge, ...] = ()
+    activity: tuple[ActivityRecord, ...] = ()
+    findings: tuple[Finding, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceSnapshot:
+    """취약점 레코드가 참조하는 불변 증거 스냅샷(마스킹된 HTTP 트랜잭션 사본 포함)."""
+
+    snapshot_id: str
+    run_id: str
+    intent_id: str
+    worker_run_id: str
+    call_id: str
+    transaction_id: str
+    finding_check: str
+    finding_target: str
+    note: str = ""
+    field: str = ""
+    quote: str = ""
+    masked_transaction: Mapping[str, Any] = dc_field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "masked_transaction", freeze_mapping(self.masked_transaction))
+
+
+class VulnerabilityStatus(StrEnum):
+    OPEN = "open"
+    REVIEW = "review"
+    PASSED = "passed"
+
+
+class RevalidationStatus(StrEnum):
+    NOT_RUN = "not_run"
+    CONFIRMED = "confirmed"
+    INCONCLUSIVE = "inconclusive"
+    REFUTED = "refuted"
+
+
+@dataclass(frozen=True, slots=True)
+class VulnerabilityRecord:
+    """Finding과 별도 추적되는 취약점 레코드. 재검증 상태와 스냅샷 ID를 분리 보관한다."""
+
+    vulnerability_id: str
+    run_id: str
+    intent_id: str
+    worker_run_id: str
+    finding: Finding
+    status: VulnerabilityStatus
+    revalidation_status: RevalidationStatus = RevalidationStatus.NOT_RUN
+    snapshot_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RevalidationResult:
+    """선택적 취약점 재검증 확장이 돌려주는 결과."""
+
+    vulnerability_id: str
+    status: RevalidationStatus
+    detail: str = ""
+
+
+class ExportFormat(StrEnum):
+    JSON = "json"
+    MARKDOWN = "markdown"
+    CSV = "csv"
+    EVIDENCE_ZIP = "evidence_zip"
+
+
+@dataclass(frozen=True, slots=True)
+class ExportArtifact:
+    """내보내기 산출물 경로."""
+
+    format: ExportFormat
+    path: str
+    description: str = ""
+
+
+class RunLifecycleStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    CANCEL_REQUESTED = "cancel_requested"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {self.COMPLETED, self.CANCELLED, self.FAILED}
+
+
+class EngineStopReason(StrEnum):
+    PLANNER_COMPLETED = "planner_completed"
+    PLANNER_ABORTED = "planner_aborted"
+    MAX_ROUNDS = "max_rounds"
+    MAX_TOTAL_INTENTS = "max_total_intents"
+    MAX_TOTAL_STEPS = "max_total_steps"
+    MAX_TOTAL_TOOL_CALLS = "max_total_tool_calls"
+    NO_PROGRESS = "no_progress"
+    WORKER_FAILED = "worker_failed"
+    PLANNER_ERROR = "planner_error"
+    CANCELLED = "cancelled"
+
+
+class EngineEventType(StrEnum):
+    ENGINE_RUN_STARTED = "engine_run_started"
+    PLANNER_ROUND_STARTED = "planner_round_started"
+    PLANNER_TOOL_CALL = "planner_tool_call"
+    PLANNER_TOOL_RESULT = "planner_tool_result"
+    PLANNER_DECISION = "planner_decision"
+    INTENT_SCHEDULED = "intent_scheduled"
+    INTENT_STARTED = "intent_started"
+    WORKER_EVENT = "worker_event"
+    INTENT_COMPLETED = "intent_completed"
+    INTENT_SKIPPED = "intent_skipped"
+    VULNERABILITY_RECORDED = "vulnerability_recorded"
+    CANCEL_REQUESTED = "cancel_requested"
+    ENGINE_RUN_FINISHED = "engine_run_finished"
+
+
+@dataclass(frozen=True, slots=True)
+class EngineEvent:
+    """RunManager가 커서 기반으로 제공하는 순서 보장 이벤트."""
+
+    seq: int
+    ts: str
+    run_id: str
+    event: str
+    round_index: int = 0
+    intent_id: str = ""
+    worker_run_id: str = ""
+    data: Mapping[str, Any] = dc_field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "data", freeze_mapping(self.data))
+
+
+@dataclass(frozen=True, slots=True)
+class EventPage:
+    """커서 기반 이벤트 조회 결과."""
+
+    run_id: str
+    events: tuple[EngineEvent, ...]
+    next_cursor: int
+    has_more: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RunSnapshot:
+    """UI/서비스 계층이 조회하는 실행 상태 스냅샷."""
+
+    run_id: str
+    objective: ObjectiveSpec
+    status: RunLifecycleStatus
+    stop_reason: EngineStopReason | None = None
+    round_index: int = 0
+    steps_used: int = 0
+    tool_calls_used: int = 0
+    planner_steps_used: int = 0
+    planner_tool_calls_used: int = 0
+    intents_scheduled: int = 0
+    intents_completed: int = 0
+    active_intent_ids: tuple[str, ...] = ()
+    findings_count: int = 0
+    vulnerabilities_count: int = 0
+    evidence_snapshots_count: int = 0
+    last_event_seq: int = 0
+    started_at: str = ""
+    ended_at: str = ""
+    error: str = ""
+    out_dir: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerExecutionArtifact:
+    """워커 실행 1건의 산출물과 요약."""
+
+    intent_id: str
+    worker_run_id: str
+    result: RunResult
+    log_path: str
+    transactions_path: str
+    reports: Mapping[str, str] = dc_field(default_factory=dict)
+    summary: IntentExecutionSummary | None = None
+    masked_transactions: Mapping[str, Mapping[str, Any]] = dc_field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reports", freeze_mapping(self.reports))
+        object.__setattr__(self, "masked_transactions", freeze_mapping(self.masked_transactions))
+
+
+@dataclass(frozen=True, slots=True)
+class EngineRunResult:
+    """반복 탐색 엔진 실행 전체 결과."""
+
+    run_id: str
+    objective: ObjectiveSpec
+    status: RunLifecycleStatus
+    stop_reason: EngineStopReason
+    state: ExplorationState
+    vulnerabilities: tuple[VulnerabilityRecord, ...] = ()
+    evidence_snapshots: tuple[EvidenceSnapshot, ...] = ()
+    worker_artifacts: Mapping[str, WorkerExecutionArtifact] = dc_field(default_factory=dict)
+    skipped_intent_ids: tuple[str, ...] = ()
+    events_path: str = ""
+    reports: Mapping[str, str] = dc_field(default_factory=dict)
+    exports: tuple[ExportArtifact, ...] = ()
+    started_at: str = ""
+    ended_at: str = ""
+    error: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "worker_artifacts", freeze_mapping(self.worker_artifacts))
+        object.__setattr__(self, "reports", freeze_mapping(self.reports))
+
+    @property
+    def completed(self) -> bool:
+        return (
+            self.status is RunLifecycleStatus.COMPLETED
+            and self.stop_reason is EngineStopReason.PLANNER_COMPLETED
+        )

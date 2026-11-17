@@ -10,21 +10,35 @@ from collections.abc import Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.types import (
+    EngineRunResult,
     EventType,
+    EvidenceSnapshot,
+    ExplorationState,
+    ExportArtifact,
+    ExportFormat,
+    IntentTask,
     Message,
     ModelResponse,
+    ObjectiveSpec,
+    PlannerDecision,
     PolicyDecision,
+    RevalidationResult,
     RunResult,
     ToolCall,
     ToolContext,
     ToolResult,
     ToolSpec,
+    VulnerabilityRecord,
+    WorkerExecutionArtifact,
 )
 
 
 @runtime_checkable
 class ModelClient(Protocol):
-    """LLM 호출. 실패는 `base_harness.errors.ModelError`로 던진다."""
+    """LLM 호출. 실패는 `base_harness.errors.ModelError`로 던진다.
+
+    동시 워커 실행에 공유되는 구현은 스레드 안전해야 한다.
+    """
 
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -33,7 +47,10 @@ class ModelClient(Protocol):
 
 @runtime_checkable
 class ToolCatalog(Protocol):
-    """등록된 도구의 조회 전용 뷰. Tool Registry가 구현한다."""
+    """등록된 도구의 조회 전용 뷰. Tool Registry가 구현한다.
+
+    동시 워커 실행에 공유되는 구현은 읽기 스레드 안전해야 한다.
+    """
 
     def get(self, name: str) -> ToolSpec | None: ...
 
@@ -46,7 +63,10 @@ class ToolCatalog(Protocol):
 
 @runtime_checkable
 class PolicyGuard(Protocol):
-    """도구 실행 직전 검사. 인자는 스키마 검증을 통과한 값이다. 예외를 던지지 않는다."""
+    """도구 실행 직전 검사. 인자는 스키마 검증을 통과한 값이다. 예외를 던지지 않는다.
+
+    동시 워커 실행에 공유되는 구현은 내부 상태를 락으로 보호해야 한다.
+    """
 
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision: ...
 
@@ -57,6 +77,7 @@ class ToolExecutor(Protocol):
 
     조회 → 인자 검증 → Policy Guard → 타임아웃 실행 → 출력 크기 제한 순서다.
     어떤 실패도 예외가 아니라 `ToolResult.status`로 돌려준다.
+    동시 워커 실행에 공유되는 구현은 스레드 안전해야 한다.
     """
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult: ...
@@ -85,3 +106,56 @@ class Reporter(Protocol):
     """실행 결과를 한 가지 형식의 문자열로 만든다."""
 
     def render(self, result: RunResult) -> str: ...
+
+
+@runtime_checkable
+class IntentPlanner(Protocol):
+    """탐색 상태와 남은 예산을 바탕으로 다음 라운드 Intent 또는 종료 결정을 내린다."""
+
+    def decide(
+        self,
+        spec: ObjectiveSpec,
+        state: ExplorationState,
+        *,
+        remaining_intents: int | None = None,
+        remaining_steps: int | None = None,
+        remaining_tool_calls: int | None = None,
+        executor: ToolExecutor | None = None,
+        event_sink: EventSink | None = None,
+        run_id: str = "",
+    ) -> PlannerDecision: ...
+
+
+@runtime_checkable
+class IntentWorker(Protocol):
+    """배정된 단일 Intent를 격리된 워커 루프로 실행한다."""
+
+    def execute_intent(
+        self,
+        intent: IntentTask,
+        *,
+        run_id: str,
+        round_index: int,
+        event_callback: Any = None,
+        cancel_check: Any = None,
+    ) -> WorkerExecutionArtifact: ...
+
+
+@runtime_checkable
+class VulnerabilityRevalidator(Protocol):
+    """기록된 취약점 레코드와 불변 증거 스냅샷을 별도로 재검증하는 확장 경계."""
+
+    def revalidate(
+        self, record: VulnerabilityRecord, snapshots: Sequence[EvidenceSnapshot]
+    ) -> RevalidationResult: ...
+
+
+@runtime_checkable
+class RunExporter(Protocol):
+    """CSV·증거 ZIP 등 추가 내보내기 형식을 제공하는 확장 경계."""
+
+    def supported_formats(self) -> tuple[ExportFormat, ...]: ...
+
+    def export(
+        self, result: EngineRunResult, fmt: ExportFormat, out_dir: Any
+    ) -> ExportArtifact: ...

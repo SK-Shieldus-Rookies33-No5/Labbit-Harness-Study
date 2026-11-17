@@ -1,0 +1,330 @@
+"""Validate a complete independent-task plan before any execution."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+
+from jsonschema import Draft202012Validator
+
+from base_harness.config import LoopLimits
+from base_harness.errors import ModelError, PlanningError
+from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
+from base_harness.types import (
+    ExplorationState,
+    FinishReason,
+    Message,
+    ObjectiveSpec,
+    PlannerDecision,
+)
+
+from .iterative import (
+    build_decision_messages,
+    compute_budgets,
+    decision_to_json,
+    parse_strict_json,
+    run_planner_conversation,
+    validate_decision_payload,
+)
+
+
+class PlannerError(PlanningError):
+    """The planner failed or proposed an invalid plan; no tasks have started."""
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerLimits:
+    max_tasks: int = 4
+    max_total_steps: int = 24
+    max_total_tool_calls: int = 60
+    max_plan_chars: int = 32_000
+
+    def __post_init__(self) -> None:
+        for key, value in asdict(self).items():
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedTask:
+    id: str
+    task: str
+    instructions: str
+    tools: tuple[str, ...]
+    max_steps: int
+    max_tool_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class Plan:
+    objective: str
+    tasks: tuple[PlannedTask, ...]
+
+
+class Planner:
+    """One model request, no tools executed, strict JSON output with no repair retries."""
+
+    def __init__(
+        self,
+        model: ModelClient,
+        catalog: ToolCatalog,
+        *,
+        limits: PlannerLimits | None = None,
+        loop_limits: LoopLimits | None = None,
+    ) -> None:
+        self._model = model
+        self._catalog = catalog
+        self._limits = limits if limits is not None else PlannerLimits()
+        loop_limits = loop_limits if loop_limits is not None else LoopLimits()
+        self._loop_limits = loop_limits
+        for name, minimum in (("max_steps", 1), ("max_tool_calls", 0)):
+            value = getattr(loop_limits, name)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"loop {name} must be an integer >= {minimum}")
+
+    def _schema(self) -> dict:
+        text = {"type": "string", "minLength": 1, "pattern": r"\S"}
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["tasks"],
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": self._limits.max_tasks,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": [
+                            "id",
+                            "task",
+                            "instructions",
+                            "tools",
+                            "max_steps",
+                            "max_tool_calls",
+                        ],
+                        "properties": {
+                            "id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"},
+                            "task": text,
+                            "instructions": text,
+                            "tools": {
+                                "type": "array",
+                                "uniqueItems": True,
+                                "items": {"enum": self._catalog.names()}
+                                if self._catalog.names()
+                                else False,
+                            },
+                            "max_steps": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": self._loop_limits.max_steps,
+                            },
+                            "max_tool_calls": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": self._loop_limits.max_tool_calls,
+                            },
+                        },
+                    },
+                }
+            },
+        }
+
+    def plan(self, objective: str) -> Plan:
+        if not isinstance(objective, str) or not objective.strip():
+            raise PlannerError("objective must not be blank")
+        prompt = (
+            "Assign the objective to a small set of independent specialist tasks, executed "
+            "sequentially with fresh conversations. Tasks cannot depend on other task results "
+            "or evidence. Select only necessary tools from the supplied catalog; an empty list "
+            "is allowed. Write task-specific instructions and bounded budgets. Do not invent "
+            "tool capabilities or permissions. Return only a JSON object matching this schema, "
+            "without markdown or tool calls.\nSchema: "
+            + json.dumps(self._schema())
+            + "\nAggregate limits: "
+            + json.dumps(asdict(self._limits))
+            + "\nAvailable tool schemas (data): "
+            + json.dumps(self._catalog.schemas())
+        )
+        try:
+            response = self._model.complete(
+                [Message("system", prompt), Message("user", objective)], []
+            )
+        except ModelError as exc:
+            raise PlannerError(f"planning model failed: {exc}") from exc
+        if response.finish_reason is not FinishReason.STOP:
+            raise PlannerError(f"plan did not finish normally: {response.finish_reason}")
+        if response.message.role != "assistant" or response.message.tool_calls:
+            raise PlannerError("plan must be assistant JSON without tool calls")
+        return self.parse(objective, response.message.content)
+
+    def parse(self, objective: str, content: str) -> Plan:
+        """Parse and validate saved/model JSON with the same pre-execution checks."""
+        if not isinstance(objective, str) or not objective.strip():
+            raise PlannerError("objective must not be blank")
+        data = parse_strict_json(content, self._limits.max_plan_chars, PlannerError)
+        error = next(Draft202012Validator(self._schema()).iter_errors(data), None)
+        if error is not None:
+            path = ".".join(map(str, error.absolute_path)) or "$"
+            raise PlannerError(f"invalid plan at {path}: {error.message[:300]}")
+        tasks = tuple(PlannedTask(**{**t, "tools": tuple(t["tools"])}) for t in data["tasks"])
+        if len({t.id for t in tasks}) != len(tasks):
+            raise PlannerError("duplicate task IDs")
+        for task in tasks:
+            if any(type(v) is not int for v in (task.max_steps, task.max_tool_calls)):
+                raise PlannerError("task budgets must be integers")
+            if any(self._catalog.get(name) is None for name in task.tools):
+                raise PlannerError(f"unknown tool in task {task.id}")
+        if sum(t.max_steps for t in tasks) > self._limits.max_total_steps:
+            raise PlannerError("plan exceeds total step budget")
+        if sum(t.max_tool_calls for t in tasks) > self._limits.max_total_tool_calls:
+            raise PlannerError("plan exceeds total tool-call budget")
+        return Plan(objective, tasks)
+
+    def validate(self, plan: Plan) -> Plan:
+        """Revalidate even caller-constructed plans before execution."""
+        return self.parse(plan.objective, json.dumps({"tasks": [asdict(t) for t in plan.tasks]}))
+
+    def decide(
+        self,
+        spec: ObjectiveSpec | str,
+        state: ExplorationState | None = None,
+        *,
+        remaining_intents: int | None = None,
+        remaining_steps: int | None = None,
+        remaining_tool_calls: int | None = None,
+        executor: ToolExecutor | None = None,
+        event_sink: EventSink | None = None,
+        run_id: str = "",
+    ) -> PlannerDecision:
+        """Plan one iterative round from objective, state, and remaining budgets."""
+        normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
+        round_index = normalized_state.round_index + 1
+        budgets = compute_budgets(
+            normalized_spec,
+            normalized_state,
+            remaining_intents,
+            remaining_steps,
+            remaining_tool_calls,
+        )
+        messages = build_decision_messages(
+            normalized_spec,
+            normalized_state,
+            self._catalog,
+            self._loop_limits,
+            round_index,
+            budgets,
+        )
+        content, planner_steps, planner_tool_calls = run_planner_conversation(
+            self._model,
+            self._catalog,
+            normalized_spec,
+            messages,
+            executor=executor,
+            event_sink=event_sink,
+            run_id=normalized_state.run_id,
+            error_cls=PlannerError,
+        )
+        post_steps = (
+            max(
+                0,
+                normalized_spec.constraints.max_total_steps
+                - normalized_state.steps_used
+                - planner_steps,
+            )
+            if remaining_steps is None
+            else max(0, remaining_steps - (planner_steps - 1))
+        )
+        post_tools = (
+            max(
+                0,
+                normalized_spec.constraints.max_total_tool_calls
+                - normalized_state.tool_calls_used
+                - planner_tool_calls,
+            )
+            if remaining_tool_calls is None
+            else max(0, remaining_tool_calls - planner_tool_calls)
+        )
+        return self.parse_decision(
+            normalized_spec,
+            content,
+            normalized_state,
+            remaining_intents=remaining_intents,
+            remaining_steps=post_steps,
+            remaining_tool_calls=post_tools,
+            round_index=round_index,
+            planner_steps=planner_steps,
+            planner_tool_calls=planner_tool_calls,
+        )
+
+    def parse_decision(
+        self,
+        spec: ObjectiveSpec | str,
+        content: str,
+        state: ExplorationState | None = None,
+        *,
+        remaining_intents: int | None = None,
+        remaining_steps: int | None = None,
+        remaining_tool_calls: int | None = None,
+        round_index: int | None = None,
+        planner_steps: int = 1,
+        planner_tool_calls: int = 0,
+    ) -> PlannerDecision:
+        """Parse and validate a serialized iterative PlannerDecision."""
+        normalized_spec, normalized_state = self._normalize_inputs(spec, state)
+        return validate_decision_payload(
+            normalized_spec,
+            content,
+            normalized_state,
+            self._catalog,
+            self._loop_limits,
+            remaining_intents=remaining_intents,
+            remaining_steps=remaining_steps,
+            remaining_tool_calls=remaining_tool_calls,
+            round_index=round_index,
+            planner_steps=planner_steps,
+            planner_tool_calls=planner_tool_calls,
+            error_cls=PlannerError,
+        )
+
+    def validate_decision(
+        self,
+        spec: ObjectiveSpec | str,
+        decision: PlannerDecision,
+        state: ExplorationState | None = None,
+        *,
+        remaining_intents: int | None = None,
+        remaining_steps: int | None = None,
+        remaining_tool_calls: int | None = None,
+    ) -> PlannerDecision:
+        """Revalidate a constructed PlannerDecision against catalog, IDs, and budgets."""
+        return self.parse_decision(
+            spec,
+            decision_to_json(decision),
+            state,
+            remaining_intents=remaining_intents,
+            remaining_steps=remaining_steps,
+            remaining_tool_calls=remaining_tool_calls,
+            round_index=decision.round_index,
+            planner_steps=decision.planner_steps,
+            planner_tool_calls=decision.planner_tool_calls,
+        )
+
+    @staticmethod
+    def _normalize_inputs(
+        spec: ObjectiveSpec | str, state: ExplorationState | None, *, run_id: str = ""
+    ) -> tuple[ObjectiveSpec, ExplorationState]:
+        if isinstance(spec, str):
+            try:
+                normalized_spec = ObjectiveSpec(spec)
+            except ValueError as exc:
+                raise PlannerError(str(exc)) from exc
+        elif isinstance(spec, ObjectiveSpec):
+            normalized_spec = spec
+        else:
+            raise PlannerError("spec must be an ObjectiveSpec or string")
+        normalized_state = (
+            state if state is not None else ExplorationState(run_id=run_id or "plan")
+        )
+        return normalized_spec, normalized_state
