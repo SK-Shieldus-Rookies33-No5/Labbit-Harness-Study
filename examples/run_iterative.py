@@ -207,13 +207,33 @@ def main(argv=None) -> int:
         default="Discover endpoints on http://127.0.0.1:18080/ and check security headers",
     )
     parser.add_argument("--out-dir", type=Path, default=Path("runs/iterative-example"))
+    parser.add_argument("--allowed-host", action="append", default=[])
+    parser.add_argument("--target-url", action="append", default=[])
+    parser.add_argument("--max-rounds", type=int, default=4)
+    parser.add_argument("--max-intents-per-round", type=int, default=4)
+    parser.add_argument("--max-total-intents", type=int, default=8)
+    parser.add_argument("--max-total-steps", type=int, default=24)
+    parser.add_argument("--max-total-tool-calls", type=int, default=60)
+    parser.add_argument("--max-concurrency", type=int, default=2)
+    parser.add_argument("--wait-timeout", type=float, default=30.0)
     args = parser.parse_args(argv)
 
     if args.live:
         harness = Harness(HarnessConfig.from_env(provider_file=args.provider_file))
         spec = ObjectiveSpec(
             objective=args.objective,
-            constraints=RunConstraints(max_rounds=4, max_concurrency=2),
+            scope=ScopeSpec(
+                allowed_hosts=tuple(args.allowed_host),
+                target_urls=tuple(args.target_url),
+            ),
+            constraints=RunConstraints(
+                max_rounds=args.max_rounds,
+                max_intents_per_round=args.max_intents_per_round,
+                max_total_intents=args.max_total_intents,
+                max_total_steps=args.max_total_steps,
+                max_total_tool_calls=args.max_total_tool_calls,
+                max_concurrency=args.max_concurrency,
+            ),
         )
     else:
         config = HarnessConfig(
@@ -242,7 +262,7 @@ def main(argv=None) -> int:
     manager = harness.create_manager(out_dir=args.out_dir)
     try:
         snapshot = manager.start_run(spec, background=True)
-        final_snapshot = manager.wait(snapshot.run_id, timeout_s=30.0)
+        final_snapshot = manager.wait(snapshot.run_id, timeout_s=args.wait_timeout)
         result = manager.get_result(snapshot.run_id)
         assert result is not None
 
