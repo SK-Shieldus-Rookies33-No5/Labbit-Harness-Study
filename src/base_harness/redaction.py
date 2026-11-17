@@ -1,0 +1,399 @@
+"""Shared secret redaction and size bounding for HTTP transaction records."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from typing import Any
+from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
+
+from base_harness.types import to_jsonable
+
+MASK = "[masked]"
+DEFAULT_MAX_BODY_BYTES = 262_144
+
+_SECRET_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-refresh-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-session-id",
+        "x-client-secret",
+    }
+)
+_SENSITIVE_WORDS = frozenset(
+    {
+        "auth",
+        "authorization",
+        "apikey",
+        "bearer",
+        "credential",
+        "credentials",
+        "csrf",
+        "jwt",
+        "passwd",
+        "passphrase",
+        "password",
+        "secret",
+        "session",
+        "sessionid",
+        "sid",
+        "token",
+        "xsrf",
+    }
+)
+_SENSITIVE_WORD_PAIRS = frozenset(
+    {
+        ("access", "key"),
+        ("api", "key"),
+        ("auth", "key"),
+        ("client", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
+        ("private", "key"),
+        ("secret", "key"),
+        ("signing", "key"),
+    }
+)
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*")
+_HEADER_LINE_RE = re.compile(
+    r"(?im)^((?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|"
+    r"x-access-token|x-refresh-token|x-csrf-token|x-xsrf-token|x-session-id)\s*:\s*)(.+)$"
+)
+_SET_COOKIE_LINE_RE = re.compile(
+    r"(?im)^(set-cookie\s*:\s*[^=;\r\n]+=)([^;\r\n]*)(.*)$"
+)
+_INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_PATH_SESSION_RE = re.compile(r"(?i)(;(?:jsessionid|sid|session|token)=)([^;/?#]+)")
+
+
+def is_sensitive_name(name: str) -> bool:
+    """Return True if a header, query parameter, or JSON key name carries credentials."""
+    lowered = name.lower()
+    if lowered in _SECRET_HEADERS:
+        return True
+    snake = _CAMEL_RE.sub(r"\1_\2", name).lower()
+    tokens = [tok for tok in _SPLIT_RE.split(snake) if tok]
+    if any(tok in _SENSITIVE_WORDS for tok in tokens):
+        return True
+    return any(
+        (tokens[i], tokens[i + 1]) in _SENSITIVE_WORD_PAIRS for i in range(len(tokens) - 1)
+    )
+
+
+def mask_url(url: str) -> str:
+    """Redact userinfo, matrix session tokens, and sensitive query values in a URL."""
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    netloc = parts.netloc
+    if "@" in netloc:
+        _, _, hostport = netloc.rpartition("@")
+        netloc = f"{MASK}@{hostport}"
+    path = _PATH_SESSION_RE.sub(rf"\1{MASK}", parts.path)
+    query = parts.query
+    if query:
+        segments: list[str] = []
+        changed = False
+        for item in query.split("&"):
+            if "=" in item:
+                raw_k, _ = item.split("=", 1)
+                if is_sensitive_name(unquote_plus(raw_k)):
+                    segments.append(f"{raw_k}={MASK}")
+                    changed = True
+                    continue
+            segments.append(item)
+        if changed:
+            query = "&".join(segments)
+    return urlunsplit((parts.scheme, netloc, path, query, parts.fragment))
+
+
+def _harvest_secrets(record: Mapping[str, Any]) -> list[str]:
+    found: list[str] = []
+
+    def add_secret(value: Any) -> None:
+        if isinstance(value, str) and len(value) >= 4 and value != MASK:
+            found.append(value)
+
+    for section_name in ("request", "response"):
+        section = record.get(section_name)
+        if not isinstance(section, Mapping):
+            continue
+        for header in section.get("headers") or ():
+            if not isinstance(header, Mapping):
+                continue
+            name = str(header.get("name", "")).lower()
+            value = str(header.get("value", ""))
+            if not value:
+                continue
+            if name == "cookie":
+                for pair in value.split(";"):
+                    _, _, cookie_val = pair.strip().partition("=")
+                    add_secret(cookie_val.strip())
+                add_secret(value)
+            elif name == "set-cookie":
+                cookie_pair = value.split(";", 1)[0]
+                _, _, cookie_val = cookie_pair.partition("=")
+                add_secret(cookie_val.strip())
+            elif name in _SECRET_HEADERS or is_sensitive_name(name):
+                if value.lower().startswith(("bearer ", "basic ")):
+                    _, _, token = value.partition(" ")
+                    add_secret(token.strip())
+                add_secret(value)
+        body = section.get("body")
+        if isinstance(body, Mapping) and isinstance(body.get("text"), str):
+            _collect_body_secrets(body["text"], add_secret)
+
+    req = record.get("request")
+    if isinstance(req, Mapping):
+        raw_url = req.get("url")
+        if isinstance(raw_url, str) and raw_url:
+            with suppress(ValueError):
+                parts = urlsplit(raw_url)
+                add_secret(parts.password)
+                add_secret(parts.username)
+                for q_name, q_val in parse_qsl(parts.query, keep_blank_values=True):
+                    if is_sensitive_name(q_name):
+                        add_secret(q_val)
+        for q_item in req.get("query") or ():
+            if isinstance(q_item, Mapping) and is_sensitive_name(str(q_item.get("name", ""))):
+                add_secret(str(q_item.get("value", "")))
+
+    return sorted(dict.fromkeys(found), key=len, reverse=True)
+
+
+def _collect_body_secrets(text: str, add_secret: Callable[[Any], None]) -> None:
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            doc = json.loads(stripped)
+        except json.JSONDecodeError:
+            doc = None
+        if doc is not None:
+            _collect_json_secrets(doc, add_secret)
+            return
+    if "=" in text and "\n" not in text and "<" not in text:
+        for key, value in parse_qsl(text, keep_blank_values=True):
+            if is_sensitive_name(key):
+                add_secret(value)
+
+
+def _collect_json_secrets(value: Any, add_secret: Callable[[Any], None]) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if is_sensitive_name(str(key)) and isinstance(item, (str, int, float)):
+                add_secret(str(item))
+            else:
+                _collect_json_secrets(item, add_secret)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_json_secrets(item, add_secret)
+
+
+def mask_text(text: str, secrets: Sequence[str] = ()) -> str:
+    """Redact Bearer/Basic tokens, secret header lines, inline URLs, and harvested secrets."""
+    if not text:
+        return text
+    masked = _BEARER_RE.sub(rf"\1 {MASK}", text)
+    masked = _HEADER_LINE_RE.sub(rf"\1{MASK}", masked)
+    masked = _SET_COOKIE_LINE_RE.sub(rf"\1{MASK}\3", masked)
+    masked = _INLINE_URL_RE.sub(lambda match: mask_url(match.group(0)), masked)
+    for secret in secrets:
+        if secret:
+            masked = masked.replace(secret, MASK)
+    return masked
+
+
+def _mask_json_value(value: Any, secrets: Sequence[str]) -> tuple[Any, bool]:
+    if isinstance(value, dict):
+        changed = False
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if is_sensitive_name(str(key)) and isinstance(item, (str, int, float, bool)):
+                if item != MASK:
+                    changed = True
+                out[key] = MASK
+            else:
+                new_item, item_changed = _mask_json_value(item, secrets)
+                changed = changed or item_changed
+                out[key] = new_item
+        return out, changed
+    if isinstance(value, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in value:
+            new_item, item_changed = _mask_json_value(item, secrets)
+            changed = changed or item_changed
+            out_list.append(new_item)
+        return out_list, changed
+    if isinstance(value, str):
+        new_str = mask_text(value, secrets)
+        return new_str, new_str != value
+    return value, False
+
+
+def _mask_body_text(text: str, headers: Any, secrets: Sequence[str]) -> str:
+    if not isinstance(text, str) or not text:
+        return text
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            doc = json.loads(stripped)
+        except json.JSONDecodeError:
+            doc = None
+        if doc is not None:
+            masked_doc, changed = _mask_json_value(doc, secrets)
+            if changed:
+                return json.dumps(masked_doc, ensure_ascii=False)
+            return mask_text(text, secrets)
+
+    content_type = ""
+    if isinstance(headers, list):
+        for header in headers:
+            if (
+                isinstance(header, Mapping)
+                and str(header.get("name", "")).lower() == "content-type"
+            ):
+                content_type = str(header.get("value", "")).lower()
+                break
+    is_form = "application/x-www-form-urlencoded" in content_type or (
+        not content_type
+        and "=" in text
+        and "\n" not in text
+        and "<" not in text
+        and " " not in text
+    )
+    if is_form:
+        segments: list[str] = []
+        changed = False
+        for item in text.split("&"):
+            if "=" in item:
+                raw_k, _ = item.split("=", 1)
+                if is_sensitive_name(unquote_plus(raw_k)):
+                    segments.append(f"{raw_k}={MASK}")
+                    changed = True
+                    continue
+            segments.append(item)
+        if changed:
+            text = "&".join(segments)
+    return mask_text(text, secrets)
+
+
+def _bound_utf8_text(text: str, max_bytes: int) -> tuple[str, int, bool]:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, len(raw), False
+    bounded = raw[:max_bytes].decode("utf-8", errors="ignore")
+    return bounded, len(bounded.encode("utf-8")), True
+
+
+def redact_traffic_record(
+    record: Mapping[str, Any], *, max_body_bytes: int | None = DEFAULT_MAX_BODY_BYTES
+) -> dict[str, Any]:
+    """Return a deep-copied, secret-redacted, optionally size-bounded HTTP transaction dict."""
+    if not isinstance(record, Mapping):
+        raise ValueError("record must be a mapping")
+    if max_body_bytes is not None and (type(max_body_bytes) is not int or max_body_bytes < 1):
+        raise ValueError("max_body_bytes must be a positive integer or None")
+
+    jsonable = to_jsonable(record)
+    if not isinstance(jsonable, dict):
+        raise ValueError("record must serialize to a JSON object")
+
+    secrets = _harvest_secrets(jsonable)
+    for section_name in ("request", "response"):
+        section = jsonable.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        headers = section.get("headers")
+        if isinstance(headers, list):
+            for header in headers:
+                if not isinstance(header, dict):
+                    continue
+                name = str(header.get("name", "")).lower()
+                raw_val = str(header.get("value", ""))
+                if name == "set-cookie":
+                    if "=" in raw_val:
+                        cookie_name, _, rest = raw_val.partition("=")
+                        _, separator, attributes = rest.partition(";")
+                        header["value"] = f"{cookie_name}={MASK}{separator}{attributes}"
+                    else:
+                        header["value"] = MASK
+                elif name in _SECRET_HEADERS or is_sensitive_name(name):
+                    header["value"] = MASK
+                else:
+                    header["value"] = mask_text(raw_val, secrets)
+        if section_name == "request":
+            if isinstance(section.get("url"), str):
+                section["url"] = mask_url(section["url"])
+            query = section.get("query")
+            if isinstance(query, list):
+                for q_item in query:
+                    if isinstance(q_item, dict):
+                        q_name = str(q_item.get("name", ""))
+                        if is_sensitive_name(q_name):
+                            q_item["value"] = MASK
+                        elif isinstance(q_item.get("value"), str):
+                            q_item["value"] = mask_text(q_item["value"], secrets)
+        body = section.get("body")
+        if isinstance(body, dict) and isinstance(body.get("text"), str):
+            masked_text = _mask_body_text(body["text"], headers, secrets)
+            if max_body_bytes is not None:
+                bounded_text, bounded_bytes, was_truncated = _bound_utf8_text(
+                    masked_text, max_body_bytes
+                )
+                body["text"] = bounded_text
+                if "bytes" in body or body.get("state") == "captured":
+                    body["bytes"] = bounded_bytes
+                if was_truncated:
+                    body["truncated"] = True
+            else:
+                body["text"] = masked_text
+
+    execution = jsonable.get("execution")
+    if isinstance(execution, dict):
+        if isinstance(execution.get("error"), str):
+            execution["error"] = mask_text(execution["error"], secrets)
+        redirects = execution.get("redirects")
+        if isinstance(redirects, list):
+            execution["redirects"] = [
+                mask_url(item) if isinstance(item, str) else item for item in redirects
+            ]
+    return jsonable
+
+
+def mask_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """TransactionStore-compatible redaction copy without body length truncation."""
+    return redact_traffic_record(record, max_body_bytes=None)
+
+
+def mask_transaction_record(
+    record: Mapping[str, Any], *, max_body_bytes: int | None = None
+) -> dict[str, Any]:
+    """Alias of `redact_traffic_record` defaulting to non-truncating redaction."""
+    return redact_traffic_record(record, max_body_bytes=max_body_bytes)
+
+
+__all__ = [
+    "DEFAULT_MAX_BODY_BYTES",
+    "MASK",
+    "is_sensitive_name",
+    "mask_record",
+    "mask_text",
+    "mask_transaction_record",
+    "mask_url",
+    "redact_traffic_record",
+]

@@ -6,8 +6,11 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "base_harness"
-SHARED = {"types", "protocols", "errors", "config"}
-MODULES = ["model", "tools", "policy", "audit", "report", "loop", "safety", "planner", "engine"]
+SHARED = {"types", "protocols", "errors", "config", "redaction"}
+MODULES = [
+    "model", "tools", "policy", "audit", "report", "loop", "safety",
+    "planner", "engine", "traffic", "server",
+]
 
 
 def _internal_imports(path: Path) -> set[str]:
@@ -29,7 +32,8 @@ def _internal_imports(path: Path) -> set[str]:
 @pytest.mark.parametrize("module", MODULES)
 def test_module_depends_only_on_shared_contracts(module):
     for path in (SRC / module).rglob("*.py"):
-        illegal = _internal_imports(path) - SHARED - {module}
+        allowed = {module, "engine"} if module == "server" else {module}
+        illegal = _internal_imports(path) - SHARED - allowed
         assert not illegal, f"{path.relative_to(SRC)} imports {sorted(illegal)}"
 
 

@@ -1,0 +1,589 @@
+"""SQLite-backed durable HTTP traffic store with pre-persistence redaction."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import RLock
+from typing import Any
+
+from base_harness.errors import HarnessError
+from base_harness.redaction import DEFAULT_MAX_BODY_BYTES, MASK, redact_traffic_record
+from base_harness.types import freeze_mapping
+
+TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
+TRAFFIC_DB_USER_VERSION = 1
+RECORD_SCHEMA_VERSION = "base-harness-tx-1"
+TIMING_DEFINITION = (
+    "요청 전송 시작부터 응답 본문 수신 완료(또는 수신 상한 도달)까지의 클라이언트 측 시간. "
+    "서버 처리 시간이나 네트워크 RTT가 아니다."
+)
+
+_DEFAULT_MAX_SEARCH_LIMIT = 500
+_EXPECTED_COLUMNS = frozenset(
+    {
+        "seq",
+        "run_id",
+        "intent_id",
+        "worker_run_id",
+        "transaction_id",
+        "source",
+        "created_at",
+        "method",
+        "url",
+        "status_code",
+        "record_json",
+    }
+)
+
+
+class TrafficError(HarnessError):
+    """Base error for durable traffic storage and proxy capture."""
+
+
+class TrafficSchemaError(TrafficError, ValueError):
+    """Raised when the traffic SQLite database schema or version is incompatible."""
+
+
+class TrafficStoreClosedError(TrafficError, RuntimeError):
+    """Raised when attempting to access a closed TrafficStore."""
+
+
+@dataclass(frozen=True, slots=True)
+class TrafficEntry:
+    """Immutable durable HTTP traffic entry with correlation metadata and masked record."""
+
+    seq: int
+    run_id: str
+    intent_id: str
+    worker_run_id: str
+    transaction_id: str
+    source: str
+    created_at: str
+    method: str
+    url: str
+    status_code: int | None
+    record: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "record", freeze_mapping(self.record))
+
+    @property
+    def call_id(self) -> str:
+        return self.transaction_id
+
+    @property
+    def masked_record(self) -> Mapping[str, Any]:
+        return self.record
+
+    @property
+    def masked_transaction(self) -> Mapping[str, Any]:
+        return self.record
+
+    @property
+    def status(self) -> int | None:
+        return self.status_code
+
+
+class TrafficStore:
+    """Thread-safe SQLite durable store for masked, correlated, bounded HTTP traffic."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_search_limit: int = _DEFAULT_MAX_SEARCH_LIMIT,
+    ) -> None:
+        if type(max_body_bytes) is not int or max_body_bytes < 1:
+            raise ValueError("max_body_bytes must be a positive integer")
+        if type(max_search_limit) is not int or max_search_limit < 1:
+            raise ValueError("max_search_limit must be a positive integer")
+
+        raw_path = str(path)
+        if not raw_path.strip():
+            raise ValueError("path must not be blank")
+        self._is_memory = raw_path == ":memory:"
+        self._path: Path | str = ":memory:" if self._is_memory else Path(path)
+        self._max_body_bytes = max_body_bytes
+        self._max_search_limit = max_search_limit
+        self._lock = RLock()
+        self._closed = False
+
+        if not self._is_memory:
+            assert isinstance(self._path, Path)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+
+        self._conn = sqlite3.connect(
+            ":memory:" if self._is_memory else str(self._path),
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        try:
+            self._init_and_verify_schema()
+        except Exception:
+            self._conn.close()
+            self._closed = True
+            raise
+
+    @property
+    def path(self) -> Path | str:
+        return self._path
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def __enter__(self) -> TrafficStore:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the SQLite connection cleanly (idempotent)."""
+        with self._lock:
+            if not self._closed:
+                self._conn.close()
+                self._closed = True
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise TrafficStoreClosedError("TrafficStore is closed")
+
+    def _init_and_verify_schema(self) -> None:
+        try:
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            if not self._is_memory:
+                self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA synchronous = NORMAL")
+            user_version_row = self._conn.execute("PRAGMA user_version").fetchone()
+            user_version = int(user_version_row[0]) if user_version_row else 0
+            if user_version not in (0, TRAFFIC_DB_USER_VERSION):
+                raise TrafficSchemaError(
+                    f"unsupported SQLite user_version {user_version}; "
+                    f"expected {TRAFFIC_DB_USER_VERSION}"
+                )
+
+            tables = {
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            has_meta = "traffic_meta" in tables
+            has_entries = "traffic_entries" in tables
+
+            if has_entries and not has_meta:
+                raise TrafficSchemaError(
+                    "existing traffic_entries table is missing traffic_meta schema version"
+                )
+
+            if has_meta:
+                version_row = self._conn.execute(
+                    "SELECT value FROM traffic_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if version_row is None:
+                    if has_entries:
+                        raise TrafficSchemaError(
+                            "existing traffic_meta table is missing 'schema_version'"
+                        )
+                elif version_row[0] != TRAFFIC_DB_SCHEMA_VERSION:
+                    raise TrafficSchemaError(
+                        f"unsupported traffic schema version {version_row[0]!r}; "
+                        f"expected {TRAFFIC_DB_SCHEMA_VERSION!r}"
+                    )
+
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS traffic_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS traffic_entries (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT NOT NULL,
+                        intent_id TEXT NOT NULL DEFAULT '',
+                        worker_run_id TEXT NOT NULL DEFAULT '',
+                        transaction_id TEXT NOT NULL,
+                        source TEXT NOT NULL DEFAULT 'tool',
+                        created_at TEXT NOT NULL,
+                        method TEXT NOT NULL DEFAULT '',
+                        url TEXT NOT NULL DEFAULT '',
+                        status_code INTEGER,
+                        record_json TEXT NOT NULL,
+                        UNIQUE (run_id, worker_run_id, transaction_id)
+                    )
+                    """
+                )
+                columns = {
+                    row[1]
+                    for row in self._conn.execute("PRAGMA table_info(traffic_entries)").fetchall()
+                }
+                if not _EXPECTED_COLUMNS.issubset(columns):
+                    missing = sorted(_EXPECTED_COLUMNS - columns)
+                    raise TrafficSchemaError(
+                        f"traffic_entries table is missing required columns: {missing}"
+                    )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
+                    "ON traffic_entries (run_id, seq)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_intent_seq "
+                    "ON traffic_entries (run_id, intent_id, seq)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_worker_seq "
+                    "ON traffic_entries (run_id, worker_run_id, seq)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_tx "
+                    "ON traffic_entries (run_id, transaction_id, seq)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_source_seq "
+                    "ON traffic_entries (run_id, source, seq)"
+                )
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO traffic_meta (key, value)
+                    VALUES ('schema_version', ?)
+                    """,
+                    (TRAFFIC_DB_SCHEMA_VERSION,),
+                )
+                self._conn.execute(f"PRAGMA user_version = {TRAFFIC_DB_USER_VERSION}")
+                self._conn.execute("COMMIT")
+            except Exception:
+                with suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+                raise
+        except sqlite3.DatabaseError as exc:
+            raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
+
+    def append(
+        self,
+        *,
+        run_id: str,
+        intent_id: str = "",
+        worker_run_id: str = "",
+        record: Mapping[str, Any],
+        source: str = "tool",
+    ) -> TrafficEntry:
+        """Mask, bound, and atomically persist one HTTP transaction record."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        if not isinstance(intent_id, str):
+            raise ValueError("intent_id must be a string")
+        if not isinstance(worker_run_id, str):
+            raise ValueError("worker_run_id must be a string")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a nonempty string")
+
+        masked = redact_traffic_record(record, max_body_bytes=self._max_body_bytes)
+        raw_tx = masked.get("transaction_id") or masked.get("call_id")
+        if not isinstance(raw_tx, str) or not raw_tx.strip():
+            raise ValueError("record must contain a nonempty 'transaction_id'")
+        transaction_id = raw_tx
+        masked["transaction_id"] = transaction_id
+
+        req = masked.get("request") if isinstance(masked.get("request"), Mapping) else {}
+        resp = masked.get("response") if isinstance(masked.get("response"), Mapping) else None
+        execution = masked.get("execution") if isinstance(masked.get("execution"), Mapping) else {}
+
+        method = str(req.get("method", "")).upper() if req else ""
+        url = str(req.get("url", "")) if req else ""
+        raw_status = resp.get("status") if resp is not None else None
+        status_code = (
+            raw_status
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+            else None
+        )
+        raw_sent_at = execution.get("sent_at") if execution else None
+        created_at = (
+            raw_sent_at
+            if isinstance(raw_sent_at, str) and raw_sent_at.strip()
+            else datetime.now(UTC).isoformat()
+        )
+        record_json = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
+
+        with self._lock:
+            self._require_open()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO traffic_entries (
+                        run_id,
+                        intent_id,
+                        worker_run_id,
+                        transaction_id,
+                        source,
+                        created_at,
+                        method,
+                        url,
+                        status_code,
+                        record_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        intent_id,
+                        worker_run_id,
+                        transaction_id,
+                        source,
+                        created_at,
+                        method,
+                        url,
+                        status_code,
+                        record_json,
+                    ),
+                )
+                seq = int(cursor.lastrowid or 0)
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                with suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+                raise ValueError(
+                    f"duplicate traffic entry for run_id={run_id!r}, "
+                    f"worker_run_id={worker_run_id!r}, transaction_id={transaction_id!r}"
+                ) from exc
+            except Exception:
+                with suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+                raise
+
+        return TrafficEntry(
+            seq=seq,
+            run_id=run_id,
+            intent_id=intent_id,
+            worker_run_id=worker_run_id,
+            transaction_id=transaction_id,
+            source=source,
+            created_at=created_at,
+            method=method,
+            url=url,
+            status_code=status_code,
+            record=masked,
+        )
+
+    def search(
+        self,
+        *,
+        run_id: str,
+        intent_id: str | None = None,
+        worker_run_id: str | None = None,
+        transaction_id: str | None = None,
+        call_id: str | None = None,
+        source: str | None = None,
+        method: str | None = None,
+        url_prefix: str | None = None,
+        target: str | None = None,
+        status_code: int | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[TrafficEntry, ...]:
+        """Run an indexed, run-scoped, bounded query returning immutable TrafficEntry items."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        effective_limit = min(100, self._max_search_limit) if limit is None else limit
+        if (
+            type(effective_limit) is not int
+            or effective_limit < 1
+            or effective_limit > self._max_search_limit
+        ):
+            raise ValueError(f"limit must be an integer between 1 and {self._max_search_limit}")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if transaction_id is not None and call_id is not None and transaction_id != call_id:
+            raise ValueError("transaction_id and call_id conflict")
+        tx_filter = transaction_id if transaction_id is not None else call_id
+
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if intent_id is not None:
+            clauses.append("intent_id = ?")
+            params.append(intent_id)
+        if worker_run_id is not None:
+            clauses.append("worker_run_id = ?")
+            params.append(worker_run_id)
+        if tx_filter is not None:
+            clauses.append("transaction_id = ?")
+            params.append(tx_filter)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        if method is not None:
+            clauses.append("method = ?")
+            params.append(method.upper())
+        if status_code is not None:
+            if type(status_code) is not int:
+                raise ValueError("status_code must be an integer")
+            clauses.append("status_code = ?")
+            params.append(status_code)
+        if url_prefix is not None:
+            escaped = (
+                url_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            clauses.append("url LIKE ? ESCAPE '\\'")
+            params.append(f"{escaped}%")
+        if target is not None and target.strip():
+            escaped_target = (
+                target.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            clauses.append("url LIKE ? ESCAPE '\\'")
+            params.append(f"%{escaped_target}%")
+
+        sql = (
+            "SELECT seq, run_id, intent_id, worker_run_id, transaction_id, "
+            "source, created_at, method, url, status_code, record_json "
+            f"FROM traffic_entries WHERE {' AND '.join(clauses)} "
+            "ORDER BY seq ASC LIMIT ? OFFSET ?"
+        )
+        params.extend([effective_limit, offset])
+
+        with self._lock:
+            self._require_open()
+            rows = self._conn.execute(sql, params).fetchall()
+        return tuple(self._row_to_entry(row) for row in rows)
+
+    def get(
+        self,
+        run_id: str,
+        worker_run_id: str | None = None,
+        transaction_id: str | None = None,
+        *,
+        call_id: str | None = None,
+    ) -> TrafficEntry | None:
+        """Fetch a single entry by `(run_id, worker_run_id, transaction_id)`."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        if transaction_id is not None and call_id is not None and transaction_id != call_id:
+            raise ValueError("transaction_id and call_id conflict")
+        tx = transaction_id if transaction_id is not None else call_id
+        if not isinstance(tx, str) or not tx.strip():
+            raise ValueError("transaction_id must be a nonempty string")
+
+        with self._lock:
+            self._require_open()
+            if worker_run_id is not None:
+                if not isinstance(worker_run_id, str):
+                    raise ValueError("worker_run_id must be a string")
+                row = self._conn.execute(
+                    """
+                    SELECT seq, run_id, intent_id, worker_run_id, transaction_id,
+                           source, created_at, method, url, status_code, record_json
+                    FROM traffic_entries
+                    WHERE run_id = ? AND worker_run_id = ? AND transaction_id = ?
+                    """,
+                    (run_id, worker_run_id, tx),
+                ).fetchone()
+                return self._row_to_entry(row) if row is not None else None
+
+            rows = self._conn.execute(
+                """
+                SELECT seq, run_id, intent_id, worker_run_id, transaction_id,
+                       source, created_at, method, url, status_code, record_json
+                FROM traffic_entries
+                WHERE run_id = ? AND transaction_id = ?
+                ORDER BY seq ASC
+                LIMIT 2
+                """,
+                (run_id, tx),
+            ).fetchall()
+
+        if not rows:
+            return None
+        if len(rows) > 1:
+            raise ValueError(
+                f"transaction_id {tx!r} exists across multiple workers in run {run_id!r}; "
+                "specify worker_run_id"
+            )
+        return self._row_to_entry(rows[0])
+
+    def count(
+        self,
+        *,
+        run_id: str,
+        intent_id: str | None = None,
+        worker_run_id: str | None = None,
+        source: str | None = None,
+    ) -> int:
+        """Count stored traffic entries within a required `run_id` scope."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if intent_id is not None:
+            clauses.append("intent_id = ?")
+            params.append(intent_id)
+        if worker_run_id is not None:
+            clauses.append("worker_run_id = ?")
+            params.append(worker_run_id)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+
+        sql = f"SELECT COUNT(*) FROM traffic_entries WHERE {' AND '.join(clauses)}"
+        with self._lock:
+            self._require_open()
+            row = self._conn.execute(sql, params).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    @staticmethod
+    def _row_to_entry(row: tuple[Any, ...]) -> TrafficEntry:
+        (
+            seq,
+            run_id,
+            intent_id,
+            worker_run_id,
+            transaction_id,
+            source,
+            created_at,
+            method,
+            url,
+            status_code,
+            record_json,
+        ) = row
+        record = json.loads(record_json)
+        return TrafficEntry(
+            seq=int(seq),
+            run_id=str(run_id),
+            intent_id=str(intent_id),
+            worker_run_id=str(worker_run_id),
+            transaction_id=str(transaction_id),
+            source=str(source),
+            created_at=str(created_at),
+            method=str(method),
+            url=str(url),
+            status_code=int(status_code) if status_code is not None else None,
+            record=record,
+        )
+
+
+__all__ = [
+    "MASK",
+    "RECORD_SCHEMA_VERSION",
+    "TIMING_DEFINITION",
+    "TRAFFIC_DB_SCHEMA_VERSION",
+    "TRAFFIC_DB_USER_VERSION",
+    "TrafficEntry",
+    "TrafficError",
+    "TrafficSchemaError",
+    "TrafficStore",
+    "TrafficStoreClosedError",
+    "redact_traffic_record",
+]

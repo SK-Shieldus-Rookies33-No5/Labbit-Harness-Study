@@ -1,0 +1,810 @@
+"""Tests for HttpForwardProxy using strictly local synthetic HTTP fixtures."""
+
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from base_harness.config import Approval, PolicyConfig
+from base_harness.policy import DefaultPolicyGuard
+from base_harness.traffic import (
+    CORRELATION_HEADER_INTENT_ID,
+    CORRELATION_HEADER_RUN_ID,
+    CORRELATION_HEADER_TRANSACTION_ID,
+    CORRELATION_HEADER_WORKER_RUN_ID,
+    MASK,
+    HttpForwardProxy,
+    ProxyConfig,
+    ProxyConfigError,
+    TrafficStore,
+)
+from base_harness.types import ScopeSpec
+
+
+@dataclass
+class _CapturedUpstreamRequest:
+    method: str
+    path: str
+    headers: list[tuple[str, str]]
+    body: bytes
+
+
+@dataclass
+class _FixtureState:
+    requests: list[_CapturedUpstreamRequest] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    mode: str = "ok"
+    slow_gate: threading.Event | None = None
+    slow_entered: threading.Event | None = None
+    redirect_location: str = ""
+
+
+class _LocalUpstreamServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, state: _FixtureState) -> None:
+        self.state = state
+        super().__init__(("127.0.0.1", 0), _LocalUpstreamHandler)
+
+
+class _LocalUpstreamHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _LocalUpstreamServer
+
+    def log_message(self, *_: Any) -> None:
+        return
+
+    def _serve(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else b""
+        with self.server.state.lock:
+            self.server.state.requests.append(
+                _CapturedUpstreamRequest(
+                    method=self.command,
+                    path=self.path,
+                    headers=list(self.headers.items()),
+                    body=body,
+                )
+            )
+            mode = self.server.state.mode
+            slow_gate = self.server.state.slow_gate
+            slow_entered = self.server.state.slow_entered
+            redirect_location = self.server.state.redirect_location
+
+        if mode == "slow":
+            if slow_entered is not None:
+                slow_entered.set()
+            if slow_gate is not None:
+                slow_gate.wait(timeout=5.0)
+
+        if mode == "redirect":
+            self.send_response(302, "Found")
+            self.send_header("Location", redirect_location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        if mode == "no_content":
+            self.send_response(204, "No Content")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        if mode == "trickle_body":
+            payload = b"abcdefghij"
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for byte in [payload[i : i + 1] for i in range(len(payload))]:
+                try:
+                    self.wfile.write(byte)
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.06)
+            return
+
+        if mode == "large":
+            payload = b"Z" * 1024
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            return
+
+        if mode == "echo_secret":
+            auth = self.headers.get("Authorization", "")
+            cookie = self.headers.get("Cookie", "")
+            resp_payload = json.dumps(
+                {"echo_auth": auth, "echo_cookie": cookie, "body": body.decode("utf-8", "replace")}
+            ).encode("utf-8")
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "session=resp-cookie-secret-999; HttpOnly; Path=/")
+            self.send_header("Content-Length", str(len(resp_payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(resp_payload)
+            return
+
+        resp_payload = json.dumps(
+            {
+                "method": self.command,
+                "path": self.path,
+                "body": body.decode("utf-8", "replace"),
+            }
+        ).encode("utf-8")
+        self.send_response(200, "OK")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("X-Upstream-Header", "seen")
+        self.send_header("Content-Length", str(len(resp_payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(resp_payload)
+
+    do_GET = _serve
+    do_HEAD = _serve
+    do_POST = _serve
+    do_PUT = _serve
+    do_DELETE = _serve
+    do_OPTIONS = _serve
+
+
+@contextmanager
+def _local_upstream(state: _FixtureState | None = None) -> Iterator[tuple[str, _FixtureState]]:
+    st = state if state is not None else _FixtureState()
+    srv = _LocalUpstreamServer(st)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    host, port = srv.server_address
+    try:
+        yield f"{host}:{port}", st
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+
+def _unused_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_proxy_forwards_http_strips_internal_headers_and_captures_durably(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "proxy_traffic.sqlite3"
+    with _local_upstream() as (authority, upstream), TrafficStore(db_path) as store:
+        policy = PolicyConfig(
+            allowed_hosts=(authority,),
+            approvals=(
+                Approval("A-POST", "http_proxy", "POST", f"http://{authority}/submit", max_calls=1),
+                Approval(
+                    "A-DEL", "http_proxy", "DELETE", f"http://{authority}/items/1", max_calls=1
+                ),
+            ),
+        )
+        with HttpForwardProxy(
+            store, policy=policy, guard=DefaultPolicyGuard(policy)
+        ) as proxy:
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                resp_get = client.get(
+                    f"http://{authority}/items?tag=a&tag=b",
+                    headers={
+                        CORRELATION_HEADER_RUN_ID: "run-1",
+                        CORRELATION_HEADER_INTENT_ID: "intent-1",
+                        CORRELATION_HEADER_WORKER_RUN_ID: "worker-1",
+                        CORRELATION_HEADER_TRANSACTION_ID: "tx-get-1",
+                        "X-Base-Harness-Internal": "strip-me",
+                        "Proxy-Authorization": "Basic dXNlcjpwYXNz",
+                        "Connection": "X-Custom-Hop, Keep-Alive",
+                        "X-Custom-Hop": "hop-secret",
+                        "X-Client-Header": "preserve-me",
+                    },
+                )
+                assert resp_get.status_code == 200
+                assert resp_get.headers["x-upstream-header"] == "seen"
+                assert resp_get.json()["path"] == "/items?tag=a&tag=b"
+
+                resp_post = client.post(
+                    f"http://{authority}/submit",
+                    content=b'{"action":"probe"}',
+                    headers={
+                        CORRELATION_HEADER_RUN_ID: "run-1",
+                        CORRELATION_HEADER_INTENT_ID: "intent-1",
+                        CORRELATION_HEADER_WORKER_RUN_ID: "worker-1",
+                        CORRELATION_HEADER_TRANSACTION_ID: "tx-post-2",
+                        "Content-Type": "application/json",
+                    },
+                )
+                assert resp_post.status_code == 200
+                assert resp_post.json()["body"] == '{"action":"probe"}'
+
+                resp_head = client.head(
+                    f"http://{authority}/items",
+                    headers={CORRELATION_HEADER_RUN_ID: "run-1"},
+                )
+                assert resp_head.status_code == 200
+                assert resp_head.content == b""
+
+            # 204 No Content response
+            upstream.mode = "no_content"
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                resp_204 = client.delete(
+                    f"http://{authority}/items/1",
+                    headers={CORRELATION_HEADER_RUN_ID: "run-1"},
+                )
+                assert resp_204.status_code == 204
+
+        assert len(upstream.requests) == 4
+        seen_header_names = {k.lower() for k, _ in upstream.requests[0].headers}
+        assert "x-client-header" in seen_header_names
+        for stripped in (
+            "x-harness-run-id",
+            "x-harness-intent-id",
+            "x-harness-worker-run-id",
+            "x-harness-transaction-id",
+            "x-base-harness-internal",
+            "proxy-authorization",
+            "x-custom-hop",
+            "keep-alive",
+        ):
+            assert stripped not in seen_header_names
+
+    # Restart verification
+    with TrafficStore(db_path) as reopened:
+        entries = reopened.search(run_id="run-1")
+        assert len(entries) == 4
+        first = entries[0]
+        assert first.source == "proxy"
+        assert first.intent_id == "intent-1"
+        assert first.worker_run_id == "worker-1"
+        assert first.transaction_id == "tx-get-1"
+        assert first.method == "GET"
+        assert first.status_code == 200
+        assert entries[1].method == "POST"
+        assert entries[1].record["request"]["body"]["text"] == '{"action":"probe"}'
+
+
+def test_proxy_redacts_secrets_before_persistence_while_forwarding_to_local_upstream(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "proxy_redact.sqlite3"
+    state = _FixtureState(mode="echo_secret")
+    with _local_upstream(state) as (authority, upstream), TrafficStore(db_path) as store:
+        policy = PolicyConfig(
+            allowed_hosts=(authority,),
+            approvals=(
+                Approval("A-AUTH", "http_proxy", "POST", f"http://{authority}/auth", max_calls=1),
+            ),
+        )
+        with (
+            HttpForwardProxy(
+                store, policy=policy, guard=DefaultPolicyGuard(policy), run_id="run-sec"
+            ) as proxy,
+            httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client,
+        ):
+            resp = client.post(
+                f"http://{authority}/auth?ok=1&api_key=proxy-qkey-777",
+                content=b'{"user":"alice","password":"proxy-body-pw-666"}',
+                headers={
+                    "Authorization": "Bearer proxy-jwt-888",
+                    "Cookie": "sid=proxy-cookie-555",
+                    "Content-Type": "application/json",
+                },
+            )
+            assert resp.status_code == 200
+            # Upstream received actual headers/body over local loop
+            assert resp.json()["echo_auth"] == "Bearer proxy-jwt-888"
+            assert resp.json()["echo_cookie"] == "sid=proxy-cookie-555"
+
+            entries = store.search(run_id="run-sec")
+            assert len(entries) == 1
+            rec_text = json.dumps(dict(entries[0].record))
+            for secret in (
+                "proxy-qkey-777",
+                "proxy-body-pw-666",
+                "proxy-jwt-888",
+                "proxy-cookie-555",
+                "resp-cookie-secret-999",
+            ):
+                assert secret not in rec_text
+            assert MASK in rec_text
+            resp_headers = {h["name"]: h["value"] for h in entries[0].record["response"]["headers"]}
+            assert resp_headers["Set-Cookie"] == f"session={MASK}; HttpOnly; Path=/"
+            assert len(upstream.requests) == 1
+
+
+def test_proxy_scope_enforcement_and_policy_guard(tmp_path: Path) -> None:
+    with (
+        _local_upstream() as (allowed_auth, allowed_state),
+        _local_upstream() as (forbidden_auth, forbidden_state),
+        TrafficStore(tmp_path / "scope.sqlite3") as store,
+    ):
+        # Empty allowlist denies everything
+        with (
+            HttpForwardProxy(store, allowed_hosts=(), run_id="r-empty") as deny_all_proxy,
+            httpx.Client(proxy=deny_all_proxy.proxy_url, timeout=5.0) as client,
+        ):
+            denied = client.get(f"http://{allowed_auth}/")
+            assert denied.status_code == 403
+            assert len(allowed_state.requests) == 0
+
+        # Widening PolicyConfig raises ProxyConfigError
+        policy = PolicyConfig(allowed_hosts=(allowed_auth,))
+        with pytest.raises(ProxyConfigError):
+            HttpForwardProxy(
+                store,
+                policy=policy,
+                scope=ScopeSpec(allowed_hosts=(forbidden_auth,)),
+            )
+
+        # Narrowed scope + DefaultPolicyGuard enforces destination strictly
+        guard = DefaultPolicyGuard(policy)
+        with HttpForwardProxy(
+            store,
+            policy=policy,
+            scope=ScopeSpec(target_urls=(f"http://{allowed_auth}/api",)),
+            guard=guard,
+            run_id="r-scoped",
+        ) as proxy:
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                ok_resp = client.get(f"http://{allowed_auth}/api")
+                assert ok_resp.status_code == 200
+                denied_resp = client.get(f"http://{forbidden_auth}/secret")
+                assert denied_resp.status_code == 403
+
+            # Userinfo in wire request URL rejected (httpx strips userinfo into Basic Auth)
+            conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
+            try:
+                conn.request(
+                    "GET",
+                    f"http://bob:pw@{allowed_auth}/api",
+                    headers={"Host": allowed_auth},
+                )
+                userinfo_resp = conn.getresponse()
+                assert userinfo_resp.status == 403
+                userinfo_resp.read()
+            finally:
+                conn.close()
+
+            # Host header smuggling mismatch rejected with 400
+            conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
+            try:
+                conn.request(
+                    "GET",
+                    f"http://{allowed_auth}/api",
+                    headers={"Host": "evil.example"},
+                )
+                bad_host_resp = conn.getresponse()
+                assert bad_host_resp.status == 400
+                bad_host_resp.read()
+            finally:
+                conn.close()
+
+        assert len(allowed_state.requests) == 1
+        assert len(forbidden_state.requests) == 0
+        assert store.count(run_id="r-scoped") == 1
+
+
+def test_proxy_rejects_unsupported_protocols_non_loopback_and_does_not_follow_redirects(
+    tmp_path: Path,
+) -> None:
+    with TrafficStore(tmp_path / "proto.sqlite3") as store:
+        # Non-loopback binding rejected unless explicit allow_non_loopback=True
+        with pytest.raises(ProxyConfigError, match="non-loopback"):
+            HttpForwardProxy(store, config=ProxyConfig(bind_host="0.0.0.0"))
+
+        with (
+            _local_upstream() as (upstream_auth, upstream_state),
+            _local_upstream() as (redir_target_auth, redir_target_state),
+        ):
+            upstream_state.mode = "redirect"
+            upstream_state.redirect_location = f"http://{redir_target_auth}/steal"
+
+            with HttpForwardProxy(store, allowed_hosts=(upstream_auth,), run_id="r-proto") as proxy:
+                # CONNECT tunnel explicitly rejected with 501
+                conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
+                try:
+                    conn.request("CONNECT", f"{upstream_auth}")
+                    connect_resp = conn.getresponse()
+                    assert connect_resp.status == 501
+                    connect_resp.read()
+                finally:
+                    conn.close()
+
+                # Unsupported scheme (https:// or ftp:// in absolute-form) returns 501
+                for unsupported_url in (
+                    f"https://{upstream_auth}/tls",
+                    f"ftp://{upstream_auth}/file",
+                ):
+                    conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
+                    try:
+                        conn.request("GET", unsupported_url, headers={"Host": upstream_auth})
+                        proto_resp = conn.getresponse()
+                        assert proto_resp.status == 501
+                        proto_resp.read()
+                    finally:
+                        conn.close()
+
+                # Redirects are NOT followed by proxy
+                with httpx.Client(
+                    proxy=proxy.proxy_url, follow_redirects=False, timeout=5.0
+                ) as client:
+                    redir_resp = client.get(f"http://{upstream_auth}/start")
+                    assert redir_resp.status_code == 302
+                    assert redir_resp.headers["location"] == f"http://{redir_target_auth}/steal"
+
+            assert len(redir_target_state.requests) == 0
+            entries = store.search(run_id="r-proto")
+            assert len(entries) == 1
+            assert entries[0].status_code == 302
+
+
+def test_proxy_correlation_checks_and_duplicate_tx_rejection(tmp_path: Path) -> None:
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "corr.sqlite3") as store,
+    ):
+        # Shared proxy without pinned run_id requires X-Harness-Run-Id
+        with HttpForwardProxy(store, allowed_hosts=(authority,)) as shared_proxy:
+            with httpx.Client(proxy=shared_proxy.proxy_url, timeout=5.0) as client:
+                missing_run = client.get(f"http://{authority}/no-run")
+                assert missing_run.status_code == 400
+
+                first = client.get(
+                    f"http://{authority}/one",
+                    headers={
+                        CORRELATION_HEADER_RUN_ID: "run-shared",
+                        CORRELATION_HEADER_TRANSACTION_ID: "dup-tx",
+                    },
+                )
+                assert first.status_code == 200
+                dup = client.get(
+                    f"http://{authority}/two",
+                    headers={
+                        CORRELATION_HEADER_RUN_ID: "run-shared",
+                        CORRELATION_HEADER_TRANSACTION_ID: "dup-tx",
+                    },
+                )
+                assert dup.status_code == 409
+
+            with (
+                shared_proxy.bind_context(
+                    run_id="run-bound", intent_id="int-bound", worker_run_id="w-bound"
+                ),
+                httpx.Client(proxy=shared_proxy.proxy_url, timeout=5.0) as client,
+            ):
+                ok_bound = client.get(f"http://{authority}/bound")
+                assert ok_bound.status_code == 200
+                spoofed = client.get(
+                    f"http://{authority}/spoof",
+                    headers={CORRELATION_HEADER_RUN_ID: "other-run"},
+                )
+                assert spoofed.status_code == 403
+
+        assert len(upstream.requests) == 2
+        assert store.count(run_id="run-shared") == 1
+        bound_entries = store.search(run_id="run-bound")
+        assert len(bound_entries) == 1
+        assert (bound_entries[0].intent_id, bound_entries[0].worker_run_id) == (
+            "int-bound",
+            "w-bound",
+        )
+
+
+def test_proxy_resource_bounds_timeouts_errors_and_concurrency_cap(tmp_path: Path) -> None:
+    dead_port = _unused_local_port()
+    dead_auth = f"127.0.0.1:{dead_port}"
+
+    gate = threading.Event()
+    entered_1 = threading.Event()
+    slow_state = _FixtureState(mode="slow", slow_gate=gate, slow_entered=entered_1)
+
+    with (
+        _local_upstream(slow_state) as (authority, upstream),
+        TrafficStore(tmp_path / "bounds.sqlite3") as store,
+    ):
+        policy = PolicyConfig(
+            allowed_hosts=(authority, dead_auth),
+            approvals=(
+                Approval("A-BIG", "http_proxy", "POST", f"http://{authority}/big", max_calls=1),
+                Approval("A-CHK", "http_proxy", "POST", f"http://{authority}/chunked", max_calls=1),
+            ),
+        )
+        cfg = ProxyConfig(
+            max_concurrent_clients=1,
+            max_request_body_bytes=32,
+            max_response_body_bytes=64,
+            upstream_timeout_s=0.35,
+            client_timeout_s=2.0,
+            max_total_requests=4,
+        )
+        with HttpForwardProxy(
+            store,
+            policy=policy,
+            guard=DefaultPolicyGuard(policy),
+            run_id="r-bounds",
+            config=cfg,
+        ) as proxy:
+            # 1. Oversized request body -> 413 without hitting upstream
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                too_big = client.post(f"http://{authority}/big", content=b"x" * 64)
+                assert too_big.status_code == 413
+
+            # 2. Chunked Transfer-Encoding -> 400
+            conn = http.client.HTTPConnection(proxy.host, proxy.port, timeout=5.0)
+            try:
+                conn.request(
+                    "POST",
+                    f"http://{authority}/chunked",
+                    body="1\r\na\r\n0\r\n\r\n",
+                    headers={"Host": authority, "Transfer-Encoding": "chunked"},
+                )
+                chunked_resp = conn.getresponse()
+                assert chunked_resp.status == 400
+                chunked_resp.read()
+            finally:
+                conn.close()
+
+            assert len(upstream.requests) == 0
+
+            # 3. Concurrency cap: hold 1 slow request, verify 2nd concurrent gets 503
+            holder: list[int] = []
+
+            def run_first() -> None:
+                with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                    res = client.get(
+                        f"http://{authority}/hold",
+                        headers={CORRELATION_HEADER_TRANSACTION_ID: "tx-hold"},
+                    )
+                    holder.append(res.status_code)
+
+            upstream.mode = "slow"
+            t = threading.Thread(target=run_first)
+            t.start()
+            assert entered_1.wait(timeout=2.0)
+
+            # Second client arrives while first holds the single concurrency slot -> 503
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                busy = client.get(f"http://{authority}/busy")
+                assert busy.status_code == 503
+
+            # Do not release gate yet -> first request hits upstream_timeout_s (0.35s) -> 504
+            t.join(timeout=3.0)
+            gate.set()
+            assert holder == [504]
+
+            # 4. Large response is capped at max_response_body_bytes (64)
+            upstream.mode = "large"
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                capped = client.get(
+                    f"http://{authority}/large",
+                    headers={CORRELATION_HEADER_TRANSACTION_ID: "tx-large"},
+                )
+                assert capped.status_code == 200
+                assert len(capped.content) == 64
+
+            # 5. Dead upstream -> 502 recorded with error
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                bad_gw = client.get(
+                    f"http://{dead_auth}/dead",
+                    headers={CORRELATION_HEADER_TRANSACTION_ID: "tx-dead"},
+                )
+                assert bad_gw.status_code == 502
+
+            # 6. Budget limit (max_total_requests=4): 3 used so far (tx-hold, tx-large, tx-dead)
+            upstream.mode = "ok"
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                fourth = client.get(
+                    f"http://{authority}/fourth",
+                    headers={CORRELATION_HEADER_TRANSACTION_ID: "tx-4"},
+                )
+                assert fourth.status_code == 200
+                fifth = client.get(f"http://{authority}/fifth")
+                assert fifth.status_code == 429
+
+        timeout_entry = store.get("r-bounds", "", "tx-hold")
+        assert timeout_entry is not None
+        assert timeout_entry.record["execution"]["timeout"] is True
+        assert timeout_entry.record["response"] is None
+
+        large_entry = store.get("r-bounds", "", "tx-large")
+        assert large_entry is not None
+        assert large_entry.record["response"]["body"]["truncated"] is True
+        assert large_entry.record["response"]["body"]["bytes"] == 64
+
+        dead_entry = store.get("r-bounds", "", "tx-dead")
+        assert dead_entry is not None
+        assert dead_entry.record["response"] is None
+        assert dead_entry.record["execution"]["error"]
+
+
+def test_proxy_denies_mutating_methods_by_default_and_enforces_guard_method_approvals(
+    tmp_path: Path,
+) -> None:
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "mutating.sqlite3") as store,
+    ):
+        # Without a PolicyGuard, read-only succeeds while all non-read methods are denied
+        with (
+            HttpForwardProxy(store, allowed_hosts=(authority,), run_id="r-noguard") as no_guard,
+            httpx.Client(proxy=no_guard.proxy_url, timeout=5.0) as client,
+        ):
+            assert client.get(f"http://{authority}/items").status_code == 200
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                denied = client.request(method, f"http://{authority}/items", content=b"x=1")
+                assert denied.status_code == 403
+        assert len(upstream.requests) == 1
+
+        # With DefaultPolicyGuard, only the explicitly approved method + URL + budget passes
+        seen_checks: list[tuple[bool, str, str]] = []
+        inner_guard = DefaultPolicyGuard(
+            PolicyConfig(
+                allowed_hosts=(authority,),
+                approvals=(
+                    Approval(
+                        "A-PUT",
+                        "http_proxy",
+                        "PUT",
+                        f"http://{authority}/items/1",
+                        max_calls=1,
+                    ),
+                ),
+            )
+        )
+
+        class _SpyGuard:
+            def check(self, spec: Any, arguments: dict[str, Any]) -> Any:
+                seen_checks.append(
+                    (spec.mutating, str(arguments.get("method", "")), str(arguments.get("url", "")))
+                )
+                return inner_guard.check(spec, arguments)
+
+        with (
+            HttpForwardProxy(
+                store,
+                allowed_hosts=(authority,),
+                guard=_SpyGuard(),
+                run_id="r-guarded",
+            ) as guarded,
+            httpx.Client(proxy=guarded.proxy_url, timeout=5.0) as client,
+        ):
+            assert client.get(f"http://{authority}/items/1").status_code == 200
+            assert client.post(f"http://{authority}/items/1", content=b"a").status_code == 403
+            assert client.delete(f"http://{authority}/items/1").status_code == 403
+            assert client.put(f"http://{authority}/items/1", content=b"ok").status_code == 200
+            # Budget of 1 exhausted on second PUT
+            assert client.put(f"http://{authority}/items/1", content=b"again").status_code == 403
+
+        assert (False, "GET", f"http://{authority}/items/1") in seen_checks
+        assert (True, "POST", f"http://{authority}/items/1") in seen_checks
+        assert (True, "DELETE", f"http://{authority}/items/1") in seen_checks
+        assert (True, "PUT", f"http://{authority}/items/1") in seen_checks
+        assert len(upstream.requests) == 3
+
+
+def test_proxy_bounds_connections_before_header_read_and_caps_slow_trickles(
+    tmp_path: Path,
+) -> None:
+    with (
+        _local_upstream(_FixtureState(mode="trickle_body")) as (authority, upstream),
+        TrafficStore(tmp_path / "slow.sqlite3") as store,
+    ):
+        cfg = ProxyConfig(
+            max_concurrent_clients=1,
+            client_timeout_s=1.0,
+            upstream_timeout_s=1.0,
+            max_request_duration_s=0.22,
+        )
+        with HttpForwardProxy(
+            store, allowed_hosts=(authority,), run_id="r-slow", config=cfg
+        ) as proxy:
+            # 1. Slow-header client holds the single accepted slot before headers finish
+            slow_sock = socket.create_connection((proxy.host, proxy.port), timeout=2.0)
+            try:
+                slow_sock.sendall(f"GET http://{authority}/slow HTTP/1.1\r\nHost: ".encode("ascii"))
+                # Second client must be rejected immediately with 503 before spawning a handler
+                with httpx.Client(proxy=proxy.proxy_url, timeout=2.0) as client:
+                    busy = client.get(f"http://{authority}/fast")
+                    assert busy.status_code == 503
+
+                # Slow-trickle headers exceed max_request_duration_s (0.22s < client_timeout_s 1.0s)
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    try:
+                        slow_sock.sendall(b"a")
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                slow_sock.settimeout(1.0)
+                raw_resp = b""
+                while True:
+                    try:
+                        chunk = slow_sock.recv(1024)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+                assert b"408" in raw_resp
+            finally:
+                slow_sock.close()
+
+            assert len(upstream.requests) == 0
+
+            # 2. Slow-trickle upstream body exceeds max_request_duration_s (0.22s < 1.0s)
+            with httpx.Client(proxy=proxy.proxy_url, timeout=2.0) as client:
+                trickle_resp = client.get(
+                    f"http://{authority}/trickle",
+                    headers={CORRELATION_HEADER_TRANSACTION_ID: "tx-trickle"},
+                )
+                assert trickle_resp.status_code == 504
+
+        entry = store.get("r-slow", "", "tx-trickle")
+        assert entry is not None
+        assert entry.record["execution"]["timeout"] is True
+        assert entry.record["response"] is None
+
+
+def test_proxy_close_settles_active_handlers_before_store_close(tmp_path: Path) -> None:
+    gate = threading.Event()
+    entered = threading.Event()
+    slow_state = _FixtureState(mode="slow", slow_gate=gate, slow_entered=entered)
+
+    with _local_upstream(slow_state) as (authority, _upstream):
+        store = TrafficStore(tmp_path / "settle.sqlite3")
+        proxy = HttpForwardProxy(
+            store,
+            allowed_hosts=(authority,),
+            run_id="r-settle",
+            config=ProxyConfig(upstream_timeout_s=0.4, max_request_duration_s=0.8),
+        ).start()
+        result_codes: list[int] = []
+
+        def run_req() -> None:
+            try:
+                with httpx.Client(proxy=proxy.proxy_url, timeout=3.0) as client:
+                    resp = client.get(
+                        f"http://{authority}/slow",
+                        headers={CORRELATION_HEADER_TRANSACTION_ID: "tx-settle"},
+                    )
+                    result_codes.append(resp.status_code)
+            except httpx.HTTPError:
+                result_codes.append(-1)
+
+        worker = threading.Thread(target=run_req)
+        worker.start()
+        assert entered.wait(timeout=2.0)
+        # Close proxy while handler is in-flight; handler must settle before store.close()
+        proxy.close()
+        gate.set()
+        store.close()
+        worker.join(timeout=3.0)
+
+        assert result_codes in ([504], [-1])
+        with TrafficStore(tmp_path / "settle.sqlite3") as reopened:
+            assert reopened.count(run_id="r-settle") == 1

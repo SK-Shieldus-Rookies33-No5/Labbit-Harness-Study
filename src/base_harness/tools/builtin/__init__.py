@@ -1,5 +1,7 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
+from collections.abc import Callable
+
 import httpx
 
 from base_harness.config import ToolLimits
@@ -28,10 +30,11 @@ def default_tools(
     limits: ToolLimits,
     *,
     transport: httpx.BaseTransport | None = None,
+    proxy: str | Callable[[], str | None] | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     return [
-        *http_tools(store, limits, transport=transport),
+        *http_tools(store, limits, transport=transport, proxy=proxy),
         read_file_tool(),
         report_finding_tool(store, require_sqli_verifier=True),
         *sqli_tools(store),

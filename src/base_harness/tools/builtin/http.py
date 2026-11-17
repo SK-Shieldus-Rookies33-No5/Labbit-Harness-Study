@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -37,6 +38,16 @@ MAX_DIFFS = 50
 
 _HEADERS_SCHEMA = {"type": "object", "additionalProperties": {"type": "string"}}
 _ID_SCHEMA = {"type": "string", "description": "transaction_id of an earlier HTTP call"}
+_INTERNAL_HEADER_NAMES = frozenset(
+    {
+        "x-harness-run-id",
+        "x-harness-intent-id",
+        "x-harness-worker-run-id",
+        "x-harness-transaction-id",
+        "x-harness-call-id",
+    }
+)
+ProxySource = str | Callable[[], str | None]
 
 
 def http_tools(
@@ -44,11 +55,12 @@ def http_tools(
     limits: ToolLimits,
     *,
     transport: httpx.BaseTransport | None = None,
+    proxy: ProxySource | None = None,
 ) -> list[ToolSpec]:
     """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
     return [
-        _request_tool(store, limits, transport),
-        _send_tool(store, limits, transport),
+        _request_tool(store, limits, transport, proxy),
+        _send_tool(store, limits, transport, proxy),
         _extract_tool(store),
         _compare_tool(store),
     ]
@@ -58,13 +70,16 @@ def http_tools(
 
 
 def _request_tool(
-    store: TransactionStore, limits: ToolLimits, transport: httpx.BaseTransport | None
+    store: TransactionStore,
+    limits: ToolLimits,
+    transport: httpx.BaseTransport | None,
+    proxy: ProxySource | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         duplicate = _duplicate_transaction(store, context)
         if duplicate is not None:
             return duplicate
-        record = _exchange(arguments, None, context, limits, transport)
+        record = _exchange(arguments, None, context, limits, transport, store=store, proxy=proxy)
         store.add(context.run_id, record)
         return ToolOutput(_summary(record), is_error=record["response"] is None)
 
@@ -91,13 +106,24 @@ def _request_tool(
 
 
 def _send_tool(
-    store: TransactionStore, limits: ToolLimits, transport: httpx.BaseTransport | None
+    store: TransactionStore,
+    limits: ToolLimits,
+    transport: httpx.BaseTransport | None,
+    proxy: ProxySource | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         duplicate = _duplicate_transaction(store, context)
         if duplicate is not None:
             return duplicate
-        record = _exchange(arguments, arguments.get("body", ""), context, limits, transport)
+        record = _exchange(
+            arguments,
+            arguments.get("body", ""),
+            context,
+            limits,
+            transport,
+            store=store,
+            proxy=proxy,
+        )
         store.add(context.run_id, record)
         text = _summary(record)
         if record["execution"]["timeout"]:
@@ -147,11 +173,37 @@ def _exchange(
     context: ToolContext,
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
+    *,
+    store: TransactionStore | None = None,
+    proxy: ProxySource | None = None,
 ) -> Record:
     """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
     method = arguments.get("method", "GET")
     url = arguments["url"]
     headers = dict(arguments.get("headers", {}))
+    proxy_url = (proxy() if callable(proxy) else proxy) if transport is None else None
+    wire_headers = dict(headers)
+    if proxy_url:
+        wire_headers = {
+            k: v
+            for k, v in wire_headers.items()
+            if k.lower() not in _INTERNAL_HEADER_NAMES
+            and not k.lower().startswith("x-base-harness-")
+        }
+        binding = store.get_worker_binding(context.run_id) if store is not None else None
+        if binding is not None:
+            corr_run_id, corr_intent_id = binding
+            corr_worker_run_id = context.run_id
+        else:
+            corr_run_id = context.run_id
+            corr_intent_id = ""
+            corr_worker_run_id = context.run_id
+        wire_headers["X-Harness-Run-Id"] = corr_run_id
+        if corr_intent_id:
+            wire_headers["X-Harness-Intent-Id"] = corr_intent_id
+        wire_headers["X-Harness-Worker-Run-Id"] = corr_worker_run_id
+        wire_headers["X-Harness-Transaction-Id"] = context.call_id
+
     record: Record = {
         "schema_version": SCHEMA_VERSION,
         "transaction_id": context.call_id,
@@ -175,14 +227,26 @@ def _exchange(
         },
     }
     started = time.monotonic()
+    client_kwargs: dict[str, Any] = {
+        "transport": transport,
+        "follow_redirects": False,
+        "timeout": context.timeout_s,
+    }
+    if proxy_url:
+        client_kwargs["proxy"] = proxy_url
+        client_kwargs["trust_env"] = False
     try:
         with (
-            httpx.Client(
-                transport=transport, follow_redirects=False, timeout=context.timeout_s
-            ) as client,
-            client.stream(method, url, headers=headers, content=body) as response,
+            httpx.Client(**client_kwargs) as client,
+            client.stream(method, url, headers=wire_headers, content=body) as response,
         ):
-            record["request"]["headers"] = _pairs(response.request.headers.items())
+            filtered_req_headers = [
+                (name, value)
+                for name, value in response.request.headers.items()
+                if name.lower() not in _INTERNAL_HEADER_NAMES
+                and not name.lower().startswith("x-base-harness-")
+            ]
+            record["request"]["headers"] = _pairs(filtered_req_headers)
             raw, truncated = _read_capped(response, limits.max_response_bytes)
             record["response"] = {
                 "status": response.status_code,
