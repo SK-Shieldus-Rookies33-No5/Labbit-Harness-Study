@@ -47,31 +47,39 @@ ID_KEY = re.compile(
 )
 QUOTED_PATH = re.compile(r"[\"'`](/[^\"'`\s]{1,240})[\"'`]")
 TEMPLATE = re.compile(r"\{[^{}]+\}|\$\{[^{}]+\}|(?<=/):[A-Za-z_][A-Za-z0-9_]*")
+SOURCE_MAP = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
+AXIOS_CALL = re.compile(
+    r"axios\.(get|post|put|patch|delete)\(\s*[\"'`]([^\"'`]{1,240})[\"'`]",
+    re.I,
+)
+FETCH_CALL = re.compile(r"fetch\(\s*[\"'`]([^\"'`]{1,240})[\"'`]", re.I)
+FETCH_METHOD_CALL = re.compile(
+    r"fetch\(\s*[\"'`]([^\"'`]{1,240})[\"'`]\s*,\s*\{.{0,1000}?"
+    r"method\s*:\s*[\"']([A-Za-z]+)[\"']",
+    re.I | re.S,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class _CrawlResult:
     entries: list[dict[str, Any]]
     surface_statuses: dict[str, int | None]
+    endpoint_catalog: set[tuple[str, str, str]]
 
 
 class _Links(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
-        self.urls: list[str] = []
+        self.items: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
         if tag in {"a", "link"} and values.get("href"):
-            self.urls.append(str(values["href"]))
+            self.items.append(("GET", str(values["href"])))
         if tag in {"script", "img", "iframe", "source"} and values.get("src"):
-            self.urls.append(str(values["src"]))
-        if (
-            tag == "form"
-            and (values.get("method") or "GET").upper() == "GET"
-            and values.get("action")
-        ):
-            self.urls.append(str(values["action"]))
+            self.items.append(("GET", str(values["src"])))
+        if tag == "form" and values.get("action"):
+            self.items.append(((values.get("method") or "GET").upper(), str(values["action"])))
 
 
 def run_bola_crawl_worker(
@@ -79,6 +87,7 @@ def run_bola_crawl_worker(
     origin: str,
     owner_auth_headers: dict[str, str],
     requester_auth_headers: dict[str, str],
+    bystander_auth_headers: dict[str, str] | None = None,
     seed_urls: tuple[str, ...] = (),
     out_dir: Path = Path("runs/bola-crawl"),
     max_pages: int = 100,
@@ -128,11 +137,15 @@ def run_bola_crawl_worker(
             transport=transport,
             owner_auth_headers=owner_auth_headers,
             requester_auth_headers=requester_auth_headers,
+            bystander_auth_headers=bystander_auth_headers,
             allowed_url_paths=allowed_url_paths,
             task=task,
         )
     surface_report = _surface_markdown(
         origin, owner_crawl.surface_statuses, requester_crawl.surface_statuses
+    )
+    catalog_report = _catalog_markdown(
+        origin, owner_crawl.endpoint_catalog | requester_crawl.endpoint_catalog
     )
     _append_crawl_evidence(
         output.run.transactions_path,
@@ -141,7 +154,9 @@ def run_bola_crawl_worker(
         requester_crawl.entries,
     )
     _append_section(output.candidates_path, surface_report)
+    _append_section(output.candidates_path, catalog_report)
     _append_section(output.run.reports["markdown"], surface_report)
+    _append_section(output.run.reports["markdown"], catalog_report)
     return replace(output, run=replace(output.run, reports=dict(output.run.reports)))
 
 
@@ -168,6 +183,7 @@ def _crawl_one(
     statuses: dict[str, int | None] = {}
     templates: set[str] = set()
     ids: set[str] = set()
+    catalog: set[tuple[str, str, str]] = set()
     with httpx.Client(
         headers=auth_headers,
         timeout=timeout_s,
@@ -194,8 +210,9 @@ def _crawl_one(
                 statuses[requested_path] = response.status_code
             if not 200 <= response.status_code < 300:
                 continue
-            discovered, response_templates, new_ids = _discover(response)
+            discovered, response_templates, new_ids, response_catalog = _discover(response)
             templates.update(response_templates)
+            catalog.update(response_catalog)
             new_ids.update(_collection_ids(response))
             ids.update(new_ids)
             queue.extend(discovered)
@@ -219,35 +236,84 @@ def _crawl_one(
                 continue
             entries.append(_har_entry(response))
             statuses[path] = response.status_code
-    return _CrawlResult(entries, statuses)
+    return _CrawlResult(entries, statuses, catalog)
 
 
-def _discover(response: httpx.Response) -> tuple[set[str], set[str], set[str]]:
+def _discover(
+    response: httpx.Response,
+) -> tuple[set[str], set[str], set[str], set[tuple[str, str, str]]]:
     content_type = response.headers.get("content-type", "").lower()
     text = response.text
     urls: set[str] = set()
     templates: set[str] = set()
     ids: set[str] = set()
+    catalog: set[tuple[str, str, str]] = set()
     if "html" in content_type or text.lstrip().startswith("<"):
         parser = _Links()
         parser.feed(text)
-        for item in parser.urls:
+        for method, item in parser.items:
             candidate = urljoin(str(response.url), item)
-            (templates if TEMPLATE.search(candidate) else urls).add(candidate)
+            catalog.add((method, candidate, "html"))
+            if method == "GET":
+                (templates if TEMPLATE.search(candidate) else urls).add(candidate)
     if "javascript" in content_type or str(response.url).endswith(".js"):
-        for match in QUOTED_PATH.findall(text):
-            candidate = TEMPLATE.sub("{id}", match)
-            (templates if "{id}" in candidate else urls).add(urljoin(str(response.url), candidate))
+        js_urls, js_templates, js_catalog = _js_discovery(text, str(response.url))
+        urls.update(js_urls)
+        templates.update(js_templates)
+        catalog.update(js_catalog)
+        for match in SOURCE_MAP.findall(text):
+            urls.add(urljoin(str(response.url), match.strip()))
     try:
         document = response.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return urls, templates, ids
+        return urls, templates, ids, catalog
     if isinstance(document, dict) and isinstance(document.get("paths"), dict):
-        for path in document["paths"]:
+        for path, operations in document["paths"].items():
             candidate = urljoin(str(response.url), str(path))
-            (templates if TEMPLATE.search(candidate) else urls).add(candidate)
+            if not isinstance(operations, dict):
+                continue
+            for method in operations:
+                upper = method.upper()
+                if upper.lower() not in {"get", "post", "put", "patch", "delete", "head"}:
+                    continue
+                catalog.add((upper, candidate, "openapi"))
+                if upper == "GET":
+                    (templates if TEMPLATE.search(candidate) else urls).add(candidate)
+    if isinstance(document, dict) and isinstance(document.get("sourcesContent"), list):
+        for source in document["sourcesContent"]:
+            if not isinstance(source, str):
+                continue
+            js_urls, js_templates, js_catalog = _js_discovery(source, str(response.url))
+            urls.update(js_urls)
+            templates.update(js_templates)
+            catalog.update((method, url, "source-map") for method, url, _ in js_catalog)
     _walk_json(document, urls, ids, str(response.url))
-    return urls, templates, ids
+    return urls, templates, ids, catalog
+
+
+def _js_discovery(
+    text: str, base_url: str
+) -> tuple[set[str], set[str], set[tuple[str, str, str]]]:
+    urls: set[str] = set()
+    templates: set[str] = set()
+    catalog: set[tuple[str, str, str]] = set()
+    method_paths = [(method.upper(), path) for method, path in AXIOS_CALL.findall(text)]
+    explicit_fetches = {
+        (method.upper(), path) for path, method in FETCH_METHOD_CALL.findall(text)
+    }
+    method_paths.extend(explicit_fetches)
+    explicit_fetch_paths = {path for _, path in explicit_fetches}
+    method_paths.extend(
+        ("GET", path) for path in FETCH_CALL.findall(text) if path not in explicit_fetch_paths
+    )
+    method_paths.extend(("GET", path) for path in QUOTED_PATH.findall(text))
+    for method, raw in method_paths:
+        normalized = TEMPLATE.sub("{id}", raw)
+        candidate = urljoin(base_url, normalized)
+        catalog.add((method, candidate, "javascript"))
+        if method == "GET":
+            (templates if "{id}" in candidate else urls).add(candidate)
+    return urls, templates, catalog
 
 
 def _walk_json(document: Any, urls: set[str], ids: set[str], base: str, key: str = "") -> None:
@@ -373,6 +439,34 @@ def _surface_markdown(
             "별도 승인을 받아 변경형 BOLA를 재현합니다.",
         ]
     )
+    return "\n".join(lines)
+
+
+def _catalog_markdown(origin: str, catalog: set[tuple[str, str, str]]) -> str:
+    same_origin = sorted(
+        (method, url, source)
+        for method, url, source in catalog
+        if _same_origin(url, origin)
+    )
+    lines = [
+        "## 자동 발견 Endpoint 카탈로그",
+        "",
+        "HTML Form·JavaScript·Source Map·OpenAPI에서 발견한 동일 출처 Endpoint입니다. "
+        "GET은 정상 요청 관찰 대상으로 연결하고, 변경 메서드는 존재만 기록하며 "
+        "자동 실행하지 않습니다.",
+        "",
+        "| Method | Endpoint | 발견 출처 | 처리 |",
+        "|---|---|---|---|",
+    ]
+    if not same_origin:
+        lines.append("| - | 발견된 동일 출처 Endpoint 없음 | - | 확인 필요 |")
+    for method, url, source in same_origin:
+        treatment = (
+            "읽기형 관찰·객체 연결 후보"
+            if method in {"GET", "HEAD"}
+            else "미실행 변경형 후보"
+        )
+        lines.append(f"| `{method}` | `{url}` | `{source}` | {treatment} |")
     return "\n".join(lines)
 
 

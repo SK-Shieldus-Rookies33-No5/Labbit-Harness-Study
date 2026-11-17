@@ -14,13 +14,13 @@ import httpx
 
 from base_harness.app import Harness, RunOutput
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
-from base_harness.model import ScriptedClient
+from base_harness.model.bola_plan_loop import BolaCaseExecution, BolaPlanLoopClient
 from base_harness.report import write_reports
 from base_harness.tools import AuthContextStore
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.bola_discovery import record_candidates
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import Finding, FinishReason, Message, ModelResponse, ToolCall, Verdict
+from base_harness.types import Finding, ToolCall, Verdict
 
 SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
 FORBIDDEN_HEADERS = SECRET_HEADERS | {
@@ -64,12 +64,14 @@ def run_bola_har_worker(
     origin: str,
     owner_har: Path,
     requester_har: Path,
+    bystander_har: Path | None = None,
     out_dir: Path = Path("runs/bola-har"),
     max_cases: int = 50,
     timeout_s: float = 20.0,
     transport: httpx.BaseTransport | None = None,
     owner_auth_headers: dict[str, str] | None = None,
     requester_auth_headers: dict[str, str] | None = None,
+    bystander_auth_headers: dict[str, str] | None = None,
     allowed_url_paths: tuple[str, ...] = (),
     task: str = "",
 ) -> HarBolaOutput:
@@ -79,10 +81,16 @@ def run_bola_har_worker(
         raise GenericBolaError("max_cases는 1~200이어야 합니다.")
     owner_entries = _har_entries(owner_har, origin)
     requester_entries = _har_entries(requester_har, origin)
+    bystander_entries = _har_entries(bystander_har, origin) if bystander_har else []
     owner_headers = dict(owner_auth_headers or _auth_headers(owner_entries))
     requester_headers = dict(requester_auth_headers or _auth_headers(requester_entries))
+    bystander_headers = dict(
+        bystander_auth_headers or (_auth_headers(bystander_entries) if bystander_entries else {})
+    )
     if owner_headers == requester_headers:
         raise GenericBolaError("두 HAR의 인증정보가 같아 서로 다른 사용자를 확인할 수 없습니다.")
+    if bystander_headers and bystander_headers in (owner_headers, requester_headers):
+        raise GenericBolaError("제3 사용자 인증정보는 소유자·요청자와 달라야 합니다.")
 
     owner_observed = _observed(owner_entries)
     requester_observed = _observed(requester_entries)
@@ -114,13 +122,29 @@ def run_bola_har_worker(
         owned_object_ids=requester_ids,
         delegated_object_ids=frozenset(),
     )
+    if bystander_headers:
+        auth_store.register(
+            "BYSTANDER",
+            origin=origin,
+            headers=bystander_headers,
+            principal_id="har-bystander",
+            owned_object_ids=frozenset(),
+            delegated_object_ids=frozenset(),
+        )
     limits = ToolLimits(timeout_s=timeout_s)
-    script = _script(cases)
+    plan_cases = _plan_cases(cases, owner_observed, requester_observed)
+    plan_arguments = {
+        "origin": origin,
+        "with_bystander": bool(bystander_headers),
+        "cases": plan_cases,
+    }
+    executions = _executions(cases, with_bystander=bool(bystander_headers))
+    calls_per_case = 5 if bystander_headers else 4
     config = HarnessConfig(
         loop=LoopLimits(
-            max_steps=len(script) + 1,
-            max_tool_calls=len(cases) * 4,
-            repeat_call_limit=len(cases) * 4 + 1,
+            max_steps=len(cases) * 2 + 2,
+            max_tool_calls=len(cases) * calls_per_case + 1,
+            repeat_call_limit=len(cases) * calls_per_case + 2,
         ),
         tools=limits,
         policy=PolicyConfig(allowed_hosts=(allowed_host,), allowed_url_paths=allowed_url_paths),
@@ -129,7 +153,10 @@ def run_bola_har_worker(
     store = TransactionStore()
     harness = Harness(
         config,
-        model=ScriptedClient(script),
+        model=BolaPlanLoopClient(
+            plan_arguments=plan_arguments,
+            executions=executions,
+        ),
         tools=default_tools(store, limits, auth_store=auth_store, transport=transport),
         store=store,
         auth_store=auth_store,
@@ -172,27 +199,35 @@ def run_bola_har_worker(
         auth_store.clear()
         owner_headers.clear()
         requester_headers.clear()
+        bystander_headers.clear()
 
 
-def _script(cases: list[_Case]) -> list[ModelResponse]:
-    responses: list[ModelResponse] = []
+def _executions(
+    cases: list[_Case],
+    *,
+    with_bystander: bool = False,
+) -> dict[str, BolaCaseExecution]:
+    executions: dict[str, BolaCaseExecution] = {}
     for index, case in enumerate(cases, 1):
-        ids = [f"har-{index}-{name}" for name in ("owner", "own", "cross")]
-        responses.append(
-            _calls(
-                ToolCall(ids[0], "http_request", _request_args(case.owner, case.owner_context)),
-                ToolCall(
-                    ids[1],
-                    "http_request",
-                    _request_args(case.requester, case.requester_context),
-                ),
-                ToolCall(
-                    ids[2],
-                    "http_request",
-                    _request_args(case.owner, case.requester_context),
-                ),
+        names = ["owner", "own", "cross"] + (["bystander"] if with_bystander else [])
+        ids = [f"har-{index}-{name}" for name in names]
+        calls = [
+            ToolCall(ids[0], "http_request", _request_args(case.owner, case.owner_context)),
+            ToolCall(
+                ids[1],
+                "http_request",
+                _request_args(case.requester, case.requester_context),
+            ),
+            ToolCall(
+                ids[2],
+                "http_request",
+                _request_args(case.owner, case.requester_context),
+            ),
+        ]
+        if with_bystander:
+            calls.append(
+                ToolCall(ids[3], "http_request", _request_args(case.owner, "BYSTANDER"))
             )
-        )
         verify = {
             "operation": "read",
             "transaction_ids": ids,
@@ -204,23 +239,67 @@ def _script(cases: list[_Case]) -> list[ModelResponse]:
         }
         if case.object_pointer:
             verify["object_pointer"] = case.object_pointer
-        responses.append(_calls(ToolCall(f"har-{index}-verify", "bola_verify_case", verify)))
-    responses.append(
-        ModelResponse(
-            Message("assistant", "HAR 기반 BOLA 읽기 점검을 완료했습니다."),
-            FinishReason.STOP,
-            model="deterministic-bola-har-worker",
+        if with_bystander:
+            verify["bystander_context_id"] = "BYSTANDER"
+        executions[f"read-{index}"] = BolaCaseExecution(
+            request_calls=tuple(calls),
+            verify_call=ToolCall(
+                f"har-{index}-verify", "bola_verify_case", verify
+            ),
         )
-    )
-    return responses
+    return executions
 
 
-def _calls(*items: ToolCall) -> ModelResponse:
-    return ModelResponse(
-        Message("assistant", tool_calls=tuple(items)),
-        FinishReason.TOOL_CALLS,
-        model="deterministic-bola-har-worker",
-    )
+def _plan_cases(
+    cases: list[_Case],
+    owner_observed: list[_Observed],
+    requester_observed: list[_Observed],
+) -> list[dict[str, Any]]:
+    planned: list[dict[str, Any]] = []
+    for index, case in enumerate(cases, 1):
+        request = case.owner.record["request"]
+        planned.append(
+            {
+                "case_id": f"read-{index}",
+                "method": request["method"],
+                "endpoint": _endpoint_template(request, case.owner.candidate),
+                "location": case.owner.candidate["location"],
+                "owner_context_id": case.owner_context,
+                "requester_context_id": case.requester_context,
+                "evidence_mode": case.evidence_mode,
+            }
+        )
+    seen: set[tuple[str, str, str, str]] = set()
+    write_index = 0
+    for context_id, requester_id, observed in (
+        ("OWNER", "REQUESTER", owner_observed),
+        ("REQUESTER", "OWNER", requester_observed),
+    ):
+        for item in observed:
+            request = item.record["request"]
+            method = request["method"]
+            if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+                continue
+            if item.candidate["source"] != "request":
+                continue
+            endpoint = _endpoint_template(request, item.candidate)
+            key = (method, endpoint, item.candidate["location"], context_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            write_index += 1
+            planned.append(
+                {
+                    "case_id": f"write-candidate-{write_index}",
+                    "method": method,
+                    "endpoint": endpoint,
+                    "location": item.candidate["location"],
+                    "owner_context_id": context_id,
+                    "requester_context_id": requester_id,
+                    "evidence_mode": "candidate_only",
+                }
+            )
+    return planned
 
 
 def _request_args(item: _Observed, auth_context_id: str) -> dict[str, Any]:
@@ -382,6 +461,7 @@ def _candidate_info(item: _Observed, auth_context_id: str) -> dict[str, Any]:
         "location": item.candidate["location"],
         "selector": item.candidate["selector"],
         "value": item.candidate["value"],
+        "endpoint_template": _endpoint_template(request, item.candidate),
         "confidence": item.candidate["confidence"],
         "automatic_replay": (
             item.candidate["source"] == "request"
@@ -390,6 +470,33 @@ def _candidate_info(item: _Observed, auth_context_id: str) -> dict[str, Any]:
         ),
         "requires_write_approval": request["method"] not in READ_METHODS,
     }
+
+
+def _endpoint_template(request: dict[str, Any], candidate: dict[str, Any]) -> str:
+    """관찰 요청에서 객체 값 한 곳만 자리표시자로 바꾼 사이트 연결 규칙을 만든다."""
+    url = str(request["url"])
+    parts = urlsplit(url)
+    location = candidate["location"]
+    selector = candidate["selector"]
+    if candidate["source"] != "request":
+        return "응답 단서(요청 Endpoint 연결 필요)"
+    if location == "path":
+        segments = [segment for segment in parts.path.split("/") if segment]
+        index = selector.get("path_index")
+        if isinstance(index, int) and 0 <= index < len(segments):
+            segments[index] = "{object_id}"
+            return urlunsplit(parts._replace(path="/" + "/".join(segments)))
+    if location == "query":
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        matches = [i for i, pair in enumerate(pairs) if pair[0] == selector.get("name")]
+        occurrence = selector.get("occurrence", 0)
+        if isinstance(occurrence, int) and occurrence < len(matches):
+            position = matches[occurrence]
+            pairs[position] = (pairs[position][0], "{object_id}")
+            return urlunsplit(parts._replace(query=urlencode(pairs)))
+    if location == "header":
+        return f"{url} [Header {selector.get('name', '?')}={{object_id}}]"
+    return f"{url} [{location}: 객체 위치 연결 필요]"
 
 
 def _resource_kind(url: str, candidate: dict[str, Any]) -> str:
@@ -425,7 +532,51 @@ def _candidate_markdown(
         "> 실제로 관찰된 후보만 포함합니다. 변경형 요청은 승인과 복구 정보 없이 "
         "자동 실행하지 않습니다.",
         "",
+        "## 자동 생성한 사이트 연결 프로필",
+        "",
+        "정상 요청에서 Method, Endpoint 형태, 객체 ID 위치를 자동 추출한 결과다. "
+        "이 프로필은 재현 요청 연결에 사용되며, 객체가 비공개인지 또는 공유가 허용됐는지는 "
+        "의미하지 않는다.",
+        "",
+        "| Method | Endpoint 템플릿 | ID 위치 | 객체 유형 | 관찰 사용자 | 자동 재현 |",
+        "|---|---|---|---|---|---|",
     ]
+    profiles: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for item in candidates:
+        if item["source"] != "request":
+            continue
+        key = (
+            item["method"],
+            item["endpoint_template"],
+            item["location"],
+            item["resource_kind"],
+        )
+        profile = profiles.setdefault(
+            key,
+            {"contexts": set(), "automatic_replay": False},
+        )
+        profile["contexts"].add(item["auth_context_id"])
+        profile["automatic_replay"] |= item["automatic_replay"]
+    if profiles:
+        for (method, template, location, resource), profile in sorted(profiles.items()):
+            contexts = ", ".join(sorted(profile["contexts"]))
+            automatic = "가능" if profile["automatic_replay"] else "보류"
+            lines.append(
+                f"| `{method}` | `{template}` | `{location}` | `{resource}` | "
+                f"{contexts} | {automatic} |"
+            )
+    else:
+        lines.append("| - | 요청 측 객체 후보를 찾지 못함 | - | - | - | 보류 |")
+    lines.extend(
+        [
+            "",
+            "> Black-box 한계: 소유권·공개·공유·위임 정책은 HTTP 형태만으로 확정할 수 없다. "
+            "두 테스트 사용자와 비공개 객체의 소유 관계를 사람이 확인해야 FAIL을 확정한다.",
+            "",
+            "## 관찰된 객체 후보",
+            "",
+        ]
+    )
     for index, item in enumerate(candidates, 1):
         selector = ", ".join(f"{key}={value}" for key, value in item["selector"].items())
         lines.extend(
@@ -436,6 +587,7 @@ def _candidate_markdown(
                 f"- 객체 유형: `{item['resource_kind']}`",
                 f"- 발견 위치: `{item['source']}`",
                 f"- 요청: `{item['method']} {item['url']}`",
+                f"- Endpoint 템플릿: `{item['endpoint_template']}`",
                 f"- 식별자 위치: `{item['location']}` ({selector or '선택자 없음'})",
                 f"- 관찰 값: `{item['value']}`",
                 f"- 신뢰도: `{item['confidence']}`",

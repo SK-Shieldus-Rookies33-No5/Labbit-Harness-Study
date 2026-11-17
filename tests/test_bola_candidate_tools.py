@@ -331,6 +331,112 @@ def test_generic_query_case_verifier(cross_status, exposed, verdict) -> None:
     assert output.findings[0].verdict == verdict
 
 
+def test_generic_verifier_downgrades_id_echo_without_owner_view_match() -> None:
+    store = TransactionStore()
+    urls = [
+        f"https://bank.example/api/account?account_id={OWNER_ID}",
+        f"https://bank.example/api/account?account_id={REQUESTER_ID}",
+        f"https://bank.example/api/account?account_id={OWNER_ID}",
+    ]
+    store.add(
+        "run",
+        record(
+            "owner",
+            urls[0],
+            auth="OWNER",
+            response_body={"id": OWNER_ID, "secret": "owner-private-data"},
+        ),
+    )
+    store.add(
+        "run",
+        record("own", urls[1], auth="REQUESTER", response_body={"id": REQUESTER_ID}),
+    )
+    store.add(
+        "run",
+        record("cross", urls[2], auth="REQUESTER", response_body={"id": OWNER_ID}),
+    )
+    auth = AuthContextStore()
+    for context_id, token, principal, owned in (
+        ("OWNER", "owner", "a", OWNER_ID),
+        ("REQUESTER", "requester", "b", REQUESTER_ID),
+    ):
+        auth.register(
+            context_id,
+            origin="https://bank.example",
+            headers={"Authorization": f"Bearer {token}"},
+            principal_id=principal,
+            owned_object_ids=frozenset({owned}),
+            delegated_object_ids=frozenset(),
+        )
+    tool = bola_case_tools(store, auth)[0]
+    output = tool.handler(
+        {
+            "operation": "read",
+            "transaction_ids": ["owner", "own", "cross"],
+            "owner_context_id": "OWNER",
+            "requester_context_id": "REQUESTER",
+            "object_pointer": "/id",
+            "location": "query",
+            "name": "account_id",
+        },
+        context("owner", "own", "cross"),
+    )
+    assert output.findings[0].verdict == "REVIEW"
+    assert output.findings[0].reason_code == "OWNER_VIEW_NOT_CORROBORATED"
+
+
+def test_generic_verifier_treats_rate_limit_as_not_data() -> None:
+    store = TransactionStore()
+    urls = [
+        f"https://bank.example/api/account?account_id={OWNER_ID}",
+        f"https://bank.example/api/account?account_id={REQUESTER_ID}",
+        f"https://bank.example/api/account?account_id={OWNER_ID}",
+    ]
+    store.add("run", record("owner", urls[0], auth="OWNER", response_body={"id": OWNER_ID}))
+    store.add(
+        "run",
+        record("own", urls[1], auth="REQUESTER", response_body={"id": REQUESTER_ID}),
+    )
+    store.add(
+        "run",
+        record(
+            "cross",
+            urls[2],
+            auth="REQUESTER",
+            status=429,
+            response_body={"error": "rate limit"},
+        ),
+    )
+    auth = AuthContextStore()
+    for context_id, token, principal, owned in (
+        ("OWNER", "owner", "a", OWNER_ID),
+        ("REQUESTER", "requester", "b", REQUESTER_ID),
+    ):
+        auth.register(
+            context_id,
+            origin="https://bank.example",
+            headers={"Authorization": f"Bearer {token}"},
+            principal_id=principal,
+            owned_object_ids=frozenset({owned}),
+            delegated_object_ids=frozenset(),
+        )
+    tool = bola_case_tools(store, auth)[0]
+    output = tool.handler(
+        {
+            "operation": "read",
+            "transaction_ids": ["owner", "own", "cross"],
+            "owner_context_id": "OWNER",
+            "requester_context_id": "REQUESTER",
+            "object_pointer": "/id",
+            "location": "query",
+            "name": "account_id",
+        },
+        context("owner", "own", "cross"),
+    )
+    assert output.findings[0].verdict == "REVIEW"
+    assert output.findings[0].reason_code == "CHALLENGE_RESPONSE_NOT_DATA"
+
+
 @pytest.mark.parametrize(
     "cross_status, same_body, verdict", [(404, False, "PASS"), (200, True, "FAIL")]
 )

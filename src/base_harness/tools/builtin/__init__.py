@@ -11,6 +11,7 @@ from .blind_sqli import blind_sqli_tools
 from .bola import bola_tools
 from .bola_case import bola_case_tools
 from .bola_discovery import bola_discovery_tools
+from .bola_scan_plan import bola_scan_plan_tool
 from .files import read_file_tool
 from .findings import report_finding_tool
 from .http import http_tools
@@ -22,6 +23,7 @@ __all__ = [
     "bola_tools",
     "bola_case_tools",
     "bola_discovery_tools",
+    "bola_scan_plan_tool",
     "default_tools",
     "http_tools",
     "read_file_tool",
@@ -48,6 +50,7 @@ def default_tools(
         *sqli_tools(store),
         *blind_sqli_tools(store),
         *bola_discovery_tools(store),
+        bola_scan_plan_tool(),
         *bola_tools(store, auth_store),
         *bola_case_tools(store, auth_store),
     ]

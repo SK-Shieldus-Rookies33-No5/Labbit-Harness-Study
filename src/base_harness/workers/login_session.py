@@ -10,7 +10,13 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from .labbit_account_bola import _login_and_inventory
+from .api_login import (
+    APILoginError,
+    basic_auth_login,
+    diagnose_login,
+    openapi_json_login,
+)
+from .e2e_login import E2ELoginError, encrypted_json_login
 
 
 class PasswordLoginError(RuntimeError):
@@ -20,7 +26,7 @@ class PasswordLoginError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class PasswordSession:
     headers: dict[str, str]
-    adapter: str
+    adapter: str = "html_form"
 
 
 class _Forms(HTMLParser):
@@ -61,7 +67,7 @@ def password_login(
     timeout_s: float = 20.0,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, str]:
-    """Labbit E2E 로그인 또는 표준 HTML password form을 자동 처리한다."""
+    """HTML Form 또는 공개 계약 기반 암호화 JSON 로그인을 자동 처리한다."""
     return password_login_session(
         origin=origin,
         login_id=login_id,
@@ -92,18 +98,16 @@ def password_login_session(
         headers={"Accept": "text/html,application/json"},
     ) as client:
         try:
-            probe = client.get(origin + "/security/e2e-keys")
-            document = probe.json()
-        except (httpx.HTTPError, ValueError):
-            document = None
-        if isinstance(document, dict) and isinstance(document.get("keys"), list):
-            try:
-                session = _login_and_inventory(client, origin, login_id, password)
-            except Exception as exc:
-                raise PasswordLoginError(f"E2E 로그인 실패: {exc}") from exc
-            return PasswordSession(
-                {"Authorization": f"Bearer {session.access_token}"}, "labbit_e2e"
+            basic_headers = basic_auth_login(
+                client,
+                origin=origin,
+                login_id=login_id,
+                password=password,
             )
+        except APILoginError as exc:
+            raise PasswordLoginError(str(exc)) from exc
+        if basic_headers:
+            return PasswordSession(basic_headers, "http_basic")
 
         candidates = tuple(
             dict.fromkeys(
@@ -158,10 +162,33 @@ def password_login_session(
                     continue
                 headers = _session_headers(client, login)
                 if login.status_code < 400 and headers:
-                    return PasswordSession(headers, "html_form")
+                    return PasswordSession(headers)
+        try:
+            json_headers = openapi_json_login(
+                client,
+                origin=origin,
+                login_id=login_id,
+                password=password,
+            )
+        except APILoginError as exc:
+            raise PasswordLoginError(str(exc)) from exc
+        if json_headers:
+            return PasswordSession(json_headers, "openapi_json")
+        try:
+            encrypted_headers = encrypted_json_login(
+                client,
+                origin=origin,
+                login_id=login_id,
+                password=password,
+            )
+        except E2ELoginError as exc:
+            raise PasswordLoginError(str(exc)) from exc
+        if encrypted_headers:
+            return PasswordSession(encrypted_headers, "e2e_envelope_json")
+        diagnostic = diagnose_login(client, origin)
         raise PasswordLoginError(
-            "지원되는 로그인 Form 또는 E2E 로그인 API를 찾지 못했습니다. "
-            "MFA·CAPTCHA·특수 JSON 로그인은 사이트별 로그인 어댑터가 필요합니다."
+            "지원되는 HTML Form 또는 공개키 기반 암호화 JSON 로그인을 찾지 못했습니다. "
+            f"{diagnostic}. MFA·CAPTCHA·SSO는 사용자 상호작용 또는 준비된 세션이 필요합니다."
         )
 
 

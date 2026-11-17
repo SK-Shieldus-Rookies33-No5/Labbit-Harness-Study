@@ -1,5 +1,7 @@
 """시작 URL에서 경로·객체를 찾아 파일 BOLA까지 연결하는 검사."""
 
+import json
+
 import httpx
 
 from base_harness.types import Verdict
@@ -60,9 +62,24 @@ def test_crawler_finds_collection_objects_and_file_downloads(tmp_path) -> None:
     }
     candidates = output.candidates_path.read_text(encoding="utf-8")
     assert "객체 유형: `file_attachment`" in candidates
+    assert "자동 생성한 사이트 연결 프로필" in candidates
+    assert "https://target.example/accounts/{object_id}" in candidates
+    assert "https://target.example/files/{object_id}" in candidates
     evidence = output.run.transactions_path.read_text(encoding="utf-8")
     assert "owner-secret" not in evidence
     assert "requester-secret" not in evidence
+    events = output.run.log_path.read_text(encoding="utf-8")
+    assert '"name": "bola_scan_plan"' in events
+    responses = [
+        event["data"]
+        for line in events.splitlines()
+        if (event := json.loads(line))["event"] == "model_response"
+    ]
+    assert [call["name"] for call in responses[0]["tool_calls"]] == ["bola_scan_plan"]
+    assert {call["name"] for call in responses[1]["tool_calls"]} == {"http_request"}
+    assert [call["name"] for call in responses[2]["tool_calls"]] == ["bola_verify_case"]
+    assert {call["name"] for call in responses[3]["tool_calls"]} == {"http_request"}
+    assert {response["model"] for response in responses} == {"deterministic-bola-plan-loop"}
 
 
 def test_crawler_probes_missing_surfaces_and_resolves_colon_templates(tmp_path) -> None:
@@ -112,3 +129,59 @@ def test_crawler_probes_missing_surfaces_and_resolves_colon_templates(tmp_path) 
     evidence = output.run.transactions_path.read_text(encoding="utf-8")
     assert '"url": "https://target.example/cards"' in evidence
     assert '"source": "same-origin-crawl-or-surface-probe"' in evidence
+
+
+def test_crawler_catalogs_openapi_js_and_source_map_without_running_writes(tmp_path) -> None:
+    seen: set[tuple[str, str]] = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.add((request.method, request.url.path))
+        if request.url.path == "/":
+            return httpx.Response(
+                200,
+                text='<script src="/app.js"></script>',
+                headers={"Content-Type": "text/html"},
+            )
+        if request.url.path == "/app.js":
+            return httpx.Response(
+                200,
+                text=(
+                    'axios.patch("/api/orders/${orderId}", body);\n'
+                    'fetch("/api/orders/${orderId}");\n'
+                    'fetch("/api/messages/${messageId}", {method: "DELETE"});\n'
+                    "//# sourceMappingURL=app.js.map"
+                ),
+                headers={"Content-Type": "application/javascript"},
+            )
+        if request.url.path == "/app.js.map":
+            return httpx.Response(
+                200,
+                json={"sourcesContent": ['axios.delete("/api/files/${fileId}")']},
+            )
+        if request.url.path == "/openapi.json":
+            return httpx.Response(
+                200,
+                json={
+                    "paths": {
+                        "/api/accounts/{account_id}": {"get": {}, "patch": {}},
+                    }
+                },
+            )
+        return httpx.Response(404, json={"code": "NOT_FOUND"})
+
+    output = run_bola_crawl_worker(
+        origin="https://target.example",
+        owner_auth_headers={"Authorization": "owner"},
+        requester_auth_headers={"Authorization": "requester"},
+        out_dir=tmp_path / "catalog-runs",
+        max_pages=40,
+        transport=httpx.MockTransport(handler),
+        allowed_url_paths=("/**",),
+    )
+    candidates = output.candidates_path.read_text(encoding="utf-8")
+    assert "자동 발견 Endpoint 카탈로그" in candidates
+    assert "`PATCH` | `https://target.example/api/accounts/{account_id}`" in candidates
+    assert "`PATCH` | `https://target.example/api/orders/{id}`" in candidates
+    assert "`DELETE` | `https://target.example/api/files/{id}`" in candidates
+    assert "`DELETE` | `https://target.example/api/messages/{id}`" in candidates
+    assert not any(method in {"PATCH", "DELETE"} for method, _ in seen)

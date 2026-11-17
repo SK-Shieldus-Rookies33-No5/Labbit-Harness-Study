@@ -14,6 +14,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--origin", required=True, help="경로 없는 점검 대상 Origin")
     result.add_argument("--owner-har", type=Path, required=True, help="사용자 A HAR")
     result.add_argument("--requester-har", type=Path, required=True, help="사용자 B HAR")
+    result.add_argument(
+        "--bystander-har",
+        type=Path,
+        help="선택: 공개·공유 자원 판별용 독립된 제3 사용자 HAR",
+    )
     result.add_argument("--out", type=Path, default=Path("runs/bola-har-assessment"))
     result.add_argument("--max-cases", type=int, default=50)
     result.add_argument(
@@ -43,6 +48,7 @@ def main() -> int:
             origin=args.origin,
             owner_har=args.owner_har,
             requester_har=args.requester_har,
+            bystander_har=args.bystander_har,
             out_dir=args.out,
             max_cases=args.max_cases,
         )

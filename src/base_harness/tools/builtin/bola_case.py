@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict
+from difflib import SequenceMatcher
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -13,16 +14,40 @@ from base_harness.tools.transactions import PointerError, TransactionStore, reso
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
 DENIED = {401, 403, 404}
+CHALLENGE_STATUS = {429, 503}
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
 PROFILE = "observed request mutation / two trusted principals / path-query-json-header-graphql-file"
+VOLATILE_JSON_KEYS = {
+    "timestamp",
+    "time",
+    "updated_at",
+    "created_at",
+    "request_id",
+    "trace_id",
+    "nonce",
+    "csrf",
+    "token",
+}
+CHALLENGE_MARKERS = (
+    "captcha",
+    "rate limit",
+    "too many requests",
+    "cloudflare",
+    "security challenge",
+    "verify you are human",
+)
+OWNER_VIEW_SIMILARITY = 0.95
 
 
 def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> list[ToolSpec]:
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         ids = args["transaction_ids"]
-        if args["operation"] == "read" and len(ids) != 3:
-            return ToolOutput("read verification requires exactly 3 transactions", is_error=True)
+        if args["operation"] == "read" and len(ids) not in {3, 4}:
+            return ToolOutput(
+                "read verification requires 3 transactions, or 4 with a bystander control",
+                is_error=True,
+            )
         if args["operation"] == "write" and len(ids) not in {4, 6}:
             return ToolOutput(
                 "write verification requires 4 transactions, or 6 including restore and re-read",
@@ -63,6 +88,7 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
                     },
                     "owner_context_id": {"type": "string", "minLength": 1},
                     "requester_context_id": {"type": "string", "minLength": 1},
+                    "bystander_context_id": {"type": "string", "minLength": 1},
                     "object_pointer": {"type": "string", "minLength": 1},
                     "evidence_mode": {
                         "type": "string",
@@ -141,6 +167,20 @@ def evaluate_case(
         return review("CONFLICTING_CONTEXT", "요청자 기준 요청의 인증 문맥 불일치")
     if cross["request"].get("auth_context_id") != requester_context:
         return review("CONFLICTING_CONTEXT", "교차 요청이 비소유자 인증 문맥을 사용하지 않음")
+    bystander = records[3] if args["operation"] == "read" and len(records) == 4 else None
+    if bystander is not None:
+        bystander_context = args.get("bystander_context_id", "")
+        if not bystander_context:
+            return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥 ID가 누락됨")
+        try:
+            distinct = (
+                auth_store.distinct(owner_context, bystander_context)
+                and auth_store.distinct(requester_context, bystander_context)
+            )
+        except AuthContextError as exc:
+            return review("CONFLICTING_CONTEXT", str(exc))
+        if not distinct or bystander["request"].get("auth_context_id") != bystander_context:
+            return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥이 독립적이지 않음")
     evidence_mode = args.get("evidence_mode", "json_object")
     if evidence_mode == "json_object" and not args.get("object_pointer"):
         return review("OBJECT_ID_UNOBSERVED", "JSON 점검에는 object_pointer가 필요함")
@@ -149,6 +189,16 @@ def evaluate_case(
     problem = _unobservable(records, require_no_store=evidence_mode == "json_object")
     if problem:
         return review("NOT_OBSERVABLE", problem)
+    challenge = next(
+        (reason for record in records if (reason := _challenge_reason(record))),
+        "",
+    )
+    if challenge:
+        return review(
+            "CHALLENGE_RESPONSE_NOT_DATA",
+            f"WAF·Rate-limit·인증 Challenge 응답으로 판정할 수 없음: {challenge}",
+            "Challenge가 없는 정상 요청·응답",
+        )
     try:
         if evidence_mode == "json_object":
             owner_object = resolve_pointer(_json_body(owner), args["object_pointer"])
@@ -202,6 +252,22 @@ def evaluate_case(
                 else _same_body(owner, cross)
             )
             if exposed == owner_object or exposed is True:
+                if evidence_mode == "json_object" and not _owner_view_corroborated(owner, cross):
+                    return review(
+                        "OWNER_VIEW_NOT_CORROBORATED",
+                        "교차 응답의 객체 ID는 일치하지만 소유자 원본 응답과 "
+                        "내용이 충분히 일치하지 않음",
+                        "소유자 원본 객체와 교차 응답의 동일 객체 내용",
+                    )
+                if bystander is not None and _bystander_can_read(
+                    owner, bystander, args, evidence_mode, owner_object
+                ):
+                    return review(
+                        "PUBLIC_OR_SHARED_RESOURCE",
+                        "독립된 제3 사용자도 같은 객체를 읽어 공개·공유 자원 "
+                        "가능성을 배제할 수 없음",
+                        "업무 정책상 소유자 전용 객체라는 근거",
+                    )
                 return result(
                     Verdict.FAIL,
                     (
@@ -341,6 +407,67 @@ def _same_body(owner: dict, cross: dict) -> bool:
     return bool(owner_body.get("bytes", len(owner_body.get("text", "")))) and (
         owner_digest == cross_digest and owner_body.get("bytes") == cross_body.get("bytes")
     )
+
+
+def _owner_view_corroborated(owner: dict, cross: dict) -> bool:
+    """교차 응답이 단순 ID 반사가 아니라 소유자의 실제 객체 보기와 같은지 확인한다."""
+    try:
+        left = _normalized_json(_json_body(owner))
+        right = _normalized_json(_json_body(cross))
+    except ValueError:
+        return False
+    left_text = json.dumps(left, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    right_text = json.dumps(right, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if not left_text or not right_text:
+        return False
+    similarity = SequenceMatcher(None, left_text, right_text, autojunk=False).ratio()
+    return similarity >= OWNER_VIEW_SIMILARITY
+
+
+def _normalized_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _normalized_json(child)
+            for key, child in sorted(value.items())
+            if key.lower() not in VOLATILE_JSON_KEYS
+        }
+    if isinstance(value, list):
+        return [_normalized_json(child) for child in value]
+    return value
+
+
+def _bystander_can_read(
+    owner: dict,
+    bystander: dict,
+    args: dict[str, Any],
+    evidence_mode: str,
+    owner_object: Any,
+) -> bool:
+    response = bystander.get("response") or {}
+    if not 200 <= response.get("status", 0) < 300:
+        return False
+    if evidence_mode == "body_digest":
+        return _same_body(owner, bystander)
+    return (
+        _body_object(bystander, args["object_pointer"]) == owner_object
+        and _owner_view_corroborated(owner, bystander)
+    )
+
+
+def _challenge_reason(record: dict) -> str:
+    response = record.get("response") or {}
+    status = response.get("status", 0)
+    headers = {
+        item.get("name", "").lower(): item.get("value", "").lower()
+        for item in response.get("headers", [])
+    }
+    text = str(response.get("body", {}).get("text", "")).lower()[:20_000]
+    if status in CHALLENGE_STATUS:
+        return f"HTTP {status}"
+    if "retry-after" in headers:
+        return "Retry-After Header"
+    marker = next((item for item in CHALLENGE_MARKERS if item in text), "")
+    return marker
 
 
 def _unobservable(records: list[dict], *, require_no_store: bool = True) -> str:

@@ -84,11 +84,64 @@ def test_har_worker_replays_json_and_file_downloads_without_exporting_secrets(
     }
     assert output.candidates_path.exists()
     assert output.candidates_path.suffix == ".md"
+    candidate_text = output.candidates_path.read_text(encoding="utf-8")
+    assert "자동 생성한 사이트 연결 프로필" in candidate_text
+    assert "https://bank.example/accounts/{object_id}" in candidate_text
     assert "json" not in output.run.reports
     exported = output.run.transactions_path.read_text(encoding="utf-8")
     assert "owner-secret" not in exported
     assert "requester-secret" not in exported
     assert '"sha256"' in exported
+
+
+def test_har_worker_uses_bystander_to_downgrade_public_resources(tmp_path) -> None:
+    owner_har = tmp_path / "owner.har"
+    requester_har = tmp_path / "requester.har"
+    bystander_har = tmp_path / "bystander.har"
+    owner_har.write_text(
+        json.dumps(har("owner-secret", "account-a", "file-a.pdf", {"id": "account-a"}, b"A")),
+        encoding="utf-8",
+    )
+    requester_har.write_text(
+        json.dumps(
+            har("requester-secret", "account-b", "file-b.pdf", {"id": "account-b"}, b"B")
+        ),
+        encoding="utf-8",
+    )
+    bystander_har.write_text(
+        json.dumps(
+            har("bystander-secret", "account-c", "file-c.pdf", {"id": "account-c"}, b"C")
+        ),
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        object_id = request.url.path.rsplit("/", 1)[-1]
+        if request.url.path.startswith("/accounts/"):
+            return httpx.Response(
+                200,
+                json={"id": object_id},
+                headers={"Cache-Control": "no-store"},
+            )
+        return httpx.Response(
+            200,
+            content=object_id.encode(),
+            headers={"Content-Type": "application/pdf", "Cache-Control": "private"},
+        )
+
+    output = run_bola_har_worker(
+        origin="https://bank.example",
+        owner_har=owner_har,
+        requester_har=requester_har,
+        bystander_har=bystander_har,
+        out_dir=tmp_path / "runs-public",
+        transport=httpx.MockTransport(handler),
+    )
+    assert not any(item.verdict is Verdict.FAIL for item in output.run.result.findings)
+    assert any(
+        item.reason_code == "PUBLIC_OR_SHARED_RESOURCE"
+        for item in output.run.result.findings
+    )
 
 
 def har(token: str, account_id: str, filename: str, account: dict, file_body: bytes) -> dict:

@@ -1,5 +1,6 @@
 """기본 도구를 네트워크 없이 검증한다."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin import default_tools, read_file_tool, report_finding_tool
+from base_harness.tools.builtin.bola_scan_plan import bola_scan_plan_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, Verdict
 
@@ -32,10 +34,59 @@ def test_default_tools_register() -> None:
         "discover_endpoints",
         "bola_find_candidates",
         "bola_replay_plan",
+        "bola_scan_plan",
         "bola_plan",
         "bola_verify",
         "bola_verify_case",
     ]
+
+
+def test_temporary_bola_scan_plan_is_immutable_and_classifies_methods() -> None:
+    tool = bola_scan_plan_tool()
+    arguments = {
+        "origin": "https://target.example",
+        "with_bystander": True,
+        "cases": [
+            {
+                "case_id": "read-1",
+                "method": "GET",
+                "endpoint": "https://target.example/accounts/{object_id}",
+                "location": "path",
+                "owner_context_id": "OWNER",
+                "requester_context_id": "REQUESTER",
+                "evidence_mode": "json_object",
+            },
+            {
+                "case_id": "write-1",
+                "method": "PATCH",
+                "endpoint": "https://target.example/accounts/{object_id}",
+                "location": "path",
+                "owner_context_id": "OWNER",
+                "requester_context_id": "REQUESTER",
+                "evidence_mode": "candidate_only",
+            },
+            {
+                "case_id": "delete-1",
+                "method": "DELETE",
+                "endpoint": "https://target.example/accounts/{object_id}",
+                "location": "path",
+                "owner_context_id": "OWNER",
+                "requester_context_id": "REQUESTER",
+                "evidence_mode": "candidate_only",
+            },
+        ],
+    }
+    output = tool.handler(arguments, ToolContext("run", "plan"))
+    assert not output.is_error
+    document = json.loads(output.content)
+    assert len(document["automatic_read_cases"]) == 1
+    assert len(document["approval_required_write_cases"]) == 1
+    assert len(document["prohibited_delete_cases"]) == 1
+
+    changed = {**arguments, "with_bystander": False}
+    rejected = tool.handler(changed, ToolContext("run", "plan-again"))
+    assert rejected.is_error
+    assert "immutable" in rejected.content
 
 
 def test_blind_sqli_plan_url_is_checked_by_policy_guard() -> None:

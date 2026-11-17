@@ -15,6 +15,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--origin", required=True, help="예: https://target.example")
     result.add_argument("--seed-url", action="append", default=[], help="추가 시작 URL")
     result.add_argument("--auth-mode", choices=("bearer", "cookie"), default="bearer")
+    result.add_argument("--with-bystander", action="store_true")
     result.add_argument("--max-pages", type=int, default=100)
     result.add_argument("--max-cases", type=int, default=50)
     result.add_argument("--out", type=Path, default=Path("runs/bola-discovery"))
@@ -41,11 +42,13 @@ def main() -> int:
         )
     owner = _auth(args.auth_mode, "사용자 A")
     requester = _auth(args.auth_mode, "사용자 B")
+    bystander = _auth(args.auth_mode, "독립된 제3 사용자") if args.with_bystander else {}
     try:
         output = run_bola_crawl_worker(
             origin=args.origin,
             owner_auth_headers=owner,
             requester_auth_headers=requester,
+            bystander_auth_headers=bystander or None,
             seed_urls=tuple(args.seed_url),
             out_dir=args.out,
             max_pages=args.max_pages,
@@ -57,6 +60,7 @@ def main() -> int:
     finally:
         owner.clear()
         requester.clear()
+        bystander.clear()
     counts = Counter(item.verdict.value for item in output.run.result.findings)
     print(f"완료: FAIL {counts['FAIL']} / REVIEW {counts['REVIEW']} / PASS {counts['PASS']}")
     print(f"후보 목록: {output.candidates_path}")
