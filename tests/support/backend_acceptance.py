@@ -1,4 +1,8 @@
-"""End-to-end backend acceptance example (offline fixture + opt-in --live smoke).
+"""End-to-end backend acceptance support (offline fixture + opt-in --live smoke).
+
+Maintainer tool, not a user example: uv run python tests/support/backend_acceptance.py
+--out-dir DIR [--live --provider-file providers/<name>.json].
+Exercised by tests/test_backend_e2e.py.
 
 Runs a complete bounded flow:
   Local loopback HTTP target -> Harness(use_http_proxy=True) -> HttpForwardProxy
@@ -1390,7 +1394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "set, --live reports the provider unavailable (no implicit discovery)."
         ),
     )
-    parser.add_argument("--out-dir", type=Path, default=Path("/tmp/harness-backend-demo"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/backend-acceptance"))
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.live:

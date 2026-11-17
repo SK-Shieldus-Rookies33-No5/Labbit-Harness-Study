@@ -43,8 +43,8 @@ def _isolate_model_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _load_backend_module() -> Any:
     root = Path(__file__).resolve().parent.parent
-    module_path = root / "examples" / "run_backend.py"
-    spec = importlib.util.spec_from_file_location("run_backend_example", module_path)
+    module_path = root / "tests" / "support" / "backend_acceptance.py"
+    spec = importlib.util.spec_from_file_location("backend_acceptance_support", module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -57,7 +57,7 @@ def test_offline_backend_cli_and_full_e2e_pipeline(tmp_path: Path) -> None:
     out_dir = tmp_path / "offline-cli"
 
     completed = subprocess.run(
-        [sys.executable, "examples/run_backend.py", "--out-dir", str(out_dir)],
+        [sys.executable, "tests/support/backend_acceptance.py", "--out-dir", str(out_dir)],
         cwd=root,
         capture_output=True,
         text=True,
