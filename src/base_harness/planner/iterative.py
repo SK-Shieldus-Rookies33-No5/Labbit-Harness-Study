@@ -10,6 +10,7 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
+from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
@@ -260,6 +261,8 @@ def run_finalize_call(
     """One tool-free model call; reject tool calls, non-STOP finish, or blank/oversized text."""
     try:
         response = model.complete(messages, [])
+    except DeadlineExceeded:
+        raise  # a time budget is not a planner failure: the engine classifies it
     except ModelError as exc:
         raise error_cls(f"final synthesis model failed: {exc}") from exc
     if response.finish_reason is not FinishReason.STOP:
@@ -290,6 +293,8 @@ def run_planner_conversation(
     if not planner_tools:
         try:
             response = model.complete(messages, [])
+        except DeadlineExceeded:
+            raise
         except ModelError as exc:
             raise error_cls(f"planning model failed: {exc}") from exc
         if response.finish_reason is not FinishReason.STOP:
@@ -314,8 +319,13 @@ def run_planner_conversation(
     tool_calls_used = 0
 
     for step in range(1, max_steps + 1):
+        deadline = current_deadline()
+        if deadline is not None and deadline.expired():
+            raise DeadlineExceeded(f"{deadline.label} deadline exceeded before planner step {step}")
         try:
             response = model.complete(messages, tool_schemas)
+        except DeadlineExceeded:
+            raise
         except ModelError as exc:
             raise error_cls(f"planning model failed: {exc}") from exc
         if response.finish_reason is FinishReason.LENGTH:

@@ -1,0 +1,252 @@
+"""experiment-1 계약·러너 검증. 네트워크·실제 모델·.env 없이 동작한다."""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import base_harness.experiment as exp
+from base_harness.errors import ConfigError
+from base_harness.experiment import ExperimentError, load_experiment, run_experiment
+from base_harness.types import FinishReason, Message, ModelResponse, ObjectiveOutcome
+
+ROOT = Path(__file__).resolve().parent.parent
+BASE = {
+    "schema_version": "experiment-1",
+    "name": "t1",
+    "objective": "Audit {base_url}/",
+    "target": {"base_url": "http://127.0.0.1:9/", "allowed_hosts": ["127.0.0.1:9"]},
+    "budgets": {"max_rounds": 3, "max_intents_per_round": 1, "max_concurrency": 1},
+    "provider_file": "prov/p.json",
+    "output": {"dir": "out"},
+}
+
+
+def write(tmp_path: Path, data, name="exp.json") -> Path:
+    path = tmp_path / name
+    path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+    return path
+
+
+def mutated(**changes):
+    data = copy.deepcopy(BASE)
+    for key, value in changes.items():
+        data[key] = value
+    return data
+
+
+class Scripted:
+    """플래너: 1라운드 intent 1개 → 2라운드 complete. 워커: 도구 없이 텍스트(네트워크 없음)."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:9") -> None:
+        self.base = base_url
+
+    def complete(self, messages, tools):
+        try:
+            state = json.loads(messages[-1].content)
+        except ValueError:
+            state = None
+        if isinstance(state, dict) and "round_index" in state:
+            if state["round_index"] == 1:
+                decision = {
+                    "action": "continue",
+                    "summary": "probe",
+                    "intents": [
+                        {
+                            "id": "probe",
+                            "intent": "probe",
+                            "target": f"{self.base}/",
+                            "task": "look",
+                            "instructions": "answer without tools",
+                            "tools": ["http_request"],
+                            "max_steps": 2,
+                            "max_tool_calls": 1,
+                        }
+                    ],
+                }
+            else:
+                decision = {"action": "complete", "summary": "done", "intents": []}
+            return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
+        return ModelResponse(Message("assistant", "nothing to do"), FinishReason.STOP)
+
+
+def test_valid_load_and_path_resolution_from_other_cwd(tmp_path, monkeypatch):
+    sub = tmp_path / "cfgs"
+    sub.mkdir()
+    path = write(sub, BASE)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    cfg = load_experiment(path)
+    assert cfg.name == "t1"
+    assert cfg.provider_file == (sub / "prov/p.json").resolve()
+    assert cfg.output_dir == (sub / "out").resolve()
+    assert cfg.constraints.max_rounds == 3 and cfg.loop.max_steps == 12  # 기본값
+    assert cfg.to_dict()["budgets"]["max_rounds"] == 3
+
+
+def test_baseline_file_is_valid_and_uses_fixture():
+    cfg = load_experiment(ROOT / "experiments" / "local-baseline.json")
+    assert cfg.target.base_url == "http://127.0.0.1:8080/"
+    assert cfg.provider_file == (ROOT / "providers" / "basalt.json").resolve()
+    assert cfg.output_dir == (ROOT / "runs/experiments/local-baseline").resolve()
+
+
+@pytest.mark.parametrize(
+    ("data", "needle"),
+    [
+        (mutated(extra=1), "unknown field"),
+        (mutated(budgets={"max_rounds": 2, "bogus": 1}), "$.budgets"),
+        (mutated(loop={"max_steps": 2, "x": 1}), "$.loop"),
+        (
+            mutated(
+                target={
+                    "base_url": "http://x.invalid/",
+                    "allowed_hosts": ["x.invalid"],
+                    "kind": "url",
+                }
+            ),
+            "unknown field",
+        ),
+        (mutated(budgets={"max_rounds": "3"}), "$.budgets.max_rounds"),
+        (mutated(budgets={"max_rounds": True}), "must be an integer"),
+        (mutated(budgets={"max_rounds": 0}), "out of range"),
+        (mutated(budgets={"max_concurrency": 99}), "out of range"),
+        (mutated(budgets={"stop_on_worker_failure": 1}), "true or false"),
+        (mutated(timeouts={"tool_s": -1}), "$.timeouts.tool_s"),
+        (mutated(timeouts={"run_wait_s": True}), "finite number"),
+        (mutated(mode="live"), "unknown field"),
+        (mutated(schema_version="experiment-2"), "$.schema_version"),
+        (mutated(name="bad name"), "$.name"),
+        (mutated(objective="  "), "blank"),
+        (
+            mutated(
+                target={
+                    "base_url": "http://x.invalid",
+                    "allowed_hosts": ["y"],
+                }
+            ),
+            "allowed_hosts",
+        ),
+        (
+            mutated(
+                target={
+                    "base_url": "http://x.invalid",
+                }
+            ),
+            "missing required",
+        ),
+    ],
+)
+def test_invalid_configs_are_rejected_with_path(tmp_path, data, needle):
+    path = write(tmp_path, data)
+    with pytest.raises(ExperimentError) as err:
+        load_experiment(path)
+    assert needle in str(err.value) and str(path.resolve()) in str(err.value)
+
+
+def test_missing_required_invalid_json_duplicate_and_missing_file(tmp_path):
+    data = mutated()
+    del data["objective"]
+    with pytest.raises(ExperimentError, match="missing required"):
+        load_experiment(write(tmp_path, data))
+    with pytest.raises(ExperimentError, match="invalid JSON"):
+        load_experiment(write(tmp_path, "{not json"))
+    with pytest.raises(ExperimentError, match="duplicate key"):
+        load_experiment(write(tmp_path, '{"name": "a", "name": "b"}'))
+    with pytest.raises(ExperimentError, match="not found"):
+        load_experiment(tmp_path / "nope.json")
+
+
+def test_provider_failure_happens_before_any_run_artifact(tmp_path, monkeypatch):
+    def no_provider(cls, *a, **k):
+        raise ConfigError("no model provider file selected")
+
+    monkeypatch.setattr(exp.HarnessConfig, "from_env", classmethod(no_provider))
+    monkeypatch.setattr(exp, "Harness", lambda *a, **k: pytest.fail("Harness built too early"))
+    cfg = load_experiment(write(tmp_path, BASE))
+    with pytest.raises(ConfigError, match="no model provider file selected"):
+        run_experiment(cfg)
+    assert not (tmp_path / "out").exists()
+
+
+def test_provider_precedence_cli_over_config_over_env(tmp_path, monkeypatch):
+    cfg = load_experiment(write(tmp_path, BASE))
+    seen: list[object] = []
+
+    def fake_from_env(cls, *a, provider_file=None, **k):
+        seen.append(provider_file)
+        raise ConfigError("stop")
+
+    monkeypatch.setattr(exp.HarnessConfig, "from_env", classmethod(fake_from_env))
+    for kwargs in ({"provider_file": tmp_path / "cli.json"}, {}):
+        with pytest.raises(ConfigError):
+            run_experiment(cfg, **kwargs)
+    assert seen[0] == (tmp_path / "cli.json").resolve()
+    assert seen[1] == (tmp_path / "prov/p.json").resolve()
+    no_provider = mutated()
+    del no_provider["provider_file"]
+    cfg_env = load_experiment(write(tmp_path, no_provider, "env.json"))
+    with pytest.raises(ConfigError):
+        run_experiment(cfg_env)
+    assert seen[2] is None  # 환경 LLM_PROVIDER_FILE 로 넘긴다(from_env 가 해석)
+
+
+def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "super-secret-key-value")
+    cfg = load_experiment(write(tmp_path, BASE))
+    result = run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "override")
+    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED and result.exit_code == 0
+    assert result.run_dir == (tmp_path / "override" / result.run_id).resolve()
+    text = result.effective_config_path.read_text(encoding="utf-8")
+    assert "super-secret-key-value" not in text and "api_key" not in text
+    data = json.loads(text)
+    assert data["run_id"] == result.run_id and data["output"]["dir"].endswith("override")
+    assert data["provider_selection"]["source"] == "config"
+    assert not (tmp_path / "out").exists()  # out_dir 인자가 output.dir 을 덮어쓴다
+
+
+def test_incomplete_outcome_maps_to_exit_code(tmp_path):
+    cfg = load_experiment(
+        write(tmp_path, mutated(budgets={"max_rounds": 1, "max_intents_per_round": 1}))
+    )
+    result = run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "o")
+    assert result.objective_outcome is not ObjectiveOutcome.ACHIEVED
+    assert result.exit_code != 0
+
+
+def test_check_cli_needs_no_env_and_no_network(tmp_path):
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "base_harness.experiment",
+            "check",
+            str(ROOT / "experiments/local-baseline.json"),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**env, "PYTHONPATH": str(ROOT / "src")},
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["provider_selection"]["source"] == "config"
+    assert data["target"]["base_url"] == "http://127.0.0.1:8080/"
+    bad = subprocess.run(
+        [sys.executable, "-m", "base_harness.experiment", "check", str(tmp_path / "missing.json")],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**env, "PYTHONPATH": str(ROOT / "src")},
+        timeout=60,
+    )
+    assert bad.returncode == exp.CONFIG_ERROR_EXIT
+    assert "Traceback" not in bad.stderr and "not found" in bad.stderr

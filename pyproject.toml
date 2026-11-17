@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 base-harness = "base_harness.cli:main"
+base-harness-experiment = "base_harness.experiment:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

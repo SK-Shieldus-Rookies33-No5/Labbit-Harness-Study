@@ -148,7 +148,7 @@ def _finding_flow_model():
                     {
                         "check": "headers",
                         "verdict": "FAIL",
-                        "title": "=HYPERLINK(\"http://evil\",\"pwn\")",
+                        "title": '=HYPERLINK("http://evil","pwn")',
                         "target": "http://127.0.0.1:18081/items?api_key=leak-query-key",
                         "rationale": "Authorization: Bearer super-secret-jwt leaked",
                         "evidence": [
@@ -365,79 +365,79 @@ def test_sse_streaming_cursor_resume_terminal_finish_timeout_and_disconnect_clea
             LocalRunServer(manager, cfg) as server,
             httpx.Client(base_url=server.url, trust_env=False, timeout=5.0) as client,
         ):
-                resp = client.post(
-                    "/runs",
-                    json={"run_id": "sse_run", "objective": "SSE test", "background": True},
-                )
-                assert resp.status_code == 201
-                assert gate_started.wait(timeout=3.0)
+            resp = client.post(
+                "/runs",
+                json={"run_id": "sse_run", "objective": "SSE test", "background": True},
+            )
+            assert resp.status_code == 201
+            assert gate_started.wait(timeout=3.0)
 
-                # Test raw socket mid-stream disconnect cleanup & concurrent stream limit (429).
-                conn = http.client.HTTPConnection(server.host, server.port, timeout=3.0)
-                conn.request("GET", "/runs/sse_run/events/stream?after_seq=0")
-                raw_resp = conn.getresponse()
-                assert raw_resp.status == 200
-                assert "text/event-stream" in raw_resp.getheader("Content-Type", "")
-                first_chunk = raw_resp.read1(512).decode("utf-8", errors="replace")
-                assert "event:" in first_chunk
+            # Test raw socket mid-stream disconnect cleanup & concurrent stream limit (429).
+            conn = http.client.HTTPConnection(server.host, server.port, timeout=3.0)
+            conn.request("GET", "/runs/sse_run/events/stream?after_seq=0")
+            raw_resp = conn.getresponse()
+            assert raw_resp.status == 200
+            assert "text/event-stream" in raw_resp.getheader("Content-Type", "")
+            first_chunk = raw_resp.read1(512).decode("utf-8", errors="replace")
+            assert "event:" in first_chunk
 
-                # While stream 1 is active, max_concurrent_streams=1 rejects stream 2 with 429.
-                busy_resp = client.get("/runs/sse_run/events/stream")
-                assert busy_resp.status_code == 429
-                assert busy_resp.json()["error"]["code"] == "too_many_streams"
+            # While stream 1 is active, max_concurrent_streams=1 rejects stream 2 with 429.
+            busy_resp = client.get("/runs/sse_run/events/stream")
+            assert busy_resp.status_code == 429
+            assert busy_resp.json()["error"]["code"] == "too_many_streams"
 
-                # Close client response & socket mid-stream and verify slot is released cleanly.
-                raw_resp.close()
-                conn.close()
-                time.sleep(0.15)
+            # Close client response & socket mid-stream and verify slot is released cleanly.
+            raw_resp.close()
+            conn.close()
+            time.sleep(0.15)
 
-                # Release the slow worker and resume from seq=1 via Last-Event-ID.
+            # Release the slow worker and resume from seq=1 via Last-Event-ID.
+            gate_release.set()
+            resumed = client.get(
+                "/runs/sse_run/events/stream",
+                headers={"Last-Event-ID": "1"},
+            )
+            assert resumed.status_code == 200
+            frames = _parse_sse_frames(resumed.text)
+            event_seqs = [
+                int(f["id"])
+                for f in frames
+                if f.get("event") not in {"stream_end", "stream_timeout"}
+            ]
+            assert event_seqs
+            assert min(event_seqs) > 1
+            assert frames[-1]["event"] == "stream_end"
+            end_data = json.loads(frames[-1]["data"])
+            assert end_data["status"] == "completed"
+            assert end_data["reason"] == "terminal"
+
+            # Test max_stream_duration_s timeout when a run does not finish in time.
+            short_cfg = ServerConfig(
+                max_concurrent_streams=2,
+                max_stream_duration_s=0.12,
+                stream_poll_interval_s=0.02,
+            )
+            gate_started.clear()
+            gate_release.clear()
+            with LocalRunServer(manager, short_cfg) as timeout_srv:
+                with httpx.Client(
+                    base_url=timeout_srv.url, trust_env=False, timeout=3.0
+                ) as tclient:
+                    r2 = tclient.post(
+                        "/runs",
+                        json={"run_id": "sse_timeout_run", "objective": "Timeout test"},
+                    )
+                    assert r2.status_code == 201
+                    assert gate_started.wait(timeout=3.0)
+                    tout = tclient.get("/runs/sse_timeout_run/events?stream=true")
+                    assert tout.status_code == 200
+                    t_frames = _parse_sse_frames(tout.text)
+                    assert t_frames[-1]["event"] == "stream_timeout"
+                    assert json.loads(t_frames[-1]["data"])["reason"] == (
+                        "max_stream_duration_reached"
+                    )
                 gate_release.set()
-                resumed = client.get(
-                    "/runs/sse_run/events/stream",
-                    headers={"Last-Event-ID": "1"},
-                )
-                assert resumed.status_code == 200
-                frames = _parse_sse_frames(resumed.text)
-                event_seqs = [
-                    int(f["id"])
-                    for f in frames
-                    if f.get("event") not in {"stream_end", "stream_timeout"}
-                ]
-                assert event_seqs
-                assert min(event_seqs) > 1
-                assert frames[-1]["event"] == "stream_end"
-                end_data = json.loads(frames[-1]["data"])
-                assert end_data["status"] == "completed"
-                assert end_data["reason"] == "terminal"
-
-                # Test max_stream_duration_s timeout when a run does not finish in time.
-                short_cfg = ServerConfig(
-                    max_concurrent_streams=2,
-                    max_stream_duration_s=0.12,
-                    stream_poll_interval_s=0.02,
-                )
-                gate_started.clear()
-                gate_release.clear()
-                with LocalRunServer(manager, short_cfg) as timeout_srv:
-                    with httpx.Client(
-                        base_url=timeout_srv.url, trust_env=False, timeout=3.0
-                    ) as tclient:
-                        r2 = tclient.post(
-                            "/runs",
-                            json={"run_id": "sse_timeout_run", "objective": "Timeout test"},
-                        )
-                        assert r2.status_code == 201
-                        assert gate_started.wait(timeout=3.0)
-                        tout = tclient.get("/runs/sse_timeout_run/events?stream=true")
-                        assert tout.status_code == 200
-                        t_frames = _parse_sse_frames(tout.text)
-                        assert t_frames[-1]["event"] == "stream_timeout"
-                        assert json.loads(t_frames[-1]["data"])["reason"] == (
-                            "max_stream_duration_reached"
-                        )
-                    gate_release.set()
-                    manager.wait("sse_timeout_run", timeout_s=5.0)
+                manager.wait("sse_timeout_run", timeout_s=5.0)
     finally:
         gate_release.set()
         manager.shutdown()
@@ -480,47 +480,47 @@ def test_cancel_via_http_and_concurrent_run_isolation(tmp_path: Path):
             LocalRunServer(manager) as server,
             httpx.Client(base_url=server.url, trust_env=False, timeout=10.0) as client,
         ):
-                assert (
-                    client.post(
-                        "/runs",
-                        json={
-                            "run_id": "iso_cancel",
-                            "objective": "Cancel test",
-                            "constraints": {"max_concurrency": 1},
-                        },
-                    ).status_code
-                    == 201
-                )
-                assert first_started.wait(timeout=3.0)
+            assert (
+                client.post(
+                    "/runs",
+                    json={
+                        "run_id": "iso_cancel",
+                        "objective": "Cancel test",
+                        "constraints": {"max_concurrency": 1},
+                    },
+                ).status_code
+                == 201
+            )
+            assert first_started.wait(timeout=3.0)
 
-                # While iso_cancel is waiting, start an independent second run.
-                assert (
-                    client.post(
-                        "/runs",
-                        json={"run_id": "iso_other", "objective": "Second isolated run"},
-                    ).status_code
-                    == 201
-                )
+            # While iso_cancel is waiting, start an independent second run.
+            assert (
+                client.post(
+                    "/runs",
+                    json={"run_id": "iso_other", "objective": "Second isolated run"},
+                ).status_code
+                == 201
+            )
 
-                # Unfinished result returns 409 Conflict.
-                assert client.get("/runs/iso_cancel/result").status_code == 409
+            # Unfinished result returns 409 Conflict.
+            assert client.get("/runs/iso_cancel/result").status_code == 409
 
-                cancel_resp = client.post(
-                    "/runs/iso_cancel/cancel", json={"reason": "cancelled via api"}
-                )
-                assert cancel_resp.status_code == 200
-                assert cancel_resp.json()["status"] in {"cancel_requested", "cancelled"}
+            cancel_resp = client.post(
+                "/runs/iso_cancel/cancel", json={"reason": "cancelled via api"}
+            )
+            assert cancel_resp.status_code == 200
+            assert cancel_resp.json()["status"] in {"cancel_requested", "cancelled"}
 
-                release_tool.set()
-                snap_cancel = manager.wait("iso_cancel", timeout_s=5.0)
-                snap_other = manager.wait("iso_other", timeout_s=5.0)
-                assert snap_cancel.status is RunLifecycleStatus.CANCELLED
-                assert snap_other.status is RunLifecycleStatus.COMPLETED
+            release_tool.set()
+            snap_cancel = manager.wait("iso_cancel", timeout_s=5.0)
+            snap_other = manager.wait("iso_other", timeout_s=5.0)
+            assert snap_cancel.status is RunLifecycleStatus.CANCELLED
+            assert snap_other.status is RunLifecycleStatus.COMPLETED
 
-                ev_cancel = client.get("/runs/iso_cancel/events").json()["events"]
-                ev_other = client.get("/runs/iso_other/events").json()["events"]
-                assert all(e["run_id"] == "iso_cancel" for e in ev_cancel)
-                assert all(e["run_id"] == "iso_other" for e in ev_other)
+            ev_cancel = client.get("/runs/iso_cancel/events").json()["events"]
+            ev_other = client.get("/runs/iso_other/events").json()["events"]
+            assert all(e["run_id"] == "iso_cancel" for e in ev_cancel)
+            assert all(e["run_id"] == "iso_other" for e in ev_other)
     finally:
         release_tool.set()
         manager.shutdown()
@@ -556,129 +556,129 @@ def test_negative_requests_bounds_loopback_and_path_defense(tmp_path: Path):
             LocalRunServer(manager, cfg) as server,
             httpx.Client(base_url=server.url, trust_env=False, timeout=5.0) as client,
         ):
-                # Wrong Content-Type -> 415.
-                assert (
-                    client.post(
-                        "/runs",
-                        content=b'{"objective":"x"}',
-                        headers={"Content-Type": "text/plain"},
-                    ).status_code
-                    == 415
-                )
-
-                # Oversized body -> 413.
-                oversized = json.dumps({"objective": "A" * 512})
-                assert (
-                    client.post(
-                        "/runs",
-                        content=oversized,
-                        headers={"Content-Type": "application/json"},
-                    ).status_code
-                    == 413
-                )
-
-                # Malformed JSON & duplicate keys -> 400.
-                assert (
-                    client.post(
-                        "/runs",
-                        content="{bad json",
-                        headers={"Content-Type": "application/json"},
-                    ).status_code
-                    == 400
-                )
-                assert (
-                    client.post(
-                        "/runs",
-                        content='{"objective":"a","objective":"b"}',
-                        headers={"Content-Type": "application/json"},
-                    ).status_code
-                    == 400
-                )
-
-                # Unknown fields / out_dir injection / strict type errors -> 400.
-                assert (
-                    client.post(
-                        "/runs",
-                        json={"objective": "test", "out_dir": "/tmp/evil"},
-                    ).status_code
-                    == 400
-                )
-                assert (
-                    client.post(
-                        "/runs",
-                        json={"objective": "test", "constraints": {"max_rounds": True}},
-                    ).status_code
-                    == 400
-                )
-                assert (
-                    client.post(
-                        "/runs",
-                        json={"objective": "test", "scope": {"allowed_hosts": ["*.127.0.0.1"]}},
-                    ).status_code
-                    == 400
-                )
-                assert (
-                    client.post(
-                        "/runs",
-                        json={
-                            "objective": "test",
-                            "scope": {"allowed_paths": ["../escape"]},
-                        },
-                    ).status_code
-                    == 400
-                )
-
-                # Synchronous runs (background=False) are rejected over HTTP.
-                sync_resp = client.post(
+            # Wrong Content-Type -> 415.
+            assert (
+                client.post(
                     "/runs",
-                    json={"objective": "sync", "background": False},
-                )
-                assert sync_resp.status_code == 400
-                assert sync_resp.json()["error"]["code"] == "sync_run_not_supported"
+                    content=b'{"objective":"x"}',
+                    headers={"Content-Type": "text/plain"},
+                ).status_code
+                == 415
+            )
 
-                # Scope widening is rejected by RunManager engine factory with FAILED/PLANNER_ERROR.
-                widen_resp = client.post(
+            # Oversized body -> 413.
+            oversized = json.dumps({"objective": "A" * 512})
+            assert (
+                client.post(
+                    "/runs",
+                    content=oversized,
+                    headers={"Content-Type": "application/json"},
+                ).status_code
+                == 413
+            )
+
+            # Malformed JSON & duplicate keys -> 400.
+            assert (
+                client.post(
+                    "/runs",
+                    content="{bad json",
+                    headers={"Content-Type": "application/json"},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/runs",
+                    content='{"objective":"a","objective":"b"}',
+                    headers={"Content-Type": "application/json"},
+                ).status_code
+                == 400
+            )
+
+            # Unknown fields / out_dir injection / strict type errors -> 400.
+            assert (
+                client.post(
+                    "/runs",
+                    json={"objective": "test", "out_dir": "/tmp/evil"},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/runs",
+                    json={"objective": "test", "constraints": {"max_rounds": True}},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/runs",
+                    json={"objective": "test", "scope": {"allowed_hosts": ["*.127.0.0.1"]}},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
                     "/runs",
                     json={
-                        "run_id": "widen_1",
-                        "objective": "widen",
-                        "scope": {"allowed_hosts": ["evil.example.com"]},
+                        "objective": "test",
+                        "scope": {"allowed_paths": ["../escape"]},
                     },
-                )
-                assert widen_resp.status_code == 201
-                widen_snap = manager.wait("widen_1", timeout_s=5.0)
-                assert widen_snap.status is RunLifecycleStatus.FAILED
-                assert widen_snap.stop_reason is EngineStopReason.PLANNER_ERROR
-                assert "outside configured allowed_hosts" in widen_snap.error
+                ).status_code
+                == 400
+            )
 
-                # Start valid run and check duplicate run_id -> 409, unknown -> 404.
-                assert (
-                    client.post(
-                        "/runs",
-                        json={"run_id": "valid_1", "objective": "ok"},
-                    ).status_code
-                    == 201
-                )
-                manager.wait("valid_1", timeout_s=5.0)
-                assert (
-                    client.post(
-                        "/runs",
-                        json={"run_id": "valid_1", "objective": "dup"},
-                    ).status_code
-                    == 409
-                )
-                assert client.get("/runs/does_not_exist").status_code == 404
+            # Synchronous runs (background=False) are rejected over HTTP.
+            sync_resp = client.post(
+                "/runs",
+                json={"objective": "sync", "background": False},
+            )
+            assert sync_resp.status_code == 400
+            assert sync_resp.json()["error"]["code"] == "sync_run_not_supported"
 
-                # Arbitrary path read & traversal attempts rejected.
-                assert client.get("/runs/valid_1/artifacts?path=/etc/passwd").status_code == 400
-                assert client.get("/runs/valid_1/exports/csv?file=/etc/passwd").status_code == 400
-                assert client.get("/runs/valid_1/exports/invalid_fmt").status_code == 400
+            # Scope widening is rejected by RunManager engine factory with FAILED/PLANNER_ERROR.
+            widen_resp = client.post(
+                "/runs",
+                json={
+                    "run_id": "widen_1",
+                    "objective": "widen",
+                    "scope": {"allowed_hosts": ["evil.example.com"]},
+                },
+            )
+            assert widen_resp.status_code == 201
+            widen_snap = manager.wait("widen_1", timeout_s=5.0)
+            assert widen_snap.status is RunLifecycleStatus.FAILED
+            assert widen_snap.stop_reason is EngineStopReason.PLANNER_ERROR
+            assert "outside configured allowed_hosts" in widen_snap.error
 
-                # Encoded traversal in run_id rejected.
-                conn = http.client.HTTPConnection(server.host, server.port, timeout=3.0)
-                conn.request("GET", "/runs/..%2Fetc%2Fpasswd")
-                assert conn.getresponse().status in {400, 403}
-                conn.close()
+            # Start valid run and check duplicate run_id -> 409, unknown -> 404.
+            assert (
+                client.post(
+                    "/runs",
+                    json={"run_id": "valid_1", "objective": "ok"},
+                ).status_code
+                == 201
+            )
+            manager.wait("valid_1", timeout_s=5.0)
+            assert (
+                client.post(
+                    "/runs",
+                    json={"run_id": "valid_1", "objective": "dup"},
+                ).status_code
+                == 409
+            )
+            assert client.get("/runs/does_not_exist").status_code == 404
+
+            # Arbitrary path read & traversal attempts rejected.
+            assert client.get("/runs/valid_1/artifacts?path=/etc/passwd").status_code == 400
+            assert client.get("/runs/valid_1/exports/csv?file=/etc/passwd").status_code == 400
+            assert client.get("/runs/valid_1/exports/invalid_fmt").status_code == 400
+
+            # Encoded traversal in run_id rejected.
+            conn = http.client.HTTPConnection(server.host, server.port, timeout=3.0)
+            conn.request("GET", "/runs/..%2Fetc%2Fpasswd")
+            assert conn.getresponse().status in {400, 403}
+            conn.close()
     finally:
         manager.shutdown()
 
@@ -760,41 +760,41 @@ def test_tampered_export_path_and_secret_error_redaction_and_connection_bounds(t
         LocalRunServer(fake, cfg) as server,
         httpx.Client(base_url=server.url, trust_env=False, timeout=5.0) as client,
     ):
-            # Secret and filesystem path redacted from error messages.
-            err_resp = client.post("/runs", json={"objective": "trigger error"})
-            assert err_resp.status_code == 400
-            err_msg = err_resp.json()["error"]["message"]
-            assert "top-secret-token" not in err_msg
-            assert str(tmp_path) not in err_msg
-            assert MASK in err_msg
+        # Secret and filesystem path redacted from error messages.
+        err_resp = client.post("/runs", json={"objective": "trigger error"})
+        assert err_resp.status_code == 400
+        err_msg = err_resp.json()["error"]["message"]
+        assert "top-secret-token" not in err_msg
+        assert str(tmp_path) not in err_msg
+        assert MASK in err_msg
 
-            # Outside path rejected with 403.
-            assert client.get("/runs/r1/exports/csv").status_code == 403
+        # Outside path rejected with 403.
+        assert client.get("/runs/r1/exports/csv").status_code == 403
 
-            # Raw event log path inside run_dir rejected with 403.
-            fake.export_path_override = raw_log
-            assert client.get("/runs/r1/exports/csv").status_code == 403
+        # Raw event log path inside run_dir rejected with 403.
+        fake.export_path_override = raw_log
+        assert client.get("/runs/r1/exports/csv").status_code == 403
 
-            # Symlink inside run_dir rejected with 403.
-            symlink_csv = run_dir / "link.csv"
-            symlink_csv.symlink_to(outside_secret)
-            fake.export_path_override = symlink_csv
-            assert client.get("/runs/r1/exports/csv").status_code == 403
+        # Symlink inside run_dir rejected with 403.
+        symlink_csv = run_dir / "link.csv"
+        symlink_csv.symlink_to(outside_secret)
+        fake.export_path_override = symlink_csv
+        assert client.get("/runs/r1/exports/csv").status_code == 403
 
-            # ZIP with traversal member rejected with 403.
-            fake.export_path_override = bad_zip
-            assert client.get("/runs/r1/exports/evidence_zip").status_code == 403
+        # ZIP with traversal member rejected with 403.
+        fake.export_path_override = bad_zip
+        assert client.get("/runs/r1/exports/evidence_zip").status_code == 403
 
-            # Connection cap: hold 1 idle TCP socket open so 2nd concurrent connection gets 503.
-            raw_sock = socket.create_connection((server.host, server.port), timeout=2.0)
-            try:
-                raw_sock.sendall(b"GET /runs HTTP/1.1\r\n")  # incomplete request occupies handler
-                time.sleep(0.05)
-                over_resp = client.get("/runs")
-                assert over_resp.status_code == 503
-                assert over_resp.json()["error"]["code"] == "too_many_connections"
-            finally:
-                raw_sock.close()
+        # Connection cap: hold 1 idle TCP socket open so 2nd concurrent connection gets 503.
+        raw_sock = socket.create_connection((server.host, server.port), timeout=2.0)
+        try:
+            raw_sock.sendall(b"GET /runs HTTP/1.1\r\n")  # incomplete request occupies handler
+            time.sleep(0.05)
+            over_resp = client.get("/runs")
+            assert over_resp.status_code == 503
+            assert over_resp.json()["error"]["code"] == "too_many_connections"
+        finally:
+            raw_sock.close()
 
 
 def test_ownership_and_shutdown_semantics(tmp_path: Path):
@@ -969,9 +969,7 @@ def test_traffic_report_and_revalidation_endpoints(tmp_path: Path):
             )
             assert client.get("/runs/done_run/traffic?run_id=other").status_code == 400
             assert client.get("/runs/done_run/traffic?status_code=999").status_code == 400
-            assert (
-                client.get("/runs/done_run/traffic?intent_id=cross_run_leak").status_code == 500
-            )
+            assert client.get("/runs/done_run/traffic?intent_id=cross_run_leak").status_code == 500
 
             # POST /runs/{id}/report with empty body and allowlisted options.
             assert client.post("/runs/done_run/report").status_code == 200
@@ -1008,9 +1006,7 @@ def test_traffic_report_and_revalidation_endpoints(tmp_path: Path):
                 "strict": True,
             }
             for rejected in ({"timeout_s": 5.0}, {"auto_discover": True}, {"strict": "yes"}):
-                assert (
-                    client.post("/runs/done_run/revalidate", json=rejected).status_code == 400
-                )
+                assert client.post("/runs/done_run/revalidate", json=rejected).status_code == 400
             assert (
                 client.post(
                     "/runs/done_run/revalidate", json={"url": "http://evil.invalid"}
@@ -1178,3 +1174,43 @@ def test_sse_continuous_backlog_respects_absolute_stream_deadline():
         assert r2.status_code == 200
         frames_2 = _parse_sse_frames(r2.text)
         assert frames_2[-1]["event"] == "stream_timeout"
+
+
+def test_http_constraints_accept_time_fields_and_planner_caps_strictly():
+    from base_harness.server.api import _HttpApiError, _parse_constraints
+
+    ok = _parse_constraints(
+        {
+            "max_run_seconds": 600,
+            "planner_round_timeout_s": 60.5,
+            "request_timeout_s": None,
+            "finalize_reserve_s": 30,
+            "max_planner_steps_per_round": 6,
+            "max_planner_tool_calls_per_round": 0,
+        }
+    )
+    assert (ok.max_run_seconds, ok.planner_round_timeout_s) == (600.0, 60.5)
+    assert ok.request_timeout_s is None and ok.finalize_reserve_s == 30.0
+    assert ok.max_planner_steps_per_round == 6 and ok.max_planner_tool_calls_per_round == 0
+    assert _parse_constraints({"max_run_seconds": None}).max_run_seconds is None
+
+    for bad in (
+        {"max_run_seconds": True},
+        {"max_run_seconds": "5"},
+        {"max_run_seconds": 0},
+        {"max_run_seconds": -1},
+        {"max_run_seconds": float("inf")},
+        {"max_run_seconds": 90_000},
+        {"finalize_reserve_s": None},
+        {"max_run_seconds": 60, "finalize_reserve_s": 60},  # reserve must be < run
+        {"max_run_seconds": 600, "unknown_time": 1},
+        {"planner_round_timeout_s": True},
+        {"planner_round_timeout_s": "60"},
+        {"request_timeout_s": 0},
+        {"request_timeout_s": float("nan")},
+        {"finalize_reserve_s": True},
+        {"max_run_seconds": 1e9},
+    ):
+        with pytest.raises(_HttpApiError) as info:
+            _parse_constraints(bad)
+        assert info.value.status == 400, bad

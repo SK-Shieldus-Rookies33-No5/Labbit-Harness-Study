@@ -10,6 +10,7 @@ from typing import Any
 import openai
 
 from base_harness.config import ModelConfig
+from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
 from base_harness.errors import ModelError
 from base_harness.model.responses import ResponsesAdapter
 from base_harness.types import Message, ModelResponse
@@ -56,12 +57,12 @@ class OpenAICompatClient:
         started = time.monotonic()
         for attempt in range(self._config.max_retries + 1):
             try:
-                response = self._client.responses.create(**payload)
+                response = self._client.responses.create(**self._request_options(payload))
                 return self._responses.normalize(response, time.monotonic() - started)
             except ModelError as exc:
                 if not exc.retryable or attempt == self._config.max_retries:
                     raise
-                self._sleep(2.0**attempt)
+                self._backoff(attempt)
             except (
                 openai.APIConnectionError,
                 openai.APITimeoutError,
@@ -70,7 +71,28 @@ class OpenAICompatClient:
             ) as exc:
                 if attempt == self._config.max_retries:
                     raise ModelError(str(exc), retryable=True) from exc
-                self._sleep(2.0**attempt)
+                self._backoff(attempt)
             except openai.APIError as exc:
                 raise ModelError(str(exc), retryable=False) from exc
         raise ModelError("max_retries must be nonnegative")
+
+    def _request_options(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Payload plus a per-request `timeout` when an ambient deadline clips it.
+
+        timeout = min(provider timeout_s, deadline request cap, remaining phase time). Raises
+        DeadlineExceeded (a ModelError) when no time remains. Without a deadline scope, or when
+        the provider timeout is already the smallest, the SDK client's own timeout applies.
+        """
+        timeout = effective_timeout(self._config.timeout_s)
+        if timeout is None or timeout >= self._config.timeout_s:
+            return payload
+        return {**payload, "timeout": timeout}
+
+    def _backoff(self, attempt: int) -> None:
+        delay = 2.0**attempt
+        deadline = current_deadline()
+        if deadline is not None:
+            remaining = deadline.remaining()
+            if remaining is not None and remaining <= delay:
+                raise DeadlineExceeded(f"{deadline.label} deadline leaves no time to retry")
+        self._sleep(delay)

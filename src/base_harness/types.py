@@ -8,6 +8,7 @@ README의 "계약 변경 절차"를 따른다.
 from __future__ import annotations
 
 import copy
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
@@ -218,6 +219,7 @@ class StopReason(StrEnum):
     MAX_TOOL_CALLS = "max_tool_calls"
     MODEL_ERROR = "model_error"
     OUTPUT_TRUNCATED = "output_truncated"  # 잘린 응답이 한도를 넘겨 반복됨
+    TIMEOUT = "timeout"  # 주입된 시간 예산(deadline)이 소진되어 다음 단계를 시작하지 않음
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,9 +290,7 @@ def to_jsonable(value: Any) -> Any:
         if isinstance(value, Path):
             return str(value)
         if is_dataclass(value) and not isinstance(value, type):
-            return {
-                item.name: to_jsonable(getattr(value, item.name)) for item in fields(value)
-            }
+            return {item.name: to_jsonable(getattr(value, item.name)) for item in fields(value)}
         if isinstance(value, Mapping):
             return {str(to_jsonable(key)): to_jsonable(item) for key, item in value.items()}
         if isinstance(value, (set, frozenset)):
@@ -424,7 +424,34 @@ class ScopeSpec:
 
 @dataclass(frozen=True, slots=True)
 class RunConstraints:
-    """반복 탐색 엔진의 유한 예산·동시성·무진전 보호·플래너 도구 제약."""
+    """반복 탐색 엔진의 유한 예산·동시성·무진전 보호·플래너 도구 제약.
+
+    시간 예산(주 정지 조건, 단위: 초, 단조 시계)
+      max_run_seconds        실행 전체 벽시계 한도. 기본 1800. None이면 시간 제한 없음.
+      planner_round_timeout_s 플래너 한 라운드(결정 1회, 플래너 도구 포함) 한도. 기본 300.
+                              실제 라운드 마감은 min(이 값, 남은 실행 시간). None이면 비활성.
+      request_timeout_s      모델 호출 1회의 상한(공급자 timeout_s·남은 시간과 min). 기본 None
+                              = 공급자 timeout_s를 따른다. 도구 타임아웃은 ToolLimits 값을
+                              남은 시간으로만 줄인다.
+      finalize_reserve_s     최종 합성용으로 전체 마감에서 떼어 두는 시간. 기본 120.
+                              작업(라운드·워커)은 max_run_seconds - finalize_reserve_s 에
+                              멈추고, 합성 호출은 이 예약분 안에서만 실행된다.
+                              max_run_seconds가 None이면 무시된다.
+    최대 벽시계 경계(정확히): 작업 마감(= max_run_seconds - finalize_reserve_s) 뒤 버려진
+    스레드(ABANDON_GRACE_SECONDS=1초 유예 후)가 있어도, 최종 합성은 작업이 멈춘 뒤 새 예약분
+    finalize_reserve_s를 받는다. 따라서 실행 전체 소요 ≤ max_run_seconds + 약 2 × 1초 + 폴링 주기
+    (0.02초). 취소는 이 경계와 무관하게 실시간 1초 유예 후 CANCELLED로 끝난다.
+    기본 max_run_seconds=1800은 이전에 시간 제한이 없던 라이브러리 호출자에게 동작 변경이다
+    (30분을 넘는 실행은 deadline_exceeded로 끝난다; 무제한이 필요하면 None).
+    호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다. 플래너 라운드당
+    상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의 기본값은 8/8이다
+    (이전 기본값 2/2는 플래너 도구 사용을 사실상 막았다). 두 값은 planner_tools를 쓸 때만
+    의미가 있다.
+
+    호환성: 새 필드는 모두 기본값이 있어 기존 생성자 호출은 그대로 동작한다. 시간 한도는
+    스레드·원격 요청을 강제로 죽이지 못한다. 대기·시작을 제한하고 I/O 타임아웃을 줄일 뿐이며,
+    늦게 끝난 결과는 버려진다(engine/runtime.py 참고).
+    """
 
     max_rounds: int = 4
     max_intents_per_round: int = 4
@@ -435,9 +462,13 @@ class RunConstraints:
     max_no_progress_rounds: int = 2
     stop_on_worker_failure: bool = False
     planner_tools: tuple[str, ...] = ()
-    max_planner_steps_per_round: int = 2
-    max_planner_tool_calls_per_round: int = 2
+    max_planner_steps_per_round: int = 8
+    max_planner_tool_calls_per_round: int = 8
     max_plan_chars: int = 32_000
+    max_run_seconds: float | None = 1800.0
+    planner_round_timeout_s: float | None = 300.0
+    request_timeout_s: float | None = None
+    finalize_reserve_s: float = 120.0
 
     def __post_init__(self) -> None:
         positive_ints = (
@@ -460,6 +491,20 @@ class RunConstraints:
             or self.max_planner_tool_calls_per_round < 0
         ):
             raise ValueError("max_planner_tool_calls_per_round must be a non-negative integer")
+        for key in (
+            "max_run_seconds",
+            "planner_round_timeout_s",
+            "request_timeout_s",
+            "finalize_reserve_s",
+        ):
+            value = getattr(self, key)
+            if value is None and key != "finalize_reserve_s":
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be a finite number > 0 (or null where allowed)")
+            object.__setattr__(self, key, float(value))
+        if self.max_run_seconds is not None and self.finalize_reserve_s >= self.max_run_seconds:
+            raise ValueError("finalize_reserve_s must be less than max_run_seconds")
         if type(self.stop_on_worker_failure) is not bool:
             raise ValueError("stop_on_worker_failure must be a boolean")
         raw_tools = self.planner_tools
@@ -612,7 +657,9 @@ class ActivityRecord:
 class IncompleteWork:
     """Work the run could not finish: tool-error-only intents, budget-dropped or cancelled intents.
 
-    `reason` is one of: tool_errors, budget, cancelled, worker_error, worker_stopped, skipped.
+    `reason` is one of: tool_errors, budget, cancelled, worker_error, worker_stopped, skipped,
+    timeout (time budget exhausted before/while the intent ran), round_timeout (the planner
+    round did not produce a decision in time; `intent_id` is `planner-round-<n>`).
     """
 
     intent_id: str
@@ -680,8 +727,10 @@ def fit_intents_to_budget(
     tool budget remains; it and every later intent are dropped (order is never reshuffled).
     Per-intent schema caps (upper bounds) are preserved because values only shrink.
     """
-    rem_i, rem_s, rem_t = max(0, remaining_intents), max(0, remaining_steps), max(
-        0, remaining_tool_calls
+    rem_i, rem_s, rem_t = (
+        max(0, remaining_intents),
+        max(0, remaining_steps),
+        max(0, remaining_tool_calls),
     )
     kept: list[IntentTask] = []
     clamps: list[IntentBudgetClamp] = []
@@ -842,6 +891,7 @@ class EngineStopReason(StrEnum):
     WORKER_FAILED = "worker_failed"
     PLANNER_ERROR = "planner_error"
     CANCELLED = "cancelled"
+    DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
 
 
 def derive_objective_outcome(
@@ -860,8 +910,11 @@ def derive_objective_outcome(
         return ObjectiveOutcome.FAILED
     if stop_reason is EngineStopReason.PLANNER_COMPLETED:
         return ObjectiveOutcome.ACHIEVED
-    if stop_reason in {EngineStopReason.PLANNER_ABORTED, EngineStopReason.PLANNER_ERROR,
-                       EngineStopReason.WORKER_FAILED}:
+    if stop_reason in {
+        EngineStopReason.PLANNER_ABORTED,
+        EngineStopReason.PLANNER_ERROR,
+        EngineStopReason.WORKER_FAILED,
+    }:
         return ObjectiveOutcome.FAILED
     return ObjectiveOutcome.INCOMPLETE
 
@@ -897,6 +950,8 @@ class EngineEventType(StrEnum):
     FINAL_SYNTHESIS = "final_synthesis"
     REPORT_UPDATED = "report_updated"
     REVALIDATION_COMPLETED = "revalidation_completed"
+    LATE_RESULT_DISCARDED = "late_result_discarded"
+    PLANNER_ROUND_TIMEOUT = "planner_round_timeout"
 
 
 @dataclass(frozen=True, slots=True)

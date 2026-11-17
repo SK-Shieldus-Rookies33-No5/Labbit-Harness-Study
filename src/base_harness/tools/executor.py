@@ -9,6 +9,7 @@ from time import monotonic
 from jsonschema import Draft202012Validator
 
 from base_harness.config import ToolLimits
+from base_harness.deadline import DeadlineExceeded, effective_timeout
 from base_harness.protocols import PolicyGuard, ToolCatalog
 from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolStatus
 
@@ -63,12 +64,18 @@ class DefaultToolExecutor:
                 for error in errors
             ]
             return result(ToolStatus.INVALID_ARGS, "invalid arguments: " + "; ".join(messages))
+        try:
+            # 설정된 도구 타임아웃을 현재 단계의 남은 시간으로만 줄인다(요청 상한은 적용 안 함).
+            # 시간이 없으면 정책 검사·승인 소비 전에 시작하지 않는다.
+            timeout = effective_timeout(spec.timeout_s or self.limits.timeout_s, request=False)
+        except DeadlineExceeded as exc:
+            return result(ToolStatus.TIMEOUT, f"not started: {exc}")
+        assert timeout is not None
         decision = self.guard.check(spec, call.arguments)
         if not decision.allowed:
             return result(
                 ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
             )
-        timeout = spec.timeout_s or self.limits.timeout_s
         output_queue: Queue[str | ToolOutput | BaseException] = Queue(maxsize=1)
 
         def run() -> None:

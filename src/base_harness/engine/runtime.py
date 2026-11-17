@@ -1,17 +1,51 @@
-"""Iterative exploration engine: planner rounds, bounded concurrency, budgets, and cancellation."""
+"""Iterative exploration engine: planner rounds, bounded concurrency, budgets, and cancellation.
+
+Time budgets (RunConstraints.max_run_seconds & co.) are enforced here with monotonic deadlines:
+
+* work deadline = start + max_run_seconds - finalize_reserve_s bounds round planning and worker
+  scheduling; a planner round has its own deadline min(planner_round_timeout_s, work remaining);
+* the final synthesis gets its own fresh deadline of finalize_reserve_s (the reserve), so it still
+  runs after workers consumed the rest of the budget;
+* deadlines are installed as the ambient scope (`base_harness.deadline`) in each planner/worker/
+  finalize thread, so model and tool calls clip their timeouts to the remaining time.
+
+Cancellation: a cancelled `CancellationToken` is observed by the planner, finalize and worker
+waits too; an unfinished call gets ABANDON_GRACE_SECONDS (real time) and is then abandoned, so a
+cancelled run settles as CANCELLED without waiting for the time budget.
+
+Honesty: Python threads and remote requests cannot be killed. On expiry (or cancellation) the
+engine stops *waiting* after a short grace and abandons the thread; whatever it later returns is
+discarded (`late_result_discarded` event while the run is open, silently counted once it has
+settled) and never mutates run state: results, summaries, state, reports and engine events are not
+touched. What is NOT guarded: an abandoned worker's raw side effects (durable traffic/transaction
+records written by the proxy or tools, worker-side files) may still be appended after the run
+settled, until that thread's clipped I/O returns. Those raw records are evidence of requests that
+were actually sent; they are never folded into the settled result.
+
+Wall-time bound: max_run_seconds + up to about 2 * ABANDON_GRACE_SECONDS (+ one poll period), since
+finalize gets a fresh finalize_reserve_s after work stops (see RunConstraints).
+"""
 
 from __future__ import annotations
 
 import copy
+import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
-from threading import Event, Lock
+from functools import partial
+from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
-from base_harness.errors import ModelError, PlanningError
+from base_harness.deadline import (
+    ABANDON_GRACE_SECONDS,
+    Clock,
+    Deadline,
+    DeadlineExceeded,
+    deadline_scope,
+)
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -84,6 +118,9 @@ class CancellationToken:
             return self._reason
 
 
+_POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
+
+
 class _PlannerEventAdapter:
     """Adapts planner EventSink calls into ordered EngineEvent records."""
 
@@ -94,8 +131,15 @@ class _PlannerEventAdapter:
     ) -> None:
         self._emit = emit_fn
         self._round_index = round_index
+        self._closed = Event()
+
+    def close(self) -> None:
+        """Drop events from an abandoned (timed-out) planner thread."""
+        self._closed.set()
 
     def emit(self, event: EventType, **data: Any) -> None:
+        if self._closed.is_set():
+            return
         if event is EventType.TOOL_CALL:
             kind = EngineEventType.PLANNER_TOOL_CALL.value
         elif event in {EventType.TOOL_RESULT, EventType.POLICY_BLOCK}:
@@ -121,7 +165,9 @@ class ExplorationEngine:
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        monotonic: Clock = time.monotonic,
     ) -> None:
+        self._monotonic = monotonic
         self._planner = planner
         self._worker = worker
         self._planner_executor = planner_executor
@@ -131,6 +177,46 @@ class ExplorationEngine:
 
     def _timestamp(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
+
+    def _call_bounded(
+        self,
+        fn: Callable[[], Any],
+        deadline: Deadline,
+        token: CancellationToken | None = None,
+    ) -> tuple[str, Any]:
+        """Run `fn` in a daemon thread under `deadline`; stop waiting shortly after it expires.
+
+        Returns ("ok", value), ("error", exception), ("timeout", None) or ("cancelled", None).
+        Expiry of `deadline` (engine clock) and a cancelled `token` (real time) each give the call
+        ABANDON_GRACE_SECONDS before it is abandoned. A thread cannot be killed: an abandoned call
+        keeps running, and its eventual result or error is ignored.
+        """
+        box: dict[str, Any] = {}
+        done = Event()
+
+        def target() -> None:
+            with deadline_scope(deadline):
+                try:
+                    box["value"] = fn()
+                except BaseException as exc:
+                    box["error"] = exc
+                finally:
+                    done.set()
+
+        Thread(target=target, daemon=True, name=f"engine-{deadline.label}").start()
+        cancelled_at: float | None = None
+        while not done.wait(_POLL_S):
+            remaining = deadline.remaining()
+            if remaining is not None and remaining <= -ABANDON_GRACE_SECONDS:
+                return "timeout", None
+            if token is not None and token.is_cancelled():
+                if cancelled_at is None:
+                    cancelled_at = time.monotonic()
+                elif time.monotonic() - cancelled_at >= ABANDON_GRACE_SECONDS:
+                    return "cancelled", None
+        if "error" in box:
+            return "error", box["error"]
+        return "ok", box["value"]
 
     def run(
         self,
@@ -158,6 +244,7 @@ class ExplorationEngine:
 
         event_lock = Lock()
         seq_counter = 0
+        settled = Event()  # set once ENGINE_RUN_FINISHED was emitted; later emits are dropped
 
         def emit(
             event: EngineEventType | str,
@@ -170,6 +257,11 @@ class ExplorationEngine:
             nonlocal seq_counter
             name = event.value if isinstance(event, EngineEventType) else str(event)
             with event_lock:
+                if settled.is_set():
+                    acc.late_events_dropped += 1
+                    return EngineEvent(
+                        seq=0, ts=self._timestamp(), run_id=effective_run_id, event=name
+                    )
                 seq_counter += 1
                 record = EngineEvent(
                     seq=seq_counter,
@@ -206,6 +298,14 @@ class ExplorationEngine:
         notify_state()
 
         constraints = objective_spec.constraints
+        run_seconds = constraints.max_run_seconds
+        reserve_s = constraints.finalize_reserve_s
+        work_deadline = Deadline.after(
+            None if run_seconds is None else run_seconds - reserve_s,
+            clock=self._monotonic,
+            label="run",
+            request_timeout_s=constraints.request_timeout_s,
+        )
         final_status = RunLifecycleStatus.COMPLETED
         final_reason = EngineStopReason.MAX_ROUNDS
         final_error = ""
@@ -223,6 +323,13 @@ class ExplorationEngine:
         for round_index in range(1, constraints.max_rounds + 1):
             if token.is_cancelled():
                 handle_cancel()
+                break
+            if work_deadline.insufficient():
+                final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                final_error = f"time budget exhausted before planner round {round_index}"
+                acc.add_incomplete(
+                    f"planner-round-{round_index}", round_index, "timeout", final_error
+                )
                 break
 
             rem_intents = (
@@ -275,8 +382,12 @@ class ExplorationEngine:
                 if constraints.planner_tools
                 else 0
             )
-            try:
-                decision = self._planner.decide(
+            round_deadline = work_deadline.child(
+                constraints.planner_round_timeout_s, label="planner_round"
+            )
+            outcome, payload = self._call_bounded(
+                partial(
+                    self._planner.decide,
                     round_spec,
                     current_state,
                     remaining_intents=rem_intents,
@@ -285,15 +396,50 @@ class ExplorationEngine:
                     executor=self._planner_executor,
                     event_sink=sink,
                     run_id=effective_run_id,
-                )
-            except (PlanningError, ModelError, Exception) as exc:
+                ),
+                round_deadline,
+                token,
+            )
+            if outcome != "ok":
+                if isinstance(sink, _PlannerEventAdapter):
+                    sink.close()
                 if token.is_cancelled():
                     handle_cancel()
                     break
+                timed_out_round = outcome == "timeout" or (
+                    isinstance(payload, DeadlineExceeded)
+                    or round_deadline.expired()
+                    or work_deadline.expired()
+                )
+                if timed_out_round:
+                    whole_run = work_deadline.expired()
+                    round_expired = outcome == "timeout" or round_deadline.expired()
+                    final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                    if whole_run:
+                        detail = "run time budget exhausted"
+                    elif round_expired:
+                        detail = f"round timeout ({constraints.planner_round_timeout_s:g}s)"
+                    else:  # a model call refused to start/retry: the round time is not used up
+                        detail = f"time budget refused the model call ({payload})"
+                    final_error = f"planner round {round_index} stopped: {detail}"
+                    acc.add_incomplete(
+                        f"planner-round-{round_index}",
+                        round_index,
+                        "timeout" if whole_run else "round_timeout",
+                        final_error,
+                    )
+                    emit(
+                        EngineEventType.PLANNER_ROUND_TIMEOUT,
+                        round_index=round_index,
+                        reason="run_deadline" if whole_run else "round_timeout",
+                        abandoned=outcome == "timeout",
+                    )
+                    break
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ERROR
-                final_error = str(exc) or type(exc).__name__
+                final_error = str(payload) or type(payload).__name__
                 break
+            decision = payload
 
             decision = replace(decision, round_index=round_index)
             acc.record_planner_usage(decision)
@@ -333,6 +479,24 @@ class ExplorationEngine:
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
+                break
+
+            if decision.intents and work_deadline.insufficient():
+                # The decision arrived (just) too late to start any worker: keep it for the
+                # record but schedule nothing.
+                acc.record_decision(replace(decision, intents=()))
+                for pending in decision.intents:
+                    acc.skipped_intent_ids.append(pending.id)
+                    acc.add_incomplete(pending.id, round_index, "timeout", "no time left to start")
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index,
+                        intent_id=pending.id,
+                        reason="timeout",
+                    )
+                final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                final_error = f"time budget exhausted after planner round {round_index}"
+                notify_state()
                 break
 
             post_rem_intents = (
@@ -410,6 +574,7 @@ class ExplorationEngine:
                 emit=emit,
                 state_lock=state_lock,
                 notify_state=notify_state,
+                deadline=work_deadline,
             )
 
             if token.is_cancelled():
@@ -421,6 +586,12 @@ class ExplorationEngine:
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.WORKER_FAILED
                 final_error = round_outcome.failure_detail
+                notify_state()
+                break
+
+            if round_outcome.timed_out:
+                final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                final_error = f"time budget exhausted during round {round_index}"
                 notify_state()
                 break
 
@@ -436,9 +607,19 @@ class ExplorationEngine:
 
             notify_state()
 
+        if token.is_cancelled():
+            handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         if final_status is RunLifecycleStatus.COMPLETED and (
             final_reason is not EngineStopReason.PLANNER_COMPLETED
         ):
+            # The synthesis gets the full reserve carved out of the overall deadline, even when
+            # workers used all of the remaining work time (total run <= max_run + abandon grace).
+            finalize_deadline = Deadline.after(
+                None if run_seconds is None else reserve_s,
+                clock=self._monotonic,
+                label="finalize",
+                request_timeout_s=constraints.request_timeout_s,
+            )
             self._finalize_synthesis(
                 acc=acc,
                 objective_spec=objective_spec,
@@ -446,7 +627,11 @@ class ExplorationEngine:
                 emit=emit,
                 sink=_PlannerEventAdapter(emit, acc.round_index),
                 stop_reason=final_reason,
+                deadline=finalize_deadline,
+                token=token,
             )
+            if token.is_cancelled():
+                handle_cancel()  # cancellation during synthesis still settles as CANCELLED
             notify_state()
 
         final_state = acc.build_state()
@@ -463,8 +648,10 @@ class ExplorationEngine:
             steps_used=final_state.steps_used,
             tool_calls_used=final_state.tool_calls_used,
             vulnerabilities=len(acc.vulnerabilities),
+            abandoned_intents=acc.abandoned_intents,
             error=final_error,
         )
+        settled.set()
         notify_state()
         return EngineRunResult(
             run_id=effective_run_id,
@@ -490,6 +677,8 @@ class ExplorationEngine:
         emit: Callable[..., EngineEvent],
         sink: EventSink,
         stop_reason: EngineStopReason,
+        deadline: Deadline | None = None,
+        token: CancellationToken | None = None,
     ) -> None:
         """At most ONE metered, tool-free planner call when stopping for a non-planner reason.
 
@@ -508,14 +697,21 @@ class ExplorationEngine:
             detail = "no step budget remaining"
         else:
             steps = 1
-            try:
-                result = finalize(
+            bound = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
+            state_now = acc.build_state()
+            outcome, payload = self._call_bounded(
+                lambda: finalize(
                     objective_spec,
-                    acc.build_state(),
+                    state_now,
                     remaining_steps=rem_steps - 1,
                     event_sink=sink,
                     run_id=run_id,
-                )
+                ),
+                bound,
+                token,
+            )
+            if outcome == "ok":
+                result = payload
                 steps = max(1, min(int(result.planner_steps), rem_steps))
                 text = str(result.text).strip()
                 if text:
@@ -523,9 +719,16 @@ class ExplorationEngine:
                 else:
                     status = SynthesisStatus.FAILED
                     detail = "final synthesis was blank"
-            except Exception as exc:
+            else:
                 status = SynthesisStatus.FAILED
-                detail = str(exc) or type(exc).__name__
+                if isinstance(sink, _PlannerEventAdapter):
+                    sink.close()
+                if outcome == "timeout":
+                    detail = "final synthesis timed out (reserved time exhausted); call abandoned"
+                elif outcome == "cancelled":
+                    detail = "final synthesis abandoned after cancellation"
+                else:
+                    detail = str(payload) or type(payload).__name__
             acc.record_planner_cost(steps, 0)
         acc.final_synthesis = text
         acc.synthesis_status = status
@@ -552,7 +755,9 @@ class ExplorationEngine:
         emit: Callable[..., EngineEvent],
         state_lock: Lock,
         notify_state: Callable[[], None],
+        deadline: Deadline | None = None,
     ) -> _RoundOutcome:
+        work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
         for item in intents:
             emit(
                 EngineEventType.INTENT_SCHEDULED,
@@ -566,10 +771,32 @@ class ExplorationEngine:
         abort_remaining = Event()
         results: dict[str, WorkerExecutionArtifact | None] = {}
         worker_errors: dict[str, str] = {}
+        timed_out_ids: set[str] = set()
+        # `closed` is set (under round_lock) once the engine stops waiting for this round. A
+        # worker that finishes afterwards must not touch results/active ids/state.
+        round_lock = Lock()
+        closed = Event()
+
+        def discard_late(item: IntentTask, what: str) -> None:
+            acc.late_results_discarded += 1
+            emit(
+                EngineEventType.LATE_RESULT_DISCARDED,
+                round_index=round_index,
+                intent_id=item.id,
+                what=what,
+            )
 
         def run_one(item: IntentTask) -> None:
             if token.is_cancelled() or (stop_on_worker_failure and abort_remaining.is_set()):
-                results[item.id] = None
+                with round_lock:
+                    if not closed.is_set():
+                        results[item.id] = None
+                return
+            if work_deadline.insufficient():
+                with round_lock:
+                    if not closed.is_set():
+                        results[item.id] = None
+                        timed_out_ids.add(item.id)
                 return
 
             with state_lock:
@@ -584,6 +811,9 @@ class ExplorationEngine:
             )
 
             def on_worker_event(payload: dict[str, Any]) -> None:
+                if closed.is_set():
+                    acc.late_events_dropped += 1
+                    return
                 emit(
                     EngineEventType.WORKER_EVENT,
                     round_index=round_index,
@@ -593,57 +823,98 @@ class ExplorationEngine:
                 )
 
             try:
-                artifact = self._worker.execute_intent(
-                    item,
-                    run_id=run_id,
-                    round_index=round_index,
-                    event_callback=on_worker_event,
-                    cancel_check=token.is_cancelled,
-                )
-                with state_lock:
-                    results[item.id] = artifact
-                if (
-                    stop_on_worker_failure
-                    and artifact.result.stop_reason is not StopReason.COMPLETED
+                with deadline_scope(work_deadline):
+                    artifact = self._worker.execute_intent(
+                        item,
+                        run_id=run_id,
+                        round_index=round_index,
+                        event_callback=on_worker_event,
+                        cancel_check=token.is_cancelled,
+                    )
+                with round_lock:
+                    late = closed.is_set()
+                    if not late:
+                        results[item.id] = artifact
+                if late:
+                    discard_late(item, "result")
+                elif stop_on_worker_failure and artifact.result.stop_reason not in (
+                    StopReason.COMPLETED,
+                    StopReason.TIMEOUT,
                 ):
                     abort_remaining.set()
             except Exception as exc:
-                with state_lock:
-                    results[item.id] = None
-                    worker_errors[item.id] = f"{type(exc).__name__}: {exc}"
-                if stop_on_worker_failure:
+                with round_lock:
+                    late = closed.is_set()
+                    if not late:
+                        results[item.id] = None
+                        worker_errors[item.id] = f"{type(exc).__name__}: {exc}"
+                if late:
+                    discard_late(item, "error")
+                elif stop_on_worker_failure:
                     abort_remaining.set()
             finally:
-                with state_lock:
-                    acc.active_intent_ids.discard(item.id)
-                notify_state()
+                if not closed.is_set():
+                    with state_lock:
+                        acc.active_intent_ids.discard(item.id)
+                    notify_state()
 
         pool_size = max(1, min(max_concurrency, len(intents)))
-        with ThreadPoolExecutor(max_workers=pool_size) as pool:
-            futures = [pool.submit(run_one, item) for item in intents]
-            for future in futures:
-                future.result()
+        pool = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix="engine-worker")
+        futures = [pool.submit(run_one, item) for item in intents]
+        pending = set(futures)
+        abandoned = False
+        try:
+            cancelled_at: float | None = None
+            while pending:
+                _done, pending = wait(pending, timeout=_POLL_S)
+                if not pending:
+                    break
+                remaining = work_deadline.remaining()
+                if remaining is not None and remaining <= -ABANDON_GRACE_SECONDS:
+                    abandoned = True
+                    break
+                if token.is_cancelled():
+                    if cancelled_at is None:
+                        cancelled_at = time.monotonic()
+                    elif time.monotonic() - cancelled_at >= ABANDON_GRACE_SECONDS:
+                        abandoned = True
+                        break
+        finally:
+            with round_lock:
+                if abandoned:
+                    closed.set()
+                results = dict(results)
+                for item in intents:
+                    if abandoned and item.id not in results:
+                        results[item.id] = None
+                        timed_out_ids.add(item.id)
+                        acc.abandoned_intents += 1
+            if abandoned:
+                with state_lock:
+                    for item in intents:
+                        acc.active_intent_ids.discard(item.id)
+            # Never block on abandoned threads; queued-but-unstarted work is dropped.
+            pool.shutdown(wait=not abandoned, cancel_futures=True)
 
         round_progressed = False
         worker_failed = False
         failure_detail = ""
+        timed_out = bool(timed_out_ids)
 
         for item in intents:
             acc.release_reservation(1, item.max_steps, item.max_tool_calls)
             artifact = results.get(item.id)
             if artifact is None:
-                reason = worker_errors.get(item.id) or (
-                    "cancelled" if token.is_cancelled() else "skipped after worker failure"
-                )
+                if token.is_cancelled():
+                    code, reason = "cancelled", "cancelled"
+                elif item.id in worker_errors:
+                    code, reason = "worker_error", worker_errors[item.id]
+                elif item.id in timed_out_ids:
+                    code, reason = "timeout", "time budget exhausted"
+                else:
+                    code, reason = "skipped", "skipped after worker failure"
                 acc.skipped_intent_ids.append(item.id)
-                acc.add_incomplete(
-                    item.id,
-                    round_index,
-                    "cancelled"
-                    if token.is_cancelled()
-                    else ("worker_error" if item.id in worker_errors else "skipped"),
-                    reason,
-                )
+                acc.add_incomplete(item.id, round_index, code, reason)
                 emit(
                     EngineEventType.INTENT_SKIPPED,
                     round_index=round_index,
@@ -661,6 +932,8 @@ class ExplorationEngine:
             made_progress = acc.record_summary(item, summary)
             if made_progress:
                 round_progressed = True
+            if summary.stop_reason is StopReason.TIMEOUT:
+                timed_out = True
 
             emit(
                 EngineEventType.INTENT_COMPLETED,
@@ -695,7 +968,7 @@ class ExplorationEngine:
 
             if (
                 stop_on_worker_failure
-                and summary.stop_reason is not StopReason.COMPLETED
+                and summary.stop_reason not in (StopReason.COMPLETED, StopReason.TIMEOUT)
                 and not worker_failed
             ):
                 worker_failed = True
@@ -707,16 +980,25 @@ class ExplorationEngine:
             progressed=round_progressed,
             worker_failed=worker_failed,
             failure_detail=failure_detail,
+            timed_out=timed_out,
         )
 
 
 class _RoundOutcome:
-    __slots__ = ("progressed", "worker_failed", "failure_detail")
+    __slots__ = ("progressed", "worker_failed", "failure_detail", "timed_out")
 
-    def __init__(self, *, progressed: bool, worker_failed: bool, failure_detail: str) -> None:
+    def __init__(
+        self,
+        *,
+        progressed: bool,
+        worker_failed: bool,
+        failure_detail: str,
+        timed_out: bool = False,
+    ) -> None:
         self.progressed = progressed
         self.worker_failed = worker_failed
         self.failure_detail = failure_detail
+        self.timed_out = timed_out
 
 
 def _ensure_summary(
@@ -790,6 +1072,11 @@ class _RunAccumulator:
         self.incomplete_work: list[IncompleteWork] = []
         self.final_synthesis = ""
         self.synthesis_status = SynthesisStatus.NOT_ATTEMPTED
+        # Diagnostics only (not part of ExplorationState): work abandoned on a deadline and what
+        # arrived from it later.
+        self.abandoned_intents = 0
+        self.late_results_discarded = 0
+        self.late_events_dropped = 0
 
         self._seen_assets: set[tuple[str, str]] = set()
         self._seen_nodes: set[str] = set()
@@ -835,9 +1122,7 @@ class _RunAccumulator:
             self._seen_edges.add(key)
             self.edges.append(ExplorationEdge(source_id, target_id, relation))
 
-    def _add_asset(
-        self, asset: DiscoveredAsset, *, parent_node: str, relation: str
-    ) -> bool:
+    def _add_asset(self, asset: DiscoveredAsset, *, parent_node: str, relation: str) -> bool:
         key = (asset.kind, asset.value)
         node_id = f"asset:{asset.kind}:{asset.value}"
         self._add_node(ExplorationNode(node_id=node_id, kind="asset", label=asset.value))
@@ -972,7 +1257,7 @@ class _RunAccumulator:
             self.add_incomplete(
                 intent.id,
                 summary.round_index,
-                "worker_stopped",
+                "timeout" if summary.stop_reason is StopReason.TIMEOUT else "worker_stopped",
                 summary.error or summary.stop_reason.value,
                 summary.tool_error_count,
             )

@@ -1,0 +1,549 @@
+"""JSON 실험 설정(`experiment-1`)의 검증된 계약과 러너. 예제와 실제 실험이 같은 경로를 쓴다.
+
+    cfg = load_experiment("experiments/local-baseline.json")      # 엄격 검증, 부작용 없음
+    result = run_experiment(cfg)                                  # provider JSON 모델로 실행
+
+CLI:
+    python -m base_harness.experiment check experiments/local-baseline.json
+    python -m base_harness.experiment run   experiments/local-baseline.json [--provider-file P]
+
+원칙
+  * 입력 전용: 설정 JSON은 실험을 *서술*만 한다. 산출물은 `output.dir`(기본 runs/…) 아래에 쓴다.
+  * 엄격: 모든 수준에서 알 수 없는 필드·잘못된 타입(bool은 int가 아니다)·범위 밖 값을 거부하고
+    파일 경로와 JSON 경로(`$.budgets.max_rounds`)를 오류에 담는다. 조용한 대체값은 없다.
+  * 비밀 없음: JSON에는 env/비밀 치환도 코드 실행도 없다. API 키는 provider JSON이 가리키는
+    환경 변수(.env 포함)에서만 오며, 이 모듈은 어디에도 쓰지 않는다.
+  * 모든 검증은 스레드·서버·네트워크를 시작하기 전에 끝난다.
+  * 상대 경로(`provider_file`, `output.dir`)는 JSON 파일이 있는 디렉터리 기준이다.
+    provider 우선순위: CLI/인자 `provider_file` > JSON `provider_file` > 환경 `LLM_PROVIDER_FILE`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from base_harness.app import Harness
+from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.errors import ConfigError
+from base_harness.protocols import ModelClient
+from base_harness.types import (
+    ObjectiveOutcome,
+    ObjectiveSpec,
+    RunConstraints,
+    ScopeSpec,
+    objective_exit_code,
+)
+
+SCHEMA_VERSION = "experiment-1"
+CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 2, 목표 INCOMPLETE도 2다.
+EFFECTIVE_CONFIG_NAME = "experiment.effective.json"
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_PLACEHOLDER = "{base_url}"
+
+
+class ExperimentError(ConfigError):
+    """실험 설정 또는 실행 준비 오류. 메시지에 파일과 JSON 경로가 들어 있다."""
+
+
+@dataclass(frozen=True, slots=True)
+class TargetConfig:
+    base_url: str
+    allowed_hosts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentConfig:
+    name: str
+    objective: str
+    target: TargetConfig
+    constraints: RunConstraints
+    loop: LoopLimits
+    tool_timeout_s: float
+    wait_timeout_s: float
+    output_dir: Path
+    provider_file: Path | None
+    source: Path  # 읽어 들인 JSON 파일(절대 경로)
+
+    def to_dict(self) -> dict[str, Any]:
+        """비밀이 없는 직렬화(스키마와 같은 모양)."""
+        c, lp = dataclasses.asdict(self.constraints), dataclasses.asdict(self.loop)
+        for key in (
+            "planner_tools",
+            "max_plan_chars",
+            "max_run_seconds",
+            "planner_round_timeout_s",
+            "request_timeout_s",
+            "finalize_reserve_s",
+        ):
+            c.pop(key)
+        target = {
+            "base_url": self.target.base_url,
+            "allowed_hosts": list(self.target.allowed_hosts),
+        }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "name": self.name,
+            "objective": self.objective,
+            "target": target,
+            "budgets": c,
+            "loop": lp,
+            "timeouts": {
+                "run_s": self.constraints.max_run_seconds,
+                "planner_round_s": self.constraints.planner_round_timeout_s,
+                "request_s": self.constraints.request_timeout_s,
+                "finalize_reserve_s": self.constraints.finalize_reserve_s,
+                "tool_s": self.tool_timeout_s,
+                "run_wait_s": self.wait_timeout_s,
+            },
+            "provider_file": str(self.provider_file) if self.provider_file else None,
+            "output": {"dir": str(self.output_dir)},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentResult:
+    run_id: str
+    run_dir: Path
+    objective_outcome: ObjectiveOutcome | None
+    exit_code: int
+    status: str
+    stop_reason: str
+    effective_config_path: Path
+    events_path: str
+    reports: Mapping[str, str]
+    target_base_url: str
+
+
+# --------------------------------------------------------------------------- 검증 도우미
+class _Reader:
+    """한 파일에 대한 검증 도우미. 오류는 `<파일>: <JSON 경로>: <이유>` 형식이다."""
+
+    def __init__(self, source: Path) -> None:
+        self.source = source
+
+    def fail(self, path: str, why: str) -> ExperimentError:
+        return ExperimentError(f"{self.source}: {path}: {why}")
+
+    def obj(
+        self, value: Any, path: str, *, required: Sequence[str] = (), optional: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise self.fail(path, f"must be an object, got {_kind(value)}")
+        allowed = set(required) | set(optional)
+        unknown = sorted(set(value) - allowed)
+        if unknown:
+            raise self.fail(
+                path, f"unknown field(s) {unknown}; allowed: {sorted(allowed)} (no silent ignore)"
+            )
+        missing = [k for k in required if k not in value]
+        if missing:
+            raise self.fail(path, f"missing required field(s) {missing}")
+        return value
+
+    def string(
+        self, value: Any, path: str, *, max_len: int = 4000, pattern: re.Pattern | None = None
+    ) -> str:
+        if not isinstance(value, str):
+            raise self.fail(path, f"must be a string, got {_kind(value)}")
+        if not value.strip():
+            raise self.fail(path, "must not be blank")
+        if len(value) > max_len:
+            raise self.fail(path, f"must be at most {max_len} characters")
+        if pattern is not None and not pattern.fullmatch(value):
+            raise self.fail(path, f"{value!r} must match {pattern.pattern}")
+        return value
+
+    def integer(self, value: Any, path: str, lo: int, hi: int) -> int:
+        if type(value) is not int:  # bool은 int의 하위 클래스이므로 type()으로 비교한다
+            raise self.fail(path, f"must be an integer, got {_kind(value)}")
+        if not lo <= value <= hi:
+            raise self.fail(path, f"{value} is out of range [{lo}, {hi}]")
+        return value
+
+    def number(self, value: Any, path: str, lo: float, hi: float) -> float:
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise self.fail(path, f"must be a finite number, got {_kind(value)}")
+        if not lo < value <= hi:
+            raise self.fail(path, f"{value} is out of range ({lo}, {hi}]")
+        return float(value)
+
+    def boolean(self, value: Any, path: str) -> bool:
+        if type(value) is not bool:
+            raise self.fail(path, f"must be true or false, got {_kind(value)}")
+        return value
+
+    def strings(self, value: Any, path: str, *, min_items: int = 1) -> tuple[str, ...]:
+        if not isinstance(value, list) or len(value) < min_items or len(value) > 50:
+            raise self.fail(path, f"must be an array of {min_items}..50 strings")
+        return tuple(self.string(v, f"{path}[{i}]", max_len=253) for i, v in enumerate(value))
+
+
+def _kind(value: Any) -> str:
+    return "null" if value is None else type(value).__name__
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name} is not allowed")
+
+
+# --------------------------------------------------------------------------- 로더
+_BUDGET_RANGES: dict[str, tuple[int, int]] = {
+    "max_rounds": (1, 100),
+    "max_intents_per_round": (1, 50),
+    "max_total_intents": (1, 1000),
+    "max_total_steps": (1, 10_000),
+    "max_total_tool_calls": (1, 10_000),
+    "max_concurrency": (1, 16),
+    "max_no_progress_rounds": (1, 100),
+    "max_planner_steps_per_round": (1, 100),
+    "max_planner_tool_calls_per_round": (0, 100),
+}
+_TIME_FIELDS: dict[str, str] = {  # timeouts JSON 키 -> RunConstraints 필드 (모두 초)
+    "run_s": "max_run_seconds",
+    "planner_round_s": "planner_round_timeout_s",
+    "request_s": "request_timeout_s",
+    "finalize_reserve_s": "finalize_reserve_s",
+}
+_NULLABLE_TIMES = frozenset({"run_s", "planner_round_s", "request_s"})
+_TIME_MAX_S = 86_400
+WAIT_GRACE_S = 60.0  # 파생 run_wait_s = run_s + 이 값(엔진이 run_s 안에 끝내고 남는 여유)
+_LOOP_RANGES: dict[str, tuple[int, int]] = {
+    "max_steps": (1, 200),
+    "max_tool_calls": (1, 1000),
+    "repeat_call_limit": (1, 50),
+    "max_truncated_retries": (0, 20),
+    "stop_after_findings": (0, 100),
+}
+
+
+def load_experiment(path: str | Path) -> ExperimentConfig:
+    """JSON을 읽고 완전히 검증한다. 파일 읽기 외의 부작용(서버·네트워크·환경 읽기)은 없다."""
+    source = Path(path).expanduser()
+    try:
+        text = source.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ExperimentError(f"{source}: experiment file not found") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ExperimentError(f"{source}: cannot read experiment file: {exc}") from None
+    source = source.resolve()
+    try:
+        data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+    except ValueError as exc:  # JSONDecodeError 포함
+        raise ExperimentError(f"{source}: invalid JSON: {exc}") from None
+    r = _Reader(source)
+    base = source.parent
+
+    top = r.obj(
+        data,
+        "$",
+        required=("schema_version", "name", "objective", "target"),
+        optional=("budgets", "loop", "timeouts", "provider_file", "output"),
+    )
+    if top["schema_version"] != SCHEMA_VERSION:
+        raise r.fail(
+            "$.schema_version", f"must be {SCHEMA_VERSION!r}, got {top['schema_version']!r}"
+        )
+    name = r.string(top["name"], "$.name", max_len=64, pattern=_NAME_RE)
+    objective = r.string(top["objective"], "$.objective")
+
+    target = _load_target(r, top["target"])
+
+    b = r.obj(
+        top.get("budgets", {}), "$.budgets", optional=(*_BUDGET_RANGES, "stop_on_worker_failure")
+    )
+    budget: dict[str, Any] = {
+        k: r.integer(v, f"$.budgets.{k}", *_BUDGET_RANGES[k])
+        for k, v in b.items()
+        if k in _BUDGET_RANGES
+    }
+    if "stop_on_worker_failure" in b:
+        budget["stop_on_worker_failure"] = r.boolean(
+            b["stop_on_worker_failure"], "$.budgets.stop_on_worker_failure"
+        )
+    lp = r.obj(top.get("loop", {}), "$.loop", optional=tuple(_LOOP_RANGES))
+    loop_kwargs = {k: r.integer(v, f"$.loop.{k}", *_LOOP_RANGES[k]) for k, v in lp.items()}
+
+    t = r.obj(
+        top.get("timeouts", {}),
+        "$.timeouts",
+        optional=("run_wait_s", "tool_s", *_TIME_FIELDS),
+    )
+    defaults = RunConstraints()
+    times: dict[str, float | None] = {}
+    for key, attr in _TIME_FIELDS.items():
+        if key not in t:
+            times[key] = getattr(defaults, attr)
+        elif t[key] is None:
+            if key not in _NULLABLE_TIMES:
+                raise r.fail(f"$.timeouts.{key}", "must be a number (null is not allowed)")
+            times[key] = None
+        else:
+            times[key] = r.number(t[key], f"$.timeouts.{key}", 0, _TIME_MAX_S)
+    run_s, round_s, request_s = times["run_s"], times["planner_round_s"], times["request_s"]
+    reserve_s = times["finalize_reserve_s"]
+    assert reserve_s is not None
+    if run_s is not None:
+        if reserve_s >= run_s:
+            raise r.fail(
+                "$.timeouts.finalize_reserve_s",
+                f"{reserve_s:g} must be less than run_s ({run_s:g})",
+            )
+        for key, value in (("planner_round_s", round_s), ("request_s", request_s)):
+            if value is not None and value > run_s:
+                raise r.fail(f"$.timeouts.{key}", f"{value:g} must not exceed run_s ({run_s:g})")
+    tool_s = r.number(t.get("tool_s", ToolLimits().timeout_s), "$.timeouts.tool_s", 0, 600)
+    derived_wait = float(_TIME_MAX_S) if run_s is None else run_s + WAIT_GRACE_S
+    if "run_wait_s" in t:
+        wait_s = r.number(t["run_wait_s"], "$.timeouts.run_wait_s", 0, 2 * _TIME_MAX_S)
+        if run_s is not None and wait_s < run_s + 1.0:
+            raise r.fail(
+                "$.timeouts.run_wait_s",
+                f"{wait_s:g} must be >= run_s + 1 ({run_s + 1.0:g}) so the engine can finish "
+                "and synthesize before the manager cancels (omit it to derive run_s + "
+                f"{WAIT_GRACE_S:g})",
+            )
+    else:
+        wait_s = derived_wait
+
+    provider: Path | None = None
+    if (raw := top.get("provider_file")) is not None:
+        provider = _resolve(base, r.string(raw, "$.provider_file", max_len=1024))
+    out = r.obj(top.get("output", {}), "$.output", optional=("dir",))
+    out_raw = out.get("dir")
+    output_dir = (
+        _resolve(base, r.string(out_raw, "$.output.dir", max_len=1024))
+        if out_raw is not None
+        else Path("runs/experiments").resolve() / name
+    )
+    try:
+        constraints = RunConstraints(
+            **budget,
+            max_run_seconds=run_s,
+            planner_round_timeout_s=round_s,
+            request_timeout_s=request_s,
+            finalize_reserve_s=reserve_s,
+        )
+        loop = LoopLimits(**loop_kwargs)
+    except ValueError as exc:  # 방어용: 범위 검사를 통과했는데 라이브러리가 거부하는 경우
+        raise ExperimentError(f"{source}: {exc}") from None
+    return ExperimentConfig(
+        name=name,
+        objective=objective,
+        target=target,
+        constraints=constraints,
+        loop=loop,
+        tool_timeout_s=tool_s,
+        wait_timeout_s=wait_s,
+        output_dir=output_dir,
+        provider_file=provider,
+        source=source,
+    )
+
+
+def _resolve(base: Path, value: str) -> Path:
+    p = Path(value).expanduser()
+    return p if p.is_absolute() else (base / p).resolve()
+
+
+def _load_target(r: _Reader, raw: Any) -> TargetConfig:
+    if not isinstance(raw, dict):
+        raise r.fail("$.target", f"must be an object, got {_kind(raw)}")
+    t = r.obj(raw, "$.target", required=("base_url", "allowed_hosts"))
+    base_url = r.string(t["base_url"], "$.target.base_url", max_len=2048)
+    parts = urlsplit(base_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise r.fail("$.target.base_url", "must be an absolute http(s) URL with a host")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise r.fail("$.target.base_url", "must not contain credentials, query or fragment")
+    hosts = r.strings(t["allowed_hosts"], "$.target.allowed_hosts")
+    if parts.hostname not in hosts and parts.netloc not in hosts:
+        raise r.fail(
+            "$.target.allowed_hosts",
+            f"must include the target host {parts.hostname!r} (or {parts.netloc!r})",
+        )
+    return TargetConfig(base_url, hosts)
+
+
+# --------------------------------------------------------------------------- 유효 설정(비밀 없음)
+def _provider_selection(
+    cfg: ExperimentConfig, provider_file: str | Path | None
+) -> tuple[str, Path | None]:
+    """(출처, 경로). 우선순위: 인자 > JSON > 환경(LLM_PROVIDER_FILE, 실행 시점에 확인)."""
+    if provider_file is not None and str(provider_file) != "":
+        return "cli", Path(provider_file).expanduser().resolve()
+    if cfg.provider_file is not None:
+        return "config", cfg.provider_file
+    return "env", None
+
+
+def effective_config(
+    cfg: ExperimentConfig,
+    *,
+    out_dir: str | Path | None = None,
+    provider_file: str | Path | None = None,
+) -> dict[str, Any]:
+    """CLI 덮어쓰기를 반영한 설정. 키 값·.env는 읽지 않는다(provider는 경로만 기록)."""
+    data = cfg.to_dict()
+    if out_dir is not None:
+        data["output"] = {"dir": str(Path(out_dir).expanduser().resolve())}
+    source, path = _provider_selection(cfg, provider_file)
+    data["provider_file"] = str(path) if path else None
+    data["provider_selection"] = {
+        "source": source,
+        "file": str(path) if path else None,
+        "exists": path.is_file() if path else None,
+        "note": "source=env: LLM_PROVIDER_FILE is read at run time"
+        if source == "env"
+        else "api key is read from the env var named in the provider JSON at run time",
+    }
+    data["source"] = str(cfg.source)
+    return data
+
+
+# --------------------------------------------------------------------------- 러너
+def run_experiment(
+    cfg: ExperimentConfig,
+    *,
+    model: ModelClient | None = None,  # 테스트 전용 주입 지점(문서화하지 않는 비공개 용도)
+    out_dir: str | Path | None = None,
+    provider_file: str | Path | None = None,
+) -> ExperimentResult:
+    """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
+
+    모델은 provider JSON(`HarnessConfig.from_env(provider_file=...)`)에서만 온다. 모든 설정·
+    provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
+    """
+    base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
+    _, chosen = _provider_selection(cfg, provider_file)
+
+    # 1) 서버·스레드 이전에 모델/provider 선택을 확정한다(없으면 ConfigError, 대체 없음).
+    base_config = (
+        HarnessConfig() if model is not None else HarnessConfig.from_env(provider_file=chosen)
+    )
+    run_id = f"{cfg.name}-{uuid4().hex[:8]}"
+    run_dir = base_dir / run_id
+    record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
+    if model is None:
+        record["provider_selection"]["model"] = base_config.model.model
+        record["provider_selection"]["file"] = (
+            base_config.model.provider_file or record["provider_selection"]["file"]
+        )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    effective_path = run_dir / EFFECTIVE_CONFIG_NAME
+    effective_path.write_text(
+        json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    base_url, hosts = cfg.target.base_url.rstrip("/"), cfg.target.allowed_hosts
+    harness_config = dataclasses.replace(
+        base_config,
+        loop=cfg.loop,
+        tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
+        policy=PolicyConfig(allowed_hosts=hosts),
+        log_dir=base_dir,
+    )
+    harness = Harness(harness_config, model=model)
+    spec = ObjectiveSpec(
+        objective=cfg.objective.replace(_PLACEHOLDER, base_url),
+        scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
+        constraints=cfg.constraints,
+        metadata={"experiment": cfg.name},
+    )
+    manager = harness.create_manager(out_dir=base_dir)
+    try:
+        manager.start_run(spec, run_id=run_id, background=True)
+        try:
+            snapshot = manager.wait(run_id, timeout_s=cfg.wait_timeout_s)
+        except (TimeoutError, KeyboardInterrupt) as exc:
+            manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
+            try:
+                snapshot = manager.wait(run_id, timeout_s=15.0)
+            except TimeoutError:
+                # Still settling after cancel: report the current (non-terminal) snapshot;
+                # a missing/non-terminal outcome maps to exit code 1.
+                snapshot = manager.get_snapshot(run_id)
+        result = manager.get_result(run_id)
+        outcome = result.objective_outcome if result is not None else None
+        artifacts = manager.get_artifacts(run_id)
+        return ExperimentResult(
+            run_id=run_id,
+            run_dir=run_dir,
+            objective_outcome=outcome,
+            exit_code=objective_exit_code(outcome),
+            status=snapshot.status.value,
+            stop_reason=result.stop_reason.value if result is not None else "",
+            effective_config_path=effective_path,
+            events_path=str(artifacts.get("events_path", "")),
+            reports=dict(artifacts.get("reports", {}) or {}),
+            target_base_url=base_url,
+        )
+    finally:
+        manager.shutdown()
+
+
+# --------------------------------------------------------------------------- CLI
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="base-harness-experiment", description="experiment-1 JSON 설정 검증/실행"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_ in (
+        ("check", "검증하고 유효 설정만 출력(모델·네트워크·서버 없음)"),
+        ("run", "live 실험을 실행(provider 필요)"),
+    ):
+        p = sub.add_parser(name, help=help_)
+        p.add_argument("config", type=Path, help="experiments/*.json")
+        p.add_argument("--provider-file", help="provider-1 JSON (JSON provider_file보다 우선)")
+        p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        cfg = load_experiment(args.config)
+        if args.command == "check":
+            print(
+                json.dumps(
+                    effective_config(cfg, out_dir=args.out_dir, provider_file=args.provider_file),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        result = run_experiment(cfg, out_dir=args.out_dir, provider_file=args.provider_file)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return CONFIG_ERROR_EXIT
+    outcome = result.objective_outcome.value if result.objective_outcome else "none"
+    print(f"run_id={result.run_id} status={result.status} stop_reason={result.stop_reason}")
+    print(f"objective_outcome={outcome} exit_code={result.exit_code}")
+    print(f"run_dir={result.run_dir}")
+    print(f"effective_config={result.effective_config_path}")
+    print(f"events={result.events_path}")
+    return result.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

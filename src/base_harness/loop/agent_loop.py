@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from base_harness.config import LoopLimits
+from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError
 from base_harness.loop.prompts import DEFAULT_SYSTEM_PROMPT
 from base_harness.protocols import (
@@ -58,6 +59,7 @@ class _RunState:
     truncated_count: int = 0
     # 도구 출력 경계 표식. 실행마다 새로 만들어 대상이 미리 알고 닫을 수 없게 한다.
     boundary: str = field(default_factory=lambda: uuid4().hex[:16])
+    timed_out: bool = False  # 시간 예산이 소진되어 남은 도구 호출을 건너뜀
     flagged: dict[str, tuple[str, ...]] = field(default_factory=dict)  # call_id → 인젝션 신호
 
 
@@ -103,6 +105,10 @@ class AgentLoop:
         )
         reason = StopReason.MAX_STEPS
         for step in range(1, self._limits.max_steps + 1):
+            if self._time_is_up():
+                state.error = "time budget exhausted before step"
+                reason = StopReason.TIMEOUT
+                break
             state.steps = step
             try:
                 response = self._request(state)
@@ -111,7 +117,11 @@ class AgentLoop:
                 self._sink.emit(
                     EventType.MODEL_ERROR, step=step, error=state.error, retryable=exc.retryable
                 )
-                reason = StopReason.MODEL_ERROR
+                reason = (
+                    StopReason.TIMEOUT
+                    if isinstance(exc, DeadlineExceeded) or self._time_is_up()
+                    else StopReason.MODEL_ERROR
+                )
                 break
             self._record_response(state, response)
             if response.finish_reason is FinishReason.LENGTH:
@@ -129,6 +139,10 @@ class AgentLoop:
             if finding_limit_reached:
                 reason = StopReason.COMPLETED
                 break
+            if state.timed_out:
+                state.error = "time budget exhausted during tool calls"
+                reason = StopReason.TIMEOUT
+                break
             if budget_exhausted:
                 reason = StopReason.MAX_TOOL_CALLS
                 break
@@ -136,6 +150,12 @@ class AgentLoop:
 
     def _timestamp(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
+
+    @staticmethod
+    def _time_is_up() -> bool:
+        """Ambient deadline exhausted? (None/unbounded never expires.) Checked between steps."""
+        deadline = current_deadline()
+        return deadline is not None and deadline.expired()
 
     def _request(self, state: _RunState) -> ModelResponse:
         self._sink.emit(
@@ -194,7 +214,11 @@ class AgentLoop:
                 else call.raw_arguments,
             )
             count = state.repeats.get(key, 0)
-            if self._finding_limit_reached(state):
+            if self._time_is_up():
+                state.timed_out = True
+                result = self._skipped(call, "time budget exhausted; no more tool calls")
+                self._sink.emit(EventType.GUARD, kind="time_budget")
+            elif self._finding_limit_reached(state):
                 finding_limit_reached = True
                 result = self._skipped(
                     call, "finding limit reached; no more tool calls are allowed for this run"

@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
+from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import ModelError, PlanningError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
@@ -148,6 +149,8 @@ class Planner:
             response = self._model.complete(
                 [Message("system", prompt), Message("user", objective)], []
             )
+        except DeadlineExceeded:
+            raise
         except ModelError as exc:
             raise PlannerError(f"planning model failed: {exc}") from exc
         if response.finish_reason is not FinishReason.STOP:

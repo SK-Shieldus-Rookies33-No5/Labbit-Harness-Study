@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
+import math
 import re
 import select
 import socket
@@ -80,6 +81,13 @@ _CONSTRAINT_POS_INTS = (
     "max_planner_steps_per_round",
     "max_plan_chars",
 )
+# 시간 예산(초). None 허용 여부는 RunConstraints와 같다.
+_CONSTRAINT_TIMES = {
+    "max_run_seconds": True,
+    "planner_round_timeout_s": True,
+    "request_timeout_s": True,
+    "finalize_reserve_s": False,
+}
 
 
 @runtime_checkable
@@ -315,9 +323,7 @@ def _parse_report_vulnerability_ids(raw: Any) -> tuple[str, ...]:
         or not 1 <= len(raw) <= _MAX_REPORT_VULNS
         or any(not isinstance(x, str) or not x.strip() or len(x) > 256 for x in raw)
     ):
-        raise _bad_request(
-            f"vulnerability_ids must be 1..{_MAX_REPORT_VULNS} nonblank strings"
-        )
+        raise _bad_request(f"vulnerability_ids must be 1..{_MAX_REPORT_VULNS} nonblank strings")
     ids = tuple(x.strip() for x in raw)
     if len(set(ids)) != len(ids):
         raise _bad_request("vulnerability_ids must be unique")
@@ -543,6 +549,7 @@ def _parse_constraints(raw: Any) -> RunConstraints:
         "max_planner_tool_calls_per_round",
         "stop_on_worker_failure",
         "planner_tools",
+        *_CONSTRAINT_TIMES,
     }
     _check_keys(raw, allowed, "constraints")
     kwargs: dict[str, Any] = {}
@@ -560,6 +567,20 @@ def _parse_constraints(raw: Any) -> RunConstraints:
                 HTTPStatus.BAD_REQUEST, "invalid_constraints", "invalid planner tool cap"
             )
         kwargs["max_planner_tool_calls_per_round"] = v
+    for k, nullable in _CONSTRAINT_TIMES.items():
+        if k not in raw:
+            continue
+        v = raw[k]
+        if v is None and nullable:
+            kwargs[k] = None
+        elif type(v) not in (int, float) or not math.isfinite(v) or v <= 0 or v > 86_400:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_constraints",
+                f"{k} must be a number in (0, 86400]" + (" or null" if nullable else ""),
+            )
+        else:
+            kwargs[k] = float(v)
     if "stop_on_worker_failure" in raw:
         if type(raw["stop_on_worker_failure"]) is not bool:
             raise _HttpApiError(
@@ -568,7 +589,10 @@ def _parse_constraints(raw: Any) -> RunConstraints:
         kwargs["stop_on_worker_failure"] = raw["stop_on_worker_failure"]
     if "planner_tools" in raw:
         kwargs["planner_tools"] = _parse_str_list(raw["planner_tools"], "constraints.planner_tools")
-    return RunConstraints(**kwargs)
+    try:
+        return RunConstraints(**kwargs)
+    except ValueError as exc:
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_constraints", str(exc)) from None
 
 
 def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None, bool]:
@@ -1056,7 +1080,11 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 "vulnerability_id cannot be combined with intent_id, worker_run_id, or target",
             )
         for key in (
-            "intent_id", "worker_run_id", "transaction_id", "target", "text_query",
+            "intent_id",
+            "worker_run_id",
+            "transaction_id",
+            "target",
+            "text_query",
             "vulnerability_id",
         ):
             val = self._query_one(query, key)
@@ -1101,8 +1129,13 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         _check_keys(
             payload,
             {
-                "auto_discover", "note", "strict", "include_persisted_revalidation",
-                "vulnerability_ids", "max_auto_candidates", "bindings",
+                "auto_discover",
+                "note",
+                "strict",
+                "include_persisted_revalidation",
+                "vulnerability_ids",
+                "max_auto_candidates",
+                "bindings",
             },
             "report",
         )
@@ -1132,13 +1165,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 )
             options["note"] = payload["note"]
         self._require_not_shutting_down()
-        self._send_json(
-            HTTPStatus.OK, self._run_operation("update_report", run_id, options)
-        )
+        self._send_json(HTTPStatus.OK, self._run_operation("update_report", run_id, options))
 
-    def _run_operation(
-        self, name: str, run_id: str, options: dict[str, Any]
-    ) -> dict[str, Any]:
+    def _run_operation(self, name: str, run_id: str, options: dict[str, Any]) -> dict[str, Any]:
         """Run a post-run operation; the revision comes only from that same call."""
         manager = self.server.manager
         operation = getattr(manager, f"{name}_operation", None)
@@ -1201,9 +1230,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 )
             options["required_headers"] = tuple(h.lower() for h in hdrs)
         self._require_not_shutting_down()
-        self._send_json(
-            HTTPStatus.OK, self._run_operation("revalidate_run", run_id, options)
-        )
+        self._send_json(HTTPStatus.OK, self._run_operation("revalidate_run", run_id, options))
 
     def _handle_get_events(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query, {"after_seq", "limit", "intent_id", "stream"})

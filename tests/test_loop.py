@@ -8,6 +8,7 @@ from uuid import UUID
 import pytest
 
 from base_harness.config import LoopLimits
+from base_harness.deadline import Deadline, deadline_scope
 from base_harness.errors import ModelError
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.types import (
@@ -415,7 +416,11 @@ def test_run_end_emitted_once_for_every_stop_reason(reason: StopReason) -> None:
     else:
         script = [response()]
     loop, _, _, sink = setup_loop(script, limits=limits)
-    result = loop.run("task")
+    if reason is StopReason.TIMEOUT:  # needs an already-exhausted ambient deadline
+        with deadline_scope(Deadline(-1.0, clock=lambda: 0.0)):
+            result = loop.run("task")
+    else:
+        result = loop.run("task")
     assert result.stop_reason is reason
     assert len(sink.data(EventType.RUN_END)) == 1
     assert sink.events[-1][0] is EventType.RUN_END
