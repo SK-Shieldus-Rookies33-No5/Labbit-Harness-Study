@@ -16,6 +16,30 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 _SAFE_NAME = re.compile(r"[a-zA-Z0-9:-]{1,40}\Z")
+_MIME_PART = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}"
+_MEDIA_TYPE = re.compile(rf"{_MIME_PART}/{_MIME_PART}")
+_VOID = frozenset(
+    [
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    ]
+)
+_TAG_PREFIX = re.compile(r"<[^\s/>]+")
+_RAW_ATTRIBUTE = re.compile(
+    r"""\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
+)
 _MAX_GROUPS = 20
 
 
@@ -28,6 +52,8 @@ class _ReflectionParser(HTMLParser):
         super().__init__(convert_charrefs=False)
         self.marker = marker
         self.stack: list[str] = []
+        self.open_counts: dict[str, int] = {}
+        self.normalization_uncertain = False
         self.groups: dict[tuple[str, str, str], int] = {}
 
     def _record(self, value: str | None, kind: str, tag: str = "", attribute: str = "") -> None:
@@ -39,24 +65,48 @@ class _ReflectionParser(HTMLParser):
             self.groups[key] = self.groups.get(key, 0) + count
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        for attribute, value in attrs:
-            self._record(value, "attribute_value", tag, attribute)
-        self.stack.append(tag)
+        self.handle_startendtag(tag, attrs)
+        if tag not in _VOID:
+            self.stack.append(tag)
+            self.open_counts[tag] = self.open_counts.get(tag, 0) + 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # HTMLParser decodes attribute values even with convert_charrefs=False.
+        raw_tag = self.get_starttag_text()
+        if "&" in raw_tag and any(value and self.marker in value for _, value in attrs):
+            prefix = _TAG_PREFIX.match(raw_tag)
+            pos = prefix.end() if prefix else 0
+            for attribute, value in attrs:
+                match = _RAW_ATTRIBUTE.match(raw_tag, pos)
+                if not match or match[1].lower() != attribute:
+                    self.normalization_uncertain = True
+                    break
+                raw_value = match[2] or match[3] or match[4] or ""
+                if raw_value.count(self.marker) != (value or "").count(self.marker):
+                    self.normalization_uncertain = True
+                    break
+                pos = match.end()
+            if raw_tag[pos:].strip() not in {">", "/>"}:
+                self.normalization_uncertain = True
         for attribute, value in attrs:
             self._record(value, "attribute_value", tag, attribute)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self.stack:
-            self.stack = self.stack[: len(self.stack) - 1 - self.stack[::-1].index(tag)]
+        if tag in self.open_counts:
+            while self.stack:
+                popped = self.stack.pop()
+                self.open_counts[popped] -= 1
+                if not self.open_counts[popped]:
+                    del self.open_counts[popped]
+                if popped == tag:
+                    break
 
     def handle_data(self, data: str) -> None:
-        if "script" in self.stack:
+        if "script" in self.open_counts:
             kind = "script_text"
-        elif "style" in self.stack:
+        elif "style" in self.open_counts:
             kind = "style_text"
-        elif "textarea" in self.stack or "title" in self.stack:
+        elif "textarea" in self.open_counts or "title" in self.open_counts:
             kind = "raw_text"
         else:
             kind = "html_text"
@@ -69,7 +119,11 @@ class _ReflectionParser(HTMLParser):
 def _media_type(response: dict[str, Any]) -> str:
     for item in response.get("headers") or []:
         if item.get("name", "").lower() == "content-type":
-            return item.get("value", "").split(";", 1)[0].strip().lower()
+            value = item.get("value")
+            if not isinstance(value, str):
+                return ""
+            media_type = value.split(";", 1)[0].strip(" \t")
+            return media_type.lower() if _MEDIA_TYPE.fullmatch(media_type) else ""
     return ""
 
 
@@ -122,7 +176,7 @@ def xss_reflection_context_tool(store: TransactionStore) -> ToolSpec:
                     {"context": kind, "tag": tag, "attribute": attribute, "count": count}
                     for (kind, tag, attribute), count in list(parser.groups.items())[:_MAX_GROUPS]
                 ]
-                if classified_occurrences > raw_occurrences:
+                if parser.normalization_uncertain or classified_occurrences > raw_occurrences:
                     status, reason = "ambiguous", "PARSER_NORMALIZATION_MISMATCH"
                     contexts = []
                 elif raw_occurrences == 0:

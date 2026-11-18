@@ -132,3 +132,56 @@ def test_tool_schema_rejects_active_payload_as_marker() -> None:
         ToolContext("run", "context", frozenset({"response"})),
     )
     assert result.status is ToolStatus.INVALID_ARGS
+
+
+def test_raw_attribute_name_cannot_compensate_for_decoded_value() -> None:
+    html = f'<input {MARKER}="label" title="XSSMARK_1234&#53;"/>'
+    _, analysis = _analyze(_record(html))
+    assert analysis["raw_occurrences"] == analysis["classified_occurrences"] == 1
+    assert analysis["analysis_status"] == "ambiguous"
+    assert analysis["contexts"] == []
+
+
+def test_deep_stack_with_void_elements_and_unmatched_closes() -> None:
+    from base_harness.tools.builtin.xss_context import _ReflectionParser
+
+    parser = _ReflectionParser(MARKER)
+    parser.feed("<form><input><br></form>" * 4000 + "<input>" * 4000)
+    assert parser.stack == []
+    parser.feed("<section>" + "<div>text</missing>" * 4000)
+    assert parser.stack == ["section"] + ["div"] * 4000
+    assert parser.open_counts == {"section": 1, "div": 4000}
+
+    parser.feed("</section>")
+    assert parser.stack == []
+    assert parser.open_counts == {}
+
+    parser.feed(f"<textarea>{MARKER}</textarea>{MARKER}")
+    parser.close()
+    assert parser.stack == []
+    assert parser.groups == {("raw_text", "", ""): 1, ("html_text", "", ""): 1}
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("text/html extra words", ""),
+        ("a/" + "b" * 128, ""),
+        ("text/html\n", ""),
+        (" Text/HTML ; charset=UTF-8", "text/html"),
+        ("Application/LD+JSON", "application/ld+json"),
+    ],
+)
+def test_media_type_output_is_bounded(header: str, expected: str) -> None:
+    _, analysis = _analyze(_record(MARKER, media_type=header))
+    assert analysis["media_type"] == expected
+    assert analysis["analysis_status"] == ("analyzed" if expected == "text/html" else "unsupported")
+
+
+def test_literal_attribute_marker_with_unrelated_reference() -> None:
+    html = f'<a href="?first=1&amp;second={MARKER}" title="&quot;">label</a>'
+    _, analysis = _analyze(_record(html))
+    assert analysis["analysis_status"] == "analyzed"
+    assert analysis["contexts"] == [
+        {"context": "attribute_value", "tag": "a", "attribute": "href", "count": 1}
+    ]
