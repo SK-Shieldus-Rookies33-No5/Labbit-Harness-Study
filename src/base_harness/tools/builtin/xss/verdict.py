@@ -99,6 +99,11 @@ class XssObservationStore:
                     "observation_complete",
                     "response_modified",
                     "devtools_injected",
+                    "baseline_literal_value_visible",
+                    "baseline_dom_element_created",
+                    "baseline_probe_executed",
+                    "baseline_reproduced_after_reload",
+                    "baseline_observation_complete",
                 ):
                     value = observation.get(key)
                     if type(value) is bool:
@@ -113,9 +118,21 @@ class XssObservationStore:
                         record[key] = value
                 if observation.get("render_mode") in ("text", "html"):
                     record["render_mode"] = observation["render_mode"]
+                if observation.get("observation_kind") in {"reflected", "dom"}:
+                    record["observation_kind"] = observation["observation_kind"]
+                    for field, label in (
+                        ("baseline_url", "baseline_url_sha256"),
+                        ("display_url", "probe_url_sha256"),
+                    ):
+                        value = observation.get(field)
+                        if isinstance(value, str):
+                            record[label] = hashlib.sha256(value.encode("utf-8")).hexdigest()
                 window = observation.get("observation_window_ms")
                 if type(window) is int and window >= 0:
                     record["observation_window_ms"] = window
+                baseline_window = observation.get("baseline_observation_window_ms")
+                if type(baseline_window) is int and baseline_window >= 0:
+                    record["baseline_observation_window_ms"] = baseline_window
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 

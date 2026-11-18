@@ -22,6 +22,7 @@ from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.discovery import xss_discover_inputs_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
+from .xss.reflected_dom import xss_browser_probe_tool
 from .xss.verdict import XssObservationStore, xss_verify_stored_tool
 from .xss.xss_context import xss_reflection_context_tool
 
@@ -44,6 +45,7 @@ __all__ = [
     "XssObservationStore",
     "BrowserObserver",
     "xss_browser_observe_tool",
+    "xss_browser_probe_tool",
     "xss_verify_stored_tool",
 ]
 
@@ -86,7 +88,14 @@ def default_tools(
                     xss_browser_observer,
                     policy=xss_browser_policy,
                     auth_store=auth_store,
-                )
+                ),
+                xss_browser_probe_tool(
+                    store,
+                    observations,
+                    xss_browser_observer,
+                    policy=xss_browser_policy,
+                    auth_store=auth_store,
+                ),
             ]
             if xss_live_browser
             else []

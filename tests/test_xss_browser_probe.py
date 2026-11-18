@@ -1,0 +1,198 @@
+"""Reflected/DOM browser probes require linked HTTP evidence and trusted observation."""
+
+import httpx
+import pytest
+
+from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin import XssObservationStore, default_tools
+from base_harness.tools.builtin.xss.browser_runtime import (
+    BrowserObservationRequest,
+    BrowserObservationResult,
+)
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import ToolContext
+
+PROBE_ID = "__xss_probe"
+VALUE = f"offline-marker-{PROBE_ID}"
+BASE = "https://site.test/page"
+
+
+def _case(
+    mode: str, *, rotated: bool = False, edit=None, clear_on_control=False, contaminated=False
+):
+    requests = []
+    observed = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        body = "<html>old</html>" if len(requests) == 1 else f"<html>{VALUE}</html>"
+        if mode == "dom":
+            body = "<html>static</html>"
+        return httpx.Response(200, text=body, headers={"Content-Type": "text/html"})
+
+    def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
+        observed.append(request)
+        active = len(observed) == 2
+        if not active and clear_on_control:
+            auth.clear()
+        return BrowserObservationResult(
+            observation_complete=True,
+            render_mode="html" if active else "text",
+            literal_value_visible=False,
+            dom_element_created=active,
+            probe_executed=active,
+            reproduced_after_reload=True,
+            probe_before_render=None,
+            probe_after_render=1 if active or contaminated else None,
+            probe_after_reload=1 if active else None,
+            requests_seen=2,
+            observation_window_ms=1000,
+        )
+
+    store = TransactionStore()
+    observations = XssObservationStore()
+    auth = AuthContextStore()
+    auth.register("owner", origin="https://site.test", headers={"Authorization": "Bearer one"})
+    tools = {
+        tool.name: tool
+        for tool in default_tools(
+            store,
+            ToolLimits(),
+            auth_store=auth,
+            transport=httpx.MockTransport(respond),
+            xss_observations=observations,
+            xss_live_browser=True,
+            xss_browser_policy=PolicyConfig(allowed_hosts=("site.test",)),
+            xss_browser_observer=observe,
+        )
+    }
+    if mode == "reflected":
+        baseline_url = BASE + "?q=old"
+        probe_url = str(httpx.URL(BASE, params={"q": VALUE}))
+    else:
+        baseline_url = BASE + "#/?q=old"
+        probe_url = BASE + "#/?" + str(httpx.QueryParams({"q": VALUE}))
+    for call_id, url in (("baseline", baseline_url), ("probe", probe_url)):
+        output = tools["http_request"].handler(
+            {"url": url, "auth_context_id": "owner"}, ToolContext("run", call_id)
+        )
+        assert not output.is_error, output.content
+    if rotated:
+        headers = store.get("run", "probe")["request"]["headers"]
+        next(header for header in headers if header["name"].lower() == "authorization")["value"] = (
+            "Bearer two"
+        )
+    if edit:
+        edit(store.get("run", "baseline"), store.get("run", "probe"))
+    arguments = {
+        "baseline_call_id": "baseline",
+        "probe_call_id": "probe",
+        "mode": mode,
+        "probe_id": PROBE_ID,
+        "parameter": "q",
+    }
+    return tools, observations, observed, arguments
+
+
+@pytest.mark.parametrize("mode", ["reflected", "dom"])
+def test_probe_records_only_operator_browser_observation(mode):
+    tools, observations, observed, arguments = _case(mode)
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert not output.is_error, output.content
+    assert len(observed) == 2
+    record = observations.get("run", "browser")
+    assert record["source_kind"] == "browser_runtime"
+    assert record["observation_kind"] == mode
+    assert VALUE not in output.content and "Bearer one" not in output.content
+    assert "#" not in output.content and "?q=" not in output.content
+    assert not output.findings
+    assert record["baseline_transaction_id"] == "baseline"
+    assert record["source_transaction_id"] == "probe"
+
+
+def test_browser_probe_rejects_credential_drift():
+    tools, observations, observed, arguments = _case("reflected", rotated=True)
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert output.is_error and not observed
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_rejects_incomplete_http_references():
+    tools, observations, observed, arguments = _case("reflected")
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"probe"}))
+    )
+    assert output.is_error and not observed
+    assert observations.get("run", "browser") is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "partial",
+        "range",
+        "duplicate_content_type",
+        "missing_execution",
+        "request_body",
+        "query_order",
+        "fragment_authority",
+        "different_body",
+        "secret",
+        "invalid_escape",
+    ],
+)
+def test_invalid_dom_evidence_stops_before_observer(change):
+    def edit(base, probe):
+        if change == "partial":
+            probe["response"]["status"] = 206
+        elif change == "range":
+            probe["response"]["headers"].append({"name": "Content-Range", "value": "bytes 0-1/2"})
+        elif change == "duplicate_content_type":
+            probe["response"]["headers"].append({"name": "Content-Type", "value": "text/plain"})
+        elif change == "request_body":
+            base["request"]["body"] = {"state": "captured", "text": "extra", "truncated": False}
+        elif change == "missing_execution":
+            probe["execution"].pop("timeout")
+        elif change == "different_body":
+            probe["response"]["body"]["text"] = "other document"
+        elif change == "fragment_authority":
+            probe["request"]["url"] = probe["request"]["url"].replace("#/", "#//other.test/")
+        elif change == "query_order":
+            base["request"]["url"] = base["request"]["url"].replace("?q=", "?view=all&q=")
+            probe["request"]["url"] += "&view=all"
+        else:
+            suffix = "&token=test-private-value" if change == "secret" else "&view=%FF"
+            for r in (base, probe):
+                r["request"]["url"] += suffix
+
+    tools, store, seen, args = _case("dom", edit=edit)
+    result = tools["xss_browser_probe"].handler(
+        args, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert result.is_error and not seen and store.get("run", "browser") is None
+    assert "test-private-value" not in result.content
+
+
+@pytest.mark.parametrize("option", ["clear_on_control", "contaminated"])
+def test_probe_is_not_visited_after_invalid_control(option):
+    tools, store, seen, args = _case("dom", **{option: True})
+    result = tools["xss_browser_probe"].handler(
+        args, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert result.is_error and len(seen) == 1 and store.get("run", "browser") is None
+
+
+def test_scan_scope_mismatch_prevents_even_the_control_visit():
+    tools, store, seen, args = _case("dom")
+    result = tools["xss_browser_probe"].handler(
+        args,
+        ToolContext(
+            "run", "browser", frozenset({"baseline", "probe"}), scan_target=BASE + "/other"
+        ),
+    )
+    assert result.is_error and not seen and store.get("run", "browser") is None
