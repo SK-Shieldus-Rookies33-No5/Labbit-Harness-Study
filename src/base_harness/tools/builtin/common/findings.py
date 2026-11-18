@@ -38,12 +38,25 @@ def _is_xss_check(check: str) -> bool:
     return "xss" in words or "xss" in "".join(words) or "crosssitescripting" in "".join(words)
 
 
+def _is_file_download_check(check: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", check).casefold()
+    words = re.findall(r"[^\W_]+", normalized)
+    joined = "".join(words)
+    return joined in {
+        "filedownload",
+        "filedownloadpathtraversal",
+        "pathtraversal",
+        "directorytraversal",
+    }
+
+
 def report_finding_tool(
     store: TransactionStore | None = None,
     *,
     require_sqli_verifier: bool = False,
     require_bola_verifier: bool = False,
     require_xss_verifier: bool = False,
+    require_file_download_verifier: bool = False,
 ) -> ToolSpec:
     """증거 참조와 판정의 일관성을 검사하는 도구를 만든다.
 
@@ -75,6 +88,19 @@ def report_finding_tool(
         ):
             return ToolOutput(
                 "XSS PASS/FAIL must use a deterministic XSS verifier; this tool accepts REVIEW",
+                is_error=True,
+            )
+        if (
+            require_file_download_verifier
+            and (
+                _is_file_download_check(arguments["check"])
+                or _is_file_download_check(context.scan_check)
+            )
+            and arguments["verdict"] != "REVIEW"
+        ):
+            return ToolOutput(
+                "File download PASS/FAIL must use file_download_verify; "
+                "this tool accepts REVIEW",
                 is_error=True,
             )
         evidence = tuple(
@@ -130,6 +156,11 @@ def report_finding_tool(
             "reference to that earlier capture, not as a new request."
             + (" For BOLA/IDOR, this tool accepts REVIEW only." if require_bola_verifier else "")
             + (" For XSS, this tool accepts REVIEW only." if require_xss_verifier else "")
+            + (
+                " For file download, this tool accepts REVIEW only."
+                if require_file_download_verifier
+                else ""
+            )
         ),
         parameters={
             "type": "object",

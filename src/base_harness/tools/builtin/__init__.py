@@ -96,6 +96,7 @@ def default_tools(
             require_sqli_verifier=True,
             require_bola_verifier=True,
             require_xss_verifier=True,
+            require_file_download_verifier=True,
         ),
         *sqli_tools(store),
         *blind_sqli_tools(store),

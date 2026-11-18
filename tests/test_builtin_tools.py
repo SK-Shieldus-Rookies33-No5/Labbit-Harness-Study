@@ -257,6 +257,59 @@ def test_default_report_requires_xss_verifier(check, verdict):
     assert output.is_error == (verdict != "REVIEW")
 
 
+@pytest.mark.parametrize(
+    "check",
+    [
+        "file-download-path-traversal",
+        "file_download_path_traversal",
+        "file download",
+        "path traversal",
+        "directory traversal",
+        "ＦＩＬＥ－ＤＯＷＮＬＯＡＤ－ＰＡＴＨ－ＴＲＡＶＥＲＳＡＬ",
+    ],
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_requires_file_download_verifier(check, verdict):
+    report = next(
+        tool
+        for tool in default_tools(TransactionStore(), ToolLimits())
+        if tool.name == "report_finding"
+    )
+    output = report.handler(
+        {**finding_args(verdict), "check": check, "evidence": [{"call_id": "http1"}]},
+        CONTEXT,
+    )
+    if verdict == "REVIEW":
+        assert not output.is_error and output.findings[0].verdict == verdict
+    else:
+        assert output.is_error and "file_download_verify" in output.content
+        assert not output.findings
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+@pytest.mark.parametrize("scan_check", ["file-download-path-traversal", "file-download-integrity"])
+def test_file_download_scan_scope_with_different_finding_label(scan_check, verdict):
+    report = next(
+        tool
+        for tool in default_tools(TransactionStore(), ToolLimits())
+        if tool.name == "report_finding"
+    )
+    context = ToolContext("run", "finding", frozenset({"http1"}), scan_check=scan_check)
+    output = report.handler(
+        {
+            **finding_args(verdict),
+            "check": "file-download-content-type",
+            "evidence": [{"call_id": "http1"}],
+        },
+        context,
+    )
+    if scan_check == "file-download-path-traversal" and verdict != "REVIEW":
+        assert output.is_error and "file_download_verify" in output.content
+        assert not output.findings
+    else:
+        assert not output.is_error and output.findings[0].verdict == verdict
+
+
 def test_bola_review_rejects_quote_missing_from_stored_response() -> None:
     args = {**quoted("200", "/response/status"), "check": "IDOR", "verdict": "REVIEW"}
     report = report_finding_tool(stored(), require_bola_verifier=True)
