@@ -1083,6 +1083,7 @@ class _ForwardingEventSink:
                 "call_id": raw_data.get("call_id"),
                 "name": raw_data.get("name"),
                 "status": raw_data.get("status"),
+                "synthetic": raw_data.get("synthetic", False),
                 "duration_ms": raw_data.get("duration_ms"),
                 "truncated": raw_data.get("truncated"),
                 "preview": redact_event_data(str(raw_data.get("content", "")), max_str_chars=240),
@@ -1263,7 +1264,7 @@ def _summarize_worker(
                 preview=str(redact_event_data(raw_content, max_str_chars=300)),
             )
         )
-        if status is ToolStatus.OK and call_id not in finding_calls:
+        if status is ToolStatus.OK and call_id not in finding_calls and not data.get("synthetic"):
             evidence_ids.append(call_id)
             if target:
                 add_asset(target)

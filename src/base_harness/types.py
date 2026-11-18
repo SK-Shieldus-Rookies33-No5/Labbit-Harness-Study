@@ -132,6 +132,7 @@ class ToolOutput:
     content: str
     findings: tuple[Finding, ...] = ()
     is_error: bool = False
+    synthetic: bool = False  # 합성 테스트 관찰은 성공해도 판정 근거에서 제외한다.
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +141,7 @@ class ToolContext:
 
     run_id: str
     call_id: str
-    evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 이미 끝난(OK) 도구 호출 id
+    evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 근거로 사용할 수 있는 호출 ID
     timeout_s: float = 30.0
 
 
@@ -189,6 +190,7 @@ class ToolResult:
     duration_ms: int = 0
     truncated: bool = False
     approval_ref: str = ""  # 이 실행을 허용한 승인 기록(상태 변경 도구)
+    synthetic: bool = False
 
     @property
     def ok(self) -> bool:

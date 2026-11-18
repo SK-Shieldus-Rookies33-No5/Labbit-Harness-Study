@@ -25,7 +25,8 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.tools import ToolRegistry
-from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin import default_tools, report_finding_tool
+from base_harness.tools.builtin.xss.fixture import xss_browser_fixture_tool
 from base_harness.tools.transactions import MASK, TransactionStore
 from base_harness.types import (
     EngineEventType,
@@ -637,6 +638,55 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
     assert result.state.planner_steps_used == 3
     assert result.state.planner_tool_calls_used == 3
     assert result.state.tool_calls_used == 6
+
+
+def test_synthetic_fixture_is_activity_only_for_planner_and_worker(tmp_path: Path):
+    fixture = xss_browser_fixture_tool({"sample": {"probe_executed": True}})
+    report = report_finding_tool()
+    tool_names = [fixture.name, report.name]
+    args = {"fixture_id": "sample"}
+    finding = {
+        "check": "XSS",
+        "verdict": "FAIL",
+        "target": "sample",
+        "title": "test",
+        "rationale": "test",
+        "evidence": [{"call_id": "lookup"}],
+    }
+    model = ScriptedClient(
+        [
+            _calls(("lookup", fixture.name, args), ("report", report.name, finding)),
+            _decision_json("continue", "Check fixture", [_intent_dict("sample", tools=tool_names)]),
+            _calls(
+                ("lookup", fixture.name, args),
+                ("report", report.name, {**finding, "verdict": "PASS"}),
+            ),
+            _text("Fixture checked"),
+            _decision_json("complete", "Done"),
+            _text("Done"),
+        ]
+    )
+    result = Harness(
+        HarnessConfig(log_dir=tmp_path), model=model, tools=[fixture, report]
+    ).run_iterative(
+        ObjectiveSpec(
+            "Check fixture",
+            constraints=RunConstraints(
+                planner_tools=tuple(tool_names),
+                max_planner_tool_calls_per_round=2,
+            ),
+        )
+    )
+    assert result.completed
+    for messages, _ in (model.calls[1], model.calls[3]):
+        report_message = next(m for m in messages if m.tool_call_id == "report")
+        assert "unknown evidence call_id: lookup" in report_message.content
+    (summary,) = result.state.summaries
+    assert [(a.tool_name, a.status.value) for a in summary.tool_activities] == [
+        (fixture.name, "ok"),
+        (report.name, "error"),
+    ]
+    assert summary.evidence_ids == summary.transaction_ids == summary.findings == ()
 
 
 def test_scope_narrows_policy_and_rejects_widening(tmp_path: Path):

@@ -108,6 +108,7 @@ class DefaultToolExecutor:
                 ToolStatus.ERROR if output.is_error else ToolStatus.OK,
                 output.content,
                 findings=output.findings,
+                synthetic=output.synthetic,
             )
         else:
             status = ToolStatus.ERROR

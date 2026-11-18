@@ -401,7 +401,7 @@ def _execute_planner_tool(
         result = executor.execute(call, context)
     except Exception as exc:
         result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
-    if result.status is ToolStatus.OK and not result.findings:
+    if result.ok and not result.findings and not result.synthetic:
         evidence_ids.add(call.id)
     if event_sink is not None:
         event_sink.emit(
@@ -413,6 +413,7 @@ def _execute_planner_tool(
             duration_ms=result.duration_ms,
             truncated=result.truncated,
             content=result.content,
+            synthetic=result.synthetic,
         )
         if result.status is ToolStatus.BLOCKED:
             event_sink.emit(

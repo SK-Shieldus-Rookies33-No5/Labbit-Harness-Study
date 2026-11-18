@@ -274,9 +274,10 @@ class AgentLoop:
             duration_ms=result.duration_ms,
             truncated=result.truncated,
             content=result.content,
+            synthetic=result.synthetic,
         )
         # 판정 기록 호출 자체는 증거가 아니다. 판정이 다른 판정을 근거로 삼지 못하게 한다.
-        if result.status is ToolStatus.OK and not result.findings:
+        if result.ok and not result.findings and not result.synthetic:
             state.evidence_ids.add(call.id)
         if result.status is ToolStatus.BLOCKED:
             self._sink.emit(

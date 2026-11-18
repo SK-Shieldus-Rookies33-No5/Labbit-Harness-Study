@@ -17,6 +17,7 @@
 | `worker/system.md` | `loop/prompts.py` `DEFAULT_SYSTEM_PROMPT` | `sqli_verdict` |
 | `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (SQLi 판정 규칙) | 없음 |
 | `tools/xss_reflection_context/verdict.md` | xss_reflection_context 도구 설명 (저장된 HTML 반사 관찰 해석) | 없음 |
+| `tools/xss_browser_fixture/description.md` | 명시 등록하는 오프라인 합성 관찰 조회 도구 `xss_browser_fixture`의 설명 | 없음 |
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |

@@ -1,0 +1,1 @@
+Look up a preconfigured boolean by fixture ID in an offline test. The value is synthetic for both true and false. Keep any live-target XSS verdict at REVIEW and use the observation call ID only for tracing this fixture lookup.

@@ -12,6 +12,7 @@
 | 공통 HTTP 수집 | `http_request`, `http_send` | 정책을 거친 요청과 원본 트랜잭션 저장 |
 | 공통 증거 조회 | `http_extract`, `http_compare` | 저장된 응답을 재요청 없이 추출·비교 |
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
+| 오프라인 합성 테스트 | `xss_browser_fixture` | 테스트가 등록한 ID로 미리 정한 불리언을 조회하고 REVIEW로 표시 |
 | 공통 원본 저장 | `TransactionStore` | `(run_id, transaction_id)`별 요청·응답·실행 정보 보관 및 마스킹 내보내기 |
 | 공통 판정 기록 | `report_finding` | 성공한 같은 실행의 증거 ID와 선택적 원문 인용 검증 |
 | 공통 결과 계약 | `Finding`, `EvidenceRef`, `RunResult`, `ScanRequest` | 취약점 종류와 무관한 판정·근거·실행·계획 구조 |
@@ -22,6 +23,23 @@
 통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다. BOLA/IDOR와
 SSRF 이름은 `Finding` 주석의 예시 외에 실행 코드가 없고, 보안 헤더도 현재는 공통 HTTP
 도구와 `report_finding`을 쓰는 일반 점검이지 전용 verifier가 아니다.
+
+## 오프라인 XSS fixture 사용법
+
+테스트가 사용할 관찰을 메모리에 정의하고 `ToolRegistry`에 명시적으로 등록한다.
+
+```python
+from base_harness.tools import ToolRegistry
+from base_harness.tools.builtin.xss.fixture import xss_browser_fixture_tool
+
+registry = ToolRegistry()
+registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}))
+```
+
+호출 인자는 `{"fixture_id": "sample"}` 하나다. 조회는 브라우저 실행이나 네트워크 연결 없이
+등록 시점에 복사한 불리언을 반환한다. `True`와 `False` 모두 합성 테스트 값이며 판정은
+`REVIEW`다. `observation_call_id`는 조회 로그를 찾는 용도다. 하네스는 이 ID를
+판정 근거 목록에서 제외한다. 알 수 없는 ID로 호출하면 조회 오류를 반환한다.
 
 ## 통합 작업에서 제외한 도구
 
@@ -51,7 +69,7 @@ ScanRequest
 | 점검 | 계획과 수집의 최소 조건 | 전용 verifier가 확인해야 할 것 | 현재 상태 |
 | --- | --- | --- | --- |
 | SQLi | 한 파라미터의 baseline→mutation→restoration을 3세트, 동일 헤더로 순서대로 수집 | 9건 전체·순서·복원·캐시·잘림·인증 변화·SQLite JSON 응답 계약과 반례 | **구현됨.** GET query/SQLite 오류·입력 검증 프로필만 지원 |
-| XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | **미구현.** DOM/브라우저 수집 계약과 verifier/fixture 없음 |
+| XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | 저장 HTML 반사 분석과 오프라인 합성 fixture 구현. 실제 브라우저 수집과 전용 verifier는 미구현 |
 | BOLA/IDOR | 최소 두 주체의 분리된 인증 문맥에서 동일 객체를 소유자/비소유자로 조회, ID와 요청 문맥 보존 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 401/403/404 및 캐시·세션 혼선 | **미구현.** 계정/자격 증명 문맥 관리와 전용 verifier/fixture 없음 |
 | SSRF | 고유 상관 토큰을 쓴 통제된 canary 또는 내부 테스트 대상과 baseline 수집 | 프런트 응답 차이가 아닌 서버 측 fetch/OAST 상관 증거, 리다이렉트·DNS·캐시 반례 | **미구현.** callback/OAST 수집기와 전용 verifier/fixture 없음 |
 
