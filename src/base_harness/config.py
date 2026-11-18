@@ -81,7 +81,9 @@ class PolicyConfig:
     """Policy Guard 허용 범위. 비어 있으면 해당 종류의 접근을 전부 거부한다."""
 
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")  # "host" 또는 "host:port"
+    allowed_url_paths: tuple[str, ...] = ()  # 비어 있으면 호스트 전체, '/api/**'는 하위 경로
     allowed_paths: tuple[str, ...] = ()  # 읽기를 허용할 디렉터리(절대 경로로 해석)
+    repeat_safe_get_targets: tuple[str, ...] = ()  # 반복 조회해도 상태가 바뀌지 않는 정확한 GET 경로
     approvals: tuple[Approval, ...] = ()  # 상태 변경 도구는 일치하는 기록이 있을 때만 실행
 
     def url_scope_error(self, name: str, value: object) -> str | None:
@@ -101,8 +103,22 @@ class PolicyConfig:
                 and allowed.hostname.lower() == url.hostname.lower()
                 and (allowed.port is None or allowed.port == port)
             ):
+                if self.allowed_url_paths and not any(
+                    _url_path_matches(url.path or "/", pattern)
+                    for pattern in self.allowed_url_paths
+                ):
+                    return f"path for {name} is outside allowed_url_paths"
                 return None
         return f"host for {name} is outside allowed_hosts"
+
+
+def _url_path_matches(path: str, pattern: str) -> bool:
+    if not pattern.startswith("/"):
+        return False
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3].rstrip("/") or "/"
+        return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+    return path == pattern
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +179,13 @@ class HarnessConfig:
             ),
             policy=PolicyConfig(
                 allowed_hosts=_csv(env, "HARNESS_ALLOWED_HOSTS", d_policy.allowed_hosts),
+                allowed_url_paths=_csv(
+                    env, "HARNESS_ALLOWED_URL_PATHS", d_policy.allowed_url_paths
+                ),
                 allowed_paths=_csv(env, "HARNESS_ALLOWED_PATHS", d_policy.allowed_paths),
+                repeat_safe_get_targets=_csv(
+                    env, "HARNESS_XSS_REPEAT_SAFE_GET_TARGETS", d_policy.repeat_safe_get_targets
+                ),
                 approvals=_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),

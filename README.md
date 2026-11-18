@@ -9,10 +9,11 @@
 |---|---|
 | `src/base_harness/` | 라이브러리와 CLI (`base-harness`, `base-harness-experiment`) |
 | [experiments/](experiments/README.md) | 실험 설정 JSON(입력 전용). 러너: `python -m base_harness.experiment` |
-| [examples/](examples/README.md) | 한국어 매뉴얼과 단계별 사용법 스크립트 4개 (`01_http_tools` … `04_reporting`), CLI 입력 `scan-plan.json`·`approvals.example.json` |
+| [examples/](examples/README.md) | 한국어 매뉴얼, 단계별 사용법 스크립트 (`01_http_tools` … `04_reporting`), XSS URL 점검 실행기, CLI 입력 `scan-plan.json`·`approvals.example.json` |
 | `providers/` | 모델 설정 `provider-1` JSON (비밀값 없음, `api_key_env`는 환경 변수 **이름**) |
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
 | `runs/` | 생성되는 산출물 (git 비추적) |
+| `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/planner.md), [traffic](docs/traffic.md), [reporter](docs/reporter.md), [server](docs/server.md), [adapters](docs/adapters.md), [backend-example](docs/backend-example.md), [day4-integration-contract](docs/day4-integration-contract.md) |
@@ -50,6 +51,40 @@ uv run base-harness "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"   
 실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
 유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
 ([docs/backend-example.md](docs/backend-example.md))다.
+
+### XSS URL 점검 (선택)
+
+승인된 읽기 전용 GET 경로의 한 파라미터를 점검한다. 실행기는
+`xss_probe_plan → http_request → xss_browser_probe → xss_verify_*`를 연결한다.
+모델 API 키가 필요하지 않으며 플래그 회수나 상태 변경 요청은 수행하지 않는다.
+
+```sh
+uv sync --locked --extra browser
+# 로컬 Chrome과 Playwright Chromium이 모두 없을 때만:
+uv run --locked --extra browser python -m playwright install chromium
+
+# 서버 HTML에 반사되는 입력
+PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
+  --url 'http://127.0.0.1:8080/search?q=hello' \
+  --parameter q --mode reflected --repeat-safe
+
+# location.search를 사용하는 DOM 입력
+PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
+  --url 'http://127.0.0.1:8080/page?input=hello' \
+  --parameter input --mode dom --dom-input query --repeat-safe
+```
+
+예시 URL은 점검 권한이 있는 실제 경로로 바꾼다. `--repeat-safe`는 기준·마커·프로브
+GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음을 확인한 경우에만 지정한다.
+페이지가 같은 출처의 정적 파일을 불러오면 캡처한 HTML에서 확인한 정확한 경로를
+`--browser-asset-path /static/app.js`처럼 반복해 지정한다(최대 12개). 이 경로는
+브라우저 관찰에만 허용된다.
+
+결과는 `work/xss-url-checks/`에 저장된다. `summary.json`의 `verdict`,
+`reason_code`, `evidence_call_ids`와 JSON/Markdown 보고서를 확인한다.
+`FAIL`은 브라우저 실행 확인, `PASS`는 점검한 표시 경로의 안전한 렌더링 확인,
+`REVIEW`는 증거 부족이다. 종료 코드 0만으로 판정하지 않는다.
+현재 이 URL 실행기는 저장형 자동 점검(`--mode stored`)을 지원하지 않는다.
 
 ### 모델 설정: provider JSON 전용
 

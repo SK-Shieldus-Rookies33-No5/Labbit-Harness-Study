@@ -40,6 +40,8 @@ def _scan(
     mode=None,
     server_reflect=False,
     probe_url=PROBE_URL,
+    baseline_url=None,
+    input_location=None,
 ):
     seen = []
     observed = []
@@ -69,7 +71,11 @@ def _scan(
         )
 
     calls = [
-        _call("baseline", "http_request", {"url": BASE + "#/?q=old", "auth_context_id": "owner"}),
+        _call(
+            "baseline",
+            "http_request",
+            {"url": baseline_url or BASE + "#/?q=old", "auth_context_id": "owner"},
+        ),
         _call("probe", "http_request", {"url": probe_url, "auth_context_id": "owner"}),
     ]
     if browser:
@@ -81,6 +87,7 @@ def _scan(
                     "baseline_call_id": "baseline",
                     "probe_call_id": "probe",
                     "mode": "dom",
+                    **({"input_location": input_location} if input_location else {}),
                     "probe_id": MARKER,
                     "parameter": "q",
                 },
@@ -96,6 +103,7 @@ def _scan(
                     "probe_call_id": "probe",
                     "probe_id": MARKER,
                     "parameter": "q",
+                    **({"input_location": input_location} if input_location else {}),
                     **({"observation_call_id": "browser"} if browser else {}),
                 },
             ),
@@ -151,9 +159,79 @@ def test_missing_browser_evidence_stays_review(tmp_path):
 
 
 @pytest.mark.parametrize("outcome", ["PASS", "FAIL"])
+def test_query_dom_verifier_links_identical_server_html_and_browser(tmp_path, outcome):
+    query_probe = BASE + "?" + str(httpx.QueryParams({"q": VALUE}))
+    report, observed = _scan(
+        tmp_path,
+        outcome=outcome,
+        baseline_url=BASE + "?q=old",
+        probe_url=query_probe,
+        input_location="query",
+    )
+    assert len(observed) == 2
+    assert report["summary"]["verdict"] == outcome
+    assert report["findings"][0]["check"] == "dom_xss"
+    assert report["coverage"][0]["complete"]
+
+
+def test_query_dom_server_reflection_stays_review(tmp_path):
+    query_probe = BASE + "?" + str(httpx.QueryParams({"q": VALUE}))
+    report, observed = _scan(
+        tmp_path,
+        outcome="FAIL",
+        baseline_url=BASE + "?q=old",
+        probe_url=query_probe,
+        input_location="query",
+        server_reflect=True,
+    )
+    assert not observed
+    assert report["summary"]["verdict"] == "REVIEW"
+
+
+def test_legacy_dom_artifact_without_input_location_still_links(tmp_path, monkeypatch):
+    write_report = app_module.write_scan_report
+
+    def strip_location_then_report(scan_id, entries, directory):
+        _, result, transactions = entries[0]
+        observations_path = transactions.with_name(f"{result.run_id}.browser-observations.jsonl")
+        observations = [json.loads(line) for line in observations_path.read_text().splitlines()]
+        for observation in observations:
+            observation.pop("input_location", None)
+        observations_path.write_text(
+            "".join(json.dumps(row) + "\n" for row in observations)
+        )
+
+        events_path = Path(result.log_path)
+        events = [json.loads(line) for line in events_path.read_text().splitlines()]
+        browser_result = next(
+            row["data"]
+            for row in events
+            if row["event"] == "tool_result" and row["data"]["call_id"] == "browser"
+        )
+        browser_content = json.loads(browser_result["content"])
+        browser_content.pop("input_location", None)
+        browser_result["content"] = json.dumps(browser_content)
+        events_path.write_text("".join(json.dumps(row) + "\n" for row in events))
+        return write_report(scan_id, entries, directory)
+
+    monkeypatch.setattr(app_module, "write_scan_report", strip_location_then_report)
+    report, _ = _scan(tmp_path, outcome="FAIL")
+    assert report["summary"]["verdict"] == "FAIL"
+    assert report["coverage"][0]["complete"]
+
+
+@pytest.mark.parametrize("outcome", ["PASS", "FAIL"])
 @pytest.mark.parametrize(
     "fault",
-    ["baseline_body", "probe_body", "synthetic", "verify_result", "http_call_url", "verifier_name"],
+    [
+        "baseline_body",
+        "probe_body",
+        "synthetic",
+        "observation_input_location_mismatch",
+        "verify_result",
+        "http_call_url",
+        "verifier_name",
+    ],
 )
 def test_corrupt_export_downgrades_dom_finding(tmp_path, monkeypatch, outcome, fault):
     write_report = app_module.write_scan_report
@@ -162,7 +240,7 @@ def test_corrupt_export_downgrades_dom_finding(tmp_path, monkeypatch, outcome, f
         _, result, transactions = entries[0]
         if fault in {"baseline_body", "probe_body"}:
             path = transactions
-        elif fault == "synthetic":
+        elif fault in {"synthetic", "observation_input_location_mismatch"}:
             path = transactions.with_name(f"{result.run_id}.browser-observations.jsonl")
         else:
             path = Path(result.log_path)
@@ -172,6 +250,8 @@ def test_corrupt_export_downgrades_dom_finding(tmp_path, monkeypatch, outcome, f
             row["response"]["body"]["text"] += " changed"
         elif fault == "synthetic":
             rows[0]["source_kind"] = "synthetic_browser_fixture"
+        elif fault == "observation_input_location_mismatch":
+            rows[0]["input_location"] = "query"
         elif fault in {"http_call_url", "verifier_name"}:
             call_id = "baseline" if fault == "http_call_url" else "verify"
             event = next(
