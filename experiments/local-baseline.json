@@ -1,7 +1,7 @@
 {
   "schema_version": "experiment-1",
   "name": "local-baseline",
-  "objective": "Discover endpoints on {base_url}/ and audit them for missing security headers; record findings with report_finding.",
+  "objective": "Discover endpoints on {base_url} and audit their response security headers. Record confirmed missing headers with report_finding. In the final summary, identify the endpoints checked and any discovered endpoints whose headers could not be assessed.",
   "target": {
     "base_url": "http://127.0.0.1:8080/",
     "allowed_hosts": [
@@ -15,6 +15,7 @@
     "max_total_steps": 25,
     "max_total_tool_calls": 30,
     "max_concurrency": 1,
+    "max_no_progress_rounds": 2,
     "max_planner_steps_per_round": 1,
     "max_planner_tool_calls_per_round": 0
   },
