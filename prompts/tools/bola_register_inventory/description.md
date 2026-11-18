@@ -1,0 +1,1 @@
+Record only operator-confirmed object IDs for the specified pre-reviewed private collection captures and authentication context. A context label, cookie session or successful HTTP response alone does not establish ownership. Returns a count.
