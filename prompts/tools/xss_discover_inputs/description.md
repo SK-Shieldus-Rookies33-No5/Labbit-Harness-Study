@@ -1,0 +1,1 @@
+Passively list same-origin query, JSON body, HTML form and link parameter names from stored successful HTTP calls. These are candidate input locations. The tool sends no requests and returns no XSS verdict beyond REVIEW.
