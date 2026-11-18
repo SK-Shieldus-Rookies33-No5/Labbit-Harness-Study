@@ -34,7 +34,7 @@
 | `max_rounds` | 4 | 플래너 라운드 상한 |
 | `max_intents_per_round` | 4 | 라운드당 intent 상한 |
 | `max_total_intents` | 8 | 실행 전체 intent 상한 |
-| `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커) |
+| `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커 + 종료 평가 1단계 예약) |
 | `max_total_tool_calls` | 60 | 실행 전체 도구 호출 상한 |
 | `max_concurrency` | 2 | 라운드 안 워커 동시 실행 수 |
 | `max_no_progress_rounds` | 2 | 연속 무진전 라운드 상한 |
@@ -122,7 +122,7 @@
 | 한도 | 기본값 | 범위 | 동작 |
 |---|---|---|---|
 | `max_total_intents` | 8 | 실행 전체 | 라운드 시작 때 예약한다. 넘치는 intent는 `budget`으로 버린다 |
-| `max_total_steps` | 24 | 실행 전체 (플래너 + 워커) | 예약 방식이라 동시 워커도 넘지 못한다. 0 이하가 되면 `max_total_steps`로 끝난다 |
+| `max_total_steps` | 24 | 실행 전체 (플래너 + 워커 + 선택적 종료 평가) | 2 이상이면 마지막 1단계를 종료 평가용으로 예약한다. 1이면 플래너 결정 1회만 허용한다. 동시 워커도 상한을 넘지 못한다 |
 | `max_total_tool_calls` | 60 | 실행 전체 | 같은 방식. 0 이하가 되면 `max_total_tool_calls`로 끝난다 |
 | `max_rounds` | 4 | 실행 | 라운드 수 도달 시 `max_rounds`로 끝난다 |
 | `max_intents_per_round` | 4 | 라운드 | 플래너 결정의 intent 수 상한 |
@@ -149,7 +149,7 @@
 | `planner_completed` | `achieved` | 0 |
 | `planner_aborted`, `planner_error`, `worker_failed` | `failed` | 1 |
 | 실행 상태 `FAILED` | `failed` | 1 |
-| `max_rounds`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`, `no_progress`, `deadline_exceeded` | `incomplete` | 2 |
+| `max_rounds`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`, `no_progress`, `deadline_exceeded` | 종료 평가가 기존 결과로 달성을 확인하면 `achieved`, 그 외 `incomplete` | 0 또는 2 |
 | `cancelled` (또는 실행 상태 `CANCELLED`) | `cancelled` | 130 |
 
 - 플래너가 `COMPLETE`를 선언했다면 중간에 intent가 버려졌어도 `achieved`다.

@@ -91,7 +91,7 @@ Lists runs (`?status=queued|running|cancel_requested|completed|cancelled|failed`
 ```
 
 ### `GET /runs/{run_id}`
-Returns `200 OK` with the sanitized `RunSnapshot` (including `"is_terminal": bool` and `objective_outcome`, `null` until terminal; excluding `out_dir`). Returns `404` for unknown `run_id`.
+Returns `200 OK` with the sanitized `RunSnapshot` (including `"is_terminal": bool` and `objective_outcome`, `null` until terminal; excluding `out_dir`). A terminal assessment can mark a limit-stopped run `achieved` while preserving its original `stop_reason`. The result endpoint reports `completed: true` and `exit_code: 0` for achieved objectives. Returns `404` for unknown `run_id`.
 
 ### `POST /runs/{run_id}/cancel`
 Requests cooperative cancellation. Accepts an empty body or `{"reason": "..."}`. Returns `200 OK` with the updated `RunSnapshot` (preserving any already-terminal status).

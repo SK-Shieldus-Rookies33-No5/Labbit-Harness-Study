@@ -146,9 +146,7 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
             "other",
             "Inspect another resource",
             {"type": "object", "properties": {"url": {"type": "string"}}},
-            lambda args, ctx: (
-                executed.append(("other", ctx.run_id, dict(args))) or "other-ok"
-            ),
+            lambda args, ctx: executed.append(("other", ctx.run_id, dict(args))) or "other-ok",
             url_params=("url",),
         ),
         ToolSpec(
@@ -158,9 +156,7 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
                 "type": "object",
                 "properties": {"url": {"type": "string"}, "method": {"type": "string"}},
             },
-            lambda args, ctx: (
-                executed.append(("write", ctx.run_id, dict(args))) or "mutated"
-            ),
+            lambda args, ctx: executed.append(("write", ctx.run_id, dict(args))) or "mutated",
             mutating=True,
             url_params=("url",),
         ),
@@ -281,9 +277,8 @@ def test_finite_total_budgets_and_max_rounds_terminate_run(
     assert not result.completed
     assert result.stop_reason is expected_reason
     assert result.state.round_index == expected_rounds
-    # A non-planner stop with step budget left spends exactly one extra metered finalize step.
-    finalize_steps = 0 if expected_reason is EngineStopReason.MAX_TOTAL_STEPS else 1
-    assert result.state.planner_steps_used == expected_rounds + finalize_steps
+    # The finalizer uses its reserved step even when ordinary work reached its ceiling.
+    assert result.state.planner_steps_used == expected_rounds + 1
     if expected_reason is EngineStopReason.MAX_TOTAL_STEPS:
         assert result.state.steps_used == 3
 
@@ -1002,8 +997,17 @@ def test_protocols_and_revalidator_integration_with_fake_worker():
                 "w1", intent.task, StopReason.COMPLETED, "done", (finding,), 1, 1, "", ""
             )
             summary = IntentExecutionSummary(
-                intent.id, "w1", round_index, intent.intent, intent.target,
-                StopReason.COMPLETED, "done", 1, 1, findings=(finding,), progressed=True,
+                intent.id,
+                "w1",
+                round_index,
+                intent.intent,
+                intent.target,
+                StopReason.COMPLETED,
+                "done",
+                1,
+                1,
+                findings=(finding,),
+                progressed=True,
             )
             return WorkerExecutionArtifact(intent.id, "w1", result, "", "", summary=summary)
 
@@ -1173,9 +1177,10 @@ def test_pre_schedule_budget_reservation_blocks_concurrent_overshoot():
         constraints=RunConstraints(max_total_steps=5, max_concurrency=2),
     )
     result = engine.run(spec)
-    # Aggregate overflow is fitted (not fatal): 5 steps - 1 planner = 4 -> a keeps 3, b clamps to 1.
+    # Five total steps reserve one for finalization: after the planner, a fits and b is dropped.
     assert result.status is RunLifecycleStatus.COMPLETED
-    assert worker_calls[:2] == ["a", "b"]
+    assert worker_calls[0] == "a"
+    assert "b" not in worker_calls
     assert result.state.steps_used <= 5
 
 

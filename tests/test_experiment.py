@@ -43,14 +43,23 @@ def mutated(**changes):
 class Scripted:
     """플래너: 1라운드 intent 1개 → 2라운드 complete. 워커: 도구 없이 텍스트(네트워크 없음)."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:9") -> None:
+    def __init__(
+        self, base_url: str = "http://127.0.0.1:9", assessment: str = "incomplete"
+    ) -> None:
         self.base = base_url
+        self.assessment = assessment
 
     def complete(self, messages, tools):
         try:
             state = json.loads(messages[-1].content)
         except ValueError:
             state = None
+        if isinstance(state, dict) and state.get("mode") == "finalize":
+            assert not tools
+            content = json.dumps(
+                {"summary": "Fixture summary", "objective_outcome": self.assessment}
+            )
+            return ModelResponse(Message("assistant", content), FinishReason.STOP)
         if isinstance(state, dict) and "round_index" in state:
             if state["round_index"] == 1:
                 decision = {
@@ -218,6 +227,22 @@ def test_incomplete_outcome_maps_to_exit_code(tmp_path):
     result = run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "o")
     assert result.objective_outcome is not ObjectiveOutcome.ACHIEVED
     assert result.exit_code != 0
+
+
+@pytest.mark.parametrize(("assessment", "exit_code"), [("achieved", 0), ("incomplete", 2)])
+def test_run_cli_reports_assessed_outcome_on_step_limit(
+    tmp_path, monkeypatch, capsys, assessment, exit_code
+):
+    config = write(tmp_path, mutated(budgets={"max_total_steps": 3}))
+
+    def run_with_model(cfg, **kwargs):
+        return run_experiment(cfg, model=Scripted(assessment=assessment), **kwargs)
+
+    monkeypatch.setattr(exp, "run_experiment", run_with_model)
+    assert exp.main(["run", str(config)]) == exit_code
+    output = capsys.readouterr().out
+    assert "stop_reason=max_total_steps" in output
+    assert f"objective_outcome={assessment} exit_code={exit_code}" in output
 
 
 def test_check_cli_needs_no_env_and_no_network(tmp_path):

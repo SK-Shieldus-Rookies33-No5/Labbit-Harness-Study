@@ -81,11 +81,16 @@ def test_iterative_decision_system_prompt_includes_cookie_session_contract(plann
     assert messages[0].content == BASELINE[key].replace(anchor, session_rule + anchor, 1)
 
 
-def test_finalize_and_plan_system_prompts_are_byte_identical():
+def test_finalize_system_prompt_requests_a_tool_free_assessment():
     state = ExplorationState(run_id="r1")
     messages = build_finalize_messages(ObjectiveSpec("check"), state, remaining_steps=3)
-    assert messages[0].content == BASELINE["finalize"]
+    assert messages[0].content == load_prompt("planner/finalize_system.md")
+    assert '"objective_outcome":"achieved"' in messages[0].content
+    assert '"objective_outcome":"incomplete"' in messages[0].content
+    assert "Do not call tools" in messages[0].content
 
+
+def test_plan_system_prompt_is_byte_identical_to_baseline():
     empty = ModelResponse(Message("assistant", json.dumps({"tasks": []})), FinishReason.STOP)
     model = ScriptedClient([empty])
     with pytest.raises(ValueError):  # 빈 계획은 거부되지만 프롬프트는 이미 전송됐다
@@ -163,8 +168,17 @@ def test_missing_and_empty_files_report_resolved_path(tmp_path):
 
 @pytest.mark.parametrize(
     "name",
-    ["../secret.md", "a/../../secret.md", "/etc/passwd", "a//b.md", "./a.md", "a\\b.md",
-     "C:/x.md", "", "   "],
+    [
+        "../secret.md",
+        "a/../../secret.md",
+        "/etc/passwd",
+        "a//b.md",
+        "./a.md",
+        "a\\b.md",
+        "C:/x.md",
+        "",
+        "   ",
+    ],
 )
 def test_traversal_and_absolute_names_are_rejected(tmp_path, name):
     root = _dir(tmp_path / "prompts", {"a.md": "ok"})

@@ -70,9 +70,11 @@ from base_harness.types import (
     IncompleteWork,
     IntentExecutionSummary,
     IntentTask,
+    ObjectiveOutcome,
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
+    PlannerFinalization,
     RunLifecycleStatus,
     StopReason,
     SynthesisStatus,
@@ -298,6 +300,11 @@ class ExplorationEngine:
         notify_state()
 
         constraints = objective_spec.constraints
+        # A one-step run still gets one planner decision; larger runs keep one model step
+        # for the optional terminal assessment. All ordinary planner/worker reservations
+        # use this shared work ceiling.
+        assessment_steps = 1 if constraints.max_total_steps > 1 else 0
+        work_step_limit = constraints.max_total_steps - assessment_steps
         run_seconds = constraints.max_run_seconds
         reserve_s = constraints.finalize_reserve_s
         work_deadline = Deadline.after(
@@ -335,7 +342,7 @@ class ExplorationEngine:
             rem_intents = (
                 constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
             )
-            rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+            rem_steps = work_step_limit - acc.steps_used - acc.reserved_steps
             rem_tools = (
                 constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
             )
@@ -502,7 +509,7 @@ class ExplorationEngine:
             post_rem_intents = (
                 constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
             )
-            post_rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+            post_rem_steps = work_step_limit - acc.steps_used - acc.reserved_steps
             post_rem_tools = (
                 constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
             )
@@ -639,17 +646,19 @@ class ExplorationEngine:
                 deadline=finalize_deadline,
                 token=token,
             )
-            if token.is_cancelled():
-                handle_cancel()  # cancellation during synthesis still settles as CANCELLED
             notify_state()
 
+        if token.is_cancelled():
+            handle_cancel()  # cancellation during synthesis still settles as CANCELLED
         final_state = acc.build_state()
         ended_at = self._timestamp()
         emit(
             EngineEventType.ENGINE_RUN_FINISHED,
             status=final_status,
             stop_reason=final_reason,
-            objective_outcome=derive_objective_outcome(final_status, final_reason),
+            objective_outcome=derive_objective_outcome(
+                final_status, final_reason, final_state.assessed_outcome
+            ),
             incomplete_work=len(final_state.incomplete_work),
             synthesis_status=final_state.synthesis_status,
             rounds=final_state.round_index,
@@ -689,11 +698,7 @@ class ExplorationEngine:
         deadline: Deadline | None = None,
         token: CancellationToken | None = None,
     ) -> None:
-        """At most ONE metered, tool-free planner call when stopping for a non-planner reason.
-
-        This may also run after a max_rounds stop (it is not a planning round), but it is metered
-        as 1 planner step and is skipped (status unavailable, no model call) when no step remains.
-        """
+        """Assess existing results with at most one metered, tool-free call."""
         constraints = objective_spec.constraints
         rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
         finalize = getattr(self._planner, "finalize", None)
@@ -702,43 +707,51 @@ class ExplorationEngine:
         detail = ""
         if not callable(finalize):
             detail = "planner does not support finalize"
+        elif constraints.max_total_steps == 1:
+            detail = "one-step budget allows only a planner decision"
         elif rem_steps < 1:
             detail = "no step budget remaining"
         else:
-            steps = 1
             bound = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
             state_now = acc.build_state()
-            outcome, payload = self._call_bounded(
-                lambda: finalize(
+
+            def assess() -> tuple[str, ObjectiveOutcome | None]:
+                result = finalize(
                     objective_spec,
                     state_now,
                     remaining_steps=rem_steps - 1,
                     event_sink=sink,
                     run_id=run_id,
-                ),
-                bound,
-                token,
-            )
-            if outcome == "ok":
-                result = payload
-                steps = max(1, min(int(result.planner_steps), rem_steps))
-                text = str(result.text).strip()
+                )
+                # Older custom finalizers may supply only text.
+                summary = result if isinstance(result, str) else getattr(result, "text", None)
+                assessment = (
+                    result.objective_outcome if isinstance(result, PlannerFinalization) else None
+                )
+                return summary.strip() if isinstance(summary, str) else "", assessment
+
+            acc.record_planner_cost(1, 0)
+            outcome, payload = self._call_bounded(assess, bound, token)
+            status = SynthesisStatus.FAILED
+            if isinstance(sink, _PlannerEventAdapter):
+                sink.close()
+            if outcome == "cancelled" or (token is not None and token.is_cancelled()):
+                detail = "final synthesis stopped after cancellation"
+            elif outcome == "timeout" or isinstance(payload, DeadlineExceeded) or bound.expired():
+                detail = "final synthesis timed out (reserved time exhausted)"
+            elif outcome == "error":
+                detail = str(payload) or type(payload).__name__
+            else:
+                text, assessment = payload
                 if text:
                     status = SynthesisStatus.COMPLETED
+                    if (
+                        assessment is ObjectiveOutcome.ACHIEVED
+                        or assessment is ObjectiveOutcome.INCOMPLETE
+                    ):
+                        acc.assessed_outcome = assessment
                 else:
-                    status = SynthesisStatus.FAILED
-                    detail = "final synthesis was blank"
-            else:
-                status = SynthesisStatus.FAILED
-                if isinstance(sink, _PlannerEventAdapter):
-                    sink.close()
-                if outcome == "timeout":
-                    detail = "final synthesis timed out (reserved time exhausted); call abandoned"
-                elif outcome == "cancelled":
-                    detail = "final synthesis abandoned after cancellation"
-                else:
-                    detail = str(payload) or type(payload).__name__
-            acc.record_planner_cost(steps, 0)
+                    detail = "final synthesis must contain a nonblank summary"
         acc.final_synthesis = text
         acc.synthesis_status = status
         emit(
@@ -749,6 +762,7 @@ class ExplorationEngine:
             chars=len(text),
             detail=detail,
             text=text,
+            assessed_outcome=acc.assessed_outcome,
         )
 
     def _execute_round_intents(
@@ -1102,6 +1116,7 @@ class _RunAccumulator:
         self.incomplete_work: list[IncompleteWork] = []
         self.final_synthesis = ""
         self.synthesis_status = SynthesisStatus.NOT_ATTEMPTED
+        self.assessed_outcome: ObjectiveOutcome | None = None
         # Diagnostics only (not part of ExplorationState): work abandoned on a deadline and what
         # arrived from it later.
         self.abandoned_intents = 0
@@ -1299,11 +1314,7 @@ class _RunAccumulator:
                 summary.tool_error_count,
             )
         progressed = (
-            new_findings
-            or new_transactions
-            or new_assets
-            or new_observations
-            or novel_text
+            new_findings or new_transactions or new_assets or new_observations or novel_text
         )
         if not progressed and summary.stop_reason is StopReason.COMPLETED:
             candidate = summary.target.strip() or summary.intent.strip()
@@ -1403,4 +1414,5 @@ class _RunAccumulator:
             incomplete_work=tuple(self.incomplete_work),
             final_synthesis=self.final_synthesis,
             synthesis_status=self.synthesis_status,
+            assessed_outcome=self.assessed_outcome,
         )
