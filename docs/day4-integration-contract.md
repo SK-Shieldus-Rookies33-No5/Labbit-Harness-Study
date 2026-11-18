@@ -11,6 +11,7 @@
 | 공통 도구 계약 | `ToolSpec`, `ToolContext`, `ToolOutput`, `ToolResult` | JSON Schema 인자, 정책 메타데이터, 실행 문맥과 결과 |
 | 공통 HTTP 수집 | `http_request`, `http_send` | 정책을 거친 요청과 원본 트랜잭션 저장 |
 | 공통 증거 조회 | `http_extract`, `http_compare` | 저장된 응답을 재요청 없이 추출·비교 |
+| 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
 | 공통 원본 저장 | `TransactionStore` | `(run_id, transaction_id)`별 요청·응답·실행 정보 보관 및 마스킹 내보내기 |
 | 공통 판정 기록 | `report_finding` | 성공한 같은 실행의 증거 ID와 선택적 원문 인용 검증 |
 | 공통 결과 계약 | `Finding`, `EvidenceRef`, `RunResult`, `ScanRequest` | 취약점 종류와 무관한 판정·근거·실행·계획 구조 |

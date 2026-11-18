@@ -24,6 +24,7 @@ def test_default_tools_register() -> None:
         "http_extract",
         "http_compare",
         "read_file",
+        "xss_reflection_context",
         "report_finding",
         "sqli_plan",
         "sqli_verify",

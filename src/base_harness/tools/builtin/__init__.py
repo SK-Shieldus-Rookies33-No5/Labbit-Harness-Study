@@ -13,6 +13,7 @@ from .findings import report_finding_tool
 from .http import ProxySource, http_tools
 from .sqli import sqli_tools
 from .sqlmap import sqlmap_scan_tool
+from .xss_context import xss_reflection_context_tool
 
 __all__ = [
     "blind_sqli_tools",
@@ -21,6 +22,7 @@ __all__ = [
     "read_file_tool",
     "report_finding_tool",
     "sqlmap_scan_tool",
+    "xss_reflection_context_tool",
 ]
 
 
@@ -35,6 +37,7 @@ def default_tools(
     return [
         *http_tools(store, limits, transport=transport, proxy=proxy),
         read_file_tool(),
+        xss_reflection_context_tool(store),
         report_finding_tool(store, require_sqli_verifier=True),
         *sqli_tools(store),
         *blind_sqli_tools(store),
