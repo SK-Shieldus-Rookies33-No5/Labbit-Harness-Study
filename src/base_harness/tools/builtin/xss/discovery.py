@@ -12,8 +12,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 from base_harness.prompts import load_prompt
 from base_harness.redaction import harvest_record_secrets, is_sensitive_name
 from base_harness.tools.builtin.common.http import READ_METHODS, WRITE_METHODS
-from base_harness.tools.urls import resolve_http_url as _resolve
 from base_harness.tools.transactions import Record, TransactionStore
+from base_harness.tools.urls import resolve_http_url as _resolve
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 _SENSITIVE = re.compile(

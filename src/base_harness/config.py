@@ -83,7 +83,7 @@ class PolicyConfig:
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")  # "host" 또는 "host:port"
     allowed_url_paths: tuple[str, ...] = ()  # 비어 있으면 호스트 전체, '/api/**'는 하위 경로
     allowed_paths: tuple[str, ...] = ()  # 읽기를 허용할 디렉터리(절대 경로로 해석)
-    repeat_safe_get_targets: tuple[str, ...] = ()  # 반복 조회해도 상태가 바뀌지 않는 정확한 GET 경로
+    repeat_safe_get_targets: tuple[str, ...] = ()  # 상태를 바꾸지 않는 정확한 GET 경로
     approvals: tuple[Approval, ...] = ()  # 상태 변경 도구는 일치하는 기록이 있을 때만 실행
 
     def url_scope_error(self, name: str, value: object) -> str | None:
