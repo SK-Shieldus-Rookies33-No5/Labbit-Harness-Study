@@ -222,6 +222,14 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
 모델은 필요한 부분을 `http_extract`로 읽는다.
 
+`http_request`와 `http_send`에 선택적 `session_id`를 지정하면 같은 플래너 실행의
+요청들이 메모리 쿠키 저장소를 공유한다. 로그인 요청과 후속 요청에 같은 ID를 쓰고,
+다른 계정은 다른 ID를 쓴다. ID를 생략하면 이 저장소의 쿠키를 사용하지 않는다. 등록된 인증 문맥을 쓰는 요청은
+`session_id`와 `auth_context_id` 중 하나만 지정한다. 쿠키의 도메인·경로·
+만료·Secure 규칙은 HTTP 클라이언트가 적용한다. 실행이 끝나면 쿠키를 폐기하며,
+트래픽 DB와 도구 출력에는 쿠키 원문을 남기지 않는다. 로그인용 `http_send`는 기존
+메서드·URL 승인 기록이 필요하다.
+
 ## 실행 통제
 
 한도와 범위는 모두 프로그램이 강제한다. 모델의 판단에 맡기는 통제는 없다.
@@ -232,7 +240,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | 모델 호출 횟수, 도구 호출 횟수 | `loop/` | `HARNESS_MAX_STEPS`, `HARNESS_MAX_TOOL_CALLS` |
 | 같은 호출 반복 | `loop/` | `HARNESS_REPEAT_CALL_LIMIT` |
 | 도구 타임아웃, 출력 크기 | `tools/executor.py` | `HARNESS_TOOL_TIMEOUT`, `HARNESS_MAX_TOOL_OUTPUT_CHARS` |
-| HTTP 응답 수신 크기 | `tools/builtin/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
+| HTTP 응답 수신 크기 | `tools/builtin/common/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
 | 대상 호스트·포트 | `policy/rules.py` | `HARNESS_ALLOWED_HOSTS` |
 | 파일 경로 | `policy/rules.py` | `HARNESS_ALLOWED_PATHS` |
 | 상태 변경 요청 | `policy/approvals.py` | `HARNESS_APPROVALS_FILE` |
@@ -344,7 +352,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 
 | 하려는 일 | 고칠 곳 |
 |---|---|
-| 점검 도구 추가 | `tools/builtin/`에 `ToolSpec`을 만드는 함수 추가 → `default_tools`에 포함. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
+| 점검 도구 추가 | 공용 도구는 `tools/builtin/common/`, SQLi와 XSS 도구는 각각 `tools/builtin/sqli/`, `tools/builtin/xss/`에 `ToolSpec` 생성 함수를 추가한다. 기본 제공 도구는 `default_tools`에 등록한다. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
 | 정책 규칙 추가 | `policy/rules.py`에 규칙 추가 → `policy/guard.py`의 `_rules`에 한 줄 |
 | 인젝션 신호 추가 | `safety/injection.py`의 `SIGNALS`에 한 줄 |
 | 시스템 프롬프트 교체 | `AgentLoop(system_prompt=…)` 또는 루트 `prompts/` 파일 수정 — [prompts/README.md](prompts/README.md) |

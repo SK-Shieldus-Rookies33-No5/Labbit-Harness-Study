@@ -1,0 +1,1 @@
+Passively list same-origin query parameter names found in stored JavaScript and inline HTML scripts. Include script references from the stored page without fetching them. These static candidates leave XSS at REVIEW.

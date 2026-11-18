@@ -25,7 +25,8 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.tools import ToolRegistry
-from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin import default_tools, report_finding_tool
+from base_harness.tools.builtin.xss.fixture import xss_browser_fixture_tool
 from base_harness.tools.transactions import MASK, TransactionStore
 from base_harness.types import (
     EngineEventType,
@@ -145,9 +146,7 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
             "other",
             "Inspect another resource",
             {"type": "object", "properties": {"url": {"type": "string"}}},
-            lambda args, ctx: (
-                executed.append(("other", ctx.run_id, dict(args))) or "other-ok"
-            ),
+            lambda args, ctx: executed.append(("other", ctx.run_id, dict(args))) or "other-ok",
             url_params=("url",),
         ),
         ToolSpec(
@@ -157,9 +156,7 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
                 "type": "object",
                 "properties": {"url": {"type": "string"}, "method": {"type": "string"}},
             },
-            lambda args, ctx: (
-                executed.append(("write", ctx.run_id, dict(args))) or "mutated"
-            ),
+            lambda args, ctx: executed.append(("write", ctx.run_id, dict(args))) or "mutated",
             mutating=True,
             url_params=("url",),
         ),
@@ -280,9 +277,8 @@ def test_finite_total_budgets_and_max_rounds_terminate_run(
     assert not result.completed
     assert result.stop_reason is expected_reason
     assert result.state.round_index == expected_rounds
-    # A non-planner stop with step budget left spends exactly one extra metered finalize step.
-    finalize_steps = 0 if expected_reason is EngineStopReason.MAX_TOTAL_STEPS else 1
-    assert result.state.planner_steps_used == expected_rounds + finalize_steps
+    # The finalizer uses its reserved step even when ordinary work reached its ceiling.
+    assert result.state.planner_steps_used == expected_rounds + 1
     if expected_reason is EngineStopReason.MAX_TOTAL_STEPS:
         assert result.state.steps_used == 3
 
@@ -639,6 +635,55 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
     assert result.state.tool_calls_used == 6
 
 
+def test_synthetic_fixture_is_activity_only_for_planner_and_worker(tmp_path: Path):
+    fixture = xss_browser_fixture_tool({"sample": {"probe_executed": True}})
+    report = report_finding_tool()
+    tool_names = [fixture.name, report.name]
+    args = {"fixture_id": "sample"}
+    finding = {
+        "check": "XSS",
+        "verdict": "FAIL",
+        "target": "sample",
+        "title": "test",
+        "rationale": "test",
+        "evidence": [{"call_id": "lookup"}],
+    }
+    model = ScriptedClient(
+        [
+            _calls(("lookup", fixture.name, args), ("report", report.name, finding)),
+            _decision_json("continue", "Check fixture", [_intent_dict("sample", tools=tool_names)]),
+            _calls(
+                ("lookup", fixture.name, args),
+                ("report", report.name, {**finding, "verdict": "PASS"}),
+            ),
+            _text("Fixture checked"),
+            _decision_json("complete", "Done"),
+            _text("Done"),
+        ]
+    )
+    result = Harness(
+        HarnessConfig(log_dir=tmp_path), model=model, tools=[fixture, report]
+    ).run_iterative(
+        ObjectiveSpec(
+            "Check fixture",
+            constraints=RunConstraints(
+                planner_tools=tuple(tool_names),
+                max_planner_tool_calls_per_round=2,
+            ),
+        )
+    )
+    assert result.completed
+    for messages, _ in (model.calls[1], model.calls[3]):
+        report_message = next(m for m in messages if m.tool_call_id == "report")
+        assert "unknown evidence call_id: lookup" in report_message.content
+    (summary,) = result.state.summaries
+    assert [(a.tool_name, a.status.value) for a in summary.tool_activities] == [
+        (fixture.name, "ok"),
+        (report.name, "error"),
+    ]
+    assert summary.evidence_ids == summary.transaction_ids == summary.findings == ()
+
+
 def test_scope_narrows_policy_and_rejects_widening(tmp_path: Path):
     executed: list[tuple[str, str, dict[str, Any]]] = []
     config = HarnessConfig(
@@ -952,8 +997,17 @@ def test_protocols_and_revalidator_integration_with_fake_worker():
                 "w1", intent.task, StopReason.COMPLETED, "done", (finding,), 1, 1, "", ""
             )
             summary = IntentExecutionSummary(
-                intent.id, "w1", round_index, intent.intent, intent.target,
-                StopReason.COMPLETED, "done", 1, 1, findings=(finding,), progressed=True,
+                intent.id,
+                "w1",
+                round_index,
+                intent.intent,
+                intent.target,
+                StopReason.COMPLETED,
+                "done",
+                1,
+                1,
+                findings=(finding,),
+                progressed=True,
             )
             return WorkerExecutionArtifact(intent.id, "w1", result, "", "", summary=summary)
 
@@ -1123,9 +1177,10 @@ def test_pre_schedule_budget_reservation_blocks_concurrent_overshoot():
         constraints=RunConstraints(max_total_steps=5, max_concurrency=2),
     )
     result = engine.run(spec)
-    # Aggregate overflow is fitted (not fatal): 5 steps - 1 planner = 4 -> a keeps 3, b clamps to 1.
+    # Five total steps reserve one for finalization: after the planner, a fits and b is dropped.
     assert result.status is RunLifecycleStatus.COMPLETED
-    assert worker_calls[:2] == ["a", "b"]
+    assert worker_calls[0] == "a"
+    assert "b" not in worker_calls
     assert result.state.steps_used <= 5
 
 

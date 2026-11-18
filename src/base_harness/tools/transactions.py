@@ -14,6 +14,7 @@ from threading import Lock
 from typing import Any
 
 from base_harness.redaction import MASK, mask_record, mask_text
+from base_harness.tools.cookie_sessions import CookieSessionStore
 
 SCHEMA_VERSION = "base-harness-tx-1"
 TIMING_DEFINITION = (
@@ -80,6 +81,7 @@ class TransactionStore:
         # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
         self._references: dict[str, dict[str, Record]] = {}
         self._persisted_references: set[tuple[str, str]] = set()
+        self.cookie_sessions = CookieSessionStore()
         self._lock = Lock()
 
     @property
@@ -140,6 +142,12 @@ class TransactionStore:
         """워커 실행 ID에 바인딩된 `(run_id, intent_id)`를 반환한다."""
         with self._lock:
             return self._worker_bindings.get(worker_run_id)
+
+    def cookie_run_id(self, worker_run_id: str) -> str:
+        """Resolve a worker to its planner run for explicit cookie sessions."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            return binding[0] if binding is not None else worker_run_id
 
     @contextmanager
     def worker_binding(
@@ -232,6 +240,7 @@ class TransactionStore:
             self._persisted_references = {
                 key for key in self._persisted_references if key[0] != run_id
             }
+        self.cookie_sessions.discard(run_id)
 
     # ------------------------------------------------------------------ 교차 워커 참조
 

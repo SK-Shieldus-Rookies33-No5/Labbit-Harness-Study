@@ -120,7 +120,7 @@ Reviewer ran `uv run pytest -ra`: **552 passed in 38.15s**, exit 0, with no fail
 and `git diff --check` passed (exit 0); the supplied offline CLI run exited 0. No additional live attempt
 was made. The remaining post-baseline files for the coordinator's subsequent feature commit are:
 `src/base_harness/{app,redaction}.py`, `src/base_harness/model/openai_compat.py`,
-`src/base_harness/planner/iterative.py`, `src/base_harness/tools/builtin/http.py`,
+`src/base_harness/planner/iterative.py`, `src/base_harness/tools/builtin/common/http.py`,
 `tests/test_{http_tools,model,planner,backend_e2e}.py`, `examples/run_backend.py` (historical; now `tests/support/backend_acceptance.py`),
 `docs/backend-example.md`, and reviewer updates to `docs/backend-implementation-review.md`,
 `docs/iterative-engine-report.md`, and `docs/planner.md`. Unrelated working-tree edits remain excluded.

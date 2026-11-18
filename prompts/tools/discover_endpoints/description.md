@@ -1,0 +1,1 @@
+Inspect complete stored responses from the specified HTTP(S) origin. HTML links and forms describe navigation, JSON href/url fields have UNKNOWN method, and OpenAPI operations describe declarations. Returned paths omit queries and fragments. These observations do not verify endpoint availability or authorization.

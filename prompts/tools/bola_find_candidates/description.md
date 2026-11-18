@@ -1,0 +1,1 @@
+Find possible object identifiers in stored HTTP request paths, query parameters, JSON bodies, GraphQL variables, non-secret headers and response JSON. Candidate values are leads for analysis and do not establish an authorization finding. This tool sends no request.

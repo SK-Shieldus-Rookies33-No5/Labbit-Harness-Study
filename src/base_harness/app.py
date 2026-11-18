@@ -61,7 +61,7 @@ from base_harness.report.revalidation import (
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
-from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
 from base_harness.types import (
@@ -114,6 +114,7 @@ class RunOutput:
     log_path: Path
     transactions_path: Path  # HTTP 요청·응답 원본(JSONL, 자격 증명 마스킹)
     reports: dict[str, Path]  # {"json": ..., "markdown": ...}
+    browser_observations_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +146,7 @@ class Harness:
         model: ModelClient | None = None,
         tools: Sequence[ToolSpec] | None = None,
         store: TransactionStore | None = None,
+        xss_observations: XssObservationStore | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         use_http_proxy: bool = False,
         proxy_config: ProxyConfig | None = None,
@@ -164,9 +166,16 @@ class Harness:
         self._proxy_config = proxy_config
         self._model = model if model is not None else OpenAICompatClient(config.model)
         self._store = store if store is not None else TransactionStore()
+        self._xss_observations = (
+            xss_observations if xss_observations is not None else XssObservationStore()
+        )
         self._registry = ToolRegistry()
         self._registry.register_all(
-            tools if tools is not None else default_tools(self._store, config.tools)
+            tools
+            if tools is not None
+            else default_tools(
+                self._store, config.tools, xss_observations=self._xss_observations
+            )
         )
         self._executor = DefaultToolExecutor(
             self._registry, DefaultPolicyGuard(config.policy), config.tools
@@ -180,7 +189,14 @@ class Harness:
             path, max_body_bytes=max(1, self._config.tools.max_response_bytes)
         )
 
-    def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
+    def run(
+        self,
+        task: str,
+        *,
+        out_dir: Path | None = None,
+        scan_check: str = "",
+        scan_target: str = "",
+    ) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
         if self._custom_tools is None and self._use_http_proxy:
             target_dir = out_dir if out_dir is not None else self._config.log_dir
@@ -197,9 +213,15 @@ class Harness:
                     config=self._proxy_config,
                 ).start()
                 run_store = TransactionStore(durable_sink=traffic_store)
+                run_observations = self._xss_observations
                 run_registry = ToolRegistry()
                 run_registry.register_all(
-                    default_tools(run_store, self._config.tools, proxy=proxy)
+                    default_tools(
+                        run_store,
+                        self._config.tools,
+                        proxy=proxy,
+                        xss_observations=run_observations,
+                    )
                 )
                 run_executor = DefaultToolExecutor(
                     run_registry, DefaultPolicyGuard(self._config.policy), self._config.tools
@@ -212,7 +234,10 @@ class Harness:
                     limits=self._config.loop,
                     system_prompt=self._system_prompt,
                     store=run_store,
+                    observations=run_observations,
                     run_id=run_id,
+                    scan_check=scan_check,
+                    scan_target=scan_target,
                 )
             finally:
                 try:
@@ -228,6 +253,8 @@ class Harness:
             executor=self._executor,
             limits=self._config.loop,
             system_prompt=self._system_prompt,
+            scan_check=scan_check,
+            scan_target=scan_target,
         )
 
     def _run(
@@ -240,13 +267,18 @@ class Harness:
         limits: LoopLimits,
         system_prompt: str,
         store: TransactionStore | None = None,
+        observations: XssObservationStore | None = None,
         run_id: str | None = None,
+        scan_check: str = "",
+        scan_target: str = "",
     ) -> RunOutput:
         out_dir = out_dir if out_dir is not None else self._config.log_dir
         effective_run_id = run_id if run_id is not None else uuid4().hex
         active_store = store if store is not None else self._store
+        active_observations = observations if observations is not None else self._xss_observations
         log_path = out_dir / f"{effective_run_id}.events.jsonl"
         transactions_path = out_dir / f"{effective_run_id}.transactions.jsonl"
+        browser_observations_path = out_dir / f"{effective_run_id}.browser-observations.jsonl"
         try:
             with JsonlEventLog(log_path, effective_run_id) as sink:
                 loop = AgentLoop(
@@ -258,16 +290,24 @@ class Harness:
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                 )
-                result = loop.run(task, run_id=effective_run_id)
+                result = loop.run(
+                    task,
+                    run_id=effective_run_id,
+                    scan_check=scan_check,
+                    scan_target=scan_target,
+                )
             active_store.export(effective_run_id, transactions_path)
+            active_observations.export(effective_run_id, browser_observations_path)
         finally:
             active_store.discard(effective_run_id)
+            active_observations.discard(effective_run_id)
         result = replace(result, log_path=str(log_path))
         return RunOutput(
             result=result,
             log_path=log_path,
             transactions_path=transactions_path,
             reports=write_reports(result, out_dir),
+            browser_observations_path=browser_observations_path,
         )
 
     def plan(
@@ -364,7 +404,12 @@ class Harness:
                 "absence is not a literal quote in the response. "
                 "After recording the finding, finish with plain text and no further tool call."
             )
-            output = self.run(task, out_dir=directory)
+            output = self.run(
+                task,
+                out_dir=directory,
+                scan_check=request.check,
+                scan_target=request.target,
+            )
             entries.append((request, output.result, output.transactions_path))
         return write_scan_report(scan_id, entries, directory)
 
@@ -735,12 +780,13 @@ class Harness:
                 run_dir=run_dir,
                 scope=spec.scope,
             )
-            return ExplorationEngine(
-                planner,
-                worker,
+            return _ResourceScopedEngine(
+                planner=planner,
+                worker=worker,
                 planner_executor=run_executor,
                 revalidator=revalidator,
                 exporter=exporter,
+                on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
             )
 
         run_store = TransactionStore()
@@ -807,6 +853,7 @@ class Harness:
                     closed_flag = True
                 active_proxy_url = None
                 run_store.set_durable_sink(None)
+                run_store.cookie_sessions.discard(run_dir.name)
                 try:
                     if proxy_server is not None:
                         proxy_server.close()
@@ -1083,6 +1130,7 @@ class _ForwardingEventSink:
                 "call_id": raw_data.get("call_id"),
                 "name": raw_data.get("name"),
                 "status": raw_data.get("status"),
+                "synthetic": raw_data.get("synthetic", False),
                 "duration_ms": raw_data.get("duration_ms"),
                 "truncated": raw_data.get("truncated"),
                 "preview": redact_event_data(str(raw_data.get("content", "")), max_str_chars=240),
@@ -1263,7 +1311,7 @@ def _summarize_worker(
                 preview=str(redact_event_data(raw_content, max_str_chars=300)),
             )
         )
-        if status is ToolStatus.OK and call_id not in finding_calls:
+        if status is ToolStatus.OK and call_id not in finding_calls and not data.get("synthetic"):
             evidence_ids.append(call_id)
             if target:
                 add_asset(target)

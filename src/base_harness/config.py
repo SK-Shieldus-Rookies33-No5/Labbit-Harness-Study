@@ -84,6 +84,26 @@ class PolicyConfig:
     allowed_paths: tuple[str, ...] = ()  # 읽기를 허용할 디렉터리(절대 경로로 해석)
     approvals: tuple[Approval, ...] = ()  # 상태 변경 도구는 일치하는 기록이 있을 때만 실행
 
+    def url_scope_error(self, name: str, value: object) -> str | None:
+        """Return the scope rejection for a named URL argument, or None if allowed."""
+        if not isinstance(value, str):
+            return f"{name} must be a URL string"
+        url = urlsplit(value)
+        if url.scheme not in {"http", "https"} or not url.hostname:
+            return f"{name} must use http or https with a host"
+        if url.username is not None or url.password is not None:
+            return f"{name} must not contain userinfo"
+        port = url.port if url.port is not None else (443 if url.scheme == "https" else 80)
+        for entry in self.allowed_hosts:
+            allowed = urlsplit(f"//{entry}")
+            if (
+                allowed.hostname
+                and allowed.hostname.lower() == url.hostname.lower()
+                and (allowed.port is None or allowed.port == port)
+            ):
+                return None
+        return f"host for {name} is outside allowed_hosts"
+
 
 @dataclass(frozen=True, slots=True)
 class HarnessConfig:

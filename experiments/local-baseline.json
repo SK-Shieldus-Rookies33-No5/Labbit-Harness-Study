@@ -11,23 +11,23 @@
   "budgets": {
     "max_rounds": 4,
     "max_intents_per_round": 2,
-    "max_total_intents": 6,
-    "max_total_steps": 24,
+    "max_total_intents": 5,
+    "max_total_steps": 25,
     "max_total_tool_calls": 30,
     "max_concurrency": 1,
-    "max_planner_steps_per_round": 8,
-    "max_planner_tool_calls_per_round": 8
+    "max_planner_steps_per_round": 1,
+    "max_planner_tool_calls_per_round": 0
   },
   "loop": {
-    "max_steps": 8,
-    "max_tool_calls": 12,
+    "max_steps": 6,
+    "max_tool_calls": 10,
     "repeat_call_limit": 3
   },
   "timeouts": {
     "run_s": 600,
     "planner_round_s": 120,
     "request_s": 90,
-    "finalize_reserve_s": 60,
+    "finalize_reserve_s": 90,
     "tool_s": 15
   },
   "provider_file": "../providers/basalt.json",

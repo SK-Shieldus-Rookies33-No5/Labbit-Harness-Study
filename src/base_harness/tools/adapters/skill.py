@@ -502,6 +502,7 @@ class SkillAdapter:
         step_records: list[dict[str, Any]] = []
         findings: list[Finding] = []
         failed = False
+        synthetic = False
 
         for idx, step in enumerate(steps_input, start=1):
             if self.closed:
@@ -548,11 +549,13 @@ class SkillAdapter:
             )
             if result.findings:
                 findings.extend(result.findings)
-            if result.ok:
-                evidence_ids.add(result.call_id)
-            else:
+            if not result.ok:
                 failed = True
                 break
+            if result.synthetic:
+                synthetic = True
+            else:
+                evidence_ids.add(result.call_id)
 
         payload = {
             "skill": self._skill.name,
@@ -569,6 +572,7 @@ class SkillAdapter:
             self._serialize_payload(payload),
             findings=tuple(findings),
             is_error=failed,
+            synthetic=synthetic,
         )
 
     def as_tool_spec(self) -> ToolSpec:
@@ -633,27 +637,18 @@ class SkillAdapter:
                     if self.closed:
                         return ToolOutput("skill adapter is closed", is_error=True)
                     raw_out = bound_spec.handler(arguments, context)
-                    if isinstance(raw_out, ToolOutput):
-                        content = raw_out.content
-                        findings = raw_out.findings
-                        is_error = raw_out.is_error
-                    else:
-                        content = str(raw_out)
-                        findings = ()
-                        is_error = False
+                    output = (
+                        raw_out if isinstance(raw_out, ToolOutput) else ToolOutput(str(raw_out))
+                    )
                     instructions, instr_truncated = self._bounded_instructions()
                     payload = {
                         "skill": self._skill.name,
                         "tool": bound_spec.name,
                         "instructions": instructions,
                         "instructions_truncated": instr_truncated,
-                        "output": content,
+                        "output": output.content,
                     }
-                    return ToolOutput(
-                        self._serialize_payload(payload),
-                        findings=findings,
-                        is_error=is_error,
-                    )
+                    return replace(output, content=self._serialize_payload(payload))
 
                 return _wrapped_handler
 

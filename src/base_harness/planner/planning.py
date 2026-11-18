@@ -16,6 +16,7 @@ from base_harness.types import (
     ExplorationState,
     FinishReason,
     Message,
+    ObjectiveOutcome,
     ObjectiveSpec,
     PlannerDecision,
     PlannerFinalization,
@@ -247,7 +248,7 @@ class Planner:
         event_sink: EventSink | None = None,
         run_id: str = "",
     ) -> PlannerFinalization:
-        """One tool-free synthesis model call: text only, no intents/tools/findings."""
+        """Summarize and assess existing results in one tool-free model call."""
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
         messages = build_finalize_messages(
             normalized_spec, normalized_state, remaining_steps=remaining_steps
@@ -255,7 +256,19 @@ class Planner:
         text = run_finalize_call(
             self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError
         )
-        return PlannerFinalization(text=text, planner_steps=1, planner_tool_calls=0)
+        data = parse_strict_json(text, normalized_spec.constraints.max_plan_chars, PlannerError)
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"summary", "objective_outcome"}
+            or not isinstance(data["summary"], str)
+            or not data["summary"].strip()
+            or data["objective_outcome"] not in ("achieved", "incomplete")
+        ):
+            raise PlannerError("final assessment must contain summary and achieved/incomplete")
+        return PlannerFinalization(
+            text=data["summary"].strip(),
+            objective_outcome=ObjectiveOutcome(data["objective_outcome"]),
+        )
 
     def parse_decision(
         self,

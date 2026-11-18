@@ -349,6 +349,11 @@ Time budgets, cancellation grace, abandoned threads, and the wall-clock bound ar
   and bound raw string lengths (`redact_event_data`).
 - **Global budget reservation:** Planner round costs (`planner_steps_used`,
   `planner_tool_calls_used`) count toward `max_total_steps` and `max_total_tool_calls`.
+  For totals of at least 2, one step is reserved for the optional tool-free terminal
+  assessment after a limit stop. A total of 1 allows a planner decision only. A planner
+  without `finalize` leaves the reserved step unused. The
+  assessment returns a concise summary and `achieved` or `incomplete` based on existing
+  results; unsupported or legacy text-only assessments default to `incomplete`.
   Before launching a concurrent worker batch, `ExplorationEngine` validates and reserves
   each scheduled `IntentTask`'s worst-case `max_steps`/`max_tool_calls` against remaining
   global budgets, preventing parallel workers from overshooting aggregate caps.

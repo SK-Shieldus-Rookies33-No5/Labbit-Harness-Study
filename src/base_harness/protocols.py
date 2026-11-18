@@ -142,11 +142,9 @@ class IntentPlanner(Protocol):
 class IntentFinalizer(Protocol):
     """Optional planner capability: ONE bounded, tool-free final synthesis call.
 
-    `decide` semantics: the `remaining_steps` passed to IntentPlanner.decide is already net of
-    the maximum planner cost for the round (planner steps/tool calls are reserved by the engine).
-    finalize may run after a max_rounds stop, but is metered as 1 step and skipped when no step
-    remains. A planner without `finalize` simply yields synthesis_status=unavailable. The engine
-    meters the call (>=1 step) and ignores anything but text: no intents, tools, or findings.
+    The engine may call this after a limit stop, including max_rounds. It charges one planner
+    step for the attempt. The result summarizes existing results and assesses the objective as
+    achieved or incomplete. Legacy text-only finalizers default to incomplete.
     """
 
     def finalize(

@@ -1,0 +1,1 @@
+Return the operator-configured, bounded GET download plan. It contains a baseline request, the configured probe requests and a final restoration request. This tool sends no request and records no verdict.

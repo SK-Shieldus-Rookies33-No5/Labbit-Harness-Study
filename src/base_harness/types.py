@@ -132,6 +132,7 @@ class ToolOutput:
     content: str
     findings: tuple[Finding, ...] = ()
     is_error: bool = False
+    synthetic: bool = False  # 합성 테스트 관찰은 성공해도 판정 근거에서 제외한다.
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +141,10 @@ class ToolContext:
 
     run_id: str
     call_id: str
-    evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 이미 끝난(OK) 도구 호출 id
+    evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 근거로 사용할 수 있는 호출 ID
     timeout_s: float = 30.0
+    scan_check: str = ""  # run_scan에서 전달한 신뢰된 점검 이름
+    scan_target: str = ""  # run_scan에서 전달한 신뢰된 점검 대상
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], "str | ToolOutput"]
@@ -189,6 +192,7 @@ class ToolResult:
     duration_ms: int = 0
     truncated: bool = False
     approval_ref: str = ""  # 이 실행을 허용한 승인 기록(상태 변경 도구)
+    synthetic: bool = False
 
     @property
     def ok(self) -> bool:
@@ -444,8 +448,11 @@ class RunConstraints:
     (0.02초). 취소는 이 경계와 무관하게 실시간 1초 유예 후 CANCELLED로 끝난다.
     기본 max_run_seconds=1800은 이전에 시간 제한이 없던 라이브러리 호출자에게 동작 변경이다
     (30분을 넘는 실행은 deadline_exceeded로 끝난다; 무제한이 필요하면 None).
-    호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다. 플래너 라운드당
-    상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의 기본값은 8/8이다
+    호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다.
+    max_total_steps가 2 이상이면 마지막 1단계를 선택적 종료 평가용으로 예약한다.
+    max_total_steps=1이면 플래너 결정 1회만 허용하고 종료 평가는 생략한다.
+    플래너 라운드당 상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의
+    기본값은 8/8이다
     (이전 기본값 2/2는 플래너 도구 사용을 사실상 막았다). 두 값은 planner_tools를 쓸 때만
     의미가 있다.
 
@@ -682,11 +689,12 @@ class SynthesisStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class PlannerFinalization:
-    """Result of a planner finalize call: free text only, never intents/tools/findings."""
+    """Terminal assessment of existing results; legacy text-only callers omit outcome."""
 
     text: str
     planner_steps: int = 1
     planner_tool_calls: int = 0
+    objective_outcome: ObjectiveOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,6 +784,7 @@ class ExplorationState:
     incomplete_work: tuple[IncompleteWork, ...] = ()
     final_synthesis: str = ""
     synthesis_status: SynthesisStatus = SynthesisStatus.NOT_ATTEMPTED
+    assessed_outcome: ObjectiveOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -871,8 +880,9 @@ class RunLifecycleStatus(StrEnum):
 class ObjectiveOutcome(StrEnum):
     """Whether the objective was met, independent of the lifecycle status.
 
-    achieved: planner declared COMPLETE. incomplete: engine settled normally but stopped for
-    no_progress / max_rounds / a budget limit. failed: planner error/abort or worker failure.
+    achieved: planner declared COMPLETE or terminal assessment established completion from
+    existing results. incomplete: engine settled normally but lacked an achieved assessment.
+    failed: planner error/abort or worker failure.
     cancelled: cooperative cancellation.
     """
 
@@ -897,9 +907,11 @@ class EngineStopReason(StrEnum):
 
 
 def derive_objective_outcome(
-    status: RunLifecycleStatus, stop_reason: EngineStopReason | None
+    status: RunLifecycleStatus,
+    stop_reason: EngineStopReason | None,
+    assessed_outcome: ObjectiveOutcome | None = None,
 ) -> ObjectiveOutcome | None:
-    """The ONE mapping from (lifecycle status, stop reason) to ObjectiveOutcome.
+    """Derive objective outcome from run status, stop reason, and optional assessment.
 
     Returns None while the run is not terminal. A planner COMPLETE stays ACHIEVED even if earlier
     intents were budget-dropped or errored: the planner's final judgement is not overridden.
@@ -918,6 +930,8 @@ def derive_objective_outcome(
         EngineStopReason.WORKER_FAILED,
     }:
         return ObjectiveOutcome.FAILED
+    if assessed_outcome is ObjectiveOutcome.ACHIEVED:
+        return ObjectiveOutcome.ACHIEVED
     return ObjectiveOutcome.INCOMPLETE
 
 
@@ -1054,14 +1068,13 @@ class EngineRunResult:
 
     @property
     def completed(self) -> bool:
-        return (
-            self.status is RunLifecycleStatus.COMPLETED
-            and self.stop_reason is EngineStopReason.PLANNER_COMPLETED
-        )
+        return self.objective_outcome is ObjectiveOutcome.ACHIEVED
 
     @property
     def objective_outcome(self) -> ObjectiveOutcome:
-        outcome = derive_objective_outcome(self.status, self.stop_reason)
+        outcome = derive_objective_outcome(
+            self.status, self.stop_reason, self.state.assessed_outcome
+        )
         return outcome if outcome is not None else ObjectiveOutcome.FAILED
 
     @property

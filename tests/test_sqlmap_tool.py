@@ -8,7 +8,7 @@ import pytest
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
-from base_harness.tools.builtin.sqlmap import _finding, _ScanResult, sqlmap_scan_tool
+from base_harness.tools.builtin.sqli.sqlmap import _finding, _ScanResult, sqlmap_scan_tool
 from base_harness.tools.transactions import TransactionStore, resolve_pointer
 from base_harness.types import ToolCall, ToolContext, ToolStatus, Verdict
 

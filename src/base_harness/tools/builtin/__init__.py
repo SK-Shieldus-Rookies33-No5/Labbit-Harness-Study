@@ -1,26 +1,58 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
-
 import httpx
 
-from base_harness.config import ToolLimits
+from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
-from .blind_sqli import blind_sqli_tools
-from .files import read_file_tool
-from .findings import report_finding_tool
-from .http import ProxySource, http_tools
+from .bola.access_plan import bola_plan_tool
+from .bola.candidates import bola_find_candidates_tool
+from .bola.case import bola_case_tools
+from .bola.replay import bola_replay_plan_tool
+from .bola.scan_plan import bola_scan_plan_tool
+from .common.endpoints import discover_endpoints_tool
+from .common.files import read_file_tool
+from .common.findings import report_finding_tool
+from .common.http import ProxySource, http_tools
 from .sqli import sqli_tools
-from .sqlmap import sqlmap_scan_tool
+from .sqli.blind_sqli import blind_sqli_tools
+from .sqli.sqlmap import sqlmap_scan_tool
+from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
+from .xss.discovery import xss_discover_inputs_tool
+from .xss.js_discovery import xss_js_discover_inputs_tool
+from .xss.reflected_dom import (
+    xss_browser_probe_tool,
+    xss_verify_dom_tool,
+    xss_verify_reflected_tool,
+)
+from .xss.verdict import XssObservationStore, xss_verify_stored_tool
+from .xss.xss_context import xss_reflection_context_tool
 
 __all__ = [
     "blind_sqli_tools",
+    "bola_find_candidates_tool",
+    "bola_plan_tool",
+    "bola_case_tools",
+    "bola_scan_plan_tool",
+    "bola_replay_plan_tool",
     "default_tools",
+    "discover_endpoints_tool",
     "http_tools",
     "read_file_tool",
     "report_finding_tool",
     "sqlmap_scan_tool",
+    "xss_reflection_context_tool",
+    "xss_discover_inputs_tool",
+    "xss_js_discover_inputs_tool",
+    "XssObservationStore",
+    "BrowserObserver",
+    "xss_browser_observe_tool",
+    "xss_browser_probe_tool",
+    "xss_verify_reflected_tool",
+    "xss_verify_dom_tool",
+    "xss_verify_stored_tool",
 ]
 
 
@@ -28,14 +60,61 @@ def default_tools(
     store: TransactionStore,
     limits: ToolLimits,
     *,
+    auth_store: AuthContextStore | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
+    xss_observations: XssObservationStore | None = None,
+    xss_live_browser: bool = False,
+    xss_browser_policy: PolicyConfig | None = None,
+    xss_browser_observer: BrowserObserver | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
+    observations = xss_observations if xss_observations is not None else XssObservationStore()
+    if xss_live_browser and xss_browser_policy is None:
+        raise ValueError("xss_live_browser requires an explicit browser policy")
+    if xss_live_browser and xss_browser_observer is None:
+        raise ValueError("xss_live_browser requires a network-confined operator observer")
     return [
-        *http_tools(store, limits, transport=transport, proxy=proxy),
+        *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
         read_file_tool(),
-        report_finding_tool(store, require_sqli_verifier=True),
+        discover_endpoints_tool(store),
+        bola_find_candidates_tool(store),
+        bola_scan_plan_tool(),
+        *([bola_plan_tool(auth_store)] if auth_store is not None else []),
+        *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
+        xss_reflection_context_tool(store),
+        xss_discover_inputs_tool(store),
+        xss_js_discover_inputs_tool(store),
+        xss_verify_stored_tool(store, observations),
+        xss_verify_reflected_tool(store, observations),
+        xss_verify_dom_tool(store, observations),
+        *(
+            [
+                xss_browser_observe_tool(
+                    store,
+                    observations,
+                    xss_browser_observer,
+                    policy=xss_browser_policy,
+                    auth_store=auth_store,
+                ),
+                xss_browser_probe_tool(
+                    store,
+                    observations,
+                    xss_browser_observer,
+                    policy=xss_browser_policy,
+                    auth_store=auth_store,
+                ),
+            ]
+            if xss_live_browser
+            else []
+        ),
+        report_finding_tool(
+            store,
+            require_sqli_verifier=True,
+            require_bola_verifier=True,
+            require_xss_verifier=True,
+            require_file_download_verifier=True,
+        ),
         *sqli_tools(store),
         *blind_sqli_tools(store),
     ]

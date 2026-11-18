@@ -24,6 +24,15 @@ def test_default_tools_register() -> None:
         "http_extract",
         "http_compare",
         "read_file",
+        "discover_endpoints",
+        "bola_find_candidates",
+        "bola_scan_plan",
+        "xss_reflection_context",
+        "xss_discover_inputs",
+        "xss_js_discover_inputs",
+        "xss_verify_stored",
+        "xss_verify_reflected",
+        "xss_verify_dom",
         "report_finding",
         "sqli_plan",
         "sqli_verify",
@@ -194,3 +203,118 @@ def test_day2_output_contract_fields_are_recorded() -> None:
     assert finding.reason_code == "INCOMPLETE_TEST"
     assert finding.missing_evidence == ("정상 기준 응답",)
     assert (finding.limitations, finding.next_checks) == (("단일 파라미터",), ("기준 요청 3회",))
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "BOLA",
+        "IDOR",
+        "BOLA / IDOR",
+        "bola_idor",
+        "IDOR-BOLA",
+        "ＢＯＬＡ",
+        "BOLA: read",
+        "Broken Object Level Authorization",
+        "Insecure Direct Object References",
+    ],
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_limits_bola_verdict(check, verdict):
+    report = next(t for t in default_tools(stored(), ToolLimits()) if t.name == "report_finding")
+    args = {**quoted("500", "/response/status"), "check": check, "verdict": verdict}
+    output = report.handler(args, CONTEXT)
+    assert output.is_error == (verdict != "REVIEW")
+    assert bool(output.findings) == (verdict == "REVIEW")
+
+
+def test_bola_review_still_validates_evidence():
+    args = {**finding_args("REVIEW"), "check": "IDOR", "evidence": [{"call_id": "unknown"}]}
+    output = report_finding_tool(require_bola_verifier=True).handler(args, CONTEXT)
+    assert output.is_error and not output.findings
+    assert "unknown evidence" in output.content
+
+
+@pytest.mark.parametrize("check, enforce", [("corridor", True), ("headers", True), ("IDOR", False)])
+def test_bola_restriction_preserves_other_reporting_contracts(check, enforce):
+    args = {**finding_args("PASS"), "check": check, "evidence": [{"call_id": "http1"}]}
+    report = report_finding_tool(require_bola_verifier=enforce)
+    assert ("this tool accepts REVIEW only" in report.description) == enforce
+    output = report.handler(args, CONTEXT)
+    assert not output.is_error and output.findings[0].check == check
+
+
+@pytest.mark.parametrize(
+    "check", ["xss", "stored_xss", "reflected-xss", "DOM XSS", "Cross Site Scripting", "ＸＳＳ"]
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_requires_xss_verifier(check, verdict):
+    report = next(
+        t for t in default_tools(TransactionStore(), ToolLimits()) if t.name == "report_finding"
+    )
+    output = report.handler(
+        {**finding_args(verdict), "check": check, "evidence": [{"call_id": "http1"}]},
+        CONTEXT,
+    )
+    assert output.is_error == (verdict != "REVIEW")
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "file-download-path-traversal",
+        "file_download_path_traversal",
+        "file download",
+        "path traversal",
+        "directory traversal",
+        "ＦＩＬＥ－ＤＯＷＮＬＯＡＤ－ＰＡＴＨ－ＴＲＡＶＥＲＳＡＬ",
+    ],
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_requires_file_download_verifier(check, verdict):
+    report = next(
+        tool
+        for tool in default_tools(TransactionStore(), ToolLimits())
+        if tool.name == "report_finding"
+    )
+    output = report.handler(
+        {**finding_args(verdict), "check": check, "evidence": [{"call_id": "http1"}]},
+        CONTEXT,
+    )
+    if verdict == "REVIEW":
+        assert not output.is_error and output.findings[0].verdict == verdict
+    else:
+        assert output.is_error and "file_download_verify" in output.content
+        assert not output.findings
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+@pytest.mark.parametrize("scan_check", ["file-download-path-traversal", "file-download-integrity"])
+def test_file_download_scan_scope_with_different_finding_label(scan_check, verdict):
+    report = next(
+        tool
+        for tool in default_tools(TransactionStore(), ToolLimits())
+        if tool.name == "report_finding"
+    )
+    context = ToolContext("run", "finding", frozenset({"http1"}), scan_check=scan_check)
+    output = report.handler(
+        {
+            **finding_args(verdict),
+            "check": "file-download-content-type",
+            "evidence": [{"call_id": "http1"}],
+        },
+        context,
+    )
+    if scan_check == "file-download-path-traversal" and verdict != "REVIEW":
+        assert output.is_error and "file_download_verify" in output.content
+        assert not output.findings
+    else:
+        assert not output.is_error and output.findings[0].verdict == verdict
+
+
+def test_bola_review_rejects_quote_missing_from_stored_response() -> None:
+    args = {**quoted("200", "/response/status"), "check": "IDOR", "verdict": "REVIEW"}
+    report = report_finding_tool(stored(), require_bola_verifier=True)
+    output = report.handler(args, CONTEXT)
+    assert output.is_error and "quote not found" in output.content
+    assert not output.findings

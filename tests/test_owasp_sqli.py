@@ -6,8 +6,8 @@ import pytest
 
 from base_harness.config import PolicyConfig
 from base_harness.policy import DefaultPolicyGuard
-from base_harness.tools.builtin.files import read_file_tool
-from base_harness.tools.builtin.owasp_sqli import evaluate, owasp_tools, requests_for
+from base_harness.tools.builtin.common.files import read_file_tool
+from base_harness.tools.builtin.sqli.owasp_sqli import evaluate, owasp_tools, requests_for
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, Verdict
 

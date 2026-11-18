@@ -1,6 +1,7 @@
 """계획→HTTP→AI Tool Calling→판정→통합 보고서와 출처 연결 검증."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -15,7 +16,15 @@ from base_harness.model import ScriptedClient
 from base_harness.report.scan import evidence_links, write_scan_report
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import FinishReason, Message, ModelResponse, ScanRequest, ToolCall
+from base_harness.types import (
+    EvidenceRef,
+    FinishReason,
+    Message,
+    ModelResponse,
+    ScanRequest,
+    ToolCall,
+    Verdict,
+)
 
 TARGET = "http://localhost/items"
 SCHEMAS = Path(__file__).resolve().parents[1] / "schemas"
@@ -106,11 +115,19 @@ def test_collection_schema_applies_to_scan_and_nested_run(tmp_path):
         [ScanRequest("headers", "security-headers", TARGET, "check headers")]
     )
     collection = {
-        "status": "complete", "planned": "3/3", "total": 4,
-        "outside_plan": 1, "unclassified": 0,
-        "stages": {"baseline": {
-            "expected": 3, "collected": 3, "missing": 0, "excess": 0,
-        }},
+        "status": "complete",
+        "planned": "3/3",
+        "total": 4,
+        "outside_plan": 1,
+        "unclassified": 0,
+        "stages": {
+            "baseline": {
+                "expected": 3,
+                "collected": 3,
+                "missing": 0,
+                "excess": 0,
+            }
+        },
     }
     report["findings"][0]["collection"] = collection
     report["runs"][0]["report"]["findings"][0]["collection"] = collection
@@ -119,9 +136,7 @@ def test_collection_schema_applies_to_scan_and_nested_run(tmp_path):
     schema = json.loads((SCHEMAS / "scan-v1.schema.json").read_text())
     assert not Draft202012Validator(schema).is_valid(report)
     report["findings"][0]["collection"] = collection
-    report["runs"][0]["report"]["findings"][0]["collection"] = {
-        "status": "complete"
-    }
+    report["runs"][0]["report"]["findings"][0]["collection"] = {"status": "complete"}
     assert not Draft202012Validator(schema).is_valid(report)
 
 
@@ -284,3 +299,213 @@ def test_derived_evidence_links_back_to_original_http(tmp_path, tool, arguments)
         assert link["call_id"] == "derived"
         assert link["source_call_id"] == "http1"
         assert link["source_tool_result_line"] < link["tool_call_line"]
+
+
+def _browser_report_case(
+    tmp_path,
+    *,
+    source_kind="browser_runtime",
+    synthetic=False,
+    source_id="http1",
+    observation_run=None,
+):
+    output = harness(tmp_path, script(check="xss", verdict="REVIEW")).run("xss")
+    result = replace(
+        output.result,
+        findings=(
+            replace(
+                output.result.findings[0],
+                evidence=(EvidenceRef("http1"), EvidenceRef("browser")),
+            ),
+        ),
+    )
+    events = [json.loads(line) for line in output.log_path.read_text().splitlines()]
+    insert_at = next(
+        index + 1
+        for index, event in enumerate(events)
+        if event["event"] == "tool_result" and event["data"].get("call_id") == "http1"
+    )
+    events[insert_at:insert_at] = [
+        {
+            "run_id": result.run_id,
+            "event": "tool_call",
+            "data": {
+                "call_id": "browser",
+                "name": "browser_runtime",
+                "arguments": {"read_call_id": "http1"},
+            },
+        },
+        {
+            "run_id": result.run_id,
+            "event": "tool_result",
+            "data": {
+                "call_id": "browser",
+                "name": "browser_runtime",
+                "status": "ok",
+                "synthetic": synthetic,
+            },
+        },
+    ]
+    output.log_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    output.browser_observations_path.write_text(
+        json.dumps(
+            {
+                "run_id": observation_run or result.run_id,
+                "call_id": "browser",
+                "source_kind": source_kind,
+                "source_transaction_id": source_id,
+            }
+        )
+        + "\n"
+    )
+    request = ScanRequest("x", "xss", TARGET, "check xss")
+    _, report = write_scan_report(
+        "browser-scan", [(request, result, output.transactions_path)], tmp_path / "report"
+    )
+    return output, report
+
+
+def test_browser_runtime_links_observation_and_source_http_without_changing_http_links(tmp_path):
+    output, report = _browser_report_case(tmp_path)
+    validate("scan-v1", report)
+    assert report["coverage"][0]["complete"]
+    links = report["runs"][0]["evidence_links"]
+    assert len(links) == 3
+    (http_link,) = [link for link in links if link["call_id"] == "http1"]
+    assert http_link["status"] == "linked"
+    assert http_link["transactions_path"] == str(output.transactions_path.resolve())
+    browser_links = [link for link in links if link["call_id"] == "browser"]
+    assert len(browser_links) == 2
+    assert {link["transactions_path"] for link in browser_links} == {
+        str(output.browser_observations_path.resolve()),
+        str(output.transactions_path.resolve()),
+    }
+    assert {link["source_call_id"] for link in browser_links} == {"http1"}
+    assert all(link["status"] == "linked" for link in browser_links)
+    for link in browser_links:
+        record = json.loads(
+            Path(link["transactions_path"]).read_text().splitlines()[link["transaction_line"] - 1]
+        )
+        assert record.get("call_id", record.get("transaction_id")) in {"browser", "http1"}
+        assert link["source_tool_result_line"] < link["tool_call_line"]
+    markdown = (tmp_path / "report" / "browser-scan.scan.md").read_text()
+    assert "브라우저 관찰 `browser` (원본 HTTP `http1`)" in markdown
+
+
+@pytest.mark.parametrize(
+    "source_kind,synthetic,source_id,observation_run",
+    [
+        ("synthetic_browser_fixture", True, "http1", None),
+        ("browser_runtime", True, "http1", None),
+        ("browser_runtime", False, "unknown", None),
+        ("browser_runtime", False, "http1", "other-run"),
+    ],
+)
+def test_browser_observation_without_runtime_provenance_is_unresolved(
+    tmp_path, source_kind, synthetic, source_id, observation_run
+):
+    _, report = _browser_report_case(
+        tmp_path,
+        source_kind=source_kind,
+        synthetic=synthetic,
+        source_id=source_id,
+        observation_run=observation_run,
+    )
+    validate("scan-v1", report)
+    assert report["summary"]["incomplete"] == 1
+    browser_links = [
+        link for link in report["runs"][0]["evidence_links"] if link["call_id"] == "browser"
+    ]
+    assert browser_links and all(link["status"] == "unresolved" for link in browser_links)
+
+
+def test_synthetic_fixture_cannot_borrow_matching_http_transaction_id(tmp_path):
+    output, _ = _browser_report_case(
+        tmp_path, source_kind="synthetic_browser_fixture", synthetic=True
+    )
+    source = json.loads(output.transactions_path.read_text().splitlines()[0])
+    source["transaction_id"] = "browser"
+    with output.transactions_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(source) + "\n")
+    result = replace(
+        output.result,
+        findings=(replace(output.result.findings[0], evidence=(EvidenceRef("browser"),)),),
+    )
+    links, issues = evidence_links(result, output.transactions_path)
+    assert links and all(link["status"] == "unresolved" for link in links)
+    assert issues
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wrong_tool",
+        "other_source",
+        "missing_source",
+        "duplicate_result",
+        "duplicate_observation",
+        "missing_artifact",
+    ],
+)
+def test_browser_evidence_cannot_be_rebound(tmp_path, fault):
+    output, _ = _browser_report_case(tmp_path)
+    result = replace(
+        output.result,
+        findings=(replace(output.result.findings[0], evidence=(EvidenceRef("browser"),)),),
+    )
+    events = [json.loads(line) for line in output.log_path.read_text().splitlines()]
+    for event in list(events):
+        data = event["data"]
+        if data.get("call_id") != "browser":
+            continue
+        if fault == "wrong_tool":
+            data["name"] = "read_file"
+        elif fault == "missing_source" and event["event"] == "tool_call":
+            data["arguments"] = {}
+        elif fault == "other_source" and event["event"] == "tool_call":
+            data["arguments"]["read_call_id"] = "another"
+        elif fault == "duplicate_result" and event["event"] == "tool_result":
+            events.append({**event, "data": {**data, "status": "error"}})
+    output.log_path.write_text("".join(json.dumps(row) + "\n" for row in events))
+    path = output.browser_observations_path
+    if fault == "duplicate_observation":
+        path.write_text(path.read_text() * 2)
+    elif fault == "missing_artifact":
+        path.unlink()
+        record = json.loads(output.transactions_path.read_text().splitlines()[0])
+        record["transaction_id"] = "browser"
+        with output.transactions_path.open("a") as handle:
+            handle.write(json.dumps(record) + "\n")
+    links, issues = evidence_links(result, output.transactions_path)
+    assert issues and links and all(item["status"] == "unresolved" for item in links)
+
+
+@pytest.mark.parametrize(
+    "source_kind,source_id",
+    [
+        ("browser_runtime", "unknown"),
+        ("synthetic_browser_fixture", "http1"),
+        ("browser_runtime", "http1"),
+    ],
+)
+def test_scan_downgrades_xss_without_linked_runtime_observation(tmp_path, source_kind, source_id):
+    output, _ = _browser_report_case(tmp_path, source_kind=source_kind, source_id=source_id)
+    result = replace(
+        output.result,
+        findings=(
+            replace(
+                output.result.findings[0],
+                verdict=Verdict.FAIL,
+                evidence=(EvidenceRef("http1"), EvidenceRef("browser")),
+            ),
+        ),
+    )
+    _, report = write_scan_report(
+        "unlinked-xss",
+        [(ScanRequest("x", "xss", TARGET, "check xss"), result, output.transactions_path)],
+        tmp_path / "unlinked-report",
+    )
+    validate("scan-v1", report)
+    assert report["summary"]["verdict"] == "REVIEW"
+    assert report["findings"][0]["verdict"] == "REVIEW"
+    assert report["findings"][0]["reason_code"] == "XSS_BROWSER_REPORT_LINK_UNAVAILABLE"
