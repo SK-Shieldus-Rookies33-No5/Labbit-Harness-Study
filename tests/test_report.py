@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from base_harness.protocols import Reporter
 from base_harness.report import JsonReporter, MarkdownReporter, write_reports
@@ -108,6 +109,64 @@ def test_markdown_order_and_content() -> None:
     ):
         assert content in text
     assert "정상적으로 완료되지" not in text
+
+
+def test_collection_counts_are_visible_in_json_and_markdown() -> None:
+    collection = {
+        "status": "complete", "planned": "12/12", "total": 13,
+        "outside_plan": 1, "unclassified": 0,
+        "stages": {"baseline": {
+            "expected": 3, "collected": 3, "missing": 0, "excess": 0,
+        }},
+    }
+    original = result()
+    finding = replace(original.findings[0], collection=collection)
+    report = replace(original, findings=(finding,))
+    assert json.loads(JsonReporter().render(report))["findings"][0]["collection"] == collection
+    markdown = MarkdownReporter().render(report)
+    assert "계획 12/12" in markdown
+    assert "계획 밖 1" in markdown
+    assert "baseline: 3/3 (누락 0, 초과 0)" in markdown
+    assert markdown.index("- 계획 수집:") < markdown.index("- 증거:")
+    assert markdown.index("- 증거:") < markdown.index("  - call-1 — 응답 확인")
+
+
+def test_collection_schema_rejects_missing_renderer_keys_and_invalid_counts() -> None:
+    schemas = {
+        name: json.loads((Path(__file__).parents[1] / "schemas" / name).read_text())
+        for name in ("report-v2.schema.json", "scan-v1.schema.json")
+    }
+    valid = {
+        "status": "complete", "planned": "12/12", "total": 13,
+        "outside_plan": 1, "unclassified": 0,
+        "stages": {"baseline": {
+            "expected": 3, "collected": 3, "missing": 0, "excess": 0,
+        }},
+    }
+    for schema in schemas.values():
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema["$defs"]["collection"])
+        validator.validate(valid)
+        assert not validator.is_valid({"status": "complete"})
+        assert not validator.is_valid({**valid, "total": "13"})
+        assert not validator.is_valid({**valid, "stages": {"baseline": {"expected": 3}}})
+        assert not validator.is_valid({**valid, "stages": {"baseline": {
+            **valid["stages"]["baseline"], "excess": -1,
+        }}})
+    original = result()
+    report = replace(original, findings=(replace(original.findings[0], collection=valid),))
+    Draft202012Validator(schemas["report-v2.schema.json"]).validate(
+        json.loads(JsonReporter().render(report))
+    )
+    scan = schemas["scan-v1.schema.json"]
+    assert scan["properties"]["findings"]["items"]["properties"]["collection"] == {
+        "$ref": "#/$defs/collection"
+    }
+    run_report = scan["$defs"]["run_report"]
+    nested_collection = run_report["properties"]["findings"]["items"]["properties"]["collection"]
+    assert nested_collection == {
+        "$ref": "#/$defs/collection"
+    }
 
 
 @pytest.mark.parametrize("reason", [reason for reason in StopReason if reason != "completed"])

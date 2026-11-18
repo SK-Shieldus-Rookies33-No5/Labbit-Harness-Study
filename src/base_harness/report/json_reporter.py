@@ -16,6 +16,9 @@ class JsonReporter:
     def render(self, result: RunResult) -> str:
         run = asdict(result)
         findings = run.pop("findings")
+        for finding in findings:
+            if finding.get("collection") is None:
+                finding.pop("collection", None)
         final_text = run.pop("final_text")
         payload = {
             "schema_version": 2,

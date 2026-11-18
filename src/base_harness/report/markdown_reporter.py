@@ -59,9 +59,24 @@ class MarkdownReporter:
                     + (f" ({_cell(finding.reason_code)})" if finding.reason_code else ""),
                     f"- 대상: {_cell(finding.target)}",
                     f"- 판단 근거: {_cell(finding.rationale)}",
-                    "- 증거:",
                 ]
             )
+            if finding.collection:
+                collection = finding.collection
+                lines.append(
+                    "- 계획 수집: "
+                    f"{_cell(collection['status'])} · "
+                    f"계획 {_cell(collection['planned'])} · "
+                    f"계획 밖 {_cell(collection['outside_plan'])} · "
+                    f"미분류 {_cell(collection['unclassified'])} · "
+                    f"전체 {_cell(collection['total'])}"
+                )
+                for name, stage in collection["stages"].items():
+                    lines.append(
+                        f"  - {_cell(name)}: {stage['collected']}/{stage['expected']} "
+                        f"(누락 {stage['missing']}, 초과 {stage['excess']})"
+                    )
+            lines.append("- 증거:")
             for ref in finding.evidence:
                 lines.append(f"  - {_cell(ref.call_id)} — {_cell(ref.note)}")
                 if ref.quote:

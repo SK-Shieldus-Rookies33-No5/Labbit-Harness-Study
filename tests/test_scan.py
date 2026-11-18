@@ -101,6 +101,30 @@ def test_multiple_checks_and_same_call_id_across_runs(tmp_path):
     assert "xss" in paths["markdown"].read_text()
 
 
+def test_collection_schema_applies_to_scan_and_nested_run(tmp_path):
+    _, report = harness(tmp_path, script()).run_scan(
+        [ScanRequest("headers", "security-headers", TARGET, "check headers")]
+    )
+    collection = {
+        "status": "complete", "planned": "3/3", "total": 4,
+        "outside_plan": 1, "unclassified": 0,
+        "stages": {"baseline": {
+            "expected": 3, "collected": 3, "missing": 0, "excess": 0,
+        }},
+    }
+    report["findings"][0]["collection"] = collection
+    report["runs"][0]["report"]["findings"][0]["collection"] = collection
+    validate("scan-v1", report)
+    report["findings"][0]["collection"] = {"status": "complete"}
+    schema = json.loads((SCHEMAS / "scan-v1.schema.json").read_text())
+    assert not Draft202012Validator(schema).is_valid(report)
+    report["findings"][0]["collection"] = collection
+    report["runs"][0]["report"]["findings"][0]["collection"] = {
+        "status": "complete"
+    }
+    assert not Draft202012Validator(schema).is_valid(report)
+
+
 def test_model_failure_and_no_finding_do_not_become_pass(tmp_path):
     h = harness(
         tmp_path,

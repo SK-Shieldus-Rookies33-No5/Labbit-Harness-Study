@@ -109,6 +109,7 @@ class Finding:
     missing_evidence: tuple[str, ...] = ()  # 판정을 확정하기에 부족한 증거
     limitations: tuple[str, ...] = ()  # 적용 범위와 수집 한계
     next_checks: tuple[str, ...] = ()  # 후속 확인
+    collection: dict[str, Any] | None = None  # 계획 단계별 HTTP 수집 상태
 
 
 # --------------------------------------------------------------------------- 도구
