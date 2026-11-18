@@ -7,13 +7,13 @@ from base_harness.config import ToolLimits
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
-from .blind_sqli import blind_sqli_tools
-from .files import read_file_tool
-from .findings import report_finding_tool
-from .http import ProxySource, http_tools
+from .sqli.blind_sqli import blind_sqli_tools
+from .common.files import read_file_tool
+from .common.findings import report_finding_tool
+from .common.http import ProxySource, http_tools
 from .sqli import sqli_tools
-from .sqlmap import sqlmap_scan_tool
-from .xss_context import xss_reflection_context_tool
+from .sqli.sqlmap import sqlmap_scan_tool
+from .xss.xss_context import xss_reflection_context_tool
 
 __all__ = [
     "blind_sqli_tools",

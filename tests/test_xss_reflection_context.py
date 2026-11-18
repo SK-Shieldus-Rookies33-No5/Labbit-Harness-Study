@@ -143,7 +143,7 @@ def test_raw_attribute_name_cannot_compensate_for_decoded_value() -> None:
 
 
 def test_deep_stack_with_void_elements_and_unmatched_closes() -> None:
-    from base_harness.tools.builtin.xss_context import _ReflectionParser
+    from base_harness.tools.builtin.xss.xss_context import _ReflectionParser
 
     parser = _ReflectionParser(MARKER)
     parser.feed("<form><input><br></form>" * 4000 + "<input>" * 4000)

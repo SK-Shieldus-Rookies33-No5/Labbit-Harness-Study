@@ -232,7 +232,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | 모델 호출 횟수, 도구 호출 횟수 | `loop/` | `HARNESS_MAX_STEPS`, `HARNESS_MAX_TOOL_CALLS` |
 | 같은 호출 반복 | `loop/` | `HARNESS_REPEAT_CALL_LIMIT` |
 | 도구 타임아웃, 출력 크기 | `tools/executor.py` | `HARNESS_TOOL_TIMEOUT`, `HARNESS_MAX_TOOL_OUTPUT_CHARS` |
-| HTTP 응답 수신 크기 | `tools/builtin/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
+| HTTP 응답 수신 크기 | `tools/builtin/common/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
 | 대상 호스트·포트 | `policy/rules.py` | `HARNESS_ALLOWED_HOSTS` |
 | 파일 경로 | `policy/rules.py` | `HARNESS_ALLOWED_PATHS` |
 | 상태 변경 요청 | `policy/approvals.py` | `HARNESS_APPROVALS_FILE` |
@@ -344,7 +344,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 
 | 하려는 일 | 고칠 곳 |
 |---|---|
-| 점검 도구 추가 | `tools/builtin/`에 `ToolSpec`을 만드는 함수 추가 → `default_tools`에 포함. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
+| 점검 도구 추가 | 공용 도구는 `tools/builtin/common/`, SQLi와 XSS 도구는 각각 `tools/builtin/sqli/`, `tools/builtin/xss/`에 `ToolSpec` 생성 함수를 추가한다. 기본 제공 도구는 `default_tools`에 등록한다. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
 | 정책 규칙 추가 | `policy/rules.py`에 규칙 추가 → `policy/guard.py`의 `_rules`에 한 줄 |
 | 인젝션 신호 추가 | `safety/injection.py`의 `SIGNALS`에 한 줄 |
 | 시스템 프롬프트 교체 | `AgentLoop(system_prompt=…)` 또는 루트 `prompts/` 파일 수정 — [prompts/README.md](prompts/README.md) |

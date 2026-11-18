@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
-from base_harness.tools.builtin.blind_sqli import (
+from base_harness.tools.builtin.sqli.blind_sqli import (
     PROFILE,
     blind_sqli_tools,
     evaluate,
