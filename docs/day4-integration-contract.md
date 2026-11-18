@@ -16,11 +16,12 @@
 | 공통 결과 계약 | `Finding`, `EvidenceRef`, `RunResult`, `ScanRequest` | 취약점 종류와 무관한 판정·근거·실행·계획 구조 |
 | 공통 보고 | 단일 JSON/Markdown, `scan-1` JSON/Markdown | 계획 대비 coverage, 원본 증거 줄 연결, 미완료의 REVIEW 처리 |
 | 전용 취약점 구현 | `sqli_plan`, `sqli_verify` | 좁은 SQLite JSON GET query 프로필의 9건 계획과 결정적 판정 |
+| 전용 BOLA 구현 | `discover_endpoints`, `bola_find_candidates`, `bola_replay_plan`, `bola_plan`, `bola_verify`, `bola_verify_case`, `AuthContextStore` | 관측 Endpoint·객체 위치 탐색, 한 필드 재현, 두 인증 주체 격리, 사후 조회·복구 판정 |
 
-전용 XSS, BOLA/IDOR, SSRF planner/verifier는 현재 없다. `tests/test_scan.py`의 `xss`는
-통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다. BOLA/IDOR와
-SSRF 이름은 `Finding` 주석의 예시 외에 실행 코드가 없고, 보안 헤더도 현재는 공통 HTTP
-도구와 `report_finding`을 쓰는 일반 점검이지 전용 verifier가 아니다.
+전용 XSS, SSRF planner/verifier는 현재 없다. `tests/test_multi_check_reporting.py`의 `xss`는
+통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다. SSRF 이름도
+`Finding` 주석의 예시 외에 실행 코드가 없다. 보안 헤더는 현재 공통 HTTP 도구와
+`report_finding`을 쓰는 일반 점검이지 전용 verifier가 아니다.
 
 ## 계층 경계
 
@@ -39,7 +40,7 @@ ScanRequest
 ```
 
 전용 verifier가 있는 점검의 PASS/FAIL은 모델이 `report_finding`으로 우회해 정하지 못해야
-한다. 현재 이 강제는 SQLi에만 구현되어 있다.
+한다. 현재 이 강제는 SQLi와 BOLA/IDOR에 구현되어 있다.
 
 ## 취약점별 의도된 흐름과 준비 상태
 
@@ -47,7 +48,7 @@ ScanRequest
 | --- | --- | --- | --- |
 | SQLi | 한 파라미터의 baseline→mutation→restoration을 3세트, 동일 헤더로 순서대로 수집 | 9건 전체·순서·복원·캐시·잘림·인증 변화·SQLite JSON 응답 계약과 반례 | **구현됨.** GET query/SQLite 오류·입력 검증 프로필만 지원 |
 | XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | **미구현.** DOM/브라우저 수집 계약과 verifier/fixture 없음 |
-| BOLA/IDOR | 최소 두 주체의 분리된 인증 문맥에서 동일 객체를 소유자/비소유자로 조회, ID와 요청 문맥 보존 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 401/403/404 및 캐시·세션 혼선 | **미구현.** 계정/자격 증명 문맥 관리와 전용 verifier/fixture 없음 |
+| BOLA/IDOR | 관측 HTML·JSON·OpenAPI 및 HTTP 요청에서 Endpoint와 Path·Query·JSON·GraphQL·Header 객체 위치를 찾고, 최소 두 주체로 기준선과 한 필드 교차 요청 수집 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 변경 사후 조회·복구, 401/403/404 및 캐시·세션 혼선 | **구현됨.** 관측 증거 기반 탐색·재현과 읽기·가역 변경 verifier. 브라우저 크롤링·로그인 자동화·권한 시스템 자동 조회는 별도 |
 | SSRF | 고유 상관 토큰을 쓴 통제된 canary 또는 내부 테스트 대상과 baseline 수집 | 프런트 응답 차이가 아닌 서버 측 fetch/OAST 상관 증거, 리다이렉트·DNS·캐시 반례 | **미구현.** callback/OAST 수집기와 전용 verifier/fixture 없음 |
 
 따라서 공통 `run_scan`이 이 네 종류의 `check` 값을 운반할 수 있다는 사실과 전용 점검이
@@ -83,13 +84,13 @@ ScanRequest
 | HTTP 원본은 리다이렉트 미추적, 크기 제한, 실패 기록, 마스킹을 유지한다 | `test_http_tools.py`의 request/redirect/cap/error/export 테스트 | 트랜잭션 JSON Schema가 없고 본문 비밀은 마스킹하지 않음 |
 | 같은 실행의 transaction_id는 원본을 덮어쓰지 않는다 | `test_duplicate_transaction_id_is_rejected_before_second_request` | 비 HTTP 도구의 중복 call_id는 전역에서 선제 차단하지 않음 |
 | 실행 간 저장소와 증거 ID가 격리된다 | `test_store_is_scoped_by_run_and_exports_masked_jsonl`, `test_runs_do_not_share_state`, `test_cannot_reuse_another_run_or_invent_evidence` | 없음(현재 인메모리 단일 프로세스 범위) |
-| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 전용 verifier 우회 차단이 SQLi 이름에만 하드코딩됨 |
-| SQLi 전용 판정은 완결성·복원·반례를 코드로 강제한다 | `test_sqli.py` 전체 | 현재 좁은 SQLite 프로필 외 SQLi 기법 및 XSS/BOLA/SSRF 없음 |
-| 단일 보고서가 `report-v2` 구조와 판정 수를 보존한다 | `test_report.py`, `test_scan.py`의 `report-v2` schema 검증 | dataclass와 JSON Schema는 수동으로 함께 변경해야 함 |
-| 통합 보고서는 누락·오류·계획 불일치·증거 연결 실패를 PASS로 만들지 않는다 | `test_scan.py`의 model failure, wrong target, missing evidence, unplanned FAIL, derived evidence 테스트 | check/target은 의도적으로 문자열 완전 일치만 사용함 |
+| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 전용 verifier 우회 차단 대상은 SQLi와 BOLA/IDOR로 명시됨 |
+| SQLi·BOLA 전용 판정은 완결성·복원·반례를 코드로 강제한다 | `test_sqli.py`, `test_bola_verification_tools.py`, `test_bola_candidate_tools.py` | SQLi는 좁은 SQLite 프로필이며, BOLA 탐색은 관측한 HTTP 증거에 한정. XSS·SSRF verifier 없음 |
+| 단일 보고서가 `report-v2` 구조와 판정 수를 보존한다 | `test_report.py`, `test_multi_check_reporting.py`의 `report-v2` schema 검증 | dataclass와 JSON Schema는 수동으로 함께 변경해야 함 |
+| 통합 보고서는 누락·오류·계획 불일치·증거 연결 실패를 PASS로 만들지 않는다 | `test_multi_check_reporting.py`의 model failure, wrong target, missing evidence, unplanned FAIL, derived evidence 테스트 | check/target은 의도적으로 문자열 완전 일치만 사용함 |
 | 모듈 경계와 환경 설정 단일 진입점이 유지된다 | `test_architecture.py` | 문서에 적은 취약점별 의미론은 정적 의존 검사 대상이 아님 |
 
-별도 범용 conformance framework는 아직 두지 않는다. 현재 구현된 전용 점검이 SQLi 하나라
-추상 계층을 만들 근거가 부족하며, 공통 구조 오류는 ToolRegistry와 위 테스트가 잡는다. 다만
+별도 범용 conformance framework는 아직 두지 않는다. SQLi와 BOLA/IDOR가 같은 ToolSpec과
+Finding 계약을 재사용하며, 공통 구조 오류는 ToolRegistry와 위 테스트가 잡는다. 다만
 실제로 발견된 동일 run/call ID 원본 덮어쓰기는 Registry 범위 밖이므로 저장소 guard와 회귀
 테스트로 막는다.

@@ -8,7 +8,7 @@ from typing import Any
 from base_harness.config import PolicyConfig
 from base_harness.types import PolicyDecision, ToolSpec
 
-from .approvals import ApprovalLedger
+from .approvals import ApprovalLedger, ApprovalPrompt, PromptingApprovalLedger
 from .rules import path_scope, url_scope
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
@@ -26,11 +26,17 @@ class DefaultPolicyGuard:
         config: PolicyConfig,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        approval_prompt: ApprovalPrompt | None = None,
     ) -> None:
+        approval_rule: Rule = (
+            PromptingApprovalLedger(config.approvals, approval_prompt, clock=clock).check
+            if approval_prompt is not None
+            else ApprovalLedger(config.approvals, clock=clock).check
+        )
         self._rules: tuple[tuple[str, Rule], ...] = (
             ("url_scope", partial(url_scope, config=config)),
             ("path_scope", partial(path_scope, config=config)),
-            ("approval", ApprovalLedger(config.approvals, clock=clock).check),
+            ("approval", approval_rule),
         )
 
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision:

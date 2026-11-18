@@ -555,6 +555,27 @@ class IntentTask:
     max_tool_calls: int
     target: str = ""
     rationale: str = ""
+    worker_profile: str = "generic"
+
+
+WORKER_PROFILE_NAMES = ("generic", "bola_idor")
+BOLA_WORKER_TOOLS = frozenset(
+    {
+        "http_request", "http_send", "http_extract", "http_compare",
+        "discover_endpoints", "bola_find_candidates", "bola_replay_plan",
+        "bola_register_inventory", "bola_plan", "bola_verify", "bola_verify_case",
+        "bola_scan_plan", "report_finding",
+    }
+)
+
+
+def allowed_worker_tools(profile: str, available: tuple[str, ...]) -> tuple[str, ...]:
+    """Return permitted tools for a profile from the actual registry."""
+    if profile == "bola_idor":
+        return tuple(name for name in available if name in BOLA_WORKER_TOOLS)
+    if profile == "generic":
+        return tuple(name for name in available if not name.startswith("bola_"))
+    raise ValueError(f"unknown worker profile: {profile}")
 
 
 class PlannerAction(StrEnum):

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from base_harness.config import Approval, PolicyConfig
-from base_harness.policy import DefaultPolicyGuard
+from base_harness.policy import ApprovalRequest, DefaultPolicyGuard
 from base_harness.policy import guard as guard_module
 from base_harness.protocols import PolicyGuard
 from base_harness.types import PolicyDecision, ToolSpec
@@ -53,6 +53,27 @@ def test_url_scope(hosts: tuple[str, ...], url: Any, allowed: bool) -> None:
 def test_missing_scope_arguments() -> None:
     guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=(), allowed_paths=()))
     assert guard.check(spec(url_params=("url",), path_params=("path",)), {}).allowed
+
+
+@pytest.mark.parametrize(
+    "path, allowed",
+    [
+        ("/api/exact", True),
+        ("/api/exact/child", False),
+        ("/objects", True),
+        ("/objects/123", True),
+        ("/other", False),
+    ],
+)
+def test_url_path_scope(path: str, allowed: bool) -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(
+            allowed_hosts=("example.test",),
+            allowed_url_paths=("/api/exact", "/objects/**"),
+        )
+    )
+    result = guard.check(spec(url_params=("url",)), {"url": f"https://example.test{path}"})
+    assert result.allowed is allowed
 
 
 def test_multiple_urls_are_all_checked() -> None:
@@ -161,6 +182,49 @@ def test_call_budget_is_consumed() -> None:
     arguments = {"url": "http://localhost/login", "method": "POST"}
     assert [guard.check(SEND, arguments).allowed for _ in range(3)] == [True, True, False]
     assert "budget exhausted" in guard.check(SEND, arguments).reason
+
+
+def test_interactive_approval_allows_exact_write_and_one_restore() -> None:
+    requests: list[ApprovalRequest] = []
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)),
+        approval_prompt=lambda request: requests.append(request) or True,
+    )
+    arguments = {
+        "url": "http://localhost/accounts/a",
+        "method": "PATCH",
+        "auth_context_id": "REQUESTER",
+        "body": '{"alias":"check"}',
+    }
+    decisions = [guard.check(SEND, arguments) for _ in range(3)]
+    assert [item.allowed for item in decisions] == [True, True, True]
+    assert len(requests) == 2
+    assert requests[0] == ApprovalRequest(
+        tool="http_send",
+        method="PATCH",
+        url="http://localhost:80/accounts/a",
+        auth_context_id="REQUESTER",
+        body_preview='{"alias":"check"}',
+    )
+    assert decisions[0].approval_ref == decisions[1].approval_ref
+    assert decisions[2].approval_ref != decisions[1].approval_ref
+
+
+def test_interactive_approval_decline_is_remembered_and_delete_never_prompts() -> None:
+    requests: list[ApprovalRequest] = []
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)),
+        approval_prompt=lambda request: requests.append(request) or False,
+    )
+    patch = {"url": "http://localhost/accounts/a", "method": "PATCH"}
+    assert not guard.check(SEND, patch).allowed
+    assert not guard.check(SEND, patch).allowed
+    assert len(requests) == 1
+    delete = {"url": "http://localhost/accounts/a", "method": "DELETE"}
+    decision = guard.check(SEND, delete)
+    assert not decision.allowed
+    assert "never permits DELETE" in decision.reason
+    assert len(requests) == 1
 
 
 def test_out_of_scope_call_does_not_spend_budget() -> None:

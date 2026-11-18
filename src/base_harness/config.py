@@ -81,6 +81,7 @@ class PolicyConfig:
     """Policy Guard 허용 범위. 비어 있으면 해당 종류의 접근을 전부 거부한다."""
 
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")  # "host" 또는 "host:port"
+    allowed_url_paths: tuple[str, ...] = ()  # 빈 값은 호스트 전체, '/api/**'는 하위 경로
     allowed_paths: tuple[str, ...] = ()  # 읽기를 허용할 디렉터리(절대 경로로 해석)
     approvals: tuple[Approval, ...] = ()  # 상태 변경 도구는 일치하는 기록이 있을 때만 실행
 
@@ -143,6 +144,9 @@ class HarnessConfig:
             ),
             policy=PolicyConfig(
                 allowed_hosts=_csv(env, "HARNESS_ALLOWED_HOSTS", d_policy.allowed_hosts),
+                allowed_url_paths=_csv(
+                    env, "HARNESS_ALLOWED_URL_PATHS", d_policy.allowed_url_paths
+                ),
                 allowed_paths=_csv(env, "HARNESS_ALLOWED_PATHS", d_policy.allowed_paths),
                 approvals=_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
             ),

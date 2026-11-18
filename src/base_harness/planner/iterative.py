@@ -15,6 +15,7 @@ from base_harness.errors import ModelError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
+    WORKER_PROFILE_NAMES,
     EventType,
     ExplorationState,
     FinishReason,
@@ -27,6 +28,7 @@ from base_harness.types import (
     ToolContext,
     ToolResult,
     ToolStatus,
+    allowed_worker_tools,
     to_jsonable,
 )
 
@@ -117,6 +119,7 @@ def decision_schema(
                         },
                         "target": {"type": "string"},
                         "rationale": {"type": "string"},
+                        "worker_profile": {"type": "string", "enum": list(WORKER_PROFILE_NAMES)},
                     },
                 },
             },
@@ -175,11 +178,15 @@ def build_decision_messages(
         if planner_tool_names
         else "planner/iterative_instruction_no_tools.md"
     )
+    profile_tools = {
+        name: allowed_worker_tools(name, catalog.names()) for name in WORKER_PROFILE_NAMES
+    }
     system_prompt = load_prompt(
         "planner/iterative_system.md",
         planner_instruction=planner_instruction,
         schema=json.dumps(schema),
         worker_tool_schemas=json.dumps(catalog.schemas()),
+        worker_profiles=json.dumps(profile_tools),
     )
     if planner_tool_names:
         system_prompt += "\n" + load_prompt(
@@ -485,6 +492,7 @@ def validate_decision_payload(
             max_tool_calls=item["max_tool_calls"],
             target=item.get("target", ""),
             rationale=item.get("rationale", ""),
+            worker_profile=item.get("worker_profile", "generic"),
         )
         for item in raw_intents
     )
@@ -503,6 +511,11 @@ def validate_decision_payload(
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):
             raise error_cls(f"unknown tool in intent {item.id}")
+        disallowed = set(item.tools) - set(
+            allowed_worker_tools(item.worker_profile, catalog.names())
+        )
+        if disallowed:
+            raise error_cls(f"tools outside {item.worker_profile} profile in intent {item.id}")
 
     return PlannerDecision(
         round_index=state.round_index + 1 if round_index is None else round_index,

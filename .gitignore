@@ -5,4 +5,11 @@ __pycache__/
 runs/
 .pytest_cache/
 .ruff_cache/
+.DS_Store
+providers/*.json
+!providers/*.example.json
+!providers/basalt.json
+!providers/openai-gpt-6-luna.json
+!providers/spark-qwen3.8-27b.json
+!providers/spark-vllm-27b.json
 .codegraph/

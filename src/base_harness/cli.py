@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from getpass import getpass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from base_harness.app import Harness, RunOutput
 from base_harness.config import HarnessConfig
 from base_harness.errors import HarnessError
-from base_harness.types import ScanRequest, StopReason
+from base_harness.types import (
+    EngineRunResult,
+    ObjectiveSpec,
+    RunConstraints,
+    ScanRequest,
+    ScopeSpec,
+)
 
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1  # 실행은 끝났지만 정상 종료(completed)가 아님
@@ -70,12 +79,114 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return EXIT_INCOMPLETE if report["summary"]["incomplete"] else EXIT_OK
-        output = Harness(config).run(args.task, out_dir=args.out_dir)
+        objective = _objective_from_task(args.task, config)
+        harness = _interactive_harness(config, objective)
+        try:
+            result = harness.run_iterative(objective, out_dir=args.out_dir)
+        finally:
+            harness.clear_auth_contexts()
     except (HarnessError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    _print_summary(output)
-    return EXIT_OK if output.result.stop_reason is StopReason.COMPLETED else EXIT_INCOMPLETE
+    _print_iterative_summary(result)
+    return EXIT_OK if result.stop_reason.value == "planner_completed" else EXIT_INCOMPLETE
+
+
+def _objective_from_task(task: str, config: HarnessConfig) -> ObjectiveSpec:
+    """Pass a natural-language goal and its explicitly named URLs to the iterative planner."""
+    urls = tuple(dict.fromkeys(re.findall(r"https?://[^\s<>\[\]()\"']+", task)))
+    hosts = tuple(dict.fromkeys(urlsplit(url).netloc for url in urls))
+    return ObjectiveSpec(
+        objective=task,
+        scope=ScopeSpec(allowed_hosts=hosts or config.policy.allowed_hosts, target_urls=urls),
+        constraints=RunConstraints(
+            max_rounds=8,
+            max_intents_per_round=2,
+            max_total_intents=16,
+            max_total_steps=96,
+            max_total_tool_calls=240,
+            max_concurrency=1,
+        ),
+        metadata={
+            "auth_setup": (
+                "interactive OWNER and REQUESTER provisioning on BOLA worker selection"
+                if urls else "unavailable until an authorized target URL is supplied"
+            ),
+            "private_objects_confirmed": "requires interactive operator confirmation",
+        },
+    )
+
+
+def _interactive_harness(config: HarnessConfig, objective: ObjectiveSpec) -> Harness:
+    """Provision BOLA credentials only after the planner selects that worker."""
+    prepared = False
+    status = ""
+    harness: Harness
+
+    def prepare(profile: str) -> str:
+        nonlocal prepared, status
+        if profile != "bola_idor":
+            return ""
+        if prepared:
+            return status
+        prepared = True
+        if not objective.scope.target_urls:
+            status = "auth_contexts=none; no authorized target URL was supplied"
+            return status
+        if not sys.stdin.isatty():
+            status = "auth_contexts=none; interactive credential setup was unavailable"
+            return status
+        origin_parts = urlsplit(objective.scope.target_urls[0])
+        origin = f"{origin_parts.scheme}://{origin_parts.netloc}"
+        print(f"\nBOLA 인증 준비: {origin}")
+        confirmed = input("허가된 대상이며 사용자별 비공개 객체임을 확인했나요? [y/N]: ")
+        if confirmed.strip().lower() not in {"y", "yes"}:
+            status = "auth_contexts=none; operator did not confirm private objects"
+            return status
+        mode = input("인증 방식 [bearer/cookie]: ").strip().lower()
+        if mode not in {"bearer", "cookie"}:
+            status = "auth_contexts=none; unsupported credential mode"
+            return status
+        owner = getpass("OWNER 인증값: ").strip()
+        requester = getpass("REQUESTER 인증값: ").strip()
+        if not owner or not requester or owner == requester:
+            status = "auth_contexts=none; two distinct nonempty credentials are required"
+            return status
+        header = "Authorization" if mode == "bearer" else "Cookie"
+        prefix = "Bearer " if mode == "bearer" else ""
+        harness.register_auth_context(
+            "OWNER", origin=origin, headers={header: prefix + owner}, principal_id="owner"
+        )
+        harness.register_auth_context(
+            "REQUESTER", origin=origin, headers={header: prefix + requester},
+            principal_id="requester",
+        )
+        status = (
+            f"auth_contexts=OWNER,REQUESTER registered in memory for {origin}; "
+            "private_objects_confirmed=true; private inventory not yet collected"
+        )
+        print("OWNER와 REQUESTER 인증 참조를 메모리에 등록했습니다.")
+        return status
+
+    harness = Harness(
+        config,
+        profile_setup=prepare,
+        allow_bola_inventory_registration=True,
+    )
+    return harness
+
+
+def _print_iterative_summary(result: EngineRunResult) -> None:
+    print(f"run_id      {result.run_id}")
+    print(f"stop_reason {result.stop_reason.value}")
+    if result.error:
+        print(f"error       {result.error}")
+    print(f"rounds      {result.state.round_index}   intents {result.state.intents_executed}")
+    for decision in result.state.decisions:
+        for intent in decision.intents:
+            print(f"worker      {intent.id}: {intent.worker_profile}")
+    for kind, path in result.reports.items():
+        print(f"report      {path}  ({kind})")
 
 
 def _print_provider_preflight(config: HarnessConfig, provider_file: Path | None) -> None:

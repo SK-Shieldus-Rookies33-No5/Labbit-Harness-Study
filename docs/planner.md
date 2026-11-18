@@ -68,6 +68,20 @@ The same run can be described declaratively with `experiments/*.json`
 Live model/provider paths were not verified in the 2026-11-17 maintenance. The example uses registered default tools. Host/path scope and mutation approval
 remain the normal policy configuration; a plan cannot grant permissions.
 
+The main-based BOLA/IDOR path uses the default CLI and the iterative Planner:
+
+```sh
+uv run base-harness '허가된 https://bank.example 에서 BOLA/IDOR 취약점을 진단하고 재현해줘'
+```
+
+The CLI creates an `ObjectiveSpec`, runs `Harness.run_iterative()`, and prints each selected
+`worker_profile`. When the Planner selects `bola_idor`, the terminal asks for two distinct
+OWNER and REQUESTER credentials. The harness stores them in memory; model messages use only
+`auth_context_id` references. Each Worker recollects the HTTP transactions needed for its
+verifier, while the Planner receives redacted summaries and replans. A completed run does not
+imply a confirmed BOLA finding; inspect `runs/<run_id>/run.report.json` and its HTTP evidence.
+State-changing calls still require exact approvals under the normal policy.
+
 ## Public API
 
 ```python

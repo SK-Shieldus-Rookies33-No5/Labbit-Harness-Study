@@ -29,7 +29,7 @@ from base_harness.planner import (
     RestrictedCatalog,
     RestrictedExecutor,
 )
-from base_harness.policy import DefaultPolicyGuard
+from base_harness.policy import ApprovalPrompt, DefaultPolicyGuard
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     IntentWorker,
@@ -60,7 +60,13 @@ from base_harness.report.revalidation import (
 )
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
-from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools import (
+    AuthContextStore,
+    BrowserCredentialStore,
+    BrowserObservationStore,
+    DefaultToolExecutor,
+    ToolRegistry,
+)
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
@@ -86,6 +92,7 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.worker_profiles import worker_prompt
 
 
 def _with_traffic_db(revision: ReportRevisionResult, db_path: Path) -> ReportRevisionResult:
@@ -145,9 +152,15 @@ class Harness:
         model: ModelClient | None = None,
         tools: Sequence[ToolSpec] | None = None,
         store: TransactionStore | None = None,
+        auth_store: AuthContextStore | None = None,
+        browser_store: BrowserObservationStore | None = None,
+        browser_credentials: BrowserCredentialStore | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        approval_prompt: ApprovalPrompt | None = None,
         use_http_proxy: bool = False,
         proxy_config: ProxyConfig | None = None,
+        allow_bola_inventory_registration: bool = False,
+        profile_setup: Callable[[str], str] | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -164,15 +177,58 @@ class Harness:
         self._proxy_config = proxy_config
         self._model = model if model is not None else OpenAICompatClient(config.model)
         self._store = store if store is not None else TransactionStore()
+        self._auth_store = auth_store if auth_store is not None else AuthContextStore()
+        self._browser_store = browser_store
+        self._browser_credentials = browser_credentials
+        self._approval_prompt = approval_prompt
+        self._allow_bola_inventory_registration = allow_bola_inventory_registration
+        self._profile_setup = profile_setup
         self._registry = ToolRegistry()
         self._registry.register_all(
-            tools if tools is not None else default_tools(self._store, config.tools)
+            tools
+            if tools is not None
+            else default_tools(
+                self._store,
+                config.tools,
+                auth_store=self._auth_store,
+                browser_store=browser_store,
+                browser_credentials=browser_credentials,
+                browser_model=self._model,
+                browser_approval_prompt=approval_prompt,
+                allow_bola_inventory_registration=allow_bola_inventory_registration,
+            )
         )
         self._executor = DefaultToolExecutor(
-            self._registry, DefaultPolicyGuard(config.policy), config.tools
+            self._registry,
+            DefaultPolicyGuard(config.policy, approval_prompt=approval_prompt),
+            config.tools,
         )
         self._output_guard = PatternOutputGuard()
         self._system_prompt = system_prompt
+
+    def register_auth_context(
+        self,
+        context_id: str,
+        *,
+        origin: str,
+        headers: dict[str, str],
+        principal_id: str = "",
+        owned_object_ids: frozenset[str] | None = None,
+        delegated_object_ids: frozenset[str] | None = None,
+    ) -> None:
+        """Token·Cookie를 로그나 모델 문맥에 넣지 않고 메모리에 등록한다."""
+        self._auth_store.register(
+            context_id,
+            origin=origin,
+            headers=headers,
+            principal_id=principal_id,
+            owned_object_ids=owned_object_ids,
+            delegated_object_ids=delegated_object_ids,
+        )
+
+    def clear_auth_contexts(self) -> None:
+        """등록된 실행용 인증정보를 즉시 폐기한다."""
+        self._auth_store.clear()
 
     def open_traffic_store(self, path: Path | str) -> TrafficStore:
         """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
@@ -180,7 +236,13 @@ class Harness:
             path, max_body_bytes=max(1, self._config.tools.max_response_bytes)
         )
 
-    def run(self, task: str, *, out_dir: Path | None = None) -> RunOutput:
+    def run(
+        self,
+        task: str,
+        *,
+        out_dir: Path | None = None,
+        include_json_report: bool = True,
+    ) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
         if self._custom_tools is None and self._use_http_proxy:
             target_dir = out_dir if out_dir is not None else self._config.log_dir
@@ -199,7 +261,12 @@ class Harness:
                 run_store = TransactionStore(durable_sink=traffic_store)
                 run_registry = ToolRegistry()
                 run_registry.register_all(
-                    default_tools(run_store, self._config.tools, proxy=proxy)
+                    default_tools(
+                        run_store,
+                        self._config.tools,
+                        auth_store=self._auth_store,
+                        proxy=proxy,
+                    )
                 )
                 run_executor = DefaultToolExecutor(
                     run_registry, DefaultPolicyGuard(self._config.policy), self._config.tools
@@ -228,6 +295,7 @@ class Harness:
             executor=self._executor,
             limits=self._config.loop,
             system_prompt=self._system_prompt,
+            include_json_report=include_json_report,
         )
 
     def _run(
@@ -239,6 +307,7 @@ class Harness:
         executor: ToolExecutor,
         limits: LoopLimits,
         system_prompt: str,
+        include_json_report: bool = True,
         store: TransactionStore | None = None,
         run_id: str | None = None,
     ) -> RunOutput:
@@ -267,7 +336,7 @@ class Harness:
             result=result,
             log_path=log_path,
             transactions_path=transactions_path,
-            reports=write_reports(result, out_dir),
+            reports=write_reports(result, out_dir, include_json=include_json_report),
         )
 
     def plan(
@@ -379,7 +448,9 @@ class Harness:
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         scoped_policy = _scoped_policy(self._config.policy, objective_spec.scope)
         scoped_executor = DefaultToolExecutor(
-            self._registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+            self._registry,
+            DefaultPolicyGuard(scoped_policy, approval_prompt=self._approval_prompt),
+            self._config.tools,
         )
         return Planner(
             planner_model if planner_model is not None else self._model,
@@ -717,7 +788,9 @@ class Harness:
             run_store = self._store
             run_registry = self._registry
             run_executor = DefaultToolExecutor(
-                run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+                run_registry,
+                DefaultPolicyGuard(scoped_policy, approval_prompt=self._approval_prompt),
+                self._config.tools,
             )
             planner = Planner(
                 planner_model if planner_model is not None else self._model,
@@ -734,6 +807,7 @@ class Harness:
                 output_guard=self._output_guard,
                 run_dir=run_dir,
                 scope=spec.scope,
+                profile_setup=self._profile_setup,
             )
             return ExplorationEngine(
                 planner,
@@ -751,10 +825,22 @@ class Harness:
 
         run_registry = ToolRegistry()
         run_registry.register_all(
-            default_tools(run_store, self._config.tools, proxy=proxy_url_source)
+            default_tools(
+                run_store,
+                self._config.tools,
+                auth_store=self._auth_store,
+                browser_store=self._browser_store,
+                browser_credentials=self._browser_credentials,
+                browser_model=self._model,
+                browser_approval_prompt=self._approval_prompt,
+                allow_bola_inventory_registration=self._allow_bola_inventory_registration,
+                proxy=proxy_url_source,
+            )
         )
         run_executor = DefaultToolExecutor(
-            run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+            run_registry,
+            DefaultPolicyGuard(scoped_policy, approval_prompt=self._approval_prompt),
+            self._config.tools,
         )
         planner = Planner(
             planner_model if planner_model is not None else self._model,
@@ -771,6 +857,7 @@ class Harness:
             output_guard=self._output_guard,
             run_dir=run_dir,
             scope=spec.scope,
+            profile_setup=self._profile_setup,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -1114,6 +1201,7 @@ class _LoopIntentWorker:
         output_guard: PatternOutputGuard,
         run_dir: Path,
         scope: ScopeSpec | None = None,
+        profile_setup: Callable[[str], str] | None = None,
     ) -> None:
         self._scope = scope
         self._model = model
@@ -1124,6 +1212,7 @@ class _LoopIntentWorker:
         self._system_prompt = system_prompt
         self._output_guard = output_guard
         self._run_dir = run_dir
+        self._profile_setup = profile_setup
 
     def execute_intent(
         self,
@@ -1134,6 +1223,9 @@ class _LoopIntentWorker:
         event_callback: Callable[[dict[str, Any]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> WorkerExecutionArtifact:
+        profile_status = (
+            self._profile_setup(intent.worker_profile) if self._profile_setup is not None else ""
+        )
         worker_run_id = uuid4().hex
         worker_dir = self._run_dir / "workers" / intent.id
         worker_dir.mkdir(parents=True, exist_ok=True)
@@ -1148,9 +1240,15 @@ class _LoopIntentWorker:
             max_tool_calls=intent.max_tool_calls,
         )
         prompt_parts = [
-            self._system_prompt,
+            (
+                worker_prompt(intent.worker_profile)
+                if intent.worker_profile != "generic"
+                else self._system_prompt
+            ),
             load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
         ]
+        if profile_status:
+            prompt_parts.append(f"Runtime profile status: {profile_status}")
         if intent.target:
             prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
         prompt_parts.append(intent.instructions)
@@ -1198,6 +1296,8 @@ class _LoopIntentWorker:
             records=sink.records,
             masked_transactions=masked_transactions,
         )
+        if profile_status:
+            summary = replace(summary, final_text=f"{profile_status}\n{summary.final_text}")
         return WorkerExecutionArtifact(
             intent_id=intent.id,
             worker_run_id=worker_run_id,

@@ -36,7 +36,20 @@ def url_scope(
                 break
         if not matched:
             return PolicyDecision.deny("url_scope", f"host for {name} is outside allowed_hosts")
+        if config.allowed_url_paths and not any(
+            _url_path_matches(url.path or "/", pattern) for pattern in config.allowed_url_paths
+        ):
+            return PolicyDecision.deny("url_scope", f"path for {name} is outside allowed_url_paths")
     return None
+
+
+def _url_path_matches(path: str, pattern: str) -> bool:
+    if not pattern.startswith("/"):
+        return False
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3].rstrip("/") or "/"
+        return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+    return path == pattern
 
 
 def path_scope(

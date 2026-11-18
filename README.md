@@ -460,6 +460,10 @@ CLI 종료 코드: 전체 실행·연결 완료 0(취약점 FAIL도 포함), 미
 
 ## Model-driven planner and iterative engine
 
+- **Default CLI:** `uv run base-harness "<natural-language objective>"` creates an
+  `ObjectiveSpec` and runs `Harness.run_iterative()`. The Planner selects `generic` or
+  `bola_idor` in each `IntentTask`, chooses allowed tools, and receives Worker summaries
+  before its next decision. Reports are written under `runs/<run_id>/`.
 - **One-shot planner:** `Harness.run_planned(objective)` (and `Harness.plan` / `Harness.run_plan`)
   creates validated independent tasks with specialist prompts, restricted tools, and bounded loops.
 - **Iterative engine & UI-ready manager:** `Harness.run_iterative(spec)` and
@@ -482,6 +486,62 @@ flowchart LR
 See [docs/planner.md](docs/planner.md) for the full target vs actual Mermaid diagrams,
 public contracts, defaults, extension protocols (`VulnerabilityRevalidator`, `RunExporter`),
 and limitations (including daemon-thread tool timeouts and cooperative cancellation).
+
+Run the offline Planner and BOLA routing tests without credentials or network:
+
+```sh
+uv run pytest -q tests/test_cli_iterative.py tests/test_bola_verification_tools.py
+```
+
+## BOLA/IDOR Worker integration
+
+The iterative Planner registry now includes the generic BOLA/IDOR discovery, replay-plan,
+verifier, authentication-context, browser-observation, and temporary per-case replanning tools.
+To request this profile from the default CLI, include the authorized target URL and the
+BOLA/IDOR assessment goal in the natural-language objective. When the Planner selects a
+`bola_idor` Worker in an interactive terminal, the CLI asks for operator confirmation and
+two distinct Bearer tokens or Cookie values, then registers them as memory-only `OWNER` and
+`REQUESTER` contexts. Without a target URL or confirmed credentials, the Worker is instructed
+to record the missing evidence as REVIEW. The default CLI does not grant interactive write approval;
+POST/PUT/PATCH calls require the existing approval policy and otherwise remain untested.
+`Harness` passes the same memory-only authentication contexts, optional browser credential store,
+interactive write-approval callback, and policy scope into iterative Worker registries. Planner
+intents can therefore restrict a BOLA specialist Worker to only the required BOLA and HTTP tools;
+the Planner cannot widen configured hosts, paths, approval budgets, or browser origin.
+
+```sh
+uv run base-harness '허가된 https://bank.ctype.cloud 에서 BOLA/IDOR 취약점을 진단하고 재현해줘'
+```
+
+The earlier standalone authorized black-box flow remains in the preserved legacy examples:
+
+```sh
+uv run python examples/start_labbit_certificate_helper.py
+
+uv run python examples/run_bola_autonomous_assessment.py \
+  --origin https://bank.ctype.cloud \
+  --allow-local-helper \
+  --authorized \
+  --confirm-private-objects \
+  --with-bystander
+```
+
+The command collects description and goal text, prepares isolated user sessions, captures actual
+same-origin browser requests as masked HAR, cross-applies object identifiers and authentication
+contexts, and invokes the deterministic BOLA verifier. Read requests are automatic. Potential
+POST/PUT/PATCH UI actions and replay calls require exact user approval; DELETE and high-impact,
+non-restorable actions remain blocked. Credentials and runtime session headers stay in memory and
+are cleared after the run.
+
+Relevant modules:
+
+- `tools/browser_agent.py`: model-driven normal UI exploration with local-helper permission gating
+- `tools/browser_observer.py`: exact-origin HAR capture and secret masking
+- `tools/builtin/bola_discovery.py`: object and identifier candidate extraction
+- `tools/builtin/bola_scan_plan.py`: verifier-feedback BOLA case replanning
+- `tools/builtin/bola_case.py`: evidence-based BOLA verdicts
+- `workers/bola_http_verifier.py`: two-user/optional bystander replay and restoration workflow
+- `model/bola_plan_loop.py`: standalone BOLA case loop used by the direct Worker
 The execution-limit semantics (budgets, time clipping, outcomes, exit codes) are defined in
 [docs/execution-limits.md](docs/execution-limits.md).
 Real-model planner rounds against your own authorized target:

@@ -17,6 +17,7 @@ PROVIDER = {
 
 @pytest.fixture
 def key(monkeypatch):
+    monkeypatch.setattr("base_harness.config.load_dotenv", lambda *args, **kwargs: False)
     for name in ("LLM_PROVIDER_FILE", *LEGACY_MODEL_ENV):
         monkeypatch.delenv(name, raising=False)
     value = secrets.token_urlsafe()

@@ -1,6 +1,6 @@
 """prompts/ 로더와 추출된 프롬프트의 동치성 계약.
 
-`tests/fixtures/prompts_baseline_6eb665d.json`은 추출 전(커밋 6eb665d) 코드가 만든 문자열이다.
+`tests/fixtures/prompts_bola_main_20261118.json`은 BOLA 지침을 통합한 기준이다.
 """
 
 import json
@@ -34,7 +34,7 @@ from base_harness.types import (
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = json.loads(
-    (Path(__file__).parent / "fixtures" / "prompts_baseline_6eb665d.json").read_text("utf-8")
+    (Path(__file__).parent / "fixtures" / "prompts_bola_main_20261118.json").read_text("utf-8")
 )
 
 

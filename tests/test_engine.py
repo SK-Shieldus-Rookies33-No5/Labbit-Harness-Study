@@ -24,7 +24,7 @@ from base_harness.protocols import (
     RunExporter,
     VulnerabilityRevalidator,
 )
-from base_harness.tools import ToolRegistry
+from base_harness.tools import AuthContextStore, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import MASK, TransactionStore
 from base_harness.types import (
@@ -100,6 +100,7 @@ def _intent_dict(
     max_steps: int = 3,
     max_tool_calls: int = 2,
     target: str = "",
+    worker_profile: str = "generic",
 ) -> dict[str, Any]:
     return {
         "id": intent_id,
@@ -110,6 +111,7 @@ def _intent_dict(
         "max_steps": max_steps,
         "max_tool_calls": max_tool_calls,
         "target": target,
+        "worker_profile": worker_profile,
     }
 
 
@@ -231,6 +233,107 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     assert Path(result.events_path).exists()
     assert Path(result.reports["json"]).exists()
     assert Path(result.reports["markdown"]).exists()
+
+
+def test_upper_planner_can_persist_confirmed_bola_inventory_between_workers(
+    tmp_path: Path,
+) -> None:
+    owner_id = "11111111-1111-4111-8111-111111111111"
+    store = TransactionStore()
+    auth_store = AuthContextStore()
+    auth_store.register(
+        "OWNER",
+        origin="https://bank.example",
+        headers={"Authorization": "Bearer owner-secret"},
+        principal_id="owner",
+    )
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"accounts": [{"id": owner_id}]})
+
+    tools = default_tools(
+        store,
+        HarnessConfig().tools,
+        auth_store=auth_store,
+        allow_bola_inventory_registration=True,
+        transport=httpx.MockTransport(transport),
+    )
+
+    def model_fn(idx: int, messages: Sequence[Message], schemas: Sequence[dict[str, Any]]):
+        if "iterative exploration planner" in messages[0].content:
+            state = json.loads(messages[-1].content)
+            if state["round_index"] == 1:
+                return _decision_json(
+                    "continue",
+                    "Collect OWNER private inventory",
+                    [
+                        _intent_dict(
+                            "owner_inventory",
+                            task="Collect the confirmed OWNER private account collection",
+                            tools=["http_request", "bola_register_inventory"],
+                            worker_profile="bola_idor",
+                            max_steps=3,
+                            max_tool_calls=2,
+                            target="https://bank.example/accounts",
+                        )
+                    ],
+                )
+            assert "bola_register_inventory" in {
+                activity["tool_name"]
+                for summary in state["prior_summaries"]
+                for activity in summary["tool_activities"]
+            }
+            return _decision_json("complete", "OWNER inventory registered")
+
+        if messages[-1].role == "user":
+            return _calls(
+                (
+                    "owner-list",
+                    "http_request",
+                    {
+                        "url": "https://bank.example/accounts",
+                        "method": "GET",
+                        "auth_context_id": "OWNER",
+                    },
+                )
+            )
+        if messages[-1].name == "http_request":
+            return _calls(
+                (
+                    "owner-register",
+                    "bola_register_inventory",
+                    {
+                        "auth_context_id": "OWNER",
+                        "transaction_ids": ["owner-list"],
+                    },
+                )
+            )
+        return _text("inventory worker complete")
+
+    harness = Harness(
+        HarnessConfig(
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("bank.example",)),
+        ),
+        model=_CallableClient(model_fn),
+        tools=tools,
+        store=store,
+        auth_store=auth_store,
+    )
+    result = harness.run_iterative(
+        ObjectiveSpec(
+            objective="Inventory then replan BOLA checks",
+            scope=ScopeSpec(
+                allowed_hosts=("bank.example",),
+                target_urls=("https://bank.example/accounts",),
+            ),
+            constraints=RunConstraints(max_rounds=3, max_concurrency=1),
+        )
+    )
+
+    assert result.completed
+    assert result.state.round_index == 2
+    assert auth_store.object_access("OWNER", owner_id) == "owner"
 
 
 # ----------------------------------------------------------------------- Budgets & no-progress

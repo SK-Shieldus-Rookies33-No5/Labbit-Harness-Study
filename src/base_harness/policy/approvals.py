@@ -1,6 +1,7 @@
 """상태 변경 도구를 명시적 승인 기록으로만 허용하고 실행 횟수 예산을 관리한다."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import Lock
 from typing import Any
@@ -10,6 +11,21 @@ from base_harness.config import Approval
 from base_harness.types import PolicyDecision, ToolSpec
 
 RULE = "approval"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRequest:
+    """실행 직전 사용자에게 보여줄 정확한 상태 변경 요청."""
+
+    tool: str
+    method: str
+    url: str
+    auth_context_id: str
+    body_preview: str
+    max_calls: int = 2  # 시험 1회와 같은 Method·URL의 복구 1회
+
+
+ApprovalPrompt = Callable[[ApprovalRequest], bool]
 
 
 def normalize_url(url: str) -> str:
@@ -70,3 +86,60 @@ class ApprovalLedger:
                     self._used[approval.approval_ref] = self._used.get(approval.approval_ref, 0) + 1
                     return PolicyDecision.allow(approval_ref=approval.approval_ref)
             return PolicyDecision.deny(RULE, "; ".join(reasons))
+
+
+class PromptingApprovalLedger:
+    """정적 승인에 없던 구체적인 호출을 실행 직전에 사용자에게 묻는다."""
+
+    def __init__(
+        self,
+        approvals: tuple[Approval, ...],
+        prompt: ApprovalPrompt,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._static = ApprovalLedger(approvals, clock=clock)
+        self._prompt = prompt
+        self._remaining: dict[tuple[str, str, str], int] = {}
+        self._references: dict[tuple[str, str, str], str] = {}
+        self._declined: set[tuple[str, str, str]] = set()
+        self._sequence = 0
+        self._lock = Lock()
+
+    def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
+        decision = self._static.check(spec, arguments)
+        if decision is None or decision.allowed:
+            return decision
+        with self._lock:
+            method = str(arguments.get("method", "")).upper()
+            raw_url = arguments.get(spec.url_params[0], "") if spec.url_params else ""
+            url = normalize_url(raw_url) if isinstance(raw_url, str) and raw_url else ""
+            key = (spec.name, method, url)
+            if method == "DELETE":
+                return PolicyDecision.deny(RULE, "interactive approval never permits DELETE")
+            if key in self._declined:
+                return PolicyDecision.deny(RULE, "user previously declined this exact write call")
+            if self._remaining.get(key, 0) > 0:
+                self._remaining[key] -= 1
+                return PolicyDecision.allow(approval_ref=self._references[key])
+            request = ApprovalRequest(
+                tool=spec.name,
+                method=method,
+                url=url,
+                auth_context_id=str(arguments.get("auth_context_id", "")),
+                body_preview=str(arguments.get("body", ""))[:1000],
+            )
+            try:
+                allowed = self._prompt(request)
+            except Exception as exc:
+                return PolicyDecision.deny(
+                    RULE, f"interactive approval prompt failed: {type(exc).__name__}: {exc}"
+                )
+            if not allowed:
+                self._declined.add(key)
+                return PolicyDecision.deny(RULE, "user declined this exact write call")
+            self._sequence += 1
+            reference = f"INTERACTIVE-WRITE-{self._sequence}"
+            self._references[key] = reference
+            self._remaining[key] = request.max_calls - 1
+            return PolicyDecision.allow(approval_ref=reference)

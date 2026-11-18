@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -20,6 +21,7 @@ import httpx
 from base_harness.config import ToolLimits
 from base_harness.protocols import HttpProxy
 from base_harness.redaction import mask_header_value, mask_text
+from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import (
     REFERENCE_KEY,
     SCHEMA_VERSION,
@@ -40,6 +42,11 @@ MAX_MATCHES = 20
 MAX_DIFFS = 50
 
 _HEADERS_SCHEMA = {"type": "object", "additionalProperties": {"type": "string"}}
+_AUTH_SCHEMA = {
+    "type": "string",
+    "minLength": 1,
+    "description": "In-memory auth context reference. Never pass a raw token or cookie.",
+}
 _ID_SCHEMA = {
     "type": "string",
     "description": (
@@ -71,13 +78,14 @@ def http_tools(
     store: TransactionStore,
     limits: ToolLimits,
     *,
+    auth_store: AuthContextStore | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
 ) -> list[ToolSpec]:
     """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
     return [
-        _request_tool(store, limits, transport, proxy),
-        _send_tool(store, limits, transport, proxy),
+        _request_tool(store, limits, transport, proxy, auth_store=auth_store),
+        _send_tool(store, limits, transport, proxy, auth_store=auth_store),
         _extract_tool(store),
         _compare_tool(store),
     ]
@@ -91,12 +99,17 @@ def _request_tool(
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
     proxy: ProxySource | None = None,
+    *,
+    auth_store: AuthContextStore | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         duplicate = _duplicate_transaction(store, context)
         if duplicate is not None:
             return duplicate
-        record = _exchange(arguments, None, context, limits, transport, store=store, proxy=proxy)
+        record = _exchange(
+            arguments, None, context, limits, transport,
+            auth_store=auth_store, store=store, proxy=proxy,
+        )
         store.add(context.run_id, record)
         return ToolOutput(_summary(record), is_error=record["response"] is None)
 
@@ -114,6 +127,7 @@ def _request_tool(
                 "url": {"type": "string"},
                 "method": {"type": "string", "enum": list(READ_METHODS), "default": "GET"},
                 "headers": _HEADERS_SCHEMA,
+                "auth_context_id": _AUTH_SCHEMA,
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -128,6 +142,8 @@ def _send_tool(
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
     proxy: ProxySource | None = None,
+    *,
+    auth_store: AuthContextStore | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         duplicate = _duplicate_transaction(store, context)
@@ -139,6 +155,7 @@ def _send_tool(
             context,
             limits,
             transport,
+            auth_store=auth_store,
             store=store,
             proxy=proxy,
         )
@@ -165,6 +182,7 @@ def _send_tool(
                 "method": {"type": "string", "enum": list(WRITE_METHODS)},
                 "headers": _HEADERS_SCHEMA,
                 "body": {"type": "string", "default": ""},
+                "auth_context_id": _AUTH_SCHEMA,
             },
             "required": ["url", "method"],
             "additionalProperties": False,
@@ -195,6 +213,7 @@ def _exchange(
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
     *,
+    auth_store: AuthContextStore | None = None,
     store: TransactionStore | None = None,
     proxy: ProxySource | None = None,
 ) -> Record:
@@ -202,6 +221,7 @@ def _exchange(
     method = arguments.get("method", "GET")
     url = arguments["url"]
     headers = dict(arguments.get("headers", {}))
+    auth_context_id = arguments.get("auth_context_id", "")
     proxy_url = (proxy() if callable(proxy) else proxy) if transport is None else None
     proxy_instance = proxy_url if isinstance(proxy_url, HttpProxy) else None
     if proxy_instance is not None:
@@ -240,6 +260,7 @@ def _exchange(
             "body": {"state": "not_applicable", "text": "", "truncated": False}
             if body is None
             else {"state": "captured", "text": body, "truncated": False},
+            "auth_context_id": auth_context_id,
         },
         "response": None,
         "timing": {"duration_ms": 0, "definition": TIMING_DEFINITION},
@@ -262,6 +283,21 @@ def _exchange(
             client_kwargs["verify"] = proxy_instance.client_ssl_context()
         client_kwargs["trust_env"] = False
     try:
+        if auth_context_id:
+            if auth_store is None:
+                raise AuthContextError("auth contexts are not configured for this harness")
+            headers = auth_store.inject(auth_context_id, url, headers)
+            wire_headers.update(
+                {
+                    name: value
+                    for name, value in headers.items()
+                    if not proxy_url
+                    or (
+                        name.lower() not in _INTERNAL_HEADER_NAMES
+                        and not name.lower().startswith("x-base-harness-")
+                    )
+                }
+            )
         with (
             httpx.Client(**client_kwargs) as client,
             client.stream(method, url, headers=wire_headers, content=body) as response,
@@ -283,9 +319,14 @@ def _exchange(
                     "state": "captured",
                     "text": raw.decode(response.charset_encoding or "utf-8", errors="replace"),
                     "bytes": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
                     "truncated": truncated,
                 },
             }
+            if auth_context_id:
+                auth_store.update_cookies(auth_context_id, url, response)
+    except AuthContextError as exc:
+        record["execution"]["error"] = f"AuthContextError: {exc}"
     except httpx.TimeoutException as exc:
         record["execution"].update(timeout=True, error=f"{type(exc).__name__}: {exc}")
     except httpx.HTTPError as exc:

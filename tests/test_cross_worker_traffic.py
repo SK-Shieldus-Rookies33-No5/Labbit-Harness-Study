@@ -256,7 +256,7 @@ def _result(worker_id: str, target: str = URL, *, run_id: str = RUN) -> EngineRu
 
 def _finding_args(**evidence: Any) -> dict[str, Any]:
     return {
-        "check": "idor",
+        "check": "access-control",
         "verdict": "FAIL",
         "title": "t",
         "target": URL,

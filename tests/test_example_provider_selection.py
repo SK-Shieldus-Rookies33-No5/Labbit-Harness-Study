@@ -7,7 +7,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,8 +16,11 @@ from base_harness.config import (
     LEGACY_MODEL_ENV,
     ConfigError,
     HarnessConfig,
+    PolicyConfig,
     load_model_config,
 )
+from base_harness.model import ScriptedClient
+from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES = ROOT / "examples"
@@ -163,3 +166,78 @@ def test_all_project_provider_files_are_secret_free_and_parse() -> None:
         model = load_model_config(path, {env_name: "dummy"})
         assert model.api_key == "dummy"
         assert model.provider_file == str(path)
+
+
+def load_legacy_planner() -> ModuleType:
+    path = EXAMPLES / "run_planner.py"
+    spec = importlib.util.spec_from_file_location("legacy_planner_example_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_live_planner_selects_bola_tools_without_worker_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = load_legacy_planner()
+    objective = "허가된 https://bank.example 에서 BOLA/IDOR를 진단해줘"
+    plan = {
+        "tasks": [{
+            "id": "bola_read",
+            "task": "Collect and verify object-level access evidence",
+            "instructions": "Use OWNER and REQUESTER auth_context_id references.",
+            "tools": ["http_request", "bola_find_candidates", "bola_plan", "bola_verify"],
+            "max_steps": 3,
+            "max_tool_calls": 2,
+        }]
+    }
+    model = ScriptedClient([
+        ModelResponse(Message("assistant", json.dumps(plan)), FinishReason.STOP),
+        ModelResponse(Message("assistant", tool_calls=(ToolCall(
+            "plan-read", "bola_plan", {
+                "operation": "read",
+                "owner_url": "https://bank.example/accounts/owner",
+                "requester_own_url": "https://bank.example/accounts/requester",
+                "owner_context_id": "OWNER",
+                "requester_context_id": "REQUESTER",
+            },
+        ),)), FinishReason.TOOL_CALLS),
+        ModelResponse(Message("assistant", "REVIEW: no HTTP evidence"), FinishReason.STOP),
+    ])
+    monkeypatch.setattr("base_harness.app.OpenAICompatClient", lambda config: model)
+    monkeypatch.setattr(
+        module.HarnessConfig,
+        "from_env",
+        lambda **kwargs: HarnessConfig(
+            log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("bank.example",))
+        ),
+    )
+    monkeypatch.setattr(module.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    answers = iter(("y", "bearer"))
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    secrets = iter(("owner-test-secret", "requester-test-secret"))
+    monkeypatch.setattr(module, "getpass", lambda prompt: next(secrets))
+
+    assert module.main(["--live", "--objective", objective, "--out-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "planned bola_read: tools=" in output
+    assert "http_request,bola_find_candidates,bola_plan,bola_verify" in output
+    assert "report (json):" in output
+    assert "owner-test-secret" not in output
+    assert "requester-test-secret" not in output
+    planner_prompt = model.calls[0][0][0].content
+    assert "bola_find_candidates" in planner_prompt
+    assert "bola_register_inventory" in planner_prompt
+    assert "worker_profile" not in planner_prompt
+    assert "same HTTP transaction IDs in one task" in planner_prompt
+    assert any(
+        message.role == "tool" and "owner_baseline" in message.content
+        for message in model.calls[2][0]
+    )
+    artifacts = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in tmp_path.rglob("*") if path.is_file()
+    )
+    assert "owner-test-secret" not in artifacts
+    assert "requester-test-secret" not in artifacts
