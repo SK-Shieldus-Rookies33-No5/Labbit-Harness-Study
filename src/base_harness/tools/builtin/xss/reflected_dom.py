@@ -136,7 +136,10 @@ def _linked(
         if mode == "dom":
             _fields(page.query)
     if mode == "dom":
-        if base_parts.query != probe_parts.query or before_html != after_html:
+        if (
+            baseline_url.partition("#")[0] != probe_url.partition("#")[0]
+            or before_html != after_html
+        ):
             missing.append("동일한 서버 GET URL과 HTML")
         parts = [urlsplit(page.fragment) for page in parts]
         if any(
@@ -425,10 +428,10 @@ def _time(value: Any) -> datetime | None:
     return result if result.tzinfo is not None else None
 
 
-def xss_verify_reflected_tool(
-    store: TransactionStore, observations: XssObservationStore
+def _xss_verify_tool(
+    mode: str, store: TransactionStore, observations: XssObservationStore
 ) -> ToolSpec:
-    """Record a verdict for one linked reflected GET/browser path."""
+    """Record a verdict for one linked GET/browser path."""
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         records = _records(store, context, arguments)
@@ -438,7 +441,7 @@ def xss_verify_reflected_tool(
         baseline_id, probe_id = arguments["baseline_call_id"], arguments["probe_call_id"]
         marker = arguments["probe_id"]
         try:
-            value, missing = _linked(baseline, probe, "reflected", marker, arguments["parameter"])
+            value, missing = _linked(baseline, probe, mode, marker, arguments["parameter"])
         except (ValueError, TypeError, AttributeError):
             return ToolOutput("Invalid or sensitive HTTP evidence", is_error=True)
         if any(
@@ -471,7 +474,7 @@ def xss_verify_reflected_tool(
             linked = (
                 value is not None
                 and observation.get("source_kind") == "browser_runtime"
-                and observation.get("observation_kind") == "reflected"
+                and observation.get("observation_kind") == mode
                 and observation.get("source_transaction_id") == probe_id
                 and observation.get("baseline_transaction_id") == baseline_id
                 and observation.get("baseline_url") == baseline["request"]["url"]
@@ -537,7 +540,7 @@ def xss_verify_reflected_tool(
         finding = Finding(
             check="xss",
             verdict=verdict,
-            title="반사형 XSS 점검",
+            title=f"{'반사형' if mode == 'reflected' else 'DOM'} XSS 점검",
             target=_redacted(probe["request"]["url"]),
             rationale=rationale,
             evidence=evidence,
@@ -553,14 +556,14 @@ def xss_verify_reflected_tool(
         finding = bind_xss_scan_finding(
             finding,
             context,
-            variant="reflected",
+            variant=mode,
             observed_targets=[_redacted(probe["request"]["url"])],
         )
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
     return ToolSpec(
-        name="xss_verify_reflected",
-        description=load_prompt("tools/xss_verify_reflected/description.md"),
+        name=f"xss_verify_{mode}",
+        description=load_prompt(f"tools/xss_verify_{mode}/description.md"),
         parameters={
             "type": "object",
             "properties": {
@@ -575,3 +578,13 @@ def xss_verify_reflected_tool(
         },
         handler=handler,
     )
+
+
+def xss_verify_reflected_tool(
+    store: TransactionStore, observations: XssObservationStore
+) -> ToolSpec:
+    return _xss_verify_tool("reflected", store, observations)
+
+
+def xss_verify_dom_tool(store: TransactionStore, observations: XssObservationStore) -> ToolSpec:
+    return _xss_verify_tool("dom", store, observations)

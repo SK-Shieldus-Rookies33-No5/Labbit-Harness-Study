@@ -32,6 +32,7 @@ def test_default_tools_register() -> None:
         "xss_js_discover_inputs",
         "xss_verify_stored",
         "xss_verify_reflected",
+        "xss_verify_dom",
         "report_finding",
         "sqli_plan",
         "sqli_verify",

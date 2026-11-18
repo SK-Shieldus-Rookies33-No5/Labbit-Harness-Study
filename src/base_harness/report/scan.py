@@ -241,9 +241,15 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                         call.get("name") == result_data.get("name") == "http_request"
                         and result_data.get("status") == "ok"
                         and result_data.get("synthetic") is False
-                        for call, result_data in (
-                            (baseline_call, baseline_result),
-                            (probe_call, probe_result),
+                        and isinstance(call.get("arguments"), dict)
+                        and isinstance(request, dict)
+                        and call["arguments"].get("method", "GET") == request.get("method")
+                        and call["arguments"].get("url") == request.get("url")
+                        and call["arguments"].get("auth_context_id")
+                        == request.get("auth_context_id")
+                        for call, result_data, request in (
+                            (baseline_call, baseline_result, baseline_request),
+                            (probe_call, probe_result, probe_request),
                         )
                     )
                     and all(
@@ -389,9 +395,16 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
         call = events[calls[0] - 1]["data"]
         result_data = events[results[0] - 1]["data"]
         args = call.get("arguments")
-        if call.get("name") == "xss_verify_reflected":
+        if not isinstance(call.get("name"), str):
+            return False
+        variant = {
+            "xss_verify_reflected": "reflected",
+            "xss_verify_dom": "dom",
+        }.get(call.get("name"))
+        if variant is not None:
             if (
-                result_data.get("name") != call["name"]
+                finding.check not in {"xss", f"{variant}_xss"}
+                or result_data.get("name") != call["name"]
                 or result_data.get("status") != "ok"
                 or result_data.get("synthetic") is not False
                 or result_data.get("truncated") is not False
@@ -460,13 +473,13 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 and isinstance(browser_content, dict)
                 and browser_content.get("http_record_sha256") == hashes
                 and isinstance(browser_args, dict)
-                and browser_args.get("mode") == "reflected"
+                and browser_args.get("mode") == variant
                 and browser_args.get("parameter") == args["parameter"]
                 and browser_args.get("probe_id") == args["probe_id"]
                 and browser_args.get("baseline_call_id") == args["baseline_call_id"]
                 and browser_args.get("probe_call_id") == args["probe_call_id"]
                 and ob.get("source_kind") == "browser_runtime"
-                and ob.get("observation_kind") == "reflected"
+                and ob.get("observation_kind") == variant
                 and ob.get("baseline_transaction_id") == args["baseline_call_id"]
                 and ob.get("source_transaction_id") == args["probe_call_id"]
                 and ob.get("display_url") == finding.target
@@ -492,7 +505,8 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 )
             )
         if (
-            call.get("name") != "xss_verify_stored"
+            finding.check not in {"xss", "stored_xss"}
+            or call.get("name") != "xss_verify_stored"
             or result_data.get("name") != call["name"]
             or result_data.get("status") != "ok"
             or result_data.get("synthetic") is not False
@@ -607,10 +621,12 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 )
                 if not valid:
                     issues.append(f"HTTP/성공 Tool 로그 연결 불충분: {ref.call_id} → {source_id}")
-        if finding.check in {"xss", "stored_xss", "reflected_xss"} and finding.verdict in {
-            Verdict.PASS,
-            Verdict.FAIL,
-        }:
+        if finding.check in {
+            "xss",
+            "stored_xss",
+            "reflected_xss",
+            "dom_xss",
+        } and finding.verdict in {Verdict.PASS, Verdict.FAIL}:
             entries = [link for link in links if link["finding_index"] == finding_index]
             if not verified_xss_event(finding, entries):
                 issues.append("XSS 판정 이벤트와 완료된 verifier 호출의 증거가 일치하지 않음")
@@ -648,7 +664,7 @@ def write_scan_report(
         report_findings = []
         for idx, finding in enumerate(result.findings):
             if (
-                finding.check in {"xss", "stored_xss", "reflected_xss"}
+                finding.check in {"xss", "stored_xss", "reflected_xss", "dom_xss"}
                 and finding.verdict in {Verdict.PASS, Verdict.FAIL}
                 and not _xss_runtime_evidence_linked(
                     finding, [link for link in links if link["finding_index"] == idx]
