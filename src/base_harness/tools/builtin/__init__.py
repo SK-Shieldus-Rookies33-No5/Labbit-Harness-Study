@@ -14,6 +14,7 @@ from .common.http import ProxySource, http_tools
 from .sqli import sqli_tools
 from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.discovery import xss_discover_inputs_tool
+from .xss.js_discovery import xss_js_discover_inputs_tool
 from .xss.xss_context import xss_reflection_context_tool
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "sqlmap_scan_tool",
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
+    "xss_js_discover_inputs_tool",
 ]
 
 
@@ -41,6 +43,7 @@ def default_tools(
         read_file_tool(),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
+        xss_js_discover_inputs_tool(store),
         report_finding_tool(store, require_sqli_verifier=True),
         *sqli_tools(store),
         *blind_sqli_tools(store),

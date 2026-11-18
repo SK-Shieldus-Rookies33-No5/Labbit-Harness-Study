@@ -13,6 +13,7 @@
 | 공통 증거 조회 | `http_extract`, `http_compare` | 저장된 응답을 재요청 없이 추출·비교 |
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
 | 저장된 입력 후보 분석 | `xss_discover_inputs` | 성공한 HTTP 기록의 요청·HTML에서 입력 이름을 수동 요청 없이 수집하고 REVIEW로 표시 |
+| 저장된 JavaScript 입력 후보 분석 | `xss_js_discover_inputs` | 수집된 스크립트에서 같은 출처의 쿼리 이름과 스크립트 참조를 정적으로 수집하고 REVIEW로 표시 |
 | 오프라인 합성 테스트 | `xss_browser_fixture` | 테스트가 등록한 ID로 미리 정한 불리언을 조회하고 REVIEW로 표시 |
 | 공통 원본 저장 | `TransactionStore` | `(run_id, transaction_id)`별 요청·응답·실행 정보 보관 및 마스킹 내보내기 |
 | 공통 판정 기록 | `report_finding` | 성공한 같은 실행의 증거 ID와 선택적 원문 인용 검증 |
@@ -24,6 +25,11 @@
 통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다. BOLA/IDOR와
 SSRF 이름은 `Finding` 주석의 예시 외에 실행 코드가 없고, 보안 헤더도 현재는 공통 HTTP
 도구와 `report_finding`을 쓰는 일반 점검이지 전용 verifier가 아니다.
+
+외부 스크립트의 페이지 출처는 같은 실행에 저장된 GET 응답의 정규화된 URL이
+HTML의 스크립트 참조와 쿼리까지 일치할 때 연결한다. 출력 URL에서는 쿼리와
+프래그먼트를 제거한다. 문서 기준 URL을 바꾸는 `<base href>`가 있거나 HTML이 분석
+한도를 넘으면 해당 문서의 분석 상태를 `partial`로 표시하고 스크립트 추출을 생략한다.
 
 ## 오프라인 XSS fixture 사용법
 
