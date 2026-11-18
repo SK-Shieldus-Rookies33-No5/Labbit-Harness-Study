@@ -379,8 +379,8 @@ class ExplorationEngine:
                     ),
                 ),
             )
-            # Reserve the planner's own MAXIMUM cost for this round so the budgets shown to (and
-            # used by) the planner are net of what it will consume; actual cost is <= this.
+            # Advertise the normal planner cost. A decision-validation retry is charged before
+            # intent fitting, so the effective worker plan still respects the shared budget.
             planner_max_steps = (
                 round_spec.constraints.max_planner_steps_per_round
                 if constraints.planner_tools

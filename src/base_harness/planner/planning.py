@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from jsonschema import Draft202012Validator
 
@@ -13,6 +13,7 @@ from base_harness.errors import ModelError, PlanningError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
+    EventType,
     ExplorationState,
     FinishReason,
     Message,
@@ -217,27 +218,91 @@ class Planner:
             round_index,
             budgets,
         )
-        content, planner_steps, planner_tool_calls = run_planner_conversation(
-            self._model,
-            self._catalog,
-            normalized_spec,
-            messages,
-            executor=executor,
-            event_sink=event_sink,
-            run_id=normalized_state.run_id,
-            error_cls=PlannerError,
-        )
-        return self.parse_decision(
-            normalized_spec,
-            content,
-            normalized_state,
-            remaining_intents=remaining_intents,
-            remaining_steps=remaining_steps,
-            remaining_tool_calls=remaining_tool_calls,
-            round_index=round_index,
-            planner_steps=planner_steps,
-            planner_tool_calls=planner_tool_calls,
-        )
+        planner_steps = 0
+        planner_tool_calls = 0
+        previous_error: PlannerError | None = None
+        for attempt in range(1, 3):
+            steps_left = normalized_spec.constraints.max_planner_steps_per_round - planner_steps
+            if steps_left < 1:
+                break
+            attempt_spec = replace(
+                normalized_spec,
+                constraints=replace(
+                    normalized_spec.constraints,
+                    max_planner_steps_per_round=steps_left,
+                    max_planner_tool_calls_per_round=(
+                        normalized_spec.constraints.max_planner_tool_calls_per_round
+                        - planner_tool_calls
+                    ),
+                ),
+            )
+            try:
+                content, steps, calls = run_planner_conversation(
+                    self._model,
+                    self._catalog,
+                    attempt_spec,
+                    messages,
+                    executor=executor,
+                    event_sink=event_sink,
+                    run_id=normalized_state.run_id,
+                    error_cls=PlannerError,
+                )
+            except PlannerError as exc:
+                if previous_error is None:
+                    raise
+                if event_sink is not None:
+                    event_sink.emit(
+                        EventType.MODEL_ERROR,
+                        phase="planner_decision_retry",
+                        attempt=attempt,
+                        error=str(exc),
+                        retrying=False,
+                    )
+                raise PlannerError(f"{previous_error}; retry failed: {exc}") from exc
+            planner_steps += steps
+            planner_tool_calls += calls
+            try:
+                return self.parse_decision(
+                    normalized_spec,
+                    content,
+                    normalized_state,
+                    remaining_intents=remaining_intents,
+                    remaining_steps=remaining_steps,
+                    remaining_tool_calls=remaining_tool_calls,
+                    round_index=round_index,
+                    planner_steps=planner_steps,
+                    planner_tool_calls=planner_tool_calls,
+                )
+            except PlannerError as exc:
+                can_retry = attempt == 1 and (
+                    planner_steps < normalized_spec.constraints.max_planner_steps_per_round
+                )
+                if event_sink is not None:
+                    event_sink.emit(
+                        EventType.MODEL_ERROR,
+                        phase="planner_decision_validation",
+                        attempt=attempt,
+                        error=str(exc),
+                        retrying=can_retry,
+                        planner_steps=planner_steps,
+                        planner_tool_calls=planner_tool_calls,
+                    )
+                if not can_retry:
+                    raise
+                previous_error = exc
+                messages.extend(
+                    (
+                        Message("assistant", content),
+                        Message(
+                            "user",
+                            "The previous planner decision was rejected: "
+                            f"{exc}. Return a corrected JSON decision for this same round. "
+                            "Use new intent IDs that do not appear in prior_decisions or "
+                            "executed_intent_ids; preserve the objective and scope.",
+                        ),
+                    )
+                )
+        raise PlannerError("planner step budget exhausted before a valid decision")
 
     def finalize(
         self,

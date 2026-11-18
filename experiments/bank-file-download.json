@@ -16,7 +16,7 @@
     "max_total_tool_calls": 600,
     "max_concurrency": 1,
     "max_no_progress_rounds": 3,
-    "max_planner_steps_per_round": 1,
+    "max_planner_steps_per_round": 2,
     "max_planner_tool_calls_per_round": 0
   },
   "loop": {

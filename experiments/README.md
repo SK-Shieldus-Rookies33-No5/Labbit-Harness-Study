@@ -38,6 +38,8 @@
 
 [time-limited-baseline.json](time-limited-baseline.json)은 같은 로컬 점검을 `max_rounds: 0`으로 실행하는 예시다. 라운드 수 제한 대신 `timeouts.run_s: 600`을 사용한다. `finalize_reserve_s: 90`이므로 일반 탐색 작업은 최대 510초, 종료 합성은 남은 예약 시간 안에서 진행한다. 전체 intent·모델 단계·도구 호출·무진전 한도는 별도 보호 장치로 계속 적용된다. `max_rounds`를 생략하면 자동 모드가 아니라 기본값 4라운드가 적용된다.
 
+반복 플래너의 결정 JSON이 검증에 실패하면 오류를 이벤트 로그에 남기고, `max_planner_steps_per_round`에 남은 단계가 있을 때 오류 메시지와 함께 같은 라운드의 수정 결정을 한 번 요청한다. 오류가 반복되거나 단계가 남지 않으면 기존처럼 `planner_error`로 종료한다. 재시도까지 허용하려면 해당 값을 최소 2로 둔다.
+
 실험 작성자가 JSON에 목표와 한도를 정한다. 실행자가 CLI에 파일을 지정하면 `load_experiment`가 값을 검증하고, `run_experiment`가 `RunManager`를 통해 엔진을 시작한다. 아래 수치는 이 파일을 선택한 실행에 적용된다.
 
 | 설정 | 설정 주체 | 적용 객체와 범위 | 실행·집행 주체 |

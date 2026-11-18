@@ -578,6 +578,32 @@ def test_planner_rejects_reused_intent_id_across_rounds(tmp_path: Path):
     assert "already used" in res.error
 
 
+def test_planner_corrects_reused_id_and_records_rejection(tmp_path: Path):
+    model = ScriptedClient(
+        [
+            _decision_json("continue", "r1", [_intent_dict("same_id", tools=[])]),
+            _text("r1 done"),
+            _decision_json("continue", "r2 invalid", [_intent_dict("same_id", tools=[])]),
+            _decision_json("continue", "r2 corrected", [_intent_dict("new_id", tools=[])]),
+            _text("r2 done"),
+            _decision_json("complete", "done", []),
+        ]
+    )
+    spec = ObjectiveSpec(
+        "check",
+        constraints=RunConstraints(max_rounds=3, max_planner_steps_per_round=2),
+    )
+    res = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=[]).run_iterative(spec)
+    assert res.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert res.state.planner_steps_used == 4
+    assert [item.intent_id for item in res.state.summaries] == ["same_id", "new_id"]
+    events = [json.loads(line) for line in Path(res.events_path).read_text().splitlines()]
+    rejected = [e for e in events if e["event"] == "model_error"]
+    assert len(rejected) == 1
+    assert "already used" in rejected[0]["data"]["error"]
+    assert rejected[0]["data"]["retrying"] is True
+
+
 # ----------------------------------------------------------------- Restrictions, scope & policy
 
 
