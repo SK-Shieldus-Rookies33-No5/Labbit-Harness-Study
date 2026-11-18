@@ -16,7 +16,7 @@
 | BOLA 사례 계획 | `bola_scan_plan` | 모델 제안을 읽기·승인 필요 쓰기·금지 삭제로 분류하고 실행별 후보 목록을 고정한다. 제출된 진행 요약으로 다음 사례를 제안하며 결과는 증거·승인에서 제외 |
 | BOLA 재요청 계획 | `bola_replay_plan` | 인증 저장소가 구성된 경우 기본 등록한다. 같은 실행의 성공한 원본 HTTP 요청에서 관찰된 객체 식별자 한 곳만 바꾼 공용 HTTP 호출 인자를 만든다. 호출 자체는 네트워크 요청이나 판정이 아니다. |
 | 인증된 객체 목록 등록 | `bola_register_inventory` | 운영자가 확인한 비공개 목록 응답에서 소유 객체 ID를 인증 컨텍스트에 등록하는 선택 도구 |
-| BOLA 사례 판정 | `bola_verify_case` | 인증 문맥과 수집 순서가 연결된 다중 HTTP 증거로 한 사례를 판정하는 선택 도구 |
+| BOLA 사례 판정 | `bola_verify_case` | 같은 실행에서 연속 수집한 HTTP 기록을 검토하는 선택 도구. 저장된 인증 문맥 ID만으로 서버가 확인한 사용자 신원을 입증할 수 없어 판정은 REVIEW로 제한한다 |
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
 | 저장된 입력 후보 분석 | `xss_discover_inputs` | 성공한 HTTP 기록의 요청·HTML에서 입력 이름을 수동 요청 없이 수집하고 REVIEW로 표시 |
 | 저장된 JavaScript 입력 후보 분석 | `xss_js_discover_inputs` | 수집된 스크립트에서 같은 출처의 쿼리 이름과 스크립트 참조를 정적으로 수집하고 REVIEW로 표시 |
