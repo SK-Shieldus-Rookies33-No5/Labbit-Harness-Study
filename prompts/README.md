@@ -25,6 +25,7 @@
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
 | `tools/bola_find_candidates/description.md` | bola_find_candidates 도구 설명 | 없음 |
 | `tools/bola_scan_plan/description.md` | bola_scan_plan 도구 설명 | 없음 |
+| `tools/bola_replay_plan/description.md` | 인증 저장소를 구성했을 때 등록하는 BOLA 단일 식별자 재요청 계획 도구 설명 | 없음 |
 | `tools/bola_register_inventory/description.md` | 선택 등록하는 BOLA 소유 객체 목록 도구 설명 | 없음 |
 | `tools/bola_verify_case/description.md` | 선택 등록하는 BOLA 사례 판정 도구 설명 | 없음 |
 | `tools/xss_browser_fixture/description.md` | 명시 등록하는 오프라인 합성 관찰 조회 도구 `xss_browser_fixture`의 설명 | 없음 |

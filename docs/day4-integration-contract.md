@@ -14,6 +14,7 @@
 | 공통 엔드포인트 후보 추출 | `discover_endpoints` | 저장된 HTML·JSON·OpenAPI 응답에서 같은 출처의 경로 후보 추출 |
 | 객체 식별자 후보 추출 | `bola_find_candidates` | 같은 실행에서 성공한 HTTP 기록의 후보를 반환한다. 응답에서만 발견한 값은 관찰 단서다. 불완전하거나 파싱할 수 없는 기록은 제외하고 `partial`로 표시한다. `truncated`는 전체 결과 상한을 넘어 고유 후보가 생략된 경우다. |
 | BOLA 사례 계획 | `bola_scan_plan` | 모델 제안을 읽기·승인 필요 쓰기·금지 삭제로 분류하고 실행별 후보 목록을 고정한다. 제출된 진행 요약으로 다음 사례를 제안하며 결과는 증거·승인에서 제외 |
+| BOLA 재요청 계획 | `bola_replay_plan` | 인증 저장소가 구성된 경우 기본 등록한다. 같은 실행의 성공한 원본 HTTP 요청에서 관찰된 객체 식별자 한 곳만 바꾼 공용 HTTP 호출 인자를 만든다. 호출 자체는 네트워크 요청이나 판정이 아니다. |
 | 인증된 객체 목록 등록 | `bola_register_inventory` | 운영자가 확인한 비공개 목록 응답에서 소유 객체 ID를 인증 컨텍스트에 등록하는 선택 도구 |
 | BOLA 사례 판정 | `bola_verify_case` | 인증 문맥과 수집 순서가 연결된 다중 HTTP 증거로 한 사례를 판정하는 선택 도구 |
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
@@ -26,10 +27,10 @@
 | 공통 보고 | 단일 JSON/Markdown, `scan-1` JSON/Markdown | 계획 대비 coverage, 원본 증거 줄 연결, 미완료의 REVIEW 처리 |
 | 전용 취약점 구현 | `sqli_plan`, `sqli_verify` | 좁은 SQLite JSON GET query 프로필의 9건 계획과 결정적 판정 |
 
-전용 XSS, BOLA/IDOR, SSRF planner/verifier는 현재 없다. `tests/test_scan.py`의 `xss`는
-통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다. BOLA/IDOR와
-SSRF 이름은 `Finding` 주석의 예시 외에 실행 코드가 없고, 보안 헤더도 현재는 공통 HTTP
-도구와 `report_finding`을 쓰는 일반 점검이지 전용 verifier가 아니다.
+XSS와 SSRF의 전용 planner/verifier는 현재 없다. BOLA에는 후보·사례 계획,
+재요청 계획과 명시 등록하는 사례 판정 도구가 있다. `tests/test_scan.py`의 `xss`는
+통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다.
+보안 헤더는 공통 HTTP 도구와 `report_finding`을 쓰는 일반 점검이다.
 
 외부 스크립트의 페이지 출처는 같은 실행에 저장된 GET 응답의 정규화된 URL이
 HTML의 스크립트 참조와 쿼리까지 일치할 때 연결한다. 출력 URL에서는 쿼리와
@@ -42,6 +43,14 @@ HTML 상대 링크는 저장된 요청 URL 기준으로 해석한다. JSON의 `h
 `UNKNOWN`인 참조이고 OpenAPI의 메서드는 명세의 선언이다. 반환 경로에서는 쿼리와
 프래그먼트를 제거한다. `partial`은 분석에서 제외한 응답이 있음을, `truncated`는
 결과 한도 때문에 고유 후보를 생략했음을 나타낸다.
+
+`bola_replay_plan`은 성공하고 완전한 로컬 HTTP 원본 기록과 등록된 `auth_context_id`의
+출처 일치를 확인한다. 반환된 `tool`과 `arguments`는 공용 `http_request` 또는
+`http_send`에 전달한다. 원본 Authorization/Cookie 헤더는 전달하지 않고 공용 HTTP가
+실행 시 인증을 주입한다. 민감한 쿼리·본문 필드, 비정형 본문, JSON 중복 키,
+같은 이름의 비민감 요청 헤더가 중복된 기록은 계획을 거부한다. GET/HEAD/OPTIONS
+원본에 본문이 있거나 본문 위치를 선택해도 거부한다. 쓰기 요청은 공용 HTTP의
+별도 승인을 거친다.
 
 ## 오프라인 XSS fixture 사용법
 
@@ -95,7 +104,7 @@ ScanRequest
 | --- | --- | --- | --- |
 | SQLi | 한 파라미터의 baseline→mutation→restoration을 3세트, 동일 헤더로 순서대로 수집 | 9건 전체·순서·복원·캐시·잘림·인증 변화·SQLite JSON 응답 계약과 반례 | **구현됨.** GET query/SQLite 오류·입력 검증 프로필만 지원 |
 | XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | 저장 HTML 반사 분석과 오프라인 합성 fixture 구현. 실제 브라우저 수집과 전용 verifier는 미구현 |
-| BOLA/IDOR | 최소 두 주체의 분리된 인증 문맥에서 동일 객체를 소유자/비소유자로 조회, ID와 요청 문맥 보존 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 401/403/404 및 캐시·세션 혼선 | **미구현.** 계정/자격 증명 문맥 관리와 전용 verifier/fixture 없음 |
+| BOLA/IDOR | 최소 두 주체의 분리된 인증 문맥에서 동일 객체를 소유자/비소유자로 조회, ID와 요청 문맥 보존 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 401/403/404 및 캐시·세션 혼선 | 후보·사례·재요청 계획과 명시 등록하는 인증 목록·사례 판정 도구 구현. 전체 점검 자동화는 별도 통합 필요 |
 | SSRF | 고유 상관 토큰을 쓴 통제된 canary 또는 내부 테스트 대상과 baseline 수집 | 프런트 응답 차이가 아닌 서버 측 fetch/OAST 상관 증거, 리다이렉트·DNS·캐시 반례 | **미구현.** callback/OAST 수집기와 전용 verifier/fixture 없음 |
 
 따라서 공통 `run_scan`이 이 네 종류의 `check` 값을 운반할 수 있다는 사실과 전용 점검이

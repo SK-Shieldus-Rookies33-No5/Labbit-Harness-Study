@@ -1,6 +1,5 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
-
 import httpx
 
 from base_harness.config import ToolLimits
@@ -8,15 +7,16 @@ from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
-from .sqli.blind_sqli import blind_sqli_tools
-from .bola.case import bola_case_tools
-from .bola.scan_plan import bola_scan_plan_tool
 from .bola.candidates import bola_find_candidates_tool
+from .bola.case import bola_case_tools
+from .bola.replay import bola_replay_plan_tool
+from .bola.scan_plan import bola_scan_plan_tool
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
 from .sqli import sqli_tools
+from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.discovery import xss_discover_inputs_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
@@ -27,6 +27,7 @@ __all__ = [
     "bola_find_candidates_tool",
     "bola_case_tools",
     "bola_scan_plan_tool",
+    "bola_replay_plan_tool",
     "default_tools",
     "discover_endpoints_tool",
     "http_tools",
@@ -54,6 +55,7 @@ def default_tools(
         discover_endpoints_tool(store),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
+        *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
