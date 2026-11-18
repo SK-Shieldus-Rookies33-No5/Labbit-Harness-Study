@@ -96,7 +96,11 @@ ScanRequest
 ```
 
 전용 verifier가 있는 점검의 PASS/FAIL은 모델이 `report_finding`으로 우회해 정하지 못해야
-한다. 현재 이 강제는 SQLi에만 구현되어 있다.
+한다. 기본 도구 목록의 `report_finding`은 SQLi와 BOLA/IDOR에 이 규칙을 적용한다.
+BOLA/IDOR는 성공 증거를 인용해도 이 도구에서 `REVIEW`만 기록할 수 있으며, 제출한
+증거 ID와 인용은 기존 검증을 거친다. 분류 기준은 `check` 이름이다. BOLA·IDOR 약어,
+두 약어의 조합, 정식 영문 이름을 인식하며 제목이나 사유에서 점검 종류를 추론하지 않는다.
+직접 생성한 `report_finding_tool`에는 `require_bola_verifier=True`로 같은 제한을 적용한다.
 
 ## 취약점별 의도된 흐름과 준비 상태
 
@@ -140,7 +144,7 @@ ScanRequest
 | HTTP 원본은 리다이렉트 미추적, 크기 제한, 실패 기록, 마스킹을 유지한다 | `test_http_tools.py`의 request/redirect/cap/error/export 테스트 | 트랜잭션 JSON Schema가 없고 본문 비밀은 마스킹하지 않음 |
 | 같은 실행의 transaction_id는 원본을 덮어쓰지 않는다 | `test_duplicate_transaction_id_is_rejected_before_second_request` | 비 HTTP 도구의 중복 call_id는 전역에서 선제 차단하지 않음 |
 | 실행 간 저장소와 증거 ID가 격리된다 | `test_store_is_scoped_by_run_and_exports_masked_jsonl`, `test_runs_do_not_share_state`, `test_cannot_reuse_another_run_or_invent_evidence` | 없음(현재 인메모리 단일 프로세스 범위) |
-| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 전용 verifier 우회 차단이 SQLi 이름에만 하드코딩됨 |
+| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 기본 보고 도구가 SQLi·BOLA/IDOR 이름에 적용 |
 | SQLi 전용 판정은 완결성·복원·반례를 코드로 강제한다 | `test_sqli.py` 전체 | 현재 좁은 SQLite 프로필 외 SQLi 기법 및 XSS/BOLA/SSRF 없음 |
 | 단일 보고서가 `report-v2` 구조와 판정 수를 보존한다 | `test_report.py`, `test_scan.py`의 `report-v2` schema 검증 | dataclass와 JSON Schema는 수동으로 함께 변경해야 함 |
 | 통합 보고서는 누락·오류·계획 불일치·증거 연결 실패를 PASS로 만들지 않는다 | `test_scan.py`의 model failure, wrong target, missing evidence, unplanned FAIL, derived evidence 테스트 | check/target은 의도적으로 문자열 완전 일치만 사용함 |

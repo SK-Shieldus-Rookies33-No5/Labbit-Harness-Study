@@ -59,7 +59,7 @@ def default_tools(
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
-        report_finding_tool(store, require_sqli_verifier=True),
+        report_finding_tool(store, require_sqli_verifier=True, require_bola_verifier=True),
         *sqli_tools(store),
         *blind_sqli_tools(store),
     ]

@@ -5,6 +5,8 @@
 """
 
 import json
+import re
+import unicodedata
 from typing import Any
 
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
@@ -14,8 +16,27 @@ DEFAULT_QUOTE_FIELD = "/response/body/text"
 _STRINGS = {"type": "array", "items": {"type": "string"}, "default": []}
 
 
+def _is_bola_check(check: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", check).casefold()
+    words = re.findall(r"[^\W_]+", normalized)
+    if {"bola", "idor"}.intersection(words):
+        return True
+    return "".join(words) in {
+        "bola",
+        "idor",
+        "bolaidor",
+        "idorbola",
+        "brokenobjectlevelauthorization",
+        "insecuredirectobjectreference",
+        "insecuredirectobjectreferences",
+    }
+
+
 def report_finding_tool(
-    store: TransactionStore | None = None, *, require_sqli_verifier: bool = False
+    store: TransactionStore | None = None,
+    *,
+    require_sqli_verifier: bool = False,
+    require_bola_verifier: bool = False,
 ) -> ToolSpec:
     """증거 참조와 판정의 일관성을 검사하는 도구를 만든다.
 
@@ -34,6 +55,12 @@ def report_finding_tool(
                 "sqli_verify or blind_sqli_verify",
                 is_error=True,
             )
+        if (
+            require_bola_verifier
+            and _is_bola_check(arguments["check"])
+            and arguments["verdict"] != "REVIEW"
+        ):
+            return ToolOutput("BOLA/IDOR findings from this tool must use REVIEW", is_error=True)
         evidence = tuple(
             EvidenceRef(
                 call_id=item["call_id"],
@@ -85,6 +112,7 @@ def report_finding_tool(
             "that you already read with http_extract/http_compare in this worker; it is "
             "recorded as a read-only "
             "reference to that earlier capture, not as a new request."
+            + (" For BOLA/IDOR, this tool accepts REVIEW only." if require_bola_verifier else "")
         ),
         parameters={
             "type": "object",

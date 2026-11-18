@@ -229,8 +229,8 @@ def test_add_rejects_forged_reference_key() -> None:
 def _result(worker_id: str, target: str = URL, *, run_id: str = RUN) -> EngineRunResult:
     finding = Finding(
         check="idor",
-        verdict=Verdict.FAIL,
-        title="user list exposed",
+        verdict=Verdict.REVIEW,
+        title="user list access requires review",
         target=target,
         rationale="r",
     )
@@ -240,7 +240,7 @@ def _result(worker_id: str, target: str = URL, *, run_id: str = RUN) -> EngineRu
         intent_id="intent-b",
         worker_run_id=worker_id,
         finding=finding,
-        status=VulnerabilityStatus.OPEN,
+        status=VulnerabilityStatus.REVIEW,
         revalidation_status=RevalidationStatus.NOT_RUN,
     )
     return EngineRunResult(
@@ -257,7 +257,7 @@ def _result(worker_id: str, target: str = URL, *, run_id: str = RUN) -> EngineRu
 def _finding_args(**evidence: Any) -> dict[str, Any]:
     return {
         "check": "idor",
-        "verdict": "FAIL",
+        "verdict": "REVIEW",
         "title": "t",
         "target": URL,
         "rationale": "r",
@@ -275,8 +275,17 @@ def test_finding_in_later_worker_quotes_reference_and_reporter_binds(tmp_path: P
         env.call("wB", "http_extract", "x1", transaction_id="call-1", part="status")
         bad = env.call("wB", "report_finding", "f1", **_finding_args(quote="not-in-body"))
         assert bad.is_error and "quote not found" in bad.content
+        definitive = env.call(
+            "wB",
+            "report_finding",
+            "f-definitive",
+            **{**_finding_args(quote="alice-secret-name"), "verdict": "FAIL"},
+        )
+        assert definitive.is_error and not definitive.findings
+        assert "must use REVIEW" in definitive.content
+        assert env.traffic.get(RUN, "wB", "call-1") is None
         ok = env.call("wB", "report_finding", "f2", **_finding_args(quote="alice-secret-name"))
-        assert not ok.is_error and ok.findings
+        assert not ok.is_error and ok.findings and ok.findings[0].verdict is Verdict.REVIEW
     env.store.discard("wB")
 
     reporter = TrafficReporter(env.traffic)
