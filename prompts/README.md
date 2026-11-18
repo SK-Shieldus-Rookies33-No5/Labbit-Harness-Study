@@ -32,6 +32,7 @@
 | `tools/xss_browser_fixture/description.md` | 명시 등록하는 오프라인 합성 관찰 조회 도구 `xss_browser_fixture`의 설명 | 없음 |
 | `tools/xss_browser_observe/description.md` | 명시 등록하는 실제 저장형 XSS 브라우저 관찰 도구 설명 | 없음 |
 | `tools/xss_browser_probe/description.md` | 명시 등록하는 반사형·DOM XSS 기준/프로브 브라우저 관찰 도구 설명 | 없음 |
+| `tools/xss_verify_reflected/description.md` | 반사형 XSS HTTP·브라우저 증거 판정 도구 설명 | 없음 |
 | `tools/xss_verify_stored/description.md` | 저장형 XSS HTTP·브라우저 증거 판정 도구 설명 | 없음 |
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |

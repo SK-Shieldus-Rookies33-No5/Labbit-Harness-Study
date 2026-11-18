@@ -1,0 +1,1 @@
+Verify one reflected GET XSS path from linked baseline and probe HTTP calls. Supply their call IDs, the changed query parameter, and the probe ID. Add a successful xss_browser_probe observation call ID for a program-owned browser comparison. Without matching complete browser evidence, the verdict is REVIEW. The tool records the finding; the model cannot supply PASS or FAIL.

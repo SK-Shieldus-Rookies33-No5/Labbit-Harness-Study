@@ -389,6 +389,108 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
         call = events[calls[0] - 1]["data"]
         result_data = events[results[0] - 1]["data"]
         args = call.get("arguments")
+        if call.get("name") == "xss_verify_reflected":
+            if (
+                result_data.get("name") != call["name"]
+                or result_data.get("status") != "ok"
+                or result_data.get("synthetic") is not False
+                or result_data.get("truncated") is not False
+                or not isinstance(args, dict)
+                or any(
+                    not isinstance(args.get(key), str) or not args[key]
+                    for key in (
+                        "baseline_call_id",
+                        "probe_call_id",
+                        "observation_call_id",
+                        "parameter",
+                        "probe_id",
+                    )
+                )
+            ):
+                return False
+            try:
+                content = json.loads(result_data.get("content", ""))
+            except (TypeError, ValueError):
+                return False
+            ids = {
+                args["baseline_call_id"],
+                args["probe_call_id"],
+                args["observation_call_id"],
+            }
+            matches = [
+                row
+                for row in observations
+                if row.get("run_id") == result.run_id
+                and row.get("call_id") == args["observation_call_id"]
+            ]
+            if (
+                len(ids) != 3
+                or ids != {ref.call_id for ref in finding.evidence}
+                or len(matches) != 1
+            ):
+                return False
+            ob = matches[0]
+            executed = finding.verdict == Verdict.FAIL
+            browser_calls = event_lines(args["observation_call_id"], "tool_call")
+            if len(browser_calls) != 1:
+                return False
+            browser_args = events[browser_calls[0] - 1]["data"].get("arguments")
+            browser_results = event_lines(args["observation_call_id"], "tool_result")
+            if len(browser_results) != 1:
+                return False
+            try:
+                browser_content = json.loads(events[browser_results[0] - 1]["data"].get("content"))
+            except (TypeError, ValueError):
+                return False
+            hashes = []
+            for source in (args["baseline_call_id"], args["probe_call_id"]):
+                rows = [
+                    row
+                    for row in records
+                    if row.get("run_id") == result.run_id and row.get("transaction_id") == source
+                ]
+                if len(rows) != 1:
+                    return False
+                hashes.append(
+                    hashlib.sha256(json.dumps(rows[0], sort_keys=True).encode()).hexdigest()
+                )
+
+            return (
+                content == expected
+                and isinstance(browser_content, dict)
+                and browser_content.get("http_record_sha256") == hashes
+                and isinstance(browser_args, dict)
+                and browser_args.get("mode") == "reflected"
+                and browser_args.get("parameter") == args["parameter"]
+                and browser_args.get("probe_id") == args["probe_id"]
+                and browser_args.get("baseline_call_id") == args["baseline_call_id"]
+                and browser_args.get("probe_call_id") == args["probe_call_id"]
+                and ob.get("source_kind") == "browser_runtime"
+                and ob.get("observation_kind") == "reflected"
+                and ob.get("baseline_transaction_id") == args["baseline_call_id"]
+                and ob.get("source_transaction_id") == args["probe_call_id"]
+                and ob.get("display_url") == finding.target
+                and ob.get("baseline_observation_complete") is True
+                and ob.get("baseline_probe_executed") is False
+                and ob.get("baseline_dom_element_created") is False
+                and ob.get("baseline_literal_value_visible") is False
+                and ob.get("baseline_reproduced_after_reload") is True
+                and ob.get("observation_complete") is True
+                and ob.get("reproduced_after_reload") is True
+                and ob.get("probe_executed") is executed
+                and ob.get("dom_element_created") is executed
+                and ob.get("render_mode") == ("html" if executed else "text")
+                and (executed or ob.get("literal_value_visible") is True)
+                and ob.get("response_modified") is False
+                and ob.get("devtools_injected") is False
+                and type(ob.get("observation_window_ms")) is int
+                and 1000 <= ob["observation_window_ms"] <= 10000
+                and bool(entries)
+                and all(
+                    link["status"] == "linked" and link["tool_result_line"] < calls[0]
+                    for link in entries
+                )
+            )
         if (
             call.get("name") != "xss_verify_stored"
             or result_data.get("name") != call["name"]
@@ -505,7 +607,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 )
                 if not valid:
                     issues.append(f"HTTP/성공 Tool 로그 연결 불충분: {ref.call_id} → {source_id}")
-        if finding.check in {"xss", "stored_xss"} and finding.verdict in {
+        if finding.check in {"xss", "stored_xss", "reflected_xss"} and finding.verdict in {
             Verdict.PASS,
             Verdict.FAIL,
         }:
@@ -546,7 +648,7 @@ def write_scan_report(
         report_findings = []
         for idx, finding in enumerate(result.findings):
             if (
-                finding.check in {"xss", "stored_xss"}
+                finding.check in {"xss", "stored_xss", "reflected_xss"}
                 and finding.verdict in {Verdict.PASS, Verdict.FAIL}
                 and not _xss_runtime_evidence_linked(
                     finding, [link for link in links if link["finding_index"] == idx]

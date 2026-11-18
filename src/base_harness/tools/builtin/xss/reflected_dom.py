@@ -6,16 +6,23 @@ import hashlib
 import json
 import re
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
 
 from base_harness.config import PolicyConfig
 from base_harness.prompts import load_prompt
-from base_harness.redaction import harvest_record_secrets, is_sensitive_name, mask_text, mask_url
+from base_harness.redaction import (
+    harvest_record_secrets,
+    is_sensitive_name,
+    mask_record,
+    mask_text,
+    mask_url,
+)
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
 from .browser_runtime import (
     _PROBE_ID,
@@ -26,7 +33,7 @@ from .browser_runtime import (
     playwright_browser_observer,
 )
 from .http_chain import _origin, _sent_at
-from .verdict import XssObservationStore
+from .verdict import XssObservationStore, bind_xss_scan_finding
 
 
 def _redacted(url: str) -> str:
@@ -359,6 +366,12 @@ def xss_browser_probe_tool(
                     "baseline_transaction_id": arguments["baseline_call_id"],
                     "source_transaction_id": arguments["probe_call_id"],
                     "display_url": _redacted(probe_url),
+                    "http_record_sha256": [
+                        hashlib.sha256(
+                            json.dumps(mask_record(record), sort_keys=True).encode("utf-8")
+                        ).hexdigest()
+                        for record in records
+                    ],
                     "observed_at": observed_at.isoformat(),
                     "observed_value_sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
                     "baseline_url_sha256": hashlib.sha256(baseline_url.encode("utf-8")).hexdigest(),
@@ -401,4 +414,164 @@ def xss_browser_probe_tool(
         },
         handler=handler,
         timeout_s=45,
+    )
+
+
+def _time(value: Any) -> datetime | None:
+    try:
+        result = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result.tzinfo is not None else None
+
+
+def xss_verify_reflected_tool(
+    store: TransactionStore, observations: XssObservationStore
+) -> ToolSpec:
+    """Record a verdict for one linked reflected GET/browser path."""
+
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        records = _records(store, context, arguments)
+        if records is None:
+            return ToolOutput("Use distinct successful HTTP calls from this run", is_error=True)
+        baseline, probe = records
+        baseline_id, probe_id = arguments["baseline_call_id"], arguments["probe_call_id"]
+        marker = arguments["probe_id"]
+        try:
+            value, missing = _linked(baseline, probe, "reflected", marker, arguments["parameter"])
+        except (ValueError, TypeError, AttributeError):
+            return ToolOutput("Invalid or sensitive HTTP evidence", is_error=True)
+        if any(
+            secret in unquote_plus(record["request"]["url"])
+            for secret in harvest_record_secrets(records, min_length=1)
+            for record in records
+        ):
+            return ToolOutput("Sensitive value in evidence URL", is_error=True)
+        observation_id = arguments.get("observation_call_id")
+        observation = None
+        if observation_id is not None:
+            if (
+                observation_id not in context.evidence_ids
+                or observation_id
+                in {
+                    baseline_id,
+                    probe_id,
+                }
+                or store.get(context.run_id, observation_id) is not None
+            ):
+                return ToolOutput("Use a distinct successful browser call", is_error=True)
+            observation = observations.get(context.run_id, observation_id)
+            if observation is None:
+                return ToolOutput("Browser observation missing from this run", is_error=True)
+        if observation is None:
+            missing.append("같은 기준·프로브 경로의 브라우저 실행 관찰")
+        else:
+            observed_at = _time(observation.get("observed_at"))
+            sent_at = _sent_at(probe)
+            linked = (
+                value is not None
+                and observation.get("source_kind") == "browser_runtime"
+                and observation.get("observation_kind") == "reflected"
+                and observation.get("source_transaction_id") == probe_id
+                and observation.get("baseline_transaction_id") == baseline_id
+                and observation.get("baseline_url") == baseline["request"]["url"]
+                and observation.get("display_url") == probe["request"]["url"]
+                and observation.get("observed_value") == value
+                and observation.get("probe_id") == marker
+                and observation.get("baseline_probe_executed") is False
+                and observation.get("baseline_dom_element_created") is False
+                and observation.get("baseline_literal_value_visible") is False
+                and observation.get("baseline_reproduced_after_reload") is True
+                and observation.get("baseline_observation_complete") is True
+                and type(observation.get("baseline_observation_window_ms")) is int
+                and 1000 <= observation["baseline_observation_window_ms"] <= 10000
+                and observation.get("observation_complete") is True
+                and observation.get("response_modified") is False
+                and observation.get("devtools_injected") is False
+                and observation.get("blocked_requests") == 0
+                and type(observation.get("observation_window_ms")) is int
+                and 1000 <= observation["observation_window_ms"] <= 10000
+                and observed_at is not None
+                and sent_at is not None
+                and observed_at > sent_at
+            )
+            if not linked:
+                missing.append("HTTP 입력·응답과 무변조 브라우저 관찰의 출처·시각 연결")
+        evidence = (
+            EvidenceRef(baseline_id, "기준 GET 및 HTML 응답"),
+            EvidenceRef(probe_id, "프로브 GET 및 HTML 응답"),
+            *((EvidenceRef(observation_id, "브라우저 기준·프로브 관찰"),) if observation else ()),
+        )
+        if missing:
+            verdict, code = Verdict.REVIEW, "XSS_EVIDENCE_INCOMPLETE"
+            rationale = "입력, HTML 응답, 브라우저 관찰의 연결이 불충분합니다."
+        elif observation and (
+            observation.get("render_mode") == "html"
+            and observation.get("dom_element_created") is True
+            and observation.get("probe_executed") is True
+            and observation.get("reproduced_after_reload") is True
+            and observation.get("probe_before_render") is None
+            and observation.get("probe_after_render") not in (None, False, 0, "")
+            and observation.get("probe_after_reload") == observation.get("probe_after_render")
+        ):
+            verdict, code = Verdict.FAIL, "XSS_BROWSER_EXECUTION"
+            rationale = (
+                "기준 화면에서는 실행되지 않았고 프로브 화면의 실행이 재방문 후 재현됐습니다."
+            )
+        elif observation and (
+            observation.get("literal_value_visible") is True
+            and observation.get("dom_element_created") is False
+            and observation.get("probe_executed") is False
+            and observation.get("reproduced_after_reload") is True
+            and observation.get("probe_before_render") is None
+            and observation.get("probe_after_render") is None
+            and observation.get("probe_after_reload") is None
+            and observation.get("render_mode") == "text"
+        ):
+            verdict, code = Verdict.PASS, "XSS_BROWSER_SAFE_RENDER"
+            rationale = "프로브 값이 문자 그대로 표시됐고 관찰과 재방문 동안 실행이 없었습니다."
+        else:
+            verdict, code = Verdict.REVIEW, "XSS_BROWSER_CONFLICT"
+            rationale = "브라우저 표시 또는 실행 관찰이 불완전하거나 충돌합니다."
+            missing.append("표시 방식과 실행 여부의 일관된 재현")
+        finding = Finding(
+            check="xss",
+            verdict=verdict,
+            title="반사형 XSS 점검",
+            target=_redacted(probe["request"]["url"]),
+            rationale=rationale,
+            evidence=evidence,
+            reason_code=code,
+            missing_evidence=tuple(missing),
+            limitations=("한 GET 입력과 한 브라우저 표시 경로에 한정한다.",),
+            remediation=(
+                "사용자 입력을 HTML로 해석하지 말고 텍스트로 삽입한다. "
+                "HTML이 필요하면 문맥별 인코딩과 허용 목록을 적용한다."
+            ),
+            next_checks=("수정 후 동일 기준·프로브 요청과 브라우저 관찰로 재검증",),
+        )
+        finding = bind_xss_scan_finding(
+            finding,
+            context,
+            variant="reflected",
+            observed_targets=[_redacted(probe["request"]["url"])],
+        )
+        return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+
+    return ToolSpec(
+        name="xss_verify_reflected",
+        description=load_prompt("tools/xss_verify_reflected/description.md"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "baseline_call_id": {"type": "string", "minLength": 1},
+                "probe_call_id": {"type": "string", "minLength": 1},
+                "probe_id": {"type": "string", "minLength": 8, "maxLength": 80},
+                "parameter": {"type": "string", "minLength": 1},
+                "observation_call_id": {"type": "string", "minLength": 1},
+            },
+            "required": ["baseline_call_id", "probe_call_id", "probe_id", "parameter"],
+            "additionalProperties": False,
+        },
+        handler=handler,
     )
