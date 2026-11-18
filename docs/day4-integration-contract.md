@@ -11,6 +11,7 @@
 | 공통 도구 계약 | `ToolSpec`, `ToolContext`, `ToolOutput`, `ToolResult` | JSON Schema 인자, 정책 메타데이터, 실행 문맥과 결과 |
 | 공통 HTTP 수집 | `http_request`, `http_send` | 정책을 거친 요청과 원본 트랜잭션 저장 |
 | 공통 증거 조회 | `http_extract`, `http_compare` | 저장된 응답을 재요청 없이 추출·비교 |
+| 공통 엔드포인트 후보 추출 | `discover_endpoints` | 저장된 HTML·JSON·OpenAPI 응답에서 같은 출처의 경로 후보 추출 |
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
 | 저장된 입력 후보 분석 | `xss_discover_inputs` | 성공한 HTTP 기록의 요청·HTML에서 입력 이름을 수동 요청 없이 수집하고 REVIEW로 표시 |
 | 저장된 JavaScript 입력 후보 분석 | `xss_js_discover_inputs` | 수집된 스크립트에서 같은 출처의 쿼리 이름과 스크립트 참조를 정적으로 수집하고 REVIEW로 표시 |
@@ -30,6 +31,13 @@ SSRF 이름은 `Finding` 주석의 예시 외에 실행 코드가 없고, 보안
 HTML의 스크립트 참조와 쿼리까지 일치할 때 연결한다. 출력 URL에서는 쿼리와
 프래그먼트를 제거한다. 문서 기준 URL을 바꾸는 `<base href>`가 있거나 HTML이 분석
 한도를 넘으면 해당 문서의 분석 상태를 `partial`로 표시하고 스크립트 추출을 생략한다.
+
+
+`discover_endpoints`의 `origin`은 HTTP(S) 스킴, 호스트, 선택적 포트로 지정한다.
+HTML 상대 링크는 저장된 요청 URL 기준으로 해석한다. JSON의 `href`·`url`은 메서드가
+`UNKNOWN`인 참조이고 OpenAPI의 메서드는 명세의 선언이다. 반환 경로에서는 쿼리와
+프래그먼트를 제거한다. `partial`은 분석에서 제외한 응답이 있음을, `truncated`는
+결과 한도 때문에 고유 후보를 생략했음을 나타낸다.
 
 ## 오프라인 XSS fixture 사용법
 

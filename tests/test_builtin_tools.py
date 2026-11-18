@@ -24,6 +24,7 @@ def test_default_tools_register() -> None:
         "http_extract",
         "http_compare",
         "read_file",
+        "discover_endpoints",
         "xss_reflection_context",
         "xss_discover_inputs",
         "xss_js_discover_inputs",

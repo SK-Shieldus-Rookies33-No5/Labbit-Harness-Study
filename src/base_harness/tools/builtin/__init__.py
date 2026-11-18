@@ -8,6 +8,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
 from .sqli.blind_sqli import blind_sqli_tools
+from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
@@ -20,6 +21,7 @@ from .xss.xss_context import xss_reflection_context_tool
 __all__ = [
     "blind_sqli_tools",
     "default_tools",
+    "discover_endpoints_tool",
     "http_tools",
     "read_file_tool",
     "report_finding_tool",
@@ -41,6 +43,7 @@ def default_tools(
     return [
         *http_tools(store, limits, transport=transport, proxy=proxy),
         read_file_tool(),
+        discover_endpoints_tool(store),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
