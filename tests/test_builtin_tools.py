@@ -26,6 +26,7 @@ def test_default_tools_register() -> None:
         "read_file",
         "discover_endpoints",
         "bola_find_candidates",
+        "bola_scan_plan",
         "xss_reflection_context",
         "xss_discover_inputs",
         "xss_js_discover_inputs",

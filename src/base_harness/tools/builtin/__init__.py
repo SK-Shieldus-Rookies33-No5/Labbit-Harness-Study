@@ -8,6 +8,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
 from .sqli.blind_sqli import blind_sqli_tools
+from .bola.scan_plan import bola_scan_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
@@ -22,6 +23,7 @@ from .xss.xss_context import xss_reflection_context_tool
 __all__ = [
     "blind_sqli_tools",
     "bola_find_candidates_tool",
+    "bola_scan_plan_tool",
     "default_tools",
     "discover_endpoints_tool",
     "http_tools",
@@ -47,6 +49,7 @@ def default_tools(
         read_file_tool(),
         discover_endpoints_tool(store),
         bola_find_candidates_tool(store),
+        bola_scan_plan_tool(),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),

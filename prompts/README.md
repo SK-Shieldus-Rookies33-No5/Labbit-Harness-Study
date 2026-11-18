@@ -24,6 +24,7 @@
 | `tools/file_download_verify/description.md` | 명시 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
 | `tools/bola_find_candidates/description.md` | bola_find_candidates 도구 설명 | 없음 |
+| `tools/bola_scan_plan/description.md` | bola_scan_plan 도구 설명 | 없음 |
 | `tools/xss_browser_fixture/description.md` | 명시 등록하는 오프라인 합성 관찰 조회 도구 `xss_browser_fixture`의 설명 | 없음 |
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |

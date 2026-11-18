@@ -48,6 +48,10 @@ CONTENT_DISPOSITION_FILENAME = re.compile(
 
 def bola_find_candidates_tool(store: TransactionStore) -> ToolSpec:
     def find_candidates(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if not set(args) <= {"transaction_ids", "max_results"} or "transaction_ids" not in args:
+            return ToolOutput(
+                "Expected transaction IDs and an optional result limit", is_error=True
+            )
         records, error = _records(store, context, args["transaction_ids"])
         if error:
             return ToolOutput(error, is_error=True)

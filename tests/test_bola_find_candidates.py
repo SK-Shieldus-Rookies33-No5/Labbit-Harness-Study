@@ -267,3 +267,14 @@ def test_private_header_and_personal_values_do_not_reappear_as_object_ids():
     )
     result = analyze(r)
     assert [(c["location"], c["value"]) for c in result["candidates"]] == [("path", "17")]
+
+
+def test_candidate_lookup_cannot_declare_inventory_ownership():
+    store = TransactionStore()
+    store.add("run", record("tx", "https://example.test/items/123"))
+    tool = bola_find_candidates_tool(store)
+    result = tool.handler({"transaction_ids": ["tx"], "auth_context_id": "owner"}, context("tx"))
+    assert result.is_error and not result.findings
+    output = tool.handler({"transaction_ids": ["tx"]}, context("tx"))
+    assert not output.is_error and not output.findings
+    assert "owned_object_ids" not in json.loads(output.content)
