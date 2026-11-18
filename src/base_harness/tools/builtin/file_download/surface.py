@@ -36,8 +36,8 @@ def _private_field(name: str) -> bool:
     )
 
 
-def inspect_download_url(url: str) -> tuple[MutationPoint, ...]:
-    """Return *possible* file selectors; no request or vulnerability test occurs."""
+def validate_download_url(url: str) -> None:
+    """Validate a public download URL before it enters a model-visible contract."""
     error = "A credential-free, unambiguous observed HTTP(S) URL is required"
     if (
         not isinstance(url, str)
@@ -73,6 +73,15 @@ def inspect_download_url(url: str) -> tuple[MutationPoint, ...]:
         )
     ):
         raise ValueError(error)
+
+
+def inspect_download_url(url: str) -> tuple[MutationPoint, ...]:
+    """Return possible file selectors from an observed download URL."""
+    validate_download_url(url)
+    parsed = urlsplit(url)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    segments = parsed.path.split("/")
+    decoded = [unquote(segment) for segment in segments]
     result: list[MutationPoint] = []
     counts = Counter(name for name, _ in pairs)
     for name, value in pairs:

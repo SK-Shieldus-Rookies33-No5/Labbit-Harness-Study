@@ -20,6 +20,7 @@
 | `tools/xss_discover_inputs/description.md` | xss_discover_inputs 도구 설명 | 없음 |
 | `tools/xss_js_discover_inputs/description.md` | xss_js_discover_inputs 도구 설명 | 없음 |
 | `tools/file_download_inspect_request/description.md` | 명시 등록하는 파일 다운로드 요청 분석 도구 설명 | 없음 |
+| `tools/file_download_plan/description.md` | 명시 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
 | `tools/bola_find_candidates/description.md` | bola_find_candidates 도구 설명 | 없음 |
 | `tools/xss_browser_fixture/description.md` | 명시 등록하는 오프라인 합성 관찰 조회 도구 `xss_browser_fixture`의 설명 | 없음 |
