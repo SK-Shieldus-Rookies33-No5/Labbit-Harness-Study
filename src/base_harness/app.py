@@ -735,12 +735,13 @@ class Harness:
                 run_dir=run_dir,
                 scope=spec.scope,
             )
-            return ExplorationEngine(
-                planner,
-                worker,
+            return _ResourceScopedEngine(
+                planner=planner,
+                worker=worker,
                 planner_executor=run_executor,
                 revalidator=revalidator,
                 exporter=exporter,
+                on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
             )
 
         run_store = TransactionStore()
@@ -807,6 +808,7 @@ class Harness:
                     closed_flag = True
                 active_proxy_url = None
                 run_store.set_durable_sink(None)
+                run_store.cookie_sessions.discard(run_dir.name)
                 try:
                     if proxy_server is not None:
                         proxy_server.close()

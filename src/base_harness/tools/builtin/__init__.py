@@ -4,6 +4,7 @@
 import httpx
 
 from base_harness.config import ToolLimits
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
@@ -42,12 +43,13 @@ def default_tools(
     store: TransactionStore,
     limits: ToolLimits,
     *,
+    auth_store: AuthContextStore | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     return [
-        *http_tools(store, limits, transport=transport, proxy=proxy),
+        *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
         read_file_tool(),
         discover_endpoints_tool(store),
         bola_find_candidates_tool(store),
