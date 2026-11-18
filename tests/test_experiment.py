@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-import base_harness.experiment as exp
+import base_harness.run_plan as exp
 from base_harness.errors import ConfigError
-from base_harness.experiment import ExperimentError, load_experiment, run_experiment
+from base_harness.run_plan import ExperimentError, load_experiment, run_experiment
 from base_harness.types import FinishReason, Message, ModelResponse, ObjectiveOutcome
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -288,7 +288,7 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
         [
             sys.executable,
             "-m",
-            "base_harness.experiment",
+            "base_harness.run_plan",
             "check",
             str(ROOT / "experiments/local-baseline.json"),
         ],
@@ -303,7 +303,7 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
     assert data["provider_selection"]["source"] == "config"
     assert data["target"]["base_url"] == "http://127.0.0.1:8080/"
     bad = subprocess.run(
-        [sys.executable, "-m", "base_harness.experiment", "check", str(tmp_path / "missing.json")],
+        [sys.executable, "-m", "base_harness.run_plan", "check", str(tmp_path / "missing.json")],
         capture_output=True,
         text=True,
         cwd=tmp_path,

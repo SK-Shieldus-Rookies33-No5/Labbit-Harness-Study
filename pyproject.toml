@@ -16,8 +16,8 @@ dependencies = [
 ]
 
 [project.scripts]
-base-harness = "base_harness.cli:main"
-base-harness-experiment = "base_harness.experiment:main"
+run-worker = "base_harness.run_worker:main"
+run-plan = "base_harness.run_plan:main"
 
 [project.optional-dependencies]
 browser = [

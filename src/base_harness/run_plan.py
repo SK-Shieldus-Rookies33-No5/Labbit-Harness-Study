@@ -4,8 +4,8 @@
     result = run_experiment(cfg)                                  # provider JSON 모델로 실행
 
 CLI:
-    python -m base_harness.experiment check experiments/local-baseline.json
-    python -m base_harness.experiment run   experiments/local-baseline.json [--provider-file P]
+    run-plan check experiments/local-baseline.json
+    run-plan run   experiments/local-baseline.json [--provider-file P]
 
 원칙
   * 입력 전용: 설정 JSON은 실험을 *서술*만 한다. 산출물은 `output.dir`(기본 runs/…) 아래에 쓴다.
@@ -274,8 +274,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     budget: dict[str, Any] = {
         k: r.integer(v, f"$.budgets.{k}", *_BUDGET_RANGES[k])
         for k, v in b.items()
-        if k in _BUDGET_RANGES
-        and not (k == "max_rounds" and type(v) is int and v == 0)
+        if k in _BUDGET_RANGES and not (k == "max_rounds" and type(v) is int and v == 0)
     }
     if "max_rounds" in b and type(b["max_rounds"]) is int and b["max_rounds"] == 0:
         budget["max_rounds"] = 0
@@ -508,7 +507,7 @@ def run_experiment(
 # --------------------------------------------------------------------------- CLI
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="base-harness-experiment", description="experiment-1 JSON 설정 검증/실행"
+        prog="run-plan", description="experiment-1 JSON 설정 검증/실행"
     )
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_ in (

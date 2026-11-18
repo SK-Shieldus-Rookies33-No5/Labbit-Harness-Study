@@ -9,11 +9,11 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from base_harness.app import Harness
-from base_harness.cli import main
 from base_harness.config import HarnessConfig, ToolLimits
 from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
 from base_harness.report.scan import evidence_links, write_scan_report
+from base_harness.run_worker import main
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
@@ -216,7 +216,7 @@ def test_plan_schema_and_cli_validation(tmp_path):
 
 def test_cli_runs_plan_and_prints_report_paths(tmp_path, monkeypatch, capsys):
     h = harness(tmp_path, script())
-    monkeypatch.setattr("base_harness.cli.Harness", lambda config: h)
+    monkeypatch.setattr("base_harness.run_worker.Harness", lambda config: h)
     provider = tmp_path / "provider.json"
     provider.write_text(
         json.dumps(

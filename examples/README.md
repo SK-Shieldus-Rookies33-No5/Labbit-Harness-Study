@@ -47,7 +47,7 @@ uv run python examples/01_http_tools/http_tools.py --target http://127.0.0.1:800
 
 산출물: `transactions.jsonl`(자격 증명이 마스킹된 사본), `summary.json`.
 한계: 리다이렉트를 따라가지 않습니다(허용 호스트 우회 방지). 상태 변경 요청은 `Approval` 기록이 있어야 하며
-이 스크립트는 승인을 만들지 않으므로 POST는 항상 차단됩니다(승인 기록 형식은 `approvals.example.json` 참고).
+이 스크립트는 승인을 만들지 않으므로 POST는 항상 차단됩니다(승인 기록 형식은 [승인 예시](../approvals/approvals.example.json) 참고).
 
 ## 2단계 — 프록시 캡처와 증거
 
@@ -108,8 +108,8 @@ uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:80
 같은 일을 JSON 설정으로 서술해 돌리려면 먼저 검증 후 실행합니다(`experiments/README.md`).
 
 ```bash
-uv run python -m base_harness.experiment check experiments/local-baseline.json   # 검증만, 부작용 없음
-uv run python -m base_harness.experiment run   experiments/local-baseline.json --provider-file providers/<name>.json
+uv run run-plan check experiments/local-baseline.json   # 검증만, 부작용 없음
+uv run run-plan run   experiments/local-baseline.json --provider-file providers/<name>.json
 ```
 
 이 저장소의 테스트는 `Harness`를 대체해 설정이 올바른 provider 파일에서 만들어지는지만 확인합니다.
@@ -154,14 +154,14 @@ uv run python examples/04_reporting/reporter_workflow.py --run-dir runs/examples
 
 ## CLI 입력 파일
 
-`approvals.example.json`과 `scan-plan.json`은 예제 스크립트가 아니라 `base-harness` CLI의 입력입니다.
+[승인 예시](../approvals/approvals.example.json)와 [점검 계획](scan-plan.json)은 `run-worker` CLI의 입력입니다.
 
 ```bash
-uv run base-harness --plan examples/scan-plan.json --provider-file providers/<name>.json
+uv run run-worker --plan examples/scan-plan.json --provider-file providers/<name>.json
 ```
 
 * `scan-plan.json`: 점검 요청 목록(`requests`: `id`, `check`, `target`, `task`). 대상 URL은 직접 맞게 수정하세요.
-* `approvals.example.json`: `http_send` 같은 상태 변경 호출을 허용하는 승인 기록 형식 예시
+* `approvals/approvals.example.json`: `http_send` 같은 상태 변경 호출을 허용하는 승인 기록 형식 예시
   (`approval_ref`, `tool`, `method`, `url`, `max_calls`, `expires_at`).
 
 ## 문제 해결

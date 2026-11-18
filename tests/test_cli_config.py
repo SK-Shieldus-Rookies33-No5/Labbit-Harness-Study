@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from base_harness.cli import main
 from base_harness.config import LEGACY_MODEL_ENV
+from base_harness.run_worker import main
 
 PROVIDER = {
     "schema_version": "provider-1",

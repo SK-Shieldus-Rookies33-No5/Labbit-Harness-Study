@@ -5,7 +5,7 @@
 
 - 시간 예산: `types.py` `RunConstraints`, `deadline.py`, `engine/runtime.py` 모듈 독스트링
 - 루프·도구·모델: `config.py`, `loop/agent_loop.py`, `tools/executor.py`, `model/openai_compat.py`
-- 실험 JSON: `experiment.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
+- 실험 JSON: `run_plan.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
 
 ## 1. 한도의 출처와 우선순위
 
@@ -22,7 +22,7 @@
 
 **우선순위**
 
-- 실험 러너(`base_harness.experiment`)는 JSON을 완전한 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 `target.allowed_hosts`만 넘기고 경로 허용과 승인은 비운 상태다. 모델은 provider 파일에서만 온다.
+- 실행 명세 러너(`run-plan`)는 JSON을 완전한 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 `target.allowed_hosts`만 넘기고 경로 허용과 승인은 비운 상태다. 모델은 provider 파일에서만 온다.
 - HTTP 요청은 `constraints`에 없는 키를 `400 invalid_constraints`로 거부한다. 생략한 키는 `RunConstraints` 기본값이다.
 - 라이브러리는 명시한 인자가 기본값보다 우선한다. `HarnessConfig.from_env()`는 `LoopLimits`와 `ToolLimits`만 `HARNESS_*`에서 읽는다. `RunConstraints`에는 환경 변수가 없다.
 - provider 파일 선택: `--provider-file` > JSON의 `provider_file` > 환경 `LLM_PROVIDER_FILE`. 셋 다 없으면 `no model provider file selected` 오류이며 대체 값은 없다.
@@ -82,7 +82,7 @@
 
 참고: `ModelConfig()`를 직접 만들면 `reasoning_effort`의 기본값은 `"none"`이지만, provider JSON에서 읽으면 `reasoning`을 생략할 때 빈 값이 된다.
 
-**실험 JSON `timeouts`** (`experiment.py`)
+**실험 JSON `timeouts`** (`run_plan.py`)
 
 | 키 | 기본값 | 대응 필드 | 비고 |
 |---|---|---|---|
@@ -164,7 +164,7 @@
 
 **이벤트**: `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`), `cancel_requested`, `engine_run_finished`.
 
-**CLI 종료 코드** (`python -m base_harness.experiment run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
+**CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 
 ## 7. 취소와 버려진 작업
 
@@ -191,5 +191,5 @@
 저장소 루트에서 다음 명령을 실행하면 모델 호출 없이 기본값까지 반영한 유효 설정을 확인할 수 있다.
 
 ```sh
-uv run python -m base_harness.experiment check experiments/local-baseline.json
+uv run run-plan check experiments/local-baseline.json
 ```

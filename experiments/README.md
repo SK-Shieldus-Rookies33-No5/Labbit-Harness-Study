@@ -1,7 +1,7 @@
 # experiments/ — 실험 설정(입력 전용)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
-예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.experiment`)를 쓴다. 로더/스키마는 하나뿐이다.
+예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
 
 | 위치 | 역할 |
 |---|---|
@@ -67,12 +67,12 @@
 
 ```sh
 # 검증 + 유효 설정 출력 (모델·네트워크·서버 없음, 키를 읽지 않음)
-uv run python -m base_harness.experiment check experiments/local-baseline.json
+uv run run-plan check experiments/local-baseline.json
 # 실행 (실제 모델 호출 — 키는 provider JSON의 api_key_env; 대상은 직접 띄워 둔다)
-uv run python -m base_harness.experiment run experiments/local-baseline.json \
+uv run run-plan run experiments/local-baseline.json \
     [--provider-file providers/<name>.json] [--out-dir DIR]
 ```
-콘솔 스크립트: `base-harness-experiment`. 종료 코드: 목표 달성 0 · 실패 1 · 미완료 2 · 취소 130,
+콘솔 스크립트: `run-plan`. 종료 코드: 목표 달성 0 · 실패 1 · 미완료 2 · 취소 130,
 설정 오류 64(메시지만 출력, 트레이스백 없음), 인자 사용법 오류 2(argparse).
 
 Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, provider_file=None)`.

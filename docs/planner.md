@@ -64,7 +64,7 @@ uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:80
 ```
 
 The same run can be described declaratively with `experiments/*.json`
-(`uv run python -m base_harness.experiment check|run`, see [experiments/README.md](../experiments/README.md)).
+(`uv run run-plan check|run`, see [experiments/README.md](../experiments/README.md)).
 Live model/provider paths were not verified in the 2026-11-17 maintenance. The example uses registered default tools. Host/path scope and mutation approval
 remain the normal policy configuration; a plan cannot grant permissions.
 
