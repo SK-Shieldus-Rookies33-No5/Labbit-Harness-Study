@@ -48,6 +48,8 @@ registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}
 `REVIEW`다. `observation_call_id`는 조회 로그를 찾는 용도다. 하네스는 이 ID를
 판정 근거 목록에서 제외한다. 알 수 없는 ID로 호출하면 조회 오류를 반환한다.
 
+`file_download_inspect_request`는 프로그램이 관찰 URL 목록을 전달해 명시 등록하는 읽기 전용 분석 도구다. 호출 인자 `observation_id`는 등록 순서대로 `download-1`부터 배정된다. 예를 들어 `{"observation_id":"download-1"}`은 첫 URL의 후보 위치를 조회한다. 모델에는 쿼리 이름과 경로 세그먼트 인덱스만 전달한다. 인덱스는 원시 경로를 슬래시로 나눈 배열 기준이며 선행 빈 세그먼트가 0번이다. 사용자 정보나 민감 필드가 있는 URL은 등록 오류로 처리한다.
+
 ## 통합 작업에서 제외한 도구
 
 `origin/feature/XSS`의 `xss_http_evidence`는 통합 대상에서 제외했다. 저장된 응답의 조회와 비교는 공용 도구 `http_extract`와 `http_compare`가 담당한다. 이 도구가 추가로 검증하는 것은 특정 `/nickname` 경로와 계정 JSON 구조에서 변경한 닉네임이 같은 계정의 후속 조회에 나타나는지다. 값의 저장과 재조회를 확인해도 브라우저 실행 여부는 알 수 없어 XSS 판정은 `REVIEW`로 남는다.
