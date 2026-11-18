@@ -12,6 +12,7 @@
 | 공통 HTTP 수집 | `http_request`, `http_send` | 정책을 거친 요청과 원본 트랜잭션 저장 |
 | 공통 증거 조회 | `http_extract`, `http_compare` | 저장된 응답을 재요청 없이 추출·비교 |
 | 공통 엔드포인트 후보 추출 | `discover_endpoints` | 저장된 HTML·JSON·OpenAPI 응답에서 같은 출처의 경로 후보 추출 |
+| 객체 식별자 후보 추출 | `bola_find_candidates` | 같은 실행에서 성공한 HTTP 기록의 후보를 반환한다. 응답에서만 발견한 값은 관찰 단서다. 불완전하거나 파싱할 수 없는 기록은 제외하고 `partial`로 표시한다. `truncated`는 전체 결과 상한을 넘어 고유 후보가 생략된 경우다. |
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
 | 저장된 입력 후보 분석 | `xss_discover_inputs` | 성공한 HTTP 기록의 요청·HTML에서 입력 이름을 수동 요청 없이 수집하고 REVIEW로 표시 |
 | 저장된 JavaScript 입력 후보 분석 | `xss_js_discover_inputs` | 수집된 스크립트에서 같은 출처의 쿼리 이름과 스크립트 참조를 정적으로 수집하고 REVIEW로 표시 |
