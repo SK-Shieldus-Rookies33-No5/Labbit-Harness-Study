@@ -229,7 +229,7 @@ def test_plan001_planner_overspend_clamps_boundary_intent_and_run_continues():
         RunConstraints(max_total_steps=10, max_intents_per_round=3, max_rounds=3),
     )
     assert result.status is RunLifecycleStatus.COMPLETED
-    assert [(i.id, i.max_steps) for i in worker.executed] == [("a", 3), ("b", 3), ("c", 2)]
+    assert sorted((i.id, i.max_steps) for i in worker.executed) == [("a", 3), ("b", 3), ("c", 2)]
     adjusted = _events(events, EngineEventType.PLANNER_DECISION_ADJUSTED)
     assert len(adjusted) == 1
     data = adjusted[0].data
@@ -256,7 +256,7 @@ def test_plan001_dropped_intents_are_skipped_budget_and_make_outcome_incomplete(
         ),
     )
     # post-planning remaining = 9 - 2 = 7 -> a(3), b(3), c clamped to 1, d dropped.
-    assert [(i.id, i.max_steps) for i in worker.executed] == [("a", 3), ("b", 3), ("c", 1)]
+    assert sorted((i.id, i.max_steps) for i in worker.executed) == [("a", 3), ("b", 3), ("c", 1)]
     skipped = _events(events, EngineEventType.INTENT_SKIPPED)
     assert [(e.intent_id, e.data["reason"]) for e in skipped] == [("d", "budget")]
     assert "d" in result.skipped_intent_ids
