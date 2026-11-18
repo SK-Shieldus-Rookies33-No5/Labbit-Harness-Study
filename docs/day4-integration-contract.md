@@ -58,6 +58,8 @@ registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}
 판정 근거 목록에서 제외한다. 알 수 없는 ID로 호출하면 조회 오류를 반환한다.
 
 `file_download_plan`은 운영자가 제공한 `TraversalCase`를 생성 시 검증하고, 기준·프로브·복원 GET 요청 목록을 반환하는 명시 등록 도구다. 모델에 전달할 URL·케이스 ID·파일명은 공개 가능한 테스트 값으로 구성한다. 파일명은 단일 세그먼트이고, 쿼리는 선택한 파라미터 한 개만 허용하며 경로형 URL에서는 쿼리를 생략한다. 요청 헤더는 빈 목록 또는 `Cache-Control: no-cache`만 지원한다. 각 항목에서 `role`은 계획 메타데이터이며 나머지 필드가 `http_request` 인자다. 도구는 네트워크 요청이나 판정을 수행하지 않는다.
+`file_download_verify`는 같은 실행의 저장된 HTTP 증거 ID를 수집 순서대로 받아, 운영자 케이스와 전체 관련 시도를 대조해 판정을 기록하는 명시 등록 도구다.
+
 
 `file_download_inspect_request`는 프로그램이 관찰 URL 목록을 전달해 명시 등록하는 읽기 전용 분석 도구다. 호출 인자 `observation_id`는 등록 순서대로 `download-1`부터 배정된다. 예를 들어 `{"observation_id":"download-1"}`은 첫 URL의 후보 위치를 조회한다. 모델에는 쿼리 이름과 경로 세그먼트 인덱스만 전달한다. 인덱스는 원시 경로를 슬래시로 나눈 배열 기준이며 선행 빈 세그먼트가 0번이다. 사용자 정보나 민감 필드가 있는 URL은 등록 오류로 처리한다.
 
