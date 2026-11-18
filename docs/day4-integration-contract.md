@@ -86,6 +86,8 @@ registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}
 
 `origin/feature/XSS`의 `xss_http_evidence`는 통합 대상에서 제외했다. 저장된 응답의 조회와 비교는 공용 도구 `http_extract`와 `http_compare`가 담당한다. 이 도구가 추가로 검증하는 것은 특정 `/nickname` 경로와 계정 JSON 구조에서 변경한 닉네임이 같은 계정의 후속 조회에 나타나는지다. 값의 저장과 재조회를 확인해도 브라우저 실행 여부는 알 수 없어 XSS 판정은 `REVIEW`로 남는다.
 
+`origin/feature/file-download-path-traversal`의 `xss_verify`는 저장형 XSS의 쓰기·읽기·기준 HTTP 호출과 선택적 브라우저 관찰을 판정한다. 동일한 역할을 이식한 `xss_verify_stored`가 있으므로 별도 이름으로 등록하지 않는다.
+
 `origin/BOLA/IDOR`의 `bola_verify`는 두 주체의 객체 읽기·변경 증거를 검토하는 역할이 `bola_verify_case`와 겹쳐 별도 등록하지 않는다. 원본은 소유자와 요청자의 기준 GET, 소유자 URL과 교차 요청 URL의 일치를 확인한다. 객체 ID는 기준 응답의 JSON Pointer에서 읽고 등록된 소유·위임 목록과 대조한다. 증거 선택 기준도 다르다. 원본은 같은 실행에서 두 인증 문맥과 해당 엔드포인트 계열에 속하는 **모든** 기록을 수집 순서대로 요구한다. 현재 도구는 실행 전체의 수집 순서에서 제출한 기록들이 **연속된 구간**인지 검사한다.
 
 `bola_verify_case`는 경로·쿼리·폼·JSON·헤더·GraphQL 변수에서 요청 식별자를 확인한다. 읽기에서는 선택적 제3 사용자 대조와 본문 다이제스트 비교를 지원하고, 변경에서는 JSON 상태 증거를 요구한다. 공용 HTTP가 기록한 `auth_context_id`는 클라이언트가 주입에 사용한 인증 문맥을 나타낸다. 서버가 그 요청을 어느 사용자로 인증했는지에 대한 독립적인 증거는 제공하지 않는다. 원본은 조건을 충족하면 `PASS`·`FAIL`을 반환하지만, 현재 도구는 두 판정 모두 `AUTHENTICATION_UNVERIFIED` 사유의 `REVIEW`로 변환한다. 제출 형식이나 수집 순서가 잘못된 경우에는 판정을 생성하기 전에 오류를 반환한다.
