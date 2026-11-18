@@ -21,6 +21,8 @@
 | 저장된 HTML 증거 분석 | `xss_reflection_context` | 같은 실행에서 수집한 응답의 무해한 마커 위치를 분류하고 REVIEW로 표시 |
 | 저장된 입력 후보 분석 | `xss_discover_inputs` | 성공한 HTTP 기록의 요청·HTML에서 입력 이름을 수동 요청 없이 수집하고 REVIEW로 표시 |
 | 저장된 JavaScript 입력 후보 분석 | `xss_js_discover_inputs` | 수집된 스크립트에서 같은 출처의 쿼리 이름과 스크립트 참조를 정적으로 수집하고 REVIEW로 표시 |
+| 저장형 XSS 사례 판정 | `xss_verify_stored` | 닉네임 변경 전 조회·쓰기·후속 조회와 선택적 브라우저 관찰을 연결한다. 브라우저 관찰이 없거나 합성 fixture만 있으면 REVIEW다. |
+| 저장형 XSS 런타임 관찰 | `xss_browser_observe` | 운영자가 브라우저 정책과 관찰기를 명시 등록한 경우 같은 출처·인증 문맥의 쓰기/읽기 HTTP 원본을 확인하고 읽기 전용 브라우저 관찰을 별도 저장한다. 모델은 관찰 결과를 지정하지 못한다. |
 | 오프라인 합성 테스트 | `xss_browser_fixture` | 테스트가 등록한 ID로 미리 정한 불리언을 조회하고 REVIEW로 표시 |
 | 공통 원본 저장 | `TransactionStore` | `(run_id, transaction_id)`별 요청·응답·실행 정보 보관 및 마스킹 내보내기 |
 | 공통 판정 기록 | `report_finding` | 성공한 같은 실행의 증거 ID와 선택적 원문 인용 검증 |
@@ -28,7 +30,7 @@
 | 공통 보고 | 단일 JSON/Markdown, `scan-1` JSON/Markdown | 계획 대비 coverage, 원본 증거 줄 연결, 미완료의 REVIEW 처리 |
 | 전용 취약점 구현 | `sqli_plan`, `sqli_verify` | 좁은 SQLite JSON GET query 프로필의 9건 계획과 결정적 판정 |
 
-XSS와 SSRF의 전용 planner/verifier는 현재 없다. BOLA에는 후보·사례 계획,
+XSS에는 특정 닉네임 경로의 저장형 사례 verifier가 있고 반사형·DOM 전용 verifier는 아직 없다. SSRF의 전용 planner/verifier는 현재 없다. BOLA에는 후보·사례 계획,
 재요청 계획과 명시 등록하는 사례 판정 도구가 있다. `tests/test_scan.py`의 `xss`는
 통합 보고서가 임의의 `check` 문자열을 보존하는지 시험하는 데이터일 뿐이다.
 보안 헤더는 공통 HTTP 도구와 `report_finding`을 쓰는 일반 점검이다.
@@ -101,18 +103,28 @@ ScanRequest
 ```
 
 전용 verifier가 있는 점검의 PASS/FAIL은 모델이 `report_finding`으로 우회해 정하지 못해야
-한다. 기본 도구 목록의 `report_finding`은 SQLi와 BOLA/IDOR에 이 규칙을 적용한다.
+한다. 기본 도구 목록의 `report_finding`은 SQLi, BOLA/IDOR, XSS에 이 규칙을 적용한다.
 BOLA/IDOR는 성공 증거를 인용해도 이 도구에서 `REVIEW`만 기록할 수 있으며, 제출한
 증거 ID와 인용은 기존 검증을 거친다. 분류 기준은 `check` 이름이다. BOLA·IDOR 약어,
 두 약어의 조합, 정식 영문 이름을 인식하며 제목이나 사유에서 점검 종류를 추론하지 않는다.
 직접 생성한 `report_finding_tool`에는 `require_bola_verifier=True`로 같은 제한을 적용한다.
+XSS의 확정 판정은 전용 verifier만 기록한다. 기본 도구에는 브라우저 런타임 수집기가
+없으므로 기본 구성에서는 `REVIEW`다. 운영자가 `xss_browser_observe`를 정책과 함께
+명시 등록하고, 같은 실행에서 공용 HTTP 원본과 실제 런타임 관찰을 모으면 해당 표시
+경로의 통합 스캔도 `PASS`·`FAIL`을 기록할 수 있다. 통합 보고서는 관찰 JSONL 줄과
+원본 HTTP 줄을 별도의 증거 링크로 기록하고, 수집 호출 ID·판정 이벤트·verifier 입력과 순서를 검증한다.
+`Harness`의 사용자 지정 도구 목록에 등록할 때는 HTTP 및 관찰 도구가 쓰는
+`TransactionStore`와 `XssObservationStore`를 Harness에도 동일하게 전달한다.
+운영자 관찰기는 리다이렉트와 하위 요청을 포함한 네트워크 범위를 직접 강제해야 한다.
+정책만 전달했을 때 Playwright를 자동 실행하는 경로는 제공하지 않는다.
+합성 fixture는 확정 근거나 관찰 내보내기에 포함하지 않는다.
 
 ## 취약점별 의도된 흐름과 준비 상태
 
 | 점검 | 계획과 수집의 최소 조건 | 전용 verifier가 확인해야 할 것 | 현재 상태 |
 | --- | --- | --- | --- |
 | SQLi | 한 파라미터의 baseline→mutation→restoration을 3세트, 동일 헤더로 순서대로 수집 | 9건 전체·순서·복원·캐시·잘림·인증 변화·SQLite JSON 응답 계약과 반례 | **구현됨.** GET query/SQLite 오류·입력 검증 프로필만 지원 |
-| XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | 저장 HTML 반사 분석과 오프라인 합성 fixture 구현. 실제 브라우저 수집과 전용 verifier는 미구현 |
+| XSS | 반사 위치별 baseline과 고유 payload, HTML/속성/JS/URL 문맥 및 필요 시 브라우저 실행 증거 | 단순 문자열 반사가 아니라 인코딩·파싱 문맥과 실제 실행 가능성, CSP 등 반례 | 특정 닉네임 경로의 저장형 verifier, 선택 등록하는 브라우저 런타임 수집기, HTML 반사 분석·합성 fixture 구현. 반사형·DOM 전용 verifier는 미구현 |
 | BOLA/IDOR | 최소 두 주체의 분리된 인증 문맥에서 동일 객체를 소유자/비소유자로 조회, ID와 요청 문맥 보존 | 주체·소유권·객체 동일성, 비소유자 데이터 노출, 401/403/404 및 캐시·세션 혼선 | 후보·사례·재요청 계획과 명시 등록하는 인증 목록·사례 판정 도구 구현. 전체 점검 자동화는 별도 통합 필요 |
 | SSRF | 고유 상관 토큰을 쓴 통제된 canary 또는 내부 테스트 대상과 baseline 수집 | 프런트 응답 차이가 아닌 서버 측 fetch/OAST 상관 증거, 리다이렉트·DNS·캐시 반례 | **미구현.** callback/OAST 수집기와 전용 verifier/fixture 없음 |
 
@@ -149,7 +161,7 @@ BOLA/IDOR는 성공 증거를 인용해도 이 도구에서 `REVIEW`만 기록�
 | HTTP 원본은 리다이렉트 미추적, 크기 제한, 실패 기록, 마스킹을 유지한다 | `test_http_tools.py`의 request/redirect/cap/error/export 테스트 | 트랜잭션 JSON Schema가 없고 본문 비밀은 마스킹하지 않음 |
 | 같은 실행의 transaction_id는 원본을 덮어쓰지 않는다 | `test_duplicate_transaction_id_is_rejected_before_second_request` | 비 HTTP 도구의 중복 call_id는 전역에서 선제 차단하지 않음 |
 | 실행 간 저장소와 증거 ID가 격리된다 | `test_store_is_scoped_by_run_and_exports_masked_jsonl`, `test_runs_do_not_share_state`, `test_cannot_reuse_another_run_or_invent_evidence` | 없음(현재 인메모리 단일 프로세스 범위) |
-| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 기본 보고 도구가 SQLi·BOLA/IDOR 이름에 적용 |
+| PASS/FAIL은 성공 증거가 필요하고 인용은 원문과 일치한다 | `test_builtin_tools.py`의 evidence/quote 테스트, `test_finding_calls_are_not_evidence` | 기본 보고 도구가 SQLi·BOLA/IDOR·XSS 이름에 적용 |
 | SQLi 전용 판정은 완결성·복원·반례를 코드로 강제한다 | `test_sqli.py` 전체 | 현재 좁은 SQLite 프로필 외 SQLi 기법 및 XSS/BOLA/SSRF 없음 |
 | 단일 보고서가 `report-v2` 구조와 판정 수를 보존한다 | `test_report.py`, `test_scan.py`의 `report-v2` schema 검증 | dataclass와 JSON Schema는 수동으로 함께 변경해야 함 |
 | 통합 보고서는 누락·오류·계획 불일치·증거 연결 실패를 PASS로 만들지 않는다 | `test_scan.py`의 model failure, wrong target, missing evidence, unplanned FAIL, derived evidence 테스트 | check/target은 의도적으로 문자열 완전 일치만 사용함 |

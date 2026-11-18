@@ -47,6 +47,8 @@ class _RunState:
 
     run_id: str
     messages: list[Message]
+    scan_check: str = ""
+    scan_target: str = ""
     steps: int = 0
     tool_calls: int = 0
     findings: list[Finding] = field(default_factory=list)
@@ -87,11 +89,20 @@ class AgentLoop:
         self._output_guard = output_guard
         self._clock = clock
 
-    def run(self, task: str, *, run_id: str | None = None) -> RunResult:
+    def run(
+        self,
+        task: str,
+        *,
+        run_id: str | None = None,
+        scan_check: str = "",
+        scan_target: str = "",
+    ) -> RunResult:
         """모델·도구 실패를 결과에 담고 실행 종료 이벤트를 남긴다."""
         started_at = self._timestamp()
         state = _RunState(
             run_id=run_id if run_id is not None else uuid4().hex,
+            scan_check=scan_check,
+            scan_target=scan_target,
             messages=[
                 Message(role="system", content=self._system_prompt),
                 Message(role="user", content=task),
@@ -260,7 +271,13 @@ class AgentLoop:
             name=call.name,
             arguments=call.arguments,
         )
-        context = ToolContext(state.run_id, call.id, evidence_ids=frozenset(state.evidence_ids))
+        context = ToolContext(
+            state.run_id,
+            call.id,
+            evidence_ids=frozenset(state.evidence_ids),
+            scan_check=state.scan_check,
+            scan_target=state.scan_target,
+        )
         try:
             result = self._executor.execute(call, context)
         except Exception as exc:

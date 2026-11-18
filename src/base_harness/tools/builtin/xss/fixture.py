@@ -2,17 +2,24 @@
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any
 
 from base_harness.prompts import load_prompt
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .verdict import XssObservationStore
 
-def xss_browser_fixture_tool(fixtures: Mapping[str, Mapping[str, Any]]) -> ToolSpec:
+
+def xss_browser_fixture_tool(
+    fixtures: Mapping[str, Mapping[str, Any]],
+    *,
+    observation_store: XssObservationStore | None = None,
+) -> ToolSpec:
     """명시적으로 등록한 fixture의 불리언 관찰만 모델에 전달한다."""
     if not isinstance(fixtures, Mapping):
         raise ValueError("fixtures must be a mapping")
-    observations: dict[str, bool] = {}
+    observations = {}
     for fixture_id, fixture in fixtures.items():
         if not isinstance(fixture_id, str) or not fixture_id:
             raise ValueError("fixture_id must be a non-empty string")
@@ -21,18 +28,27 @@ def xss_browser_fixture_tool(fixtures: Mapping[str, Mapping[str, Any]]) -> ToolS
         executed = fixture.get("probe_executed")
         if type(executed) is not bool:
             raise ValueError("probe_executed must be a boolean")
-        observations[fixture_id] = executed
+        observations[fixture_id] = deepcopy(dict(fixture))
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         fixture_id = arguments["fixture_id"]
         if fixture_id not in observations:
             return ToolOutput("Unknown synthetic browser fixture", is_error=True)
+        if observation_store is not None:
+            try:
+                observation_store.add(
+                    context.run_id,
+                    context.call_id,
+                    {**observations[fixture_id], "source_kind": "synthetic_browser_fixture"},
+                )
+            except ValueError:
+                return ToolOutput("Duplicate synthetic browser observation", is_error=True)
         return ToolOutput(
             json.dumps(
                 {
                     "source_kind": "synthetic_browser_fixture",
                     "observation_call_id": context.call_id,
-                    "probe_executed": observations[fixture_id],
+                    "probe_executed": observations[fixture_id]["probe_executed"],
                     "xss_verdict": "REVIEW",
                 }
             ),

@@ -2,7 +2,7 @@
 
 import httpx
 
-from base_harness.config import ToolLimits
+from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
@@ -19,8 +19,10 @@ from .common.http import ProxySource, http_tools
 from .sqli import sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.sqlmap import sqlmap_scan_tool
+from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.discovery import xss_discover_inputs_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
+from .xss.verdict import XssObservationStore, xss_verify_stored_tool
 from .xss.xss_context import xss_reflection_context_tool
 
 __all__ = [
@@ -39,6 +41,10 @@ __all__ = [
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
     "xss_js_discover_inputs_tool",
+    "XssObservationStore",
+    "BrowserObserver",
+    "xss_browser_observe_tool",
+    "xss_verify_stored_tool",
 ]
 
 
@@ -49,8 +55,17 @@ def default_tools(
     auth_store: AuthContextStore | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
+    xss_observations: XssObservationStore | None = None,
+    xss_live_browser: bool = False,
+    xss_browser_policy: PolicyConfig | None = None,
+    xss_browser_observer: BrowserObserver | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
+    observations = xss_observations if xss_observations is not None else XssObservationStore()
+    if xss_live_browser and xss_browser_policy is None:
+        raise ValueError("xss_live_browser requires an explicit browser policy")
+    if xss_live_browser and xss_browser_observer is None:
+        raise ValueError("xss_live_browser requires a network-confined operator observer")
     return [
         *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
         read_file_tool(),
@@ -62,7 +77,26 @@ def default_tools(
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
-        report_finding_tool(store, require_sqli_verifier=True, require_bola_verifier=True),
+        xss_verify_stored_tool(store, observations),
+        *(
+            [
+                xss_browser_observe_tool(
+                    store,
+                    observations,
+                    xss_browser_observer,
+                    policy=xss_browser_policy,
+                    auth_store=auth_store,
+                )
+            ]
+            if xss_live_browser
+            else []
+        ),
+        report_finding_tool(
+            store,
+            require_sqli_verifier=True,
+            require_bola_verifier=True,
+            require_xss_verifier=True,
+        ),
         *sqli_tools(store),
         *blind_sqli_tools(store),
     ]

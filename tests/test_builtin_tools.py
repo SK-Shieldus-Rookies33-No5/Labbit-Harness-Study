@@ -30,6 +30,7 @@ def test_default_tools_register() -> None:
         "xss_reflection_context",
         "xss_discover_inputs",
         "xss_js_discover_inputs",
+        "xss_verify_stored",
         "report_finding",
         "sqli_plan",
         "sqli_verify",
@@ -239,6 +240,21 @@ def test_bola_restriction_preserves_other_reporting_contracts(check, enforce):
     assert ("this tool accepts REVIEW only" in report.description) == enforce
     output = report.handler(args, CONTEXT)
     assert not output.is_error and output.findings[0].check == check
+
+
+@pytest.mark.parametrize(
+    "check", ["xss", "stored_xss", "reflected-xss", "DOM XSS", "Cross Site Scripting", "ＸＳＳ"]
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_requires_xss_verifier(check, verdict):
+    report = next(
+        t for t in default_tools(TransactionStore(), ToolLimits()) if t.name == "report_finding"
+    )
+    output = report.handler(
+        {**finding_args(verdict), "check": check, "evidence": [{"call_id": "http1"}]},
+        CONTEXT,
+    )
+    assert output.is_error == (verdict != "REVIEW")
 
 
 def test_bola_review_rejects_quote_missing_from_stored_response() -> None:

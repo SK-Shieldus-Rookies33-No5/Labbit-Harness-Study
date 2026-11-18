@@ -32,11 +32,18 @@ def _is_bola_check(check: str) -> bool:
     }
 
 
+def _is_xss_check(check: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", check).casefold()
+    words = re.findall(r"[^\W_]+", normalized)
+    return "xss" in words or "xss" in "".join(words) or "crosssitescripting" in "".join(words)
+
+
 def report_finding_tool(
     store: TransactionStore | None = None,
     *,
     require_sqli_verifier: bool = False,
     require_bola_verifier: bool = False,
+    require_xss_verifier: bool = False,
 ) -> ToolSpec:
     """증거 참조와 판정의 일관성을 검사하는 도구를 만든다.
 
@@ -61,6 +68,15 @@ def report_finding_tool(
             and arguments["verdict"] != "REVIEW"
         ):
             return ToolOutput("BOLA/IDOR findings from this tool must use REVIEW", is_error=True)
+        if (
+            require_xss_verifier
+            and (_is_xss_check(arguments["check"]) or _is_xss_check(context.scan_check))
+            and arguments["verdict"] != "REVIEW"
+        ):
+            return ToolOutput(
+                "XSS PASS/FAIL must use a deterministic XSS verifier; this tool accepts REVIEW",
+                is_error=True,
+            )
         evidence = tuple(
             EvidenceRef(
                 call_id=item["call_id"],
@@ -113,6 +129,7 @@ def report_finding_tool(
             "recorded as a read-only "
             "reference to that earlier capture, not as a new request."
             + (" For BOLA/IDOR, this tool accepts REVIEW only." if require_bola_verifier else "")
+            + (" For XSS, this tool accepts REVIEW only." if require_xss_verifier else "")
         ),
         parameters={
             "type": "object",

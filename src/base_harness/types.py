@@ -143,6 +143,8 @@ class ToolContext:
     call_id: str
     evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 근거로 사용할 수 있는 호출 ID
     timeout_s: float = 30.0
+    scan_check: str = ""  # run_scan에서 전달한 신뢰된 점검 이름
+    scan_target: str = ""  # run_scan에서 전달한 신뢰된 점검 대상
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], "str | ToolOutput"]
