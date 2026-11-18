@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsp
 from .surface import validate_download_url
 
 _PUBLIC_FILENAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\Z")
+_PUBLIC_PROBE = re.compile(r"[A-Za-z0-9_./\\%-]{1,2048}\Z")
 
 
 def decoded_input(value: str) -> str:
@@ -97,8 +98,17 @@ class TraversalCase:
             or baseline_value in self.probe_values
         ):
             raise ValueError("Use 1..8 distinct, nonempty probe values different from baseline")
-        if not all(_PUBLIC_FILENAME.fullmatch(v) for v in (baseline_value, *self.probe_values)):
-            raise ValueError("Model-visible cases require public, single-segment file names")
+        if not _PUBLIC_FILENAME.fullmatch(baseline_value):
+            raise ValueError("The baseline requires a public, single-segment file name")
+        if any(
+            not _PUBLIC_PROBE.fullmatch(value)
+            or re.search(r"%(?![0-9A-Fa-f]{2})", value)
+            or not _PUBLIC_PROBE.fullmatch(decoded_input(value))
+            or "%" in decoded_input(value)
+            or (self.mutation_location == "path_segment" and value in {".", ".."})
+            for value in self.probe_values
+        ):
+            raise ValueError("Use bounded, public ASCII file-path probes")
         markers = (self.normal_marker, self.outside_marker)
         if any(not isinstance(m, str) or len(m) < 16 for m in markers):
             raise ValueError("Use unique controlled-file markers of at least 16 characters")
@@ -140,8 +150,8 @@ class TraversalCase:
             m in decoded_input(value) for m in (*markers, self.denial_marker) for value in inputs
         ):
             raise ValueError("Controlled-file markers must not appear in request inputs")
-        for probe in self.probe_values:
-            validate_download_url(self.probe_url(probe))
+        # Probe URLs are generated solely from this validated operator case.
+        # The observed-URL validator intentionally rejects traversal syntax.
 
     def probe_url(self, value):
         if value not in self.probe_values:

@@ -6,7 +6,6 @@ from urllib.parse import urlsplit
 from base_harness.types import EvidenceRef, Finding, Verdict
 
 from .case import TraversalCase, decoded_input, url_key
-from .surface import validate_download_url
 
 CHECK = "file-download-path-traversal"
 REMEDIATION = (
@@ -31,13 +30,9 @@ def request_matches(case, record):
     request = record["request"]
     if request["method"] != "GET" or request.get("body", {}).get("text", ""):
         return False
-    try:
-        validate_download_url(request["url"])
-    except ValueError:
+    if request["url"] not in case.allowed_urls:
         return False
     if request.get("body", {}).get("truncated") or request.get("session_id"):
-        return False
-    if url_key(request["url"]) not in {url_key(url) for url in case.allowed_urls}:
         return False
     headers = header_map(request.get("headers", []))
     reflected_inputs = [request["url"], request.get("body", {}).get("text", "")]
@@ -109,16 +104,15 @@ def evaluate(case: TraversalCase, records: list[dict], *, failed_attempts=0) -> 
             )
         )
 
-    baseline_key = url_key(case.baseline_url)
-    probes = [record for record in records if url_key(record["request"]["url"]) != baseline_key]
+    probes = [record for record in records if record["request"]["url"] != case.baseline_url]
     valid_probes = [r for r in probes if request_matches(case, r)]
     leaked = [
         r
         for r in valid_probes
         if clean_capture(r, allow_truncated=True) and case.outside_marker in body_text(r)
     ]
-    full_plan = [url_key(item["url"]) for item in case.plan()]
-    actual_plan = [url_key(r["request"]["url"]) for r in records]
+    full_plan = [item["url"] for item in case.plan()]
+    actual_plan = [r["request"]["url"] for r in records]
     limitations = [
         f"GET 단일 {case.mutation_location} 입력과 운영자가 미리 지정한 "
         "시험 값·제어 파일에 한정한다.",
@@ -149,7 +143,7 @@ def evaluate(case: TraversalCase, records: list[dict], *, failed_attempts=0) -> 
     if any(
         case.outside_marker in body_text(r)
         for r in records
-        if url_key(r["request"]["url"]) == baseline_key
+        if url_key(r["request"]["url"]) == url_key(case.baseline_url)
     ):
         return finding(
             Verdict.REVIEW,

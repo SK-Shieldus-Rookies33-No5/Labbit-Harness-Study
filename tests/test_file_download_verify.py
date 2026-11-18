@@ -64,6 +64,29 @@ def test_records_one_finding_from_every_planned_sample():
     assert tool.handler({"transaction_ids": ["http-0", "http-1", "http-2"]}, context).is_error
 
 
+@pytest.mark.parametrize("location", ["query", "path_segment"])
+def test_traversal_probe_supports_controlled_pass_and_fail(location):
+    changes = {"probe_values": ("../canary.txt",)}
+    if location == "path_segment":
+        changes.update(
+            baseline_url="https://example.test/files/normal.txt",
+            parameter="normal.txt",
+            mutation_location="path_segment",
+        )
+    case = TraversalCase(**(_case().__dict__ | changes))
+    for leaked, expected in ((False, Verdict.PASS), (True, Verdict.FAIL)):
+        store = TransactionStore()
+        for index in range(3):
+            record = _record(case, index)
+            if leaked and index == 1:
+                record["response"]["body"]["text"] = case.outside_marker
+            store.add("run", record)
+        tool = file_download_verify_tool(store, case)
+        ctx = ToolContext("run", "verify", frozenset(f"http-{i}" for i in range(3)))
+        result = tool.handler({"transaction_ids": [f"http-{i}" for i in range(3)]}, ctx)
+        assert result.findings[0].verdict is expected
+
+
 def test_rejects_omitted_counterexample():
     case = _case()
     store = TransactionStore()
@@ -177,3 +200,15 @@ def test_prior_captured_observation_is_retained_after_a_failed_attempt():
     assert finding.verdict is Verdict.FAIL
     assert finding.evidence[1].quote == r["response"]["body"]["text"]
     assert finding.evidence[1].field == "/response/body/text"
+
+
+def test_equivalent_baseline_with_outside_marker_prevents_confirmed_finding():
+    store, tool, ids, ctx = _setup()
+    case = _case()
+    baseline = store.get("run", ids[0])
+    baseline["request"]["url"] = case.baseline_url.replace("normal.txt", "%6Eormal.txt")
+    baseline["response"]["body"]["text"] = case.outside_marker
+    store.get("run", ids[1])["response"]["body"]["text"] = case.outside_marker
+    (finding,) = tool.handler({"transaction_ids": ids}, ctx).findings
+    assert finding.verdict is Verdict.REVIEW
+    assert finding.reason_code == "AMBIGUOUS_BASELINE_MARKER"

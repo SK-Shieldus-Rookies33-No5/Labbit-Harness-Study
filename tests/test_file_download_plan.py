@@ -58,8 +58,16 @@ def _case(**overrides):
         {"request_headers": (("Authorization", "private"),)},
         {"request_headers": (("X-Context", "private"),)},
         {"request_headers": (("Cache-Control", "no-cache\r\nprivate"),)},
-        {"probe_values": ("x/y",)},
-        {"probe_values": ("x%2fy",)},
+        {"probe_values": ("../private?token=x",)},
+        {"probe_values": ("../private%2",)},
+        {"probe_values": ("private%250Aname",)},
+        {"probe_values": ("private%3Fname%3Dvalue",)},
+        {
+            "mutation_location": "path_segment",
+            "baseline_url": "https://example.test/files/name",
+            "parameter": "name",
+            "probe_values": ("..",),
+        },
         {"outside_confirmed": 1},
         {"denial_marker": "marker"},
         {
@@ -100,3 +108,24 @@ def test_public_plan_fields_match_http_contract(headers):
         args = {k: v for k, v in entry.items() if k != "role"}
         validator.validate(args)
         assert args.get("headers", {}) == dict(headers)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({"probe_values": ("../canary.txt",)}, "file=..%2Fcanary.txt"),
+        ({"probe_values": ("..%2Fcanary.txt",)}, "file=..%252Fcanary.txt"),
+        (
+            {
+                "baseline_url": "https://example.test/files/normal.txt",
+                "parameter": "normal.txt",
+                "mutation_location": "path_segment",
+                "probe_values": ("../canary.txt",),
+            },
+            "/files/..%2Fcanary.txt",
+        ),
+    ],
+)
+def test_operator_traversal_probe_is_planned(changes, expected):
+    case = _case(**changes)
+    assert expected in case.plan()[1]["url"]

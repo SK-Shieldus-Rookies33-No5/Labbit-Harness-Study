@@ -75,7 +75,7 @@ registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}
 `REVIEW`다. `observation_call_id`는 조회 로그를 찾는 용도다. 하네스는 이 ID를
 판정 근거 목록에서 제외한다. 알 수 없는 ID로 호출하면 조회 오류를 반환한다.
 
-`file_download_plan`은 운영자가 제공한 `TraversalCase`를 생성 시 검증하고, 기준·프로브·복원 GET 요청 목록을 반환하는 명시 등록 도구다. 모델에 전달할 URL·케이스 ID·파일명은 공개 가능한 테스트 값으로 구성한다. 파일명은 단일 세그먼트이고, 쿼리는 선택한 파라미터 한 개만 허용하며 경로형 URL에서는 쿼리를 생략한다. 요청 헤더는 빈 목록 또는 `Cache-Control: no-cache`만 지원한다. 각 항목에서 `role`은 계획 메타데이터이며 나머지 필드가 `http_request` 인자다. 도구는 네트워크 요청이나 판정을 수행하지 않는다.
+`file_download_plan`은 운영자가 제공한 `TraversalCase`를 생성 시 검증하고, 기준·프로브·복원 GET 요청 목록을 반환하는 명시 등록 도구다. 모델에 전달할 URL·케이스 ID·시험 값은 공개 가능한 제어 파일 정보로 구성한다. 기준 파일명은 단일 세그먼트이며, 시험 값에는 제한된 ASCII 경로 탐색 문자와 퍼센트 인코딩을 허용한다. 디코딩한 값에도 같은 경로 문자 제한을 적용하고, URL 정규화로 소거되는 단독 점 세그먼트는 경로형 계획에서 거부한다. 쿼리는 선택한 파라미터 한 개만 허용하며 경로형 URL에서는 쿼리를 생략한다. 요청 헤더는 빈 목록 또는 `Cache-Control: no-cache`만 지원한다. 각 항목에서 `role`은 계획 메타데이터이며 나머지 필드가 `http_request` 인자다. 도구는 네트워크 요청이나 판정을 수행하지 않는다.
 `file_download_verify`는 같은 실행의 저장된 HTTP 증거 ID를 수집 순서대로 받아, 운영자 케이스와 전체 관련 시도를 대조해 판정을 기록하는 명시 등록 도구다.
 기본 `report_finding`은 파일 다운로드 점검의 `PASS`·`FAIL`을 기록하지 않으며, 확정 판정은 `file_download_verify`가 생성한다.
 
