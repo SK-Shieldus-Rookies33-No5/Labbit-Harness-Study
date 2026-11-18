@@ -7,6 +7,7 @@ from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
+from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
 from .bola.replay import bola_replay_plan_tool
@@ -25,6 +26,7 @@ from .xss.xss_context import xss_reflection_context_tool
 __all__ = [
     "blind_sqli_tools",
     "bola_find_candidates_tool",
+    "bola_plan_tool",
     "bola_case_tools",
     "bola_scan_plan_tool",
     "bola_replay_plan_tool",
@@ -55,6 +57,7 @@ def default_tools(
         discover_endpoints_tool(store),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
+        *([bola_plan_tool(auth_store)] if auth_store is not None else []),
         *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
