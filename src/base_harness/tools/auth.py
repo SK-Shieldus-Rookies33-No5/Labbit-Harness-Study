@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from base_harness.redaction import is_sensitive_name
-from base_harness.tools.builtin.common.urls import resolve_http_url
+from base_harness.tools.urls import resolve_http_url
 
 _FORBIDDEN = {"host", "content-length", "transfer-encoding", "connection"}
 _SECRET = {"authorization", "proxy-authorization", "cookie", "x-api-key"}

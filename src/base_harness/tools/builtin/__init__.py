@@ -8,6 +8,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
 from .sqli.blind_sqli import blind_sqli_tools
+from .bola.case import bola_case_tools
 from .bola.scan_plan import bola_scan_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .common.endpoints import discover_endpoints_tool
@@ -23,6 +24,7 @@ from .xss.xss_context import xss_reflection_context_tool
 __all__ = [
     "blind_sqli_tools",
     "bola_find_candidates_tool",
+    "bola_case_tools",
     "bola_scan_plan_tool",
     "default_tools",
     "discover_endpoints_tool",

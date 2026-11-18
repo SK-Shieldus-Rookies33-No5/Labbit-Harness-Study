@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from base_harness.prompts import load_prompt
 from base_harness.redaction import harvest_record_secrets, is_sensitive_name
-from base_harness.tools.builtin.common.urls import resolve_http_url
+from base_harness.tools.urls import resolve_http_url
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 

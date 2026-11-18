@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.prompts import load_prompt
 from base_harness.redaction import is_sensitive_name
-from base_harness.tools.builtin.common.urls import resolve_http_url
+from base_harness.tools.urls import resolve_http_url
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 READ_METHODS = {"GET", "HEAD"}
