@@ -31,12 +31,25 @@
 **대상**: 하네스는 대상을 **띄우지 않는다**(데모 서버·가짜 모드 없음). `local-baseline.json`의 `http://127.0.0.1:8080/`는
 **자리 표시자**이므로 **본인이 점검 권한을 가진 로컬 대상 주소로 바꿔 쓴다**. 권한 확인은 전적으로 사용자 책임이다.
 
-## 시간 예산과 한도의 동작
+## 로컬 기준 설정
 
-시간 자르기, 비용 보호, 무진전, 결과·종료 코드, 취소와 버려진 스레드의 정본은
-**[docs/execution-limits.md](../docs/execution-limits.md)** 다. 요약: 작업은 `run_s − finalize_reserve_s`에서 멈추고,
-예약분 안에서 최종 합성을 한다. 파이썬 스레드와 원격 요청은 강제로 죽일 수 없어 버려질 뿐이다.
-`run_s: null`이면 무제한이다.
+[local-baseline.json](local-baseline.json)은 로컬 HTTP 응답의 보안 헤더를 점검하는 예시다. 최종 요약에는 실제로 점검한 엔드포인트와 발견했지만 응답 헤더를 확인하지 못한 엔드포인트를 구분해 기록한다.
+
+실험 작성자가 JSON에 목표와 한도를 정한다. 실행자가 CLI에 파일을 지정하면 `load_experiment`가 값을 검증하고, `run_experiment`가 `RunManager`를 통해 엔진을 시작한다. 아래 수치는 이 파일을 선택한 실행에 적용된다.
+
+| 설정 | 설정 주체 | 적용 객체와 범위 | 실행·집행 주체 |
+|---|---|---|---|
+| `schema_version`, `name`, `output.dir` | 실험 작성자. 실행자가 CLI의 `--out-dir`로 출력 위치를 지정할 수 있음 | 입력 파일 형식, 실험 이름, 실행별 산출물 디렉터리 | 로더가 형식과 이름을 검증한다. 러너는 실행 ID와 디렉터리를 만들고 유효 설정을 기록한다. |
+| `provider_file` | 실험 작성자가 파일을 고르고 제공자 설정 작성자가 모델·요청 기본값을 정함. 실행자는 `--provider-file`로 파일 선택 가능 | 플래너와 워커의 모델 클라이언트. 기준 파일은 `providers/basalt.json` | 러너가 선택된 제공자 설정을 하네스에 전달하고 모델 클라이언트가 요청을 보낸다. |
+| `objective`, `target` | 실험 작성자 | `ObjectiveSpec`의 점검 목표와 대상 범위 | 러너가 목표에 대상 주소를 채운다. 플래너는 이 목표로 작업을 제안하고, 도구 실행 시 정책 검사가 허용 호스트를 확인한다. |
+| `budgets.max_total_steps`, `max_total_tool_calls` | 실험 작성자 | `RunConstraints`가 적용되는 실행 1건. 모델 25단계, 도구 30회 | `ExplorationEngine`이 최종 판정 1단계를 예약하고 나머지 24단계를 플래너와 워커에 배분한다. 도구 사용량도 실행 전체에서 합산한다. |
+| `max_rounds`, `max_intents_per_round`, `max_total_intents`, `max_concurrency`, `max_no_progress_rounds` | 실험 작성자 | 실행당 4라운드·5개 intent, 라운드당 최대 2개 intent, 동시 워커 1개, 같은 후보 구성의 연속 무진전 2라운드 | 플래너가 다음 intent를 제안한다. 엔진이 잔여 예산에 맞춰 배정하고 워커를 시작하며 다음 라운드 진행 여부를 결정한다. |
+| `max_planner_steps_per_round`, `max_planner_tool_calls_per_round` | 실험 작성자 | 플래너의 `decide()` 한 번에 모델 1회·도구 0회 | 엔진이 남은 예산을 전달하고 `Planner`가 해당 범위에서 모델을 호출한다. |
+| `loop.max_steps`, `loop.max_tool_calls`, `loop.repeat_call_limit` | 실험 작성자가 워커 상한을 설정하고, 플래너가 각 `IntentTask`의 단계·도구 예산을 요청 | 워커 1개가 실행하는 intent 1개. 최대 6단계·10호출, 같은 도구·인자는 세 번째 요청부터 건너뜀 | 플래너가 요청값을 설정 상한 안에서 검증한다. 엔진이 전체 잔여량에 맞춰 배정하고, 워커의 `AgentLoop`가 배정량과 반복 제한을 집행한다. |
+| `timeouts.run_s`, `planner_round_s`, `finalize_reserve_s` | 실험 작성자 | 실행 전체 600초 중 일반 작업 510초, 최종 판정 90초. 계획 결정 1회는 최대 120초 | 엔진이 단계별 마감을 관리한다. 한도로 멈추면 엔진이 `Planner.finalize()`를 호출하고 플래너가 기존 결과로 도구 없이 판정한다. |
+| `timeouts.request_s`, `tool_s` | 실험 작성자. 모델 제공자 설정과 개별 도구 스펙도 적용 | 모델 HTTP 요청 1회에 최대 90초, 도구 호출 1회의 기본값 15초 | `OpenAICompatClient`가 제공자 타임아웃과 남은 시간을 함께 적용한다. `DefaultToolExecutor`는 도구별 타임아웃이 있으면 그 값을 사용하고 남은 시간으로 제한한다. |
+
+예를 들어 마지막 도구 호출로 점검을 마치면 종료 사유는 `max_total_tool_calls`다. 최종 판정에서 기존 기록으로 목표 달성을 확인하면 `objective_outcome=achieved`(종료 코드 0), 근거가 부족하면 `incomplete`(2)다. 라이브러리 기본값과 다른 종료 사유는 [실행 한도 문서](../docs/execution-limits.md)에 있다.
 
 ## 경로·우선순위
 
