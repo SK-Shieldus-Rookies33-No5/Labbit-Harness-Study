@@ -212,7 +212,11 @@ def build_decision_messages(
         "metadata": to_jsonable(spec.metadata),
         "round_index": round_index,
         "remaining_budgets": {
-            "rounds": max(0, spec.constraints.max_rounds - state.round_index),
+            "rounds": (
+                None
+                if spec.constraints.max_rounds == 0
+                else max(0, spec.constraints.max_rounds - state.round_index)
+            ),
             "intents": eff_intents,
             "max_intents_this_round": max_round_intents,
             "total_steps": eff_steps,

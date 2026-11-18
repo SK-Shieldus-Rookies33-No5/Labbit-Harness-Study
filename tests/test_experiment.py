@@ -106,6 +106,42 @@ def test_baseline_file_is_valid_and_uses_fixture():
     assert cfg.output_dir == (ROOT / "runs/experiments/local-baseline").resolve()
 
 
+def test_time_limited_baseline_file_uses_automatic_rounds():
+    cfg = load_experiment(ROOT / "experiments" / "time-limited-baseline.json")
+    assert cfg.constraints.max_rounds == 0
+    assert cfg.constraints.max_run_seconds == 600
+
+
+def test_bank_download_experiment_is_valid_and_time_limited():
+    cfg = load_experiment(ROOT / "experiments" / "bank-file-download.json")
+    assert cfg.target.base_url == "https://bank.ctype.cloud/"
+    assert cfg.constraints.max_rounds == 0
+    assert cfg.constraints.max_run_seconds == 600
+
+
+def test_time_limited_experiment_can_disable_round_cap(tmp_path):
+    path = write(
+        tmp_path,
+        mutated(
+            budgets={"max_rounds": 0},
+            timeouts={"run_s": 600, "finalize_reserve_s": 90},
+        ),
+    )
+    cfg = load_experiment(path)
+    assert cfg.constraints.max_rounds == 0
+    assert cfg.constraints.max_run_seconds == 600
+    assert cfg.to_dict()["budgets"]["max_rounds"] == 0
+
+
+def test_automatic_rounds_require_run_timeout(tmp_path):
+    path = write(
+        tmp_path,
+        mutated(budgets={"max_rounds": 0}, timeouts={"run_s": None}),
+    )
+    with pytest.raises(ExperimentError, match="max_rounds=0 requires max_run_seconds"):
+        load_experiment(path)
+
+
 @pytest.mark.parametrize(
     ("data", "needle"),
     [
@@ -124,7 +160,8 @@ def test_baseline_file_is_valid_and_uses_fixture():
         ),
         (mutated(budgets={"max_rounds": "3"}), "$.budgets.max_rounds"),
         (mutated(budgets={"max_rounds": True}), "must be an integer"),
-        (mutated(budgets={"max_rounds": 0}), "out of range"),
+        (mutated(budgets={"max_rounds": None}), "must be an integer"),
+        (mutated(budgets={"max_rounds": -1}), "out of range"),
         (mutated(budgets={"max_concurrency": 99}), "out of range"),
         (mutated(budgets={"stop_on_worker_failure": 1}), "true or false"),
         (mutated(timeouts={"tool_s": -1}), "$.timeouts.tool_s"),

@@ -33,7 +33,7 @@
 
 | 필드 | 기본값 | 의미 |
 |---|---|---|
-| `max_rounds` | 4 | 플래너 라운드 상한 |
+| `max_rounds` | 4 | 플래너 라운드 상한 (`0`이면 실행 시간 제한을 따르는 자동 모드) |
 | `max_intents_per_round` | 4 | 라운드당 intent 상한 |
 | `max_total_intents` | 8 | 실행 전체 intent 상한 |
 | `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커 + 종료 평가 1단계 예약) |

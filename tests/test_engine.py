@@ -237,6 +237,11 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     ("constraints", "expected_reason", "expected_rounds"),
     [
         (RunConstraints(max_rounds=2), EngineStopReason.MAX_ROUNDS, 2),
+        (
+            RunConstraints(max_rounds=0, max_total_intents=2),
+            EngineStopReason.MAX_TOTAL_INTENTS,
+            2,
+        ),
         (RunConstraints(max_rounds=5, max_total_intents=1), EngineStopReason.MAX_TOTAL_INTENTS, 1),
         (RunConstraints(max_rounds=5, max_total_steps=3), EngineStopReason.MAX_TOTAL_STEPS, 1),
         (

@@ -23,6 +23,7 @@
 | `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환 |
 | `target` | O | `{"base_url": "http://host:port/", "allowed_hosts": ["host:port"]}` — 사용자가 직접 선언한 대상만. `allowed_hosts`에 대상 호스트가 있어야 함 |
 | `budgets` | | `max_rounds`(1–100) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
+| `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/execution-limits.md)) |
 | `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
 | `provider_file` | | provider JSON 경로(아래 경로 규칙) |
@@ -34,6 +35,8 @@
 ## 로컬 기준 설정
 
 [local-baseline.json](local-baseline.json)은 로컬 HTTP 응답의 보안 헤더를 점검하는 예시다. 최종 요약에는 실제로 점검한 엔드포인트와 발견했지만 응답 헤더를 확인하지 못한 엔드포인트를 구분해 기록한다.
+
+[time-limited-baseline.json](time-limited-baseline.json)은 같은 로컬 점검을 `max_rounds: 0`으로 실행하는 예시다. 라운드 수 제한 대신 `timeouts.run_s: 600`을 사용한다. `finalize_reserve_s: 90`이므로 일반 탐색 작업은 최대 510초, 종료 합성은 남은 예약 시간 안에서 진행한다. 전체 intent·모델 단계·도구 호출·무진전 한도는 별도 보호 장치로 계속 적용된다. `max_rounds`를 생략하면 자동 모드가 아니라 기본값 4라운드가 적용된다.
 
 실험 작성자가 JSON에 목표와 한도를 정한다. 실행자가 CLI에 파일을 지정하면 `load_experiment`가 값을 검증하고, `run_experiment`가 `RunManager`를 통해 엔진을 시작한다. 아래 수치는 이 파일을 선택한 실행에 적용된다.
 

@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from itertools import count
 from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
@@ -327,7 +328,8 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
-        for round_index in range(1, constraints.max_rounds + 1):
+        rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
+        for round_index in rounds:
             if token.is_cancelled():
                 handle_cancel()
                 break

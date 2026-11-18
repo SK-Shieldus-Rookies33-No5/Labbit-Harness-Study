@@ -555,9 +555,12 @@ def _parse_constraints(raw: Any) -> RunConstraints:
     kwargs: dict[str, Any] = {}
     for k in _CONSTRAINT_POS_INTS:
         if k in raw:
-            if type(raw[k]) is not int or raw[k] < 1:
+            minimum = 0 if k == "max_rounds" else 1
+            if type(raw[k]) is not int or raw[k] < minimum:
                 raise _HttpApiError(
-                    HTTPStatus.BAD_REQUEST, "invalid_constraints", f"{k} must be int >= 1"
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_constraints",
+                    f"{k} must be int >= {minimum}",
                 )
             kwargs[k] = raw[k]
     if "max_planner_tool_calls_per_round" in raw:

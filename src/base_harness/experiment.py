@@ -275,7 +275,10 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         k: r.integer(v, f"$.budgets.{k}", *_BUDGET_RANGES[k])
         for k, v in b.items()
         if k in _BUDGET_RANGES
+        and not (k == "max_rounds" and type(v) is int and v == 0)
     }
+    if "max_rounds" in b and type(b["max_rounds"]) is int and b["max_rounds"] == 0:
+        budget["max_rounds"] = 0
     if "stop_on_worker_failure" in b:
         budget["stop_on_worker_failure"] = r.boolean(
             b["stop_on_worker_failure"], "$.budgets.stop_on_worker_failure"
