@@ -63,14 +63,14 @@ class ToolLimits:
 class Approval:
     """상태 변경 요청 하나에 대한 명시적 허용 기록.
 
-    도구·메서드·URL이 모두 일치하는 호출만 허용한다. 범위를 넓히는 와일드카드는 없다.
+    도구·메서드·URL이 일치하는 호출만 허용한다. URL의 호스트와 경로에 `*`를 쓸 수 있다.
     `max_calls`는 실제 실행 횟수 예산이고, `expires_at`(ISO 8601)이 지나면 무효다.
     """
 
     approval_ref: str
     tool: str
     method: str  # 대문자 HTTP 메서드
-    url: str  # 쿼리를 제외한 scheme://host[:port]/path 가 정확히 일치해야 한다
+    url: str  # 쿼리 제외; 호스트·경로의 *만 와일드카드로 해석
     max_calls: int = 1
     expires_at: str = ""  # 빈 문자열이면 만료 없음
     note: str = ""  # 승인자, 복구·중복 방지 방법 등

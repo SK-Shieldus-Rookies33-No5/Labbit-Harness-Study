@@ -134,6 +134,41 @@ def test_matching_approval_allows_and_reports_ref() -> None:
     assert (result.allowed, result.approval_ref) == (True, "A-1")
 
 
+def test_wildcard_approval_matches_host_and_path_with_shared_budget() -> None:
+    approval = replace(LOGIN, url="http://*.example.test/api/*", max_calls=2)
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("one.example.test", "two.example.test"), approvals=(approval,)),
+        clock=lambda: NOW,
+    )
+    for host in ("one.example.test", "two.example.test"):
+        result = guard.check(SEND, {"url": f"http://{host}/api/orders?x=1", "method": "POST"})
+        assert (result.allowed, result.approval_ref) == (True, "A-1")
+    assert not guard.check(
+        SEND, {"url": "http://one.example.test/api/other", "method": "POST"}
+    ).allowed
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.test/api/orders",
+    "http://evil-example.test/api/orders",
+    "http://one.example.test/other/api/orders",
+    "http://one.example.test:8080/api/orders",
+    "https://one.example.test/api/orders",
+])
+def test_wildcard_approval_respects_url_boundaries(url: str) -> None:
+    approval = replace(LOGIN, url="http://*.example.test/api/*")
+    guard = DefaultPolicyGuard(
+        PolicyConfig(
+            allowed_hosts=(
+                "example.test", "evil-example.test", "one.example.test", "one.example.test:8080"
+            ),
+            approvals=(approval,),
+        ),
+        clock=lambda: NOW,
+    )
+    assert not guard.check(SEND, {"url": url, "method": "POST"}).allowed
+
+
 @pytest.mark.parametrize(
     "arguments",
     [

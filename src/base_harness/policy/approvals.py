@@ -1,5 +1,6 @@
 """상태 변경 도구를 명시적 승인 기록으로만 허용하고 실행 횟수 예산을 관리한다."""
 
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from threading import Lock
@@ -18,6 +19,21 @@ def normalize_url(url: str) -> str:
     scheme = parts.scheme.lower()
     port = parts.port if parts.port is not None else {"http": 80, "https": 443}.get(scheme, 0)
     return f"{scheme}://{(parts.hostname or '').lower()}:{port}{parts.path or '/'}"
+
+
+def approval_url_matches(pattern: str, url: str) -> bool:
+    """Match only host and path wildcards; scheme and port retain exact semantics."""
+    expected = urlsplit(normalize_url(pattern))
+    actual = urlsplit(url)
+    if expected.scheme != actual.scheme or expected.port != actual.port:
+        return False
+
+    def matches(glob: str, value: str) -> bool:
+        return re.fullmatch(re.escape(glob).replace(r"\*", ".*"), value) is not None
+
+    return matches(expected.hostname or "", actual.hostname or "") and matches(
+        expected.path or "/", actual.path or "/"
+    )
 
 
 class ApprovalLedger:
@@ -50,7 +66,7 @@ class ApprovalLedger:
             for a in self._approvals
             if a.tool == spec.name
             and a.method == method
-            and (normalize_url(a.url) if a.url else "") == url
+            and (approval_url_matches(a.url, url) if a.url else not url)
         ]
         if not matches:
             return PolicyDecision.deny(

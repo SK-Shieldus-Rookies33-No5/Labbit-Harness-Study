@@ -284,9 +284,14 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 ### 상태 변경 요청의 승인
 
 `mutating` 도구는 기본 차단이다. 승인 기록 파일(JSON 배열, 형식은
-`approvals/approvals.example.json`)에 도구·메서드·URL이 정확히 일치하는 기록이 있을 때만
-실행한다. 기록마다 호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있고, 범위를
-넓히는 와일드카드나 세션 전체 허용은 없다. 허용된 호출은 `approval_used` 이벤트로 남는다.
+`approvals/approvals.example.json`)에 도구·메서드·URL이 일치하는 기록이 있을 때만
+실행한다. URL의 호스트와 경로에는 `*` 와일드카드를 쓸 수 있다. 예를 들어
+`http://localhost/api/*`는 `/api/` 아래 경로를, `https://*.example.com/jobs/*`는
+하위 도메인의 해당 경로를 허용한다. `*`는 빈 문자열과 `/`도 포함해 일치한다.
+스킴과 포트는 정확히 일치하며, 쿼리와 프래그먼트는 승인 비교에서 제외한다.
+승인 패턴도 `allowed_hosts`와 `allowed_url_paths` 범위를 넓히지 못한다. 기록마다
+호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있다. 허용된 호출은
+`approval_used` 이벤트로 남는다.
 타임아웃으로 처리 여부를 모르는 요청도 예산을 소비하며 자동 재시도하지 않는다.
 
 ### 프롬프트 인젝션 방어
