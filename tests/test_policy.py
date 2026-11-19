@@ -216,3 +216,21 @@ def test_expired_approval_is_denied() -> None:
 def test_read_only_tool_needs_no_approval() -> None:
     assert isinstance(approval_guard(), PolicyGuard)
     assert approval_guard().check(spec(url_params=("url",)), {"url": "http://localhost/"}).allowed
+
+
+def test_interactive_http_permission_limits_read_calls_and_keeps_host_scope() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True
+    )
+    read = ToolSpec(
+        "http_request", "read", {"type": "object"}, lambda args, ctx: "", url_params=("url",)
+    )
+    arguments = {"url": "http://localhost/api/items", "method": "GET"}
+    assert guard.check(read, arguments).rule == "permission"
+    guard.grant_http_permission(
+        Approval("READ-1", "http_request", "GET", "http://localhost/api/*", max_calls=1)
+    )
+    assert guard.check(read, arguments).allowed
+    assert guard.check(read, arguments).rule == "permission"
+    outside = guard.check(read, {"url": "http://other.test/api/items", "method": "GET"})
+    assert outside.rule == "url_scope"

@@ -24,7 +24,7 @@ def normalize_url(url: str) -> str:
 def approval_url_matches(pattern: str, url: str) -> bool:
     """Match only host and path wildcards; scheme and port retain exact semantics."""
     expected = urlsplit(normalize_url(pattern))
-    actual = urlsplit(url)
+    actual = urlsplit(normalize_url(url))
     if expected.scheme != actual.scheme or expected.port != actual.port:
         return False
 
@@ -53,6 +53,11 @@ class ApprovalLedger:
         self._used: dict[str, int] = {}
         self._clock = clock
         self._lock = Lock()
+
+    def grant(self, approval: Approval) -> None:
+        """Add an approval accepted during this run."""
+        with self._lock:
+            self._approvals = (*self._approvals, approval)
 
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
         """상태 변경 도구가 아니면 의견 없음(None). 맞는 기록이 없으면 거부한다."""

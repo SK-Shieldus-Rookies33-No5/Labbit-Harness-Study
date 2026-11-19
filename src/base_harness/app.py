@@ -489,6 +489,7 @@ class Harness:
         exporter: RunExporter | None = None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
+        permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     ) -> RunManager:
         """Create a framework-independent RunManager for concurrent UI/service lifecycle control."""
         base_dir = out_dir if out_dir is not None else self._config.log_dir
@@ -514,6 +515,7 @@ class Harness:
                 exporter=exporter,
                 use_http_proxy=use_http_proxy,
                 proxy_config=proxy_config,
+                permission_reviewer=permission_reviewer,
                 register_cleanup=register_cleanup,
                 pop_cleanup=run_cleanup,
             )
@@ -743,6 +745,7 @@ class Harness:
         exporter: RunExporter | None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
+        permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
         register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
         pop_cleanup: Callable[[Path], None] | None = None,
     ) -> ExplorationEngine:
@@ -758,12 +761,68 @@ class Harness:
             )
 
         scoped_policy = _scoped_policy(self._config.policy, spec.scope)
+
+        def permission_gate(
+            requests: tuple[dict[str, Any], ...],
+            guard: DefaultPolicyGuard,
+            proxy_guard: DefaultPolicyGuard | None = None,
+        ) -> bool:
+            if permission_reviewer is None:
+                return False
+            proposals: list[Approval] = []
+            for request in requests:
+                tool = run_registry.get(request["tool"])
+                raw_url = request["url"]
+                parsed = urlsplit(raw_url)
+                if (
+                    tool is None
+                    or request["tool"] not in {"http_request", "http_send"}
+                    or (
+                        tool.mutating
+                        and request["method"] not in {"POST", "PUT", "PATCH", "DELETE"}
+                    )
+                    or (
+                        not tool.mutating
+                        and request["method"] not in {"GET", "HEAD", "OPTIONS"}
+                    )
+                    or tool.url_params != ("url",)
+                    or parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or "*" in parsed.netloc
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or parsed.query
+                    or parsed.fragment
+                    or scoped_policy.url_scope_error("url", raw_url) is not None
+                ):
+                    return False
+                proposals.append(
+                    Approval(
+                        approval_ref=f"RUN-{uuid4().hex[:12]}",
+                        tool=request["tool"],
+                        method=request["method"],
+                        url=raw_url,
+                        max_calls=request["max_calls"],
+                    )
+                )
+            if not permission_reviewer(tuple(proposals)):
+                return False
+            for approval in proposals:
+                if approval.tool == "http_send":
+                    guard.grant_approval(approval)
+                else:
+                    guard.grant_http_permission(approval)
+                if proxy_guard is not None and approval.tool == "http_send":
+                    proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+            return True
+
         if self._custom_tools is not None:
             run_store = self._store
             run_registry = self._registry
-            run_executor = DefaultToolExecutor(
-                run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+            run_guard = DefaultPolicyGuard(
+                scoped_policy, require_http_permissions=permission_reviewer is not None
             )
+            run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
             planner = Planner(
                 planner_model if planner_model is not None else self._model,
                 run_registry,
@@ -784,6 +843,7 @@ class Harness:
                 planner=planner,
                 worker=worker,
                 planner_executor=run_executor,
+                permission_gate=lambda requests: permission_gate(requests, run_guard),
                 revalidator=revalidator,
                 exporter=exporter,
                 on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
@@ -799,9 +859,11 @@ class Harness:
         run_registry.register_all(
             default_tools(run_store, self._config.tools, proxy=proxy_url_source)
         )
-        run_executor = DefaultToolExecutor(
-            run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+        run_guard = DefaultPolicyGuard(
+            scoped_policy, require_http_permissions=permission_reviewer is not None
         )
+        run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
+        proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
             planner_model if planner_model is not None else self._model,
             run_registry,
@@ -820,7 +882,7 @@ class Harness:
         )
 
         def open_resources() -> Callable[[], None]:
-            nonlocal active_proxy_url
+            nonlocal active_proxy_url, proxy_guard
             traffic_store = self.open_traffic_store(run_dir / "traffic.sqlite3")
             proxy_server: HttpForwardProxy | None = None
             closed_flag = False
@@ -829,11 +891,12 @@ class Harness:
                 run_store.set_durable_sink(traffic_store)
                 if effective_proxy:
                     proxy_policy = _proxy_policy(scoped_policy)
+                    proxy_guard = DefaultPolicyGuard(proxy_policy)
                     proxy_server = HttpForwardProxy(
                         traffic_store,
                         policy=proxy_policy,
                         scope=spec.scope,
-                        guard=DefaultPolicyGuard(proxy_policy),
+                        guard=proxy_guard,
                         config=effective_proxy_cfg,
                     ).start()
                     active_proxy_url = proxy_server
@@ -875,6 +938,7 @@ class Harness:
             planner=planner,
             worker=worker,
             planner_executor=run_executor,
+            permission_gate=lambda requests: permission_gate(requests, run_guard, proxy_guard),
             revalidator=revalidator,
             exporter=exporter,
             on_open_resources=open_resources,
@@ -902,6 +966,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         planner_executor: ToolExecutor | None,
         revalidator: VulnerabilityRevalidator | None,
         exporter: RunExporter | None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None,
         on_open_resources: Callable[[], Callable[[], None]],
     ) -> None:
         super().__init__(
@@ -910,6 +975,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             planner_executor=planner_executor,
             revalidator=revalidator,
             exporter=exporter,
+            permission_gate=permission_gate,
         )
         self._on_open_resources = on_open_resources
 

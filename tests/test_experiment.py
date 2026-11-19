@@ -84,6 +84,62 @@ class Scripted:
         return ModelResponse(Message("assistant", "nothing to do"), FinishReason.STOP)
 
 
+class PermissionScripted(Scripted):
+    def __init__(self, request_url: str) -> None:
+        super().__init__()
+        self.request_url = request_url
+        self.worker_calls = 0
+
+    def complete(self, messages, tools):
+        try:
+            state = json.loads(messages[-1].content)
+        except ValueError:
+            state = None
+        if isinstance(state, dict) and state.get("round_index") == 1:
+            response = super().complete(messages, tools)
+            decision = json.loads(response.message.content)
+            decision["permission_requests"] = [{
+                "tool": "http_request", "method": "GET",
+                "url": self.request_url, "max_calls": 2,
+            }]
+            return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
+        if state is None:
+            self.worker_calls += 1
+        return super().complete(messages, tools)
+
+
+def test_planner_permission_is_reviewed_before_worker(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*")
+    requests = []
+    run_experiment(
+        cfg, model=model, permission_reviewer=lambda items: requests.extend(items) or True
+    )
+    assert len(requests) == 1
+    assert requests[0].url == "http://127.0.0.1:9/*"
+    assert model.worker_calls == 1
+
+
+def test_planner_permission_cannot_expand_allowed_hosts(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://other.test/*")
+    requests = []
+    result = run_experiment(
+        cfg, model=model, permission_reviewer=lambda items: requests.extend(items) or True
+    )
+    assert not requests
+    assert model.worker_calls == 0
+    assert result.status == "failed"
+
+
+def test_denied_planner_permission_does_not_start_worker(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*")
+    result = run_experiment(cfg, model=model, permission_reviewer=lambda items: False)
+    assert model.worker_calls == 0
+    assert result.status == "failed"
+
+
 def test_valid_load_and_path_resolution_from_other_cwd(tmp_path, monkeypatch):
     sub = tmp_path / "cfgs"
     sub.mkdir()

@@ -167,6 +167,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
     ) -> None:
@@ -176,6 +177,7 @@ class ExplorationEngine:
         self._planner_executor = planner_executor
         self._revalidator = revalidator
         self._exporter = exporter
+        self._permission_gate = permission_gate
         self._clock = clock
 
     def _timestamp(self) -> str:
@@ -489,6 +491,35 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
                 break
+
+            if decision.permission_requests:
+                permitted = False
+                if self._permission_gate is not None:
+                    try:
+                        permitted = self._permission_gate(decision.permission_requests)
+                    except Exception:
+                        permitted = False
+                emit(
+                    EngineEventType.PERMISSION_DECISION,
+                    round_index=round_index,
+                    requests=decision.permission_requests,
+                    approved=permitted,
+                )
+                if not permitted:
+                    acc.record_decision(replace(decision, intents=()))
+                    for pending in decision.intents:
+                        acc.skipped_intent_ids.append(pending.id)
+                        acc.add_incomplete(pending.id, round_index, "permission_denied")
+                        emit(
+                            EngineEventType.INTENT_SKIPPED,
+                            round_index=round_index,
+                            intent_id=pending.id,
+                            reason="permission_denied",
+                        )
+                    final_status = RunLifecycleStatus.FAILED
+                    final_reason = EngineStopReason.PLANNER_ABORTED
+                    final_error = "permission request denied"
+                    break
 
             if decision.intents and work_deadline.insufficient():
                 # The decision arrived (just) too late to start any worker: keep it for the

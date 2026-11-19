@@ -584,6 +584,7 @@ class PlannerDecision:
     stop_reason: str = ""
     planner_steps: int = 1
     planner_tool_calls: int = 0
+    permission_requests: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -957,6 +958,7 @@ class EngineEventType(StrEnum):
     PLANNER_TOOL_CALL = "planner_tool_call"
     PLANNER_TOOL_RESULT = "planner_tool_result"
     PLANNER_DECISION = "planner_decision"
+    PERMISSION_DECISION = "permission_decision"
     INTENT_SCHEDULED = "intent_scheduled"
     INTENT_STARTED = "intent_started"
     WORKER_EVENT = "worker_event"
