@@ -27,6 +27,7 @@ uv run pytest                                              # 테스트 (네트�
 uv run ruff check .                                        # 린트
 uv run run-plan check experiments/local-baseline.json
                                                            # 실험 설정 검증 + 마스킹된 유효 설정 출력 (모델·네트워크 없음)
+uv run python app.py check experiments/local-baseline.json # 루트 진입점으로 설정 검증
 ```
 
 모델이 필요한 실행(선택)의 준비물:
@@ -40,6 +41,9 @@ uv run run-plan check experiments/local-baseline.json
 uv run run-worker --provider-preflight --provider-file providers/<name>.json   # 네트워크 없는 설정 점검
 uv run run-plan run experiments/local-baseline.json \
     --provider-file providers/<name>.json [--out-dir runs/my-run]                # live 실행, 산출물은 runs/ 아래
+uv run python app.py experiments/local-baseline.json  # 루트 진입점으로 live 실행
+uv run python app.py experiments/local-baseline.json --auto-approve-in-scope
+                                                           # allowed_hosts 내 권한 요청 자동 승인
 uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"               # 단일 CLI 실행 (결과는 runs/)
 ```
 
@@ -289,6 +293,8 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 적용된다. `allowed_hosts` 밖 호스트는 승인을 묻기 전에 거부하며, 승인하지 않은
 HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `y` 이외의 입력이면
 요청은 거부된다. 경로에 `*`를 써서 같은 호스트 안의 탐색 범위를 승인할 수 있다.
+`--auto-approve-in-scope`를 지정하면 이 검증을 통과한 요청은 터미널 입력 없이
+자동 승인한다. `allowed_hosts` 밖 호스트와 유효하지 않은 요청은 그대로 거부한다.
 
 아래 파일 방식은 별도로 하네스를 구성해 실행하는 경우에도 사용할 수 있다.
 

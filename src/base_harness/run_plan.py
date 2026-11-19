@@ -444,6 +444,7 @@ def run_experiment(
     out_dir: str | Path | None = None,
     provider_file: str | Path | None = None,
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
+    auto_approve_in_scope: bool = False,
 ) -> ExperimentResult:
     """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
 
@@ -460,6 +461,12 @@ def run_experiment(
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
+    if auto_approve_in_scope:
+        record["permission_approval"] = "auto_in_scope"
+    elif permission_reviewer is not None:
+        record["permission_approval"] = "interactive"
+    else:
+        record["permission_approval"] = "none"
     if model is None:
         record["provider_selection"]["model"] = base_config.model.model
         record["provider_selection"]["file"] = (
@@ -487,9 +494,8 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={"experiment": cfg.name},
     )
-    manager = harness.create_manager(
-        out_dir=base_dir, permission_reviewer=permission_reviewer
-    )
+    reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
+    manager = harness.create_manager(out_dir=base_dir, permission_reviewer=reviewer)
     try:
         manager.start_run(spec, run_id=run_id, background=True)
         try:
@@ -535,6 +541,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("config", type=Path, help="experiments/*.json")
         p.add_argument("--provider-file", help="provider-1 JSON (JSON provider_file보다 우선)")
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
+        if name == "run":
+            p.add_argument(
+                "--auto-approve-in-scope",
+                action="store_true",
+                help="allowed_hosts 안의 유효한 HTTP 권한 요청을 자동 승인",
+            )
     return parser
 
 
@@ -556,6 +568,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=args.out_dir,
             provider_file=args.provider_file,
             permission_reviewer=_review_permissions,
+            auto_approve_in_scope=args.auto_approve_in_scope,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

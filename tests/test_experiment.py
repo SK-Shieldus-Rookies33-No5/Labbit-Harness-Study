@@ -140,6 +140,34 @@ def test_denied_planner_permission_does_not_start_worker(tmp_path):
     assert result.status == "failed"
 
 
+@pytest.mark.parametrize(
+    ("request_url", "starts_worker"),
+    [
+        ("http://127.0.0.1:9/*", True),
+        ("http://other.test/*", False),
+    ],
+)
+def test_auto_approve_flag_respects_allowed_hosts(tmp_path, request_url, starts_worker):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted(request_url)
+    result = run_experiment(cfg, model=model, auto_approve_in_scope=True)
+    assert (model.worker_calls == 1) is starts_worker
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert record["permission_approval"] == "auto_in_scope"
+
+
+def test_run_parser_accepts_auto_approve_flag_only_for_run():
+    parser = exp.build_parser()
+    args = parser.parse_args(
+        ["run", "experiments/bank-file-download.json", "--auto-approve-in-scope"]
+    )
+    assert args.auto_approve_in_scope is True
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["check", "experiments/bank-file-download.json", "--auto-approve-in-scope"]
+        )
+
+
 def test_valid_load_and_path_resolution_from_other_cwd(tmp_path, monkeypatch):
     sub = tmp_path / "cfgs"
     sub.mkdir()
