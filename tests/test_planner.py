@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from base_harness.app import Harness
-from base_harness.audit import read_events
+from base_harness.audit import MemoryEventLog, read_events
 from base_harness.config import HarnessConfig, LoopLimits
 from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
@@ -14,11 +14,15 @@ from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, Plann
 from base_harness.planner.iterative import build_decision_messages, compute_budgets
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
+    EventType,
     ExplorationState,
     FinishReason,
+    IntentTask,
     Message,
     ModelResponse,
     ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
     RunConstraints,
     StopReason,
     ToolCall,
@@ -291,3 +295,55 @@ def test_iterative_decision_prompt_forbids_markdown_and_retains_strict_validatio
     ):
         with pytest.raises(PlannerError):
             Planner(ScriptedClient([bad_response]), registry).decide("check")
+
+
+def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    prior = IntentTask("used", "inspect", "inspect", "inspect", ("read",), 2, 1)
+    state = ExplorationState(
+        run_id="r1",
+        round_index=1,
+        decisions=(PlannerDecision(1, PlannerAction.CONTINUE, "prior", (prior,)),),
+    )
+
+    def decision(intent_id):
+        return text(
+            json.dumps(
+                {
+                    "action": "continue",
+                    "summary": "inspect",
+                    "intents": [
+                        {
+                            "id": intent_id,
+                            "intent": "inspect",
+                            "task": "inspect",
+                            "instructions": "inspect",
+                            "tools": ["read"],
+                            "max_steps": 2,
+                            "max_tool_calls": 1,
+                        }
+                    ],
+                }
+            )
+        )
+
+    model = ScriptedClient([decision("used"), decision("new")])
+    log = MemoryEventLog("r1")
+    spec = ObjectiveSpec("check", constraints=RunConstraints(max_planner_steps_per_round=2))
+    result = Planner(model, registry).decide(spec, state, event_sink=log)
+    assert result.intents[0].id == "new"
+    assert result.planner_steps == 2
+    assert len(model.calls) == 2
+    assert "intent IDs already used" in model.calls[1][0][-1].content
+    errors = log.of_type(EventType.MODEL_ERROR)
+    assert len(errors) == 1
+    assert errors[0]["data"]["retrying"] is True
+
+    one_step_log = MemoryEventLog("r1")
+    one_step = ObjectiveSpec("check", constraints=RunConstraints(max_planner_steps_per_round=1))
+    with pytest.raises(PlannerError, match="intent IDs already used"):
+        Planner(ScriptedClient([decision("used")]), registry).decide(
+            one_step, state, event_sink=one_step_log
+        )
+    assert one_step_log.of_type(EventType.MODEL_ERROR)[0]["data"]["retrying"] is False

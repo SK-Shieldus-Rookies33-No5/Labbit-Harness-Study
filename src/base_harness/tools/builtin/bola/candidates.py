@@ -11,8 +11,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from base_harness.prompts import load_prompt
 from base_harness.redaction import harvest_record_secrets, is_sensitive_name
-from base_harness.tools.urls import resolve_http_url
 from base_harness.tools.transactions import TransactionStore
+from base_harness.tools.urls import resolve_http_url
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}

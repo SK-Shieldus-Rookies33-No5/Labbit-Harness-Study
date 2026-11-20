@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-import base_harness.experiment as exp
+import base_harness.run_plan as exp
 from base_harness.errors import ConfigError
-from base_harness.experiment import ExperimentError, load_experiment, run_experiment
+from base_harness.run_plan import ExperimentError, load_experiment, run_experiment
 from base_harness.types import FinishReason, Message, ModelResponse, ObjectiveOutcome
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,6 +84,90 @@ class Scripted:
         return ModelResponse(Message("assistant", "nothing to do"), FinishReason.STOP)
 
 
+class PermissionScripted(Scripted):
+    def __init__(self, request_url: str) -> None:
+        super().__init__()
+        self.request_url = request_url
+        self.worker_calls = 0
+
+    def complete(self, messages, tools):
+        try:
+            state = json.loads(messages[-1].content)
+        except ValueError:
+            state = None
+        if isinstance(state, dict) and state.get("round_index") == 1:
+            response = super().complete(messages, tools)
+            decision = json.loads(response.message.content)
+            decision["permission_requests"] = [{
+                "tool": "http_request", "method": "GET",
+                "url": self.request_url, "max_calls": 2,
+            }]
+            return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
+        if state is None:
+            self.worker_calls += 1
+        return super().complete(messages, tools)
+
+
+def test_planner_permission_is_reviewed_before_worker(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*")
+    requests = []
+    run_experiment(
+        cfg, model=model, permission_reviewer=lambda items: requests.extend(items) or True
+    )
+    assert len(requests) == 1
+    assert requests[0].url == "http://127.0.0.1:9/*"
+    assert model.worker_calls == 1
+
+
+def test_planner_permission_cannot_expand_allowed_hosts(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://other.test/*")
+    requests = []
+    result = run_experiment(
+        cfg, model=model, permission_reviewer=lambda items: requests.extend(items) or True
+    )
+    assert not requests
+    assert model.worker_calls == 0
+    assert result.status == "failed"
+
+
+def test_denied_planner_permission_does_not_start_worker(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*")
+    result = run_experiment(cfg, model=model, permission_reviewer=lambda items: False)
+    assert model.worker_calls == 0
+    assert result.status == "failed"
+
+
+@pytest.mark.parametrize(
+    ("request_url", "starts_worker"),
+    [
+        ("http://127.0.0.1:9/*", True),
+        ("http://other.test/*", False),
+    ],
+)
+def test_auto_approve_flag_respects_allowed_hosts(tmp_path, request_url, starts_worker):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted(request_url)
+    result = run_experiment(cfg, model=model, auto_approve_in_scope=True)
+    assert (model.worker_calls == 1) is starts_worker
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert record["permission_approval"] == "auto_in_scope"
+
+
+def test_run_parser_accepts_auto_approve_flag_only_for_run():
+    parser = exp.build_parser()
+    args = parser.parse_args(
+        ["run", "experiments/bank-file-download.json", "--auto-approve-in-scope"]
+    )
+    assert args.auto_approve_in_scope is True
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["check", "experiments/bank-file-download.json", "--auto-approve-in-scope"]
+        )
+
+
 def test_valid_load_and_path_resolution_from_other_cwd(tmp_path, monkeypatch):
     sub = tmp_path / "cfgs"
     sub.mkdir()
@@ -106,6 +190,42 @@ def test_baseline_file_is_valid_and_uses_fixture():
     assert cfg.output_dir == (ROOT / "runs/experiments/local-baseline").resolve()
 
 
+def test_time_limited_baseline_file_uses_automatic_rounds():
+    cfg = load_experiment(ROOT / "experiments" / "time-limited-baseline.json")
+    assert cfg.constraints.max_rounds == 0
+    assert cfg.constraints.max_run_seconds == 600
+
+
+def test_bank_download_experiment_is_valid_and_time_limited():
+    cfg = load_experiment(ROOT / "experiments" / "bank-file-download.json")
+    assert cfg.target.base_url == "https://bank.ctype.cloud/"
+    assert cfg.constraints.max_rounds == 0
+    assert cfg.constraints.max_run_seconds == 600
+
+
+def test_time_limited_experiment_can_disable_round_cap(tmp_path):
+    path = write(
+        tmp_path,
+        mutated(
+            budgets={"max_rounds": 0},
+            timeouts={"run_s": 600, "finalize_reserve_s": 90},
+        ),
+    )
+    cfg = load_experiment(path)
+    assert cfg.constraints.max_rounds == 0
+    assert cfg.constraints.max_run_seconds == 600
+    assert cfg.to_dict()["budgets"]["max_rounds"] == 0
+
+
+def test_automatic_rounds_require_run_timeout(tmp_path):
+    path = write(
+        tmp_path,
+        mutated(budgets={"max_rounds": 0}, timeouts={"run_s": None}),
+    )
+    with pytest.raises(ExperimentError, match="max_rounds=0 requires max_run_seconds"):
+        load_experiment(path)
+
+
 @pytest.mark.parametrize(
     ("data", "needle"),
     [
@@ -124,7 +244,8 @@ def test_baseline_file_is_valid_and_uses_fixture():
         ),
         (mutated(budgets={"max_rounds": "3"}), "$.budgets.max_rounds"),
         (mutated(budgets={"max_rounds": True}), "must be an integer"),
-        (mutated(budgets={"max_rounds": 0}), "out of range"),
+        (mutated(budgets={"max_rounds": None}), "must be an integer"),
+        (mutated(budgets={"max_rounds": -1}), "out of range"),
         (mutated(budgets={"max_concurrency": 99}), "out of range"),
         (mutated(budgets={"stop_on_worker_failure": 1}), "true or false"),
         (mutated(timeouts={"tool_s": -1}), "$.timeouts.tool_s"),
@@ -251,7 +372,7 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
         [
             sys.executable,
             "-m",
-            "base_harness.experiment",
+            "base_harness.run_plan",
             "check",
             str(ROOT / "experiments/local-baseline.json"),
         ],
@@ -266,7 +387,7 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
     assert data["provider_selection"]["source"] == "config"
     assert data["target"]["base_url"] == "http://127.0.0.1:8080/"
     bad = subprocess.run(
-        [sys.executable, "-m", "base_harness.experiment", "check", str(tmp_path / "missing.json")],
+        [sys.executable, "-m", "base_harness.run_plan", "check", str(tmp_path / "missing.json")],
         capture_output=True,
         text=True,
         cwd=tmp_path,

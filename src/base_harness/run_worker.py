@@ -21,7 +21,7 @@ EXIT_USAGE = 2  # 설정 또는 구성 오류
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="base-harness", description="웹·API 취약점 점검 Agent Harness"
+        prog="run-worker", description="워커로 단일 작업 또는 점검 목록을 실행합니다."
     )
     parser.add_argument("task", nargs="?", help="점검 요청 (자연어)")
     parser.add_argument("--out-dir", type=Path, help="로그·보고서 디렉터리 (기본: HARNESS_LOG_DIR)")

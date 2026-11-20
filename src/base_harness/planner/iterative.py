@@ -80,6 +80,23 @@ def decision_schema(
             "action": {"type": "string", "enum": [a.value for a in PlannerAction]},
             "summary": _NONBLANK_TEXT,
             "stop_reason": {"type": "string"},
+            "permission_requests": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["tool", "method", "url", "max_calls"],
+                    "properties": {
+                        "tool": {"enum": tool_names} if tool_names else False,
+                        "method": {
+                            "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]
+                        },
+                        "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+                        "max_calls": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                },
+            },
             "intents": {
                 "type": "array",
                 **({} if max_intents is None else {"maxItems": max_intents}),
@@ -212,7 +229,11 @@ def build_decision_messages(
         "metadata": to_jsonable(spec.metadata),
         "round_index": round_index,
         "remaining_budgets": {
-            "rounds": max(0, spec.constraints.max_rounds - state.round_index),
+            "rounds": (
+                None
+                if spec.constraints.max_rounds == 0
+                else max(0, spec.constraints.max_rounds - state.round_index)
+            ),
             "intents": eff_intents,
             "max_intents_this_round": max_round_intents,
             "total_steps": eff_steps,
@@ -475,6 +496,13 @@ def validate_decision_payload(
     if action is not PlannerAction.CONTINUE and raw_intents:
         raise error_cls(f"{action.value} decision must not schedule intents")
 
+    requests = tuple(data.get("permission_requests", ()))
+    if requests and action is not PlannerAction.CONTINUE:
+        raise error_cls("permission requests require a continue decision")
+    selected_tools = {name for item in raw_intents for name in item["tools"]}
+    if any(request["tool"] not in selected_tools for request in requests):
+        raise error_cls("permission request tool must be selected by an intent")
+
     intents = tuple(
         IntentTask(
             id=item["id"],
@@ -513,6 +541,7 @@ def validate_decision_payload(
         stop_reason=data.get("stop_reason", ""),
         planner_steps=planner_steps,
         planner_tool_calls=planner_tool_calls,
+        permission_requests=requests,
     )
 
 
@@ -524,5 +553,6 @@ def decision_to_json(decision: PlannerDecision) -> str:
             "summary": decision.summary,
             "stop_reason": decision.stop_reason,
             "intents": [asdict(item) for item in decision.intents],
+            "permission_requests": list(decision.permission_requests),
         }
     )

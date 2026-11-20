@@ -25,11 +25,11 @@ from base_harness.deadline import (
 )
 from base_harness.engine import CancellationToken, ExplorationEngine
 from base_harness.errors import ModelError
-from base_harness.experiment import ExperimentError, load_experiment
 from base_harness.loop import AgentLoop
 from base_harness.model import OpenAICompatClient, ScriptedClient
 from base_harness.planner import Planner
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.run_plan import ExperimentError, load_experiment
 from base_harness.tools import ToolRegistry
 from base_harness.tools.executor import DefaultToolExecutor
 from base_harness.types import (

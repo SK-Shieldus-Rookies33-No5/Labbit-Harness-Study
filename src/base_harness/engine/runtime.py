@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from itertools import count
 from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
@@ -166,6 +167,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
     ) -> None:
@@ -175,6 +177,7 @@ class ExplorationEngine:
         self._planner_executor = planner_executor
         self._revalidator = revalidator
         self._exporter = exporter
+        self._permission_gate = permission_gate
         self._clock = clock
 
     def _timestamp(self) -> str:
@@ -327,7 +330,8 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
-        for round_index in range(1, constraints.max_rounds + 1):
+        rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
+        for round_index in rounds:
             if token.is_cancelled():
                 handle_cancel()
                 break
@@ -377,8 +381,8 @@ class ExplorationEngine:
                     ),
                 ),
             )
-            # Reserve the planner's own MAXIMUM cost for this round so the budgets shown to (and
-            # used by) the planner are net of what it will consume; actual cost is <= this.
+            # Advertise the normal planner cost. A decision-validation retry is charged before
+            # intent fitting, so the effective worker plan still respects the shared budget.
             planner_max_steps = (
                 round_spec.constraints.max_planner_steps_per_round
                 if constraints.planner_tools
@@ -487,6 +491,35 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
                 break
+
+            if decision.permission_requests:
+                permitted = False
+                if self._permission_gate is not None:
+                    try:
+                        permitted = self._permission_gate(decision.permission_requests)
+                    except Exception:
+                        permitted = False
+                emit(
+                    EngineEventType.PERMISSION_DECISION,
+                    round_index=round_index,
+                    requests=decision.permission_requests,
+                    approved=permitted,
+                )
+                if not permitted:
+                    acc.record_decision(replace(decision, intents=()))
+                    for pending in decision.intents:
+                        acc.skipped_intent_ids.append(pending.id)
+                        acc.add_incomplete(pending.id, round_index, "permission_denied")
+                        emit(
+                            EngineEventType.INTENT_SKIPPED,
+                            round_index=round_index,
+                            intent_id=pending.id,
+                            reason="permission_denied",
+                        )
+                    final_status = RunLifecycleStatus.FAILED
+                    final_reason = EngineStopReason.PLANNER_ABORTED
+                    final_error = "permission request denied"
+                    break
 
             if decision.intents and work_deadline.insufficient():
                 # The decision arrived (just) too late to start any worker: keep it for the

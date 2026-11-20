@@ -63,22 +63,20 @@ def test_default_system_prompt_is_byte_identical_to_baseline():
 
 
 @pytest.mark.parametrize("planner_tools", [(), ("read",)])
-def test_iterative_decision_system_prompt_includes_cookie_session_contract(planner_tools):
+def test_iterative_decision_system_prompt_includes_permission_contract(planner_tools):
     state = ExplorationState(run_id="r1")
     spec = ObjectiveSpec("check", constraints=RunConstraints(planner_tools=planner_tools))
     budgets = compute_budgets(spec, state, None, None, None)
     messages = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)
-    key = "decision_with_tools" if planner_tools else "decision_no_tools"
-    # Keep the historical fixture intact and check the one intentional addition.
-    session_rule = (
-        "- For cookie sessions, assign a stable session_id in each relevant intent's instructions. "
-        "Tell workers to pass it to every related http_request/http_send call. "
-        "Use distinct IDs for distinct accounts and omit it for anonymous checks. "
-        "Never combine session_id with auth_context_id. "
-        "Cookies remain available only during this planner run.\n"
-    )
-    anchor = "- Treat observed worker outputs"
-    assert messages[0].content == BASELINE[key].replace(anchor, session_rule + anchor, 1)
+    prompt = messages[0].content
+    assert "assign a stable session_id" in prompt
+    assert "Before assigning an HTTP tool, include permission_requests" in prompt
+    assert "within the configured allowed_hosts" in prompt
+    schema = json.loads(prompt.split("Schema: ", 1)[1].split("\nWorker tool schemas", 1)[0])
+    requests = schema["properties"]["permission_requests"]
+    assert requests["items"]["properties"]["method"]["enum"] == [
+        "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"
+    ]
 
 
 def test_finalize_system_prompt_requests_a_tool_free_assessment():

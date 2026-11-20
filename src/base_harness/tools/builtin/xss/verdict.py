@@ -120,6 +120,8 @@ class XssObservationStore:
                     record["render_mode"] = observation["render_mode"]
                 if observation.get("observation_kind") in {"reflected", "dom"}:
                     record["observation_kind"] = observation["observation_kind"]
+                    if observation.get("input_location") in {"query", "fragment_query"}:
+                        record["input_location"] = observation["input_location"]
                     for field, label in (
                         ("baseline_url", "baseline_url_sha256"),
                         ("display_url", "probe_url_sha256"),

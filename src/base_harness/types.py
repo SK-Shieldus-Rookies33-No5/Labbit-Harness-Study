@@ -461,7 +461,7 @@ class RunConstraints:
     늦게 끝난 결과는 버려진다(engine/runtime.py 참고).
     """
 
-    max_rounds: int = 4
+    max_rounds: int = 4  # 0이면 실행 시간 제한을 따르는 자동 모드
     max_intents_per_round: int = 4
     max_total_intents: int = 8
     max_total_steps: int = 24
@@ -480,7 +480,6 @@ class RunConstraints:
 
     def __post_init__(self) -> None:
         positive_ints = (
-            "max_rounds",
             "max_intents_per_round",
             "max_total_intents",
             "max_total_steps",
@@ -494,6 +493,8 @@ class RunConstraints:
             value = getattr(self, key)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{key} must be a positive integer")
+        if type(self.max_rounds) is not int or self.max_rounds < 0:
+            raise ValueError("max_rounds must be a non-negative integer")
         if (
             type(self.max_planner_tool_calls_per_round) is not int
             or self.max_planner_tool_calls_per_round < 0
@@ -513,6 +514,8 @@ class RunConstraints:
             object.__setattr__(self, key, float(value))
         if self.max_run_seconds is not None and self.finalize_reserve_s >= self.max_run_seconds:
             raise ValueError("finalize_reserve_s must be less than max_run_seconds")
+        if self.max_rounds == 0 and self.max_run_seconds is None:
+            raise ValueError("max_rounds=0 requires max_run_seconds")
         if type(self.stop_on_worker_failure) is not bool:
             raise ValueError("stop_on_worker_failure must be a boolean")
         raw_tools = self.planner_tools
@@ -581,6 +584,7 @@ class PlannerDecision:
     stop_reason: str = ""
     planner_steps: int = 1
     planner_tool_calls: int = 0
+    permission_requests: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -954,6 +958,7 @@ class EngineEventType(StrEnum):
     PLANNER_TOOL_CALL = "planner_tool_call"
     PLANNER_TOOL_RESULT = "planner_tool_result"
     PLANNER_DECISION = "planner_decision"
+    PERMISSION_DECISION = "permission_decision"
     INTENT_SCHEDULED = "intent_scheduled"
     INTENT_STARTED = "intent_started"
     WORKER_EVENT = "worker_event"

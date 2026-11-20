@@ -91,8 +91,24 @@ def _fields(query: str) -> dict[str, str]:
     return fields
 
 
+def _input_location(mode: str, arguments: dict[str, Any]) -> str:
+    location = arguments.get("input_location")
+    if location is None:
+        location = "query" if mode == "reflected" else "fragment_query"
+    if (mode == "reflected" and location != "query") or (
+        mode == "dom" and location not in {"query", "fragment_query"}
+    ):
+        raise ValueError("unsupported input location")
+    return location
+
+
 def _linked(
-    baseline: Record, probe: Record, mode: str, probe_id: str, parameter: str
+    baseline: Record,
+    probe: Record,
+    mode: str,
+    probe_id: str,
+    parameter: str,
+    input_location: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """Return the probe value and missing evidence, never a vulnerability verdict."""
     missing: list[str] = []
@@ -122,6 +138,7 @@ def _linked(
     value: str | None = None
     if mode not in {"reflected", "dom"}:
         return None, ["지원되는 관찰 유형"]
+    location = _input_location(mode, {"input_location": input_location})
     parts = [base_parts, probe_parts]
     for url, page in zip((baseline_url, probe_url), parts, strict=True):
         path = unquote(page.path, errors="strict")
@@ -135,7 +152,7 @@ def _linked(
             raise ValueError
         if mode == "dom":
             _fields(page.query)
-    if mode == "dom":
+    if mode == "dom" and location == "fragment_query":
         if (
             baseline_url.partition("#")[0] != probe_url.partition("#")[0]
             or before_html != after_html
@@ -153,6 +170,11 @@ def _linked(
             raise ValueError
         if parts[0].path != parts[1].path or probe_id in unquote(parts[0].path):
             raise ValueError
+    elif mode == "dom" and location == "query":
+        if "#" in baseline_url or "#" in probe_url:
+            raise ValueError
+        if before_html != after_html:
+            missing.append("동일한 기준·프로브 서버 HTML")
     elif base_parts.fragment or probe_parts.fragment:
         raise ValueError
     left, right = (_fields(p.query) for p in parts)
@@ -226,8 +248,9 @@ def xss_browser_probe_tool(
         ):
             return ToolOutput("Invalid observation ID or HTTP collection order", is_error=True)
         try:
+            location = _input_location(mode, arguments)
             value, missing = _linked(
-                baseline, probe, mode, probe_id, arguments.get("parameter", "")
+                baseline, probe, mode, probe_id, arguments.get("parameter", ""), location
             )
         except (ValueError, TypeError, AttributeError):
             return ToolOutput("Invalid or sensitive HTTP evidence", is_error=True)
@@ -328,6 +351,7 @@ def xss_browser_probe_tool(
         observation = {
             "source_kind": "browser_runtime",
             "observation_kind": mode,
+            "input_location": location,
             "source_transaction_id": arguments["probe_call_id"],
             "baseline_transaction_id": arguments["baseline_call_id"],
             "baseline_url": baseline_url,
@@ -366,6 +390,7 @@ def xss_browser_probe_tool(
                     "observation_call_id": context.call_id,
                     "source_kind": "browser_runtime",
                     "observation_kind": mode,
+                    "input_location": location,
                     "baseline_transaction_id": arguments["baseline_call_id"],
                     "source_transaction_id": arguments["probe_call_id"],
                     "display_url": _redacted(probe_url),
@@ -409,6 +434,10 @@ def xss_browser_probe_tool(
                 "baseline_call_id": {"type": "string", "minLength": 1},
                 "probe_call_id": {"type": "string", "minLength": 1},
                 "mode": {"type": "string", "enum": ["reflected", "dom"]},
+                "input_location": {
+                    "type": "string",
+                    "enum": ["query", "fragment_query"],
+                },
                 "probe_id": {"type": "string", "minLength": 8, "maxLength": 80},
                 "parameter": {"type": "string", "minLength": 1},
             },
@@ -441,7 +470,10 @@ def _xss_verify_tool(
         baseline_id, probe_id = arguments["baseline_call_id"], arguments["probe_call_id"]
         marker = arguments["probe_id"]
         try:
-            value, missing = _linked(baseline, probe, mode, marker, arguments["parameter"])
+            location = _input_location(mode, arguments)
+            value, missing = _linked(
+                baseline, probe, mode, marker, arguments["parameter"], location
+            )
         except (ValueError, TypeError, AttributeError):
             return ToolOutput("Invalid or sensitive HTTP evidence", is_error=True)
         if any(
@@ -475,6 +507,7 @@ def _xss_verify_tool(
                 value is not None
                 and observation.get("source_kind") == "browser_runtime"
                 and observation.get("observation_kind") == mode
+                and observation.get("input_location") == location
                 and observation.get("source_transaction_id") == probe_id
                 and observation.get("baseline_transaction_id") == baseline_id
                 and observation.get("baseline_url") == baseline["request"]["url"]
@@ -571,6 +604,10 @@ def _xss_verify_tool(
                 "probe_call_id": {"type": "string", "minLength": 1},
                 "probe_id": {"type": "string", "minLength": 8, "maxLength": 80},
                 "parameter": {"type": "string", "minLength": 1},
+                "input_location": {
+                    "type": "string",
+                    "enum": ["query", "fragment_query"],
+                },
                 "observation_call_id": {"type": "string", "minLength": 1},
             },
             "required": ["baseline_call_id", "probe_call_id", "probe_id", "parameter"],

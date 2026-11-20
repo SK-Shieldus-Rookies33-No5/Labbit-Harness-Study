@@ -1,7 +1,7 @@
 # experiments/ — 실험 설정(입력 전용)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
-예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.experiment`)를 쓴다. 로더/스키마는 하나뿐이다.
+예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
 
 | 위치 | 역할 |
 |---|---|
@@ -23,6 +23,7 @@
 | `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환 |
 | `target` | O | `{"base_url": "http://host:port/", "allowed_hosts": ["host:port"]}` — 사용자가 직접 선언한 대상만. `allowed_hosts`에 대상 호스트가 있어야 함 |
 | `budgets` | | `max_rounds`(1–100) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
+| `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/execution-limits.md)) |
 | `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
 | `provider_file` | | provider JSON 경로(아래 경로 규칙) |
@@ -34,6 +35,10 @@
 ## 로컬 기준 설정
 
 [local-baseline.json](local-baseline.json)은 로컬 HTTP 응답의 보안 헤더를 점검하는 예시다. 최종 요약에는 실제로 점검한 엔드포인트와 발견했지만 응답 헤더를 확인하지 못한 엔드포인트를 구분해 기록한다.
+
+[time-limited-baseline.json](time-limited-baseline.json)은 같은 로컬 점검을 `max_rounds: 0`으로 실행하는 예시다. 라운드 수 제한 대신 `timeouts.run_s: 600`을 사용한다. `finalize_reserve_s: 90`이므로 일반 탐색 작업은 최대 510초, 종료 합성은 남은 예약 시간 안에서 진행한다. 전체 intent·모델 단계·도구 호출·무진전 한도는 별도 보호 장치로 계속 적용된다. `max_rounds`를 생략하면 자동 모드가 아니라 기본값 4라운드가 적용된다.
+
+반복 플래너의 결정 JSON이 검증에 실패하면 오류를 이벤트 로그에 남기고, `max_planner_steps_per_round`에 남은 단계가 있을 때 오류 메시지와 함께 같은 라운드의 수정 결정을 한 번 요청한다. 오류가 반복되거나 단계가 남지 않으면 기존처럼 `planner_error`로 종료한다. 재시도까지 허용하려면 해당 값을 최소 2로 둔다.
 
 실험 작성자가 JSON에 목표와 한도를 정한다. 실행자가 CLI에 파일을 지정하면 `load_experiment`가 값을 검증하고, `run_experiment`가 `RunManager`를 통해 엔진을 시작한다. 아래 수치는 이 파일을 선택한 실행에 적용된다.
 
@@ -62,12 +67,12 @@
 
 ```sh
 # 검증 + 유효 설정 출력 (모델·네트워크·서버 없음, 키를 읽지 않음)
-uv run python -m base_harness.experiment check experiments/local-baseline.json
+uv run run-plan check experiments/local-baseline.json
 # 실행 (실제 모델 호출 — 키는 provider JSON의 api_key_env; 대상은 직접 띄워 둔다)
-uv run python -m base_harness.experiment run experiments/local-baseline.json \
+uv run run-plan run experiments/local-baseline.json \
     [--provider-file providers/<name>.json] [--out-dir DIR]
 ```
-콘솔 스크립트: `base-harness-experiment`. 종료 코드: 목표 달성 0 · 실패 1 · 미완료 2 · 취소 130,
+콘솔 스크립트: `run-plan`. 종료 코드: 목표 달성 0 · 실패 1 · 미완료 2 · 취소 130,
 설정 오류 64(메시지만 출력, 트레이스백 없음), 인자 사용법 오류 2(argparse).
 
 Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, provider_file=None)`.

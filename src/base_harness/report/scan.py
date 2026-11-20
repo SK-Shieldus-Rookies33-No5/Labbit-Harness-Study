@@ -421,6 +421,14 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 )
             ):
                 return False
+            default_location = "query" if variant == "reflected" else "fragment_query"
+            input_location = args.get("input_location", default_location)
+            if (
+                not isinstance(input_location, str)
+                or input_location not in {"query", "fragment_query"}
+                or (variant == "reflected" and input_location != "query")
+            ):
+                return False
             try:
                 content = json.loads(result_data.get("content", ""))
             except (TypeError, ValueError):
@@ -474,12 +482,15 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 and browser_content.get("http_record_sha256") == hashes
                 and isinstance(browser_args, dict)
                 and browser_args.get("mode") == variant
+                and browser_args.get("input_location", default_location) == input_location
+                and browser_content.get("input_location", default_location) == input_location
                 and browser_args.get("parameter") == args["parameter"]
                 and browser_args.get("probe_id") == args["probe_id"]
                 and browser_args.get("baseline_call_id") == args["baseline_call_id"]
                 and browser_args.get("probe_call_id") == args["probe_call_id"]
                 and ob.get("source_kind") == "browser_runtime"
                 and ob.get("observation_kind") == variant
+                and ob.get("input_location", default_location) == input_location
                 and ob.get("baseline_transaction_id") == args["baseline_call_id"]
                 and ob.get("source_transaction_id") == args["probe_call_id"]
                 and ob.get("display_url") == finding.target
