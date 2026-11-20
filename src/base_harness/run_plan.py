@@ -229,6 +229,7 @@ _TIME_FIELDS: dict[str, str] = {  # timeouts JSON 키 -> RunConstraints 필드 (
 _NULLABLE_TIMES = frozenset({"run_s", "planner_round_s", "request_s"})
 _TIME_MAX_S = 86_400
 WAIT_GRACE_S = 60.0  # 파생 run_wait_s = run_s + 이 값(엔진이 run_s 안에 끝내고 남는 여유)
+CANCEL_WAIT_TIMEOUT_S = 15.0  # 취소 요청 후 정상 종료를 추가로 기다리는 상한(초)
 _LOOP_RANGES: dict[str, tuple[int, int]] = {
     "max_steps": (1, 200),
     "max_tool_calls": (1, 1000),
@@ -449,7 +450,7 @@ def _run_lifecycle(
     except (TimeoutError, KeyboardInterrupt) as exc:
         manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
         try:
-            return manager.wait(run_id, timeout_s=15.0)
+            return manager.wait(run_id, timeout_s=CANCEL_WAIT_TIMEOUT_S)
         except TimeoutError:
             # Cancellation is still settling. The caller reports this non-terminal snapshot.
             return manager.get_snapshot(run_id)

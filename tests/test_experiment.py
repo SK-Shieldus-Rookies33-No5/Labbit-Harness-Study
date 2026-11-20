@@ -46,12 +46,13 @@ def test_lifecycle_returns_current_snapshot_if_cancel_does_not_settle() -> None:
             calls.append(("snapshot", run_id))
             return current_snapshot
 
+    assert exp.CANCEL_WAIT_TIMEOUT_S == 15.0
     assert exp._run_lifecycle(Manager(), object(), "run", 3.0) is current_snapshot
     assert calls == [
         ("start", "run", True),
         ("wait", 3.0),
         ("cancel", "TimeoutError: stop requested"),
-        ("wait", 15.0),
+        ("wait", exp.CANCEL_WAIT_TIMEOUT_S),
         ("snapshot", "run"),
     ]
 
