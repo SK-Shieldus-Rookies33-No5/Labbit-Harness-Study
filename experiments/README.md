@@ -22,7 +22,6 @@
 | `name` | O | `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`; run_id 접두사 |
 | `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환 |
 | `target` | O | `{"base_url": "http://host:port/", "allowed_hosts": ["host:port"]}` — 사용자가 직접 선언한 대상만. `allowed_hosts`에 대상 호스트가 있어야 함 |
-| `budgets` | | `max_rounds`(1–100) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/execution-limits.md)) |
 | `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
@@ -68,10 +67,22 @@
 ```sh
 # 검증 + 유효 설정 출력 (모델·네트워크·서버 없음, 키를 읽지 않음)
 uv run run-plan check experiments/local-baseline.json
+uv run python app.py check experiments/local-baseline.json
 # 실행 (실제 모델 호출 — 키는 provider JSON의 api_key_env; 대상은 직접 띄워 둔다)
-uv run run-plan run experiments/local-baseline.json \
-    [--provider-file providers/<name>.json] [--out-dir DIR]
+uv run run-plan run experiments/local-baseline.json
+uv run python app.py experiments/local-baseline.json
+# allowed_hosts 안의 유효한 HTTP 권한 요청만 자동 승인
+uv run python app.py experiments/local-baseline.json --auto-approve-in-scope
 ```
+
+`app.py`에 실험 JSON만 전달하면 `run-plan run`과 같은 실행을 시작한다. 설정 확인은
+`app.py check`를 쓴다. 기본 실행에서는 플래너가 제안한 HTTP 도구·메서드·URL
+패턴·호출 횟수를 대화형 터미널에 표시하고 `y` 입력 후 워커에 반영한다.
+`--auto-approve-in-scope`는 이 검토 입력을 생략한다. 제안 URL의 호스트가
+`target.allowed_hosts` 밖이면 어느 방식에서도 거부한다. 승인 파일은 필요하지 않다.
+승인된 범위와 호출 예산은 실행 중에만 적용되고, 승인 방식은
+`experiment.effective.json`의 `permission_approval`에 기록된다.
+
 콘솔 스크립트: `run-plan`. 종료 코드: 목표 달성 0 · 실패 1 · 미완료 2 · 취소 130,
 설정 오류 64(메시지만 출력, 트레이스백 없음), 인자 사용법 오류 2(argparse).
 
@@ -89,5 +100,5 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 
 ## 한계
 
-프로그램에서만 다루는 것(JSON 아님): 승인(approvals)·`planner_tools`·reporter/search 옵션
+프로그램에서만 다루는 것(JSON 아님): 사전 승인 파일(approvals)·`planner_tools`·reporter/search 옵션
 (해당 공개 API가 JSON 설정을 받지 않음). 모델 재시도·타임아웃은 provider JSON이 정한다. live 실행은 모델 비용이 든다.

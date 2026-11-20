@@ -10,7 +10,7 @@
 | `src/base_harness/` | 워커 CLI `run-worker`, 실행 명세 CLI `run-plan`, 하네스 라이브러리 |
 | [experiments/](experiments/README.md) | 플래너와 워커가 수행할 실행 명세 JSON (`run-plan` 입력) |
 | [examples/](examples/README.md) | 한국어 매뉴얼, 단계별 사용법 스크립트 (`01_http_tools` … `04_reporting`), XSS URL 점검 실행기, CLI 입력 `scan-plan.json` |
-| [approvals/](approvals/) | CLI 승인 기록 파일과 형식 예시 |
+| [approvals/](approvals/) | 파일 방식 승인의 형식 예시 (`app.py` 자동 탐색은 파일 없이 시작 가능) |
 | `providers/` | 모델 설정 `provider-1` JSON (비밀값 없음, `api_key_env`는 환경 변수 **이름**) |
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
 | `runs/` | 생성되는 산출물 (git 비추적) |
@@ -38,9 +38,9 @@ uv run python app.py check experiments/local-baseline.json # 루트 진입점으
 2. `providers/<name>.json`을 고르고, 그 `api_key_env`가 가리키는 환경 변수(또는 `.env`)에 키를 둔다.
 
 ```sh
-uv run run-worker --provider-preflight --provider-file providers/<name>.json   # 네트워크 없는 설정 점검
+uv run run-worker --provider-preflight --provider-file providers/basalt.json   # 네트워크 없는 설정 점검
 uv run run-plan run experiments/local-baseline.json \
-    --provider-file providers/<name>.json [--out-dir runs/my-run]                # live 실행, 산출물은 runs/ 아래
+    --provider-file providers/basalt.json --out-dir runs/my-run                  # live 실행, 산출물은 runs/ 아래
 uv run python app.py experiments/local-baseline.json  # 루트 진입점으로 live 실행
 uv run python app.py experiments/local-baseline.json --auto-approve-in-scope
                                                            # allowed_hosts 내 권한 요청 자동 승인
@@ -51,6 +51,11 @@ uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"     
 [examples/README.md](examples/README.md)를 본다. 모두 사용자가 지정한 `--target`에 실제 API를 호출한다.
 실험 스키마와 경로·우선순위 규칙은 [experiments/README.md](experiments/README.md),
 프롬프트 구조는 [prompts/README.md](prompts/README.md)에 있다.
+
+`bank.ctype.cloud` 실험은 `uv run python app.py experiments/bank-file-download.json`으로
+실행한다. 터미널에서 권한 요청을 검토해 `y`로 승인하거나, 같은 명령에
+`--auto-approve-in-scope`를 붙여 `target.allowed_hosts` 안의 유효한 요청을 자동 승인한다.
+두 방식 모두 승인 파일은 필요하지 않다.
 
 검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
 실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
