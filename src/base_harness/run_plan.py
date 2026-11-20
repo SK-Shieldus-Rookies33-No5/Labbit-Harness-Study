@@ -35,12 +35,14 @@ from uuid import uuid4
 
 from base_harness.app import Harness
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
 from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
     RunConstraints,
+    RunSnapshot,
     ScopeSpec,
     objective_exit_code,
 )
@@ -437,6 +439,22 @@ def _review_permissions(requests: tuple[Approval, ...]) -> bool:
         return False
 
 
+def _run_lifecycle(
+    manager: RunManager, spec: ObjectiveSpec, run_id: str, wait_timeout_s: float
+) -> RunSnapshot:
+    """Start the run and select the latest snapshot after a bounded cancellation wait."""
+    manager.start_run(spec, run_id=run_id, background=True)
+    try:
+        return manager.wait(run_id, timeout_s=wait_timeout_s)
+    except (TimeoutError, KeyboardInterrupt) as exc:
+        manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
+        try:
+            return manager.wait(run_id, timeout_s=15.0)
+        except TimeoutError:
+            # Cancellation is still settling. The caller reports this non-terminal snapshot.
+            return manager.get_snapshot(run_id)
+
+
 def run_experiment(
     cfg: ExperimentConfig,
     *,
@@ -497,17 +515,7 @@ def run_experiment(
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
     manager = harness.create_manager(out_dir=base_dir, permission_reviewer=reviewer)
     try:
-        manager.start_run(spec, run_id=run_id, background=True)
-        try:
-            snapshot = manager.wait(run_id, timeout_s=cfg.wait_timeout_s)
-        except (TimeoutError, KeyboardInterrupt) as exc:
-            manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
-            try:
-                snapshot = manager.wait(run_id, timeout_s=15.0)
-            except TimeoutError:
-                # Still settling after cancel: report the current (non-terminal) snapshot;
-                # a missing/non-terminal outcome maps to exit code 1.
-                snapshot = manager.get_snapshot(run_id)
+        snapshot = _run_lifecycle(manager, spec, run_id, cfg.wait_timeout_s)
         result = manager.get_result(run_id)
         outcome = result.objective_outcome if result is not None else None
         artifacts = manager.get_artifacts(run_id)

@@ -259,6 +259,12 @@ class ExplorationEngine:
             worker_run_id: str = "",
             **data: Any,
         ) -> EngineEvent:
+            """Assign sequence and deliver callbacks synchronously in that same order.
+
+            The callback runs under event_lock by design. Moving it outside the lock
+            would let concurrent planner and worker threads deliver events out of order.
+            A slow callback therefore applies backpressure to event producers.
+            """
             nonlocal seq_counter
             name = event.value if isinstance(event, EngineEventType) else str(event)
             with event_lock:
@@ -1292,6 +1298,19 @@ class _RunAccumulator:
                     self._seen_tool_observations.add(obs_sig)
                     new_observations = True
 
+        login_failures = [
+            act for act in summary.tool_activities
+            if act.tool_name == "browser_login" and act.status is not ToolStatus.OK
+        ]
+        if login_failures:
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "authentication_failed",
+                login_failures[-1].preview or "browser login did not complete",
+                len(login_failures),
+            )
+
         new_transactions = False
         for transaction_id in summary.transaction_ids:
             tx_sig = (summary.worker_run_id, transaction_id)
@@ -1330,13 +1349,14 @@ class _RunAccumulator:
             novel_text = True
 
         if summary.tool_error_count and _only_tool_errors(summary):
-            self.add_incomplete(
-                intent.id,
-                summary.round_index,
-                "tool_errors",
-                summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
-                summary.tool_error_count,
-            )
+            if not login_failures:
+                self.add_incomplete(
+                    intent.id,
+                    summary.round_index,
+                    "tool_errors",
+                    summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
+                    summary.tool_error_count,
+                )
             return False
         if summary.stop_reason is not StopReason.COMPLETED:
             self.add_incomplete(

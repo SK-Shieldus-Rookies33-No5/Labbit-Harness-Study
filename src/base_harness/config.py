@@ -186,7 +186,7 @@ class HarnessConfig:
                 repeat_safe_get_targets=_csv(
                     env, "HARNESS_XSS_REPEAT_SAFE_GET_TARGETS", d_policy.repeat_safe_get_targets
                 ),
-                approvals=_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
+                approvals=load_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
         )
@@ -413,7 +413,7 @@ _APPROVAL_REQUIRED = ("approval_ref", "tool", "method", "url")
 _APPROVAL_OPTIONAL = ("max_calls", "expires_at", "note")
 
 
-def _approvals(path: str) -> tuple[Approval, ...]:
+def load_approvals(path: str | os.PathLike[str]) -> tuple[Approval, ...]:
     """승인 기록 파일(JSON 배열)을 읽는다. 형식 오류는 시작 시점에 실패한다."""
     if not path:
         return ()

@@ -35,6 +35,7 @@ from base_harness.types import (
     EvidenceSnapshot,
     ExportArtifact,
     ExportFormat,
+    Verdict,
     VulnerabilityRecord,
     to_jsonable,
 )
@@ -384,6 +385,17 @@ def render_report_json(result: EngineRunResult) -> str:
         "final_synthesis": mask_export_text(result.final_synthesis),
         "synthesis_status": result.synthesis_status.value,
         "incomplete_work": mask_export_mapping(result.incomplete_work),
+        "summary": {
+            "confirmed_findings": sum(
+                v.finding.verdict is Verdict.FAIL for v in result.vulnerabilities
+            ),
+            "review_findings": sum(
+                v.finding.verdict is Verdict.REVIEW for v in result.vulnerabilities
+            ),
+            "authenticated_exploration_incomplete": any(
+                work.reason == "authentication_failed" for work in result.incomplete_work
+            ),
+        },
         "objective": mask_export_mapping(result.objective),
         "started_at": result.started_at,
         "ended_at": result.ended_at,
@@ -440,8 +452,14 @@ def render_report_markdown(result: EngineRunResult) -> str:
         f"- **Total Tool Calls Used (Planner + Workers):** {result.state.tool_calls_used} "
         f"(planner={result.state.planner_tool_calls_used})",
         f"- **Vulnerabilities Recorded:** {len(result.vulnerabilities)}",
+        f"- **Confirmed Findings (FAIL):** "
+        f"{sum(v.finding.verdict is Verdict.FAIL for v in result.vulnerabilities)}",
+        f"- **Needs Review (REVIEW):** "
+        f"{sum(v.finding.verdict is Verdict.REVIEW for v in result.vulnerabilities)}",
         f"- **Evidence Snapshots:** {len(result.evidence_snapshots)}",
     ]
+    if any(work.reason == "authentication_failed" for work in result.incomplete_work):
+        lines.append("- **Authenticated Exploration:** Incomplete (browser login failed)")
     if result.error:
         lines.append(f"- **Error:** {cell(result.error)}")
     if result.skipped_intent_ids:

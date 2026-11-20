@@ -1,0 +1,11 @@
+[
+  {
+    "approval_ref": "LOGIN-001",
+    "tool": "http_send",
+    "method": "POST",
+    "url": "https://example.invalid/login",
+    "max_calls": 1,
+    "expires_at": "2000-01-01T00:00:00+00:00",
+    "note": "제공받은 계정으로 로그인 1회. 사용 전에 승인된 로그인 제출 URL과 만료 시각을 설정한다."
+  }
+]

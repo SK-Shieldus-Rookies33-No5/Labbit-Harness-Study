@@ -27,6 +27,35 @@ BASE = {
 }
 
 
+def test_lifecycle_returns_current_snapshot_if_cancel_does_not_settle() -> None:
+    calls = []
+    current_snapshot = object()
+
+    class Manager:
+        def start_run(self, spec, *, run_id, background):
+            calls.append(("start", run_id, background))
+
+        def wait(self, run_id, *, timeout_s):
+            calls.append(("wait", timeout_s))
+            raise TimeoutError("still running")
+
+        def cancel_run(self, run_id, *, reason):
+            calls.append(("cancel", reason))
+
+        def get_snapshot(self, run_id):
+            calls.append(("snapshot", run_id))
+            return current_snapshot
+
+    assert exp._run_lifecycle(Manager(), object(), "run", 3.0) is current_snapshot
+    assert calls == [
+        ("start", "run", True),
+        ("wait", 3.0),
+        ("cancel", "TimeoutError: stop requested"),
+        ("wait", 15.0),
+        ("snapshot", "run"),
+    ]
+
+
 def write(tmp_path: Path, data, name="exp.json") -> Path:
     path = tmp_path / name
     path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")

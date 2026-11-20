@@ -36,6 +36,25 @@ def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None
     assert tool.mutating and tool.url_params == ("url",)
 
 
+def test_browser_login_reports_failure_stage_without_leaking_exception_text(monkeypatch) -> None:
+    def missing_dependency(args, policy, timeout):
+        raise module.BrowserLoginError("dependency", "Playwright is not installed")
+
+    monkeypatch.setattr(module, "_browser_login", missing_dependency)
+    tool = module.browser_login_tool(AuthContextStore(), POLICY)
+    output = tool.handler({"url": LOGIN, "context_id": "test"}, ToolContext("run", "call"))
+    assert output.is_error
+    assert "dependency: Playwright is not installed" in output.content
+
+    def unsafe_exception(args, policy, timeout):
+        raise RuntimeError("password=private-secret")
+
+    monkeypatch.setattr(module, "_browser_login", unsafe_exception)
+    output = tool.handler({"url": LOGIN, "context_id": "test"}, ToolContext("run", "call"))
+    assert "unexpected_error: RuntimeError" in output.content
+    assert "private-secret" not in output.content
+
+
 def test_browser_login_is_in_run_catalog_and_requires_post_approval() -> None:
     tools = default_tools(
         TransactionStore(), ToolLimits(), auth_store=AuthContextStore(),

@@ -1,7 +1,7 @@
 {
   "schema_version": "experiment-1",
   "name": "bank-file-download",
-  "objective": "On {base_url}, independently discover board pages and file download links from observed same-origin HTML, JavaScript references, and API responses. Confirm candidate endpoints by requesting them; do not assume endpoint names or query parameters. If a real downloadable attachment is found, compare its normal GET response with bounded path-variation probes derived from that same attachment, then repeat the normal request. Use only this host. Do not request guessed private files, system files, or unrelated users' attachments. Record exact HTTP evidence IDs, request and response differences, and authentication or discovery gaps. Report REVIEW unless a registered dedicated verifier produces a supported verdict; do not infer PASS or FAIL from status codes alone. Separate completed probes from untested candidates in the final summary.",
+  "objective": "On {base_url}, independently discover board pages and file download links from observed same-origin HTML, JavaScript references, and API responses. Confirm candidate endpoints by requesting them; do not assume endpoint names or query parameters. If a real downloadable attachment is found, compare its normal GET response with bounded path-variation probes derived from that same attachment, then repeat the normal request. Use only this host. Do not request guessed private files, system files, or unrelated users' attachments. Record exact HTTP evidence IDs, request and response differences, and authentication or discovery gaps. Report REVIEW unless a registered dedicated verifier produces a supported verdict; do not infer PASS or FAIL from status codes alone. Separate completed probes from untested candidates in the final summary. ID,PW : test1, xptmxm1!@",
   "target": {
     "base_url": "https://bank.ctype.cloud/",
     "allowed_hosts": [
@@ -10,18 +10,18 @@
   },
   "budgets": {
     "max_rounds": 0,
-    "max_intents_per_round": 3,
-    "max_total_intents": 100,
-    "max_total_steps": 500,
+    "max_intents_per_round": 50,
+    "max_total_intents": 200,
+    "max_total_steps": 1000,
     "max_total_tool_calls": 600,
-    "max_concurrency": 1,
-    "max_no_progress_rounds": 3,
-    "max_planner_steps_per_round": 2,
-    "max_planner_tool_calls_per_round": 0
+    "max_concurrency": 4,
+    "max_no_progress_rounds": 10,
+    "max_planner_steps_per_round": 20,
+    "max_planner_tool_calls_per_round": 10
   },
   "loop": {
-    "max_steps": 12,
-    "max_tool_calls": 20,
+    "max_steps": 120,
+    "max_tool_calls": 80,
     "repeat_call_limit": 3
   },
   "timeouts": {
@@ -31,7 +31,7 @@
     "finalize_reserve_s": 90,
     "tool_s": 30
   },
-  "provider_file": "../providers/basalt.json",
+  "provider_file": "../providers/openai-gpt-6-luna.json",
   "output": {
     "dir": "../runs/experiments/bank-file-download"
   }

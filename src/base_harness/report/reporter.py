@@ -619,6 +619,11 @@ def _render_revision_json(
             "synthesis_status": result.synthesis_status.value,
             "incomplete_work_total": len(result.incomplete_work),
             "vulnerabilities_total": len(result.vulnerabilities),
+            "confirmed_findings": verdict_counts[Verdict.FAIL.value],
+            "review_findings": verdict_counts[Verdict.REVIEW.value],
+            "authenticated_exploration_incomplete": any(
+                work.reason == "authentication_failed" for work in result.incomplete_work
+            ),
             "evidence_snapshots_total": len(result.evidence_snapshots),
             "verdicts": verdict_counts,
             "vulnerability_statuses": status_counts,
@@ -707,8 +712,14 @@ def _render_revision_markdown(
             f"({result.state.planner_tool_calls_used}) |"
         ),
         f"| Vulnerabilities | {len(result.vulnerabilities)} |",
+        f"| Confirmed Findings (FAIL) | "
+        f"{sum(v.finding.verdict is Verdict.FAIL for v in result.vulnerabilities)} |",
+        f"| Needs Review (REVIEW) | "
+        f"{sum(v.finding.verdict is Verdict.REVIEW for v in result.vulnerabilities)} |",
         f"| Evidence Snapshots | {len(result.evidence_snapshots)} |",
     ]
+    if any(work.reason == "authentication_failed" for work in result.incomplete_work):
+        lines.append("| Authenticated Exploration | Incomplete (browser login failed) |")
     if note:
         lines.append(f"| Revision Note | {_cell(note)} |")
     if result.error:

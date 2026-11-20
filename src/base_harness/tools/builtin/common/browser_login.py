@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -11,6 +12,19 @@ from urllib.parse import urlsplit
 from base_harness.config import PolicyConfig
 from base_harness.tools.auth import AuthContextStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+
+class BrowserLoginError(RuntimeError):
+    def __init__(self, stage: str, reason: str) -> None:
+        self.stage = stage
+        super().__init__(reason)
+
+
+def _at_stage(stage: str, action: Callable[[], Any]) -> Any:
+    try:
+        return action()
+    except Exception as exc:
+        raise BrowserLoginError(stage, type(exc).__name__) from exc
 
 
 def _origin(url: str) -> str:
@@ -32,7 +46,7 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        raise RuntimeError("Playwright is not installed") from exc
+        raise BrowserLoginError("dependency", "Playwright is not installed") from exc
 
     login_url = args["url"]
     page_url = args["page_url"]
@@ -54,10 +68,16 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
             browser = playwright.chromium.launch(headless=True, channel="chrome")
         except Exception as chrome_error:
             if not Path(playwright.chromium.executable_path).exists():
-                raise RuntimeError("Chrome or Playwright Chromium unavailable") from chrome_error
-            browser = playwright.chromium.launch(headless=True)
+                raise BrowserLoginError(
+                    "browser_launch", "Chrome or Playwright Chromium unavailable"
+                ) from chrome_error
+            browser = _at_stage(
+                "browser_launch", lambda: playwright.chromium.launch(headless=True)
+            )
         try:
-            context = browser.new_context(service_workers="block")
+            context = _at_stage(
+                "browser_context", lambda: browser.new_context(service_workers="block")
+            )
             counts = {"requests": 0, "writes": 0}
 
             def route_request(route: Any) -> None:
@@ -80,26 +100,42 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
             if not hasattr(context, "route_web_socket"):
                 raise RuntimeError("WebSocket routing is required")
             context.route_web_socket("**/*", lambda socket: socket.close())
-            page = context.new_page()
-            page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms())
+            page = _at_stage("browser_context", context.new_page)
+            _at_stage(
+                "page_navigation",
+                lambda: page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms()),
+            )
             if _origin(page.url) != origin:
                 raise RuntimeError("login page left approved origin")
-            page.locator(args["user_selector"]).fill(args["user_id"], timeout=remaining_ms())
-            page.locator(args["password_selector"]).fill(args["password"], timeout=remaining_ms())
-            page.locator(args["submit_selector"]).click(timeout=remaining_ms())
+            _at_stage(
+                "login_form",
+                lambda: page.locator(args["user_selector"]).fill(
+                    args["user_id"], timeout=remaining_ms()
+                ),
+            )
+            _at_stage(
+                "login_form",
+                lambda: page.locator(args["password_selector"]).fill(
+                    args["password"], timeout=remaining_ms()
+                ),
+            )
+            _at_stage(
+                "login_submit",
+                lambda: page.locator(args["submit_selector"]).click(timeout=remaining_ms()),
+            )
             storage_key = args["storage_key"]
             token_field = args["token_field"]
-            page.wait_for_function(
+            _at_stage("session_token", lambda: page.wait_for_function(
                 "([key, field]) => { try { const value = JSON.parse(sessionStorage.getItem(key)); "
                 "return typeof value?.[field] === 'string' && value[field].length > 0; "
                 "} catch { return false; } }",
                 arg=[storage_key, token_field],
                 timeout=remaining_ms(),
-            )
-            token = page.evaluate(
+            ))
+            token = _at_stage("session_token", lambda: page.evaluate(
                 "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
                 [storage_key, token_field],
-            )
+            ))
             if counts["writes"] != 1 or not isinstance(token, str) or not token:
                 raise RuntimeError("login did not produce an approved authenticated session")
             remaining_ms()
@@ -122,9 +158,17 @@ def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> To
                 origin=_origin(args["url"]),
                 headers={"Authorization": f"Bearer {token}"},
             )
-        except Exception:
+        except BrowserLoginError as exc:
             return ToolOutput(
-                "Browser login failed; no authentication context was registered", is_error=True
+                f"Browser login failed at {exc.stage}: {exc}; "
+                "no authentication context was registered",
+                is_error=True,
+            )
+        except Exception as exc:
+            return ToolOutput(
+                f"Browser login failed at unexpected_error: {type(exc).__name__}; "
+                "no authentication context was registered",
+                is_error=True,
             )
         return ToolOutput(json.dumps({"authenticated": True, "auth_context_id": context_id}))
 
