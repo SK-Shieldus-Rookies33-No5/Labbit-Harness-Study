@@ -38,6 +38,7 @@ from .revalidation import (
     _utc_now_iso,
     load_revalidation_history,
 )
+from .summary import summarize_findings
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -586,10 +587,7 @@ def _render_revision_json(
     issues: tuple[str, ...],
 ) -> str:
     base_payload = _mask_report_payload_urls(to_jsonable(result))
-    verdict_counts = {
-        v.value: sum(1 for vuln in result.vulnerabilities if vuln.finding.verdict is v)
-        for v in Verdict
-    }
+    findings_summary = summarize_findings(result)
     status_counts = {
         s.value: sum(1 for vuln in result.vulnerabilities if vuln.status is s)
         for s in VulnerabilityStatus
@@ -618,14 +616,14 @@ def _render_revision_json(
             "objective_outcome": result.objective_outcome.value,
             "synthesis_status": result.synthesis_status.value,
             "incomplete_work_total": len(result.incomplete_work),
-            "vulnerabilities_total": len(result.vulnerabilities),
-            "confirmed_findings": verdict_counts[Verdict.FAIL.value],
-            "review_findings": verdict_counts[Verdict.REVIEW.value],
-            "authenticated_exploration_incomplete": any(
-                work.reason == "authentication_failed" for work in result.incomplete_work
+            "vulnerabilities_total": findings_summary.total_vulnerabilities,
+            "confirmed_findings": findings_summary.confirmed_findings,
+            "review_findings": findings_summary.review_findings,
+            "authenticated_exploration_incomplete": (
+                findings_summary.authenticated_exploration_incomplete
             ),
             "evidence_snapshots_total": len(result.evidence_snapshots),
-            "verdicts": verdict_counts,
+            "verdicts": dict(findings_summary.verdict_counts),
             "vulnerability_statuses": status_counts,
             "revalidation_statuses": reval_counts,
             "binding_accepted": sum(1 for o in binding_outcomes if o.accepted),
@@ -684,6 +682,7 @@ def _render_revision_markdown(
     history: ReportHistory,
     issues: tuple[str, ...],
 ) -> str:
+    findings_summary = summarize_findings(result)
     snaps_by_id = {s.snapshot_id: s for s in result.evidence_snapshots}
     reval_by_vuln: dict[str, list[RevalidationHistoryEntry]] = {}
     for entry in revalidation_entries:
@@ -711,14 +710,12 @@ def _render_revision_markdown(
             f"| Total Tool Calls (Planner) | {result.state.tool_calls_used} "
             f"({result.state.planner_tool_calls_used}) |"
         ),
-        f"| Vulnerabilities | {len(result.vulnerabilities)} |",
-        f"| Confirmed Findings (FAIL) | "
-        f"{sum(v.finding.verdict is Verdict.FAIL for v in result.vulnerabilities)} |",
-        f"| Needs Review (REVIEW) | "
-        f"{sum(v.finding.verdict is Verdict.REVIEW for v in result.vulnerabilities)} |",
+        f"| Vulnerabilities | {findings_summary.total_vulnerabilities} |",
+        f"| Confirmed Findings (FAIL) | {findings_summary.confirmed_findings} |",
+        f"| Needs Review (REVIEW) | {findings_summary.review_findings} |",
         f"| Evidence Snapshots | {len(result.evidence_snapshots)} |",
     ]
-    if any(work.reason == "authentication_failed" for work in result.incomplete_work):
+    if findings_summary.authenticated_exploration_incomplete:
         lines.append("| Authenticated Exploration | Incomplete (browser login failed) |")
     if note:
         lines.append(f"| Revision Note | {_cell(note)} |")
@@ -727,7 +724,7 @@ def _render_revision_markdown(
 
     lines.extend(["", "## Summary", "", "| Category | Metric | Count |", "| --- | --- | --- |"])
     for verdict in Verdict:
-        count = sum(1 for v in result.vulnerabilities if v.finding.verdict is verdict)
+        count = findings_summary.verdict_counts[verdict.value]
         lines.append(f"| Verdict | {verdict.value} | {count} |")
     for rstatus in RevalidationStatus:
         count = sum(1 for v in result.vulnerabilities if v.revalidation_status is rstatus)

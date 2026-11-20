@@ -35,10 +35,11 @@ from base_harness.types import (
     EvidenceSnapshot,
     ExportArtifact,
     ExportFormat,
-    Verdict,
     VulnerabilityRecord,
     to_jsonable,
 )
+
+from .summary import summarize_findings
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
@@ -374,6 +375,7 @@ def _sanitized_snapshot_payload(snap: EvidenceSnapshot) -> dict[str, Any]:
 def render_report_json(result: EngineRunResult) -> str:
     """Render secret-masked, host-path-free EngineRunResult JSON."""
     _validate_run_isolation(result)
+    summary = summarize_findings(result)
     payload = {
         "schema_version": EXPORT_SCHEMA_VERSION,
         "run_id": result.run_id,
@@ -386,14 +388,10 @@ def render_report_json(result: EngineRunResult) -> str:
         "synthesis_status": result.synthesis_status.value,
         "incomplete_work": mask_export_mapping(result.incomplete_work),
         "summary": {
-            "confirmed_findings": sum(
-                v.finding.verdict is Verdict.FAIL for v in result.vulnerabilities
-            ),
-            "review_findings": sum(
-                v.finding.verdict is Verdict.REVIEW for v in result.vulnerabilities
-            ),
-            "authenticated_exploration_incomplete": any(
-                work.reason == "authentication_failed" for work in result.incomplete_work
+            "confirmed_findings": summary.confirmed_findings,
+            "review_findings": summary.review_findings,
+            "authenticated_exploration_incomplete": (
+                summary.authenticated_exploration_incomplete
             ),
         },
         "objective": mask_export_mapping(result.objective),
@@ -426,6 +424,7 @@ def render_report_json(result: EngineRunResult) -> str:
 def render_report_markdown(result: EngineRunResult) -> str:
     """Render secret-masked, host-path-free Markdown summary from an EngineRunResult."""
     _validate_run_isolation(result)
+    summary = summarize_findings(result)
 
     def cell(val: Any) -> str:
         return (
@@ -451,14 +450,12 @@ def render_report_markdown(result: EngineRunResult) -> str:
         f"(planner={result.state.planner_steps_used})",
         f"- **Total Tool Calls Used (Planner + Workers):** {result.state.tool_calls_used} "
         f"(planner={result.state.planner_tool_calls_used})",
-        f"- **Vulnerabilities Recorded:** {len(result.vulnerabilities)}",
-        f"- **Confirmed Findings (FAIL):** "
-        f"{sum(v.finding.verdict is Verdict.FAIL for v in result.vulnerabilities)}",
-        f"- **Needs Review (REVIEW):** "
-        f"{sum(v.finding.verdict is Verdict.REVIEW for v in result.vulnerabilities)}",
+        f"- **Vulnerabilities Recorded:** {summary.total_vulnerabilities}",
+        f"- **Confirmed Findings (FAIL):** {summary.confirmed_findings}",
+        f"- **Needs Review (REVIEW):** {summary.review_findings}",
         f"- **Evidence Snapshots:** {len(result.evidence_snapshots)}",
     ]
-    if any(work.reason == "authentication_failed" for work in result.incomplete_work):
+    if summary.authenticated_exploration_incomplete:
         lines.append("- **Authenticated Exploration:** Incomplete (browser login failed)")
     if result.error:
         lines.append(f"- **Error:** {cell(result.error)}")
