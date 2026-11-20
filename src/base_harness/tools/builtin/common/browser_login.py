@@ -23,6 +23,8 @@ class BrowserLoginError(RuntimeError):
 def _at_stage(stage: str, action: Callable[[], Any]) -> Any:
     try:
         return action()
+    except BrowserLoginError:
+        raise
     except Exception as exc:
         raise BrowserLoginError(stage, type(exc).__name__) from exc
 
@@ -50,17 +52,25 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
 
     login_url = args["url"]
     page_url = args["page_url"]
-    origin = _origin(login_url)
-    if _origin(page_url) != origin or policy.url_scope_error("page_url", page_url):
-        raise ValueError("login page is outside approved origin or scope")
+    try:
+        origin = _origin(login_url)
+        page_origin = _origin(page_url)
+    except ValueError as exc:
+        raise BrowserLoginError("input_validation", "invalid browser URL") from exc
+    if page_origin != origin or policy.url_scope_error("page_url", page_url):
+        raise BrowserLoginError(
+            "input_validation", "login page is outside approved origin or scope"
+        )
     if urlsplit(login_url).query or urlsplit(login_url).fragment:
-        raise ValueError("login endpoint must not contain query or fragment")
+        raise BrowserLoginError(
+            "input_validation", "login endpoint must not contain query or fragment"
+        )
     deadline = time.monotonic() + max(1, timeout_s - 2)
 
     def remaining_ms() -> int:
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining < 1000:
-            raise RuntimeError("browser login deadline exceeded")
+            raise BrowserLoginError("deadline", "browser login deadline exceeded")
         return min(remaining, 10000)
 
     with sync_playwright() as playwright:
@@ -96,17 +106,24 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                 else:
                     route.continue_()
 
-            context.route("**/*", route_request)
+            _at_stage("request_routing", lambda: context.route("**/*", route_request))
             if not hasattr(context, "route_web_socket"):
-                raise RuntimeError("WebSocket routing is required")
-            context.route_web_socket("**/*", lambda socket: socket.close())
+                raise BrowserLoginError("websocket_routing", "WebSocket routing is required")
+            _at_stage(
+                "websocket_routing",
+                lambda: context.route_web_socket("**/*", lambda socket: socket.close()),
+            )
             page = _at_stage("browser_context", context.new_page)
             _at_stage(
                 "page_navigation",
                 lambda: page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms()),
             )
-            if _origin(page.url) != origin:
-                raise RuntimeError("login page left approved origin")
+            try:
+                current_origin = _origin(page.url)
+            except ValueError as exc:
+                raise BrowserLoginError("origin_check", "login page left approved origin") from exc
+            if current_origin != origin:
+                raise BrowserLoginError("origin_check", "login page left approved origin")
             _at_stage(
                 "login_form",
                 lambda: page.locator(args["user_selector"]).fill(
@@ -136,8 +153,16 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                 "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
                 [storage_key, token_field],
             ))
-            if counts["writes"] != 1 or not isinstance(token, str) or not token:
-                raise RuntimeError("login did not produce an approved authenticated session")
+            if counts["writes"] != 1:
+                raise BrowserLoginError(
+                    "session_verification",
+                    "login did not perform exactly one approved POST",
+                )
+            if not isinstance(token, str) or not token:
+                raise BrowserLoginError(
+                    "session_verification",
+                    "login did not produce an approved authenticated session",
+                )
             remaining_ms()
             return token
         finally:
@@ -153,10 +178,13 @@ def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> To
             return ToolOutput("Authentication context already exists", is_error=True)
         try:
             token = _browser_login(args, policy, context.timeout_s or 30)
-            auth_store.register(
-                context_id,
-                origin=_origin(args["url"]),
-                headers={"Authorization": f"Bearer {token}"},
+            _at_stage(
+                "auth_registration",
+                lambda: auth_store.register(
+                    context_id,
+                    origin=_origin(args["url"]),
+                    headers={"Authorization": f"Bearer {token}"},
+                ),
             )
         except BrowserLoginError as exc:
             return ToolOutput(
