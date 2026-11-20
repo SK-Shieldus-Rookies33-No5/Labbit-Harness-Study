@@ -69,9 +69,9 @@ uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"     
 모델 API 키가 필요하지 않으며 플래그 회수나 상태 변경 요청은 수행하지 않는다.
 
 ```sh
-uv sync --locked --extra browser
+uv sync --locked
 # 로컬 Chrome과 Playwright Chromium이 모두 없을 때만:
-uv run --locked --extra browser python -m playwright install chromium
+uv run --locked python -m playwright install chromium
 
 # 서버 HTML에 반사되는 입력
 PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
