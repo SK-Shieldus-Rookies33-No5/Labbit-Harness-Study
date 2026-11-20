@@ -163,7 +163,7 @@ XSS의 확정 판정은 전용 verifier만 기록한다. 기본 도구에는 브
 | --- | --- | --- |
 | 도구 이름·JSON Schema·scope 인자·등록 순서가 유효하다 | `test_tools.py::test_registry_*`, `test_default_tools_register` | plan/verifier의 의미론적 짝은 Registry가 알지 못함 |
 | 실행기는 인자 오류·차단·예외·timeout·출력 상한을 상태값으로 반환한다 | `test_tools.py::test_executor_*` | timeout 난 handler가 백그라운드에서 끝날 때까지 동작할 수 있음 |
-| URL/경로 범위와 상태 변경 승인이 fail-closed다 | `test_policy.py`, `test_app.py::test_out_of_scope_target_is_blocked_and_logged`, `test_state_change_needs_matching_approval` | DNS 재해석과 실행 중 대화형 승인은 지원하지 않음 |
+| URL/경로 범위와 상태 변경 승인이 fail-closed다 | `test_policy.py`, `test_app.py::test_out_of_scope_target_is_blocked_and_logged`, `test_state_change_needs_matching_approval`, `test_experiment.py::test_planner_permission_is_reviewed_before_worker` | DNS 재해석은 지원하지 않음. `run-plan run`/루트 `app.py`는 실행 중 대화형 또는 범위 내 자동 승인을 지원 |
 | HTTP 원본은 리다이렉트 미추적, 크기 제한, 실패 기록, 마스킹을 유지한다 | `test_http_tools.py`의 request/redirect/cap/error/export 테스트 | 트랜잭션 JSON Schema가 없고 본문 비밀은 마스킹하지 않음 |
 | 같은 실행의 transaction_id는 원본을 덮어쓰지 않는다 | `test_duplicate_transaction_id_is_rejected_before_second_request` | 비 HTTP 도구의 중복 call_id는 전역에서 선제 차단하지 않음 |
 | 실행 간 저장소와 증거 ID가 격리된다 | `test_store_is_scoped_by_run_and_exports_masked_jsonl`, `test_runs_do_not_share_state`, `test_cannot_reuse_another_run_or_invent_evidence` | 없음(현재 인메모리 단일 프로세스 범위) |

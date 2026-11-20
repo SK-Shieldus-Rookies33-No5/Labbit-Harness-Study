@@ -22,7 +22,7 @@
 
 **우선순위**
 
-- 실행 명세 러너(`run-plan`)는 JSON을 완전한 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 `target.allowed_hosts`만 넘기고 경로 허용과 승인은 비운 상태다. 모델은 provider 파일에서만 온다.
+- 실행 명세 러너(`run-plan`, 루트 `app.py`)는 JSON을 실험 설정의 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 처음에 `target.allowed_hosts`만 넘기고 사전 승인 파일은 사용하지 않는다. 플래너의 HTTP 권한 요청은 실행 중 사람의 `y` 입력 또는 `--auto-approve-in-scope`로 승인할 수 있다. 어느 경우든 `allowed_hosts`는 상한이다. 모델은 provider 파일에서만 온다.
 - HTTP 요청은 `constraints`에 없는 키를 `400 invalid_constraints`로 거부한다. 생략한 키는 `RunConstraints` 기본값이다.
 - 라이브러리는 명시한 인자가 기본값보다 우선한다. `HarnessConfig.from_env()`는 `LoopLimits`와 `ToolLimits`만 `HARNESS_*`에서 읽는다. `RunConstraints`에는 환경 변수가 없다.
 - provider 파일 선택: `--provider-file` > JSON의 `provider_file` > 환경 `LLM_PROVIDER_FILE`. 셋 다 없으면 `no model provider file selected` 오류이며 대체 값은 없다.
@@ -158,11 +158,11 @@
 - 목표 결과가 없거나 종료되지 않았으면 `failed`(1)로 본다.
 - **합성 상태** (`synthesis_status`): `not_attempted`(합성 조건 아님: 플래너 완료, 실패, 취소 등), `completed`, `unavailable`(플래너에 합성 기능이 없거나 단계 예산이 없음), `failed`(호출 실패, 시간 초과, 빈 텍스트).
 
-**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
+**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `permission_denied`(권한 요청 거부), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
 
 **워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `output_truncated`, `timeout`.
 
-**이벤트**: `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`), `cancel_requested`, `engine_run_finished`.
+**이벤트**: `permission_decision`(제안 요청과 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`), `cancel_requested`, `engine_run_finished`.
 
 **CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 
