@@ -1,0 +1,165 @@
+"""Use the site's own login UI and retain its bearer token in a run-local auth store."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from base_harness.config import PolicyConfig
+from base_harness.tools.auth import AuthContextStore
+from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+
+def _origin(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+        raise ValueError("invalid browser URL")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _allowed_request(
+    method: str, target: str, origin: str, login_url: str, policy: PolicyConfig
+) -> bool:
+    if _origin(target) != origin or policy.url_scope_error("url", target) is not None:
+        return False
+    return method in {"GET", "HEAD", "OPTIONS"} or (method == "POST" and target == login_url)
+
+
+def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -> str:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("Playwright is not installed") from exc
+
+    login_url = args["url"]
+    page_url = args["page_url"]
+    origin = _origin(login_url)
+    if _origin(page_url) != origin or policy.url_scope_error("page_url", page_url):
+        raise ValueError("login page is outside approved origin or scope")
+    if urlsplit(login_url).query or urlsplit(login_url).fragment:
+        raise ValueError("login endpoint must not contain query or fragment")
+    deadline = time.monotonic() + max(1, timeout_s - 2)
+
+    def remaining_ms() -> int:
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining < 1000:
+            raise RuntimeError("browser login deadline exceeded")
+        return min(remaining, 10000)
+
+    with sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(headless=True, channel="chrome")
+        except Exception as chrome_error:
+            if not Path(playwright.chromium.executable_path).exists():
+                raise RuntimeError("Chrome or Playwright Chromium unavailable") from chrome_error
+            browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(service_workers="block")
+            counts = {"requests": 0, "writes": 0}
+
+            def route_request(route: Any) -> None:
+                request = route.request
+                counts["requests"] += 1
+                if request.method == "POST":
+                    counts["writes"] += 1
+                try:
+                    allowed = _allowed_request(
+                        request.method, request.url, origin, login_url, policy
+                    )
+                except ValueError:
+                    allowed = False
+                if counts["requests"] > 60 or counts["writes"] > 1 or not allowed:
+                    route.abort()
+                else:
+                    route.continue_()
+
+            context.route("**/*", route_request)
+            if not hasattr(context, "route_web_socket"):
+                raise RuntimeError("WebSocket routing is required")
+            context.route_web_socket("**/*", lambda socket: socket.close())
+            page = context.new_page()
+            page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms())
+            if _origin(page.url) != origin:
+                raise RuntimeError("login page left approved origin")
+            page.locator(args["user_selector"]).fill(args["user_id"], timeout=remaining_ms())
+            page.locator(args["password_selector"]).fill(args["password"], timeout=remaining_ms())
+            page.locator(args["submit_selector"]).click(timeout=remaining_ms())
+            storage_key = args["storage_key"]
+            token_field = args["token_field"]
+            page.wait_for_function(
+                "([key, field]) => { try { const value = JSON.parse(sessionStorage.getItem(key)); "
+                "return typeof value?.[field] === 'string' && value[field].length > 0; "
+                "} catch { return false; } }",
+                arg=[storage_key, token_field],
+                timeout=remaining_ms(),
+            )
+            token = page.evaluate(
+                "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
+                [storage_key, token_field],
+            )
+            if counts["writes"] != 1 or not isinstance(token, str) or not token:
+                raise RuntimeError("login did not produce an approved authenticated session")
+            remaining_ms()
+            return token
+        finally:
+            browser.close()
+
+
+def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> ToolSpec:
+    """Register a browser UI login with one approved POST and run-local token handoff."""
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        context_id = f"{context.run_id}-{args['context_id']}"
+        if auth_store.exists(context_id):
+            return ToolOutput("Authentication context already exists", is_error=True)
+        try:
+            token = _browser_login(args, policy, context.timeout_s or 30)
+            auth_store.register(
+                context_id,
+                origin=_origin(args["url"]),
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        except Exception:
+            return ToolOutput(
+                "Browser login failed; no authentication context was registered", is_error=True
+            )
+        return ToolOutput(json.dumps({"authenticated": True, "auth_context_id": context_id}))
+
+    return ToolSpec(
+        name="browser_login",
+        description=(
+            "Log in through the site's own JavaScript UI using a scoped browser. One POST to the "
+            "approved login API URL is allowed; other writes, cross-origin requests, service "
+            "workers and WebSockets are blocked. Stores the resulting sessionStorage bearer token "
+            "in a run-local auth context and returns only its ID for later http_request/http_send "
+            "calls. Requires an explicit browser_login POST permission."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Observed login POST endpoint"},
+                "page_url": {"type": "string", "description": "Observed login page URL"},
+                "user_id": {"type": "string", "minLength": 1},
+                "password": {"type": "string", "minLength": 1},
+                "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                "storage_key": {"type": "string", "minLength": 1, "maxLength": 100},
+                "token_field": {"type": "string", "minLength": 1, "maxLength": 100},
+                "context_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
+                "method": {"const": "POST"},
+            },
+            "required": [
+                "url", "page_url", "user_id", "password", "user_selector", "password_selector",
+                "submit_selector", "storage_key", "token_field", "context_id", "method",
+            ],
+            "additionalProperties": False,
+        },
+        handler=handler,
+        mutating=True,
+        url_params=("url",),
+        timeout_s=60,
+    )

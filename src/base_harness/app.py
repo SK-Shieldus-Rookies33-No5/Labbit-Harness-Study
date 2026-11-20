@@ -61,6 +61,7 @@ from base_harness.report.revalidation import (
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
@@ -776,7 +777,7 @@ class Harness:
                 parsed = urlsplit(raw_url)
                 if (
                     tool is None
-                    or request["tool"] not in {"http_request", "http_send"}
+                    or request["tool"] not in {"http_request", "http_send", "browser_login"}
                     or (
                         tool.mutating
                         and request["method"] not in {"POST", "PUT", "PATCH", "DELETE"}
@@ -808,7 +809,7 @@ class Harness:
             if not permission_reviewer(tuple(proposals)):
                 return False
             for approval in proposals:
-                if approval.tool == "http_send":
+                if approval.tool in {"http_send", "browser_login"}:
                     guard.grant_approval(approval)
                 else:
                     guard.grant_http_permission(approval)
@@ -850,6 +851,7 @@ class Harness:
             )
 
         run_store = TransactionStore()
+        run_auth_store = AuthContextStore()
         active_proxy_url: HttpForwardProxy | None = None
 
         def proxy_url_source() -> HttpForwardProxy | None:
@@ -857,7 +859,13 @@ class Harness:
 
         run_registry = ToolRegistry()
         run_registry.register_all(
-            default_tools(run_store, self._config.tools, proxy=proxy_url_source)
+            default_tools(
+                run_store,
+                self._config.tools,
+                auth_store=run_auth_store,
+                proxy=proxy_url_source,
+                browser_login_policy=scoped_policy,
+            )
         )
         run_guard = DefaultPolicyGuard(
             scoped_policy, require_http_permissions=permission_reviewer is not None
@@ -917,6 +925,7 @@ class Harness:
                 active_proxy_url = None
                 run_store.set_durable_sink(None)
                 run_store.cookie_sessions.discard(run_dir.name)
+                run_auth_store.clear()
                 try:
                     if proxy_server is not None:
                         proxy_server.close()
