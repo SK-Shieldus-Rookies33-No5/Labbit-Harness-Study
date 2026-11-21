@@ -38,7 +38,7 @@ def test_sensitive_inputs_require_dedicated_environment_name(field):
 
 
 def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
-    state: dict = {"routes": [], "fields": {}}
+    state: dict = {"routes": [], "fields": {}, "grants": []}
 
     class Request:
         def __init__(self, method: str, url: str, body: str | None = None):
@@ -90,6 +90,9 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
             pass
 
     class BrowserContext:
+        def grant_permissions(self, permissions, *, origin):
+            state["grants"].append((permissions, origin))
+
         def route(self, pattern: str, handler):
             state["handler"] = handler
 
@@ -137,6 +140,18 @@ def test_inspect_discovers_rendered_inputs(monkeypatch):
     assert not output.is_error
     assert json.loads(output.content)["inputs"][0]["id"] == "password"
     assert state["routes"][0].action == "continued"
+
+
+def test_inspect_grants_local_access_for_approved_companion(monkeypatch):
+    state = _fake_playwright(monkeypatch)
+    companion_policy = PolicyConfig(allowed_hosts=("bank.test", "127.0.0.1"))
+
+    output = prepare_e2e_body_tool(companion_policy).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login"}, CONTEXT
+    )
+
+    assert not output.is_error
+    assert state["grants"] == [(["local-network-access"], ORIGIN)]
 
 
 def test_prepare_uses_app_body_and_aborts_post(monkeypatch):

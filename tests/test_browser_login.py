@@ -52,6 +52,7 @@ def _install_fake_playwright(
     on_evaluate=None,
     activation_selector: str | None = None,
     actions: list[str] | None = None,
+    grants: list[tuple[list[str], str]] | None = None,
     missing_selectors: set[str] | tuple[str, ...] = (),
     hidden_selectors: set[str] | tuple[str, ...] = (),
     multiple_selectors: set[str] | tuple[str, ...] = (),
@@ -167,6 +168,10 @@ def _install_fake_playwright(
         def route(self, pattern: str, handler) -> None:
             self._route_holder["route"] = handler
 
+        def grant_permissions(self, permissions: list[str], *, origin: str) -> None:
+            if grants is not None:
+                grants.append((permissions, origin))
+
         def new_page(self) -> FakePage:
             return FakePage(self._route_holder)
 
@@ -217,6 +222,15 @@ def test_browser_route_allows_same_origin_reads_and_only_one_login_endpoint() ->
     )
     assert not allowed("POST", "http://127.0.0.1:18443/authenticate", ORIGIN, LOGIN,
                        companion_policy)
+
+
+def test_browser_login_grants_local_access_for_approved_companion(monkeypatch) -> None:
+    grants: list[tuple[list[str], str]] = []
+    _install_fake_playwright(monkeypatch, grants=grants)
+    companion_policy = PolicyConfig(allowed_hosts=("bank.test", "127.0.0.1"))
+
+    assert module._browser_login(_base_args(), companion_policy, 20) == "jwt-secret-token"
+    assert grants == [(["local-network-access"], ORIGIN)]
 
 
 def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None:
