@@ -804,8 +804,8 @@ def test_plan003_basalt_shape_no_progress_with_budget_left_is_incomplete_end_to_
         assert payload["synthesis_status"] == "completed"
         assert "SQLi validation was not performed" in payload["final_synthesis"]
         markdown = render_report_markdown(result)
-        assert "Objective Outcome:** `incomplete`" in markdown
-        assert "## Final Synthesis (completed)" in markdown
+        assert "목표 결과:** `incomplete`" in markdown
+        assert "## 최종 요약 (completed)" in markdown
         exported = manager.export_run(snap.run_id, ExportFormat.JSON)
         assert exported.path
     finally:

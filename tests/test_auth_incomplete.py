@@ -88,7 +88,7 @@ def test_failed_login_is_incomplete_even_when_other_tool_succeeds() -> None:
         review_findings=0,
         authenticated_exploration_incomplete=True,
     )
-    assert "Authenticated Exploration:** Incomplete" in render_report_markdown(result)
+    assert "인증 탐색:** 미완료" in render_report_markdown(result)
     assert '"authenticated_exploration_incomplete": true' in render_report_json(result)
 
 
@@ -179,15 +179,15 @@ def test_all_four_renderers_share_findings_summary() -> None:
     assert rev_json["summary"]["vulnerabilities_total"] == summary.total_vulnerabilities == 4
     assert rev_json["summary"]["verdicts"] == dict(summary.verdict_counts)
 
-    assert "- **Vulnerabilities Recorded:** 4" in export_md
-    assert "- **Confirmed Findings (FAIL):** 1" in export_md
-    assert "- **Needs Review (REVIEW):** 2" in export_md
-    assert "- **Authenticated Exploration:** Incomplete (browser login failed)" in export_md
+    assert "- **기록된 취약점:** 4" in export_md
+    assert "- **확정 취약점 (FAIL):** 1" in export_md
+    assert "- **추가 확인 필요 (REVIEW):** 2" in export_md
+    assert "- **인증 탐색:** 미완료 (브라우저 로그인 실패)" in export_md
 
-    assert "| Vulnerabilities | 4 |" in rev_md
-    assert "| Confirmed Findings (FAIL) | 1 |" in rev_md
-    assert "| Needs Review (REVIEW) | 2 |" in rev_md
-    assert "| Authenticated Exploration | Incomplete (browser login failed) |" in rev_md
-    assert "| Verdict | FAIL | 1 |" in rev_md
-    assert "| Verdict | REVIEW | 2 |" in rev_md
-    assert "| Verdict | PASS | 1 |" in rev_md
+    assert "| 취약점 | 4 |" in rev_md
+    assert "| 확정 취약점 (FAIL) | 1 |" in rev_md
+    assert "| 추가 확인 필요 (REVIEW) | 2 |" in rev_md
+    assert "| 인증 탐색 | 미완료 (브라우저 로그인 실패) |" in rev_md
+    assert "| 판정 | FAIL | 1 |" in rev_md
+    assert "| 판정 | REVIEW | 2 |" in rev_md
+    assert "| 판정 | PASS | 1 |" in rev_md

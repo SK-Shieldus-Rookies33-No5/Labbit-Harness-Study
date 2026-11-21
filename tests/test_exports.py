@@ -26,6 +26,7 @@ from base_harness.report.exporter import (
     ExportOperationResult,
     atomic_write_bytes,
     build_evidence_zip_bytes,
+    render_report_markdown,
     render_vulnerabilities_csv,
     sanitize_csv_cell,
     sanitize_zip_token,
@@ -196,6 +197,35 @@ def _sample_result(
     )
 
 
+def test_initial_engine_markdown_shows_bound_http_below_verdict(tmp_path: Path) -> None:
+    result = _sample_result(tmp_path)
+    markdown = render_report_markdown(result)
+    assert markdown.index("[FAIL]") < markdown.index("저장된 HTTP 증거:")
+    assert r"snap-1: GET https://\[masked\]@127.0.0.1:8080/items" in markdown
+    assert "→ 200" in markdown
+    assert "근거 필드 /response/body/text:" in markdown
+    assert r'"client\_secret": "\[masked\]"' in markdown
+    for secret in ("topsecret", "tok123", "body-secret-000", "pw-secret-value"):
+        assert secret not in markdown
+
+    missing = replace(result, evidence_snapshots=())
+    assert "snap-1: 저장된 HTTP 기록 없음" in render_report_markdown(missing)
+
+
+def test_engine_markdown_escapes_binary_controls_in_http_evidence(tmp_path: Path) -> None:
+    result = _sample_result(tmp_path)
+    snapshot = replace(
+        result.evidence_snapshots[0],
+        masked_transaction={
+            "request": {"method": "GET", "url": "https://example.test/report"},
+            "response": {"status": 200, "body": {"text": "PK\x03\x04\x00\x7f"}},
+        },
+    )
+    markdown = render_report_markdown(replace(result, evidence_snapshots=(snapshot,)))
+    assert r"응답 본문: PK\x03\x04\x00\x7f" in markdown
+    assert not any(ch in markdown for ch in "\x00\x03\x04\x7f")
+
+
 def test_exporter_protocol_formats_and_structured_result(tmp_path: Path):
     exporter = DefaultRunExporter()
     assert isinstance(exporter, RunExporter)
@@ -217,6 +247,17 @@ def test_exporter_protocol_formats_and_structured_result(tmp_path: Path):
     assert csv_op.vulnerability_count == 1
     assert csv_op.snapshot_count == 1
     assert csv_op.sha256 == hashlib.sha256(Path(csv_op.artifact.path).read_bytes()).hexdigest()
+
+    json_op = exporter.export_detailed(result, ExportFormat.JSON, out_dir)
+    markdown_op = exporter.export_detailed(result, ExportFormat.MARKDOWN, out_dir)
+    assert Path(json_op.artifact.path).name == "run-report.json"
+    assert Path(markdown_op.artifact.path).name == "run-report.md"
+    assert Path(markdown_op.artifact.path).read_text(encoding="utf-8").startswith(
+        "# 반복 탐색 보고서\n"
+    )
+    assert json.loads(Path(json_op.artifact.path).read_text(encoding="utf-8"))["run_id"] == (
+        result.run_id
+    )
 
     csv_only = DefaultRunExporter(formats=(ExportFormat.CSV,))
     assert csv_only.supported_formats() == (ExportFormat.CSV,)

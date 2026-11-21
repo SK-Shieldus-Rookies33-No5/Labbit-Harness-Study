@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import hashlib
+import html
 import io
 import json
 import os
@@ -42,6 +43,8 @@ from base_harness.types import (
 from .summary import summarize_findings
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
+RUN_REPORT_JSON_NAME = "run-report.json"
+RUN_REPORT_MARKDOWN_NAME = "run-report.md"
 _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 
 CSV_COLUMNS: tuple[str, ...] = (
@@ -169,6 +172,90 @@ def mask_export_text(text: str) -> str:
 def mask_export_mapping(value: Any) -> Any:
     """Recursively mask sensitive keys, HTTP transactions, URLs, and JSON text for export."""
     return _mask_node(to_jsonable(value))
+
+
+def escape_markdown_controls(text: str) -> str:
+    """Show captured control bytes without making the Markdown look binary."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", lambda m: f"\\x{ord(m[0]):02x}", text)
+
+
+def _evidence_text(value: Any, *, limit: int = 200) -> str:
+    """Keep stored HTTP excerpts short and safe inside Markdown list items."""
+    masked = mask_export_text(str(value)).replace("\r", " ").replace("\n", " ")
+    if len(masked) > limit:
+        masked = masked[:limit] + "…"
+    escaped = html.escape(masked, quote=False)
+    for mark in ("\\", "`", "*", "_", "[", "]", "|"):
+        escaped = escaped.replace(mark, "\\" + mark)
+    return escaped
+
+
+def _evidence_field(transaction: dict[str, Any], pointer: str) -> Any:
+    if not pointer.startswith("/"):
+        return None
+    current: Any = transaction
+    for token in pointer[1:].split("/"):
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict):
+            current = current.get(key)
+        elif isinstance(current, list) and key.isdecimal() and int(key) < len(current):
+            current = current[int(key)]
+        else:
+            return None
+    return current
+
+
+def render_http_evidence_lines(
+    label: str,
+    transaction: Any,
+    *,
+    field: str = "",
+    quote: str = "",
+    indent: str = "  ",
+) -> list[str]:
+    """Describe one already stored transaction; never fetch or infer HTTP traffic."""
+    prefix = f"{indent}- {_evidence_text(label)}"
+    if not isinstance(transaction, dict) or not transaction:
+        return [prefix + ": 저장된 HTTP 기록 없음"]
+    tx = mask_export_mapping(transaction)
+    request = tx.get("request")
+    response = tx.get("response")
+    if not isinstance(request, dict):
+        return [prefix + ": 저장된 HTTP 요청 없음"]
+    method = _evidence_text(request.get("method") or "메서드 기록 없음")
+    url = _evidence_text(request.get("url") or "URL 기록 없음")
+    status = (
+        _evidence_text(
+            f"{response.get('status', response.get('status_code', '상태 기록 없음'))} "
+            f"{response.get('reason', '')}".strip()
+        )
+        if isinstance(response, dict)
+        else "응답 기록 없음"
+    )
+    lines = [f"{prefix}: {method} {url} → {status}"]
+    request_body = request.get("body")
+    if isinstance(request_body, dict) and request_body.get("text"):
+        suffix = " (수집 중 잘림)" if request_body.get("truncated") else ""
+        lines.append(f"{indent}  - 요청 본문: {_evidence_text(request_body['text'])}{suffix}")
+    if isinstance(response, dict):
+        response_body = response.get("body")
+        if isinstance(response_body, dict) and response_body.get("text"):
+            suffix = " (수집 중 잘림)" if response_body.get("truncated") else ""
+            lines.append(
+                f"{indent}  - 응답 본문: {_evidence_text(response_body['text'])}{suffix}"
+            )
+        else:
+            lines.append(f"{indent}  - 응답 본문: 기록 없음")
+    if field:
+        value = _evidence_field(tx, field)
+        if isinstance(value, str) and quote:
+            needle = mask_export_text(quote)
+            at = value.find(needle)
+            if at >= 0:
+                value = value[max(0, at - 40) : at + len(needle) + 40]
+        excerpt = _evidence_text(value) if value not in (None, "") else "기록 없음"
+        lines.append(f"{indent}  - 근거 필드 {_evidence_text(field)}: {excerpt}")
+    return lines
 
 
 def _mask_node(node: Any) -> Any:
@@ -422,7 +509,7 @@ def render_report_json(result: EngineRunResult) -> str:
 
 
 def render_report_markdown(result: EngineRunResult) -> str:
-    """Render secret-masked, host-path-free Markdown summary from an EngineRunResult."""
+    """Render a masked Korean Markdown summary from an EngineRunResult."""
     _validate_run_isolation(result)
     summary = summarize_findings(result)
 
@@ -437,59 +524,74 @@ def render_report_markdown(result: EngineRunResult) -> str:
         )
 
     lines = [
-        "# Iterative Exploration Report",
+        "# 반복 탐색 보고서",
         "",
-        f"- **Run ID:** `{cell(result.run_id)}`",
-        f"- **Status:** `{result.status.value}`",
-        f"- **Stop Reason:** `{result.stop_reason.value}`",
-        f"- **Objective Outcome:** `{result.objective_outcome.value}`",
-        f"- **Objective:** {cell(result.objective.objective)}",
-        f"- **Rounds:** {result.state.round_index}",
-        f"- **Intents Executed:** {result.state.intents_executed}",
-        f"- **Total Steps Used (Planner + Workers):** {result.state.steps_used} "
-        f"(planner={result.state.planner_steps_used})",
-        f"- **Total Tool Calls Used (Planner + Workers):** {result.state.tool_calls_used} "
-        f"(planner={result.state.planner_tool_calls_used})",
-        f"- **Vulnerabilities Recorded:** {summary.total_vulnerabilities}",
-        f"- **Confirmed Findings (FAIL):** {summary.confirmed_findings}",
-        f"- **Needs Review (REVIEW):** {summary.review_findings}",
-        f"- **Evidence Snapshots:** {len(result.evidence_snapshots)}",
+        f"- **실행 ID:** `{cell(result.run_id)}`",
+        f"- **실행 상태:** `{result.status.value}`",
+        f"- **종료 사유:** `{result.stop_reason.value}`",
+        f"- **목표 결과:** `{result.objective_outcome.value}`",
+        f"- **목표:** {cell(result.objective.objective)}",
+        f"- **탐색 라운드:** {result.state.round_index}",
+        f"- **실행한 작업:** {result.state.intents_executed}",
+        f"- **총 단계 수 (계획기 + 워커):** {result.state.steps_used} "
+        f"(계획기={result.state.planner_steps_used})",
+        f"- **총 도구 호출 수 (계획기 + 워커):** {result.state.tool_calls_used} "
+        f"(계획기={result.state.planner_tool_calls_used})",
+        f"- **기록된 취약점:** {summary.total_vulnerabilities}",
+        f"- **확정 취약점 (FAIL):** {summary.confirmed_findings}",
+        f"- **추가 확인 필요 (REVIEW):** {summary.review_findings}",
+        f"- **증거 스냅샷:** {len(result.evidence_snapshots)}",
     ]
     if summary.authenticated_exploration_incomplete:
-        lines.append("- **Authenticated Exploration:** Incomplete (browser login failed)")
+        lines.append("- **인증 탐색:** 미완료 (브라우저 로그인 실패)")
     if result.error:
-        lines.append(f"- **Error:** {cell(result.error)}")
+        lines.append(f"- **오류:** {cell(result.error)}")
     if result.skipped_intent_ids:
         lines.append(
-            "- **Skipped Intents:** " + ", ".join(cell(i) for i in result.skipped_intent_ids)
+            "- **건너뛴 작업:** " + ", ".join(cell(i) for i in result.skipped_intent_ids)
         )
     if result.incomplete_work:
-        lines.extend(["", "## Incomplete Work", ""])
+        lines.extend(["", "## 미완료 작업", ""])
         for work in result.incomplete_work:
             lines.append(
-                f"- Round {work.round_index} `{cell(work.intent_id)}` "
+                f"- 라운드 {work.round_index} `{cell(work.intent_id)}` "
                 f"({cell(work.reason)}): {cell(work.detail)}"
             )
-    lines.extend(["", f"## Final Synthesis ({result.synthesis_status.value})", ""])
-    lines.append(cell(result.final_synthesis) if result.final_synthesis else "Not available.")
-    lines.extend(["", "## Vulnerabilities", ""])
+    lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
+    lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
+    lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:
-        lines.append("No vulnerabilities recorded.")
+        lines.append("기록된 취약점이 없습니다.")
     else:
+        snaps_by_id = {snap.snapshot_id: snap for snap in result.evidence_snapshots}
         for v in result.vulnerabilities:
             lines.append(
                 f"- `{cell(v.vulnerability_id)}` [{v.finding.verdict.value}] "
                 f"**{cell(v.finding.check)}** on `{cell(v.finding.target)}` "
-                f"(status={v.status.value}, revalidation={v.revalidation_status.value}, "
-                f"snapshots={len(v.snapshot_ids)})"
+                f"(상태={v.status.value}, 재검증={v.revalidation_status.value}, "
+                f"스냅샷={len(v.snapshot_ids)})"
             )
-    lines.extend(["", "## Intent Summaries", ""])
+            lines.append("  - 저장된 HTTP 증거:")
+            if not v.snapshot_ids:
+                lines.append("    - 이 판정에 연결된 저장 HTTP 증거 없음")
+            for sid in v.snapshot_ids:
+                snap = snaps_by_id.get(sid)
+                lines.extend(
+                    render_http_evidence_lines(
+                        sid,
+                        snap.masked_transaction if snap is not None else None,
+                        field=snap.field if snap is not None else "",
+                        quote=snap.quote if snap is not None else "",
+                        indent="    ",
+                    )
+                )
+    lines.extend(["", "## 작업별 요약", ""])
     for summary in result.state.summaries:
         lines.append(
-            f"- Round {summary.round_index} `{cell(summary.intent_id)}` "
+            f"- 라운드 {summary.round_index} `{cell(summary.intent_id)}` "
             f"({summary.stop_reason.value}): {cell(summary.final_text[:200])}"
         )
-    return "\n".join(lines) + "\n"
+    return escape_markdown_controls("\n".join(lines) + "\n")
 
 
 def _write_zip_member(
@@ -645,11 +747,11 @@ _FORMAT_META: dict[ExportFormat, tuple[str, str]] = {
         "Deterministic masked evidence ZIP archive",
     ),
     ExportFormat.JSON: (
-        "run.report.json",
+        RUN_REPORT_JSON_NAME,
         "Secret-masked structured engine report JSON",
     ),
     ExportFormat.MARKDOWN: (
-        "run.report.md",
+        RUN_REPORT_MARKDOWN_NAME,
         "Secret-masked engine report Markdown",
     ),
 }

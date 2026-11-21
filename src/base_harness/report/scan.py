@@ -11,6 +11,7 @@ from base_harness.types import Finding, RunResult, ScanRequest, Verdict, to_json
 
 from .json_reporter import JsonReporter
 from .markdown_reporter import MarkdownReporter, _cell
+from .writer import _stored_transactions
 
 
 def _complete_original_get(record: dict) -> bool:
@@ -781,7 +782,12 @@ def write_scan_report(
             "; ".join(c["issues"]),
         ]
         markdown.append("| " + " | ".join(_cell(v) for v in values) + " |")
-    for (request, _, _), result, run in zip(entries, rendered_results, runs, strict=True):
+    for (request, _, transactions), result, run in zip(
+        entries, rendered_results, runs, strict=True
+    ):
+        worker_markdown = MarkdownReporter().render(
+            result, _stored_transactions(transactions, result.run_id)
+        )
         markdown.extend(
             [
                 "",
@@ -789,7 +795,7 @@ def write_scan_report(
                 "",
                 "\n".join(
                     "##" + line if line.startswith("#") else line
-                    for line in MarkdownReporter().render(result).splitlines()
+                    for line in worker_markdown.splitlines()
                 ),
                 "### 증거 위치 (줄 번호는 1부터 시작)",
                 "",

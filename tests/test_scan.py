@@ -84,6 +84,8 @@ def test_multiple_checks_and_same_call_id_across_runs(tmp_path):
     paths, report = h.run_scan(requests)
     validate("scan-v1", report)
     assert json.loads(paths["json"].read_text()) == report
+    markdown = paths["markdown"].read_text(encoding="utf-8")
+    assert "http1: GET http://localhost/items → 200 OK" in markdown
     assert report["summary"] == {
         "verdict": "REVIEW",
         "requests": 2,

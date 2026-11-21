@@ -240,7 +240,7 @@ Known limitations of this maintenance:
 
 - The worker `events.jsonl` logs model-supplied tool-call arguments (for example an `Authorization`
   header the model put in a request) unmasked. This is a library gap and was not fixed here.
-- The `04_reporting` example reconstructs state from a finished run's `run.report.json` because no
+- The `04_reporting` example reconstructs state from a finished run's `run-report.json` (or legacy `run.report.json`) because no
   public API reloads a finished run into `RunManager`.
 - Live model/provider paths (`experiment run`, `planner_rounds.py`, `backend_acceptance.py --live`)
   were not verified; only offline tests, `--help`, `experiment check` and `--provider-preflight` apply.

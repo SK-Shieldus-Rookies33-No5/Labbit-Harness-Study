@@ -195,7 +195,7 @@ manager = harness.create_manager(use_http_proxy=True)
 ```
 
 - **Default iterative tools (`tools=None`):** Opens run-local `TrafficStore(run_dir / "traffic.sqlite3")` (and optional `HttpForwardProxy`) via `_ResourceScopedEngine` around `ExplorationEngine.run`, binds worker correlation via `TransactionStore.worker_binding(worker_run_id, run_id, intent.id)`, deduplicates proxy-captured calls (`source == "proxy"`), closes proxy and store in `finally` (also registered with `RunManager(..., on_run_cleanup=...)`), and exposes `reports["traffic_db"]`.
-- **Initial & post-run report sanitization:** `_write_engine_reports` delegates to `render_report_json` and `render_report_markdown` via `atomic_write_bytes` so initial `run.report.json` / `run.report.md` (and archived `rev-0000`) redact credentials across `ObjectiveSpec`, `Finding`, `ExplorationState`, and `EvidenceSnapshot`s.
+- **Initial & post-run report sanitization:** `_write_engine_reports` delegates to `render_report_json` and `render_report_markdown` via `atomic_write_bytes` so initial `run-report.json` / `run-report.md` (and archived `rev-0000`) redact credentials across `ObjectiveSpec`, `Finding`, `ExplorationState`, and `EvidenceSnapshot`s. Existing `run.report.*` files remain readable as legacy inputs.
 - **RunManager callbacks wired by `Harness.create_manager`:**
   - `search_traffic(run_id, run_dir, **filters)`: opens `TrafficStore(run_dir / "traffic.sqlite3")` per call for bounded run-scoped search.
   - `update_report(result, run_dir, **options)`: runs `TrafficReporter(store).verify_and_bind(...)` and persists atomic report revisions.

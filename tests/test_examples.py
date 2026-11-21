@@ -137,7 +137,7 @@ def test_proxy_captures_masks_binds_and_refuses_out_of_scope_connect(tmp_path: P
 
 
 def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
-    # 2번 예제 산출물로 "끝난 실행" 폴더를 만든다(run.report.json + traffic.sqlite3).
+    # 2번 예제 산출물로 "끝난 실행" 폴더를 만든다(run-report.json + traffic.sqlite3).
     with ExampleTarget() as target:
         assert proxy_run(tmp_path / "proxy", target).returncode == 0
         target_url = f"{target.url}/api/items?id=1"
@@ -145,13 +145,13 @@ def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
     report_dir = next((tmp_path / "proxy" / "report").iterdir())
     shutil.copytree(report_dir, run_dir)
     shutil.copy(tmp_path / "proxy" / "traffic.sqlite3", run_dir / "traffic.sqlite3")
-    doc = json.loads((run_dir / "run.report.json").read_text())
+    doc = json.loads((run_dir / "run-report.json").read_text())
     extra = json.loads(json.dumps(doc["vulnerabilities"][0]))
     extra.update(vulnerability_id="vuln-2", snapshot_ids=[])
     extra["finding"]["target"] = target_url.replace("/api/items?id=1", "/never-fetched")
     extra["finding"]["evidence"] = []
     doc["vulnerabilities"].append(extra)  # 요청한 적 없는 경로 → 증거 없음 사례
-    (run_dir / "run.report.json").write_text(json.dumps(doc))
+    (run_dir / "run-report.json").write_text(json.dumps(doc))
 
     out = tmp_path / "out"
     proc = run(
@@ -175,12 +175,28 @@ def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
     assert "vuln-2: no_evidence" in proc.stdout  # 증거 없음
     assert "accepted=False QUOTE_MISMATCH" in proc.stdout  # 거부된 바인딩
     assert "[(1, 'reporting example')]" in proc.stdout
-    assert (run_dir / "run.report.json").read_text() == json.dumps(doc)  # 입력 실행은 수정되지 않음
+    assert (run_dir / "run-report.json").read_text() == json.dumps(doc)  # 입력 실행은 수정되지 않음
     rows = list(
         csv.DictReader((out / "run.vulnerabilities.csv").open(encoding="utf-8", newline=""))
     )
     assert {r["vulnerability_id"] for r in rows} == {"vuln-1", "vuln-2"}
-    assert len(json.loads((out / "run.report.json").read_text())["vulnerabilities"]) == 2
-    assert (out / "run.report.md").is_file()
+    assert len(json.loads((out / "run-report.json").read_text())["vulnerabilities"]) == 2
+    assert (out / "run-report.md").is_file()
     with zipfile.ZipFile(out / "run.evidence.zip") as zf:
         assert "manifest.json" in zf.namelist()
+
+    legacy_dir = tmp_path / "legacy-run"
+    shutil.copytree(run_dir, legacy_dir)
+    (legacy_dir / "run-report.json").rename(legacy_dir / "run.report.json")
+    (legacy_dir / "run-report.md").rename(legacy_dir / "run.report.md")
+    old_json = (legacy_dir / "run.report.json").read_bytes()
+    old_markdown = (legacy_dir / "run.report.md").read_bytes()
+    legacy_out = tmp_path / "legacy-out"
+    legacy_proc = run(
+        "reporter_workflow", "--run-dir", str(legacy_dir), "--out-dir", str(legacy_out)
+    )
+    assert legacy_proc.returncode == 0, legacy_proc.stdout + legacy_proc.stderr
+    assert (legacy_dir / "run.report.json").read_bytes() == old_json
+    assert (legacy_dir / "run.report.md").read_bytes() == old_markdown
+    assert (legacy_out / "run-report.json").is_file()
+    assert (legacy_out / "run-report.md").is_file()

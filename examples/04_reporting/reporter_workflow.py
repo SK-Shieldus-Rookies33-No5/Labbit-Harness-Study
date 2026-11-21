@@ -1,6 +1,6 @@
 """예제 4 — 보고 워크플로: 이미 끝난 실행(run 폴더)에서 검색 → 바인딩 → 리비전 → 내보내기.
 
-입력은 3번 예제(또는 다른 실행)가 만든 run 폴더다: `<run-dir>/run.report.json` 과
+입력은 3번 예제(또는 다른 실행)가 만든 run 폴더다: `<run-dir>/run-report.json` 과
 `<run-dir>/traffic.sqlite3` 가 있어야 한다. 이 스크립트는 그 폴더를 **읽기만** 하고, 리비전과
 내보내기는 `--out-dir`(기본 `<run-dir>/reporting-example`)에 쓴다.
 
@@ -48,7 +48,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--run-dir",
         type=Path,
         required=True,
-        help="끝난 실행 폴더 (run.report.json, traffic.sqlite3 포함)",
+        help="끝난 실행 폴더 (run-report.json 또는 기존 run.report.json, traffic.sqlite3 포함)",
     )
     p.add_argument(
         "--out-dir", type=Path, help="리비전·내보내기 폴더 (기본: <run-dir>/reporting-example)"
@@ -63,15 +63,20 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     p.add_argument("--note", default="reporting example", help="리비전 메모")
     args = p.parse_args(argv)
-    for name in ("run.report.json", "traffic.sqlite3"):
+    for name in ("traffic.sqlite3",):
         if not (args.run_dir / name).is_file():
             p.error(f"{args.run_dir / name} not found (expected a finished run folder)")
+    if not any((args.run_dir / name).is_file() for name in ("run-report.json", "run.report.json")):
+        p.error(f"{args.run_dir} has no run-report.json or legacy run.report.json")
     return args
 
 
 def load_result(run_dir: Path) -> EngineRunResult:
-    """run.report.json 에서 보고에 필요한 부분(범위·취약점·스냅샷)만 복원한다."""
-    doc: dict[str, Any] = json.loads((run_dir / "run.report.json").read_text(encoding="utf-8"))
+    """현재 또는 기존 JSON 보고서에서 범위·취약점·스냅샷만 복원한다."""
+    report_path = run_dir / "run-report.json"
+    if not report_path.is_file():
+        report_path = run_dir / "run.report.json"
+    doc: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
     scope = doc["objective"]["scope"]
     objective = ObjectiveSpec(
         doc["objective"]["objective"],

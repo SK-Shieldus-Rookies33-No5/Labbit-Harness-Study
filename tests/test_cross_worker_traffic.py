@@ -390,5 +390,5 @@ def test_markdown_labels_reference_snapshot(tmp_path: Path) -> None:
         out_dir=tmp_path,
     )
     markdown = Path(revision.revision_markdown_path).read_text(encoding="utf-8")
-    assert "Referenced capture (not a fresh request)" in markdown
+    assert "기존 수집 기록 참조 (새 요청 아님)" in markdown
     assert "wA" in markdown

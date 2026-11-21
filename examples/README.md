@@ -103,7 +103,7 @@ uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:80
 걸려 멈추면 `incomplete`(2)이고 버려진 작업은 `incomplete_work`에 남습니다. 대기 시간 초과나 Ctrl-C는
 협조적 취소(`cancel_run`) 후 130입니다. 인자 오류(예: 잘못된 `--target`)는 argparse의 exit 2입니다.
 
-산출물(`<out-dir>/<run_id>/`): `engine.events.jsonl`, `run.report.json`, `run.report.md`,
+산출물(`<out-dir>/<run_id>/`): `engine.events.jsonl`, `run-report.json`, `run-report.md`,
 `traffic.sqlite3`, `workers/`. 정리는 `finally`의 `manager.shutdown()`이 합니다.
 같은 일을 JSON 설정으로 서술해 돌리려면 먼저 검증 후 실행합니다(`experiments/README.md`).
 
@@ -117,8 +117,8 @@ uv run run-plan run   experiments/local-baseline.json --provider-file providers/
 
 ## 4단계 — 보고 워크플로
 
-3단계 등이 만든 **끝난 실행 폴더**(`run.report.json`과 `traffic.sqlite3` 포함)를 읽기만 합니다.
-`RunManager`는 이미 끝난 실행을 다시 올리는 공개 API가 없어서, 이 스크립트는 `run.report.json`에서
+3단계 등이 만든 **끝난 실행 폴더**(`run-report.json` 또는 기존 `run.report.json`과 `traffic.sqlite3` 포함)를 읽기만 합니다.
+`RunManager`는 이미 끝난 실행을 다시 올리는 공개 API가 없어서, 이 스크립트는 JSON 보고서에서
 범위·취약점·스냅샷을 복원해 `TrafficReporter`와 `DefaultRunExporter`를 직접 호출합니다.
 
 ```bash
@@ -136,7 +136,7 @@ uv run python examples/04_reporting/reporter_workflow.py --run-dir runs/examples
 3. 리비전 이력(리비전 번호와 메모)
 4. 내보내기 경로: Markdown, JSON, CSV, 증거 ZIP
 
-산출물(`--out-dir`, 기본 `<run-dir>/reporting-example`): `run.report.md`, `run.report.json`,
+산출물(`--out-dir`, 기본 `<run-dir>/reporting-example`): `run-report.md`, `run-report.json`,
 `run.vulnerabilities.csv`, `run.evidence.zip`(`manifest.json`, 취약점·증거 JSON), `revisions/`.
 **입력 run 폴더는 수정하지 않습니다.** 복원은 보고에 필요한 부분만이라 라운드 상태 등은 담기지 않습니다.
 
@@ -172,4 +172,4 @@ uv run run-worker --plan examples/scan-plan.json --provider-file providers/<name
 | 2단계에서 `nothing captured` | 대상이 허용 호스트 밖이거나 업스트림이 실패했습니다. `--allowed-host`와 대상 주소를 확인 |
 | 3단계 `no model provider file selected` | `--provider-file providers/<name>.json` 또는 `LLM_PROVIDER_FILE` 지정 |
 | 3단계가 exit 2 | 오류가 아니라 **미완료**입니다. 출력의 `incomplete_work`와 `stop_reason`을 보세요 |
-| 4단계 `not found (expected a finished run folder)` | `--run-dir`에 `run.report.json`, `traffic.sqlite3`가 있어야 합니다 |
+| 4단계 `not found (expected a finished run folder)` | `--run-dir`에 `run-report.json`(또는 기존 `run.report.json`), `traffic.sqlite3`가 있어야 합니다 |

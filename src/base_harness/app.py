@@ -42,6 +42,8 @@ from base_harness.protocols import (
 from base_harness.redaction import harvest_record_secrets, mask_known_secrets
 from base_harness.report import write_reports
 from base_harness.report.exporter import (
+    RUN_REPORT_JSON_NAME,
+    RUN_REPORT_MARKDOWN_NAME,
     DefaultRunExporter,
     atomic_write_bytes,
     render_report_json,
@@ -307,7 +309,7 @@ class Harness:
             result=result,
             log_path=log_path,
             transactions_path=transactions_path,
-            reports=write_reports(result, out_dir),
+            reports=write_reports(result, out_dir, transactions_path=transactions_path),
             browser_observations_path=browser_observations_path,
         )
 
@@ -1312,7 +1314,7 @@ class _LoopIntentWorker:
             self._store.discard(worker_run_id)
 
         result = replace(result, log_path=str(log_path))
-        reports = write_reports(result, worker_dir)
+        reports = write_reports(result, worker_dir, transactions_path=transactions_path)
         summary = _summarize_worker(
             intent=intent,
             worker_run_id=worker_run_id,
@@ -1455,10 +1457,10 @@ def _write_engine_reports(
         events_path=events_path or result.events_path,
     )
     json_path = atomic_write_bytes(
-        run_dir, "run.report.json", render_report_json(enriched).encode("utf-8")
+        run_dir, RUN_REPORT_JSON_NAME, render_report_json(enriched).encode("utf-8")
     )
     md_path = atomic_write_bytes(
-        run_dir, "run.report.md", render_report_markdown(enriched).encode("utf-8")
+        run_dir, RUN_REPORT_MARKDOWN_NAME, render_report_markdown(enriched).encode("utf-8")
     )
     reports = {"json": str(json_path), "markdown": str(md_path)}
     traffic_db_path = run_dir / "traffic.sqlite3"

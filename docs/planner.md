@@ -186,7 +186,7 @@ flowchart TD
     VREC --> ESNP["Evidence Snapshots referencing traffic (Implemented: EvidenceSnapshot)"]
     PRX --> ESNP
 
-    RPT["Reporter / Evidence Binder (Implemented: run.report.json/md + scan.py; Traffic search/re-binding beyond run_id deferred)"] --> VREC
+    RPT["Reporter / Evidence Binder (Implemented: run-report.json/md + scan.py; Traffic search/re-binding beyond run_id deferred)"] --> VREC
     REV["Separate Revalidation (Extension Protocol: VulnerabilityRevalidator; concrete impl deferred)"] --> VREC
     EXP["Server Export / Report Formatters (Implemented: JSON/Markdown; CSV & Evidence ZIP via RunExporter Protocol)"] --> OUT["Markdown / JSON (Implemented) | CSV / Evidence ZIP (Deferred)"]
 ```
