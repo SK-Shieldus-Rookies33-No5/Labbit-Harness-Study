@@ -29,6 +29,42 @@ def _at_stage(stage: str, action: Callable[[], Any]) -> Any:
         raise BrowserLoginError(stage, type(exc).__name__) from exc
 
 
+def _describe_element_state(locator: Any) -> str:
+    try:
+        count = locator.count()
+    except Exception:
+        return ""
+    if not isinstance(count, int):
+        return ""
+    if count == 0:
+        return "element not found"
+    try:
+        for index in range(count):
+            if locator.nth(index).is_visible():
+                return "element visible"
+    except Exception:
+        try:
+            if locator.is_visible():
+                return "element visible"
+        except Exception:
+            return ""
+    return "element present but not visible"
+
+
+def _form_stage(
+    page: Any, stage: str, selector: str, action: Callable[[Any], Any]
+) -> Any:
+    locator = page.locator(selector)
+    try:
+        return action(locator)
+    except BrowserLoginError:
+        raise
+    except Exception as exc:
+        state = _describe_element_state(locator)
+        reason = f"{type(exc).__name__} ({state})" if state else type(exc).__name__
+        raise BrowserLoginError(stage, reason) from exc
+
+
 def _origin(url: str) -> str:
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
@@ -124,21 +160,31 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                 raise BrowserLoginError("origin_check", "login page left approved origin") from exc
             if current_origin != origin:
                 raise BrowserLoginError("origin_check", "login page left approved origin")
-            _at_stage(
-                "login_form",
-                lambda: page.locator(args["user_selector"]).fill(
-                    args["user_id"], timeout=remaining_ms()
-                ),
+            activation_selector = args.get("form_activation_selector")
+            if activation_selector:
+                _form_stage(
+                    page,
+                    "login_form_activation",
+                    activation_selector,
+                    lambda locator: locator.click(timeout=remaining_ms()),
+                )
+            _form_stage(
+                page,
+                "login_user_input",
+                args["user_selector"],
+                lambda locator: locator.fill(args["user_id"], timeout=remaining_ms()),
             )
-            _at_stage(
-                "login_form",
-                lambda: page.locator(args["password_selector"]).fill(
-                    args["password"], timeout=remaining_ms()
-                ),
+            _form_stage(
+                page,
+                "login_password_input",
+                args["password_selector"],
+                lambda locator: locator.fill(args["password"], timeout=remaining_ms()),
             )
-            _at_stage(
+            _form_stage(
+                page,
                 "login_submit",
-                lambda: page.locator(args["submit_selector"]).click(timeout=remaining_ms()),
+                args["submit_selector"],
+                lambda locator: locator.click(timeout=remaining_ms()),
             )
             storage_key = args["storage_key"]
             token_field = args["token_field"]
@@ -205,7 +251,9 @@ def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> To
         description=(
             "Log in through the site's own JavaScript UI using a scoped browser. One POST to the "
             "approved login API URL is allowed; other writes, cross-origin requests, service "
-            "workers and WebSockets are blocked. Stores the resulting sessionStorage bearer token "
+            "workers and WebSockets are blocked. If the observed login form is hidden behind "
+            "a tab or button, supply its form_activation_selector to click it before filling. "
+            "Stores the resulting sessionStorage bearer token "
             "in a run-local auth context and returns only its ID for later http_request/http_send "
             "calls. Requires an explicit browser_login POST permission."
         ),
@@ -214,6 +262,14 @@ def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> To
             "properties": {
                 "url": {"type": "string", "description": "Observed login POST endpoint"},
                 "page_url": {"type": "string", "description": "Observed login page URL"},
+                "form_activation_selector": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": (
+                        "Observed tab or button selector that reveals the login form, if needed"
+                    ),
+                },
                 "user_id": {"type": "string", "minLength": 1},
                 "password": {"type": "string", "minLength": 1},
                 "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
