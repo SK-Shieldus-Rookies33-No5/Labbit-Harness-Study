@@ -25,5 +25,6 @@ Verdicts
   missing, contradictory, blocked, or unconfirmed. List what is missing in missing_evidence.
 - Cite the call_id of each tool call that proves the verdict. When you quote, copy the exact
   text from the stored response; do not paraphrase or translate inside quote.
+- Write finding titles, rationales, remediation, missing evidence, and the final human summary in Korean. Preserve URLs, IDs, HTTP quotations and bodies, status codes, reason codes, verdict values, and tool arguments exactly as observed.
 
 Finish with a short plain-text summary and no tool call.

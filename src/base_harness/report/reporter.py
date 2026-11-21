@@ -833,8 +833,8 @@ def _render_revision_markdown(
                         else "응답 기록 없음"
                     )
                     lines.append(
-                        f"  - `{snap.snapshot_id}` (tx=`{snap.transaction_id}`, "
-                        f"worker=`{snap.worker_run_id}`): "
+                        f"  - `{snap.snapshot_id}` (트랜잭션=`{snap.transaction_id}`, "
+                        f"워커=`{snap.worker_run_id}`): "
                         f"{_evidence_text(req_line)} -> {_evidence_text(resp_status)}"
                     )
                     ref = tx.get(REFERENCE_KEY) if isinstance(tx, Mapping) else None
@@ -861,12 +861,12 @@ def _render_revision_markdown(
                     fresh_id = (
                         rev_entry.fresh_snapshot.snapshot_id
                         if rev_entry.fresh_snapshot is not None
-                        else "none"
+                        else "없음"
                     )
                     lines.append(
                         f"  - `{rev_entry.entry_id}` [{rev_entry.status.value} / "
-                        f"{rev_entry.reason_code}] at `{rev_entry.recorded_at}` "
-                        f"(fresh_snapshot=`{fresh_id}`): {rev_entry.detail}"
+                        f"{rev_entry.reason_code}] 기록 시각 `{rev_entry.recorded_at}` "
+                        f"(새 스냅샷=`{fresh_id}`): {rev_entry.detail}"
                     )
             lines.append("")
 

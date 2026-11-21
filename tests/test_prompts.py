@@ -58,8 +58,14 @@ def _registry() -> ToolRegistry:
     return registry
 
 
-def test_default_system_prompt_is_byte_identical_to_baseline():
-    assert BASELINE["default"] == DEFAULT_SYSTEM_PROMPT
+def test_default_system_prompt_preserves_baseline_with_korean_reporting_instruction():
+    korean_reporting = (
+        "- Write finding titles, rationales, remediation, missing evidence, and the final "
+        "human summary in Korean. Preserve URLs, IDs, HTTP quotations and bodies, status "
+        "codes, reason codes, verdict values, and tool arguments exactly as observed.\n"
+    )
+    assert DEFAULT_SYSTEM_PROMPT.count(korean_reporting) == 1
+    assert DEFAULT_SYSTEM_PROMPT.replace(korean_reporting, "") == BASELINE["default"]
 
 
 @pytest.mark.parametrize("planner_tools", [(), ("read",)])
@@ -86,6 +92,7 @@ def test_finalize_system_prompt_requests_a_tool_free_assessment():
     assert '"objective_outcome":"achieved"' in messages[0].content
     assert '"objective_outcome":"incomplete"' in messages[0].content
     assert "Do not call tools" in messages[0].content
+    assert "Write the human-readable summary in Korean" in messages[0].content
 
 
 def test_plan_system_prompt_is_byte_identical_to_baseline():
@@ -228,4 +235,4 @@ def test_loading_works_from_a_different_cwd(tmp_path):
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, check=True
     )
-    assert result.stdout.splitlines() == ["Assigned target: T", str(len(BASELINE["default"]))]
+    assert result.stdout.splitlines() == ["Assigned target: T", str(len(DEFAULT_SYSTEM_PROMPT))]
