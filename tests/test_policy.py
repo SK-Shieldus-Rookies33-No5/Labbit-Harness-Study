@@ -232,5 +232,10 @@ def test_interactive_http_permission_limits_read_calls_and_keeps_host_scope() ->
     )
     assert guard.check(read, arguments).allowed
     assert guard.check(read, arguments).rule == "permission"
+    guard.grant_http_permission(
+        Approval("READ-2", "http_request", "GET", "http://localhost/api/items", max_calls=1)
+    )
+    assert guard.check(read, arguments).approval_ref == "READ-2"
+    assert guard.check(read, arguments).rule == "permission"
     outside = guard.check(read, {"url": "http://other.test/api/items", "method": "GET"})
     assert outside.rule == "url_scope"
