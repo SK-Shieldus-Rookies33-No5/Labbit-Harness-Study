@@ -38,17 +38,12 @@ def _describe_element_state(locator: Any) -> str:
         return ""
     if count == 0:
         return "element not found"
+    if count > 1:
+        return f"multiple matches ({count})"
     try:
-        for index in range(count):
-            if locator.nth(index).is_visible():
-                return "element visible"
+        return "element visible" if locator.is_visible() else "element present but not visible"
     except Exception:
-        try:
-            if locator.is_visible():
-                return "element visible"
-        except Exception:
-            return ""
-    return "element present but not visible"
+        return ""
 
 
 def _form_stage(

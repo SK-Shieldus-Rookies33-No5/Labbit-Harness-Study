@@ -54,6 +54,7 @@ def _install_fake_playwright(
     actions: list[str] | None = None,
     missing_selectors: set[str] | tuple[str, ...] = (),
     hidden_selectors: set[str] | tuple[str, ...] = (),
+    multiple_selectors: set[str] | tuple[str, ...] = (),
 ):
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
@@ -108,6 +109,9 @@ def _install_fake_playwright(
             def is_missing() -> bool:
                 return selector in missing_selectors
 
+            def is_multiple() -> bool:
+                return selector in multiple_selectors
+
             def is_hidden() -> bool:
                 return selector in hidden_selectors or (
                     selector != activation_selector and not self._form_active
@@ -116,6 +120,8 @@ def _install_fake_playwright(
             def do_click() -> None:
                 if is_missing():
                     raise TimeoutError("element not found")
+                if is_multiple():
+                    raise RuntimeError("strict mode violation")
                 if is_hidden():
                     raise TimeoutError("element not visible")
                 if actions is not None:
@@ -130,6 +136,8 @@ def _install_fake_playwright(
             def do_fill() -> None:
                 if is_missing():
                     raise TimeoutError("element not found")
+                if is_multiple():
+                    raise RuntimeError("strict mode violation")
                 if is_hidden():
                     raise TimeoutError("login form is hidden")
                 if actions is not None:
@@ -138,7 +146,7 @@ def _install_fake_playwright(
             return FakeLocator(
                 do_click,
                 do_fill,
-                lambda: 0 if is_missing() else 1,
+                lambda: 0 if is_missing() else (2 if is_multiple() else 1),
                 lambda: not is_missing() and not is_hidden(),
             )
 
@@ -252,14 +260,15 @@ def test_browser_login_activates_observed_password_tab_before_filling(monkeypatc
     ],
 )
 @pytest.mark.parametrize(
-    ("state_kwarg", "expected_state"),
+    ("state_kwarg", "expected_reason"),
     [
-        ("missing_selectors", "element not found"),
-        ("hidden_selectors", "element present but not visible"),
+        ("missing_selectors", "TimeoutError (element not found)"),
+        ("hidden_selectors", "TimeoutError (element present but not visible)"),
+        ("multiple_selectors", "RuntimeError (multiple matches (2))"),
     ],
 )
 def test_browser_login_separates_form_stages_and_element_visibility(
-    monkeypatch, selector_key, expected_stage, state_kwarg, expected_state
+    monkeypatch, selector_key, expected_stage, state_kwarg, expected_reason
 ) -> None:
     target_selector = "#activation-tab" if selector_key == "form_activation_selector" else None
     args = _base_args(
@@ -270,9 +279,7 @@ def test_browser_login_separates_form_stages_and_element_visibility(
     tool = module.browser_login_tool(AuthContextStore(), POLICY)
     output = tool.handler(args, ToolContext("run", "call"))
     assert output.is_error
-    assert (
-        f"Browser login failed at {expected_stage}: TimeoutError ({expected_state})"
-    ) in output.content
+    assert f"Browser login failed at {expected_stage}: {expected_reason}" in output.content
     assert "super-secret-password" not in output.content
     assert "test1" not in output.content
 
@@ -570,6 +577,20 @@ def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
             "TimeoutError (element not found)"
         ) in missing_fail.content
         assert password not in missing_fail.content
+
+        multiple_fail = login_tool.handler(
+            {
+                **base_live_args,
+                "form_activation_selector": "#open-password-tab",
+                "user_selector": "input",
+                "context_id": "diag_multiple",
+            },
+            ToolContext("diag-multiple", "call", timeout_s=5.0),
+        )
+        assert multiple_fail.is_error
+        assert "Browser login failed at login_user_input:" in multiple_fail.content
+        assert "(multiple matches (2))" in multiple_fail.content
+        assert password not in multiple_fail.content
 
         login_output = login_tool.handler(
             {**base_live_args, "form_activation_selector": "#open-password-tab"},
