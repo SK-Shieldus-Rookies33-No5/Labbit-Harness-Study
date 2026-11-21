@@ -210,6 +210,13 @@ def test_browser_route_allows_same_origin_reads_and_only_one_login_endpoint() ->
     assert allowed("POST", LOGIN, ORIGIN, LOGIN, POLICY)
     assert not allowed("POST", ORIGIN + "/auth/other", ORIGIN, LOGIN, POLICY)
     assert not allowed("GET", "https://other.test/", ORIGIN, LOGIN, POLICY)
+    companion_policy = PolicyConfig(allowed_hosts=("bank.test", "127.0.0.1"))
+    assert allowed(
+        "GET", "http://127.0.0.1:18443/status?nonce=abc", ORIGIN, LOGIN,
+        companion_policy,
+    )
+    assert not allowed("POST", "http://127.0.0.1:18443/authenticate", ORIGIN, LOGIN,
+                       companion_policy)
 
 
 def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None:

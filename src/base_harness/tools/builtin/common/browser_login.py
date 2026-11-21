@@ -13,6 +13,8 @@ from base_harness.config import PolicyConfig
 from base_harness.tools.auth import AuthContextStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .browser_permissions import _is_loopback, grant_scoped_loopback_access
+
 
 class BrowserLoginError(RuntimeError):
     def __init__(self, stage: str, reason: str) -> None:
@@ -70,9 +72,12 @@ def _origin(url: str) -> str:
 def _allowed_request(
     method: str, target: str, origin: str, login_url: str, policy: PolicyConfig
 ) -> bool:
-    if _origin(target) != origin or policy.url_scope_error("url", target) is not None:
+    target_origin = _origin(target)
+    if policy.url_scope_error("url", target) is not None:
         return False
-    return method in {"GET", "HEAD", "OPTIONS"} or (method == "POST" and target == login_url)
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return target_origin == origin or _is_loopback(urlsplit(target).hostname or "")
+    return method == "POST" and target == login_url
 
 
 def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -> str:
@@ -118,6 +123,10 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
         try:
             context = _at_stage(
                 "browser_context", lambda: browser.new_context(service_workers="block")
+            )
+            _at_stage(
+                "browser_permissions",
+                lambda: grant_scoped_loopback_access(context, policy, origin),
             )
             counts = {"requests": 0, "writes": 0}
 
