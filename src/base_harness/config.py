@@ -22,6 +22,11 @@ from dotenv import load_dotenv
 from base_harness.errors import ConfigError
 
 
+def read_e2e_secret(name: str) -> str | None:
+    """Read a validated E2E field secret at the configuration boundary."""
+    return os.environ.get(name)
+
+
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     """OpenAI 호환 엔드포인트 설정. LM Studio / vLLM / OpenAI 를 값만 바꿔 쓴다."""

@@ -14,6 +14,7 @@ from .bola.inventory import bola_register_inventory_tool
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
 from .common.browser_login import browser_login_tool
+from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
@@ -44,6 +45,7 @@ from .xss.xss_context import xss_reflection_context_tool
 __all__ = [
     "blind_sqli_tools",
     "browser_login_tool",
+    "prepare_e2e_body_tool",
     "bola_find_candidates_tool",
     "bola_register_inventory_tool",
     "bola_plan_tool",
@@ -104,6 +106,11 @@ def default_tools(
             else []
         ),
         read_file_tool(),
+        *(
+            [prepare_e2e_body_tool(browser_login_policy)]
+            if browser_login_policy is not None
+            else []
+        ),
         discover_endpoints_tool(store),
         *(surface_tools(observed_download_urls) if observed_download_urls else []),
         *(

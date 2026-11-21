@@ -45,6 +45,21 @@ def test_default_tools_register() -> None:
     ]
 
 
+def test_registered_e2e_tool_uses_scoped_browser_policy() -> None:
+    registry = ToolRegistry()
+    registry.register_all(
+        default_tools(
+            TransactionStore(),
+            ToolLimits(),
+            browser_login_policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        )
+    )
+    tool = registry.get("prepare_e2e_body")
+    assert tool is not None
+    assert tool.url_params == ("page_url", "request_url")
+    assert tool.mutating is False
+
+
 def test_default_tools_with_auth_register_complete_bola_suite() -> None:
     registry = ToolRegistry()
     registry.register_all(
