@@ -85,6 +85,7 @@ from base_harness.types import (
     VulnerabilityStatus,
     WorkerExecutionArtifact,
     derive_objective_outcome,
+    needs_auth_assessment,
     fit_intents_to_budget,
     redact_event_data,
     to_jsonable,
@@ -666,6 +667,7 @@ class ExplorationEngine:
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         if final_status is RunLifecycleStatus.COMPLETED and (
             final_reason is not EngineStopReason.PLANNER_COMPLETED
+            or needs_auth_assessment(acc.incomplete_work)
         ):
             # The synthesis gets the full reserve carved out of the overall deadline, even when
             # workers used all of the remaining work time (total run <= max_run + abandon grace).
@@ -696,7 +698,7 @@ class ExplorationEngine:
             status=final_status,
             stop_reason=final_reason,
             objective_outcome=derive_objective_outcome(
-                final_status, final_reason, final_state.assessed_outcome
+                final_status, final_reason, final_state.assessed_outcome, final_state.incomplete_work
             ),
             incomplete_work=len(final_state.incomplete_work),
             synthesis_status=final_state.synthesis_status,

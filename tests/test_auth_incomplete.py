@@ -79,7 +79,8 @@ def test_failed_login_is_incomplete_even_when_other_tool_succeeds() -> None:
         stop_reason=EngineStopReason.PLANNER_COMPLETED,
         state=accumulator.build_state(),
     )
-    assert result.objective_outcome.value == "achieved"
+    assert result.objective_outcome.value == "incomplete"
+    assert result.exit_code == 2
     assert any(work.reason == "authentication_failed" for work in result.incomplete_work)
     assert summarize_findings(result) == FindingsSummary(
         total_vulnerabilities=0,

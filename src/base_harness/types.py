@@ -910,15 +910,19 @@ class EngineStopReason(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
 
 
+def needs_auth_assessment(work: Sequence[IncompleteWork]) -> bool:
+    return any(item.reason == "authentication_failed" for item in work)
+
+
 def derive_objective_outcome(
     status: RunLifecycleStatus,
     stop_reason: EngineStopReason | None,
     assessed_outcome: ObjectiveOutcome | None = None,
+    incomplete_work: Sequence[IncompleteWork] = (),
 ) -> ObjectiveOutcome | None:
     """Derive objective outcome from run status, stop reason, and optional assessment.
 
-    Returns None while the run is not terminal. A planner COMPLETE stays ACHIEVED even if earlier
-    intents were budget-dropped or errored: the planner's final judgement is not overridden.
+    A planner COMPLETE with authentication failures requires an explicit final assessment.
     """
     if not status.is_terminal or stop_reason is None:
         return None
@@ -927,6 +931,10 @@ def derive_objective_outcome(
     if status is RunLifecycleStatus.FAILED:
         return ObjectiveOutcome.FAILED
     if stop_reason is EngineStopReason.PLANNER_COMPLETED:
+        if assessed_outcome is ObjectiveOutcome.INCOMPLETE or (
+            assessed_outcome is None and needs_auth_assessment(incomplete_work)
+        ):
+            return ObjectiveOutcome.INCOMPLETE
         return ObjectiveOutcome.ACHIEVED
     if stop_reason in {
         EngineStopReason.PLANNER_ABORTED,
@@ -1078,7 +1086,7 @@ class EngineRunResult:
     @property
     def objective_outcome(self) -> ObjectiveOutcome:
         outcome = derive_objective_outcome(
-            self.status, self.stop_reason, self.state.assessed_outcome
+            self.status, self.stop_reason, self.state.assessed_outcome, self.state.incomplete_work
         )
         return outcome if outcome is not None else ObjectiveOutcome.FAILED
 
