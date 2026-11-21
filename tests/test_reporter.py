@@ -1192,6 +1192,35 @@ def test_history_round_trip_and_old_history_compat(tmp_path: Path) -> None:
         traffic.close()
 
 
+def test_new_revision_keeps_legacy_history_artifact_paths(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        out = tmp_path / "out"
+        reporter = TrafficReporter(traffic)
+        first = reporter(
+            _multi_result([("v-a", "worker-a", "/a")], out_dir=out),
+            auto_discover=False,
+        )
+        old_json = out / "revisions" / "run.report.rev-0001.json"
+        old_md = out / "revisions" / "run.report.rev-0001.md"
+        old_json.write_bytes(Path(first.revision_json_path).read_bytes())
+        old_md.write_bytes(Path(first.revision_markdown_path).read_bytes())
+        history_path = out / "revisions" / "report.history.json"
+        history_doc = json.loads(history_path.read_text(encoding="utf-8"))
+        history_doc["revisions"][0]["json_path"] = str(old_json)
+        history_doc["revisions"][0]["markdown_path"] = str(old_md)
+        history_path.write_text(json.dumps(history_doc), encoding="utf-8")
+
+        second = reporter(first.result, auto_discover=False, out_dir=out)
+        assert second.revision == 2
+        assert second.history.revisions[0].json_path == str(old_json)
+        assert second.history.revisions[0].markdown_path == str(old_md)
+        assert Path(second.revision_json_path).name == "run-report-rev-0002.json"
+        assert old_json.read_bytes() == Path(first.revision_json_path).read_bytes()
+    finally:
+        traffic.close()
+
+
 def test_snapshot_id_collision_is_avoided(tmp_path: Path) -> None:
     traffic = _store(tmp_path)
     try:
