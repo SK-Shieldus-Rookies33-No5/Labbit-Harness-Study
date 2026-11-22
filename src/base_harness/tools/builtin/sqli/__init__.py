@@ -50,10 +50,13 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         ids = args["transaction_ids"]
         records = [store.get(context.run_id, cid) for cid in ids]
         if any(
-            cid not in context.evidence_ids or r is None
+            r is None or (r.get("response") is not None and cid not in context.evidence_ids)
             for cid, r in zip(ids, records, strict=True)
         ):
-            return ToolOutput("Use successful HTTP calls from this run only", is_error=True)
+            return ToolOutput(
+                "Use HTTP attempts from this run; completed responses need evidence",
+                is_error=True,
+            )
         endpoint = urlsplit(records[0]["request"]["url"])._replace(query="")
         collected = [
             cid
@@ -114,12 +117,12 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
     evidence = tuple(
         EvidenceRef(
             r["transaction_id"],
-            f"HTTP status {r['response']['status']}; captured body excerpt",
-            "/response/body/text",
-            r["response"]["body"]["text"][:1000],
+            (f"HTTP status {r['response']['status']}; captured body excerpt"
+             if r.get("response") else "HTTP attempt failed or has no response"),
+            "/response/body/text" if r.get("response") else "/execution/error",
+            (r["response"]["body"].get("text") or "")[:1000] if r.get("response") else "",
         )
         for r in records
-        if r["response"]
     )
 
     def result(verdict: Verdict, code: str, reason: str) -> Finding:

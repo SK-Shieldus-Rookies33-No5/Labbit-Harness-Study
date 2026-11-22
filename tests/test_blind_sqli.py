@@ -364,6 +364,27 @@ def test_verifier_requires_every_successful_same_run_http_record():
     assert verify({"transaction_ids": ids}, ToolContext("run", "verify", frozenset(ids))).is_error
 
 
+def test_failed_attempt_is_retained_and_forces_review():
+    case = case_for()
+    rows = records_for(case)
+    rows[5]["response"] = None
+    rows[5]["execution"]["error"] = "fixture transport failed"
+    ids = [row["transaction_id"] for row in rows]
+    store = TransactionStore()
+    for row in rows:
+        store.add("run", row)
+    plan, verify = (tool.handler for tool in blind_sqli_tools(store))
+    assert not plan(case, ToolContext("run", "plan")).is_error
+    evidence = frozenset(ids) - {"tx-5"}
+    assert verify(
+        {"transaction_ids": ids[:5] + ids[6:]},
+        ToolContext("run", "verify", evidence),
+    ).is_error
+    output = verify({"transaction_ids": ids}, ToolContext("run", "verify", evidence))
+    assert output.findings[0].verdict == Verdict.REVIEW
+    assert [ref.call_id for ref in output.findings[0].evidence] == ids
+
+
 def test_program_created_finding_preserves_original_transaction_provenance():
     case = case_for("form_urlencoded", "status_redirect", "number")
     rows = records_for(case)

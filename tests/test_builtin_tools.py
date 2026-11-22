@@ -42,6 +42,7 @@ def test_default_tools_register() -> None:
         "sqli_verify",
         "blind_sqli_plan",
         "blind_sqli_verify",
+        "sqli_review_captures",
     ]
 
 

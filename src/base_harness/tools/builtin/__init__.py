@@ -25,6 +25,7 @@ from .file_download.surface import surface_tools
 from .file_download.verify import file_download_verify_tool
 from .sqli import sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
+from .sqli.capture_review import sqli_review_captures_tool
 from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.discovery import xss_discover_inputs_tool
@@ -173,4 +174,5 @@ def default_tools(
         ),
         *sqli_tools(store),
         *blind_sqli_tools(store),
+        sqli_review_captures_tool(store),
     ]

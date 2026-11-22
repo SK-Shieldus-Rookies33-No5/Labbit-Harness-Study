@@ -74,6 +74,62 @@ def planner(responses=(), **kwargs):
     return Planner(ScriptedClient(responses), registry, **kwargs)
 
 
+def test_form_inspection_cannot_request_post_permission():
+    registry = ToolRegistry()
+    registry.register_all(
+        [
+            ToolSpec(name, name, {"type": "object"}, lambda _args, _ctx: "ok")
+            for name in ("prepare_e2e_body", "http_request")
+        ]
+    )
+    decision = {
+        "action": "continue",
+        "summary": "inspect rendered login form",
+        "intents": [
+            {
+                "id": "inspect_login",
+                "intent": "inspect form",
+                "task": "Find rendered fields",
+                "instructions": "Use inspect mode",
+                "tools": ["prepare_e2e_body"],
+                "max_steps": 3,
+                "max_tool_calls": 2,
+            }
+        ],
+        "permission_requests": [
+            {
+                "tool": "prepare_e2e_body",
+                "method": "POST",
+                "url": "https://example.test/auth/login/password",
+                "max_calls": 1,
+            }
+        ],
+    }
+    with pytest.raises(PlannerError, match="invalid decision at permission_requests"):
+        Planner(ScriptedClient([]), registry).parse_decision(
+            ObjectiveSpec("Inspect form"), json.dumps(decision)
+        )
+
+
+def test_worker_budget_floor_prevents_underallocated_tool_intent():
+    spec = ObjectiveSpec(
+        "Explore one page",
+        constraints=RunConstraints(min_intent_steps=40, min_intent_tool_calls=60),
+    )
+    decision = planner(loop_limits=LoopLimits(max_steps=80, max_tool_calls=100)).parse_decision(
+        spec,
+        json.dumps(
+            {
+                "action": "continue",
+                "summary": "inspect page",
+                "intents": [task(intent="read page", max_steps=5, max_tool_calls=3)],
+            }
+        ),
+    )
+    assert decision.intents[0].max_steps == 40
+    assert decision.intents[0].max_tool_calls == 60
+
+
 def test_plan_runs_different_isolated_loops_and_preserves_artifacts(tmp_path):
     executed = []
     model = ScriptedClient(

@@ -72,6 +72,20 @@ def test_verdicts(mode, verdict):
     assert json.loads(output.content)["verdict"] == verdict
 
 
+def test_failed_attempt_is_retained_and_forces_review():
+    store, specs, ids = collect()
+    record = store.get("run", ids[4])
+    record["response"] = None
+    record["execution"]["error"] = "fixture transport failed"
+    output = specs["sqli_verify"].handler(
+        {"parameter": "id", "transaction_ids": ids},
+        ToolContext("run", "verify", frozenset(ids) - {ids[4]}),
+    )
+    assert not output.is_error
+    assert output.findings[0].verdict == "REVIEW"
+    assert [ref.call_id for ref in output.findings[0].evidence] == ids
+
+
 @pytest.mark.parametrize(
     "change",
     [

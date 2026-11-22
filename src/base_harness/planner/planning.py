@@ -143,6 +143,7 @@ class Planner:
             raise PlannerError("objective must not be blank")
         prompt = load_prompt(
             "planner/plan_system.md",
+            sqli_guidance=load_prompt("planner/sqli_guidance.md"),
             schema=json.dumps(self._schema()),
             limits=json.dumps(asdict(self._limits)),
             tool_schemas=json.dumps(self._catalog.schemas()),

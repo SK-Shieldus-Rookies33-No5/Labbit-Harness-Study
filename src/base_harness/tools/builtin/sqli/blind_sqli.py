@@ -229,6 +229,8 @@ def _finding(
             "parameter and request context.",
             "Response timing is ignored. Time-based, UNION-based, error-based, stacked, "
             "destructive, and out-of-band SQLi are outside this module's scope.",
+            "HTTP response differences alone do not establish which SQL expression the "
+            "database evaluated; source or DB execution traces are needed for attribution.",
             "PASS does not establish the absence of SQL injection outside this Boolean-only scope.",
         ),
         missing_evidence=(rationale,) if verdict == Verdict.REVIEW else (),
@@ -496,20 +498,24 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         if not isinstance(transaction_ids, list) or not transaction_ids:
             return ToolOutput("transaction_ids must be a nonempty ordered array.", is_error=True)
 
-        successful_ids = []
+        attempted_ids = []
         for transaction_id in store.ids(context.run_id):
             record = store.get(context.run_id, transaction_id)
-            if record is not None and record.get("response") is not None:
-                successful_ids.append(transaction_id)
-        if transaction_ids != successful_ids:
+            if record is not None:
+                attempted_ids.append(transaction_id)
+        if transaction_ids != attempted_ids:
             return ToolOutput(
-                "Use every successful HTTP transaction ID from this run in exact collection "
+                "Use every HTTP attempt ID from this run in exact collection "
                 "order; cross-run, duplicate, reordered, or cherry-picked evidence is rejected.",
                 is_error=True,
             )
-        if any(transaction_id not in context.evidence_ids for transaction_id in transaction_ids):
+        if any(
+            transaction_id not in context.evidence_ids
+            and store.get(context.run_id, transaction_id).get("response") is not None
+            for transaction_id in transaction_ids
+        ):
             return ToolOutput(
-                "Every transaction ID must identify a successful HTTP call from this run.",
+                "Every completed HTTP transaction must be available as evidence.",
                 is_error=True,
             )
 

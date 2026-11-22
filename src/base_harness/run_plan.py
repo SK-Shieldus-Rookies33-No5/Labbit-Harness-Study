@@ -215,6 +215,8 @@ _BUDGET_RANGES: dict[str, tuple[int, int]] = {
     "max_total_intents": (1, 1000),
     "max_total_steps": (1, 10_000),
     "max_total_tool_calls": (1, 10_000),
+    "min_intent_steps": (0, 200),
+    "min_intent_tool_calls": (0, 1000),
     "max_concurrency": (1, 16),
     "max_no_progress_rounds": (1, 100),
     "max_planner_steps_per_round": (1, 100),
@@ -349,6 +351,10 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
             finalize_reserve_s=reserve_s,
         )
         loop = LoopLimits(**loop_kwargs)
+        if constraints.min_intent_steps > loop.max_steps:
+            raise ValueError("min_intent_steps must not exceed loop.max_steps")
+        if constraints.min_intent_tool_calls > loop.max_tool_calls:
+            raise ValueError("min_intent_tool_calls must not exceed loop.max_tool_calls")
     except ValueError as exc:  # 방어용: 범위 검사를 통과했는데 라이브러리가 거부하는 경우
         raise ExperimentError(f"{source}: {exc}") from None
     return ExperimentConfig(
