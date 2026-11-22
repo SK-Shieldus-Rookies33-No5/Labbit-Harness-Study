@@ -12,18 +12,28 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .case import TraversalCase, url_key
+from .observed import ObservedDownloadCase, evaluate_observed
+from .plan import DownloadPlans
 from .verifier import evaluate
 
 
-def file_download_verify_tool(store: TransactionStore, case: TraversalCase) -> ToolSpec:
+def file_download_verify_tool(
+    store: TransactionStore,
+    case: TraversalCase | None = None,
+    plans: DownloadPlans | None = None,
+) -> ToolSpec:
     """같은 실행의 모든 관련 HTTP 기록을 순서대로 검증한다."""
-    if not isinstance(case, TraversalCase):
+    if case is not None and not isinstance(case, TraversalCase):
         raise ValueError("A validated TraversalCase is required")
-    allowed_keys = {url_key(url) for url in case.allowed_urls}
+    plans = plans if plans is not None else DownloadPlans()
     recorded: set[str] = set()
     lock = Lock()
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        selected = case if case is not None else plans.get(context.run_id)
+        if selected is None:
+            return ToolOutput("Call file_download_plan in this run first", is_error=True)
+        allowed_keys = {url_key(url) for url in selected.allowed_urls}
         ids = arguments.get("transaction_ids")
         if (
             set(arguments) != {"transaction_ids"}
@@ -58,7 +68,11 @@ def file_download_verify_tool(store: TransactionStore, case: TraversalCase) -> T
                 return ToolOutput(
                     "Include all successful endpoint samples in collection order", is_error=True
                 )
-            finding = evaluate(case, records, failed_attempts=failed)
+            finding = (
+                evaluate_observed(selected, records, failed)
+                if isinstance(selected, ObservedDownloadCase)
+                else evaluate(selected, records, failed_attempts=failed)
+            )
             output = ToolOutput(
                 json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
             )

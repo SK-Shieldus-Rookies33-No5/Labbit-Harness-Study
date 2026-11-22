@@ -27,6 +27,9 @@ def test_default_tools_register() -> None:
         "http_compare",
         "read_file",
         "discover_endpoints",
+        "file_download_find_candidates",
+        "file_download_plan",
+        "file_download_verify",
         "bola_find_candidates",
         "bola_scan_plan",
         "xss_reflection_context",
@@ -91,12 +94,11 @@ def test_default_tools_with_download_evidence_register_download_suite() -> None:
         default_tools(
             TransactionStore(),
             ToolLimits(),
-            observed_download_urls=(url,),
             file_download_case=case,
         )
     )
     assert {
-        "file_download_inspect_request",
+        "file_download_find_candidates",
         "file_download_plan",
         "file_download_verify",
     } <= set(registry.names())

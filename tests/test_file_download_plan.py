@@ -92,7 +92,8 @@ def test_public_plan_fields_match_http_contract(headers):
     from base_harness.tools.transactions import TransactionStore
 
     specs = {t.name: t for t in default_tools(TransactionStore(), ToolLimits())}
-    assert "file_download_plan" not in specs
+    assert "file_download_plan" in specs
+    assert "file_download_verify" in specs
     validator = Draft202012Validator(specs["http_request"].parameters)
     case = _case(request_headers=headers)
     tool = file_download_plan_tool(case)

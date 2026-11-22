@@ -1,1 +1,1 @@
-Verify the operator-configured controlled-file download case using all successful stored HTTP transaction IDs in collection order. Record one deterministic finding from the stored evidence. The model supplies no verdict or policy.
+Verify the download plan created in this worker using all successful related HTTP transaction IDs in collection order. A configured target requires matching captured content markers in a probe, absent from normal and restoration responses, for FAIL. Otherwise report REVIEW. The model supplies no verdict.

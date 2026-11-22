@@ -15,11 +15,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
+
+if TYPE_CHECKING:
+    from base_harness.tools.builtin.file_download.observed import TraversalProfile
 
 
 def read_e2e_secret(name: str) -> str | None:
@@ -133,6 +137,7 @@ class HarnessConfig:
     tools: ToolLimits = field(default_factory=ToolLimits)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     log_dir: Path = Path("runs")
+    file_download_profile: TraversalProfile | None = None
 
     @classmethod
     def from_env(
