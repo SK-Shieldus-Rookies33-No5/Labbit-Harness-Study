@@ -22,6 +22,7 @@ from base_harness.types import (
     PlannerDecision,
     PlannerFinalization,
 )
+from base_harness.worker_profiles import load_profiles
 
 from .iterative import (
     build_decision_messages,
@@ -60,6 +61,7 @@ class PlannedTask:
     tools: tuple[str, ...]
     max_steps: int
     max_tool_calls: int
+    profile_id: str = "general"
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +114,7 @@ class Planner:
                             "max_tool_calls",
                         ],
                         "properties": {
+                            "profile_id": {"enum": sorted(load_profiles())},
                             "id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"},
                             "task": text,
                             "instructions": text,

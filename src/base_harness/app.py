@@ -15,10 +15,11 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
-from base_harness.errors import ModelError
+from base_harness.errors import ModelError, ToolRegistrationError
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import OpenAICompatClient
 from base_harness.planner import (
@@ -63,6 +64,7 @@ from base_harness.report.revalidation import (
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.adapters.skill import SkillDefinition
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.transactions import TransactionStore
@@ -89,6 +91,19 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.worker_profiles import WorkerProfileDefinition, select_profile
+
+
+def _profile_instructions(profile: WorkerProfileDefinition) -> tuple[str, ...]:
+    root = worker_profiles.SKILL_ROOT.resolve()
+    instructions = []
+    for index, raw in enumerate(profile.skill_paths):
+        try:
+            skill = SkillDefinition.from_file(root / raw, skill_root=root)
+        except (OSError, ValueError, ToolRegistrationError) as exc:
+            raise ValueError(f"{profile.source}: skill_paths[{index}] {raw!r}: {exc}") from exc
+        instructions.append(skill.instructions)
+    return tuple(instructions)
 
 
 def _with_traffic_db(revision: ReportRevisionResult, db_path: Path) -> ReportRevisionResult:
@@ -345,7 +360,8 @@ class Harness:
         outputs: dict[str, RunOutput] = {}
         directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
         for task in plan.tasks:
-            catalog = RestrictedCatalog(self._registry, task.tools)
+            profile = select_profile(task.profile_id)
+            catalog = RestrictedCatalog(self._registry, profile.tools_for(task.tools))
             output = self._run(
                 task.task,
                 out_dir=directory,
@@ -361,6 +377,10 @@ class Harness:
                         "worker/specialist_task.md",
                         task_id=task.id,
                         instructions=task.instructions,
+                    )
+                    + "".join(
+                        "\n\n" + instructions
+                        for instructions in _profile_instructions(profile)
                     )
                 ),
             )
@@ -1233,6 +1253,19 @@ class WorkerProfile:
     loop_limits: LoopLimits
     skill_ids: tuple[str, ...] = ()
 
+    @classmethod
+    def general(
+        cls, *, model: ModelClient, intent: IntentTask, limits: LoopLimits
+    ) -> WorkerProfile:
+        """Bind the general worker to the model and already-validated intent budget."""
+        return cls(
+            model=model,
+            allowed_tool_names=intent.tools,
+            loop_limits=replace(
+                limits, max_steps=intent.max_steps, max_tool_calls=intent.max_tool_calls
+            ),
+        )
+
 
 class _LoopIntentWorker:
     """Executes one IntentTask inside a fresh, tool-restricted, policy-guarded AgentLoop."""
@@ -1275,16 +1308,13 @@ class _LoopIntentWorker:
         log_path = worker_dir / f"{worker_run_id}.events.jsonl"
         transactions_path = worker_dir / f"{worker_run_id}.transactions.jsonl"
 
-        profile = WorkerProfile(
-            model=self._model,
-            allowed_tool_names=intent.tools,
-            loop_limits=replace(
-                self._config.loop,
-                max_steps=intent.max_steps,
-                max_tool_calls=intent.max_tool_calls,
-            ),
+        definition = select_profile(intent.profile_id)
+        profile = WorkerProfile.general(
+            model=self._model, intent=intent, limits=self._config.loop
         )
-        catalog = RestrictedCatalog(self._registry, profile.allowed_tool_names)
+        catalog = RestrictedCatalog(
+            self._registry, definition.tools_for(profile.allowed_tool_names)
+        )
         executor = RestrictedExecutor(self._executor, catalog)
         prompt_parts = [
             self._system_prompt,
@@ -1293,6 +1323,7 @@ class _LoopIntentWorker:
         if intent.target:
             prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
         prompt_parts.append(intent.instructions)
+        prompt_parts.extend(_profile_instructions(definition))
         system_prompt = "\n\n".join(prompt_parts)
 
         masked_transactions: dict[str, dict[str, Any]] = {}

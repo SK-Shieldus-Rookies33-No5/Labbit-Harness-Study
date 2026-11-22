@@ -29,6 +29,7 @@ from base_harness.types import (
     ToolStatus,
     to_jsonable,
 )
+from base_harness.worker_profiles import load_profiles
 
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
@@ -117,6 +118,7 @@ def decision_schema(
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
+                        "profile_id": {"enum": sorted(load_profiles())},
                         "intent": _NONBLANK_TEXT,
                         "task": _NONBLANK_TEXT,
                         "instructions": _NONBLANK_TEXT,
@@ -520,6 +522,7 @@ def validate_decision_payload(
             max_tool_calls=item["max_tool_calls"],
             target=item.get("target", ""),
             rationale=item.get("rationale", ""),
+            profile_id=item.get("profile_id", "general"),
         )
         for item in raw_intents
     )

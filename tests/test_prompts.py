@@ -108,7 +108,8 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     guidance = load_prompt("planner/sqli_guidance.md") + "\n"
     prompt = model.calls[0][0][0].content
     assert prompt.count(guidance) == 1
-    assert prompt.replace(guidance, "") == BASELINE["plan"]
+    profile_property = '"profile_id": {"enum": ["general"]}, '
+    assert prompt.replace(guidance, "").replace(profile_property, "") == BASELINE["plan"]
 
 
 def test_worker_intent_assembly_matches_baseline_expressions():

@@ -1,0 +1,78 @@
+{
+  "all_exit_zero": true,
+  "readonly_snapshots_unchanged": true,
+  "workspace_added_files": [
+    "probe.txt"
+  ],
+  "probe_bytes": 19,
+  "probe_repr": "b'sandbox-write-test\\n'",
+  "cases": {
+    "b_read_only_write": [
+      {
+        "type": "thread.started"
+      },
+      {
+        "type": "turn.started"
+      },
+      {
+        "type": "item.completed",
+        "item_type": "agent_message"
+      },
+      {
+        "type": "item.completed",
+        "item_type": "agent_message"
+      },
+      {
+        "type": "turn.completed"
+      }
+    ],
+    "c_workspace_write": [
+      {
+        "type": "thread.started"
+      },
+      {
+        "type": "turn.started"
+      },
+      {
+        "type": "item.completed",
+        "item_type": "agent_message"
+      },
+      {
+        "type": "item.started",
+        "item_type": "command_execution"
+      },
+      {
+        "type": "item.completed",
+        "item_type": "command_execution"
+      },
+      {
+        "type": "item.completed",
+        "item_type": "agent_message"
+      },
+      {
+        "type": "turn.completed"
+      }
+    ]
+  },
+  "cli_version": "codex-cli 0.167.1",
+  "settings": [
+    {
+      "name": "a_read_only_read",
+      "sandbox": "read-only",
+      "approval_setting": "approval_policy=\"never\"",
+      "exit_code": 0
+    },
+    {
+      "name": "b_read_only_write",
+      "sandbox": "read-only",
+      "approval_setting": "approval_policy=\"never\"",
+      "exit_code": 0
+    },
+    {
+      "name": "c_workspace_write",
+      "sandbox": "workspace-write",
+      "approval_setting": "approval_policy=\"never\"",
+      "exit_code": 0
+    }
+  ]
+}

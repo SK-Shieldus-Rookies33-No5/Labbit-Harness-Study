@@ -30,9 +30,11 @@ packages = ["src/base_harness"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "prompts" = "base_harness/_prompt_files"
+"profiles" = "base_harness/_assets/profiles"
+"skills" = "base_harness/_assets/skills"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "prompts", "README.md", "pyproject.toml"]
+include = ["src", "prompts", "profiles", "skills", "README.md", "pyproject.toml"]
 
 [dependency-groups]
 dev = [

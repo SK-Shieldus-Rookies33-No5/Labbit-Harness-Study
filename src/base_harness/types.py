@@ -573,6 +573,7 @@ class IntentTask:
     max_tool_calls: int
     target: str = ""
     rationale: str = ""
+    profile_id: str = "general"
 
 
 class PlannerAction(StrEnum):

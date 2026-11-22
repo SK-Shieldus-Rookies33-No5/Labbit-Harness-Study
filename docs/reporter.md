@@ -144,3 +144,16 @@ Revision JSON/Markdown include `objective_outcome`, `exit_code`, `synthesis_stat
 - `report_revision` may be omitted from a response (`report_revision_available: false`) when it cannot be proven to match.
 - Locking is in-process; one Manager/process must own each run directory. Revision writes are ordered per-file atomic, not a multi-file transaction.
 - Verification of this feature is offline-only (deterministic local fixtures, no live model or network). Historical live evidence is unchanged: the live 3-round traversal succeeded earlier, and the credential-masking fix is only offline-verified.
+
+---
+
+## 5. Optional Standalone Post-Run Prose via Claude Code CLI (`base_harness.postprocess`)
+
+`python -m base_harness.postprocess --mode report|evaluate` provides an optional, standalone text-processing wrapper over the official `claude` CLI, completely independent of `AgentLoop`, `TrafficReporter`, and `provider-1` configuration.
+
+- **Sanitized finalized `stdin` -> text `stdout`:** Callers must pipe only finalized, already-sanitized text (e.g., masked `run-report.md` or `<scan_id>.scan.md`; never raw worker `.events.jsonl` logs or secrets), up to `131,072` bytes (`128 KiB`). `postprocess.py` does not run `base_harness.redaction` itself and transfers `stdin` to the local `claude` CLI and its upstream service under the operator's native Claude Code setup.
+- **Auth, isolation, and verification limits:** Read-only `--help` review of installed Claude Code `2.1.330` found that `--bare` precludes OAuth/subscription sign-in, so `postprocess.py` omits `--bare` and combines `--setting-sources ""`, restriction/tool-disabling flags, a `/tmp` `cwd`, and `claude_code_environment()` (omitting `ANTHROPIC_API_KEY` from the shell while keeping `HOME`/`CLAUDE_CONFIG_DIR`/keyring paths). Managed hooks may still apply, and this does not guarantee full isolation or any specific billing mode, subscription, or quota. Only the offline fake-`claude` boundary (`tests/test_postprocess_cli.py`), architecture checks, and CLI help were verified; live `claude` execution is untested.
+- **Advisory prose vs. canonical records:** `base_harness.postprocess` writes generated prose only to `stdout` (emitting nothing to `stdout` on failure) and never creates or mutates `Finding`, `VulnerabilityRecord`, `EvidenceSnapshot`, `revisions/`, `revalidation.history.json`, or `accuracy-1` (`base_harness.evaluation`) outputs.
+- **Request vs. attempt metadata:** Optional `--metadata` writes `request_id` (task) vs. `attempt_id` (concrete CLI invocation, `null` on pre-launch input failure) to `stderr`, keeping unverified remote `"confirmed"` fields as `null`.
+
+See [postprocess.md](postprocess.md) for the complete CLI contract, limits, exit codes, and offline example.

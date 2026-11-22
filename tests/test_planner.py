@@ -182,6 +182,38 @@ def test_unadvertised_tool_is_blocked_and_allowed_tool_still_passes_policy(tmp_p
     assert "status=ok" in blocked[2]
 
 
+def test_plan_profile_narrows_tools_and_appends_skill(tmp_path, monkeypatch):
+    from base_harness import worker_profiles
+
+    profile_dir = tmp_path / "profiles" / "workers"
+    skill_dir = tmp_path / "skills"
+    profile_dir.mkdir(parents=True)
+    skill_dir.mkdir()
+    (skill_dir / "read.md").write_text("Read only the assigned evidence.", encoding="utf-8")
+    (profile_dir / "reader.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "reader",
+            "allowed_tools": ["read"],
+            "skill_paths": ["read.md"],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", profile_dir)
+    monkeypatch.setattr(worker_profiles, "SKILL_ROOT", skill_dir)
+    executed = []
+    model = ScriptedClient([text("done")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    plan = planner().parse(
+        "check", json.dumps({"tasks": [task(tools=["read", "other"], profile_id="reader")]})
+    )
+    assert harness.run_plan(plan).completed
+    messages, schemas = model.calls[0]
+    assert "Specialist for first" in messages[0].content
+    assert "Read only the assigned evidence." in messages[0].content
+    assert [s["function"]["name"] for s in schemas] == ["read"]
+
+
 @pytest.mark.parametrize(
     "tasks",
     [

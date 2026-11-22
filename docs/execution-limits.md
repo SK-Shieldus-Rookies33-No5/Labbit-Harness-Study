@@ -185,6 +185,7 @@
 | 로컬 HTTP 제어면·SSE | `max_concurrent_connections`, `max_concurrent_streams`, `request_timeout_s`, `max_stream_duration_s`, 이벤트 페이지 크기 | [server.md](server.md) |
 | 도구 어댑터 | `ShellAdapter`·`MCPAdapter`의 `timeout_s`, 출력 크기 | [adapters.md](adapters.md) |
 | 상태 변경 승인 | 승인 기록의 `max_calls`, `expires_at` | [README](../README.md#상태-변경-요청의-승인) |
+| 단독 Claude Code 후처리기 (`base_harness.postprocess`) | `--timeout` (기본 `120`초, 최대 `600`초), `MAX_INPUT_BYTES` (`131,072`), `MAX_OUTPUT_BYTES` (`65,536`), 종료 코드 `0`/`1`/`2`/`124`/`130` | [postprocess.md](postprocess.md) |
 
 ## 9. 기준 설정 확인
 
