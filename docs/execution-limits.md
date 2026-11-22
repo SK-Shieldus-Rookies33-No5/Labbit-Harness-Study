@@ -38,6 +38,8 @@
 | `max_total_intents` | 8 | 실행 전체 intent 상한 |
 | `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커 + 종료 평가 1단계 예약) |
 | `max_total_tool_calls` | 60 | 실행 전체 도구 호출 상한 |
+| `min_intent_steps` | 0 | 도구를 선택한 intent에 보장하려는 계획 단계 예산 하한. 실제 배정은 전체 잔여 예산으로 제한 |
+| `min_intent_tool_calls` | 0 | 도구를 선택한 intent에 보장하려는 계획 도구 호출 예산 하한. 실제 배정은 전체 잔여 예산으로 제한 |
 | `max_concurrency` | 2 | 라운드 안 워커 동시 실행 수 |
 | `max_no_progress_rounds` | 2 | 연속 무진전 라운드 상한 |
 | `stop_on_worker_failure` | `False` | 워커 실패 시 나머지 intent 중단 |
