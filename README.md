@@ -349,7 +349,7 @@ HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `
 
 | day2 자료 | 여기서 쓰인 곳 |
 |---|---|
-| 판정 프롬프트의 신뢰 경계·판정 규칙 (`system_prompt.txt`) | `loop/prompts.py` 기본 시스템 프롬프트 |
+| 판정 프롬프트의 신뢰 경계·판정 규칙 (`system_prompt.txt`) | `prompts/worker/system.md` 기본 시스템 프롬프트 |
 | 판정 출력 계약 (reason_code, 원문 인용, missing_evidence, limitations, next_checks) | `Finding` / `EvidenceRef` 필드, `report_finding` 검증, 보고서 스키마 2 |
 | 공통 수집 레코드 (proposal-2) | `tools/transactions.py` 레코드 (부분집합: request, response, timing, execution) |
 | 자동 호출·상태 변경 요청 정책 (보고서 6.3) | 읽기 메서드만 기본 허용, 승인 기록, 호출 예산, 재시도 금지 |

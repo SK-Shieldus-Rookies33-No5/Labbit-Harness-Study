@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from base_harness.errors import HarnessError
 
-__all__ = ["PromptError", "load_prompt", "prompts_root"]
+__all__ = ["DEFAULT_SYSTEM_PROMPT", "PromptError", "load_prompt", "prompts_root"]
 
 _PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _PACKAGED_DIR = Path(__file__).resolve().parent / "_prompt_files"
@@ -95,3 +95,11 @@ def load_prompt(
     if unused:
         raise PromptError(f"prompt {name} ({path}) has no placeholders for values: {unused}")
     return _PLACEHOLDER.sub(lambda m: str(given[m.group(1)]), text)
+
+
+DEFAULT_SYSTEM_PROMPT = load_prompt(
+    "worker/system.md",
+    sqli_workflow=load_prompt("tools/sqli/workflow.md"),
+    sqli_evidence=load_prompt("tools/sqli/evidence.md"),
+    sqli_verdict=load_prompt("tools/sqli/verdict.md"),
+)
