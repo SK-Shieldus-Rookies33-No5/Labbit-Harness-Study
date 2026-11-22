@@ -1224,6 +1224,16 @@ class _ForwardingEventSink:
             self._callback(payload)
 
 
+@dataclass(frozen=True, slots=True)
+class WorkerProfile:
+    """Resolved inputs for an intent's worker loop."""
+
+    model: ModelClient
+    allowed_tool_names: tuple[str, ...]
+    loop_limits: LoopLimits
+    skill_ids: tuple[str, ...] = ()
+
+
 class _LoopIntentWorker:
     """Executes one IntentTask inside a fresh, tool-restricted, policy-guarded AgentLoop."""
 
@@ -1265,13 +1275,17 @@ class _LoopIntentWorker:
         log_path = worker_dir / f"{worker_run_id}.events.jsonl"
         transactions_path = worker_dir / f"{worker_run_id}.transactions.jsonl"
 
-        catalog = RestrictedCatalog(self._registry, intent.tools)
-        executor = RestrictedExecutor(self._executor, catalog)
-        limits = replace(
-            self._config.loop,
-            max_steps=intent.max_steps,
-            max_tool_calls=intent.max_tool_calls,
+        profile = WorkerProfile(
+            model=self._model,
+            allowed_tool_names=intent.tools,
+            loop_limits=replace(
+                self._config.loop,
+                max_steps=intent.max_steps,
+                max_tool_calls=intent.max_tool_calls,
+            ),
         )
+        catalog = RestrictedCatalog(self._registry, profile.allowed_tool_names)
+        executor = RestrictedExecutor(self._executor, catalog)
         prompt_parts = [
             self._system_prompt,
             load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
@@ -1297,11 +1311,11 @@ class _LoopIntentWorker:
                     raw_sink, worker_run_id, event_callback, known_secrets
                 )
                 loop = AgentLoop(
-                    _CancellableModelClient(self._model, cancel_check),
+                    _CancellableModelClient(profile.model, cancel_check),
                     catalog,
                     executor,
                     sink,
-                    limits,
+                    profile.loop_limits,
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                 )

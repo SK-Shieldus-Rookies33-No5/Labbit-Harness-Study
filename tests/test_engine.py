@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from base_harness.app import Harness
-from base_harness.config import Approval, HarnessConfig, PolicyConfig
+from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.errors import EngineError, ModelError
 from base_harness.model import ScriptedClient
@@ -32,6 +32,7 @@ from base_harness.types import (
     EngineEventType,
     EngineRunResult,
     EngineStopReason,
+    EventType,
     EvidenceSnapshot,
     ExplorationState,
     ExportArtifact,
@@ -164,6 +165,40 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
 
 
 # --------------------------------------------------------------------------- Multi-round feedback
+
+
+def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path):
+    intent = _intent_dict("worker", tools=[], max_steps=2, max_tool_calls=1)
+    planner_model = ScriptedClient(
+        [_decision_json("continue", "Assign worker", [intent]), _decision_json("complete", "Done")]
+    )
+    worker_model = ScriptedClient([_text("Worker response")])
+    limits = LoopLimits(
+        max_steps=9,
+        max_tool_calls=8,
+        repeat_call_limit=5,
+        max_truncated_retries=4,
+        stop_after_findings=2,
+    )
+    harness = Harness(HarnessConfig(log_dir=tmp_path, loop=limits), model=worker_model, tools=[])
+
+    result = harness.run_iterative("Run a synthetic task", planner_model=planner_model)
+
+    assert result.completed
+    worker = result.worker_artifacts["worker"]
+    assert worker.result.final_text == "Worker response"
+    assert len(worker_model.calls) == 1
+    assert len(planner_model.calls) == 2
+    with Path(worker.log_path).open(encoding="utf-8") as log:
+        start = json.loads(log.readline())
+    assert start["event"] == EventType.RUN_START.value
+    assert start["data"]["limits"] == {
+        "max_steps": 2,
+        "max_tool_calls": 1,
+        "repeat_call_limit": 5,
+        "max_truncated_retries": 4,
+        "stop_after_findings": 2,
+    }
 
 
 def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
