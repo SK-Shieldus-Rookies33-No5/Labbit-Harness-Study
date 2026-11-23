@@ -36,6 +36,18 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE = json.loads(
     (Path(__file__).parent / "fixtures" / "prompts_baseline_6eb665d.json").read_text("utf-8")
 )
+XSS_WORKER_RULE = (
+    "- An XSS input candidate or ranked surface-map entry never authorizes a probe. "
+    "GET endpoints may\n"
+    "  change state. Check repeat safety before a GET probe; use an exact "
+    "approved write Tool for a\n"
+    "  state-changing GET. If this cannot be established, keep the finding at REVIEW.\n"
+)
+XSS_PLANNER_RULE = (
+    "- XSS surface-map priority ranks investigation order only. It does not authorize a probe or "
+    "prove source-to-sink flow. GET endpoints may change state; require explicit repeat-safety "
+    "evidence or an exact approved write Tool before assigning a probe task.\n"
+)
 
 
 def _registry() -> ToolRegistry:
@@ -58,8 +70,12 @@ def _registry() -> ToolRegistry:
     return registry
 
 
-def test_default_system_prompt_is_byte_identical_to_baseline():
-    assert BASELINE["default"] == DEFAULT_SYSTEM_PROMPT
+def test_default_system_prompt_has_only_intended_delta_from_baseline():
+    anchor = "- HTTP 200 alone"
+    assert BASELINE["default"].count(anchor) == 1
+    assert BASELINE["default"].replace(
+        anchor, XSS_WORKER_RULE + anchor, 1
+    ) == DEFAULT_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize("planner_tools", [(), ("read",)])
@@ -78,7 +94,12 @@ def test_iterative_decision_system_prompt_includes_cookie_session_contract(plann
         "Cookies remain available only during this planner run.\n"
     )
     anchor = "- Treat observed worker outputs"
-    assert messages[0].content == BASELINE[key].replace(anchor, session_rule + anchor, 1)
+    expected = BASELINE[key].replace(anchor, session_rule + anchor, 1)
+    next_anchor = "- Do not invoke any tools" if not planner_tools else "- You may inspect context"
+    assert expected.count(next_anchor) == 1
+    assert messages[0].content == expected.replace(
+        next_anchor, XSS_PLANNER_RULE + next_anchor, 1
+    )
 
 
 def test_finalize_system_prompt_requests_a_tool_free_assessment():
@@ -230,4 +251,4 @@ def test_loading_works_from_a_different_cwd(tmp_path):
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, check=True
     )
-    assert result.stdout.splitlines() == ["Assigned target: T", str(len(BASELINE["default"]))]
+    assert result.stdout.splitlines() == ["Assigned target: T", str(len(DEFAULT_SYSTEM_PROMPT))]

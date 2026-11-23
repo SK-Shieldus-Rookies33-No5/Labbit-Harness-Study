@@ -141,8 +141,12 @@ def _observed_request(
     return found
 
 
-def xss_discover_inputs_tool(store: TransactionStore) -> ToolSpec:
+def xss_discover_inputs_tool(
+    store: TransactionStore, *, candidate_limit: int = _MAX_CANDIDATES
+) -> ToolSpec:
     """같은 실행의 성공한 HTTP 기록에서 입력 후보만 반환한다."""
+    if type(candidate_limit) is not int or not 1 <= candidate_limit <= 500:
+        raise ValueError("candidate_limit must be between 1 and 500")
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         ids: list[str] = arguments["response_call_ids"]
@@ -252,9 +256,23 @@ def xss_discover_inputs_tool(store: TransactionStore) -> ToolSpec:
                     item["evidence_call_ids"].append(call_id)
 
         for key in private_controls:
+            candidate = candidates.get(key)
+            if candidate is None:
+                continue
+            # A hidden form control is not itself a lead, but it must not erase
+            # a safe query input directly observed in the captured GET.
+            if (
+                key[0] == "GET"
+                and key[2] == "query"
+                and "request" in candidate["observed_in"]
+            ):
+                continue
             if candidates.pop(key, None) is not None:
                 skipped_sensitive += 1
         all_candidates = list(candidates.values())
+        # Preserve original order within each tier while keeping directly
+        # observed request inputs ahead of large HTML form/link inventories.
+        all_candidates.sort(key=lambda item: "request" not in item["observed_in"])
         observed = sum("request" in item["observed_in"] for item in all_candidates)
         discovered = sum("request" not in item["observed_in"] for item in all_candidates)
         return ToolOutput(
@@ -266,8 +284,8 @@ def xss_discover_inputs_tool(store: TransactionStore) -> ToolSpec:
                     "candidate_count": len(all_candidates),
                     "observed_request_candidates": observed,
                     "additional_html_candidates": discovered,
-                    "candidates": all_candidates[:_MAX_CANDIDATES],
-                    "candidate_list_capped": len(all_candidates) > _MAX_CANDIDATES,
+                    "candidates": all_candidates[:candidate_limit],
+                    "candidate_list_capped": len(all_candidates) > candidate_limit,
                     "skipped_sensitive_inputs": skipped_sensitive,
                     "issues": issues,
                     "xss_verdict": "REVIEW",

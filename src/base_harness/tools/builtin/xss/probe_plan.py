@@ -21,7 +21,11 @@ from base_harness.types import ToolContext, ToolOutput, ToolSpec
 from .xss_context import xss_reflection_context_tool
 
 _MARKER = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
+_MARKER_PREFIX = re.compile(r"[A-Za-z0-9_-]{0,32}\Z")
 _NAME = re.compile(r"[A-Za-z0-9_.:-]{1,80}\Z")
+_STORED_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,79}\Z")
+_DATA_ATTRIBUTE = re.compile(r"data-[a-z0-9:-]{1,30}\Z")
+_INERT_DATA_TAGS = frozenset({"article", "div", "main", "p", "section", "span"})
 _SOURCE = "internal:benign-browser-variable-probe-v1"
 
 
@@ -45,22 +49,28 @@ def _target(url: str) -> str | None:
     return f"{parts.scheme}://{host}:{port}{parts.path or '/'}"
 
 
-def _replace_marker(url: str, parameter: str, marker: str, payload: str) -> str | None:
+def _replace_marker(
+    url: str, parameter: str, marker: str, payload: str, *, marker_prefix: str = ""
+) -> str | None:
     """Replace the one marked query value while preserving other raw fields."""
     parts = urlsplit(url)
-    query = _replace_query_value(parts.query, parameter, marker, payload)
+    query = _replace_query_value(
+        parts.query, parameter, marker, payload, marker_prefix=marker_prefix
+    )
     if query is None:
         return None
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
-def _replace_query_value(query: str, parameter: str, marker: str, payload: str) -> str | None:
+def _replace_query_value(
+    query: str, parameter: str, marker: str, payload: str, *, marker_prefix: str = ""
+) -> str | None:
     fields = query.split("&") if query else []
     matches: list[int] = []
     for index, field in enumerate(fields):
         raw_name, _, raw_value = field.partition("=")
         if unquote_plus(raw_name) == parameter:
-            if unquote_plus(raw_value) != marker:
+            if unquote_plus(raw_value) != marker_prefix + marker:
                 return None
             matches.append(index)
         elif marker in unquote_plus(raw_value):
@@ -86,19 +96,180 @@ def _replace_fragment_marker(url: str, parameter: str, marker: str, payload: str
     )
 
 
+def _quoted_reflected_attribute(
+    html: str,
+    marker: str,
+    reflection: dict[str, Any],
+    analysis: dict[str, Any],
+    *,
+    total_occurrences: int = 1,
+) -> str | None:
+    """Return a quote for one exact marker in a supported passive attribute.
+
+    The parser's context must agree with one simple raw start tag. Only inert
+    data-* attributes and an input's whole quoted value are supported; script,
+    URL, event-handler, partial and unquoted contexts remain out of scope.
+    """
+    tag, attribute = reflection.get("tag"), reflection.get("attribute")
+    supported = (
+        tag in _INERT_DATA_TAGS
+        and isinstance(attribute, str)
+        and _DATA_ATTRIBUTE.fullmatch(attribute) is not None
+    ) or (tag == "input" and attribute == "value")
+    if (
+        not supported
+        or reflection.get("count") != 1
+        or analysis.get("raw_occurrences") != total_occurrences
+        or analysis.get("classified_occurrences") != total_occurrences
+    ):
+        return None
+    start_tag = re.compile(
+        rf"<{re.escape(tag)}(?=[\s/>])[^<>]*?\s"
+        rf"{re.escape(attribute)}\s*=\s*(?P<quote>['\"])"
+        rf"{re.escape(marker)}(?P=quote)[^<>]*>",
+        flags=re.IGNORECASE,
+    )
+    matches = list(start_tag.finditer(html))
+    if len(matches) != 1:
+        return None
+    if tag == "input" and len(re.findall(r"\svalue\s*=", matches[0].group(), re.IGNORECASE)) != 1:
+        return None
+    return matches[0].group("quote")
+
+
+def _dual_text_input_reflection(analysis: dict[str, Any]) -> dict[str, Any] | None:
+    """Recognize exactly one HTML text and one input value marker occurrence."""
+    if analysis.get("raw_occurrences") != 2 or analysis.get("classified_occurrences") != 2:
+        return None
+    contexts = analysis.get("contexts")
+    if not isinstance(contexts, list) or len(contexts) != 2:
+        return None
+    text = [
+        item for item in contexts
+        if item.get("context") == "html_text"
+        and item.get("count") == 1
+        and item.get("tag") == ""
+        and item.get("attribute") == ""
+    ]
+    inputs = [
+        item for item in contexts
+        if item.get("context") == "attribute_value"
+        and item.get("tag") == "input"
+        and item.get("attribute") == "value"
+        and item.get("count") == 1
+    ]
+    return inputs[0] if len(text) == len(inputs) == 1 else None
+
+
+def _simple_script_function_string(
+    html: str,
+    marker: str,
+    marker_prefix: str,
+    reflection: dict[str, Any],
+    analysis: dict[str, Any],
+) -> bool:
+    """Accept one literal at the end of a flat, top-level function body.
+
+    The generated probe closes that function and opens a harmless replacement
+    function. A nested block, escape, comment, or uncertain script tag could
+    change how the suffix is parsed, so those cases require manual review.
+    """
+    if (
+        reflection.get("context") != "script_text"
+        or reflection.get("tag") != ""
+        or reflection.get("attribute") != ""
+        or reflection.get("count") != 1
+        or analysis.get("raw_occurrences") != 1
+        or analysis.get("classified_occurrences") != 1
+    ):
+        return False
+    scripts = re.findall(
+        r"<script\b(?P<attributes>[^<>]*)>(?P<code>.*?)</script\s*>",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    containing = [(attributes, code) for attributes, code in scripts if marker in code]
+    if len(containing) != 1:
+        return False
+    attributes, code = containing[0]
+    if not re.fullmatch(
+        r"\s*(?:type\s*=\s*['\"](?:text|application)/javascript['\"])?\s*",
+        attributes,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if code.count(marker) != 1 or any(
+        token in code for token in ("//", "/*", "*/", "`", "\\", "<", ">")
+    ):
+        return False
+    function = re.compile(
+        r"\bfunction\s+[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"(?:,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*)*)?\)\s*"
+        r"\{(?P<body>[^{}]*)\}",
+        flags=re.DOTALL,
+    )
+    matches = [match for match in function.finditer(code) if marker in match.group("body")]
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    quote: str | None = None
+    for char in code[: match.start()]:
+        if char in {"'", '"'}:
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+    if quote is not None:
+        return False
+    # Reject a function nested in another block, including another function.
+    if code[: match.start()].count("{") != code[: match.start()].count("}"):
+        return False
+    body = match.group("body")
+    simple_assignment = re.compile(
+        r"\s*(?:(?:const|let|var)\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*=\s*"
+        r"(?:'[^'\\]*'\s*\+\s*)?"
+        rf"'{re.escape(marker_prefix + marker)}'\s*;\s*\Z",
+        flags=re.DOTALL,
+    )
+    return simple_assignment.fullmatch(body) is not None
+
+
+def _unambiguous_stored_path(url: str) -> bool:
+    """Use only plain absolute paths for a possible state-changing GET."""
+    try:
+        parts = urlsplit(url)
+        path = parts.path or "/"
+        return (
+            _target(url) is not None
+            and "#" not in url
+            and path.startswith("/")
+            and not path.startswith("//")
+            and not any(char in path for char in "%\\")
+            and not any(ord(char) <= 32 or ord(char) == 127 for char in path)
+            and not any(segment in {".", ".."} for segment in path.split("/"))
+        )
+    except ValueError:
+        return False
+
+
 def xss_probe_plan_tool(
     store: TransactionStore,
     *,
     repeat_safe_targets: tuple[str, ...] = (),
+    stored_write_targets: tuple[str, ...] = (),
     id_factory: Callable[[], str] = lambda: uuid4().hex,
 ) -> ToolSpec:
-    """Plan reflected-query or query/fragment-query DOM probes for repeat-safe paths.
+    """Plan up to three fixed probes from trusted HTTP evidence, without sending them.
 
-    Stored mode returns explicit prerequisites until its generic evidence
-    contract exists; it never produces a misleading probe URL.
+    Stored GET planning requires separate operator-declared write and
+    repeat-safe read paths. An exact-URL Policy Guard approval is still needed
+    before the mutating write Tool can run.
     """
     trusted_targets = {_target(url) for url in repeat_safe_targets}
     trusted_targets.discard(None)
+    trusted_write_targets = {_target(url) for url in stored_write_targets}
+    trusted_write_targets.discard(None)
 
     def review(code: str, *missing: str) -> ToolOutput:
         return ToolOutput(
@@ -114,13 +285,172 @@ def xss_probe_plan_tool(
             )
         )
 
-    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        mode = arguments["mode"]
-        if mode == "stored":
+    def stored_plan(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        write_url = arguments.get("stored_write_url")
+        if not isinstance(write_url, str):
             return review(
                 "XSS_MODE_PLAN_NOT_IMPLEMENTED",
-                "승인된 쓰기, 후속 조회·표시, 원상 복구 경로의 연결",
+                "운영자가 지정한 저장형 GET 쓰기 URL과 승인 대상·후속 조회 경로",
             )
+        call_id = arguments["marker_call_id"]
+        marker, parameter = arguments["marker"], arguments["parameter"]
+        if not _MARKER.fullmatch(marker) or not _STORED_NAME.fullmatch(parameter):
+            return review("XSS_INVALID_INPUT", "유효한 고유 마커와 query 파라미터 이름")
+        if call_id not in context.evidence_ids:
+            return review("XSS_MARKER_RECORD_MISSING", "같은 실행의 기준 조회 HTTP 호출")
+        record = store.get(context.run_id, call_id)
+        if record is None:
+            return review("XSS_MARKER_RECORD_MISSING", "같은 실행의 기준 조회 HTTP 기록")
+        request = record.get("request") or {}
+        read_url = request.get("url")
+        if request.get("method") != "GET" or not isinstance(read_url, str):
+            return review("XSS_UNSUPPORTED_INPUT_SURFACE", "GET 기준 조회 기록")
+        if (
+            not _unambiguous_stored_path(read_url)
+            or not _unambiguous_stored_path(write_url)
+            or "?" in read_url
+            or marker in read_url
+            or marker in urlsplit(write_url).path
+        ):
+            return review(
+                "XSS_STORED_URL_CONTRACT_INVALID",
+                "모호한 경로·fragment·query가 없는 기준 조회와 명확한 저장형 GET 쓰기 URL",
+            )
+        read_target, write_target = _target(read_url), _target(write_url)
+        assert read_target is not None and write_target is not None
+        if urlsplit(read_target).netloc != urlsplit(write_target).netloc or urlsplit(
+            read_target
+        ).scheme != urlsplit(write_target).scheme:
+            return review("XSS_STORED_ORIGIN_MISMATCH", "동일 출처의 쓰기·조회 경로")
+        if read_target not in trusted_targets:
+            return review(
+                "XSS_GET_SIDE_EFFECT_UNKNOWN",
+                "운영자가 반복 조회해도 상태가 바뀌지 않는다고 확인한 정확한 GET 대상",
+            )
+        if write_target not in trusted_write_targets:
+            return review(
+                "XSS_STORED_WRITE_TARGET_UNTRUSTED",
+                "운영자가 저장 동작과 범위를 확인한 정확한 쓰기 GET 대상",
+            )
+        headers = request.get("headers") or []
+        if (
+            request.get("auth_context_id", "") != ""
+            or not isinstance(headers, list)
+            or any(
+                not isinstance(item, dict)
+                or str(item.get("name", "")).lower()
+                in {"authorization", "cookie", "proxy-authorization", "x-api-key"}
+                for item in headers
+            )
+        ):
+            return review(
+                "XSS_STORED_AUTH_CONTEXT_UNSUPPORTED",
+                "인증 맥락을 안전하게 전달할 수 있는 별도 쓰기 Tool",
+            )
+        fields = urlsplit(write_url).query.split("&")
+        if len(fields) != 1 or _replace_marker(write_url, parameter, marker, marker) is None:
+            return review(
+                "XSS_MARKER_INPUT_MISMATCH",
+                "쓰기 GET의 유일한 query 파라미터에 들어 있는 고유 마커",
+            )
+        context_output = xss_reflection_context_tool(store).handler(
+            {"response_call_id": call_id, "marker": marker}, context
+        )
+        if context_output.is_error:
+            return review("XSS_STORED_BASELINE_INCOMPLETE", "완전한 기준 조회 HTML 응답")
+        analysis = json.loads(context_output.content)
+        if analysis["analysis_status"] != "not_reflected":
+            return review(
+                "XSS_STORED_BASELINE_INCOMPLETE",
+                "프로브 마커가 없고 잘리지 않은 기준 조회 HTML 응답",
+            )
+        probe_id = "__xss_probe_" + id_factory()[:12]
+        if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id):
+            return review("XSS_PROBE_ID_INVALID", "고유한 브라우저 프로브 식별자")
+        if probe_id in ((record.get("response") or {}).get("body") or {}).get("text", ""):
+            return review(
+                "XSS_STORED_BASELINE_INCOMPLETE",
+                "생성된 고유 프로브가 없는 기준 조회 HTML 응답",
+            )
+        value = (
+            '<img src="data:image/png;base64,AA" '
+            f'onerror="window.{probe_id}=1">'
+        )
+        exact_write_url = _replace_marker(write_url, parameter, marker, value)
+        assert exact_write_url is not None
+        return ToolOutput(
+            json.dumps(
+                {
+                    "plan_status": "approval_required",
+                    "reason_code": "XSS_STORED_EXACT_WRITE_APPROVAL_REQUIRED",
+                    "mode": "stored",
+                    "source_call_id": call_id,
+                    "target": read_target,
+                    "input": {
+                        "method": "GET",
+                        "location": "query",
+                        "parameter": parameter,
+                    },
+                    "original_context": {
+                        "context": "stored_write_candidate",
+                        "baseline_marker_occurrences": 0,
+                    },
+                    "probes": [
+                        {
+                            "template_id": "stored_get_img_onerror_variable_v1",
+                            "source": _SOURCE,
+                            "probe_id": probe_id,
+                            "value": value,
+                            "request_tool": "xss_stored_get_write",
+                            "request_arguments": {"url": exact_write_url, "method": "GET"},
+                            "read_request_arguments": {"url": read_url, "method": "GET"},
+                            "expected_browser_signal": {
+                                "dom_tag": "img",
+                                "window_property": probe_id,
+                                "value": 1,
+                            },
+                        }
+                    ],
+                    "max_probe_requests": 1,
+                    "next_tools": [
+                        "xss_stored_get_write",
+                        "http_request",
+                        "xss_browser_observe_stored_generic",
+                        "xss_verify_stored_generic",
+                    ],
+                    "missing_evidence": [
+                        "프로브 URL에 대한 Policy Guard의 일회성 정확한 쓰기 승인",
+                        "승인된 쓰기 이후 동일 조회 경로의 HTTP·브라우저 실행 증거",
+                        "테스트 후 원래 상태로 복구한 기록",
+                    ],
+                    "xss_verdict": "REVIEW",
+                    "interpretation": (
+                        "Plan only; exact write approval, post-write evidence and cleanup required"
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        mode = arguments["mode"]
+        max_probes = arguments.get("max_probes", 1)
+        if type(max_probes) is not int or not 1 <= max_probes <= 3:
+            return review("XSS_PROBE_BUDGET_INVALID", "1~3개의 검토된 읽기 전용 프로브 예산")
+        if mode == "stored" and max_probes != 1:
+            return review(
+                "XSS_STORED_MULTI_WRITE_UNSUPPORTED",
+                "저장형 입력별 별도 쓰기 승인과 복구 계획",
+            )
+        marker_prefix = arguments.get("marker_prefix", "")
+        if (
+            not isinstance(marker_prefix, str)
+            or _MARKER_PREFIX.fullmatch(marker_prefix) is None
+            or (marker_prefix and mode != "reflected")
+        ):
+            return review("XSS_INVALID_INPUT", "단순한 기존 query 값 접두어")
+        if mode == "stored":
+            return stored_plan(arguments, context)
         if mode not in {"reflected", "dom"}:
             return review("XSS_INVALID_MODE", "지원되는 XSS 점검 모드")
         input_location = arguments.get(
@@ -158,10 +488,13 @@ def xss_probe_plan_tool(
                 "XSS_INPUT_LOCATION_AMBIGUOUS",
                 "query 기반 DOM 점검에서는 fragment가 없는 마커 URL",
             )
-        replace = (
-            _replace_marker if input_location == "query" else _replace_fragment_marker
-        )
-        if replace(url, parameter, marker, marker) is None:
+        if input_location == "query":
+            marker_url = _replace_marker(
+                url, parameter, marker, marker, marker_prefix=marker_prefix
+            )
+        else:
+            marker_url = _replace_fragment_marker(url, parameter, marker, marker)
+        if marker_url is None:
             return review(
                 "XSS_MARKER_INPUT_MISMATCH",
                 "한 query 또는 fragment-query 파라미터에만 고유 마커를 넣은 HTTP 요청",
@@ -180,12 +513,54 @@ def xss_probe_plan_tool(
                     "완전한 HTML 응답에서 분류된 고유 마커 반사 문맥",
                 )
             contexts = analysis["contexts"]
-            if len(contexts) != 1 or contexts[0]["context"] != "html_text":
+            single_context = (
+                len(contexts) == 1
+                and analysis["raw_occurrences"] == 1
+                and analysis["classified_occurrences"] == 1
+            )
+            dual_input = _dual_text_input_reflection(analysis)
+            if not single_context and dual_input is None:
                 return review(
                     "XSS_CONTEXT_TEMPLATE_UNAVAILABLE",
-                    "단일 HTML 텍스트 반사 문맥에 적용 가능한 검토된 프로브",
+                    "지원되는 HTML 반사 문맥 또는 조합에 적용 가능한 검토된 프로브",
                 )
-            original_context = contexts[0]
+            original_context = (
+                contexts[0]
+                if single_context
+                else {"context": "html_text_and_input_value", "contexts": contexts, "count": 2}
+            )
+            attribute_reflection = (
+                dual_input
+                if dual_input is not None
+                else original_context if original_context["context"] == "attribute_value" else None
+            )
+            attribute_quote = None
+            script_supported = False
+            if attribute_reflection is not None:
+                html = ((record.get("response") or {}).get("body") or {}).get("text")
+                if isinstance(html, str):
+                    attribute_quote = _quoted_reflected_attribute(
+                        html,
+                        marker,
+                        attribute_reflection,
+                        analysis,
+                        total_occurrences=2 if dual_input is not None else 1,
+                    )
+            if original_context["context"] == "script_text":
+                html = ((record.get("response") or {}).get("body") or {}).get("text")
+                if isinstance(html, str):
+                    script_supported = _simple_script_function_string(
+                        html, marker, marker_prefix, original_context, analysis
+                    )
+            if (
+                (original_context["context"] != "html_text" and attribute_quote is None
+                 and not script_supported)
+                or (marker_prefix and not script_supported)
+            ):
+                return review(
+                    "XSS_CONTEXT_TEMPLATE_UNAVAILABLE",
+                    "지원되는 HTML 반사 문맥 또는 조합에 적용 가능한 검토된 프로브",
+                )
         else:
             if analysis["analysis_status"] == "analyzed":
                 return review(
@@ -203,9 +578,40 @@ def xss_probe_plan_tool(
         if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id):
             return review("XSS_PROBE_ID_INVALID", "고유한 브라우저 프로브 식별자")
         if mode == "reflected":
-            value = f"<script>window.{probe_id}=1</script>"
-            tag = "script"
-            template_id = "html_text_script_variable_v1"
+            if original_context["context"] == "html_text":
+                value = f"<script>window.{probe_id}=1</script>"
+                tag = "script"
+                template_id = "html_text_script_variable_v1"
+            elif script_supported:
+                # Close the original function and resume its trailing quote and
+                # brace in a new inert function. No alert or data leaves the page.
+                value = (
+                    marker_prefix
+                    + "';}window."
+                    + probe_id
+                    + "=1;function __harness_resume_"
+                    + probe_id
+                    + "(){var _='"
+                )
+                tag = ""
+                template_id = "script_single_quote_function_breakout_variable_v1"
+            else:
+                # A malformed data image fires onerror without another HTTP
+                # request. The leading quote exits the inspected attribute value.
+                assert attribute_quote in {"'", '"'}
+                value = (
+                    attribute_quote
+                    + '><img src="data:image/png;base64,AA" '
+                    + f'onerror="window.{probe_id}=1">'
+                )
+                tag = "img"
+                template_family = (
+                    "html_text_input_value"
+                    if dual_input is not None
+                    else "input_value" if original_context["tag"] == "input" else "data_attr"
+                )
+                quote_kind = "double" if attribute_quote == '"' else "single"
+                template_id = f"{template_family}_{quote_kind}_img_onerror_variable_v1"
         elif input_location == "query":
             # innerHTML does not execute inserted script elements. A malformed
             # data image fires onerror without an extra network request.
@@ -219,14 +625,110 @@ def xss_probe_plan_tool(
             value = f"<svg onload=window.{probe_id}=1>"
             tag = "svg"
             template_id = "fragment_svg_variable_v1"
-        probe_url = replace(url, parameter, marker, value)
-        assert probe_url is not None
-        request_arguments = {"url": probe_url}
+        variants = [(template_id, value, tag, probe_id)]
+        # The two DOM templates are deliberately distinct; do not repeat one
+        # syntax merely to fill the caller's budget.
+        available = min(max_probes, 2) if mode == "dom" else max_probes
+        for variant in range(1, available):
+            new_probe_id = "__xss_probe_" + id_factory()[:12]
+            if (
+                re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", new_probe_id) is None
+                or any(existing_id == new_probe_id for _, _, _, existing_id in variants)
+            ):
+                return review("XSS_PROBE_ID_INVALID", "서로 다른 고유 브라우저 프로브 식별자")
+            if mode == "reflected" and original_context["context"] == "html_text":
+                if variant == 1:
+                    new_value = (
+                        '<img src="data:image/png;base64,AA" '
+                        f'onerror="window.{new_probe_id}=1">'
+                    )
+                    new_tag = "img"
+                    new_template = "html_text_img_onerror_variable_v1"
+                else:
+                    new_value = f"<svg onload=window.{new_probe_id}=1>"
+                    new_tag = "svg"
+                    new_template = "html_text_svg_onload_variable_v1"
+            elif mode == "reflected" and script_supported:
+                expression = (
+                    f"window['{new_probe_id}']=1"
+                    if variant == 1 else f"globalThis['{new_probe_id}']=1"
+                )
+                new_value = (
+                    marker_prefix + "';}" + expression
+                    + ";function __harness_resume_" + new_probe_id + "(){var _='"
+                )
+                new_tag = ""
+                new_template = (
+                    "script_single_quote_function_breakout_bracket_v1"
+                    if variant == 1 else "script_single_quote_function_breakout_global_v1"
+                )
+            elif mode == "reflected":
+                assert attribute_quote in {"'", '"'}
+                quote_kind = "double" if attribute_quote == '"' else "single"
+                template_family = (
+                    "html_text_input_value"
+                    if dual_input is not None
+                    else "input_value" if original_context["tag"] == "input" else "data_attr"
+                )
+                if variant == 1:
+                    new_value = (
+                        attribute_quote + '><svg onload="window.' + new_probe_id + '=1">'
+                    )
+                    new_tag = "svg"
+                    new_template = f"{template_family}_{quote_kind}_svg_onload_variable_v1"
+                else:
+                    new_value = (
+                        attribute_quote + f"><script>window.{new_probe_id}=1</script>"
+                    )
+                    new_tag = "script"
+                    new_template = f"{template_family}_{quote_kind}_script_variable_v1"
+            elif input_location == "query":
+                new_value = f"<svg onload=window.{new_probe_id}=1>"
+                new_tag = "svg"
+                new_template = "query_svg_onload_variable_v1"
+            else:
+                new_value = (
+                    '<img src="data:image/png;base64,AA" '
+                    f'onerror="window.{new_probe_id}=1">'
+                )
+                new_tag = "img"
+                new_template = "fragment_img_onerror_variable_v1"
+            if any(existing_value == new_value for _, existing_value, _, _ in variants):
+                return review("XSS_PROBE_DUPLICATE", "서로 다른 검토된 프로브 구문")
+            variants.append((new_template, new_value, new_tag, new_probe_id))
+
         auth_context_id = request.get("auth_context_id")
-        if auth_context_id:
-            if not isinstance(auth_context_id, str):
-                return review("XSS_AUTH_CONTEXT_INVALID", "등록된 인증 맥락 식별자")
-            request_arguments["auth_context_id"] = auth_context_id
+        if auth_context_id and not isinstance(auth_context_id, str):
+            return review("XSS_AUTH_CONTEXT_INVALID", "등록된 인증 맥락 식별자")
+        probes = []
+        for planned_template, planned_value, planned_tag, planned_id in variants:
+            if input_location == "query":
+                probe_url = _replace_marker(
+                    url, parameter, marker, planned_value, marker_prefix=marker_prefix
+                )
+            else:
+                probe_url = _replace_fragment_marker(
+                    url, parameter, marker, planned_value
+                )
+            assert probe_url is not None
+            request_arguments = {"url": probe_url}
+            if auth_context_id:
+                request_arguments["auth_context_id"] = auth_context_id
+            probes.append(
+                {
+                    "template_id": planned_template,
+                    "source": _SOURCE,
+                    "probe_id": planned_id,
+                    "value": planned_value,
+                    "request_tool": "http_request",
+                    "request_arguments": request_arguments,
+                    "expected_browser_signal": {
+                        "dom_tag": planned_tag,
+                        "window_property": planned_id,
+                        "value": 1,
+                    },
+                }
+            )
         return ToolOutput(
             json.dumps(
                 {
@@ -241,22 +743,8 @@ def xss_probe_plan_tool(
                         "parameter": parameter,
                     },
                     "original_context": original_context,
-                    "probes": [
-                        {
-                            "template_id": template_id,
-                            "source": _SOURCE,
-                            "probe_id": probe_id,
-                            "value": value,
-                            "request_tool": "http_request",
-                            "request_arguments": request_arguments,
-                            "expected_browser_signal": {
-                                "dom_tag": tag,
-                                "window_property": probe_id,
-                                "value": 1,
-                            },
-                        }
-                    ],
-                    "max_probe_requests": 1,
+                    "probes": probes,
+                    "max_probe_requests": len(probes),
                     "next_tools": [
                         "http_request",
                         "xss_browser_probe",
@@ -272,10 +760,10 @@ def xss_probe_plan_tool(
     return ToolSpec(
         name="xss_probe_plan",
         description=(
-            "Read-only XSS probe planner. Derives one safe reflected GET query or DOM "
+            "Read-only XSS probe planner. Derives up to three fixed reflected GET query or DOM "
             "query/fragment-query probe from a same-run benign-marker record on an "
-            "operator-confirmed repeat-safe target. Stored mode needs a generic "
-            "write/read contract."
+            "operator-confirmed repeat-safe target. Stored GET planning additionally "
+            "requires an operator-declared write target, baseline read and exact approval."
         ),
         parameters={
             "type": "object",
@@ -287,7 +775,10 @@ def xss_probe_plan_tool(
                 },
                 "marker_call_id": {"type": "string", "minLength": 1},
                 "marker": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$"},
+                "marker_prefix": {"type": "string", "pattern": "^[A-Za-z0-9_-]{0,32}$"},
                 "parameter": {"type": "string", "minLength": 1},
+                "stored_write_url": {"type": "string", "minLength": 1},
+                "max_probes": {"type": "integer", "minimum": 1, "maximum": 3},
             },
             "required": ["mode", "marker_call_id", "marker", "parameter"],
             "additionalProperties": False,

@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import re
 from dataclasses import replace
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from base_harness.types import Finding, RunResult, ScanRequest, Verdict, to_jsonable
 
@@ -61,11 +63,217 @@ def _complete_original_get(record: dict) -> bool:
     )
 
 
+class _InlineScriptText(HTMLParser):
+    """Collect inline JavaScript for independent exported-evidence validation."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.scripts: list[str] = []
+        self._current: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "script":
+            return
+        attributes = dict(attrs)
+        script_type = (attributes.get("type") or "").strip().lower()
+        self._current = (
+            []
+            if "src" not in attributes
+            and script_type in {"", "text/javascript", "application/javascript"}
+            else None
+        )
+
+    def handle_data(self, data: str) -> None:
+        if self._current is not None:
+            self._current.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._current is not None:
+            self.scripts.append("".join(self._current))
+            self._current = None
+
+
+def _simple_script_string_sink(script: str, original: str) -> bool:
+    """Mirror the supported flat-function sink without trusting verifier claims."""
+    if any(token in script for token in ("//", "/*", "*/", "`", "\\", "<", ">")):
+        return False
+    function = re.compile(
+        r"\bfunction\s+[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"(?:,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*)*)?\)\s*"
+        r"\{(?P<body>[^{}]*)\}",
+        flags=re.DOTALL,
+    )
+    literal = f"'{original}'"
+    matches = [match for match in function.finditer(script) if literal in match.group("body")]
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    quote: str | None = None
+    for char in script[: match.start()]:
+        if char in {"'", '"'}:
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+    if quote is not None or (
+        script[: match.start()].count("{") != script[: match.start()].count("}")
+    ):
+        return False
+    assignment = re.compile(
+        r"\s*(?:(?:const|let|var)\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*=\s*"
+        r"(?:'[^'\\]*'\s*\+\s*)?"
+        rf"'{re.escape(original)}'\s*;\s*\Z",
+        flags=re.DOTALL,
+    )
+    return assignment.fullmatch(match.group("body")) is not None
+
+
+def _linked_script_string_execution(
+    baseline: dict, probe: dict, parameter: str, probe_id: str, observation: dict
+) -> bool:
+    """Recheck the one vetted JS-string breakout using only exported HTTP evidence."""
+    if (
+        not _complete_original_get(baseline)
+        or not _complete_original_get(probe)
+        or re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id) is None
+        or observation.get("render_mode") != "undetermined"
+        or observation.get("dom_element_created") is not False
+    ):
+        return False
+    try:
+        base_url = baseline["request"]["url"]
+        probe_url = probe["request"]["url"]
+        base_parts, probe_parts = urlsplit(base_url), urlsplit(probe_url)
+        base_fields = parse_qsl(base_parts.query, keep_blank_values=True, strict_parsing=True)
+        probe_fields = parse_qsl(probe_parts.query, keep_blank_values=True, strict_parsing=True)
+        original = [value for key, value in base_fields if key == parameter]
+        values = [value for key, value in probe_fields if key == parameter]
+        baseline_html = baseline["response"]["body"]["text"]
+        probe_html = probe["response"]["body"]["text"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    if (
+        len(original) != 1
+        or len(values) != 1
+        or re.fullmatch(r"[A-Za-z0-9_-]{1,32}", original[0]) is None
+        or not isinstance(baseline_html, str)
+        or not isinstance(probe_html, str)
+        or probe_id in baseline_html
+        or (base_parts.scheme, base_parts.netloc, base_parts.path)
+        != (probe_parts.scheme, probe_parts.netloc, probe_parts.path)
+        or len(base_fields) != len(probe_fields)
+        or any(
+            base_key != probe_key or (base_key != parameter and base_value != probe_value)
+            for (base_key, base_value), (probe_key, probe_value) in zip(
+                base_fields, probe_fields, strict=True
+            )
+        )
+    ):
+        return False
+    value = values[0]
+    expressions = (
+        f"window.{probe_id}=1",
+        f"window['{probe_id}']=1",
+        f"globalThis['{probe_id}']=1",
+    )
+    suffix = f";function __harness_resume_{probe_id}(){{var _='"
+    if (
+        not any(value == original[0] + "';}" + expression + suffix for expression in expressions)
+        or probe_html.count(value) != 1
+        or observation.get("observed_value_sha256")
+        != hashlib.sha256(value.encode("utf-8")).hexdigest()
+    ):
+        return False
+    before_scripts, after_scripts = _InlineScriptText(), _InlineScriptText()
+    before_scripts.feed(baseline_html)
+    after_scripts.feed(probe_html)
+    return (
+        sum(_simple_script_string_sink(script, original[0]) for script in before_scripts.scripts)
+        == 1
+        and sum(script.count(f"'{value}'") for script in after_scripts.scripts) == 1
+    )
+
+
+def _successful_http_record(record: dict) -> bool:
+    response = record.get("response")
+    execution = record.get("execution")
+    return (
+        isinstance(response, dict)
+        and isinstance(execution, dict)
+        and type(response.get("status")) is int
+        and 200 <= response["status"] < 300
+        and execution.get("error") is None
+        and execution.get("timeout") is False
+    )
+
+
 def _records(path: Path) -> list[dict]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     if not all(isinstance(row, dict) for row in rows):
         raise ValueError("Expected JSONL object records")
     return rows
+
+
+def _stored_write_values(record: dict, probe_id: str) -> list[str]:
+    """Recheck a captured write in exported evidence without a tools-layer import."""
+    request = record.get("request")
+    if not isinstance(request, dict):
+        return []
+    url = request.get("url")
+    body = request.get("body")
+    if not isinstance(url, str) or not isinstance(body, dict):
+        return []
+    if (
+        body.get("state") not in {"captured", "not_applicable"}
+        or body.get("truncated") is not False
+    ):
+        return []
+    try:
+        values = [value for _, value in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+    except ValueError:
+        return []
+    text = body.get("text")
+    if body.get("state") == "captured" and isinstance(text, str) and text:
+        try:
+            parsed = json.loads(text)
+        except (ValueError, RecursionError):
+            parsed = None
+
+        def leaves(value: Any) -> list[str]:
+            if isinstance(value, str):
+                return [value]
+            if isinstance(value, list):
+                return [leaf for child in value for leaf in leaves(child)]
+            if isinstance(value, dict):
+                return [leaf for child in value.values() for leaf in leaves(child)]
+            return []
+
+        try:
+            if parsed is not None:
+                values.extend(leaves(parsed))
+            else:
+                headers = request.get("headers")
+                media = ""
+                if isinstance(headers, list):
+                    media = next(
+                        (
+                            item["value"].split(";", 1)[0].strip().lower()
+                            for item in headers
+                            if isinstance(item, dict)
+                            and isinstance(item.get("name"), str)
+                            and item["name"].lower() == "content-type"
+                            and isinstance(item.get("value"), str)
+                        ),
+                        "",
+                    )
+                if media == "application/x-www-form-urlencoded":
+                    values.extend(value for _, value in parse_qsl(text, keep_blank_values=True))
+                else:
+                    values.append(text)
+        except RecursionError:
+            return []
+    return list(dict.fromkeys(value for value in values if probe_id in value))
 
 
 def _probe_result_matches(result_data: dict, observation: dict, call_id: str) -> bool:
@@ -116,6 +324,36 @@ def _probe_result_matches(result_data: dict, observation: dict, call_id: str) ->
     )
 
 
+def _stored_generic_result_matches(result_data: dict, observation: dict, call_id: str) -> bool:
+    """Compare the browser Tool's bounded result with its exported runtime facts."""
+    if result_data.get("truncated") is not False:
+        return False
+    try:
+        content = json.loads(result_data.get("content", ""))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(content, dict):
+        return False
+    expected = {
+        "observation_call_id": call_id,
+        "source_kind": "browser_runtime",
+        "observation_kind": "stored_generic",
+        "baseline_transaction_id": observation.get("baseline_transaction_id"),
+        "write_transaction_id": observation.get("write_transaction_id"),
+        "source_transaction_id": observation.get("source_transaction_id"),
+        "display_url": observation.get("display_url"),
+        "probe_executed": observation.get("probe_executed"),
+        "dom_element_created": observation.get("dom_element_created"),
+        "literal_value_visible": observation.get("literal_value_visible"),
+        "reproduced_after_reload": observation.get("reproduced_after_reload"),
+        "blocked_requests": observation.get("blocked_requests"),
+    }
+    return all(
+        type(content.get(key)) is type(value) and content.get(key) == value
+        for key, value in expected.items()
+    )
+
+
 def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], list[str]]:
     """run_id + call_id로 이벤트, HTTP 원본, 실제 브라우저 관찰의 줄을 연결한다."""
     links, issues = [], []
@@ -138,6 +376,59 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             and isinstance(e.get("data"), dict)
             and e["data"].get("call_id") == cid
         ]
+
+    def approved_xss_write(
+        cid: str, calls: list[int], outcomes: list[int], record: dict
+    ) -> bool:
+        """Link a state-changing XSS write only to its exact approval record."""
+        approval_lines = event_lines(cid, "approval_used")
+        if len(calls) != 1 or len(outcomes) != 1 or len(approval_lines) != 1:
+            return False
+        call = events[calls[0] - 1]["data"]
+        result_data = events[outcomes[0] - 1]["data"]
+        approval = events[approval_lines[0] - 1]["data"]
+        args = call.get("arguments")
+        request = record.get("request")
+        tool_name = call.get("name")
+        method = request.get("method") if isinstance(request, dict) else None
+        return (
+            tool_name in {"http_send", "xss_stored_get_write"}
+            and tool_name == result_data.get("name") == approval.get("name")
+            and result_data.get("status") == "ok"
+            and result_data.get("synthetic") is False
+            and isinstance(args, dict)
+            and isinstance(request, dict)
+            and args.get("method") == method
+            and (
+                (tool_name == "xss_stored_get_write" and method == "GET")
+                or (tool_name == "http_send" and method != "GET")
+            )
+            and args.get("url") == request.get("url")
+            and _successful_http_record(record)
+            and approval.get("arguments") == args
+            and isinstance(approval.get("approval_ref"), str)
+            and bool(approval["approval_ref"])
+            and calls[0] < outcomes[0] < approval_lines[0]
+        )
+
+    def matching_http_read(calls: list[int], outcomes: list[int], record: dict) -> bool:
+        if len(calls) != 1 or len(outcomes) != 1:
+            return False
+        call = events[calls[0] - 1]["data"]
+        result_data = events[outcomes[0] - 1]["data"]
+        args = call.get("arguments")
+        request = record.get("request")
+        return (
+            call.get("name") == result_data.get("name") == "http_request"
+            and result_data.get("status") == "ok"
+            and result_data.get("synthetic") is False
+            and isinstance(args, dict)
+            and isinstance(request, dict)
+            and args.get("method", "GET") == request.get("method") == "GET"
+            and args.get("url") == request.get("url")
+            and _successful_http_record(record)
+            and calls[0] < outcomes[0]
+        )
 
     def browser_links(finding_index: int, cid: str, calls: list[int], outcomes: list[int]) -> bool:
         matches = [
@@ -177,7 +468,10 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
         probe_observation = (
             browser_name == "xss_browser_probe"
             or observation.get("observation_kind") in ("reflected", "dom")
-            or "baseline_transaction_id" in observation
+            or (
+                "baseline_transaction_id" in observation
+                and observation.get("observation_kind") != "stored_generic"
+            )
         )
         if probe_observation:
             baseline_id = observation.get("baseline_transaction_id")
@@ -327,6 +621,102 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             if not valid:
                 issues.append(f"브라우저 기준·프로브/HTTP/성공 Tool 로그 연결 불충분: {cid}")
             return True
+        if browser_name == "xss_browser_observe_stored_generic":
+            browser_call = events[calls[0] - 1]["data"] if len(calls) == 1 else {}
+            browser_result = events[outcomes[0] - 1]["data"] if len(outcomes) == 1 else {}
+            args = browser_call.get("arguments")
+            baseline_id = observation.get("baseline_transaction_id")
+            write_id = observation.get("write_transaction_id")
+            baseline_calls = (
+                event_lines(baseline_id, "tool_call") if isinstance(baseline_id, str) else []
+            )
+            baseline_results = (
+                event_lines(baseline_id, "tool_result") if isinstance(baseline_id, str) else []
+            )
+            write_calls = event_lines(write_id, "tool_call") if isinstance(write_id, str) else []
+            write_results = (
+                event_lines(write_id, "tool_result") if isinstance(write_id, str) else []
+            )
+            baseline_http = [
+                row
+                for row in records
+                if row.get("run_id") == result.run_id and row.get("transaction_id") == baseline_id
+            ]
+            write_http = [
+                row
+                for row in records
+                if row.get("run_id") == result.run_id and row.get("transaction_id") == write_id
+            ]
+            valid = (
+                valid
+                and len(baseline_calls) == len(baseline_results) == len(baseline_http) == 1
+                and len(write_calls) == len(write_results) == len(write_http) == 1
+                and all(
+                    isinstance(item, str) and bool(item)
+                    for item in (baseline_id, write_id, source_id, cid)
+                )
+                and len({baseline_id, write_id, source_id, cid}) == 4
+                and isinstance(args, dict)
+                and args.get("baseline_call_id") == baseline_id
+                and args.get("write_call_id") == write_id
+                and args.get("read_call_id") == source_id
+                and browser_result.get("name") == browser_name
+                and browser_result.get("status") == "ok"
+                and browser_result.get("synthetic") is False
+                and _stored_generic_result_matches(browser_result, observation, cid)
+                and observation.get("source_kind") == "browser_runtime"
+                and observation.get("observation_kind") == "stored_generic"
+                and observation.get("blocked_requests") == 0
+                and observation.get("observation_complete") is True
+                and observation.get("response_modified") is False
+                and observation.get("devtools_injected") is False
+                and type(observation.get("observation_window_ms")) is int
+                and 1000 <= observation["observation_window_ms"] <= 10000
+            )
+            if valid:
+                display = args.get("display_url")
+                parts = urlsplit(display) if isinstance(display, str) else urlsplit("")
+                valid = (
+                    observation.get("display_url")
+                    == urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+                    and matching_http_read(
+                        baseline_calls, baseline_results, baseline_http[0]
+                    )
+                    and matching_http_read(source_calls, source_results, records[http[0] - 1])
+                    and approved_xss_write(
+                        write_id, write_calls, write_results, write_http[0]
+                    )
+                    and baseline_calls[0]
+                    < baseline_results[0]
+                    < write_calls[0]
+                    < write_results[0]
+                    < source_calls[0]
+                    < source_results[0]
+                    < calls[0]
+                    < outcomes[0]
+                )
+            base = {
+                "finding_index": finding_index,
+                "run_id": result.run_id,
+                "call_id": cid,
+                "source_call_id": source_id if isinstance(source_id, str) else "",
+                "source_tool_call_line": source_calls[0] if len(source_calls) == 1 else None,
+                "source_tool_result_line": source_results[0] if len(source_results) == 1 else None,
+                "status": "linked" if valid else "unresolved",
+                "events_path": str(Path(result.log_path).resolve()),
+                "tool_call_line": calls[0] if len(calls) == 1 else None,
+                "tool_result_line": outcomes[0] if len(outcomes) == 1 else None,
+            }
+            for path, line in (
+                (observations_path, observation_line if len(matches) == 1 else None),
+                (transactions, http[0] if len(http) == 1 else None),
+            ):
+                links.append(
+                    {**base, "transactions_path": str(path.resolve()), "transaction_line": line}
+                )
+            if not valid:
+                issues.append(f"저장형 브라우저·HTTP·Tool 로그 연결 불충분: {cid}")
+            return True
         if valid:
             browser_call = events[calls[0] - 1]["data"]
             browser_args = browser_call.get("arguments")
@@ -464,6 +854,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             except (TypeError, ValueError):
                 return False
             hashes = []
+            http_records = []
             for source in (args["baseline_call_id"], args["probe_call_id"]):
                 rows = [
                     row
@@ -472,9 +863,22 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 ]
                 if len(rows) != 1:
                     return False
+                http_records.append(rows[0])
                 hashes.append(
                     hashlib.sha256(json.dumps(rows[0], sort_keys=True).encode()).hexdigest()
                 )
+
+            script_string_execution = (
+                variant == "reflected"
+                and executed
+                and _linked_script_string_execution(
+                    http_records[0],
+                    http_records[1],
+                    args["parameter"],
+                    args["probe_id"],
+                    ob,
+                )
+            )
 
             return (
                 content == expected
@@ -502,8 +906,13 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 and ob.get("observation_complete") is True
                 and ob.get("reproduced_after_reload") is True
                 and ob.get("probe_executed") is executed
-                and ob.get("dom_element_created") is executed
-                and ob.get("render_mode") == ("html" if executed else "text")
+                and (
+                    (
+                        ob.get("dom_element_created") is executed
+                        and ob.get("render_mode") == ("html" if executed else "text")
+                    )
+                    or script_string_execution
+                )
                 and (executed or ob.get("literal_value_visible") is True)
                 and ob.get("response_modified") is False
                 and ob.get("devtools_injected") is False
@@ -517,7 +926,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             )
         if (
             finding.check not in {"xss", "stored_xss"}
-            or call.get("name") != "xss_verify_stored"
+            or call.get("name") not in {"xss_verify_stored", "xss_verify_stored_generic"}
             or result_data.get("name") != call["name"]
             or result_data.get("status") != "ok"
             or result_data.get("synthetic") is not False
@@ -540,6 +949,101 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             return False
         ob = matches[0]
         executed = finding.verdict == Verdict.FAIL
+        if call["name"] == "xss_verify_stored_generic":
+            try:
+                content = json.loads(result_data.get("content", ""))
+            except (TypeError, ValueError):
+                return False
+            write = [
+                row
+                for row in records
+                if row.get("run_id") == result.run_id
+                and row.get("transaction_id") == args["write_call_id"]
+            ]
+            baseline = [
+                row
+                for row in records
+                if row.get("run_id") == result.run_id
+                and row.get("transaction_id") == args["baseline_call_id"]
+            ]
+            read = [
+                row
+                for row in records
+                if row.get("run_id") == result.run_id
+                and row.get("transaction_id") == args["read_call_id"]
+            ]
+            browser_calls = event_lines(args["observation_call_id"], "tool_call")
+            browser_results = event_lines(args["observation_call_id"], "tool_result")
+            if not (
+                len(write) == len(baseline) == len(read) == 1
+                and len(browser_calls) == len(browser_results) == 1
+            ):
+                return False
+            browser_call = events[browser_calls[0] - 1]["data"]
+            browser_result = events[browser_results[0] - 1]["data"]
+            probe_id = args.get("probe_id")
+            values = _stored_write_values(write[0], probe_id) if isinstance(probe_id, str) else []
+            write_request = write[0].get("request")
+            baseline_response = baseline[0].get("response")
+            read_response = read[0].get("response")
+            write_body = write_request.get("body") if isinstance(write_request, dict) else None
+            before_body = (
+                baseline_response.get("body") if isinstance(baseline_response, dict) else None
+            )
+            after_body = read_response.get("body") if isinstance(read_response, dict) else None
+            return (
+                content == expected
+                and result_data.get("truncated") is False
+                and len(values) == 1
+                and ob.get("observed_value_sha256")
+                == hashlib.sha256(values[0].encode("utf-8")).hexdigest()
+                and isinstance(write_body, dict)
+                and isinstance(before_body, dict)
+                and isinstance(after_body, dict)
+                and before_body.get("state") == after_body.get("state") == "captured"
+                and before_body.get("truncated") is after_body.get("truncated") is False
+                and isinstance(before_body.get("text"), str)
+                and isinstance(after_body.get("text"), str)
+                and probe_id not in before_body["text"]
+                and probe_id in after_body["text"]
+                and ob.get("source_kind") == "browser_runtime"
+                and ob.get("observation_kind") == "stored_generic"
+                and ob.get("baseline_transaction_id") == args["baseline_call_id"]
+                and ob.get("write_transaction_id") == args["write_call_id"]
+                and ob.get("source_transaction_id") == args["read_call_id"]
+                and ob.get("display_url") == finding.target
+                and browser_call.get("name")
+                == browser_result.get("name")
+                == "xss_browser_observe_stored_generic"
+                and isinstance(browser_call.get("arguments"), dict)
+                and all(
+                    browser_call["arguments"].get(key) == args[key]
+                    for key in ("baseline_call_id", "write_call_id", "read_call_id", "probe_id")
+                )
+                and browser_result.get("status") == "ok"
+                and browser_result.get("synthetic") is False
+                and _stored_generic_result_matches(browser_result, ob, args["observation_call_id"])
+                and ob.get("blocked_requests") == 0
+                and ob.get("observation_complete") is True
+                and ob.get("reproduced_after_reload") is True
+                and ob.get("probe_executed") is executed
+                and ob.get("dom_element_created") is executed
+                and ob.get("render_mode") == ("html" if executed else "text")
+                and (executed or ob.get("literal_value_visible") is True)
+                and ob.get("probe_absent_before_render") is True
+                and (
+                    ob.get("probe_effect_after_render") is True
+                    and ob.get("probe_stable_after_reload") is True
+                    if executed
+                    else ob.get("probe_absent_after_render") is True
+                    and ob.get("probe_absent_after_reload") is True
+                )
+                and bool(entries)
+                and all(
+                    link["status"] == "linked" and link["tool_result_line"] < calls[0]
+                    for link in entries
+                )
+            )
         return (
             ob.get("source_kind") == "browser_runtime"
             and ob.get("write_transaction_id") == args["write_call_id"]
@@ -600,7 +1104,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                         and source_calls[0] < source_results[0]
                         and (source_id == ref.call_id or source_results[0] < calls[0])
                         and events[source_calls[0] - 1]["data"].get("name")
-                        in {"http_request", "http_send"}
+                        in {"http_request", "http_send", "xss_stored_get_write"}
                         and events[source_results[0] - 1]["data"].get("name")
                         == events[source_calls[0] - 1]["data"].get("name")
                         and events[outcomes[0] - 1]["data"].get("name")
@@ -609,6 +1113,16 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                         and events[source_results[0] - 1]["data"].get("status") == "ok"
                         and events[outcomes[0] - 1]["data"].get("synthetic") is not True
                         and events[source_results[0] - 1]["data"].get("synthetic") is not True
+                        and (
+                            events[source_calls[0] - 1]["data"].get("name")
+                            != "xss_stored_get_write"
+                            or approved_xss_write(
+                                source_id,
+                                source_calls,
+                                source_results,
+                                records[http[0] - 1],
+                            )
+                        )
                     )
                 links.append(
                     {

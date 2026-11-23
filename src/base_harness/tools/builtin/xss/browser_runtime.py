@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 _PROBE_ID = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}\Z")
 _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 _MAX_REQUESTS = 60
+REFLECTED_BROWSER_MAX_REQUESTS = 128
 _MIN_OBSERVATION_WINDOW_MS = 1000
 _DEFAULT_OBSERVATION_WINDOW_MS = 2500
 _ABSENT = "__harness_probe_absent__"
@@ -59,6 +60,22 @@ class BrowserObservationRequest:
     max_requests: int = _MAX_REQUESTS
     auth_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     record_blocked_requests: bool = False
+    # Stored-GET replay must never turn a queryless display into a query-based write.
+    require_queryless_subrequests: bool = False
+    # Operator-selected third-party CSS/fonts only; default keeps same-origin scope.
+    external_static_origins: tuple[str, ...] = ()
+    # Operator-declared same-origin GET paths with no query or fragment. These
+    # are browser subrequests only; the top-level display target remains scoped.
+    repeat_safe_read_paths: tuple[str, ...] = ()
+    # Operator-approved same-origin GET API paths that need a bounded query
+    # while rendering. This never permits another method, origin, or path.
+    repeat_safe_query_paths: tuple[str, ...] = ()
+    # Reflected/DOM URL checks may revisit their exact display URL. All other
+    # same-origin subrequests must be queryless GETs, including recovered assets.
+    exact_display_or_queryless_get: bool = False
+    # Operator-approved, exact same-origin font path + numeric version query.
+    # Never expands fetch/script requests or browser navigation.
+    versioned_font_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +92,11 @@ class BrowserObservationResult:
     requests_seen: int = 0
     observation_window_ms: int = 0
     blocked_requests: int = 0
+    # Path-only, bounded diagnostics. Never include a query, fragment or other origin.
+    blocked_request_paths: tuple[str, ...] = ()
+    blocked_reason_counts: tuple[tuple[str, int], ...] = ()
+    blocked_resource_types: tuple[tuple[str, int], ...] = ()
+    blocked_other_origins: tuple[str, ...] = ()
 
 
 BrowserObserver = Callable[[BrowserObservationRequest], BrowserObservationResult]
@@ -98,6 +120,87 @@ def _redacted_url(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
+STATIC_ASSET_SUFFIXES = frozenset(
+    {
+        ".css", ".gif", ".ico", ".jpeg", ".jpg", ".js", ".mjs",
+        ".otf", ".png", ".svg", ".ttf", ".webp", ".woff", ".woff2",
+    }
+)
+
+
+def normalize_external_static_origin(value: str) -> str:
+    """Accept one exact HTTPS DNS origin without userinfo, path, or query."""
+    if not isinstance(value, str) or value != value.strip() or len(value) > 253:
+        raise ValueError("external static origin must be an exact HTTPS origin")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("external static origin must be an exact HTTPS origin") from exc
+    host = parts.hostname or ""
+    labels = host.split(".")
+    if (
+        parts.scheme != "https"
+        or not host
+        or len(labels) < 2
+        or any(
+            not 1 <= len(label) <= 63
+            or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
+            is None
+            for label in labels
+        )
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or port not in {None, 443}
+    ):
+        raise ValueError("external static origin must be an exact HTTPS origin")
+    return f"https://{host.lower()}"
+
+
+def _external_request_headers(
+    headers: Mapping[str, str], auth_header_names: frozenset[str] = frozenset()
+) -> dict[str, str]:
+    """Never forward session headers or the target URL as a third-party Referer."""
+    return {
+        name: value
+        for name, value in headers.items()
+        if not is_sensitive_name(name)
+        and name.lower() not in auth_header_names
+        and name.lower() != "referer"
+    }
+
+
+def _diagnostic_path(url: str, display_origin: tuple[str, str, int]) -> str:
+    """Keep useful static paths without leaking URL queries or opaque path tokens."""
+    try:
+        parts = urlsplit(url)
+        if _origin(url) != display_origin:
+            return "[other-origin]"
+        path = parts.path or "/"
+        extension = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+        if f".{extension}" not in STATIC_ASSET_SUFFIXES:
+            return "[redacted-path]"
+        segments = []
+        for segment in path.split("/"):
+            if (
+                len(segment) > 48
+                or not re.fullmatch(r"[A-Za-z0-9._~-]*", segment)
+                or re.fullmatch(r"[0-9a-fA-F]{16,}", segment)
+                or re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}", segment)
+                or re.fullmatch(r"[0-9]{7,}", segment)
+            ):
+                segments.append("[redacted]")
+            else:
+                segments.append(segment)
+        safe = "/".join(segments)
+        return safe[:160] if len(safe) <= 160 else "[long-path]"
+    except ValueError:
+        return "[invalid-url]"
+
+
 def _url_contains_probe(url: str, probe_id: str) -> bool:
     """Do not confuse URL reflection with the stored value under observation."""
     decoded = url
@@ -111,6 +214,126 @@ def _url_contains_probe(url: str, probe_id: str) -> bool:
     return probe_id in decoded
 
 
+def _browser_request_allowed(
+    request: BrowserObservationRequest,
+    target: str,
+    method: str,
+    display_origin: tuple[str, str, int],
+    resource_type: str = "other",
+) -> bool:
+    return _browser_block_reason(
+        request, target, method, display_origin, resource_type
+    ) is None
+
+
+def _versioned_font_request_allowed(
+    request: BrowserObservationRequest,
+    target: str,
+    method: str,
+    resource_type: str,
+) -> bool:
+    """Accept only an exact operator-listed static font version URL."""
+    if method != "GET" or resource_type != "font":
+        return False
+    parts = urlsplit(target)
+    return (
+        parts.path in request.policy.allowed_url_paths
+        and Path(parts.path).suffix.lower() in {".woff", ".woff2", ".ttf"}
+        and parts.fragment == ""
+        and parts.username is None
+        and parts.password is None
+        and re.fullmatch(r"v=[0-9]+(?:\.[0-9]+){0,3}", parts.query) is not None
+        and f"{parts.path}?{parts.query}" in request.versioned_font_paths
+        and request.policy.url_scope_error("url", target) is None
+    )
+
+
+def _browser_block_reason(
+    request: BrowserObservationRequest,
+    target: str,
+    method: str,
+    display_origin: tuple[str, str, int],
+    resource_type: str = "other",
+) -> str | None:
+    method = method.upper()
+    if method not in _READ_METHODS:
+        return "non_read_method"
+    try:
+        target_origin = _origin(target)
+        if target_origin != display_origin:
+            if (
+                method == "GET"
+                and resource_type in {"stylesheet", "font"}
+                and not request.require_queryless_subrequests
+                and 0 < len(request.external_static_origins) <= 4
+                and target_origin
+                in {
+                    _origin(normalize_external_static_origin(origin))
+                    for origin in request.external_static_origins
+                }
+            ):
+                return None
+            return "other_origin"
+        if request.exact_display_or_queryless_get:
+            parts = urlsplit(target)
+            # Browsers omit fragments from HTTP requests. Preserve the exact
+            # display URL's path and query as the only queryful replay.
+            display_parts = urlsplit(request.display_url)
+            same_display_request = (
+                parts.scheme,
+                parts.netloc,
+                parts.path,
+                parts.query,
+            ) == (
+                display_parts.scheme,
+                display_parts.netloc,
+                display_parts.path,
+                display_parts.query,
+            )
+            if method != "GET" or (
+                not same_display_request and (parts.query or parts.fragment)
+                and not _versioned_font_request_allowed(
+                    request, target, method, resource_type
+                )
+                and not (
+                    parts.path in request.repeat_safe_query_paths
+                    and len(parts.query) <= 512
+                    and not parts.fragment
+                )
+            ):
+                return "query_not_allowed"
+        if request.policy.url_scope_error("url", target) is not None:
+            parts = urlsplit(target)
+            if parts.path in request.repeat_safe_query_paths:
+                if (
+                    method == "GET"
+                    and len(parts.query) <= 512
+                    and not parts.fragment
+                    and parts.username is None
+                    and parts.password is None
+                ):
+                    return None
+                return "query_not_allowed"
+            if parts.path in request.repeat_safe_read_paths:
+                if (
+                    method == "GET"
+                    and not parts.query
+                    and not parts.fragment
+                    and parts.username is None
+                    and parts.password is None
+                ):
+                    return None
+                return "query_not_allowed"
+            return "path_not_allowed"
+    except ValueError:
+        return "invalid_url"
+    if request.require_queryless_subrequests and (
+        method != "GET" or (target != request.display_url and urlsplit(target).query)
+    ):
+        return "query_not_allowed"
+    return None
+
+
 def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
     if result.observation_complete is not True or result.render_mode not in {
         "html",
@@ -121,6 +344,15 @@ def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
     if not isinstance(result.requests_seen, int) or not 2 <= result.requests_seen <= max_requests:
         return False
     if type(result.blocked_requests) is not int or result.blocked_requests != 0:
+        return False
+    if (
+        not isinstance(result.blocked_request_paths, tuple)
+        or len(result.blocked_request_paths) > 12
+        or any(
+            not isinstance(path, str) or len(path) > 160 or "?" in path or "#" in path
+            for path in result.blocked_request_paths
+        )
+    ):
         return False
     if (
         type(result.observation_window_ms) is not int
@@ -172,6 +404,11 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         or request.policy.url_scope_error("display_url", request.display_url) is not None
     ):
         raise ValueError("display URL outside browser scope")
+    if len(request.external_static_origins) > 4 or any(
+        normalize_external_static_origin(origin) != origin
+        for origin in request.external_static_origins
+    ):
+        raise ValueError("external static origins must be exact HTTPS origins")
     non_cookie = {
         name: value for name, value in request.auth_headers.items() if name.lower() != "cookie"
     }
@@ -186,6 +423,10 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         f"{json.dumps(_ABSENT)} : window[{json.dumps(request.probe_id)}];"
     )
     counts = {"seen": 0, "blocked": 0}
+    blocked_reasons: dict[str, int] = {}
+    blocked_types: dict[str, int] = {}
+    blocked_origins: list[str] = []
+    blocked_paths: list[str] = []
     observation_window_ms = min(
         _DEFAULT_OBSERVATION_WINDOW_MS,
         max(_MIN_OBSERVATION_WINDOW_MS, int(request.timeout_s * 100)),
@@ -226,16 +467,52 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             def route_request(route: Any) -> None:
                 counts["seen"] += 1
                 target = route.request.url
-                if (
-                    counts["seen"] > request.max_requests
-                    or route.request.method.upper() not in _READ_METHODS
-                    or _origin(target) != display_origin
-                    or request.policy.url_scope_error("url", target) is not None
-                ):
+                reason = (
+                    "request_limit"
+                    if counts["seen"] > request.max_requests
+                    else _browser_block_reason(
+                        request,
+                        target,
+                        route.request.method,
+                        display_origin,
+                        route.request.resource_type,
+                    )
+                )
+                if reason is not None:
                     counts["blocked"] += 1
+                    blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1
+                    resource_type = route.request.resource_type
+                    if resource_type not in {
+                        "document", "stylesheet", "script", "image", "font",
+                        "xhr", "fetch", "media", "other", "manifest",
+                    }:
+                        resource_type = "other"
+                    blocked_types[resource_type] = blocked_types.get(resource_type, 0) + 1
+                    path = _diagnostic_path(target, display_origin)
+                    if path not in blocked_paths and len(blocked_paths) < 12:
+                        blocked_paths.append(path)
+                    if reason == "other_origin" and len(blocked_origins) < 6:
+                        parts = urlsplit(target)
+                        origin = f"{parts.scheme}://{parts.netloc}"
+                        if (
+                            parts.scheme in {"http", "https"}
+                            and parts.username is None
+                            and parts.password is None
+                            and re.fullmatch(r"[A-Za-z0-9.:-]{1,200}", parts.netloc)
+                            and origin not in blocked_origins
+                        ):
+                            blocked_origins.append(origin)
                     route.abort()
                 else:
-                    route.continue_()
+                    if _origin(target) != display_origin:
+                        route.continue_(
+                            headers=_external_request_headers(
+                                route.request.headers,
+                                frozenset(name.lower() for name in request.auth_headers),
+                            )
+                        )
+                    else:
+                        route.continue_()
 
             context.route("**/*", route_request)
             if not hasattr(context, "route_web_socket"):
@@ -245,6 +522,10 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             def block_websocket(websocket: Any) -> None:
                 counts["seen"] += 1
                 counts["blocked"] += 1
+                blocked_reasons["websocket"] = blocked_reasons.get("websocket", 0) + 1
+                blocked_types["websocket"] = blocked_types.get("websocket", 0) + 1
+                if "[websocket]" not in blocked_paths and len(blocked_paths) < 12:
+                    blocked_paths.append("[websocket]")
                 websocket.close()
 
             context.route_web_socket("**/*", block_websocket)
@@ -287,8 +568,13 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                       };
                       const before = primitive(window[snapshotName]);
                       const after = primitive(window[probeId]);
-                      const literal = !!document.body &&
+                      const literalText = !!document.body &&
                         (document.body.innerText || '').includes(expectedValue);
+                      const literalControl = Array.from(
+                        document.querySelectorAll('input:not([type="hidden"]),textarea')
+                      ).some(el => typeof el.value === 'string' &&
+                        el.value.includes(expectedValue) && el.getClientRects().length > 0);
+                      const literal = literalText || literalControl;
                       const element = !!expectedTag &&
                         Array.from(document.querySelectorAll(expectedTag)).some(el =>
                           Array.from(el.attributes).some(attr => attr.value.includes(probeId)) ||
@@ -350,6 +636,10 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         requests_seen=counts["seen"],
         observation_window_ms=observation_window_ms,
         blocked_requests=counts["blocked"],
+        blocked_request_paths=tuple(blocked_paths),
+        blocked_reason_counts=tuple(sorted(blocked_reasons.items())),
+        blocked_resource_types=tuple(sorted(blocked_types.items())),
+        blocked_other_origins=tuple(blocked_origins),
     )
 
 

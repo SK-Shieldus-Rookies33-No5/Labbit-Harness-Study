@@ -201,8 +201,12 @@ def _js_candidates(
     return found
 
 
-def xss_js_discover_inputs_tool(store: TransactionStore) -> ToolSpec:
+def xss_js_discover_inputs_tool(
+    store: TransactionStore, *, candidate_limit: int = _MAX_CANDIDATES
+) -> ToolSpec:
     """같은 실행의 저장된 HTML/JS에서 입력 후보만 추출한다."""
+    if type(candidate_limit) is not int or not 1 <= candidate_limit <= 500:
+        raise ValueError("candidate_limit must be between 1 and 500")
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         ids: list[str] = arguments["response_call_ids"]
@@ -342,8 +346,8 @@ def xss_js_discover_inputs_tool(store: TransactionStore) -> ToolSpec:
                     "analysis_status": "partial" if issues else "completed",
                     "input_call_ids": ids,
                     "candidate_count": len(all_candidates),
-                    "candidates": all_candidates[:_MAX_CANDIDATES],
-                    "candidate_list_capped": len(all_candidates) > _MAX_CANDIDATES,
+                    "candidates": all_candidates[:candidate_limit],
+                    "candidate_list_capped": len(all_candidates) > candidate_limit,
                     "script_references": refs[:_MAX_SCRIPT_REFS],
                     "script_references_capped": refs_capped or len(refs) > _MAX_SCRIPT_REFS,
                     "skipped_sensitive_inputs": skipped_sensitive,

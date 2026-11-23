@@ -6,6 +6,7 @@ import http.client
 import http.server
 import json
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Iterator
@@ -31,6 +32,25 @@ from base_harness.traffic import (
     TrafficStore,
 )
 from base_harness.types import ScopeSpec
+
+
+def test_upstream_tls_loads_public_roots_when_python_has_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base_harness.traffic.proxy as proxy_module
+
+    def empty_default_context(*, cafile: str | None = None) -> ssl.SSLContext:
+        assert cafile is None
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        return context
+
+    monkeypatch.setattr(proxy_module.ssl, "create_default_context", empty_default_context)
+    context = proxy_module._upstream_tls_context(None)
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert context.cert_store_stats()["x509_ca"] > 0
 
 
 @dataclass

@@ -77,7 +77,7 @@ PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
 예시 URL은 점검 권한이 있는 실제 경로로 바꾼다. `--repeat-safe`는 기준·마커·프로브
 GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음을 확인한 경우에만 지정한다.
 페이지가 같은 출처의 정적 파일을 불러오면 캡처한 HTML에서 확인한 정확한 경로를
-`--browser-asset-path /static/app.js`처럼 반복해 지정한다(최대 12개). 이 경로는
+`--browser-asset-path /static/app.js`처럼 반복해 지정한다(최대 64개). 이 경로는
 브라우저 관찰에만 허용된다.
 
 결과는 `work/xss-url-checks/`에 저장된다. `summary.json`의 `verdict`,
@@ -85,6 +85,25 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 `FAIL`은 브라우저 실행 확인, `PASS`는 점검한 표시 경로의 안전한 렌더링 확인,
 `REVIEW`는 증거 부족이다. 종료 코드 0만으로 판정하지 않는다.
 현재 이 URL 실행기는 저장형 자동 점검(`--mode stored`)을 지원하지 않는다.
+
+목록의 한 파라미터가 `PASS`여도 다른 파라미터와 상세 페이지를 점검하려면
+[`examples/explore_xss_url.py`](examples/explore_xss_url.py)를 사용한다. 원본 목록
+응답에서 후보를 추출하고, 명시적으로 허용한 같은 출처의 상세 GET 경로를 후보별로
+순회한다. 작은따옴표 JavaScript 문자열에 반사되는 단순 함수 문맥도 무해한 변수
+프로브와 브라우저 증거로 검증한다. 후보별 `PASS`는 전체 서비스 안전 판정으로
+확대하지 않는다. 실행 예시와 한계는
+[`docs/xss-linked-exploration.md`](docs/xss-linked-exploration.md)에 정리했다.
+
+문맥별 실행 확인 구문을 최대 3개 순서대로 시험하려면 `--max-probes 3`을 지정한다.
+확인된 `FAIL` 뒤에는 `--characterize-impact --canary-cookie-transfer`로 제한된
+영향 시험과 합성 쿠키 전송 시도 관찰을 이어갈 수 있다. 실제 세션 쿠키 값이나
+플래그는 수집하지 않는다. 실행 순서와 결과 해석은
+[`docs/xss-iterative-objectives.md`](docs/xss-iterative-objectives.md)를 본다.
+
+기존 로그인 브라우저에서 `PHPSESSID`를 로컬 프록시로 캡처해 점검 도구에
+전달하는 방법은 [`docs/xss-proxy-session.md`](docs/xss-proxy-session.md)를 본다.
+전용 브라우저 로그인부터 시작하는 한 URL 실행기는
+`PYTHONPATH=src .venv/bin/python examples/check_xss_auto.py 'https://approved.example.test/search?q=test'`다.
 
 ### 모델 설정: provider JSON 전용
 

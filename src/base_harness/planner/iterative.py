@@ -117,6 +117,7 @@ def decision_schema(
                         },
                         "target": {"type": "string"},
                         "rationale": {"type": "string"},
+                        "candidate_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{0,64}$"},
                     },
                 },
             },
@@ -206,6 +207,61 @@ def build_decision_messages(
             }
         )
 
+    # Keep a bounded, structured inventory separate from prose summaries. These
+    # leads come from previous workers and their call IDs are not valid evidence
+    # identifiers in a new worker run.
+    ranked_input_candidates = sorted(
+        state.input_candidates,
+        key=lambda item: (-item.priority_score, item.candidate_id),
+    )
+    candidate_limit = 50
+    input_candidates = [
+        {
+            "candidate_id": item.candidate_id,
+            "method": item.method,
+            "url": item.url,
+            "location": item.location,
+            "parameter": item.parameter,
+            "priority_score": item.priority_score,
+            "requires_approval": item.requires_approval,
+            "get_side_effects_assessed": item.get_side_effects_assessed,
+            "probe_authorized": item.probe_authorized,
+            "probe_permission_status": item.probe_permission_status,
+            "source_intent_id": item.source_intent_id,
+            "source_worker_run_id": item.source_worker_run_id,
+            "source_call_id": item.source_call_id,
+            "evidence_call_ids": list(item.evidence_call_ids),
+        }
+        for item in ranked_input_candidates[:candidate_limit]
+    ]
+    latest_assessments = {}
+    assessment_attempts: dict[str, int] = {}
+    for assessment in state.candidate_assessments:
+        latest_assessments[assessment.candidate_id] = assessment
+        assessment_attempts[assessment.candidate_id] = (
+            assessment_attempts.get(assessment.candidate_id, 0) + 1
+        )
+    candidate_assessments = [
+        {
+            "candidate_id": candidate["candidate_id"],
+            "intent_id": latest_assessments[candidate["candidate_id"]].intent_id,
+            "worker_run_id": latest_assessments[candidate["candidate_id"]].worker_run_id,
+            "verdict": latest_assessments[candidate["candidate_id"]].verdict.value,
+            "reason_code": latest_assessments[candidate["candidate_id"]].reason_code,
+            "evidence_call_ids": list(
+                latest_assessments[candidate["candidate_id"]].evidence_call_ids
+            ),
+            "attempts": assessment_attempts[candidate["candidate_id"]],
+        }
+        for candidate in input_candidates
+        if candidate["candidate_id"] in latest_assessments
+    ]
+    prior_summaries = []
+    for summary in state.summaries:
+        summary_data = to_jsonable(summary)
+        summary_data.pop("discovered_input_candidates", None)
+        prior_summaries.append(summary_data)
+
     user_payload = {
         "objective": spec.objective,
         "scope": to_jsonable(spec.scope),
@@ -234,8 +290,21 @@ def build_decision_messages(
             for d in state.decisions
         ],
         "executed_intent_ids": [s.intent_id for s in state.summaries],
-        "prior_summaries": to_jsonable(state.summaries),
+        "prior_summaries": prior_summaries,
         "discovered_assets": to_jsonable(state.assets),
+        "input_candidates": input_candidates,
+        "input_candidate_count": len(ranked_input_candidates),
+        "input_candidate_omitted_count": max(0, len(ranked_input_candidates) - candidate_limit),
+        "candidate_assessments": candidate_assessments,
+        "input_candidate_guidance": (
+            "These are ranked XSS investigation leads, not vulnerability findings or probe "
+            "authorization. Priority scores rank investigation value, not exploit likelihood. "
+            "Set an intent's candidate_id to a listed ID when assessing that specific input. "
+            "source_worker_run_id, source_call_id, and evidence_call_ids refer only to a past "
+            "worker run; a new worker must collect fresh HTTP evidence before verification. "
+            "GET side effects are unassessed, and state-changing requests require policy approval. "
+            "A PASS is limited to the tested candidate, not the whole service."
+        ),
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
         "failed_candidates": failed_candidates,
@@ -490,6 +559,7 @@ def validate_decision_payload(
             max_tool_calls=item["max_tool_calls"],
             target=item.get("target", ""),
             rationale=item.get("rationale", ""),
+            candidate_id=item.get("candidate_id", ""),
         )
         for item in raw_intents
     )
@@ -508,6 +578,10 @@ def validate_decision_payload(
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):
             raise error_cls(f"unknown tool in intent {item.id}")
+        if item.candidate_id and item.candidate_id not in {
+            candidate.candidate_id for candidate in state.input_candidates
+        }:
+            raise error_cls(f"unknown input candidate in intent {item.id}: {item.candidate_id}")
 
     return PlannerDecision(
         round_index=state.round_index + 1 if round_index is None else round_index,

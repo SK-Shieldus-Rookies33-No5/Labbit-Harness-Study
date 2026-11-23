@@ -26,12 +26,14 @@ from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, To
 
 from .browser_runtime import (
     _PROBE_ID,
+    REFLECTED_BROWSER_MAX_REQUESTS,
     BrowserObservationRequest,
     BrowserObservationResult,
     BrowserObserver,
     _result_valid,
     playwright_browser_observer,
 )
+from .evidence_criteria import classify_browser_proof, is_verified_script_string_probe
 from .http_chain import _origin, _sent_at
 from .verdict import XssObservationStore, bind_xss_scan_finding
 
@@ -39,6 +41,63 @@ from .verdict import XssObservationStore, bind_xss_scan_finding
 def _redacted(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _blocked_browser_result(result: BrowserObservationResult, probe_id: str) -> ToolOutput:
+    """Report bounded path-only diagnostics without treating blocked loads as proof."""
+    safe_paths = (
+        [
+            path
+            for path in result.blocked_request_paths
+            if isinstance(path, str)
+            and len(path) <= 160
+            and re.fullmatch(r"[A-Za-z0-9._~/\[\]-]+", path)
+            and "?" not in path
+            and "#" not in path
+            and probe_id not in path
+        ]
+        if isinstance(result.blocked_request_paths, tuple)
+        else []
+    )
+    detail: dict[str, Any] = {
+                "error": "browser requests were blocked by the read-only scope",
+                "reason_code": "XSS_BROWSER_BLOCKED_REQUESTS",
+                "blocked_requests": result.blocked_requests,
+                "blocked_request_paths": safe_paths[:12],
+                "requests_seen": (
+                    result.requests_seen if type(result.requests_seen) is int else None
+                ),
+    }
+    if isinstance(result.blocked_reason_counts, tuple) and result.blocked_reason_counts:
+        detail["blocked_reason_counts"] = {
+            reason: count
+            for reason, count in result.blocked_reason_counts
+            if reason in {
+                "request_limit", "non_read_method", "other_origin",
+                "path_not_allowed", "invalid_url", "query_not_allowed", "websocket",
+            }
+            and type(count) is int
+            and 0 < count <= 1000
+        }
+    if isinstance(result.blocked_resource_types, tuple) and result.blocked_resource_types:
+        detail["blocked_resource_types"] = {
+            kind: count
+            for kind, count in result.blocked_resource_types
+            if kind in {
+                "document", "stylesheet", "script", "image", "font", "xhr", "fetch",
+                "media", "other", "manifest", "websocket",
+            }
+            and type(count) is int
+            and 0 < count <= 1000
+        }
+    if isinstance(result.blocked_other_origins, tuple) and result.blocked_other_origins:
+        detail["blocked_other_origins"] = [
+            origin
+            for origin in result.blocked_other_origins[:6]
+            if isinstance(origin, str)
+            and re.fullmatch(r"https?://[A-Za-z0-9.:-]{1,200}", origin)
+        ]
+    return ToolOutput(json.dumps(detail, ensure_ascii=False), is_error=True)
 
 
 def _html(record: Record) -> str | None:
@@ -76,6 +135,34 @@ def _html(record: Record) -> str | None:
         if h["name"].lower() == "content-type"
     ]
     return body["text"] if media == ["text/html"] else None
+
+
+def _verified_script_string_probe(
+    baseline: Record, probe: Record, parameter: str, marker: str, value: str | None
+) -> bool:
+    """Bind the one vetted JS breakout to the original value and script response.
+
+    The planner's template name is not accepted as evidence: this independently
+    checks the exact value, captured HTML, and unencoded inline script context.
+    """
+    if value is None:
+        return False
+    try:
+        original = _fields(urlsplit(baseline["request"]["url"]).query)[parameter]
+    except (KeyError, TypeError, ValueError):
+        return False
+    baseline_html, probe_html = _html(baseline), _html(probe)
+    return (
+        baseline_html is not None
+        and probe_html is not None
+        and is_verified_script_string_probe(
+            original_value=original,
+            probe_value=value,
+            probe_id=marker,
+            baseline_html=baseline_html,
+            probe_html=probe_html,
+        )
+    )
 
 
 def _fields(query: str) -> dict[str, str]:
@@ -322,16 +409,25 @@ def xss_browser_probe_tool(
                     observed_value=value,
                     policy=policy,
                     timeout_s=min(context.timeout_s, 20),
-                    max_requests=60,
+                    max_requests=REFLECTED_BROWSER_MAX_REQUESTS,
                     auth_headers=dict(auth_headers),
+                    record_blocked_requests=True,
                 )
             )
-            if not isinstance(result, BrowserObservationResult) or not _result_valid(result, 60):
+            if isinstance(result, BrowserObservationResult) and (
+                type(result.blocked_requests) is int and result.blocked_requests > 0
+            ):
+                return result
+            if not isinstance(result, BrowserObservationResult) or not _result_valid(
+                result, REFLECTED_BROWSER_MAX_REQUESTS
+            ):
                 raise ValueError("incomplete browser observation")
             return result
 
         try:
             control = observe(baseline_url)
+            if control.blocked_requests:
+                return _blocked_browser_result(control, probe_id)
             if (
                 control.probe_executed
                 or control.literal_value_visible
@@ -343,8 +439,28 @@ def xss_browser_probe_tool(
             ):
                 return ToolOutput("Contaminated browser baseline", is_error=True)
             result = observe(probe_url)
-        except Exception:
-            return ToolOutput("browser observation failed", is_error=True)
+            if result.blocked_requests:
+                return _blocked_browser_result(result, probe_id)
+        except Exception as exc:
+            kind = type(exc).__name__
+            return ToolOutput(
+                json.dumps(
+                    {
+                        "error": "browser observation failed",
+                        "reason_code": (
+                            "XSS_BROWSER_TIMEOUT"
+                            if kind == "TimeoutError"
+                            else "XSS_BROWSER_RUNTIME_ERROR"
+                        ),
+                        "exception_type": (
+                            kind
+                            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", kind)
+                            else "Error"
+                        ),
+                    }
+                ),
+                is_error=True,
+            )
         observed_at = datetime.now(UTC)
         if observed_at <= sent_at:
             return ToolOutput("browser observation predates HTTP probe", is_error=True)
@@ -538,38 +654,40 @@ def _xss_verify_tool(
             EvidenceRef(probe_id, "프로브 GET 및 HTML 응답"),
             *((EvidenceRef(observation_id, "브라우저 기준·프로브 관찰"),) if observation else ()),
         )
+        script_string_probe = False
         if missing:
             verdict, code = Verdict.REVIEW, "XSS_EVIDENCE_INCOMPLETE"
             rationale = "입력, HTML 응답, 브라우저 관찰의 연결이 불충분합니다."
-        elif observation and (
-            observation.get("render_mode") == "html"
-            and observation.get("dom_element_created") is True
-            and observation.get("probe_executed") is True
-            and observation.get("reproduced_after_reload") is True
-            and observation.get("probe_before_render") is None
-            and observation.get("probe_after_render") not in (None, False, 0, "")
-            and observation.get("probe_after_reload") == observation.get("probe_after_render")
-        ):
-            verdict, code = Verdict.FAIL, "XSS_BROWSER_EXECUTION"
-            rationale = (
-                "기준 화면에서는 실행되지 않았고 프로브 화면의 실행이 재방문 후 재현됐습니다."
-            )
-        elif observation and (
-            observation.get("literal_value_visible") is True
-            and observation.get("dom_element_created") is False
-            and observation.get("probe_executed") is False
-            and observation.get("reproduced_after_reload") is True
-            and observation.get("probe_before_render") is None
-            and observation.get("probe_after_render") is None
-            and observation.get("probe_after_reload") is None
-            and observation.get("render_mode") == "text"
-        ):
-            verdict, code = Verdict.PASS, "XSS_BROWSER_SAFE_RENDER"
-            rationale = "프로브 값이 문자 그대로 표시됐고 관찰과 재방문 동안 실행이 없었습니다."
         else:
-            verdict, code = Verdict.REVIEW, "XSS_BROWSER_CONFLICT"
-            rationale = "브라우저 표시 또는 실행 관찰이 불완전하거나 충돌합니다."
-            missing.append("표시 방식과 실행 여부의 일관된 재현")
+            script_string_probe = mode == "reflected" and _verified_script_string_probe(
+                baseline, probe, arguments["parameter"], marker, value
+            )
+            proof = classify_browser_proof(
+                observation,
+                baseline_required=True,
+                verified_script_string_probe=script_string_probe,
+            )
+            verdict, code = proof.verdict, proof.reason_code
+            if verdict is Verdict.FAIL:
+                rationale = (
+                    "검토된 JavaScript 문자열 탈출 프로브가 인라인 스크립트에서 실행됐고 "
+                    "재방문 후에도 재현됐습니다."
+                    if script_string_probe and observation.get("dom_element_created") is False
+                    else (
+                        "기준 화면에서는 실행되지 않았고 "
+                        "프로브 화면의 실행이 재방문 후 재현됐습니다."
+                    )
+                )
+            elif verdict is Verdict.PASS:
+                rationale = "프로브 값이 문자 그대로 표시됐고 관찰과 재방문 동안 실행이 없었습니다."
+            elif code == "XSS_BROWSER_INCOMPLETE":
+                rationale = (
+                    "브라우저 관찰이 누락되거나 완료되지 않아 실행 여부를 확정할 수 없습니다."
+                )
+                missing.append("기준·프로브 화면의 완료된 브라우저 관찰 기록")
+            else:
+                rationale = "브라우저 표시 또는 실행 관찰이 불완전하거나 충돌합니다."
+                missing.append("표시 방식과 실행 여부의 일관된 재현")
         finding = Finding(
             check="xss",
             verdict=verdict,
@@ -581,7 +699,10 @@ def _xss_verify_tool(
             missing_evidence=tuple(missing),
             limitations=("한 GET 입력과 한 브라우저 표시 경로에 한정한다.",),
             remediation=(
-                "사용자 입력을 HTML로 해석하지 말고 텍스트로 삽입한다. "
+                "JavaScript 문자열에 사용자 입력을 직접 연결하지 말고 문맥에 맞게 "
+                "직렬화한다. 숫자 식별자는 숫자로 검증한다."
+                if verdict is Verdict.FAIL and mode == "reflected" and script_string_probe
+                else "사용자 입력을 HTML로 해석하지 말고 텍스트로 삽입한다. "
                 "HTML이 필요하면 문맥별 인코딩과 허용 목록을 적용한다."
             ),
             next_checks=("수정 후 동일 기준·프로브 요청과 브라우저 관찰로 재검증",),

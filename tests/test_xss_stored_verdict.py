@@ -97,6 +97,7 @@ def test_runtime_observation_can_bind_scan_finding():
             "display_url": "https://site.test/lab/ui/accounts",
             "observed_at": (datetime.now(UTC) + timedelta(seconds=10)).isoformat(),
             "render_mode": "html",
+            "literal_value_visible": False,
             "dom_element_created": True,
             "probe_executed": True,
             "reproduced_after_reload": True,
@@ -107,6 +108,7 @@ def test_runtime_observation_can_bind_scan_finding():
             "devtools_injected": False,
             "observation_complete": True,
             "observation_window_ms": 1000,
+            "blocked_requests": 0,
         },
     )
     result = _verify(

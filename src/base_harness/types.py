@@ -565,6 +565,7 @@ class IntentTask:
     max_tool_calls: int
     target: str = ""
     rationale: str = ""
+    candidate_id: str = ""  # 선택한 XSS 입력 후보. 빈 값은 기존 일반 작업을 뜻한다.
 
 
 class PlannerAction(StrEnum):
@@ -598,6 +599,55 @@ class ToolActivitySummary:
 
 
 @dataclass(frozen=True, slots=True)
+class XssInputCandidate:
+    """HTTP/HTML/JS에서 발견한 XSS 입력 후보. 발견 자체는 실행 허가나 취약점 근거가 아니다.
+
+    `evidence_call_ids`는 `source_worker_run_id`에서만 유효하다. 후속 워커는
+    해당 입력을 검사하기 전에 HTTP 증거를 새로 수집해야 한다.
+    """
+
+    candidate_id: str
+    method: str
+    url: str
+    location: str
+    parameter: str
+    requires_approval: bool
+    evidence_call_ids: tuple[str, ...] = ()
+    source_intent_id: str = ""
+    source_worker_run_id: str = ""
+    source_call_id: str = ""
+    observed_in: tuple[str, ...] = ()
+    discovered_by: tuple[str, ...] = ()
+    priority_score: int = 0
+    probe_permission_status: str = ""
+    get_side_effects_assessed: bool = False
+    probe_authorized: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "evidence_call_ids", tuple(self.evidence_call_ids))
+        object.__setattr__(self, "observed_in", tuple(self.observed_in))
+        object.__setattr__(self, "discovered_by", tuple(self.discovered_by))
+        # Surface discovery cannot grant a probe or assess GET repeat safety.
+        object.__setattr__(self, "get_side_effects_assessed", False)
+        object.__setattr__(self, "probe_authorized", False)
+
+
+@dataclass(frozen=True, slots=True)
+class XssCandidateAssessment:
+    """한 Worker가 명시적으로 선택한 XSS 입력 후보의 제한된 점검 결과."""
+
+    candidate_id: str
+    intent_id: str
+    worker_run_id: str
+    verdict: Verdict
+    reason_code: str
+    evidence_call_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "evidence_call_ids", tuple(self.evidence_call_ids))
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -618,6 +668,7 @@ class IntentExecutionSummary:
     error: str = ""
     progressed: bool = False
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
+    discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -788,6 +839,8 @@ class ExplorationState:
     final_synthesis: str = ""
     synthesis_status: SynthesisStatus = SynthesisStatus.NOT_ATTEMPTED
     assessed_outcome: ObjectiveOutcome | None = None
+    input_candidates: tuple[XssInputCandidate, ...] = ()
+    candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

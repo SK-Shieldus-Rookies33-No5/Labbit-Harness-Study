@@ -9,6 +9,7 @@ from .proxy import (
     HttpForwardProxy,
     ProxyConfig,
     ProxyConfigError,
+    ProxyCookieObservation,
 )
 from .store import (
     MASK,
@@ -32,6 +33,7 @@ __all__ = [
     "MASK",
     "ProxyConfig",
     "ProxyConfigError",
+    "ProxyCookieObservation",
     "RECORD_SCHEMA_VERSION",
     "TRAFFIC_DB_SCHEMA_VERSION",
     "TrafficEntry",

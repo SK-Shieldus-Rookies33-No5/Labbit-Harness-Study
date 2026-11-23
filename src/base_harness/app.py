@@ -6,13 +6,15 @@ import하지 않는다(README "의존 규칙").
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from base_harness.audit import JsonlEventLog
@@ -39,7 +41,12 @@ from base_harness.protocols import (
     ToolExecutor,
     VulnerabilityRevalidator,
 )
-from base_harness.redaction import harvest_record_secrets, mask_known_secrets
+from base_harness.redaction import (
+    harvest_record_secrets,
+    is_sensitive_name,
+    mask_known_secrets,
+    mask_text,
+)
 from base_harness.report import write_reports
 from base_harness.report.exporter import (
     DefaultRunExporter,
@@ -83,6 +90,7 @@ from base_harness.types import (
     ToolSpec,
     ToolStatus,
     WorkerExecutionArtifact,
+    XssInputCandidate,
     redact_event_data,
     to_jsonable,
 )
@@ -779,6 +787,7 @@ class Harness:
                 output_guard=self._output_guard,
                 run_dir=run_dir,
                 scope=spec.scope,
+                candidate_policy=scoped_policy,
             )
             return _ResourceScopedEngine(
                 planner=planner,
@@ -817,6 +826,7 @@ class Harness:
             output_guard=self._output_guard,
             run_dir=run_dir,
             scope=spec.scope,
+            candidate_policy=scoped_policy,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -1107,11 +1117,31 @@ class _ForwardingEventSink:
         self._callback = callback
         self._known_secrets = known_secrets
         self.records: list[dict[str, Any]] = []
+        # The audit preview is intentionally short. Keep only successful, bounded
+        # surface-map documents in memory until this worker is summarized.
+        self.xss_surface_maps: list[tuple[str, dict[str, Any]]] = []
 
     def emit(self, event: EventType, **data: Any) -> None:
         raw_data = to_jsonable(data)
         if self._known_secrets is not None:
             raw_data = mask_known_secrets(raw_data, self._known_secrets())
+        if event is EventType.TOOL_RESULT and isinstance(raw_data, dict):
+            content = raw_data.get("content")
+            if (
+                raw_data.get("name") == "xss_surface_map"
+                and raw_data.get("status") == ToolStatus.OK.value
+                and raw_data.get("truncated") is False
+                and raw_data.get("synthetic") is not True
+                and isinstance(content, str)
+                and len(content) <= 200_000
+            ):
+                try:
+                    document = json.loads(content)
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if isinstance(document, dict):
+                        self.xss_surface_maps.append((str(raw_data.get("call_id", "")), document))
         if isinstance(raw_data, dict):
             self._jsonl.emit(event, **raw_data)
         else:
@@ -1162,8 +1192,10 @@ class _LoopIntentWorker:
         output_guard: PatternOutputGuard,
         run_dir: Path,
         scope: ScopeSpec | None = None,
+        candidate_policy: PolicyConfig | None = None,
     ) -> None:
         self._scope = scope
+        self._candidate_policy = candidate_policy
         self._model = model
         self._registry = registry
         self._executor = executor
@@ -1201,6 +1233,13 @@ class _LoopIntentWorker:
         ]
         if intent.target:
             prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
+        if intent.candidate_id:
+            prompt_parts.append(
+                f"Selected XSS input candidate: {intent.candidate_id}. "
+                "Collect new HTTP evidence in this worker; previous-worker call IDs only "
+                "identify where the candidate was discovered. Do not infer PASS or FAIL "
+                "from a candidate URL, response text, or another parameter's test."
+            )
         prompt_parts.append(intent.instructions)
         system_prompt = "\n\n".join(prompt_parts)
 
@@ -1245,6 +1284,8 @@ class _LoopIntentWorker:
             result=result,
             records=sink.records,
             masked_transactions=masked_transactions,
+            surface_maps=sink.xss_surface_maps,
+            candidate_policy=self._candidate_policy,
         )
         return WorkerExecutionArtifact(
             intent_id=intent.id,
@@ -1258,6 +1299,187 @@ class _LoopIntentWorker:
         )
 
 
+_XSS_INPUT_PARAMETER = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-\[\]]{0,79}\Z")
+_XSS_INPUT_ID = re.compile(r"input_[a-f0-9]{16}\Z")
+
+
+def _xss_candidate_origin(value: str) -> tuple[str, str, int] | None:
+    """Return a strict HTTP origin; tool text is data, not a URL authorization."""
+    if not isinstance(value, str) or len(value) > 2048 or value != value.strip():
+        return None
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+            or urlunsplit(parts) != value
+            or any(ord(char) < 33 for char in value)
+        ):
+            return None
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return parts.scheme, parts.hostname.lower(), port
+
+
+def _xss_source_origin(value: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(value)
+        clean = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
+    except ValueError:
+        return None
+    return _xss_candidate_origin(clean)
+
+
+def _xss_source_record_usable(record: dict[str, Any]) -> bool:
+    response = record.get("response") or {}
+    body = response.get("body") or {}
+    execution = record.get("execution") or {}
+    status = response.get("status")
+    return (
+        type(status) is int
+        and 200 <= status < 300
+        and body.get("state") == "captured"
+        and body.get("truncated") is False
+        and not execution.get("error")
+        and execution.get("timeout") is not True
+    )
+
+
+def _extract_xss_input_candidates(
+    surface_maps: Sequence[tuple[str, dict[str, Any]]],
+    masked_transactions: dict[str, dict[str, Any]],
+    policy: PolicyConfig | None,
+) -> tuple[XssInputCandidate, ...]:
+    """Promote only compact, same-worker, in-scope input leads from a Tool result.
+
+    `xss_surface_map` describes possible inputs. Its JSON is untrusted evidence,
+    so every source call and URL is checked against captured HTTP and Policy Guard
+    scope. Prior-worker call IDs are provenance only, never reusable HTTP evidence.
+    """
+    if policy is None:
+        return ()
+    found: dict[str, XssInputCandidate] = {}
+    for map_call_id, document in surface_maps[:10]:
+        input_ids = document.get("input_call_ids")
+        rows = document.get("candidates")
+        if (
+            document.get("source_kind") != "same_run_saved_http"
+            or not isinstance(input_ids, list)
+            or not 1 <= len(input_ids) <= 10
+            or any(
+                not isinstance(item, str) or item not in masked_transactions
+                for item in input_ids
+            )
+            or len(set(input_ids)) != len(input_ids)
+            or not isinstance(rows, list)
+            or len(rows) > 50
+            or not map_call_id
+        ):
+            continue
+        for row in rows:
+            if len(found) >= 50:
+                break
+            if not isinstance(row, dict):
+                continue
+            candidate_id = row.get("candidate_id")
+            method = row.get("method")
+            url = row.get("url")
+            location = row.get("location")
+            parameter = row.get("parameter")
+            evidence_ids = row.get("evidence_call_ids")
+            requires_approval = row.get("requires_approval")
+            priority = row.get("priority_score")
+            if (
+                not isinstance(candidate_id, str)
+                or _XSS_INPUT_ID.fullmatch(candidate_id) is None
+                or not isinstance(method, str)
+                or method not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
+                or not isinstance(url, str)
+                or _xss_candidate_origin(url) is None
+                or mask_text(url) != url
+                or policy.url_scope_error("candidate", url) is not None
+                or not isinstance(location, str)
+                or location not in {"query", "form_body", "json_body"}
+                or not isinstance(parameter, str)
+                or _XSS_INPUT_PARAMETER.fullmatch(parameter) is None
+                or is_sensitive_name(parameter)
+                or mask_text(parameter) != parameter
+                or type(requires_approval) is not bool
+                or requires_approval != (method not in {"GET", "HEAD", "OPTIONS"})
+                or type(priority) is not int
+                or not -100 <= priority <= 1000
+                or not isinstance(evidence_ids, list)
+                or not evidence_ids
+                or len(evidence_ids) > 10
+                or any(not isinstance(item, str) or item not in input_ids for item in evidence_ids)
+                or len(set(evidence_ids)) != len(evidence_ids)
+            ):
+                continue
+            expected_id = "input_" + hashlib.sha256(
+                "\x00".join((method, url, location, parameter)).encode("utf-8")
+            ).hexdigest()[:16]
+            if candidate_id != expected_id:
+                continue
+            origin = _xss_candidate_origin(url)
+            if any(
+                not _xss_source_record_usable(masked_transactions[call_id])
+                or _xss_source_origin(
+                    str((masked_transactions[call_id].get("request") or {}).get("url", ""))
+                ) != origin
+                for call_id in evidence_ids
+            ):
+                continue
+            observed = row.get("observed_in", [])
+            discovered = row.get("discovered_by", [])
+            if (
+                not isinstance(observed, list)
+                or len(observed) > 10
+                or any(
+                    not isinstance(item, str)
+                    or item not in {
+                        "request", "html_form", "html_link", "inline_script", "script_response"
+                    }
+                    for item in observed
+                )
+                or not isinstance(discovered, list)
+                or len(discovered) > 10
+                or any(
+                    not isinstance(item, str) or item not in {"http_html", "static_js"}
+                    for item in discovered
+                )
+            ):
+                continue
+            found.setdefault(
+                candidate_id,
+                XssInputCandidate(
+                    candidate_id=candidate_id,
+                    method=method,
+                    url=url,
+                    location=location,
+                    parameter=parameter,
+                    requires_approval=requires_approval,
+                    evidence_call_ids=tuple(evidence_ids),
+                    source_call_id=map_call_id,
+                    priority_score=priority,
+                    observed_in=tuple(observed),
+                    discovered_by=tuple(discovered),
+                    probe_permission_status=(
+                        "exact_write_approval_required"
+                        if requires_approval
+                        else "repeat_safety_unassessed"
+                    ),
+                ),
+            )
+            if len(found) >= 50:
+                break
+    return tuple(found.values())
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -1266,6 +1488,8 @@ def _summarize_worker(
     result: RunResult,
     records: list[dict[str, Any]],
     masked_transactions: dict[str, dict[str, Any]],
+    surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
+    candidate_policy: PolicyConfig | None = None,
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
     finding_calls: set[str] = set()
@@ -1325,6 +1549,18 @@ def _summarize_worker(
         if finding.target.strip():
             add_asset(finding.target.strip())
 
+    candidates = _extract_xss_input_candidates(
+        surface_maps, masked_transactions, candidate_policy
+    )
+    candidates = tuple(
+        replace(
+            item,
+            source_intent_id=intent.id,
+            source_worker_run_id=worker_run_id,
+        )
+        for item in candidates
+    )
+
     # A budget stop describes why the worker stopped, not whether the work it
     # completed before stopping produced evidence.  The engine performs the
     # authoritative, cross-round novelty check when it records this summary.
@@ -1350,6 +1586,7 @@ def _summarize_worker(
         evidence_ids=tuple(evidence_ids),
         transaction_ids=tuple(masked_transactions.keys()),
         discovered_assets=tuple(discovered_assets),
+        discovered_input_candidates=candidates,
         error=result.error,
         progressed=progressed,
     )

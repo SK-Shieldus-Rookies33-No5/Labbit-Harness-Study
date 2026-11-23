@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import copy
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -38,6 +38,7 @@ from functools import partial
 from itertools import count
 from threading import Event, Lock, Thread
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from base_harness.deadline import (
@@ -84,6 +85,8 @@ from base_harness.types import (
     VulnerabilityRecord,
     VulnerabilityStatus,
     WorkerExecutionArtifact,
+    XssCandidateAssessment,
+    XssInputCandidate,
     derive_objective_outcome,
     fit_intents_to_budget,
     redact_event_data,
@@ -952,7 +955,9 @@ class ExplorationEngine:
                 continue
 
             summary = _ensure_summary(item, artifact, round_index)
-            made_progress = acc.record_summary(item, summary)
+            made_progress = acc.record_summary(
+                item, summary, artifact.masked_transactions
+            )
             if summary.progressed is not made_progress:
                 summary = replace(summary, progressed=made_progress)
                 acc.summaries[-1] = summary
@@ -1081,9 +1086,167 @@ def _round_candidate_key(intents: tuple[IntentTask, ...]) -> tuple[tuple[Any, ..
             _candidate_text(item.task, item.id),
             _candidate_text(item.instructions, item.id),
             item.target.strip(),
+            item.candidate_id,
             tuple(item.tools),
         )
         for item in intents
+    )
+
+
+def _clean_http_target(raw_url: str) -> tuple[str, str, int, str] | None:
+    """Compare the actual scheme, host, port and path, excluding probe query values."""
+    if not isinstance(raw_url, str):
+        return None
+    try:
+        parsed = urlsplit(raw_url.strip())
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return scheme, parsed.hostname.lower(), port, parsed.path.rstrip("/") or "/"
+
+
+def _query_values(raw_url: str) -> dict[str, tuple[str, ...]] | None:
+    if _clean_http_target(raw_url) is None:
+        return None
+    try:
+        query = urlsplit(raw_url).query
+        return {
+            key: tuple(values)
+            for key, values in parse_qs(query, keep_blank_values=True).items()
+        }
+    except ValueError:
+        return None
+
+
+def _has_same_worker_get_query_probe(
+    *,
+    summary: IntentExecutionSummary,
+    candidate: XssInputCandidate,
+    finding: Finding,
+    successful_ids: set[str],
+    masked_transactions: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Bind a GET/query finding to a changed parameter in captured baseline/probe traffic."""
+    if candidate.method != "GET" or candidate.location != "query":
+        return False
+    target = _clean_http_target(candidate.url)
+    if target is None:
+        return False
+    parameter = candidate.parameter
+
+    eligible: dict[str, dict[str, tuple[str, ...]]] = {}
+    for call_id, record in masked_transactions.items():
+        if call_id not in successful_ids or not isinstance(record, Mapping):
+            continue
+        request = record.get("request")
+        response = record.get("response")
+        execution = record.get("execution")
+        if (
+            record.get("run_id") != summary.worker_run_id
+            or record.get("transaction_id") != call_id
+            or not isinstance(request, Mapping)
+            or not isinstance(response, Mapping)
+            or not isinstance(execution, Mapping)
+            or request.get("method") != "GET"
+            or type(response.get("status")) is not int
+            or not 200 <= response["status"] < 300
+            or execution.get("error") is not None
+            or execution.get("timeout") is not False
+        ):
+            continue
+        request_url = request.get("url")
+        if _clean_http_target(request_url) != target:
+            continue
+        query = _query_values(request_url)
+        if query is None or len(query.get(parameter, ())) != 1:
+            continue
+        eligible[call_id] = query
+
+    # The reflected verifier records baseline, then probe, then browser evidence.
+    # Its Finding.target deliberately omits the query, so only the referenced
+    # HTTP transaction order and actual captured queries can identify the probe.
+    evidenced_http_ids = [
+        ref.call_id for ref in finding.evidence if ref.call_id in eligible
+    ]
+    for probe_index in range(1, len(evidenced_http_ids)):
+        probe_id = evidenced_http_ids[probe_index]
+        probe_query = eligible[probe_id]
+        probe_other = {key: val for key, val in probe_query.items() if key != parameter}
+        for baseline_id in evidenced_http_ids[:probe_index]:
+            baseline_query = eligible[baseline_id]
+            baseline_other = {
+                key: val for key, val in baseline_query.items() if key != parameter
+            }
+            if (
+                baseline_other == probe_other
+                and baseline_query[parameter] != probe_query[parameter]
+            ):
+                return True
+    return False
+
+
+def _assess_xss_candidate(
+    intent: IntentTask,
+    summary: IntentExecutionSummary,
+    candidate: XssInputCandidate | None,
+    masked_transactions: Mapping[str, Mapping[str, Any]],
+) -> XssCandidateAssessment:
+    """Adopt only a same-worker XSS finding with a matching target and successful evidence."""
+    unverified = XssCandidateAssessment(
+        candidate_id=intent.candidate_id,
+        intent_id=intent.id,
+        worker_run_id=summary.worker_run_id,
+        verdict=Verdict.REVIEW,
+        reason_code="XSS_CANDIDATE_UNVERIFIED",
+    )
+    if candidate is None or summary.intent_id != intent.id:
+        return unverified
+    clean_target = _clean_http_target(candidate.url)
+    if clean_target is None:
+        return unverified
+    successful_ids = {
+        activity.call_id
+        for activity in summary.tool_activities
+        if activity.status is ToolStatus.OK
+    } & set(summary.evidence_ids)
+    matched: list[Finding] = []
+    for finding in summary.findings:
+        refs = tuple(ref.call_id for ref in finding.evidence)
+        if (
+            finding.check != "xss"
+            or not isinstance(finding.verdict, Verdict)
+            or _clean_http_target(finding.target) != clean_target
+            or not refs
+            or any(not call_id or call_id not in successful_ids for call_id in refs)
+        ):
+            continue
+        if finding.verdict in {Verdict.PASS, Verdict.FAIL} and not _has_same_worker_get_query_probe(
+            summary=summary,
+            candidate=candidate,
+            finding=finding,
+            successful_ids=successful_ids,
+            masked_transactions=masked_transactions,
+        ):
+            continue
+        matched.append(finding)
+    if not matched or len({finding.verdict for finding in matched}) != 1:
+        return unverified
+    selected = matched[-1]
+    return XssCandidateAssessment(
+        candidate_id=intent.candidate_id,
+        intent_id=intent.id,
+        worker_run_id=summary.worker_run_id,
+        verdict=selected.verdict,
+        reason_code=selected.reason_code or "XSS_CANDIDATE_FINDING",
+        evidence_call_ids=tuple(dict.fromkeys(ref.call_id for ref in selected.evidence)),
     )
 
 
@@ -1126,6 +1289,9 @@ class _RunAccumulator:
         self.late_events_dropped = 0
 
         self._seen_assets: set[tuple[str, str]] = set()
+        self.input_candidates: list[XssInputCandidate] = []
+        self._seen_input_candidate_ids: set[str] = set()
+        self.candidate_assessments: list[XssCandidateAssessment] = []
         self._seen_nodes: set[str] = set()
         self._seen_edges: set[tuple[str, str, str]] = set()
         self._seen_text_signatures: set[tuple[str, str]] = set()
@@ -1215,10 +1381,18 @@ class _RunAccumulator:
                     node_id=intent_node,
                     kind="intent",
                     label=item.intent,
-                    metadata={"round": decision.round_index, "target": item.target},
+                    metadata={
+                        "round": decision.round_index,
+                        "target": item.target,
+                        "candidate_id": item.candidate_id,
+                    },
                 )
             )
             self._add_edge(objective_node, intent_node, "scheduled")
+            if item.candidate_id in self._seen_input_candidate_ids:
+                self._add_edge(
+                    f"input_candidate:{item.candidate_id}", intent_node, "selected_for_assessment"
+                )
             if item.target:
                 self._add_asset(
                     DiscoveredAsset(kind="target", value=item.target, source_intent_id=item.id),
@@ -1226,7 +1400,12 @@ class _RunAccumulator:
                     relation="targeted",
                 )
 
-    def record_summary(self, intent: IntentTask, summary: IntentExecutionSummary) -> bool:
+    def record_summary(
+        self,
+        intent: IntentTask,
+        summary: IntentExecutionSummary,
+        masked_transactions: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> bool:
         self.steps_used += summary.steps
         self.tool_calls_used += summary.tool_calls
         self.intents_executed += 1
@@ -1242,6 +1421,39 @@ class _RunAccumulator:
                 relation="observed",
             ):
                 new_assets = True
+
+        new_input_candidates = False
+        for candidate in summary.discovered_input_candidates:
+            candidate_node = f"input_candidate:{candidate.candidate_id}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=candidate_node,
+                    kind="input_candidate",
+                    label=f"{candidate.method} {candidate.location}:{candidate.parameter}",
+                    metadata={"url": candidate.url},
+                )
+            )
+            self._add_edge(intent_node, candidate_node, "discovered")
+            if candidate.candidate_id in self._seen_input_candidate_ids:
+                continue
+            self._seen_input_candidate_ids.add(candidate.candidate_id)
+            self.input_candidates.append(candidate)
+            new_input_candidates = True
+
+        if intent.candidate_id:
+            selected_candidate = next(
+                (
+                    item
+                    for item in self.input_candidates
+                    if item.candidate_id == intent.candidate_id
+                ),
+                None,
+            )
+            self.candidate_assessments.append(
+                _assess_xss_candidate(
+                    intent, summary, selected_candidate, masked_transactions or {}
+                )
+            )
 
         new_observations = False
         for act in summary.tool_activities:
@@ -1316,7 +1528,12 @@ class _RunAccumulator:
                 summary.tool_error_count,
             )
         progressed = (
-            new_findings or new_transactions or new_assets or new_observations or novel_text
+            new_findings
+            or new_transactions
+            or new_assets
+            or new_input_candidates
+            or new_observations
+            or novel_text
         )
         if not progressed and summary.stop_reason is StopReason.COMPLETED:
             candidate = summary.target.strip() or summary.intent.strip()
@@ -1409,6 +1626,8 @@ class _RunAccumulator:
             decisions=tuple(self.decisions),
             summaries=tuple(self.summaries),
             assets=tuple(self.assets),
+            input_candidates=tuple(self.input_candidates),
+            candidate_assessments=tuple(self.candidate_assessments),
             nodes=tuple(self.nodes),
             edges=tuple(self.edges),
             activity=tuple(self.activity),

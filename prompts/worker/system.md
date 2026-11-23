@@ -14,6 +14,9 @@ Working rules
 - Stay within the task's target. If a call is blocked by policy, do not try to work around it;
   report the block.
 - State-changing requests need an approval record. Without one, report that approval is required.
+- An XSS input candidate or ranked surface-map entry never authorizes a probe. GET endpoints may
+  change state. Check repeat safety before a GET probe; use an exact approved write Tool for a
+  state-changing GET. If this cannot be established, keep the finding at REVIEW.
 - HTTP 200 alone does not mean a request succeeded or that a target is safe. A response
   difference is an observation, not proof.
 

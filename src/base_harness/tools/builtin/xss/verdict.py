@@ -19,6 +19,7 @@ from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionSt
 from base_harness.tools.urls import resolve_http_url
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
+from .evidence_criteria import classify_browser_proof
 from .http_chain import (
     _account,
     _credential_headers,
@@ -116,7 +117,7 @@ class XssObservationStore:
                     value = observation.get(key)
                     if isinstance(value, str):
                         record[key] = value
-                if observation.get("render_mode") in ("text", "html"):
+                if observation.get("render_mode") in ("text", "html", "undetermined"):
                     record["render_mode"] = observation["render_mode"]
                 if observation.get("observation_kind") in {"reflected", "dom"}:
                     record["observation_kind"] = observation["observation_kind"]
@@ -129,6 +130,25 @@ class XssObservationStore:
                         value = observation.get(field)
                         if isinstance(value, str):
                             record[label] = hashlib.sha256(value.encode("utf-8")).hexdigest()
+                elif observation.get("observation_kind") == "stored_generic":
+                    record["observation_kind"] = "stored_generic"
+                    # Export only derived facts, never arbitrary browser property values.
+                    before = observation.get("probe_before_render")
+                    after = observation.get("probe_after_render")
+                    after_reload = observation.get("probe_after_reload")
+                    record["probe_absent_before_render"] = before is None
+                    record["probe_absent_after_render"] = after is None
+                    record["probe_absent_after_reload"] = after_reload is None
+                    record["probe_effect_after_render"] = after not in (None, False, 0, "")
+                    record["probe_stable_after_reload"] = after_reload == after and after not in (
+                        None,
+                        False,
+                        0,
+                        "",
+                    )
+                    blocked = observation.get("blocked_requests")
+                    if type(blocked) is int and blocked >= 0:
+                        record["blocked_requests"] = blocked
                 window = observation.get("observation_window_ms")
                 if type(window) is int and window >= 0:
                     record["observation_window_ms"] = window
@@ -425,47 +445,24 @@ def evaluate_xss(
             "XSS_SYNTHETIC_ONLY",
             "합성 브라우저 fixture만 있으므로 실제 대상의 XSS 여부를 확정할 수 없습니다.",
         )
-    runtime = observation is not None and observation.get("source_kind") == "browser_runtime"
-    if runtime and (
-        observation.get("observation_complete") is not True
-        or not {"probe_before_render", "probe_after_render", "probe_after_reload"}
-        <= observation.keys()
-        or type(observation.get("observation_window_ms")) is not int
-        or observation["observation_window_ms"] < 1000
-    ):
+    proof = classify_browser_proof(observation)
+    if proof.reason_code == "XSS_BROWSER_INCOMPLETE":
         missing.append("초기 표시·새로고침과 각각 1초 이상의 브라우저 관찰 기록")
         return finding(
             Verdict.REVIEW,
-            "XSS_BROWSER_INCOMPLETE",
+            proof.reason_code,
             "브라우저 관찰이 완료되지 않아 실행 여부를 확정할 수 없습니다.",
         )
-    if (
-        observation.get("render_mode") == "html"
-        and observation.get("dom_element_created") is True
-        and observation.get("probe_executed") is True
-        and observation.get("reproduced_after_reload") is True
-        and observation["probe_before_render"] is None
-        and observation["probe_after_render"] not in (None, False, 0, "")
-        and observation["probe_after_reload"] == observation["probe_after_render"]
-    ):
+    if proof.verdict is Verdict.FAIL:
         return finding(
             Verdict.FAIL,
-            "XSS_BROWSER_EXECUTION",
+            proof.reason_code,
             "실제 브라우저에서 저장값의 DOM 생성과 probe 실행이 새로고침 후에도 재현됐습니다.",
         )
-    if (
-        observation.get("render_mode") == "text"
-        and observation.get("literal_value_visible") is True
-        and observation.get("dom_element_created") is False
-        and observation.get("probe_executed") is False
-        and observation.get("reproduced_after_reload") is True
-        and observation["probe_before_render"] is None
-        and observation["probe_after_render"] is None
-        and observation["probe_after_reload"] is None
-    ):
+    if proof.verdict is Verdict.PASS:
         return finding(
             Verdict.PASS,
-            "XSS_BROWSER_SAFE_RENDER",
+            proof.reason_code,
             "해당 표시 경로에서 값이 텍스트로 표시되고 "
             "관찰 시간과 새로고침 동안 실행이 관찰되지 않았습니다.",
         )

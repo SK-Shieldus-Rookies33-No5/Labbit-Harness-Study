@@ -11,7 +11,7 @@ import math
 import socket
 import ssl
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +20,8 @@ from threading import Lock, Thread, current_thread
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
+
+import certifi
 
 from base_harness.config import PolicyConfig
 from base_harness.protocols import PolicyGuard
@@ -64,6 +66,32 @@ _HOP_BY_HOP_HEADERS = frozenset(
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _SUPPORTED_METHODS = _READ_METHODS | _WRITE_METHODS
+
+
+def _upstream_tls_context(ca_file: str | None) -> ssl.SSLContext:
+    context = ssl.create_default_context(cafile=ca_file)
+    if ca_file is None and context.cert_store_stats()["x509_ca"] == 0:
+        # Some Python.org macOS installs have no default CA bundle. Keep
+        # verification enabled and load public roots only when none exist.
+        context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ProxyCookieObservation:
+    """Ephemeral credentials and response evidence; never serialize or log this."""
+
+    run_id: str
+    method: str
+    url: str
+    status: int
+    cookie_headers: tuple[str, ...]
+    media_type: str
+    body_text: str
+    body_truncated: bool
+
+
+CookieHandoff = Callable[[ProxyCookieObservation], None]
 
 
 class ProxyConfigError(TrafficError, ValueError):
@@ -366,6 +394,7 @@ class _ProxyState:
         pinned_run_id: str,
         default_intent_id: str,
         default_worker_run_id: str,
+        cookie_handoff: CookieHandoff | None,
     ) -> None:
         self.tls = ProxyTLS()
         self.store = store
@@ -373,6 +402,7 @@ class _ProxyState:
         self.allowed_hosts = allowed_hosts
         self.has_host_allowlist = has_host_allowlist
         self.guard = guard
+        self.cookie_handoff = cookie_handoff
         self._lock = Lock()
         self._pinned_run_id = pinned_run_id
         self._default_intent_id = default_intent_id
@@ -912,7 +942,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             per_read_timeout_s=config.upstream_timeout_s,
         )
         if isinstance(conn, _DeadlineHTTPSConnection):
-            conn.tls_context = ssl.create_default_context(cafile=config.upstream_ca_file)
+            conn.tls_context = _upstream_tls_context(config.upstream_ca_file)
         upstream_status = 502
         upstream_reason = "Bad Gateway"
         relay_headers: list[tuple[str, str]] = []
@@ -995,6 +1025,36 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(409, str(exc))
             return
 
+        # The durable traffic record is redacted. An explicitly configured,
+        # run-local handoff may inspect a successful request before the raw
+        # headers leave this handler; it must never alter proxy forwarding.
+        if upstream_succeeded and upstream_status == 200 and state.cookie_handoff:
+            response_record = record["response"]
+            response_headers = response_record["headers"]
+            media_type = next(
+                (
+                    str(header["value"]).split(";", 1)[0].strip().lower()
+                    for header in response_headers
+                    if str(header["name"]).lower() == "content-type"
+                ),
+                "",
+            )
+            with suppress(Exception):
+                state.cookie_handoff(
+                    ProxyCookieObservation(
+                        run_id=effective_run_id,
+                        method=method,
+                        url=normalized_target_url,
+                        status=upstream_status,
+                        cookie_headers=tuple(
+                            value for name, value in raw_headers if name.lower() == "cookie"
+                        ),
+                        media_type=media_type,
+                        body_text=response_record["body"]["text"],
+                        body_truncated=response_record["body"]["truncated"],
+                    )
+                )
+
         if not upstream_succeeded:
             self._send_json_error(upstream_status, record["execution"]["error"] or upstream_reason)
             return
@@ -1053,6 +1113,7 @@ class HttpForwardProxy:
         intent_id: str = "",
         worker_run_id: str = "",
         config: ProxyConfig | None = None,
+        cookie_handoff: CookieHandoff | None = None,
     ) -> None:
         if not isinstance(store, TrafficStore):
             raise TypeError("store must be a TrafficStore")
@@ -1088,6 +1149,7 @@ class HttpForwardProxy:
             pinned_run_id=run_id,
             default_intent_id=intent_id,
             default_worker_run_id=worker_run_id,
+            cookie_handoff=cookie_handoff,
         )
         self._lifecycle_lock = Lock()
         self._server: _ProxyHTTPServer | None = None

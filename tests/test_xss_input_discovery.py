@@ -293,6 +293,32 @@ def test_request_does_not_reintroduce_private_control_name(form_first):
     assert data["candidates"][0]["requires_approval"] is True
 
 
+def test_observed_get_query_survives_matching_hidden_controls() -> None:
+    record = _record(
+        "page",
+        url=BASE + "?pageIndex=1&sorting=BOARD_ID&sortingAd=DESC&keyword=test&csrfToken=secret",
+        response_body=(
+            '<form method="GET">'
+            '<input type="hidden" name="pageIndex">'
+            '<input type="hidden" name="sorting">'
+            '<input type="hidden" name="sortingAd">'
+            '<input type="hidden" name="privateOnly">'
+            '<input type="hidden" name="csrfToken">'
+            '</form>'
+        ),
+    )
+    result, data = _discover(record)
+    assert not result.is_error
+    candidates = data["candidates"]
+    assert {item["parameter"] for item in candidates} == {
+        "pageIndex", "sorting", "sortingAd", "keyword"
+    }
+    assert all("request" in item["observed_in"] for item in candidates)
+    assert "privateOnly" not in result.content
+    assert "csrfToken" not in result.content
+    assert "secret" not in result.content
+
+
 @pytest.mark.parametrize(
     "ref",
     [

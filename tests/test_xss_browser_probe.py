@@ -1,5 +1,7 @@
 """Reflected/DOM browser probes require linked HTTP evidence and trusted observation."""
 
+import json
+
 import httpx
 import pytest
 
@@ -19,7 +21,15 @@ BASE = "https://site.test/page"
 
 
 def _case(
-    mode: str, *, rotated: bool = False, edit=None, clear_on_control=False, contaminated=False
+    mode: str,
+    *,
+    rotated: bool = False,
+    edit=None,
+    clear_on_control=False,
+    contaminated=False,
+    blocked=False,
+    observer_error=False,
+    requests_seen=2,
 ):
     requests = []
     observed = []
@@ -33,6 +43,8 @@ def _case(
 
     def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
         observed.append(request)
+        if observer_error:
+            raise RuntimeError("private browser diagnostic value")
         active = len(observed) == 2
         if not active and clear_on_control:
             auth.clear()
@@ -46,8 +58,13 @@ def _case(
             probe_before_render=None,
             probe_after_render=1 if active or contaminated else None,
             probe_after_reload=1 if active else None,
-            requests_seen=2,
+            requests_seen=requests_seen,
             observation_window_ms=1000,
+            blocked_requests=1 if blocked else 0,
+            blocked_request_paths=("[redacted-path]",) if blocked else (),
+            blocked_reason_counts=(("request_limit", 1),) if blocked else (),
+            blocked_resource_types=(("font", 1),) if blocked else (),
+            blocked_other_origins=("https://fonts.example.invalid",) if blocked else (),
         )
 
     store = TransactionStore()
@@ -119,6 +136,47 @@ def test_browser_probe_rejects_credential_drift():
         arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
     )
     assert output.is_error and not observed
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_reports_blocked_requests_without_a_verdict() -> None:
+    tools, observations, observed, arguments = _case("reflected", blocked=True)
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    detail = json.loads(output.content)
+    assert output.is_error
+    assert detail["reason_code"] == "XSS_BROWSER_BLOCKED_REQUESTS"
+    assert detail["blocked_requests"] == 1
+    assert detail["blocked_request_paths"] == ["[redacted-path]"]
+    assert detail["blocked_reason_counts"] == {"request_limit": 1}
+    assert detail["blocked_resource_types"] == {"font": 1}
+    assert detail["blocked_other_origins"] == ["https://fonts.example.invalid"]
+    assert observed[0].record_blocked_requests is True
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_accepts_bounded_heavy_page_observation() -> None:
+    tools, observations, observed, arguments = _case("reflected", requests_seen=85)
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert not output.is_error
+    assert len(observed) == 2
+    assert all(request.max_requests >= 85 for request in observed)
+    assert observations.get("run", "browser") is not None
+
+
+def test_browser_probe_does_not_log_raw_observer_exception() -> None:
+    tools, observations, _, arguments = _case("reflected", observer_error=True)
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    detail = json.loads(output.content)
+    assert output.is_error
+    assert detail["reason_code"] == "XSS_BROWSER_RUNTIME_ERROR"
+    assert detail["exception_type"] == "RuntimeError"
+    assert "private browser diagnostic value" not in output.content
     assert observations.get("run", "browser") is None
 
 

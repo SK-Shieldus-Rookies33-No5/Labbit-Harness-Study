@@ -16,10 +16,12 @@ from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
+from .cve import cve_applicability_tool
 from .sqli import sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
+from .xss.capability import xss_capability_tools
 from .xss.discovery import xss_discover_inputs_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
 from .xss.probe_plan import xss_probe_plan_tool
@@ -32,6 +34,7 @@ from .xss.stored_generic import (
     xss_browser_observe_stored_generic_tool,
     xss_verify_stored_generic_tool,
 )
+from .xss.surface_map import xss_surface_map_tool
 from .xss.verdict import XssObservationStore, xss_verify_stored_tool
 from .xss.xss_context import xss_reflection_context_tool
 
@@ -43,6 +46,7 @@ __all__ = [
     "bola_scan_plan_tool",
     "bola_replay_plan_tool",
     "default_tools",
+    "cve_applicability_tool",
     "discover_endpoints_tool",
     "http_tools",
     "read_file_tool",
@@ -51,11 +55,13 @@ __all__ = [
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
     "xss_js_discover_inputs_tool",
+    "xss_surface_map_tool",
     "xss_probe_plan_tool",
     "XssObservationStore",
     "BrowserObserver",
     "xss_browser_observe_tool",
     "xss_browser_probe_tool",
+    "xss_capability_tools",
     "xss_verify_reflected_tool",
     "xss_verify_dom_tool",
     "xss_verify_stored_tool",
@@ -86,6 +92,7 @@ def default_tools(
         *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
         read_file_tool(),
         discover_endpoints_tool(store),
+        cve_applicability_tool(store),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),
@@ -93,9 +100,22 @@ def default_tools(
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
-        xss_probe_plan_tool(store, repeat_safe_targets=(
-            xss_browser_policy.repeat_safe_get_targets if xss_browser_policy else ()
-        )),
+        xss_surface_map_tool(store),
+        xss_probe_plan_tool(
+            store,
+            repeat_safe_targets=(
+                xss_browser_policy.repeat_safe_get_targets if xss_browser_policy else ()
+            ),
+            stored_write_targets=(
+                tuple(
+                    approval.url
+                    for approval in xss_browser_policy.approvals
+                    if approval.tool == "xss_stored_get_write" and approval.method == "GET"
+                )
+                if xss_browser_policy
+                else ()
+            ),
+        ),
         xss_verify_stored_tool(store, observations),
         xss_verify_stored_generic_tool(store, observations),
         xss_verify_reflected_tool(store, observations),
@@ -115,6 +135,11 @@ def default_tools(
                     xss_browser_observer,
                     policy=xss_browser_policy,
                     auth_store=auth_store,
+                ),
+                *xss_capability_tools(
+                    store,
+                    observations,
+                    repeat_safe_targets=xss_browser_policy.repeat_safe_get_targets,
                 ),
                 xss_browser_observe_stored_generic_tool(
                     store,

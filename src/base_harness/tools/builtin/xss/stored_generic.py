@@ -8,6 +8,7 @@ They do not send a write request or choose a payload.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
@@ -26,6 +27,7 @@ from .browser_runtime import (
     _result_valid,
     _url_contains_probe,
 )
+from .evidence_criteria import classify_browser_proof
 from .http_chain import _origin, _sent_at
 from .verdict import XssObservationStore, bind_xss_scan_finding
 
@@ -245,17 +247,58 @@ def xss_browser_observe_stored_generic_tool(
             max_requests=60,
             auth_headers=auth_headers,
             record_blocked_requests=True,
+            require_queryless_subrequests=True,
         )
         try:
             if observer is None:
                 return ToolOutput("operator browser observer is required", is_error=True)
             result = observer(observation_request)
         except Exception as exc:
-            return ToolOutput(f"browser observation failed: {type(exc).__name__}", is_error=True)
+            known = {
+                "browser navigation incomplete or outside read-only scope",
+                "browser made a blocked request during observation",
+            }
+            detail = (
+                str(exc)
+                if isinstance(exc, RuntimeError) and str(exc) in known
+                else type(exc).__name__
+            )
+            return ToolOutput(f"browser observation failed: {detail}", is_error=True)
         if not isinstance(result, BrowserObservationResult) or not _result_valid(
             result, observation_request.max_requests
         ):
-            return ToolOutput("browser observation incomplete", is_error=True)
+            if isinstance(result, BrowserObservationResult):
+                paths = (
+                    [
+                        path
+                        for path in result.blocked_request_paths
+                        if isinstance(path, str)
+                        and len(path) <= 160
+                        and re.fullmatch(r"[A-Za-z0-9._~/\[\]-]+", path)
+                        and "?" not in path
+                        and "#" not in path
+                        and probe_id not in path
+                    ]
+                    if isinstance(result.blocked_request_paths, tuple)
+                    else []
+                )
+                detail = {
+                    "error": "browser observation incomplete",
+                    "reason_code": (
+                        "XSS_BROWSER_BLOCKED_REQUESTS"
+                        if type(result.blocked_requests) is int and result.blocked_requests > 0
+                        else "XSS_BROWSER_INVALID_RESULT"
+                    ),
+                    "blocked_requests": result.blocked_requests
+                    if type(result.blocked_requests) is int
+                    else None,
+                    "blocked_request_paths": paths[:12],
+                    "requests_seen": (
+                        result.requests_seen if type(result.requests_seen) is int else None
+                    ),
+                }
+                return ToolOutput(json.dumps(detail, ensure_ascii=False), is_error=True)
+            return ToolOutput("browser observation incomplete: invalid result type", is_error=True)
         observed_at = datetime.now(UTC)
         read_at = _sent_at(read)
         if read_at is None or observed_at <= read_at:
@@ -390,34 +433,18 @@ def xss_verify_stored_generic_tool(
         if missing:
             verdict, code = Verdict.REVIEW, "XSS_EVIDENCE_INCOMPLETE"
             rationale = "저장 전·후 HTTP 기록과 브라우저 실행 관찰의 연결이 불충분합니다."
-        elif observation and (
-            observation.get("render_mode") == "html"
-            and observation.get("dom_element_created") is True
-            and observation.get("probe_executed") is True
-            and observation.get("reproduced_after_reload") is True
-            and observation.get("probe_before_render") is None
-            and observation.get("probe_after_render") not in (None, False, 0, "")
-            and observation.get("probe_after_reload") == observation.get("probe_after_render")
-        ):
-            verdict, code = Verdict.FAIL, "XSS_BROWSER_EXECUTION"
-            rationale = "저장된 프로브의 DOM 생성과 실행이 새로고침 후에도 재현됐습니다."
-        elif observation and (
-            observation.get("render_mode") == "text"
-            and observation.get("literal_value_visible") is True
-            and observation.get("dom_element_created") is False
-            and observation.get("probe_executed") is False
-            and observation.get("reproduced_after_reload") is True
-            and observation.get("probe_before_render") is None
-            and observation.get("probe_after_render") is None
-            and observation.get("probe_after_reload") is None
-            and observation.get("blocked_requests") == 0
-        ):
-            verdict, code = Verdict.PASS, "XSS_BROWSER_SAFE_RENDER"
-            rationale = "저장값이 문자 그대로 표시됐고 관찰 시간과 재방문 동안 실행되지 않았습니다."
         else:
-            verdict, code = Verdict.REVIEW, "XSS_BROWSER_CONFLICT"
-            rationale = "표시 방식 또는 프로브 실행 관찰이 불완전하거나 충돌합니다."
-            missing.append("표시·실행 여부의 일관된 재현")
+            proof = classify_browser_proof(observation)
+            verdict, code = proof.verdict, proof.reason_code
+            if verdict is Verdict.FAIL:
+                rationale = "저장된 프로브의 DOM 생성과 실행이 새로고침 후에도 재현됐습니다."
+            elif verdict is Verdict.PASS:
+                rationale = (
+                    "저장값이 문자 그대로 표시됐고 관찰 시간과 재방문 동안 실행되지 않았습니다."
+                )
+            else:
+                rationale = "표시 방식 또는 프로브 실행 관찰이 불완전하거나 충돌합니다."
+                missing.append("표시·실행 여부의 일관된 재현")
         target = observation.get("display_url") if observation else read["request"].get("url", "")
         parts = urlsplit(target)
         target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))

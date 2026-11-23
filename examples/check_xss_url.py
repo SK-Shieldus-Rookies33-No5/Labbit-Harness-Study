@@ -3,13 +3,18 @@
 This example uses the real Harness HTTP, probe plan, browser, and verifier tools,
 but fixes the call order so a model cannot expand the request scope. A URL by
 itself does not establish that revisiting it is safe: --repeat-safe is required.
+Only unambiguous same-origin static browser asset blocks can trigger up to two
+additional checks; other incomplete evidence remains REVIEW.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import re
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -20,11 +25,20 @@ from uuid import uuid4
 from base_harness.app import Harness
 from base_harness.audit import read_events
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
+    REFLECTED_BROWSER_MAX_REQUESTS,
+    STATIC_ASSET_SUFFIXES,
     BrowserObservationRequest,
     BrowserObservationResult,
+    normalize_external_static_origin,
     playwright_browser_observer,
+)
+from base_harness.tools.builtin.xss.canary_tool import xss_canary_transfer_tool
+from base_harness.tools.proxy_cookie_auth import (
+    ProxyCookieCaptureError,
+    capture_phpsessid_via_proxy,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
@@ -59,6 +73,13 @@ def _tool_result(messages: Sequence[Message], call_id: str) -> tuple[bool, dict[
     return False, {}
 
 
+def _tool_succeeded(messages: Sequence[Message], call_id: str) -> bool:
+    for message in reversed(messages):
+        if message.role == "tool" and message.tool_call_id == call_id:
+            return message.content.startswith(f"[call_id={call_id} status=ok]")
+    return False
+
+
 def _replace_query(
     url: str,
     parameter: str,
@@ -78,6 +99,17 @@ def _replace_query(
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     updated = [(name, value if name == parameter else item) for name, item in pairs]
     return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(updated), ""))
+
+
+def _preserved_query_value(url: str, parameter: str) -> str:
+    """Keep one simple operator-supplied record key for a valid detail page."""
+    values = [value for name, value in parse_qsl(urlsplit(url).query, keep_blank_values=True)
+              if name == parameter]
+    if len(values) != 1 or re.fullmatch(r"[A-Za-z0-9_-]{1,32}", values[0]) is None:
+        raise ValueError(
+            "preserved query value must be one simple 1..32 character record key"
+        )
+    return values[0]
 
 
 def _target(
@@ -115,14 +147,91 @@ def _target(
     return clean, host
 
 
+def _raw_get_url_and_cookie(raw: str, origin: str) -> tuple[str, str]:
+    """Read one Burp-style GET without letting its Cookie enter ToolCall arguments."""
+    if not raw or len(raw) > 32_768 or "\r" in raw.replace("\r\n", ""):
+        raise ValueError("raw request is empty, oversized, or has invalid line endings")
+    try:
+        base = urlsplit(origin)
+        _ = base.port
+    except ValueError as exc:
+        raise ValueError("origin must be a valid HTTP(S) origin") from exc
+    if (
+        base.scheme not in {"http", "https"}
+        or not base.hostname
+        or base.username is not None
+        or base.password is not None
+        or base.path not in {"", "/"}
+        or base.query
+        or base.fragment
+    ):
+        raise ValueError("origin must be a bare HTTP(S) origin")
+    head, _, body = raw.replace("\r\n", "\n").partition("\n\n")
+    if body.strip():
+        raise ValueError("text follows the GET headers; copy only Burp Request Raw")
+    lines = head.split("\n")
+    if len(lines) < 2 or len(lines) > 65:
+        raise ValueError("raw request needs a request line and bounded headers")
+    match = re.fullmatch(r"GET (\S+) HTTP/1\.[01]", lines[0])
+    if match is None:
+        raise ValueError(
+            "first line is not a raw HTTP/1.x GET; copy Burp Request Raw after the prompt"
+        )
+    target = match.group(1)
+    parts = urlsplit(target)
+    if (
+        not target.startswith("/")
+        or target.startswith("//")
+        or parts.scheme
+        or parts.netloc
+        or parts.fragment
+        or "\\" in target
+        or any(ord(char) < 32 or ord(char) == 127 for char in target)
+    ):
+        raise ValueError("raw request target must be a local path and query")
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line or line[0].isspace() or ":" not in line:
+            raise ValueError("raw request has an invalid or folded header")
+        name, value = line.split(":", 1)
+        key = name.lower()
+        if (
+            not re.fullmatch(r"[A-Za-z0-9-]+", name)
+            or key in headers
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise ValueError("raw request has duplicate or invalid headers")
+        headers[key] = value.strip()
+    if headers.get("host", "").lower() != base.netloc.lower():
+        raise ValueError("raw Host and --origin must match exactly")
+    if any(name in headers for name in ("authorization", "proxy-authorization", "x-api-key")):
+        raise ValueError("raw request contains unsupported authentication headers")
+    url = urlunsplit((base.scheme, base.netloc, parts.path or "/", parts.query, ""))
+    return url, headers.get("cookie", "")
+
+
+def _prompt_cookie_value(raw: str) -> str:
+    """Accept a Cookie value or one copied Cookie header without logging it."""
+    value = raw.strip()
+    if "\r" in value or "\n" in value:
+        raise ValueError("paste one Cookie line, not a full HTTP request")
+    if re.match(r"(?i)^cookie\s*:", value):
+        value = value.split(":", 1)[1].strip()
+    if not value:
+        raise ValueError("an authenticated Cookie value is required")
+    return value
+
+
 def _bounded_browser(request: BrowserObservationRequest) -> BrowserObservationResult:
-    return playwright_browser_observer(replace(request, max_requests=12))
+    return playwright_browser_observer(
+        replace(request, max_requests=REFLECTED_BROWSER_MAX_REQUESTS)
+    )
 
 
 def _browser_asset_paths(values: Sequence[str], target_path: str) -> tuple[str, ...]:
-    """Accept only a few exact, same-origin browser asset paths."""
-    if len(values) > 12:
-        raise ValueError("at most 12 browser asset paths are allowed")
+    """Accept a bounded list of exact, same-origin static browser asset paths."""
+    if len(values) > 64:
+        raise ValueError("at most 64 browser asset paths are allowed")
     paths: list[str] = []
     for path in values:
         if (
@@ -134,9 +243,157 @@ def _browser_asset_paths(values: Sequence[str], target_path: str) -> tuple[str, 
             or urlsplit(path).path != path
         ):
             raise ValueError("browser asset paths must be exact same-origin absolute paths")
+        if path != target_path and Path(path).suffix.lower() not in STATIC_ASSET_SUFFIXES:
+            raise ValueError("browser asset path needs a static file extension")
         if path != target_path and path not in paths:
             paths.append(path)
     return tuple(paths)
+
+
+def _browser_repeat_safe_read_paths(
+    values: Sequence[str], target_path: str
+) -> tuple[str, ...]:
+    """Accept only operator-declared exact, queryless browser GET subrequest paths."""
+    if len(values) > 8:
+        raise ValueError("at most 8 repeat-safe browser read paths are allowed")
+    paths: list[str] = []
+    for path in values:
+        if (
+            not isinstance(path, str)
+            or len(path) > 256
+            or re.fullmatch(r"/[A-Za-z0-9/_~.\-]*", path) is None
+            or path.startswith("//")
+            or any(segment in {".", ".."} for segment in path.split("/"))
+            or path == target_path
+            or Path(path).suffix.lower() in STATIC_ASSET_SUFFIXES
+        ):
+            raise ValueError("browser read paths must be exact queryless dynamic paths")
+        if path not in paths:
+            paths.append(path)
+    return tuple(paths)
+
+
+def _browser_versioned_font_paths(
+    values: Sequence[str], asset_paths: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Accept only exact numeric-version font URLs already in the asset allowlist."""
+    if len(values) > 8:
+        raise ValueError("at most 8 versioned browser font paths are allowed")
+    paths: list[str] = []
+    for value in values:
+        if not isinstance(value, str) or len(value) > 256:
+            raise ValueError("versioned browser font URL must be an exact path and query")
+        parts = urlsplit(value)
+        if (
+            parts.scheme
+            or parts.netloc
+            or parts.fragment
+            or parts.path not in asset_paths
+            or Path(parts.path).suffix.lower() not in {".woff", ".woff2", ".ttf"}
+            or re.fullmatch(r"v=[0-9]+(?:\.[0-9]+){0,3}", parts.query) is None
+            or value != f"{parts.path}?{parts.query}"
+        ):
+            raise ValueError(
+                "versioned browser font URL must match an allowed font path and numeric v query"
+            )
+        if value not in paths:
+            paths.append(value)
+    return tuple(paths)
+
+
+_MAX_REVIEW_ATTEMPTS = 3
+_MAX_RECOVERY_ASSETS_PER_ATTEMPT = 8
+_AUTO_RECOVERY_RESOURCE_TYPES = frozenset({"font", "image", "stylesheet"})
+_AUTO_RECOVERY_SUFFIXES = frozenset(
+    {
+        ".css", ".gif", ".ico", ".jpeg", ".jpg", ".otf",
+        ".png", ".svg", ".ttf", ".webp", ".woff", ".woff2",
+    }
+)
+
+
+def _recoverable_browser_assets(
+    browser_error: dict[str, Any] | None,
+    allowed_paths: tuple[str, ...],
+    target_path: str,
+) -> tuple[str, ...]:
+    """Return only exact static paths from an unambiguous same-origin browser block.
+
+    Browser diagnostics aggregate request types and report at most 12 distinct paths.
+    Unclear or truncated diagnostics must leave the XSS result at REVIEW.
+    """
+    if not browser_error or browser_error.get("reason_code") != "XSS_BROWSER_BLOCKED_REQUESTS":
+        return ()
+    blocked = browser_error.get("blocked_requests")
+    reasons = browser_error.get("blocked_reason_counts")
+    kinds = browser_error.get("blocked_resource_types")
+    paths = browser_error.get("blocked_request_paths")
+    if (
+        type(blocked) is not int
+        or blocked <= 0
+        or not isinstance(reasons, dict)
+        or reasons != {"path_not_allowed": blocked}
+        or not isinstance(kinds, dict)
+        or not kinds
+        or not set(kinds).issubset(_AUTO_RECOVERY_RESOURCE_TYPES)
+        or any(type(count) is not int or count <= 0 for count in kinds.values())
+        or sum(kinds.values()) != blocked
+        or not isinstance(paths, list)
+        or not 0 < len(paths) < 12
+        or any(not isinstance(path, str) for path in paths)
+        or len(set(paths)) != len(paths)
+        or any(Path(path).suffix.lower() not in _AUTO_RECOVERY_SUFFIXES for path in paths)
+        or browser_error.get("blocked_other_origins")
+    ):
+        return ()
+    try:
+        all_paths = _browser_asset_paths([*allowed_paths, *paths], target_path)
+    except ValueError:
+        return ()
+    new_paths = tuple(path for path in all_paths if path not in allowed_paths)
+    if not new_paths or len(new_paths) > _MAX_RECOVERY_ASSETS_PER_ATTEMPT:
+        return ()
+    return new_paths
+
+
+def _browser_asset_manifest(path: Path) -> list[str]:
+    """Read an operator-reviewed path list from work/ without following it outside work/."""
+    try:
+        resolved = path.resolve(strict=True)
+        if (
+            not resolved.is_relative_to(Path("work").resolve())
+            or not resolved.is_file()
+            or resolved.stat().st_size > 16_384
+        ):
+            raise ValueError("browser asset manifest must be a small file under work/")
+        lines = resolved.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("browser asset manifest is unavailable or invalid") from exc
+    if not lines or any(not line or line.strip() != line for line in lines):
+        raise ValueError("browser asset manifest must contain one exact path per line")
+    return lines
+
+
+def _browser_external_static_origins(
+    values: Sequence[str], target_url: str
+) -> tuple[str, ...]:
+    """Bound explicit third-party CSS/font origins before constructing network tools."""
+    if len(values) > 4:
+        raise ValueError("at most 4 external static origins are allowed")
+    target = urlsplit(target_url)
+    origins: list[str] = []
+    for value in values:
+        origin = normalize_external_static_origin(value)
+        candidate = urlsplit(origin)
+        if (
+            target.scheme == candidate.scheme
+            and target.hostname == candidate.hostname
+            and (target.port or 443) == (candidate.port or 443)
+        ):
+            raise ValueError("use browser asset paths for the target origin")
+        if origin not in origins:
+            origins.append(origin)
+    return tuple(origins)
 
 
 def _browser_policy(
@@ -187,22 +444,64 @@ class XssFlow:
     """Execute one program-owned plan from a verified benign marker response."""
 
     def __init__(
-        self, url: str, parameter: str, mode: str, input_location: str | None = None
+        self,
+        url: str,
+        parameter: str,
+        mode: str,
+        input_location: str | None = None,
+        auth_context_id: str = "",
+        impact_max_cases: int = 0,
+        marker_prefix: str = "",
+        max_probes: int = 1,
+        canary_cookie_transfer: bool = False,
     ) -> None:
+        if type(max_probes) is not int or not 1 <= max_probes <= 3:
+            raise ValueError("max_probes must be between 1 and 3")
         self.url = url
         self.parameter = parameter
         self.mode = mode
         self.input_location = input_location or ("fragment_query" if mode == "dom" else "query")
+        self.auth_context_id = auth_context_id
+        self.impact_max_cases = impact_max_cases
+        self.marker_prefix = marker_prefix
+        self.max_probes = max_probes
+        self.canary_cookie_transfer = canary_cookie_transfer
         self.probe_id: str | None = None
         self.marker = "xssMarker" + uuid4().hex[:12]
-        self.baseline_url = _replace_query(
-            url, parameter, "xssBaseline" + uuid4().hex[:8], mode, self.input_location
+        self.baseline_url = (
+            url
+            if marker_prefix
+            else _replace_query(
+                url, parameter, "xssBaseline" + uuid4().hex[:8], mode,
+                self.input_location,
+            )
         )
-        self.marker_url = _replace_query(url, parameter, self.marker, mode, self.input_location)
+        self.marker_url = _replace_query(
+            url, parameter, marker_prefix + self.marker, mode, self.input_location
+        )
         self.step = 0
         self.payload_attempted = False
+        self.probe_entries: list[dict[str, str]] = []
+        self.probe_history: list[dict[str, Any]] = []
+        self.probe_index = 0
+        self.probe_stage = ""
+        self.confirmed_probe_ids: tuple[str, str] | None = None
+        self.confirmed_probe_template = ""
+        self.canary_stage = ""
+        self.canary_result: dict[str, Any] = {}
         self.plan: dict[str, Any] = {}
+        self.capability_plan: dict[str, Any] = {}
+        self.capability_summary: dict[str, Any] = {}
+        self.capability_cases: list[dict[str, str]] = []
+        self.capability_index = 0
+        self.capability_stage = ""
         self.headers = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+
+    def _http_args(self, url: str) -> dict[str, Any]:
+        arguments: dict[str, Any] = {"url": url, "headers": self.headers}
+        if self.auth_context_id:
+            arguments["auth_context_id"] = self.auth_context_id
+        return arguments
 
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -212,11 +511,11 @@ class XssFlow:
         self.step += 1
         if step == 0:
             return _call(
-                "baseline", "http_request", {"url": self.baseline_url, "headers": self.headers}
+                "baseline", "http_request", self._http_args(self.baseline_url)
             )
         if step == 1:
             return _call(
-                "marker", "http_request", {"url": self.marker_url, "headers": self.headers}
+                "marker", "http_request", self._http_args(self.marker_url)
             )
         if step == 2:
             arguments = {
@@ -227,6 +526,10 @@ class XssFlow:
             }
             if self.mode == "dom":
                 arguments["input_location"] = self.input_location
+            if self.marker_prefix:
+                arguments["marker_prefix"] = self.marker_prefix
+            if self.max_probes > 1:
+                arguments["max_probes"] = self.max_probes
             return _call(
                 "plan",
                 "xss_probe_plan",
@@ -240,7 +543,8 @@ class XssFlow:
                 and self.plan.get("plan_status") == "ready"
                 and self.plan.get("source_call_id") == "marker"
                 and self.plan.get("mode") == self.mode
-                and self.plan.get("max_probe_requests") == 1
+                and type(self.plan.get("max_probe_requests")) is int
+                and 1 <= self.plan["max_probe_requests"] <= self.max_probes
                 and self.plan.get("target")
                 == _planned_target(self.url, self.parameter, self.mode, self.input_location)
                 and (
@@ -248,130 +552,308 @@ class XssFlow:
                     or self.plan.get("input", {}).get("location") == self.input_location
                 )
                 and isinstance(probes, list)
-                and len(probes) == 1
-                and isinstance(probes[0], dict)
+                and len(probes) == self.plan["max_probe_requests"]
+                and all(isinstance(probe, dict) for probe in probes)
             )
             if not plan_ready:
                 # A marker alone can document missing browser/payload evidence; no execution claim.
                 return _call("verify", f"xss_verify_{self.mode}", self._verify_args("marker"))
-            probe = probes[0]
-            probe_id = probe.get("probe_id")
-            request_args = probe.get("request_arguments")
-            if (
-                probe.get("request_tool") != "http_request"
-                or not isinstance(probe_id, str)
-                or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id)
-                or not isinstance(request_args, dict)
-                or not isinstance(request_args.get("url"), str)
-                or not _planned_request_matches(
-                    self.url,
-                    request_args["url"],
-                    self.parameter,
-                    probe_id,
-                    self.mode,
-                    self.input_location,
-                )
-            ):
+            parsed: list[dict[str, str]] = []
+            seen_probe_ids: set[str] = set()
+            for index, probe in enumerate(probes, 1):
+                probe_id = probe.get("probe_id")
+                request_args = probe.get("request_arguments")
+                if (
+                    probe.get("request_tool") != "http_request"
+                    or not isinstance(probe_id, str)
+                    or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id)
+                    or probe_id in seen_probe_ids
+                    or not isinstance(request_args, dict)
+                    or not isinstance(request_args.get("url"), str)
+                    or not _planned_request_matches(
+                        self.url, request_args["url"], self.parameter,
+                        probe_id, self.mode, self.input_location,
+                    )
+                ):
+                    break
+                seen_probe_ids.add(probe_id)
+                suffix = "" if index == 1 else f"_{index}"
+                parsed.append({
+                    "probe_id": probe_id,
+                    "template_id": str(probe.get("template_id", "")),
+                    "url": request_args["url"],
+                    "http_id": "probe" + suffix,
+                    "browser_id": "browser" + suffix,
+                    "verify_id": "verify" + suffix,
+                })
+            if len(parsed) != len(probes):
                 return _call("verify", f"xss_verify_{self.mode}", self._verify_args("marker"))
-            self.probe_id = probe_id
+            self.probe_entries = parsed
+            self.probe_id = parsed[0]["probe_id"]
             self.payload_attempted = True
+            self.probe_stage = "await_http"
             return _call(
-                "probe",
+                parsed[0]["http_id"],
                 "http_request",
-                {"url": request_args["url"], "headers": self.headers},
+                self._http_args(parsed[0]["url"]),
             )
-        if step == 4 and self.payload_attempted:
-            arguments = {
-                "baseline_call_id": "baseline",
-                "probe_call_id": "probe",
-                "mode": self.mode,
-                "probe_id": self.probe_id,
-                "parameter": self.parameter,
-            }
-            if self.mode == "dom":
-                arguments["input_location"] = self.input_location
-            return _call(
-                "browser",
-                "xss_browser_probe",
-                arguments,
+        if self.probe_stage and self.probe_stage != "done":
+            return self._next_probe_call(messages)
+        if self.canary_stage == "await_result":
+            _, self.canary_result = _tool_result(messages, "canary_transfer")
+            self.canary_stage = "done"
+            return ModelResponse(
+                Message("assistant", "Synthetic cookie transfer check finished."),
+                FinishReason.STOP,
             )
-        if step == 5 and self.payload_attempted:
-            ok, _ = _tool_result(messages, "browser")
-            args = self._verify_args("probe")
-            if ok:
-                args["observation_call_id"] = "browser"
-            return _call("verify", f"xss_verify_{self.mode}", args)
+        if step >= 7 and self.capability_stage and self.capability_stage != "done":
+            return self._next_capability_call(messages)
         return ModelResponse(
             Message("assistant", "Bounded XSS check finished."), FinishReason.STOP
         )
 
-    def _verify_args(self, probe_call_id: str) -> dict[str, Any]:
+    def _next_probe_call(self, messages: Sequence[Message]) -> ModelResponse:
+        current = self.probe_entries[self.probe_index]
+        if self.probe_stage == "await_http":
+            if not _tool_succeeded(messages, current["http_id"]):
+                self.probe_stage = "done"
+                return ModelResponse(
+                    Message("assistant", "XSS probe HTTP request failed."), FinishReason.STOP
+                )
+            self.probe_stage = "await_browser"
+            args = {
+                "baseline_call_id": "baseline",
+                "probe_call_id": current["http_id"],
+                "mode": self.mode,
+                "probe_id": current["probe_id"],
+                "parameter": self.parameter,
+            }
+            if self.mode == "dom":
+                args["input_location"] = self.input_location
+            return _call(current["browser_id"], "xss_browser_probe", args)
+        if self.probe_stage == "await_browser":
+            ok, _ = _tool_result(messages, current["browser_id"])
+            args = self._verify_args(current["http_id"], current["probe_id"])
+            if ok:
+                args["observation_call_id"] = current["browser_id"]
+            self.probe_stage = "await_verify"
+            return _call(current["verify_id"], f"xss_verify_{self.mode}", args)
+        if self.probe_stage == "await_verify":
+            ok, finding = _tool_result(messages, current["verify_id"])
+            browser_ok = _tool_succeeded(messages, current["browser_id"])
+            verdict = finding.get("verdict") if ok else "REVIEW"
+            self.probe_history.append({
+                "template_id": current["template_id"],
+                "probe_id": current["probe_id"],
+                "http_call_id": current["http_id"],
+                "browser_call_id": current["browser_id"],
+                "verify_call_id": current["verify_id"],
+                "verdict": verdict if verdict in {"PASS", "FAIL", "REVIEW"} else "REVIEW",
+                "reason_code": finding.get("reason_code") if ok else "XSS_VERIFIER_INCOMPLETE",
+            })
+            if verdict == "FAIL" and finding.get("reason_code") == "XSS_BROWSER_EXECUTION":
+                self.confirmed_probe_ids = current["http_id"], current["browser_id"]
+                self.confirmed_probe_template = current["template_id"]
+                self.probe_id = current["probe_id"]
+                self.probe_stage = "done"
+                if self.impact_max_cases:
+                    self.capability_stage = "await_plan"
+                    args = {
+                        "baseline_call_id": "baseline",
+                        "probe_call_id": current["http_id"],
+                        "observation_call_id": current["browser_id"],
+                        "mode": self.mode,
+                        "parameter": self.parameter,
+                        "template_id": current["template_id"],
+                        "probe_id": current["probe_id"],
+                        "max_cases": self.impact_max_cases,
+                    }
+                    if self.mode == "dom":
+                        args["input_location"] = self.input_location
+                    return _call("cap_plan", "xss_capability_plan", args)
+                return self._finish_or_canary("Confirmed XSS execution.")
+            if not browser_ok or self.probe_index + 1 >= len(self.probe_entries):
+                self.probe_stage = "done"
+                return ModelResponse(
+                    Message("assistant", "Bounded XSS probes finished."), FinishReason.STOP
+                )
+            self.probe_index += 1
+            next_probe = self.probe_entries[self.probe_index]
+            self.probe_id = next_probe["probe_id"]
+            self.probe_stage = "await_http"
+            return _call(next_probe["http_id"], "http_request", self._http_args(next_probe["url"]))
+        raise RuntimeError("invalid XSS probe stage")
+
+    def _finish_or_canary(self, text: str) -> ModelResponse:
+        if self.canary_cookie_transfer and self.confirmed_probe_ids:
+            probe_call_id, browser_call_id = self.confirmed_probe_ids
+            self.canary_stage = "await_result"
+            arguments = {
+                "baseline_call_id": "baseline",
+                "probe_call_id": probe_call_id,
+                "observation_call_id": browser_call_id,
+                "mode": self.mode,
+                "parameter": self.parameter,
+                "template_id": self.confirmed_probe_template,
+                "probe_id": self.probe_id,
+            }
+            if self.mode == "dom":
+                arguments["input_location"] = self.input_location
+            return _call(
+                "canary_transfer",
+                "xss_canary_transfer",
+                arguments,
+            )
+        return ModelResponse(Message("assistant", text), FinishReason.STOP)
+
+    def _verify_args(self, probe_call_id: str, probe_id: str | None = None) -> dict[str, Any]:
         arguments = {
             "baseline_call_id": "baseline",
             "probe_call_id": probe_call_id,
-            "probe_id": self.marker if probe_call_id == "marker" else self.probe_id,
+            "probe_id": self.marker if probe_call_id == "marker" else probe_id or self.probe_id,
             "parameter": self.parameter,
         }
         if self.mode == "dom":
             arguments["input_location"] = self.input_location
         return arguments
 
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--url", required=True, help="GET URL with one selected query or fragment-query parameter"
-    )
-    parser.add_argument("--parameter", help="Single selected parameter to replace")
-    parser.add_argument("--mode", choices=("reflected", "dom", "stored"), default="reflected")
-    parser.add_argument(
-        "--dom-input",
-        choices=("fragment-query", "query"),
-        default="fragment-query",
-        help="Where the DOM XSS input is read from (default: fragment-query)",
-    )
-    parser.add_argument(
-        "--repeat-safe",
-        action="store_true",
-        help="Acknowledge that repeated GETs and browser reloads do not change target state",
-    )
-    parser.add_argument(
-        "--browser-asset-path",
-        action="append",
-        default=[],
-        metavar="/PATH",
-        help="Exact same-origin static asset path to permit in browser observations (max 12)",
-    )
-    parser.add_argument("--out-dir", type=Path, default=Path("work/xss-url-checks"))
-    args = parser.parse_args(argv)
-
-    if args.mode == "stored":
-        required = "Stored needs a write template, later read/display path, approval, and cleanup."
-        print(
-            json.dumps(
-                {"status": "unsupported_by_this_runner", "mode": args.mode, "required": required}
-            )
+    def _finish_capabilities(self) -> ModelResponse:
+        self.capability_stage = "await_summary"
+        return _call(
+            "cap_summary", "xss_capability_summary", {"plan_call_id": "cap_plan"}
         )
-        return 2
-    if not args.parameter:
-        parser.error("--parameter is required")
-    if args.mode != "dom" and args.dom_input != "fragment-query":
-        parser.error("--dom-input query requires --mode dom")
-    input_location = args.dom_input.replace("-", "_") if args.mode == "dom" else "query"
-    try:
-        clean_target, allowed_host = _target(args.url, args.parameter, args.mode, input_location)
-        target_path = urlsplit(clean_target).path
-        browser_asset_paths = _browser_asset_paths(args.browser_asset_path, target_path)
-    except ValueError as exc:
-        parser.error(str(exc))
-    if not args.repeat_safe:
-        parser.error("--repeat-safe is required: browser observation revisits and reloads the URL")
 
-    run_tag = "xssRun" + uuid4().hex[:12]
-    flow = XssFlow(args.url, args.parameter, args.mode, input_location)
-    run_dir = args.out_dir / run_tag
+    def _next_capability_call(self, messages: Sequence[Message]) -> ModelResponse:
+        if self.capability_stage == "await_plan":
+            ok, self.capability_plan = _tool_result(messages, "cap_plan")
+            cases = self.capability_plan.get("cases")
+            if (
+                not ok
+                or self.capability_plan.get("plan_status") != "ready"
+                or not isinstance(cases, list)
+                or not 1 <= len(cases) <= self.impact_max_cases
+            ):
+                self.capability_stage = "done"
+                return self._finish_or_canary("XSS impact plan was not ready.")
+            parsed: list[dict[str, str]] = []
+            used_ids = {
+                "baseline", "marker", "plan", "probe", "browser", "verify",
+                "cap_plan", "cap_summary",
+            }
+            for case in cases:
+                if not isinstance(case, dict):
+                    break
+                http_id = case.get("http_call_id")
+                browser_id = case.get("browser_call_id")
+                probe_id = case.get("probe_id")
+                request = case.get("http_request")
+                browser = case.get("xss_browser_probe")
+                url = request.get("url") if isinstance(request, dict) else None
+                if (
+                    not isinstance(http_id, str)
+                    or not re.fullmatch(r"cap_http_[a-f0-9]{12}", http_id)
+                    or not isinstance(browser_id, str)
+                    or not re.fullmatch(r"cap_browser_[a-f0-9]{12}", browser_id)
+                    or not isinstance(probe_id, str)
+                    or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id)
+                    or not isinstance(url, str)
+                    or not isinstance(browser, dict)
+                    or browser.get("baseline_call_id") != "baseline"
+                    or browser.get("probe_call_id") != http_id
+                    or browser.get("probe_id") != probe_id
+                    or browser.get("mode") != self.mode
+                    or browser.get("parameter") != self.parameter
+                    or browser.get("input_location") != self.input_location
+                    or not _planned_request_matches(
+                        self.url, url, self.parameter, probe_id, self.mode, self.input_location
+                    )
+                    or http_id in used_ids
+                    or browser_id in used_ids
+                    or http_id == browser_id
+                ):
+                    break
+                used_ids.update((http_id, browser_id))
+                parsed.append(
+                    {"http_id": http_id, "browser_id": browser_id, "probe_id": probe_id, "url": url}
+                )
+            if len(parsed) != len(cases):
+                self.capability_stage = "done"
+                return self._finish_or_canary("XSS impact plan did not pass scope checks.")
+            self.capability_cases = parsed
+            self.capability_stage = "await_http"
+            first = parsed[0]
+            return _call(first["http_id"], "http_request", self._http_args(first["url"]))
+        if self.capability_stage == "await_http":
+            current = self.capability_cases[self.capability_index]
+            if not _tool_succeeded(messages, current["http_id"]):
+                return self._finish_capabilities()
+            self.capability_stage = "await_browser"
+            args = {
+                "baseline_call_id": "baseline",
+                "probe_call_id": current["http_id"],
+                "mode": self.mode,
+                "input_location": self.input_location,
+                "probe_id": current["probe_id"],
+                "parameter": self.parameter,
+            }
+            return _call(current["browser_id"], "xss_browser_probe", args)
+        if self.capability_stage == "await_browser":
+            current = self.capability_cases[self.capability_index]
+            ok, _ = _tool_result(messages, current["browser_id"])
+            if not ok:
+                return self._finish_capabilities()
+            self.capability_index += 1
+            if self.capability_index >= len(self.capability_cases):
+                return self._finish_capabilities()
+            self.capability_stage = "await_http"
+            next_case = self.capability_cases[self.capability_index]
+            return _call(next_case["http_id"], "http_request", self._http_args(next_case["url"]))
+        if self.capability_stage == "await_summary":
+            _, self.capability_summary = _tool_result(messages, "cap_summary")
+            self.capability_stage = "done"
+        return self._finish_or_canary("Bounded XSS impact characterization finished.")
+
+
+def _run_attempt(
+    args: argparse.Namespace,
+    *,
+    run_dir: Path,
+    clean_target: str,
+    allowed_host: str,
+    target_path: str,
+    input_location: str,
+    browser_asset_paths: tuple[str, ...],
+    browser_read_paths: tuple[str, ...],
+    browser_query_paths: tuple[str, ...],
+    versioned_font_paths: tuple[str, ...],
+    external_static_origins: tuple[str, ...],
+    marker_prefix: str,
+    auth_store: AuthContextStore | None,
+    auth_context_id: str,
+) -> dict[str, Any]:
+    """Run one evidence-linked XSS check with fresh per-attempt IDs and policy."""
+    canary_enabled = getattr(args, "canary_cookie_transfer", False)
+    flow = XssFlow(
+        args.url,
+        args.parameter,
+        args.mode,
+        input_location,
+        auth_context_id=auth_context_id,
+        impact_max_cases=args.impact_max_cases if args.characterize_impact else 0,
+        marker_prefix=marker_prefix,
+        max_probes=args.max_probes,
+        canary_cookie_transfer=canary_enabled,
+    )
+    max_probe_calls = 3 + 3 * args.max_probes
+    max_capability_calls = 2 + 2 * args.impact_max_cases if args.characterize_impact else 0
+    max_tool_calls = max_probe_calls + max_capability_calls + int(canary_enabled)
     config = HarnessConfig(
-        loop=LoopLimits(max_steps=7, max_tool_calls=6, repeat_call_limit=2, stop_after_findings=1),
+        loop=LoopLimits(
+            max_steps=max_tool_calls + 1,
+            max_tool_calls=max_tool_calls,
+            repeat_call_limit=2,
+            stop_after_findings=0,
+        ),
         tools=ToolLimits(timeout_s=45, max_response_bytes=262_144),
         policy=PolicyConfig(
             allowed_hosts=(allowed_host,),
@@ -381,16 +863,41 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=run_dir,
     )
     browser_policy = _browser_policy(config.policy, target_path, browser_asset_paths)
+
+    def browser_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
+        return _bounded_browser(
+            replace(
+                request,
+                external_static_origins=external_static_origins,
+                repeat_safe_read_paths=browser_read_paths,
+                repeat_safe_query_paths=browser_query_paths,
+                exact_display_or_queryless_get=True,
+                versioned_font_paths=versioned_font_paths,
+            )
+        )
+
     store = TransactionStore()
     observations = XssObservationStore()
     tools = default_tools(
         store,
         config.tools,
+        auth_store=auth_store,
         xss_observations=observations,
         xss_live_browser=True,
         xss_browser_policy=browser_policy,
-        xss_browser_observer=_bounded_browser,
+        xss_browser_observer=browser_observer,
     )
+    if canary_enabled:
+        tools.append(
+            xss_canary_transfer_tool(
+                store,
+                observations,
+                policy=browser_policy,
+                auth_store=auth_store,
+                external_static_origins=external_static_origins,
+                versioned_font_paths=versioned_font_paths,
+            )
+        )
     output = Harness(
         config, model=flow, tools=tools, store=store, xss_observations=observations
     ).run(
@@ -405,15 +912,65 @@ def main(argv: list[str] | None = None) -> int:
         for event in events
         if event["event"] == "tool_result"
     }
-    finding = output.result.findings[0] if output.result.findings else None
+    browser_error = None
+    for browser_id in ("browser", "browser_2", "browser_3"):
+        browser_result = results.get(browser_id, {})
+        if browser_result.get("status") != "error":
+            continue
+        try:
+            detail = json.loads(browser_result.get("content", ""))
+        except (TypeError, json.JSONDecodeError):
+            detail = None
+        if isinstance(detail, dict) and detail.get("reason_code") in {
+            "XSS_BROWSER_BLOCKED_REQUESTS",
+            "XSS_BROWSER_TIMEOUT",
+            "XSS_BROWSER_RUNTIME_ERROR",
+        }:
+            browser_error = {
+                key: detail[key]
+                for key in (
+                    "reason_code",
+                    "blocked_requests",
+                    "blocked_request_paths",
+                    "blocked_reason_counts",
+                    "blocked_resource_types",
+                    "blocked_other_origins",
+                    "requests_seen",
+                    "exception_type",
+                )
+                if key in detail
+            }
+            break
+    findings = output.result.findings
+    finding = max(
+        findings,
+        key=lambda item: {"PASS": 1, "REVIEW": 2, "FAIL": 3}[item.verdict.value],
+        default=None,
+    )
     summary = {
         "target": clean_target,
         "mode": args.mode,
         "input_location": input_location,
         "browser_asset_paths": list(browser_asset_paths),
+        "browser_repeat_safe_read_paths": list(browser_read_paths),
+        "browser_repeat_safe_query_paths": list(browser_query_paths),
+        "browser_versioned_font_paths": list(versioned_font_paths),
+        "browser_external_static_origins": list(external_static_origins),
         "parameter": args.parameter,
+        "preserved_original_value": bool(marker_prefix),
+        "input_source": (
+            "raw_request_clipboard"
+            if args.raw_request_clipboard
+            else "raw_request_stdin" if args.raw_request_stdin else "url"
+        ),
+        "auth_mode": (
+            "proxy_captured_phpsessid"
+            if getattr(args, "capture_phpsessid_proxy", False)
+            else "operator_session_cookie" if auth_store is not None else "anonymous"
+        ),
         "probe_id": flow.probe_id if flow.payload_attempted else None,
         "payload_attempted": flow.payload_attempted,
+        "probe_attempts": flow.probe_history,
         "probe_plan": {
             "plan_status": flow.plan.get("plan_status"),
             "reason_code": flow.plan.get("reason_code"),
@@ -423,9 +980,13 @@ def main(argv: list[str] | None = None) -> int:
                 for item in flow.plan.get("probes", [])
                 if isinstance(item, dict)
             ],
+            "attempted_template_ids": [
+                item["template_id"] for item in flow.probe_history
+            ],
             "missing_evidence": flow.plan.get("missing_evidence", []),
         },
         "tool_statuses": {key: value.get("status") for key, value in results.items()},
+        "browser_error": browser_error,
         "verdict": finding.verdict.value if finding else "REVIEW",
         "reason_code": finding.reason_code if finding else "NO_VERIFIER_FINDING",
         "missing_evidence": list(finding.missing_evidence) if finding else ["verifier finding"],
@@ -439,19 +1000,411 @@ def main(argv: list[str] | None = None) -> int:
             "report_markdown": str(output.reports.get("markdown")),
         },
     }
-    run_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = run_dir / "summary.json"
-    summary_path.write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    print(
-        json.dumps(
-            {**summary, "artifacts": {**summary["artifacts"], "summary": str(summary_path)}},
-            ensure_ascii=False,
-            indent=2,
+    if args.characterize_impact:
+        xss_confirmed = finding is not None and finding.verdict.value == "FAIL"
+        if not xss_confirmed:
+            impact_reason = "XSS_NOT_CONFIRMED"
+        elif flow.capability_plan.get("plan_status") == "REVIEW":
+            impact_reason = flow.capability_plan.get("reason_code", "XSS_CAPABILITY_NOT_COMPLETED")
+        else:
+            impact_reason = "XSS_CAPABILITY_NOT_COMPLETED"
+        summary["impact_characterization"] = (
+            flow.capability_summary
+            if flow.capability_summary.get("assessment") == "bounded_browser_capabilities"
+            else {
+                "status": "INCONCLUSIVE" if xss_confirmed else "NOT_RUN",
+                "reason_code": impact_reason,
+                "cases": [],
+            }
         )
+    if canary_enabled:
+        xss_confirmed = finding is not None and finding.verdict.value == "FAIL"
+        result = flow.canary_result
+        if result.get("assessment") == "synthetic_cookie_transfer" and result.get(
+            "status"
+        ) in {"OBSERVED", "NOT_OBSERVED", "INCONCLUSIVE", "REVIEW"}:
+            summary["canary_cookie_transfer"] = {
+                key: result[key]
+                for key in (
+                    "assessment", "status", "reason_code", "observation_complete",
+                    "baseline_attempted", "probe_attempted", "reload_attempted",
+                    "collector_network_sent", "evidence_call_ids", "limitations",
+                )
+                if key in result
+            }
+        else:
+            summary["canary_cookie_transfer"] = {
+                "assessment": "synthetic_cookie_transfer",
+                "status": "INCONCLUSIVE" if xss_confirmed else "NOT_RUN",
+                "reason_code": (
+                    "XSS_CANARY_NOT_COMPLETED" if xss_confirmed else "XSS_NOT_CONFIRMED"
+                ),
+                "collector_network_sent": False,
+                "evidence_call_ids": [],
+            }
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--url", help="GET URL with one selected query or fragment-query parameter"
     )
-    return 0 if output.result.stop_reason.value == "completed" else 1
+    source.add_argument(
+        "--raw-request-stdin",
+        action="store_true",
+        help="Read one captured HTTP/1.x GET request from stdin without storing the raw request",
+    )
+    source.add_argument(
+        "--raw-request-clipboard",
+        action="store_true",
+        help="Wait for a fresh Burp Request Raw copy, then read the macOS clipboard",
+    )
+    parser.add_argument("--origin", help="HTTP(S) origin for a raw request, including its port")
+    parser.add_argument("--parameter", help="Single selected parameter to replace")
+    parser.add_argument("--mode", choices=("reflected", "dom", "stored"), default="reflected")
+    parser.add_argument(
+        "--dom-input",
+        choices=("fragment-query", "query"),
+        default="fragment-query",
+        help="Where the DOM XSS input is read from (default: fragment-query)",
+    )
+    parser.add_argument(
+        "--repeat-safe",
+        action="store_true",
+        help="Acknowledge that repeated GETs and browser reloads do not change target state",
+    )
+    auth_input = parser.add_mutually_exclusive_group()
+    auth_input.add_argument(
+        "--auth-cookie-prompt",
+        action="store_true",
+        help=(
+            "Prompt privately for an existing authenticated Cookie header; "
+            "never pass it as a CLI argument"
+        ),
+    )
+    auth_input.add_argument(
+        "--capture-phpsessid-proxy",
+        action="store_true",
+        help="Capture one PHPSESSID from an existing browser session via the scoped proxy",
+    )
+    parser.add_argument(
+        "--capture-auth-marker",
+        metavar="TEXT",
+        help="Nonsecret text unique to the authenticated HTML page; required with proxy capture",
+    )
+    parser.add_argument(
+        "--capture-timeout",
+        type=int,
+        default=180,
+        metavar="SECONDS",
+        help="Wait 1..600 seconds for the exact proxied GET (default: 180)",
+    )
+    parser.add_argument(
+        "--browser-asset-path",
+        action="append",
+        default=[],
+        metavar="/PATH",
+        help="Exact same-origin static asset path to permit in browser observations (max 64)",
+    )
+    parser.add_argument(
+        "--browser-asset-paths-file",
+        type=Path,
+        metavar="FILE",
+        help="Operator-reviewed file under work/ with one exact static path per line",
+    )
+    parser.add_argument(
+        "--browser-external-static-origin",
+        action="append",
+        default=[],
+        metavar="HTTPS_ORIGIN",
+        help="Explicit HTTPS origin for browser CSS/fonts only; no auth headers (max 4)",
+    )
+    parser.add_argument(
+        "--browser-repeat-safe-read-path",
+        action="append",
+        default=[],
+        metavar="/EXACT/PATH",
+        help=(
+            "Operator-confirmed same-origin dynamic browser subrequest path; "
+            "GET without query only (max 8)"
+        ),
+    )
+    parser.add_argument(
+        "--browser-repeat-safe-query-path",
+        action="append",
+        default=[],
+        metavar="/EXACT/PATH",
+        help="Operator-confirmed same-origin GET API path with a query of at most 512 characters (max 8)",
+    )
+    parser.add_argument(
+        "--browser-versioned-font-path",
+        action="append",
+        default=[],
+        metavar="/FONT/PATH?v=VERSION",
+        help=(
+            "Exact same-origin GET font URL with numeric v query; "
+            "path must be in asset list (max 8)"
+        ),
+    )
+    parser.add_argument(
+        "--auto-static-recovery",
+        action="store_true",
+        help=(
+            "Retry a REVIEW at most twice after allowing exact same-origin static "
+            "image, font, or stylesheet paths reported by the browser"
+        ),
+    )
+    parser.add_argument(
+        "--characterize-impact",
+        action="store_true",
+        help="After a verified XSS FAIL, run a bounded same-path syntax/capability profile",
+    )
+    parser.add_argument(
+        "--max-probes", type=int, choices=range(1, 4), default=1,
+        metavar="1..3",
+        help="Maximum vetted execution payloads to try per input (default: 1)",
+    )
+    parser.add_argument(
+        "--canary-cookie-transfer", action="store_true",
+        help="After verified XSS, test only a synthetic cookie transfer in the browser",
+    )
+    parser.add_argument(
+        "--preserve-original-value",
+        action="store_true",
+        help=(
+            "Keep a simple original query value in the baseline and prefix the marker/probe; "
+            "use for a repeat-safe detail record whose response needs a valid key"
+        ),
+    )
+    parser.add_argument(
+        "--impact-max-cases",
+        type=int,
+        choices=range(1, 6),
+        default=3,
+        metavar="1..5",
+        help="Maximum post-FAIL capability trials (default: 3; hard maximum: 5)",
+    )
+    parser.add_argument("--out-dir", type=Path, default=Path("work/xss-url-checks"))
+    args = parser.parse_args(argv)
+    if args.capture_phpsessid_proxy != bool(args.capture_auth_marker):
+        parser.error("--capture-phpsessid-proxy requires --capture-auth-marker, and vice versa")
+
+    raw_cookie = ""
+    raw_input_mode = args.raw_request_stdin or args.raw_request_clipboard
+    if raw_input_mode:
+        if not args.origin:
+            parser.error("--origin is required with a raw request")
+        if args.raw_request_clipboard:
+            if not sys.stdin.isatty():
+                parser.error("--raw-request-clipboard needs an interactive terminal")
+            print(
+                "Copy Burp Request Raw now; do not paste it here. Return and press Enter only.",
+                file=sys.stderr,
+            )
+            try:
+                input()
+            except EOFError:
+                parser.error("--raw-request-clipboard needs an interactive terminal")
+            try:
+                raw = subprocess.run(
+                    ["pbpaste"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                ).stdout
+            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                parser.error("could not read the macOS clipboard with pbpaste")
+        else:
+            raw = sys.stdin.read(32_769)
+        try:
+            args.url, raw_cookie = _raw_get_url_and_cookie(raw, args.origin)
+        except ValueError as exc:
+            parser.error(str(exc))
+        finally:
+            del raw
+    elif args.origin:
+        parser.error("--origin is used only with a raw request")
+
+    if args.mode == "stored":
+        required = "Stored needs a write template, later read/display path, approval, and cleanup."
+        print(
+            json.dumps(
+                {"status": "unsupported_by_this_runner", "mode": args.mode, "required": required}
+            )
+        )
+        return 2
+    if not args.parameter:
+        parser.error("--parameter is required")
+    if args.mode != "dom" and args.dom_input != "fragment-query":
+        parser.error("--dom-input query requires --mode dom")
+    if args.preserve_original_value and args.mode != "reflected":
+        parser.error("--preserve-original-value requires --mode reflected")
+    input_location = args.dom_input.replace("-", "_") if args.mode == "dom" else "query"
+    try:
+        clean_target, allowed_host = _target(args.url, args.parameter, args.mode, input_location)
+        marker_prefix = (
+            _preserved_query_value(args.url, args.parameter)
+            if args.preserve_original_value
+            else ""
+        )
+        target_path = urlsplit(clean_target).path
+        manifest_paths = (
+            _browser_asset_manifest(args.browser_asset_paths_file)
+            if args.browser_asset_paths_file
+            else []
+        )
+        browser_asset_paths = _browser_asset_paths(
+            [*args.browser_asset_path, *manifest_paths], target_path
+        )
+        browser_read_paths = _browser_repeat_safe_read_paths(
+            args.browser_repeat_safe_read_path, target_path
+        )
+        browser_query_paths = _browser_repeat_safe_read_paths(
+            args.browser_repeat_safe_query_path, target_path
+        )
+        versioned_font_paths = _browser_versioned_font_paths(
+            args.browser_versioned_font_path, browser_asset_paths
+        )
+        external_static_origins = _browser_external_static_origins(
+            args.browser_external_static_origin, clean_target
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not args.repeat_safe:
+        parser.error("--repeat-safe is required: browser observation revisits and reloads the URL")
+
+    auth_store: AuthContextStore | None = None
+    auth_context_id = ""
+    if raw_cookie and (args.auth_cookie_prompt or args.capture_phpsessid_proxy):
+        parser.error("raw request already contains Cookie; omit the other authentication option")
+    if raw_cookie or args.auth_cookie_prompt:
+        try:
+            cookie = (
+                raw_cookie
+                if raw_cookie
+                else _prompt_cookie_value(
+                    getpass.getpass("Cookie value or Cookie: header (hidden): ")
+                )
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not cookie:
+            parser.error("an authenticated Cookie header is required")
+        auth_store = AuthContextStore()
+        auth_context_id = "operator-session"
+        parts = urlsplit(clean_target)
+        try:
+            auth_store.register(
+                auth_context_id,
+                origin=f"{parts.scheme}://{parts.netloc}",
+                headers={"Cookie": cookie},
+            )
+        except ValueError as exc:
+            parser.error(f"invalid authenticated Cookie header: {exc}")
+        finally:
+            del cookie
+    elif args.capture_phpsessid_proxy:
+        auth_store = AuthContextStore()
+        auth_context_id = "operator-session"
+        try:
+            capture_phpsessid_via_proxy(
+                args.url,
+                auth_store,
+                auth_context_id,
+                expected_marker=args.capture_auth_marker,
+                timeout_s=args.capture_timeout,
+                on_ready=lambda proxy_url, ca_file: print(
+                    "Use a logged-in test browser profile through " + proxy_url
+                    + "; trust the temporary CA " + ca_file
+                    + " in that profile. Visit the exact supplied GET URL.",
+                    file=sys.stderr,
+                ),
+            )
+        except ProxyCookieCaptureError as exc:
+            parser.error(str(exc))
+        finally:
+            print(
+                "Capture proxy stopped; remove its browser proxy and CA trust settings.",
+                file=sys.stderr,
+            )
+
+    history: list[dict[str, Any]] = []
+    active_assets = browser_asset_paths
+    for attempt in range(1, _MAX_REVIEW_ATTEMPTS + 1):
+        run_dir = args.out_dir / ("xssRun" + uuid4().hex[:12])
+        summary = _run_attempt(
+            args,
+            run_dir=run_dir,
+            clean_target=clean_target,
+            allowed_host=allowed_host,
+            target_path=target_path,
+            input_location=input_location,
+            browser_asset_paths=active_assets,
+            browser_read_paths=browser_read_paths,
+            browser_query_paths=browser_query_paths,
+            versioned_font_paths=versioned_font_paths,
+            external_static_origins=external_static_origins,
+            marker_prefix=marker_prefix,
+            auth_store=auth_store,
+            auth_context_id=auth_context_id,
+        )
+        completed = summary["stop_reason"] == "completed"
+        added_assets = (
+            _recoverable_browser_assets(summary["browser_error"], active_assets, target_path)
+            if (
+                args.auto_static_recovery
+                and completed
+                and summary["verdict"] == "REVIEW"
+                and attempt < _MAX_REVIEW_ATTEMPTS
+            )
+            else ()
+        )
+        if added_assets:
+            recovery_action = "retry_static_browser_assets"
+        elif summary["verdict"] in {"PASS", "FAIL"}:
+            recovery_action = "verdict_final"
+        elif not completed:
+            recovery_action = "harness_stopped"
+        elif attempt == _MAX_REVIEW_ATTEMPTS:
+            recovery_action = "review_retry_limit"
+        else:
+            recovery_action = "review_requires_operator"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        summary_path = run_dir / "summary.json"
+        summary["artifacts"]["summary"] = str(summary_path)
+        history.append(
+            {
+                "attempt": attempt,
+                "verdict": summary["verdict"],
+                "reason_code": summary["reason_code"],
+                "browser_error_reason_code": (
+                    summary["browser_error"].get("reason_code")
+                    if summary["browser_error"] else None
+                ),
+                "action": recovery_action,
+                "added_asset_paths": list(added_assets),
+                "summary": str(summary_path),
+            }
+        )
+        summary["recovery"] = {
+            "auto_static_recovery_enabled": args.auto_static_recovery,
+            "attempt_count": attempt,
+            "max_attempts": _MAX_REVIEW_ATTEMPTS,
+            "action": recovery_action,
+            "history": list(history),
+        }
+        summary_path.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        if not added_assets:
+            break
+        active_assets = _browser_asset_paths([*active_assets, *added_assets], target_path)
+
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if completed else 1
 
 
 if __name__ == "__main__":
