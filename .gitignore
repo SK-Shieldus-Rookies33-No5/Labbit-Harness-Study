@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .env
 runs/
+work/
 .pytest_cache/
 .ruff_cache/
 .DS_Store

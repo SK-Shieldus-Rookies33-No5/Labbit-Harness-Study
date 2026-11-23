@@ -155,6 +155,41 @@ def test_matching_approval_allows_and_reports_ref() -> None:
     assert (result.allowed, result.approval_ref) == (True, "A-1")
 
 
+def test_wildcard_approval_matches_host_and_path_with_shared_budget() -> None:
+    approval = replace(LOGIN, url="http://*.example.test/api/*", max_calls=2)
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("one.example.test", "two.example.test"), approvals=(approval,)),
+        clock=lambda: NOW,
+    )
+    for host in ("one.example.test", "two.example.test"):
+        result = guard.check(SEND, {"url": f"http://{host}/api/orders?x=1", "method": "POST"})
+        assert (result.allowed, result.approval_ref) == (True, "A-1")
+    assert not guard.check(
+        SEND, {"url": "http://one.example.test/api/other", "method": "POST"}
+    ).allowed
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.test/api/orders",
+    "http://evil-example.test/api/orders",
+    "http://one.example.test/other/api/orders",
+    "http://one.example.test:8080/api/orders",
+    "https://one.example.test/api/orders",
+])
+def test_wildcard_approval_respects_url_boundaries(url: str) -> None:
+    approval = replace(LOGIN, url="http://*.example.test/api/*")
+    guard = DefaultPolicyGuard(
+        PolicyConfig(
+            allowed_hosts=(
+                "example.test", "evil-example.test", "one.example.test", "one.example.test:8080"
+            ),
+            approvals=(approval,),
+        ),
+        clock=lambda: NOW,
+    )
+    assert not guard.check(SEND, {"url": url, "method": "POST"}).allowed
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -245,3 +280,26 @@ def test_expired_approval_is_denied() -> None:
 def test_read_only_tool_needs_no_approval() -> None:
     assert isinstance(approval_guard(), PolicyGuard)
     assert approval_guard().check(spec(url_params=("url",)), {"url": "http://localhost/"}).allowed
+
+
+def test_interactive_http_permission_limits_read_calls_and_keeps_host_scope() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True
+    )
+    read = ToolSpec(
+        "http_request", "read", {"type": "object"}, lambda args, ctx: "", url_params=("url",)
+    )
+    arguments = {"url": "http://localhost/api/items", "method": "GET"}
+    assert guard.check(read, arguments).rule == "permission"
+    guard.grant_http_permission(
+        Approval("READ-1", "http_request", "GET", "http://localhost/api/*", max_calls=1)
+    )
+    assert guard.check(read, arguments).allowed
+    assert guard.check(read, arguments).rule == "permission"
+    guard.grant_http_permission(
+        Approval("READ-2", "http_request", "GET", "http://localhost/api/items", max_calls=1)
+    )
+    assert guard.check(read, arguments).approval_ref == "READ-2"
+    assert guard.check(read, arguments).rule == "permission"
+    outside = guard.check(read, {"url": "http://other.test/api/items", "method": "GET"})
+    assert outside.rule == "url_scope"

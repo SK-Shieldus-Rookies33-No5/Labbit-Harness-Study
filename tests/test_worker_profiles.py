@@ -1,0 +1,90 @@
+"""Worker profile loading and skill path boundary tests."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from base_harness import worker_profiles
+from base_harness.app import _profile_instructions
+
+
+@pytest.fixture
+def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    profiles = tmp_path / "profiles" / "workers"
+    skills = tmp_path / "skills"
+    profiles.mkdir(parents=True)
+    skills.mkdir()
+    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", profiles)
+    monkeypatch.setattr(worker_profiles, "SKILL_ROOT", skills)
+    return profiles, skills
+
+
+def write_profile(profiles: Path, name: str, **changes: object) -> Path:
+    data = {"schema_version": 1, "id": name, "allowed_tools": None, "skill_paths": []}
+    data.update(changes)
+    path = profiles / f"{name}.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_profiles_rescan_and_narrow_tools(roots: tuple[Path, Path]) -> None:
+    profiles, _ = roots
+    assert worker_profiles.load_profiles() == {}
+    path = write_profile(profiles, "limited", allowed_tools=["read"])
+    assert worker_profiles.select_profile("limited").tools_for(("write", "read")) == ("read",)
+    path.unlink()
+    with pytest.raises(ValueError, match="unknown worker profile id"):
+        worker_profiles.select_profile("limited")
+
+
+def test_ordered_skills_are_cwd_independent(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profiles, skills = roots
+    (skills / "one.md").write_text("first instruction", encoding="utf-8")
+    (skills / "two.md").write_text("second instruction", encoding="utf-8")
+    write_profile(profiles, "ordered", skill_paths=["one.md", "two.md"])
+    monkeypatch.chdir(profiles)
+    assert _profile_instructions(worker_profiles.select_profile("ordered")) == (
+        "first instruction", "second instruction"
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"schema_version": True}, "schema_version"),
+        ({"allowed_tools": "read"}, "allowed_tools"),
+        ({"skill_paths": ["missing.md"]}, "skill_paths\\[0\\].*missing.md"),
+        ({"extra": 1}, "unknown.*extra"),
+    ],
+)
+def test_invalid_profile_fails(roots: tuple[Path, Path], change: dict, message: str) -> None:
+    profiles, _ = roots
+    write_profile(profiles, "bad", **change)
+    with pytest.raises(ValueError, match=message):
+        worker_profiles.load_profiles()
+
+
+def test_duplicate_id_and_normalized_skill_path(roots: tuple[Path, Path]) -> None:
+    profiles, skills = roots
+    (skills / "one.md").write_text("instruction", encoding="utf-8")
+    write_profile(profiles, "first", id="same")
+    write_profile(profiles, "second", id="same")
+    with pytest.raises(ValueError, match="duplicate id"):
+        worker_profiles.load_profiles()
+    (profiles / "second.json").unlink()
+    write_profile(profiles, "first", skill_paths=["one.md", "./one.md"])
+    with pytest.raises(ValueError, match="duplicate skill_paths"):
+        worker_profiles.load_profiles()
+
+
+def test_symlink_escape_rejected(roots: tuple[Path, Path], tmp_path: Path) -> None:
+    profiles, skills = roots
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside instruction", encoding="utf-8")
+    (skills / "escape.md").symlink_to(outside)
+    write_profile(profiles, "escape", skill_paths=["escape.md"])
+    with pytest.raises(ValueError, match="skill_paths\\[0\\].*escape.md"):
+        worker_profiles.load_profiles()

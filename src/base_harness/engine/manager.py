@@ -127,7 +127,10 @@ class _ManagedRun:
                 objective=self.objective,
                 status=self.status,
                 stop_reason=self.stop_reason,
-                objective_outcome=derive_objective_outcome(self.status, self.stop_reason),
+                objective_outcome=derive_objective_outcome(
+                    self.status, self.stop_reason,
+                    self.state.assessed_outcome, self.state.incomplete_work,
+                ),
                 round_index=self.state.round_index,
                 steps_used=self.state.steps_used,
                 tool_calls_used=self.state.tool_calls_used,
@@ -366,7 +369,8 @@ class RunManager:
                         "status": entry.status,
                         "stop_reason": entry.stop_reason,
                         "objective_outcome": derive_objective_outcome(
-                            entry.status, entry.stop_reason
+                            entry.status, entry.stop_reason,
+                            entry.state.assessed_outcome, entry.state.incomplete_work,
                         ),
                         "out_dir": str(entry.run_dir),
                         "events_path": result.events_path
@@ -416,9 +420,7 @@ class RunManager:
                 )
             with entry.lock:
                 records = entry.result.vulnerabilities if entry.result else entry.vulnerabilities
-                record = next(
-                    (v for v in records if v.vulnerability_id == vulnerability_id), None
-                )
+                record = next((v for v in records if v.vulnerability_id == vulnerability_id), None)
             if record is None:
                 raise EngineError(f"unknown vulnerability_id: {vulnerability_id}")
             filters = {
@@ -470,8 +472,11 @@ class RunManager:
         )
 
     def _update_result(
-        self, run_id: str, callback: Callable[..., Any] | None,
-        event_name: str, options: Mapping[str, Any],
+        self,
+        run_id: str,
+        callback: Callable[..., Any] | None,
+        event_name: str,
+        options: Mapping[str, Any],
     ) -> RunOperationResult:
         entry = self._require(run_id)
         if callback is None:
@@ -508,7 +513,9 @@ class RunManager:
             with entry.lock:
                 event = EngineEvent(
                     seq=(entry.events[-1].seq if entry.events else 0) + 1,
-                    ts=_utc_now_iso(), run_id=run_id, event=event_name,
+                    ts=_utc_now_iso(),
+                    run_id=run_id,
+                    event=event_name,
                     data=redact_event_data(data),
                 )
                 with entry.events_path.open("a", encoding="utf-8") as handle:
@@ -674,7 +681,9 @@ class RunManager:
                     entry.error = str(redact_event_data(str(exc)))
                     if entry.result is not None:
                         entry.result = replace(
-                            entry.result, status=entry.status, error=entry.error,
+                            entry.result,
+                            status=entry.status,
+                            error=entry.error,
                         )
             finally:
                 entry.done_event.set()

@@ -5,9 +5,11 @@
 
 - 시간 예산: `types.py` `RunConstraints`, `deadline.py`, `engine/runtime.py` 모듈 독스트링
 - 루프·도구·모델: `config.py`, `loop/agent_loop.py`, `tools/executor.py`, `model/openai_compat.py`
-- 실험 JSON: `experiment.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
+- 실험 JSON: `run_plan.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
 
 ## 1. 한도의 출처와 우선순위
+
+실험 CLI에서는 **실험 작성자**가 JSON에 상한을 정한다. HTTP로 실행할 때는 **API 호출자**가 요청의 `constraints`를, 라이브러리를 직접 쓸 때는 **호출 코드 작성자**가 `RunConstraints`를 지정한다. 이 객체는 한 번의 엔진 실행에 적용된다. **플래너**는 주어진 범위 안에서 각 `IntentTask`의 예산을 제안하고, **엔진**은 전체 잔여량에 맞춰 워커에 배정한다. **워커**는 배정된 intent 하나를 `AgentLoop`로 실행한다. 시간 제한을 포함한 필드별 설정 주체·적용 객체·집행 주체는 [로컬 기준 설정 표](../experiments/README.md#로컬-기준-설정)에 정리했다.
 
 | 한도 | 실험 JSON (`experiment-1`) | HTTP `POST /runs` `constraints` | 라이브러리 객체 | 환경 변수 (`.env`) |
 |---|---|---|---|---|
@@ -20,7 +22,7 @@
 
 **우선순위**
 
-- 실험 러너(`base_harness.experiment`)는 JSON을 완전한 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 `target.allowed_hosts`만 넘기고 경로 허용과 승인은 비운 상태다. 모델은 provider 파일에서만 온다.
+- 실행 명세 러너(`run-plan`, 루트 `app.py`)는 JSON을 실험 설정의 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 처음에 `target.allowed_hosts`만 넘기고 사전 승인 파일은 사용하지 않는다. 플래너의 HTTP 권한 요청은 실행 중 사람의 `y` 입력 또는 `--auto-approve-in-scope`로 승인할 수 있다. 어느 경우든 `allowed_hosts`는 상한이다. 모델은 provider 파일에서만 온다.
 - HTTP 요청은 `constraints`에 없는 키를 `400 invalid_constraints`로 거부한다. 생략한 키는 `RunConstraints` 기본값이다.
 - 라이브러리는 명시한 인자가 기본값보다 우선한다. `HarnessConfig.from_env()`는 `LoopLimits`와 `ToolLimits`만 `HARNESS_*`에서 읽는다. `RunConstraints`에는 환경 변수가 없다.
 - provider 파일 선택: `--provider-file` > JSON의 `provider_file` > 환경 `LLM_PROVIDER_FILE`. 셋 다 없으면 `no model provider file selected` 오류이며 대체 값은 없다.
@@ -31,11 +33,13 @@
 
 | 필드 | 기본값 | 의미 |
 |---|---|---|
-| `max_rounds` | 4 | 플래너 라운드 상한 |
+| `max_rounds` | 4 | 플래너 라운드 상한 (`0`이면 실행 시간 제한을 따르는 자동 모드) |
 | `max_intents_per_round` | 4 | 라운드당 intent 상한 |
 | `max_total_intents` | 8 | 실행 전체 intent 상한 |
-| `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커) |
+| `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커 + 종료 평가 1단계 예약) |
 | `max_total_tool_calls` | 60 | 실행 전체 도구 호출 상한 |
+| `min_intent_steps` | 0 | 도구를 선택한 intent에 보장하려는 계획 단계 예산 하한. 실제 배정은 전체 잔여 예산으로 제한 |
+| `min_intent_tool_calls` | 0 | 도구를 선택한 intent에 보장하려는 계획 도구 호출 예산 하한. 실제 배정은 전체 잔여 예산으로 제한 |
 | `max_concurrency` | 2 | 라운드 안 워커 동시 실행 수 |
 | `max_no_progress_rounds` | 2 | 연속 무진전 라운드 상한 |
 | `stop_on_worker_failure` | `False` | 워커 실패 시 나머지 intent 중단 |
@@ -80,7 +84,7 @@
 
 참고: `ModelConfig()`를 직접 만들면 `reasoning_effort`의 기본값은 `"none"`이지만, provider JSON에서 읽으면 `reasoning`을 생략할 때 빈 값이 된다.
 
-**실험 JSON `timeouts`** (`experiment.py`)
+**실험 JSON `timeouts`** (`run_plan.py`)
 
 | 키 | 기본값 | 대응 필드 | 비고 |
 |---|---|---|---|
@@ -122,7 +126,7 @@
 | 한도 | 기본값 | 범위 | 동작 |
 |---|---|---|---|
 | `max_total_intents` | 8 | 실행 전체 | 라운드 시작 때 예약한다. 넘치는 intent는 `budget`으로 버린다 |
-| `max_total_steps` | 24 | 실행 전체 (플래너 + 워커) | 예약 방식이라 동시 워커도 넘지 못한다. 0 이하가 되면 `max_total_steps`로 끝난다 |
+| `max_total_steps` | 24 | 실행 전체 (플래너 + 워커 + 선택적 종료 평가) | 2 이상이면 마지막 1단계를 종료 평가용으로 예약한다. 1이면 플래너 결정 1회만 허용한다. 동시 워커도 상한을 넘지 못한다 |
 | `max_total_tool_calls` | 60 | 실행 전체 | 같은 방식. 0 이하가 되면 `max_total_tool_calls`로 끝난다 |
 | `max_rounds` | 4 | 실행 | 라운드 수 도달 시 `max_rounds`로 끝난다 |
 | `max_intents_per_round` | 4 | 라운드 | 플래너 결정의 intent 수 상한 |
@@ -131,38 +135,38 @@
 | `max_plan_chars` | 32,000 | 계획·합성 텍스트 | 넘으면 파싱 오류(플래너 실패 또는 합성 실패) |
 | `max_output_tokens` | 2048 | 모델 응답 1회 | 요청에 실린다. 워커 루프에서 잘린 응답(`finish_reason=length`)은 `max_truncated_retries`만큼 재시도한 뒤 `output_truncated`로 끝난다 |
 
-**토큰 회계**: 실행 전체의 입력·출력 토큰 합산과 토큰 예산은 **없다.** 응답의 `usage`는 응답 객체에만 기록되며, 엔진이나 루프가 합산하거나 한도로 쓰지 않는다. 따라서 총 토큰은 호출 상한(단계·도구 호출·라운드)과 응답 1회 상한(`max_output_tokens`)의 곱으로만 간접적으로 제한된다.
+워커는 모델이 반환한 `usage`를 intent별로 합산해 워커 결과에 저장한다. 실행 전체에는 토큰 예산이 없다. `max_total_steps`는 모델 단계를 세고, `max_output_tokens`는 응답 한 건의 출력 토큰 수를 제한한다.
 
 ## 5. 무진전과 동시성
 
-- **무진전** (`max_no_progress_rounds`, 기본 2): 새 Finding, 트랜잭션, 자산, OK 관찰 또는 최종 텍스트가 있으면 워커가 `max_steps`/`max_tool_calls`로 끝나도 진전이다. 증거 없는 후보는 실패 이유와 함께 다음 planner 라운드에 전달되며 다른 후보로 전환하면 기존 후보의 무진전 streak를 이어받지 않는다. 의미상 같은 행동이 이 값만큼 반복될 때 `no_progress`로 끝난다(상태 `COMPLETED`, 목표 `incomplete`, 종료 코드 2). 의미 정의와 2026-11-17 결함 기록은 [planner.md](planner.md)와 [iterative-engine-report.md](iterative-engine-report.md#plan-004--budget-stopped-evidence-is-misclassified-as-no-progress)를 본다.
+- **무진전** (`max_no_progress_rounds`, 기본 2): 새 Finding, 트랜잭션, 자산, OK 관찰 또는 최종 텍스트가 있으면 워커가 `max_steps`/`max_tool_calls`로 끝나도 진전이다. 증거 없는 후보는 실패 이유와 함께 다음 planner 라운드에 전달되며 다른 후보로 전환하면 기존 후보의 무진전 streak를 이어받지 않는다. 같은 후보 구성에서 무진전이 이 값만큼 연속되면 종료 사유는 `no_progress`가 된다. 종료 평가는 그때까지 쌓인 결과로 목표 달성 여부를 판정한다(§6). 의미 정의와 2026-11-17 결함 기록은 [planner.md](planner.md)와 [iterative-engine-report.md](iterative-engine-report.md#plan-004--budget-stopped-evidence-is-misclassified-as-no-progress)를 본다.
 - **워커 동시성** (`max_concurrency`, 기본 2): 라운드마다 만드는 워커 풀 크기는 `min(max_concurrency, intent 수)`다.
 - **실행 동시성** (`RunManager(max_concurrent_runs=…)`, `Harness.create_manager()` 기본 4): 백그라운드 실행을 담는 풀 크기다. `RunConstraints`의 값이 아니다.
 - 한 워커 안의 도구 호출은 순차 실행한다.
 
 ## 6. 결과: 중단 사유, 목표 결과, 종료 코드
 
-**EngineStopReason → ObjectiveOutcome → 종료 코드** (`derive_objective_outcome`, `objective_exit_code`)
+`stop_reason`은 실행을 멈춘 이유다. 한도에 도달한 경우 종료 평가는 기존 결과만으로 `objective_outcome`을 판정한다. CLI 종료 코드는 이 목표 결과로 결정한다.
 
 | 중단 사유 (`stop_reason`) | 목표 결과 (`objective_outcome`) | 종료 코드 |
 |---|---|---|
 | `planner_completed` | `achieved` | 0 |
 | `planner_aborted`, `planner_error`, `worker_failed` | `failed` | 1 |
 | 실행 상태 `FAILED` | `failed` | 1 |
-| `max_rounds`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`, `no_progress`, `deadline_exceeded` | `incomplete` | 2 |
+| `max_rounds`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`, `no_progress`, `deadline_exceeded` | 종료 평가가 기존 결과로 달성을 확인하면 `achieved`, 그 외 `incomplete` | 0 또는 2 |
 | `cancelled` (또는 실행 상태 `CANCELLED`) | `cancelled` | 130 |
 
 - 플래너가 `COMPLETE`를 선언했다면 중간에 intent가 버려졌어도 `achieved`다.
 - 목표 결과가 없거나 종료되지 않았으면 `failed`(1)로 본다.
 - **합성 상태** (`synthesis_status`): `not_attempted`(합성 조건 아님: 플래너 완료, 실패, 취소 등), `completed`, `unavailable`(플래너에 합성 기능이 없거나 단계 예산이 없음), `failed`(호출 실패, 시간 초과, 빈 텍스트).
 
-**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
+**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `permission_denied`(권한 요청 거부), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
 
 **워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `output_truncated`, `timeout`.
 
-**이벤트**: `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`), `cancel_requested`, `engine_run_finished`.
+**이벤트**: `permission_decision`(제안 요청과 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`), `cancel_requested`, `engine_run_finished`.
 
-**CLI 종료 코드** (`python -m base_harness.experiment run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
+**CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 
 ## 7. 취소와 버려진 작업
 
@@ -181,13 +185,14 @@
 | 로컬 HTTP 제어면·SSE | `max_concurrent_connections`, `max_concurrent_streams`, `request_timeout_s`, `max_stream_duration_s`, 이벤트 페이지 크기 | [server.md](server.md) |
 | 도구 어댑터 | `ShellAdapter`·`MCPAdapter`의 `timeout_s`, 출력 크기 | [adapters.md](adapters.md) |
 | 상태 변경 승인 | 승인 기록의 `max_calls`, `expires_at` | [README](../README.md#상태-변경-요청의-승인) |
+| 단독 Claude Code 후처리기 (`base_harness.postprocess`) | `--timeout` (기본 `120`초, 최대 `600`초), `MAX_INPUT_BYTES` (`131,072`), `MAX_OUTPUT_BYTES` (`65,536`), 종료 코드 `0`/`1`/`2`/`124`/`130` | [postprocess.md](postprocess.md) |
 
-## 9. 설정 예
+## 9. 기준 설정 확인
 
-```json
-"budgets": {"max_total_tool_calls": 40, "max_planner_steps_per_round": 4},
-"loop": {"max_steps": 8, "max_tool_calls": 15},
-"timeouts": {"run_s": 900, "planner_round_s": 180, "finalize_reserve_s": 90, "tool_s": 20}
+로컬 헤더 점검 예시의 설정값은 [local-baseline.json](../experiments/local-baseline.json)에 있다. 예산 배분과 결과 해석은 [실험 안내](../experiments/README.md#로컬-기준-설정)를 참고한다.
+
+저장소 루트에서 다음 명령을 실행하면 모델 호출 없이 기본값까지 반영한 유효 설정을 확인할 수 있다.
+
+```sh
+uv run run-plan check experiments/local-baseline.json
 ```
-
-위 값은 예시일 뿐 권장값이 아니다. `check` 명령으로 검증하고 유효 설정(`experiment.effective.json`)을 확인한다.

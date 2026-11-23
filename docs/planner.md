@@ -64,9 +64,15 @@ uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:80
 ```
 
 The same run can be described declaratively with `experiments/*.json`
-(`uv run python -m base_harness.experiment check|run`, see [experiments/README.md](../experiments/README.md)).
-Live model/provider paths were not verified in the 2026-11-17 maintenance. The example uses registered default tools. Host/path scope and mutation approval
-remain the normal policy configuration; a plan cannot grant permissions.
+(`uv run python app.py <experiment.json>` or `uv run run-plan run <experiment.json>`;
+see [experiments/README.md](../experiments/README.md)). The earlier standalone planner
+example uses registered default tools and its task plan does not grant permissions.
+For iterative experiment runs, the planner may include `permission_requests` in a
+`continue` decision. Each request identifies an HTTP tool, method, URL pattern, and
+call budget. The runner asks for `y` before scheduling workers; `--auto-approve-in-scope`
+accepts valid requests automatically. Both paths reject requests outside
+`target.allowed_hosts`. Live model/provider paths were not verified in the
+2026-11-17 maintenance.
 
 The main-based BOLA/IDOR path uses the default CLI and the iterative Planner:
 
@@ -194,7 +200,7 @@ flowchart TD
     VREC --> ESNP["Evidence Snapshots referencing traffic (Implemented: EvidenceSnapshot)"]
     PRX --> ESNP
 
-    RPT["Reporter / Evidence Binder (Implemented: run.report.json/md + scan.py; Traffic search/re-binding beyond run_id deferred)"] --> VREC
+    RPT["Reporter / Evidence Binder (Implemented: run-report.json/md + scan.py; Traffic search/re-binding beyond run_id deferred)"] --> VREC
     REV["Separate Revalidation (Extension Protocol: VulnerabilityRevalidator; concrete impl deferred)"] --> VREC
     EXP["Server Export / Report Formatters (Implemented: JSON/Markdown; CSV & Evidence ZIP via RunExporter Protocol)"] --> OUT["Markdown / JSON (Implemented) | CSV / Evidence ZIP (Deferred)"]
 ```
@@ -262,7 +268,7 @@ offline with `tests/support/backend_acceptance.py` and `tests/test_backend_e2e.p
 - `ObjectiveSpec(objective, scope=ScopeSpec(), constraints=RunConstraints(), metadata={})`
 - `IntentTask(id, intent, task, instructions, tools, max_steps, max_tool_calls, target="", rationale="")`
 - `PlannerAction`: `continue | complete | abort`
-- `PlannerDecision(round_index, action, summary, intents=(), stop_reason="", planner_steps=1, planner_tool_calls=0)`
+- `PlannerDecision(round_index, action, summary, intents=(), stop_reason="", planner_steps=1, planner_tool_calls=0, permission_requests=())`
 
 ### State, vulnerabilities, snapshots, and lifecycle (`src/base_harness/types.py`)
 
@@ -363,6 +369,11 @@ Time budgets, cancellation grace, abandoned threads, and the wall-clock bound ar
   and bound raw string lengths (`redact_event_data`).
 - **Global budget reservation:** Planner round costs (`planner_steps_used`,
   `planner_tool_calls_used`) count toward `max_total_steps` and `max_total_tool_calls`.
+  For totals of at least 2, one step is reserved for the optional tool-free terminal
+  assessment after a limit stop. A total of 1 allows a planner decision only. A planner
+  without `finalize` leaves the reserved step unused. The
+  assessment returns a concise summary and `achieved` or `incomplete` based on existing
+  results; unsupported or legacy text-only assessments default to `incomplete`.
   Before launching a concurrent worker batch, `ExplorationEngine` validates and reserves
   each scheduled `IntentTask`'s worst-case `max_steps`/`max_tool_calls` against remaining
   global budgets, preventing parallel workers from overshooting aggregate caps.

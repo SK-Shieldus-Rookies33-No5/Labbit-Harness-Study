@@ -1187,11 +1187,14 @@ def test_http_constraints_accept_time_fields_and_planner_caps_strictly():
             "finalize_reserve_s": 30,
             "max_planner_steps_per_round": 6,
             "max_planner_tool_calls_per_round": 0,
+            "min_intent_steps": 40,
+            "min_intent_tool_calls": 60,
         }
     )
     assert (ok.max_run_seconds, ok.planner_round_timeout_s) == (600.0, 60.5)
     assert ok.request_timeout_s is None and ok.finalize_reserve_s == 30.0
     assert ok.max_planner_steps_per_round == 6 and ok.max_planner_tool_calls_per_round == 0
+    assert (ok.min_intent_steps, ok.min_intent_tool_calls) == (40, 60)
     assert _parse_constraints({"max_run_seconds": None}).max_run_seconds is None
 
     for bad in (
@@ -1210,6 +1213,8 @@ def test_http_constraints_accept_time_fields_and_planner_caps_strictly():
         {"request_timeout_s": float("nan")},
         {"finalize_reserve_s": True},
         {"max_run_seconds": 1e9},
+        {"min_intent_steps": -1},
+        {"min_intent_tool_calls": True},
     ):
         with pytest.raises(_HttpApiError) as info:
             _parse_constraints(bad)

@@ -28,6 +28,14 @@ from base_harness.types import (
     to_jsonable,
 )
 
+from .exporter import (
+    RUN_REPORT_JSON_NAME,
+    RUN_REPORT_MARKDOWN_NAME,
+    _evidence_text,
+    escape_markdown_controls,
+    mask_export_text,
+    render_http_evidence_lines,
+)
 from .revalidation import (
     RevalidationHistory,
     RevalidationHistoryEntry,
@@ -38,6 +46,7 @@ from .revalidation import (
     _utc_now_iso,
     load_revalidation_history,
 )
+from .summary import summarize_findings
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -586,10 +595,7 @@ def _render_revision_json(
     issues: tuple[str, ...],
 ) -> str:
     base_payload = _mask_report_payload_urls(to_jsonable(result))
-    verdict_counts = {
-        v.value: sum(1 for vuln in result.vulnerabilities if vuln.finding.verdict is v)
-        for v in Verdict
-    }
+    findings_summary = summarize_findings(result)
     status_counts = {
         s.value: sum(1 for vuln in result.vulnerabilities if vuln.status is s)
         for s in VulnerabilityStatus
@@ -618,9 +624,14 @@ def _render_revision_json(
             "objective_outcome": result.objective_outcome.value,
             "synthesis_status": result.synthesis_status.value,
             "incomplete_work_total": len(result.incomplete_work),
-            "vulnerabilities_total": len(result.vulnerabilities),
+            "vulnerabilities_total": findings_summary.total_vulnerabilities,
+            "confirmed_findings": findings_summary.confirmed_findings,
+            "review_findings": findings_summary.review_findings,
+            "authenticated_exploration_incomplete": (
+                findings_summary.authenticated_exploration_incomplete
+            ),
             "evidence_snapshots_total": len(result.evidence_snapshots),
-            "verdicts": verdict_counts,
+            "verdicts": dict(findings_summary.verdict_counts),
             "vulnerability_statuses": status_counts,
             "revalidation_statuses": reval_counts,
             "binding_accepted": sum(1 for o in binding_outcomes if o.accepted),
@@ -641,29 +652,29 @@ def _render_revision_json(
 
 def _render_workflow_lines(outcome: VulnerabilityEvidenceOutcome) -> list[str]:
     parts = [
-        f"status `{outcome.status.value}`",
-        f"searched={'yes' if outcome.searched else 'no'}",
-        f"discovered={outcome.discovered_count}",
-        f"truncated={'yes' if outcome.search_truncated else 'no'}",
-        f"accepted={outcome.accepted_count}",
-        f"rejected={outcome.rejected_count}",
+        f"상태 `{outcome.status.value}`",
+        f"검색={'예' if outcome.searched else '아니요'}",
+        f"발견={outcome.discovered_count}",
+        f"검색 제한={'예' if outcome.search_truncated else '아니요'}",
+        f"수락={outcome.accepted_count}",
+        f"거부={outcome.rejected_count}",
     ]
     if outcome.reason_codes:
-        parts.append("reason codes " + ", ".join(f"`{c}`" for c in outcome.reason_codes))
-    lines = [f"- **Evidence Workflow:** {_cell('; '.join(parts))}"]
+        parts.append("사유 코드 " + ", ".join(f"`{c}`" for c in outcome.reason_codes))
+    lines = [f"- **증거 처리:** {_cell('; '.join(parts))}"]
     if outcome.search_filters:
         filters = json.dumps(
             to_jsonable(outcome.search_filters), ensure_ascii=False, sort_keys=True
         )
-        lines.append(f"  - Search filters: `{_cell(mask_text(filters))}`")
+        lines.append(f"  - 검색 조건: `{_cell(mask_text(filters))}`")
     if outcome.added_snapshot_ids:
-        lines.append(f"  - Added snapshots: {', '.join(outcome.added_snapshot_ids)}")
+        lines.append(f"  - 추가된 스냅샷: {', '.join(outcome.added_snapshot_ids)}")
     if outcome.status is VulnerabilityEvidenceStatus.NO_EVIDENCE:
-        lines.append("  - No verified evidence found")
+        lines.append("  - 검증된 증거 없음")
     elif outcome.status is VulnerabilityEvidenceStatus.REJECTED:
-        lines.append("  - All candidate evidence rejected")
+        lines.append("  - 모든 후보 증거가 거부됨")
     if outcome.detail:
-        lines.append(f"  - Detail: {_cell(outcome.detail)}")
+        lines.append(f"  - 세부 내용: {_cell(outcome.detail)}")
     return lines
 
 
@@ -679,76 +690,81 @@ def _render_revision_markdown(
     history: ReportHistory,
     issues: tuple[str, ...],
 ) -> str:
+    findings_summary = summarize_findings(result)
     snaps_by_id = {s.snapshot_id: s for s in result.evidence_snapshots}
     reval_by_vuln: dict[str, list[RevalidationHistoryEntry]] = {}
     for entry in revalidation_entries:
         reval_by_vuln.setdefault(entry.vulnerability_id, []).append(entry)
 
     lines: list[str] = [
-        "# Detailed Iterative Security Report",
+        "# 반복 탐색 상세 보안 보고서",
         "",
-        "| Field | Value |",
+        "| 항목 | 값 |",
         "| --- | --- |",
-        f"| Run ID | `{_cell(result.run_id)}` |",
-        f"| Revision | {revision} |",
-        f"| Generated At | {_cell(created_at)} |",
-        f"| Status | `{_cell(result.status.value)}` |",
-        f"| Stop Reason | `{_cell(result.stop_reason.value)}` |",
-        f"| Objective Outcome | `{result.objective_outcome.value}` |",
-        f"| Objective | {_cell(result.objective.objective)} |",
-        f"| Rounds | {result.state.round_index} |",
-        f"| Intents Executed | {result.state.intents_executed} |",
+        f"| 실행 ID | `{_cell(result.run_id)}` |",
+        f"| 개정 번호 | {revision} |",
+        f"| 생성 시각 | {_cell(created_at)} |",
+        f"| 실행 상태 | `{_cell(result.status.value)}` |",
+        f"| 종료 사유 | `{_cell(result.stop_reason.value)}` |",
+        f"| 목표 결과 | `{result.objective_outcome.value}` |",
+        f"| 목표 | {_cell(result.objective.objective)} |",
+        f"| 탐색 라운드 | {result.state.round_index} |",
+        f"| 실행한 작업 | {result.state.intents_executed} |",
         (
-            f"| Total Steps (Planner) | {result.state.steps_used} "
+            f"| 총 단계 수 (계획기) | {result.state.steps_used} "
             f"({result.state.planner_steps_used}) |"
         ),
         (
-            f"| Total Tool Calls (Planner) | {result.state.tool_calls_used} "
+            f"| 총 도구 호출 수 (계획기) | {result.state.tool_calls_used} "
             f"({result.state.planner_tool_calls_used}) |"
         ),
-        f"| Vulnerabilities | {len(result.vulnerabilities)} |",
-        f"| Evidence Snapshots | {len(result.evidence_snapshots)} |",
+        f"| 취약점 | {findings_summary.total_vulnerabilities} |",
+        f"| 확정 취약점 (FAIL) | {findings_summary.confirmed_findings} |",
+        f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
+        f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
     ]
+    if findings_summary.authenticated_exploration_incomplete:
+        lines.append("| 인증 탐색 | 미완료 (브라우저 로그인 실패) |")
     if note:
-        lines.append(f"| Revision Note | {_cell(note)} |")
+        lines.append(f"| 개정 메모 | {_cell(note)} |")
     if result.error:
-        lines.append(f"| Error | {_cell(result.error)} |")
+        lines.append(f"| 오류 | {_cell(result.error)} |")
 
-    lines.extend(["", "## Summary", "", "| Category | Metric | Count |", "| --- | --- | --- |"])
+    lines.extend(["", "## 요약", "", "| 분류 | 항목 | 개수 |", "| --- | --- | --- |"])
     for verdict in Verdict:
-        count = sum(1 for v in result.vulnerabilities if v.finding.verdict is verdict)
-        lines.append(f"| Verdict | {verdict.value} | {count} |")
+        count = findings_summary.verdict_counts[verdict.value]
+        lines.append(f"| 판정 | {verdict.value} | {count} |")
     for rstatus in RevalidationStatus:
         count = sum(1 for v in result.vulnerabilities if v.revalidation_status is rstatus)
-        lines.append(f"| Revalidation | {rstatus.value} | {count} |")
+        lines.append(f"| 재검증 | {rstatus.value} | {count} |")
 
     lines.extend(
         [
             "",
-            "> Status `completed` means the engine settled normally, not that the objective "
-            "succeeded; see Objective Outcome.",
+            "> 실행 상태 `completed`는 엔진이 정상 종료됐다는 뜻입니다. "
+            "목표 달성 여부는 목표 결과를 확인하세요.",
         ]
     )
     if result.incomplete_work:
-        lines.extend(["", "## Incomplete Work", ""])
+        lines.extend(["", "## 미완료 작업", ""])
         for work in result.incomplete_work:
             lines.append(
-                f"- Round {work.round_index} `{_cell(work.intent_id)}` "
+                f"- 라운드 {work.round_index} `{_cell(work.intent_id)}` "
                 f"({_cell(work.reason)}): {_cell(mask_text(work.detail))}"
             )
-    lines.extend(["", f"## Final Synthesis ({result.synthesis_status.value})", ""])
+    lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
     lines.append(
-        _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "Not available."
+        _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "기록 없음."
     )
 
     if issues:
-        lines.extend(["", "## Issues & Warnings", ""])
+        lines.extend(["", "## 문제 및 경고", ""])
         lines.extend(f"- {_cell(issue)}" for issue in issues)
 
     outcomes_by_vuln = {o.vulnerability_id: o for o in vulnerability_outcomes}
-    lines.extend(["", "## Vulnerabilities & Scoped Evidence", ""])
+    lines.extend(["", "## 취약점 및 범위 내 증거", ""])
     if not result.vulnerabilities:
-        lines.append("No vulnerabilities recorded.")
+        lines.append("기록된 취약점이 없습니다.")
     else:
         for vuln in result.vulnerabilities:
             finding = vuln.finding
@@ -756,35 +772,52 @@ def _render_revision_markdown(
                 [
                     f"### `{vuln.vulnerability_id}` {finding.title} [{finding.verdict.value}]",
                     "",
-                    f"- **Check:** `{finding.check}`",
-                    f"- **Target:** `{_mask_target_or_text(finding.target)}`",
-                    f"- **Status:** `{vuln.status.value}`",
-                    f"- **Revalidation Status:** `{vuln.revalidation_status.value}`",
-                    f"- **Intent / Worker Run:** `{vuln.intent_id}` / `{vuln.worker_run_id}`",
-                    f"- **Rationale:** {finding.rationale}",
+                    "- **저장된 HTTP 증거:**",
+                ]
+            )
+            if not vuln.snapshot_ids:
+                lines.append("  - 이 판정에 연결된 저장 HTTP 증거 없음")
+            for sid in vuln.snapshot_ids:
+                snap = snaps_by_id.get(sid)
+                lines.extend(
+                    render_http_evidence_lines(
+                        sid,
+                        snap.masked_transaction if snap is not None else None,
+                        field=snap.field if snap is not None else "",
+                        quote=snap.quote if snap is not None else "",
+                    )
+                )
+            lines.extend(
+                [
+                    f"- **점검 항목:** `{finding.check}`",
+                    f"- **대상:** `{_mask_target_or_text(finding.target)}`",
+                    f"- **상태:** `{vuln.status.value}`",
+                    f"- **재검증 상태:** `{vuln.revalidation_status.value}`",
+                    f"- **작업 / 워커 실행:** `{vuln.intent_id}` / `{vuln.worker_run_id}`",
+                    f"- **판단 근거:** {finding.rationale}",
                 ]
             )
             if finding.reason_code:
-                lines.append(f"- **Reason Code:** `{finding.reason_code}`")
+                lines.append(f"- **사유 코드:** `{finding.reason_code}`")
             if finding.remediation:
-                lines.append(f"- **Remediation:** {finding.remediation}")
+                lines.append(f"- **개선 방안:** {finding.remediation}")
             if finding.missing_evidence:
                 lines.append(
-                    f"- **Missing Evidence:** {', '.join(finding.missing_evidence)}"
+                    f"- **부족한 증거:** {', '.join(finding.missing_evidence)}"
                 )
-            lines.append(f"- **Bound Snapshot IDs:** {', '.join(vuln.snapshot_ids) or 'none'}")
+            lines.append(f"- **결합된 스냅샷 ID:** {', '.join(vuln.snapshot_ids) or '없음'}")
             workflow = outcomes_by_vuln.get(vuln.vulnerability_id)
             if workflow is not None:
                 lines.extend(_render_workflow_lines(workflow))
 
-            lines.append("- **Bound Evidence Snapshots:**")
+            lines.append("- **결합된 증거 스냅샷:**")
             if not vuln.snapshot_ids:
-                lines.append("  - None")
+                lines.append("  - 없음")
             else:
                 for sid in vuln.snapshot_ids:
                     snap = snaps_by_id.get(sid)
                     if snap is None:
-                        lines.append(f"  - `{sid}` (snapshot details unavailable)")
+                        lines.append(f"  - `{sid}` (스냅샷 세부 정보 없음)")
                         continue
                     tx = snap.masked_transaction
                     req = tx.get("request") if isinstance(tx, Mapping) else {}
@@ -797,76 +830,71 @@ def _render_revision_markdown(
                     resp_status = (
                         f"{resp.get('status', '')} {resp.get('reason', '')}".strip()
                         if isinstance(resp, Mapping)
-                        else "no response"
+                        else "응답 기록 없음"
                     )
                     lines.append(
-                        f"  - `{snap.snapshot_id}` (tx=`{snap.transaction_id}`, "
-                        f"worker=`{snap.worker_run_id}`): {req_line} -> {resp_status}"
+                        f"  - `{snap.snapshot_id}` (트랜잭션=`{snap.transaction_id}`, "
+                        f"워커=`{snap.worker_run_id}`): "
+                        f"{_evidence_text(req_line)} -> {_evidence_text(resp_status)}"
                     )
                     ref = tx.get(REFERENCE_KEY) if isinstance(tx, Mapping) else None
                     if isinstance(ref, Mapping):
                         lines.append(
-                            "    - **Referenced capture (not a fresh request):** "
-                            f"source worker `{_cell(str(ref.get('source_worker_run_id', '')))}`, "
-                            f"intent `{_cell(str(ref.get('source_intent_id', '')))}`, "
-                            f"tx `{_cell(str(ref.get('source_transaction_id', '')))}`"
+                            "    - **기존 수집 기록 참조 (새 요청 아님):** "
+                            f"원본 워커 `{_cell(str(ref.get('source_worker_run_id', '')))}`, "
+                            f"작업 `{_cell(str(ref.get('source_intent_id', '')))}`, "
+                            f"트랜잭션 `{_cell(str(ref.get('source_transaction_id', '')))}`"
                         )
                     if snap.note:
-                        lines.append(f"    - Note: {snap.note}")
+                        lines.append(f"    - 메모: {_cell(mask_export_text(snap.note))}")
                     if snap.field or snap.quote:
                         lines.append(
-                            f"    - Pointer `{snap.field}` Quote: `{_cell(snap.quote)}`"
+                            f"    - 필드 경로 `{_cell(snap.field)}`; 마스킹된 발췌는 위에 표시됨"
                         )
-                    if isinstance(resp, Mapping):
-                        body = resp.get("body")
-                        if isinstance(body, Mapping) and body.get("text"):
-                            excerpt = str(redact_event_data(str(body["text"]), max_str_chars=240))
-                            lines.append(f"    - Masked Body Excerpt: `{_cell(excerpt)}`")
-
             vuln_revals = reval_by_vuln.get(vuln.vulnerability_id, [])
             if vuln_revals:
                 lines.append(
-                    "- **Independent Revalidation History "
-                    "(fresh probes, original evidence preserved):**"
+                    "- **독립 재검증 이력 "
+                    "(새 확인 요청, 기존 증거 보존):**"
                 )
                 for rev_entry in vuln_revals:
                     fresh_id = (
                         rev_entry.fresh_snapshot.snapshot_id
                         if rev_entry.fresh_snapshot is not None
-                        else "none"
+                        else "없음"
                     )
                     lines.append(
                         f"  - `{rev_entry.entry_id}` [{rev_entry.status.value} / "
-                        f"{rev_entry.reason_code}] at `{rev_entry.recorded_at}` "
-                        f"(fresh_snapshot=`{fresh_id}`): {rev_entry.detail}"
+                        f"{rev_entry.reason_code}] 기록 시각 `{rev_entry.recorded_at}` "
+                        f"(새 스냅샷=`{fresh_id}`): {rev_entry.detail}"
                     )
             lines.append("")
 
     if binding_outcomes:
         lines.extend(
             [
-                "## Evidence Binding Verification",
+                "## 증거 결합 검증",
                 "",
-                "| Vulnerability | Transaction | Accepted | Reason Code | Snapshot | Detail |",
+                "| 취약점 | 트랜잭션 | 수락 | 사유 코드 | 스냅샷 | 세부 내용 |",
                 "| --- | --- | --- | --- | --- | --- |",
             ]
         )
         for out in binding_outcomes:
             lines.append(
                 f"| `{_cell(out.vulnerability_id)}` | `{_cell(out.transaction_id)}` | "
-                f"{'yes' if out.accepted else 'no'} | `{_cell(out.reason_code)}` | "
+                f"{'예' if out.accepted else '아니요'} | `{_cell(out.reason_code)}` | "
                 f"`{_cell(out.snapshot_id or '-')}` | {_cell(out.detail)} |"
             )
         lines.append("")
 
-    lines.extend(["## Intent Summaries", ""])
+    lines.extend(["## 작업별 요약", ""])
     if not result.state.summaries:
-        lines.append("No intent summaries recorded.")
+        lines.append("기록된 작업 요약이 없습니다.")
     else:
         for summary in result.state.summaries:
             preview = redact_event_data(summary.final_text, max_str_chars=200)
             lines.append(
-                f"- Round {summary.round_index} `{summary.intent_id}` "
+                f"- 라운드 {summary.round_index} `{summary.intent_id}` "
                 f"(`{summary.worker_run_id}`, {summary.stop_reason.value}): {preview}"
             )
 
@@ -874,9 +902,9 @@ def _render_revision_markdown(
         lines.extend(
             [
                 "",
-                "## Revision History",
+                "## 개정 이력",
                 "",
-                "| Revision | Created At | Vulnerabilities | Snapshots | Note |",
+                "| 개정 번호 | 생성 시각 | 취약점 | 스냅샷 | 메모 |",
                 "| --- | --- | --- | --- | --- |",
             ]
         )
@@ -886,7 +914,7 @@ def _render_revision_markdown(
                 f"{rev.evidence_snapshots_count} | {_cell(rev.note)} |"
             )
 
-    return "\n".join(lines).rstrip() + "\n"
+    return escape_markdown_controls("\n".join(lines).rstrip() + "\n")
 
 
 _BINDING_MAPPING_KEYS = frozenset(
@@ -1773,7 +1801,7 @@ class TrafficReporter:
         """Persist per-file crash-safe revisions under an in-process directory lock.
 
         Each individual file write uses temporary file + fsync + os.replace; multi-file writes
-        are ordered (rev-NNNN.{json,md} -> run.report.{json,md} -> report.history.json) and are
+        are ordered (rev-NNNN.{json,md} -> run-report.{json,md} -> report.history.json) and are
         not a multi-file atomic transaction.
         """
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1781,45 +1809,51 @@ class TrafficReporter:
             revisions_dir = out_dir / "revisions"
             revisions_dir.mkdir(parents=True, exist_ok=True)
             history_path = revisions_dir / "report.history.json"
-            latest_json_path = out_dir / "run.report.json"
-            latest_md_path = out_dir / "run.report.md"
+            latest_json_path = out_dir / RUN_REPORT_JSON_NAME
+            latest_md_path = out_dir / RUN_REPORT_MARKDOWN_NAME
+            prior_json_path = (
+                latest_json_path if latest_json_path.exists() else out_dir / "run.report.json"
+            )
+            prior_md_path = (
+                latest_md_path if latest_md_path.exists() else out_dir / "run.report.md"
+            )
 
             prior_history = _deserialize_report_history(
                 history_path, expected_run_id=result.run_id
             )
             revisions_list = list(prior_history.revisions)
 
-            # Archive pre-existing initial run.report.json / .md before overwriting on rev 1.
-            if not revisions_list and (latest_json_path.exists() or latest_md_path.exists()):
-                if latest_json_path.exists():
+            # Archive an existing initial report, including legacy run.report.* files.
+            if not revisions_list and (prior_json_path.exists() or prior_md_path.exists()):
+                if prior_json_path.exists():
                     with_existing_id = ""
                     try:
-                        existing_doc = json.loads(latest_json_path.read_text(encoding="utf-8"))
+                        existing_doc = json.loads(prior_json_path.read_text(encoding="utf-8"))
                         if isinstance(existing_doc, Mapping):
                             with_existing_id = str(existing_doc.get("run_id", ""))
                     except ValueError:
                         with_existing_id = ""
                     if with_existing_id and with_existing_id != result.run_id:
                         raise EvidenceBindingError(
-                            f"existing report {latest_json_path} belongs to run_id "
+                            f"existing report {prior_json_path} belongs to run_id "
                             f"{with_existing_id!r}, expected {result.run_id!r}"
                         )
-                rev0_json = revisions_dir / "run.report.rev-0000.json"
-                rev0_md = revisions_dir / "run.report.rev-0000.md"
-                if latest_json_path.exists():
+                rev0_json = revisions_dir / "run-report-rev-0000.json"
+                rev0_md = revisions_dir / "run-report-rev-0000.md"
+                if prior_json_path.exists():
                     _atomic_write_text(
-                        rev0_json, latest_json_path.read_text(encoding="utf-8")
+                        rev0_json, prior_json_path.read_text(encoding="utf-8")
                     )
-                if latest_md_path.exists():
-                    _atomic_write_text(rev0_md, latest_md_path.read_text(encoding="utf-8"))
+                if prior_md_path.exists():
+                    _atomic_write_text(rev0_md, prior_md_path.read_text(encoding="utf-8"))
                 revisions_list.append(
                     ReportRevisionMetadata(
                         revision=0,
                         run_id=result.run_id,
                         created_at=created_at,
                         note="Archived initial engine report before reporter revision",
-                        json_path=str(rev0_json) if latest_json_path.exists() else "",
-                        markdown_path=str(rev0_md) if latest_md_path.exists() else "",
+                        json_path=str(rev0_json) if prior_json_path.exists() else "",
+                        markdown_path=str(rev0_md) if prior_md_path.exists() else "",
                         vulnerabilities_count=len(result.vulnerabilities),
                         evidence_snapshots_count=max(
                             0, len(result.evidence_snapshots) - len(added_snapshot_ids)
@@ -1830,8 +1864,8 @@ class TrafficReporter:
             next_revision = (
                 max(item.revision for item in revisions_list) + 1 if revisions_list else 1
             )
-            rev_json_path = revisions_dir / f"run.report.rev-{next_revision:04d}.json"
-            rev_md_path = revisions_dir / f"run.report.rev-{next_revision:04d}.md"
+            rev_json_path = revisions_dir / f"run-report-rev-{next_revision:04d}.json"
+            rev_md_path = revisions_dir / f"run-report-rev-{next_revision:04d}.md"
 
             reports_map = dict(result.reports)
             reports_map["json"] = str(latest_json_path)

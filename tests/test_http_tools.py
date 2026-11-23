@@ -81,6 +81,82 @@ def test_redirect_is_not_followed() -> None:
     assert len(requests) == 1
 
 
+def test_cookie_sessions_are_explicit_and_keep_multiple_cookies() -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers.get("cookie")))
+        if request.url.path == "/login":
+            return httpx.Response(
+                200,
+                headers=[
+                    ("Set-Cookie", "session=abc123; Path=/; HttpOnly"),
+                    ("Set-Cookie", "csrf=token456; Path=/form"),
+                ],
+            )
+        return httpx.Response(200)
+
+    kit = Kit(respond)
+    login = kit.call("http_request", "login", url="https://site.test/login", session_id="a")
+    assert not login.is_error
+    kit.call("http_request", "form", url="https://site.test/form", session_id="a")
+    kit.call("http_request", "other", url="https://site.test/other", session_id="a")
+    kit.call("http_request", "anonymous", url="https://site.test/form")
+    kit.call("http_request", "account_b", url="https://site.test/form", session_id="b")
+    kit.call("http_request", "other_host", url="https://else.test/form", session_id="a")
+
+    assert seen[0] == ("/login", None)
+    assert set((seen[1][1] or "").split("; ")) == {"session=abc123", "csrf=token456"}
+    assert seen[2:] == [
+        ("/other", "session=abc123"),
+        ("/form", None),
+        ("/form", None),
+        ("/form", None),
+    ]
+    assert "abc123" not in kit.store.records("run")["login"]["response"]["headers"][0]["value"]
+    assert "abc123" not in kit.store.records("run")["form"]["request"]["headers"][-1]["value"]
+
+
+def test_planner_run_cookie_session_survives_worker_and_expires_with_run() -> None:
+    seen: list[str | None] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        if request.url.path == "/login":
+            return httpx.Response(200, headers={"Set-Cookie": "sid=one; Path=/"})
+        return httpx.Response(200)
+
+    kit = Kit(respond)
+    kit.store.bind_worker("worker_a", "planner_run")
+    kit.tools["http_request"].handler(
+        {"url": "https://site.test/login", "session_id": "account"}, ToolContext("worker_a", "a")
+    )
+    kit.store.discard("worker_a")
+    kit.store.bind_worker("worker_b", "planner_run")
+    kit.tools["http_request"].handler(
+        {"url": "https://site.test/next", "session_id": "account"}, ToolContext("worker_b", "b")
+    )
+    kit.store.discard("worker_b")
+    kit.store.discard("planner_run")
+    kit.store.bind_worker("worker_c", "planner_run")
+    kit.tools["http_request"].handler(
+        {"url": "https://site.test/next", "session_id": "account"}, ToolContext("worker_c", "c")
+    )
+    assert seen == [None, "sid=one", None]
+
+
+def test_session_rejects_explicit_cookie_header() -> None:
+    kit = Kit(lambda request: pytest.fail("request must not be sent"))
+    output = kit.call(
+        "http_request",
+        url="https://site.test/",
+        session_id="account",
+        headers={"Cookie": "sid=manual"},
+    )
+    assert output.is_error
+    assert kit.store.ids("run") == []
+
+
 def test_response_capture_is_capped() -> None:
     kit = Kit(lambda r: httpx.Response(200, text="a" * 500), ToolLimits(max_response_bytes=100))
     output = kit.call("http_request", url="http://localhost")

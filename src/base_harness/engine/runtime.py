@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from itertools import count
 from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
@@ -70,9 +71,11 @@ from base_harness.types import (
     IncompleteWork,
     IntentExecutionSummary,
     IntentTask,
+    ObjectiveOutcome,
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
+    PlannerFinalization,
     RunLifecycleStatus,
     StopReason,
     SynthesisStatus,
@@ -82,6 +85,7 @@ from base_harness.types import (
     VulnerabilityStatus,
     WorkerExecutionArtifact,
     derive_objective_outcome,
+    needs_auth_assessment,
     fit_intents_to_budget,
     redact_event_data,
     to_jsonable,
@@ -164,6 +168,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
     ) -> None:
@@ -173,6 +178,7 @@ class ExplorationEngine:
         self._planner_executor = planner_executor
         self._revalidator = revalidator
         self._exporter = exporter
+        self._permission_gate = permission_gate
         self._clock = clock
 
     def _timestamp(self) -> str:
@@ -254,6 +260,12 @@ class ExplorationEngine:
             worker_run_id: str = "",
             **data: Any,
         ) -> EngineEvent:
+            """Assign sequence and deliver callbacks synchronously in that same order.
+
+            The callback runs under event_lock by design. Moving it outside the lock
+            would let concurrent planner and worker threads deliver events out of order.
+            A slow callback therefore applies backpressure to event producers.
+            """
             nonlocal seq_counter
             name = event.value if isinstance(event, EngineEventType) else str(event)
             with event_lock:
@@ -298,6 +310,11 @@ class ExplorationEngine:
         notify_state()
 
         constraints = objective_spec.constraints
+        # A one-step run still gets one planner decision; larger runs keep one model step
+        # for the optional terminal assessment. All ordinary planner/worker reservations
+        # use this shared work ceiling.
+        assessment_steps = 1 if constraints.max_total_steps > 1 else 0
+        work_step_limit = constraints.max_total_steps - assessment_steps
         run_seconds = constraints.max_run_seconds
         reserve_s = constraints.finalize_reserve_s
         work_deadline = Deadline.after(
@@ -320,7 +337,8 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
-        for round_index in range(1, constraints.max_rounds + 1):
+        rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
+        for round_index in rounds:
             if token.is_cancelled():
                 handle_cancel()
                 break
@@ -335,7 +353,7 @@ class ExplorationEngine:
             rem_intents = (
                 constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
             )
-            rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+            rem_steps = work_step_limit - acc.steps_used - acc.reserved_steps
             rem_tools = (
                 constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
             )
@@ -370,8 +388,8 @@ class ExplorationEngine:
                     ),
                 ),
             )
-            # Reserve the planner's own MAXIMUM cost for this round so the budgets shown to (and
-            # used by) the planner are net of what it will consume; actual cost is <= this.
+            # Advertise the normal planner cost. A decision-validation retry is charged before
+            # intent fitting, so the effective worker plan still respects the shared budget.
             planner_max_steps = (
                 round_spec.constraints.max_planner_steps_per_round
                 if constraints.planner_tools
@@ -481,6 +499,35 @@ class ExplorationEngine:
                 final_error = decision.stop_reason or decision.summary
                 break
 
+            if decision.permission_requests:
+                permitted = False
+                if self._permission_gate is not None:
+                    try:
+                        permitted = self._permission_gate(decision.permission_requests)
+                    except Exception:
+                        permitted = False
+                emit(
+                    EngineEventType.PERMISSION_DECISION,
+                    round_index=round_index,
+                    requests=decision.permission_requests,
+                    approved=permitted,
+                )
+                if not permitted:
+                    acc.record_decision(replace(decision, intents=()))
+                    for pending in decision.intents:
+                        acc.skipped_intent_ids.append(pending.id)
+                        acc.add_incomplete(pending.id, round_index, "permission_denied")
+                        emit(
+                            EngineEventType.INTENT_SKIPPED,
+                            round_index=round_index,
+                            intent_id=pending.id,
+                            reason="permission_denied",
+                        )
+                    final_status = RunLifecycleStatus.FAILED
+                    final_reason = EngineStopReason.PLANNER_ABORTED
+                    final_error = "permission request denied"
+                    break
+
             if decision.intents and work_deadline.insufficient():
                 # The decision arrived (just) too late to start any worker: keep it for the
                 # record but schedule nothing.
@@ -502,7 +549,7 @@ class ExplorationEngine:
             post_rem_intents = (
                 constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
             )
-            post_rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
+            post_rem_steps = work_step_limit - acc.steps_used - acc.reserved_steps
             post_rem_tools = (
                 constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
             )
@@ -620,6 +667,7 @@ class ExplorationEngine:
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         if final_status is RunLifecycleStatus.COMPLETED and (
             final_reason is not EngineStopReason.PLANNER_COMPLETED
+            or needs_auth_assessment(acc.incomplete_work)
         ):
             # The synthesis gets the full reserve carved out of the overall deadline, even when
             # workers used all of the remaining work time (total run <= max_run + abandon grace).
@@ -639,17 +687,19 @@ class ExplorationEngine:
                 deadline=finalize_deadline,
                 token=token,
             )
-            if token.is_cancelled():
-                handle_cancel()  # cancellation during synthesis still settles as CANCELLED
             notify_state()
 
+        if token.is_cancelled():
+            handle_cancel()  # cancellation during synthesis still settles as CANCELLED
         final_state = acc.build_state()
         ended_at = self._timestamp()
         emit(
             EngineEventType.ENGINE_RUN_FINISHED,
             status=final_status,
             stop_reason=final_reason,
-            objective_outcome=derive_objective_outcome(final_status, final_reason),
+            objective_outcome=derive_objective_outcome(
+                final_status, final_reason, final_state.assessed_outcome, final_state.incomplete_work
+            ),
             incomplete_work=len(final_state.incomplete_work),
             synthesis_status=final_state.synthesis_status,
             rounds=final_state.round_index,
@@ -689,11 +739,7 @@ class ExplorationEngine:
         deadline: Deadline | None = None,
         token: CancellationToken | None = None,
     ) -> None:
-        """At most ONE metered, tool-free planner call when stopping for a non-planner reason.
-
-        This may also run after a max_rounds stop (it is not a planning round), but it is metered
-        as 1 planner step and is skipped (status unavailable, no model call) when no step remains.
-        """
+        """Assess existing results with at most one metered, tool-free call."""
         constraints = objective_spec.constraints
         rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
         finalize = getattr(self._planner, "finalize", None)
@@ -702,43 +748,51 @@ class ExplorationEngine:
         detail = ""
         if not callable(finalize):
             detail = "planner does not support finalize"
+        elif constraints.max_total_steps == 1:
+            detail = "one-step budget allows only a planner decision"
         elif rem_steps < 1:
             detail = "no step budget remaining"
         else:
-            steps = 1
             bound = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
             state_now = acc.build_state()
-            outcome, payload = self._call_bounded(
-                lambda: finalize(
+
+            def assess() -> tuple[str, ObjectiveOutcome | None]:
+                result = finalize(
                     objective_spec,
                     state_now,
                     remaining_steps=rem_steps - 1,
                     event_sink=sink,
                     run_id=run_id,
-                ),
-                bound,
-                token,
-            )
-            if outcome == "ok":
-                result = payload
-                steps = max(1, min(int(result.planner_steps), rem_steps))
-                text = str(result.text).strip()
+                )
+                # Older custom finalizers may supply only text.
+                summary = result if isinstance(result, str) else getattr(result, "text", None)
+                assessment = (
+                    result.objective_outcome if isinstance(result, PlannerFinalization) else None
+                )
+                return summary.strip() if isinstance(summary, str) else "", assessment
+
+            acc.record_planner_cost(1, 0)
+            outcome, payload = self._call_bounded(assess, bound, token)
+            status = SynthesisStatus.FAILED
+            if isinstance(sink, _PlannerEventAdapter):
+                sink.close()
+            if outcome == "cancelled" or (token is not None and token.is_cancelled()):
+                detail = "final synthesis stopped after cancellation"
+            elif outcome == "timeout" or isinstance(payload, DeadlineExceeded) or bound.expired():
+                detail = "final synthesis timed out (reserved time exhausted)"
+            elif outcome == "error":
+                detail = str(payload) or type(payload).__name__
+            else:
+                text, assessment = payload
                 if text:
                     status = SynthesisStatus.COMPLETED
+                    if (
+                        assessment is ObjectiveOutcome.ACHIEVED
+                        or assessment is ObjectiveOutcome.INCOMPLETE
+                    ):
+                        acc.assessed_outcome = assessment
                 else:
-                    status = SynthesisStatus.FAILED
-                    detail = "final synthesis was blank"
-            else:
-                status = SynthesisStatus.FAILED
-                if isinstance(sink, _PlannerEventAdapter):
-                    sink.close()
-                if outcome == "timeout":
-                    detail = "final synthesis timed out (reserved time exhausted); call abandoned"
-                elif outcome == "cancelled":
-                    detail = "final synthesis abandoned after cancellation"
-                else:
-                    detail = str(payload) or type(payload).__name__
-            acc.record_planner_cost(steps, 0)
+                    detail = "final synthesis must contain a nonblank summary"
         acc.final_synthesis = text
         acc.synthesis_status = status
         emit(
@@ -749,6 +803,7 @@ class ExplorationEngine:
             chars=len(text),
             detail=detail,
             text=text,
+            assessed_outcome=acc.assessed_outcome,
         )
 
     def _execute_round_intents(
@@ -1102,6 +1157,7 @@ class _RunAccumulator:
         self.incomplete_work: list[IncompleteWork] = []
         self.final_synthesis = ""
         self.synthesis_status = SynthesisStatus.NOT_ATTEMPTED
+        self.assessed_outcome: ObjectiveOutcome | None = None
         # Diagnostics only (not part of ExplorationState): work abandoned on a deadline and what
         # arrived from it later.
         self.abandoned_intents = 0
@@ -1244,6 +1300,19 @@ class _RunAccumulator:
                     self._seen_tool_observations.add(obs_sig)
                     new_observations = True
 
+        login_failures = [
+            act for act in summary.tool_activities
+            if act.tool_name == "browser_login" and act.status is not ToolStatus.OK
+        ]
+        if login_failures:
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "authentication_failed",
+                login_failures[-1].preview or "browser login did not complete",
+                len(login_failures),
+            )
+
         new_transactions = False
         for transaction_id in summary.transaction_ids:
             tx_sig = (summary.worker_run_id, transaction_id)
@@ -1282,13 +1351,14 @@ class _RunAccumulator:
             novel_text = True
 
         if summary.tool_error_count and _only_tool_errors(summary):
-            self.add_incomplete(
-                intent.id,
-                summary.round_index,
-                "tool_errors",
-                summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
-                summary.tool_error_count,
-            )
+            if not login_failures:
+                self.add_incomplete(
+                    intent.id,
+                    summary.round_index,
+                    "tool_errors",
+                    summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
+                    summary.tool_error_count,
+                )
             return False
         if summary.stop_reason is not StopReason.COMPLETED:
             self.add_incomplete(
@@ -1299,11 +1369,7 @@ class _RunAccumulator:
                 summary.tool_error_count,
             )
         progressed = (
-            new_findings
-            or new_transactions
-            or new_assets
-            or new_observations
-            or novel_text
+            new_findings or new_transactions or new_assets or new_observations or novel_text
         )
         if not progressed and summary.stop_reason is StopReason.COMPLETED:
             candidate = summary.target.strip() or summary.intent.strip()
@@ -1403,4 +1469,5 @@ class _RunAccumulator:
             incomplete_work=tuple(self.incomplete_work),
             final_synthesis=self.final_synthesis,
             synthesis_status=self.synthesis_status,
+            assessed_outcome=self.assessed_outcome,
         )

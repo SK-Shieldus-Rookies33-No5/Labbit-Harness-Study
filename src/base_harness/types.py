@@ -132,6 +132,7 @@ class ToolOutput:
     content: str
     findings: tuple[Finding, ...] = ()
     is_error: bool = False
+    synthetic: bool = False  # 합성 테스트 관찰은 성공해도 판정 근거에서 제외한다.
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +141,10 @@ class ToolContext:
 
     run_id: str
     call_id: str
-    evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 이미 끝난(OK) 도구 호출 id
+    evidence_ids: frozenset[str] = frozenset()  # 이번 실행에서 근거로 사용할 수 있는 호출 ID
     timeout_s: float = 30.0
+    scan_check: str = ""  # run_scan에서 전달한 신뢰된 점검 이름
+    scan_target: str = ""  # run_scan에서 전달한 신뢰된 점검 대상
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], "str | ToolOutput"]
@@ -189,6 +192,7 @@ class ToolResult:
     duration_ms: int = 0
     truncated: bool = False
     approval_ref: str = ""  # 이 실행을 허용한 승인 기록(상태 변경 도구)
+    synthetic: bool = False
 
     @property
     def ok(self) -> bool:
@@ -444,8 +448,13 @@ class RunConstraints:
     (0.02초). 취소는 이 경계와 무관하게 실시간 1초 유예 후 CANCELLED로 끝난다.
     기본 max_run_seconds=1800은 이전에 시간 제한이 없던 라이브러리 호출자에게 동작 변경이다
     (30분을 넘는 실행은 deadline_exceeded로 끝난다; 무제한이 필요하면 None).
-    호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다. 플래너 라운드당
-    상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의 기본값은 8/8이다
+    호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다.
+    min_intent_*는 도구를 선택한 워커 intent의 계획 예산 하한이다. 전체 잔여 예산이
+    부족하면 엔진의 배정 단계에서 낮아질 수 있다.
+    max_total_steps가 2 이상이면 마지막 1단계를 선택적 종료 평가용으로 예약한다.
+    max_total_steps=1이면 플래너 결정 1회만 허용하고 종료 평가는 생략한다.
+    플래너 라운드당 상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의
+    기본값은 8/8이다
     (이전 기본값 2/2는 플래너 도구 사용을 사실상 막았다). 두 값은 planner_tools를 쓸 때만
     의미가 있다.
 
@@ -454,11 +463,13 @@ class RunConstraints:
     늦게 끝난 결과는 버려진다(engine/runtime.py 참고).
     """
 
-    max_rounds: int = 4
+    max_rounds: int = 4  # 0이면 실행 시간 제한을 따르는 자동 모드
     max_intents_per_round: int = 4
     max_total_intents: int = 8
     max_total_steps: int = 24
     max_total_tool_calls: int = 60
+    min_intent_steps: int = 0
+    min_intent_tool_calls: int = 0
     max_concurrency: int = 2
     max_no_progress_rounds: int = 2
     stop_on_worker_failure: bool = False
@@ -473,7 +484,6 @@ class RunConstraints:
 
     def __post_init__(self) -> None:
         positive_ints = (
-            "max_rounds",
             "max_intents_per_round",
             "max_total_intents",
             "max_total_steps",
@@ -487,6 +497,12 @@ class RunConstraints:
             value = getattr(self, key)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{key} must be a positive integer")
+        for key in ("min_intent_steps", "min_intent_tool_calls"):
+            value = getattr(self, key)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{key} must be a non-negative integer")
+        if type(self.max_rounds) is not int or self.max_rounds < 0:
+            raise ValueError("max_rounds must be a non-negative integer")
         if (
             type(self.max_planner_tool_calls_per_round) is not int
             or self.max_planner_tool_calls_per_round < 0
@@ -506,6 +522,8 @@ class RunConstraints:
             object.__setattr__(self, key, float(value))
         if self.max_run_seconds is not None and self.finalize_reserve_s >= self.max_run_seconds:
             raise ValueError("finalize_reserve_s must be less than max_run_seconds")
+        if self.max_rounds == 0 and self.max_run_seconds is None:
+            raise ValueError("max_rounds=0 requires max_run_seconds")
         if type(self.stop_on_worker_failure) is not bool:
             raise ValueError("stop_on_worker_failure must be a boolean")
         raw_tools = self.planner_tools
@@ -555,27 +573,7 @@ class IntentTask:
     max_tool_calls: int
     target: str = ""
     rationale: str = ""
-    worker_profile: str = "generic"
-
-
-WORKER_PROFILE_NAMES = ("generic", "bola_idor")
-BOLA_WORKER_TOOLS = frozenset(
-    {
-        "http_request", "http_send", "http_extract", "http_compare",
-        "discover_endpoints", "bola_find_candidates", "bola_replay_plan",
-        "bola_register_inventory", "bola_plan", "bola_verify", "bola_verify_case",
-        "bola_scan_plan", "report_finding",
-    }
-)
-
-
-def allowed_worker_tools(profile: str, available: tuple[str, ...]) -> tuple[str, ...]:
-    """Return permitted tools for a profile from the actual registry."""
-    if profile == "bola_idor":
-        return tuple(name for name in available if name in BOLA_WORKER_TOOLS)
-    if profile == "generic":
-        return tuple(name for name in available if not name.startswith("bola_"))
-    raise ValueError(f"unknown worker profile: {profile}")
+    profile_id: str = "general"
 
 
 class PlannerAction(StrEnum):
@@ -595,6 +593,7 @@ class PlannerDecision:
     stop_reason: str = ""
     planner_steps: int = 1
     planner_tool_calls: int = 0
+    permission_requests: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -703,11 +702,12 @@ class SynthesisStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class PlannerFinalization:
-    """Result of a planner finalize call: free text only, never intents/tools/findings."""
+    """Terminal assessment of existing results; legacy text-only callers omit outcome."""
 
     text: str
     planner_steps: int = 1
     planner_tool_calls: int = 0
+    objective_outcome: ObjectiveOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,6 +797,7 @@ class ExplorationState:
     incomplete_work: tuple[IncompleteWork, ...] = ()
     final_synthesis: str = ""
     synthesis_status: SynthesisStatus = SynthesisStatus.NOT_ATTEMPTED
+    assessed_outcome: ObjectiveOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,8 +893,9 @@ class RunLifecycleStatus(StrEnum):
 class ObjectiveOutcome(StrEnum):
     """Whether the objective was met, independent of the lifecycle status.
 
-    achieved: planner declared COMPLETE. incomplete: engine settled normally but stopped for
-    no_progress / max_rounds / a budget limit. failed: planner error/abort or worker failure.
+    achieved: planner declared COMPLETE or terminal assessment established completion from
+    existing results. incomplete: engine settled normally but lacked an achieved assessment.
+    failed: planner error/abort or worker failure.
     cancelled: cooperative cancellation.
     """
 
@@ -917,13 +919,19 @@ class EngineStopReason(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
 
 
-def derive_objective_outcome(
-    status: RunLifecycleStatus, stop_reason: EngineStopReason | None
-) -> ObjectiveOutcome | None:
-    """The ONE mapping from (lifecycle status, stop reason) to ObjectiveOutcome.
+def needs_auth_assessment(work: Sequence[IncompleteWork]) -> bool:
+    return any(item.reason == "authentication_failed" for item in work)
 
-    Returns None while the run is not terminal. A planner COMPLETE stays ACHIEVED even if earlier
-    intents were budget-dropped or errored: the planner's final judgement is not overridden.
+
+def derive_objective_outcome(
+    status: RunLifecycleStatus,
+    stop_reason: EngineStopReason | None,
+    assessed_outcome: ObjectiveOutcome | None = None,
+    incomplete_work: Sequence[IncompleteWork] = (),
+) -> ObjectiveOutcome | None:
+    """Derive objective outcome from run status, stop reason, and optional assessment.
+
+    A planner COMPLETE with authentication failures requires an explicit final assessment.
     """
     if not status.is_terminal or stop_reason is None:
         return None
@@ -932,6 +940,10 @@ def derive_objective_outcome(
     if status is RunLifecycleStatus.FAILED:
         return ObjectiveOutcome.FAILED
     if stop_reason is EngineStopReason.PLANNER_COMPLETED:
+        if assessed_outcome is ObjectiveOutcome.INCOMPLETE or (
+            assessed_outcome is None and needs_auth_assessment(incomplete_work)
+        ):
+            return ObjectiveOutcome.INCOMPLETE
         return ObjectiveOutcome.ACHIEVED
     if stop_reason in {
         EngineStopReason.PLANNER_ABORTED,
@@ -939,6 +951,8 @@ def derive_objective_outcome(
         EngineStopReason.WORKER_FAILED,
     }:
         return ObjectiveOutcome.FAILED
+    if assessed_outcome is ObjectiveOutcome.ACHIEVED:
+        return ObjectiveOutcome.ACHIEVED
     return ObjectiveOutcome.INCOMPLETE
 
 
@@ -961,6 +975,7 @@ class EngineEventType(StrEnum):
     PLANNER_TOOL_CALL = "planner_tool_call"
     PLANNER_TOOL_RESULT = "planner_tool_result"
     PLANNER_DECISION = "planner_decision"
+    PERMISSION_DECISION = "permission_decision"
     INTENT_SCHEDULED = "intent_scheduled"
     INTENT_STARTED = "intent_started"
     WORKER_EVENT = "worker_event"
@@ -1075,14 +1090,13 @@ class EngineRunResult:
 
     @property
     def completed(self) -> bool:
-        return (
-            self.status is RunLifecycleStatus.COMPLETED
-            and self.stop_reason is EngineStopReason.PLANNER_COMPLETED
-        )
+        return self.objective_outcome is ObjectiveOutcome.ACHIEVED
 
     @property
     def objective_outcome(self) -> ObjectiveOutcome:
-        outcome = derive_objective_outcome(self.status, self.stop_reason)
+        outcome = derive_objective_outcome(
+            self.status, self.stop_reason, self.state.assessed_outcome, self.state.incomplete_work
+        )
         return outcome if outcome is not None else ObjectiveOutcome.FAILED
 
     @property

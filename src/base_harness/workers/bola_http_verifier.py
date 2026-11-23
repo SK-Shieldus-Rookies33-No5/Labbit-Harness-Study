@@ -184,7 +184,9 @@ def run_bola_har_worker(
     harness = Harness(
         config,
         model=plan_client,
-        tools=default_tools(store, limits, auth_store=auth_store, transport=transport),
+        tools=default_tools(
+            store, limits, auth_store=auth_store, transport=transport, legacy_bola=True
+        ),
         store=store,
         auth_store=auth_store,
         approval_prompt=approval_prompt,

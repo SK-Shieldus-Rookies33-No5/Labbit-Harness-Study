@@ -1,0 +1,268 @@
+"""Observe the target application's own request-body preparation without sending its POST."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from base_harness.config import PolicyConfig, read_e2e_secret
+from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+from .browser_permissions import grant_scoped_loopback_access
+
+_ENV_NAME = re.compile(r"HARNESS_E2E_[A-Z0-9_]{1,52}\Z")
+_SECRET_SELECTOR = re.compile(r"password|passwd|secret|token|pin", re.IGNORECASE)
+_READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+class E2EPreparationError(RuntimeError):
+    def __init__(self, stage: str, reason: str) -> None:
+        self.stage = stage
+        super().__init__(reason)
+
+
+def _origin(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+        raise E2EPreparationError("input_validation", "invalid URL")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _browser(playwright: Any) -> Any:
+    try:
+        return playwright.chromium.launch(headless=True, channel="chrome")
+    except Exception as chrome_error:
+        if not Path(playwright.chromium.executable_path).exists():
+            raise E2EPreparationError(
+                "browser_launch", "Chrome or Chromium unavailable"
+            ) from chrome_error
+        try:
+            return playwright.chromium.launch(headless=True)
+        except Exception as exc:
+            raise E2EPreparationError("browser_launch", type(exc).__name__) from exc
+
+
+def _field_value(field: dict[str, Any]) -> str:
+    if "value_env" in field:
+        name = field["value_env"]
+        if not _ENV_NAME.fullmatch(name):
+            raise E2EPreparationError("input_validation", "invalid environment variable name")
+        value = read_e2e_secret(name)
+        if not value:
+            raise E2EPreparationError("input_validation", f"environment variable {name} is unset")
+        return value
+    if field.get("sensitive", False) or _SECRET_SELECTOR.search(field["selector"]):
+        raise E2EPreparationError("input_validation", "sensitive fields require value_env")
+    return field["value"]
+
+
+def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -> dict[str, Any]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise E2EPreparationError("dependency", "Playwright is not installed") from exc
+
+    page_url = args["page_url"]
+    request_url = args.get("request_url")
+    origin = _origin(page_url)
+    if policy.url_scope_error("page_url", page_url) is not None:
+        raise E2EPreparationError("input_validation", "page is outside approved scope")
+    if request_url and (
+        _origin(request_url) != origin
+        or policy.url_scope_error("request_url", request_url) is not None
+        or urlsplit(request_url).fragment
+    ):
+        raise E2EPreparationError("input_validation", "request URL is outside approved scope")
+
+    deadline = time.monotonic() + max(1, timeout_s - 2)
+
+    def remaining_ms() -> int:
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining < 1000:
+            raise E2EPreparationError("deadline", "browser observation deadline exceeded")
+        return min(remaining, 10000)
+
+    with sync_playwright() as playwright:
+        browser = _browser(playwright)
+        try:
+            context = browser.new_context(service_workers="block")
+            try:
+                grant_scoped_loopback_access(context, policy, origin)
+            except Exception as exc:
+                raise E2EPreparationError("browser_permissions", type(exc).__name__) from exc
+            state: dict[str, Any] = {
+                "seen": 0, "captured": [], "other_writes": 0, "inputs_started": False
+            }
+
+            def route_request(route: Any) -> None:
+                request = route.request
+                state["seen"] += 1
+                try:
+                    in_scope = policy.url_scope_error("url", request.url) is None
+                except E2EPreparationError:
+                    in_scope = False
+                if state["seen"] > 60 or not in_scope:
+                    route.abort()
+                elif request.method == "POST" and request_url and request.url == request_url:
+                    state["captured"].append(
+                        {
+                            "method": request.method,
+                            "url": request.url,
+                            "content_type": request.headers.get("content-type", ""),
+                            "body": request.post_data,
+                        }
+                    )
+                    route.abort()  # Observe the application-produced body without transmitting it.
+                elif request.method in _READ_METHODS and (
+                    not state["inputs_started"] or _origin(request.url) == origin
+                ):
+                    route.continue_()
+                else:
+                    state["other_writes"] += 1
+                    route.abort()
+
+            context.route("**/*", route_request)
+            if not hasattr(context, "route_web_socket"):
+                raise E2EPreparationError("websocket_routing", "WebSocket routing is required")
+            context.route_web_socket("**/*", lambda socket: socket.close())
+            page = context.new_page()
+            try:
+                page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms())
+            except Exception as exc:
+                raise E2EPreparationError("page_navigation", type(exc).__name__) from exc
+            if _origin(page.url) != origin:
+                raise E2EPreparationError("origin_check", "page left approved origin")
+            page.wait_for_timeout(300)
+            if args["mode"] == "prepare" and page.url != page_url:
+                raise E2EPreparationError(
+                    "page_gate", f"application navigated to {page.url} before input"
+                )
+            activation = args.get("form_activation_selector")
+            if activation:
+                try:
+                    page.locator(activation).click(timeout=remaining_ms())
+                except Exception as exc:
+                    raise E2EPreparationError("form_activation", type(exc).__name__) from exc
+
+            if args["mode"] == "inspect":
+                inputs = page.locator("input,textarea,select").evaluate_all(
+                    "els => els.map(e => ({tag: e.tagName.toLowerCase(), type: e.type || '', "
+                    "id: e.id || '', name: e.name || '', placeholder: e.placeholder || '', "
+                    "required: !!e.required})).slice(0, 50)"
+                )
+                controls = page.locator("button,[role=tab]").evaluate_all(
+                    "els => els.map(e => ({tag: e.tagName.toLowerCase(), id: e.id || '', "
+                    "type: e.type || '', role: e.getAttribute('role') || '', "
+                    "text: (e.innerText || '').trim().slice(0, 80)})).slice(0, 50)"
+                )
+                notices = page.locator("h1,h2,[role=status]").evaluate_all(
+                    "els => els.map(e => (e.innerText || '').trim().slice(0, 160))"
+                    ".filter(Boolean).slice(0, 20)"
+                )
+                return {
+                    "page_url": page.url,
+                    "inputs": inputs,
+                    "controls": controls,
+                    "notices": notices,
+                    "requests_seen": state["seen"],
+                }
+
+            secrets: list[str] = []
+            state["inputs_started"] = True
+            for field in args["fields"]:
+                value = _field_value(field)
+                if field.get("sensitive", False) or "value_env" in field:
+                    secrets.append(value)
+                try:
+                    page.locator(field["selector"]).fill(value, timeout=remaining_ms())
+                except Exception as exc:
+                    raise E2EPreparationError("field_input", type(exc).__name__) from exc
+            try:
+                page.locator(args["submit_selector"]).click(timeout=remaining_ms())
+            except Exception as exc:
+                if not state["captured"]:
+                    raise E2EPreparationError("form_submit", type(exc).__name__) from exc
+
+            capture_deadline = min(deadline, time.monotonic() + 10)
+            while not state["captured"] and time.monotonic() < capture_deadline:
+                page.wait_for_timeout(50)
+
+            if len(state["captured"]) != 1 or state["other_writes"]:
+                raise E2EPreparationError(
+                    "request_capture", "expected exactly one target POST and no other writes"
+                )
+            captured = state["captured"][0]
+            body = captured["body"]
+            if not isinstance(body, str) or not body or len(body) > 65536:
+                raise E2EPreparationError("request_capture", "request body is empty or too large")
+            if any(secret and secret in body for secret in secrets):
+                raise E2EPreparationError(
+                    "plaintext_check", "sensitive input remains in request body"
+                )
+            return {**captured, "post_sent": False, "sensitive_inputs_absent": True}
+        finally:
+            browser.close()
+
+
+def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
+    """Expose app-driven inspection and request preparation to the planner."""
+
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if arguments["mode"] == "prepare" and not all(
+            key in arguments for key in ("request_url", "fields", "submit_selector")
+        ):
+            return ToolOutput(
+                "prepare requires request_url, fields, and submit_selector", is_error=True
+            )
+        try:
+            result = _observe_app(arguments, policy, context.timeout_s or 60)
+        except E2EPreparationError as exc:
+            return ToolOutput(f"E2E preparation failed at {exc.stage}: {exc}", is_error=True)
+        return ToolOutput(json.dumps(result, ensure_ascii=False))
+
+    field_schema = {
+        "type": "object",
+        "properties": {
+            "selector": {"type": "string", "minLength": 1, "maxLength": 200},
+            "value": {"type": "string"},
+            "value_env": {"type": "string", "pattern": _ENV_NAME.pattern},
+            "sensitive": {"type": "boolean"},
+        },
+        "required": ["selector"],
+        "oneOf": [{"required": ["value"]}, {"required": ["value_env"]}],
+        "additionalProperties": False,
+    }
+    return ToolSpec(
+        name="prepare_e2e_body",
+        description=(
+            "Inspect a scoped app page for input fields, or fill its observed form and capture the "
+            "request body produced by the app's own JavaScript. The target POST is aborted before "
+            "transmission; all other writes and out-of-scope requests are blocked. "
+            "Use mode=inspect "
+            "to discover rendered inputs, then mode=prepare with observed selectors and the exact "
+            "observed POST URL. Supply secrets through a HARNESS_E2E_* environment "
+            "variable named by value_env so they do not enter "
+            "tool arguments. "
+            "This observes an app-generated body; it does not independently prove encryption."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["inspect", "prepare"]},
+                "page_url": {"type": "string"},
+                "request_url": {"type": "string"},
+                "form_activation_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                "fields": {"type": "array", "items": field_schema, "minItems": 1, "maxItems": 20},
+                "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+            },
+            "required": ["mode", "page_url"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+        url_params=("page_url", "request_url"),
+        timeout_s=60,
+    )

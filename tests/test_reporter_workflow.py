@@ -252,9 +252,9 @@ def test_report_workflow_end_to_end_over_http(stack) -> None:
     assert str(run_dir) not in http_rev.text and str(run_dir) not in resp.text
 
     # report markdown has per-vulnerability workflow details
-    md = (run_dir / "run.report.md").read_text()
-    assert "Evidence Workflow" in md
-    assert "No verified evidence found" in md
+    md = (run_dir / "run-report.md").read_text()
+    assert "증거 처리" in md
+    assert "검증된 증거 없음" in md
 
     # event summary
     events = [e for e in manager.get_events("run_one").events if e.event == "report_updated"]

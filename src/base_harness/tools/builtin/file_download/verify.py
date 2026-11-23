@@ -1,0 +1,91 @@
+"""저장된 파일 다운로드 증거를 케이스 계획과 대조해 판정한다."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from threading import Lock
+from typing import Any
+
+from base_harness.prompts import load_prompt
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+from .case import TraversalCase, url_key
+from .verifier import evaluate
+
+
+def file_download_verify_tool(store: TransactionStore, case: TraversalCase) -> ToolSpec:
+    """같은 실행의 모든 관련 HTTP 기록을 순서대로 검증한다."""
+    if not isinstance(case, TraversalCase):
+        raise ValueError("A validated TraversalCase is required")
+    allowed_keys = {url_key(url) for url in case.allowed_urls}
+    recorded: set[str] = set()
+    lock = Lock()
+
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        ids = arguments.get("transaction_ids")
+        if (
+            set(arguments) != {"transaction_ids"}
+            or not isinstance(ids, list)
+            or not 1 <= len(ids) <= 32
+            or any(not isinstance(cid, str) or not 1 <= len(cid) <= 128 for cid in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            return ToolOutput("Use 1..32 distinct HTTP transaction IDs only", is_error=True)
+
+        records = []
+        failed = 0
+        try:
+            # ids() takes one ordered snapshot. Use original records for exact evidence quotes.
+            for cid in store.ids(context.run_id):
+                record = store.get(context.run_id, cid)
+                if record is None or url_key(record["request"]["url"]) not in allowed_keys:
+                    continue
+                if record.get("run_id") != context.run_id or record.get("transaction_id") != cid:
+                    return ToolOutput("Stored HTTP evidence identity mismatch", is_error=True)
+                execution = record.get("execution") or {}
+                if (
+                    record.get("response") is None
+                    or cid not in context.evidence_ids
+                    or execution.get("error")
+                    or execution.get("timeout")
+                ):
+                    failed += 1
+                else:
+                    records.append(record)
+            if ids != [r["transaction_id"] for r in records]:
+                return ToolOutput(
+                    "Include all successful endpoint samples in collection order", is_error=True
+                )
+            finding = evaluate(case, records, failed_attempts=failed)
+            output = ToolOutput(
+                json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return ToolOutput("Invalid stored HTTP evidence", is_error=True)
+        with lock:
+            if context.run_id in recorded:
+                return ToolOutput("A finding is already recorded for this run", is_error=True)
+            recorded.add(context.run_id)
+        return output
+
+    return ToolSpec(
+        name="file_download_verify",
+        description=load_prompt("tools/file_download_verify/description.md"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "transaction_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 128},
+                }
+            },
+            "required": ["transaction_ids"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )

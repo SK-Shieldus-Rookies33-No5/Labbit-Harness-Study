@@ -1,0 +1,1 @@
+Verify the operator-configured controlled-file download case using all successful stored HTTP transaction IDs in collection order. Record one deterministic finding from the stored evidence. The model supplies no verdict or policy.

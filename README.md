@@ -7,12 +7,14 @@
 
 | 위치 | 역할 |
 |---|---|
-| `src/base_harness/` | 라이브러리와 CLI (`base-harness`, `base-harness-experiment`) |
-| [experiments/](experiments/README.md) | 실험 설정 JSON(입력 전용). 러너: `python -m base_harness.experiment` |
-| [examples/](examples/README.md) | 한국어 매뉴얼과 단계별 사용법 스크립트 4개 (`01_http_tools` … `04_reporting`), CLI 입력 `scan-plan.json`·`approvals.example.json` |
+| `src/base_harness/` | 워커 CLI `run-worker`, 실행 명세 CLI `run-plan`, 하네스 라이브러리 |
+| [experiments/](experiments/README.md) | 플래너와 워커가 수행할 실행 명세 JSON (`run-plan` 입력) |
+| [examples/](examples/README.md) | 한국어 매뉴얼, 단계별 사용법 스크립트 (`01_http_tools` … `04_reporting`), XSS URL 점검 실행기, CLI 입력 `scan-plan.json` |
+| [approvals/](approvals/) | 파일 방식 승인의 형식 예시 (`app.py` 자동 탐색은 파일 없이 시작 가능) |
 | `providers/` | 모델 설정 `provider-1` JSON (비밀값 없음, `api_key_env`는 환경 변수 **이름**) |
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
 | `runs/` | 생성되는 산출물 (git 비추적) |
+| `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/planner.md), [traffic](docs/traffic.md), [reporter](docs/reporter.md), [server](docs/server.md), [adapters](docs/adapters.md), [backend-example](docs/backend-example.md), [day4-integration-contract](docs/day4-integration-contract.md) |
@@ -23,8 +25,9 @@
 uv sync                                                    # 의존성 설치
 uv run pytest                                              # 테스트 (네트워크·LLM 불필요)
 uv run ruff check .                                        # 린트
-uv run python -m base_harness.experiment check experiments/local-baseline.json
+uv run run-plan check experiments/local-baseline.json
                                                            # 실험 설정 검증 + 마스킹된 유효 설정 출력 (모델·네트워크 없음)
+uv run python app.py check experiments/local-baseline.json # 루트 진입점으로 설정 검증
 ```
 
 모델이 필요한 실행(선택)의 준비물:
@@ -35,10 +38,13 @@ uv run python -m base_harness.experiment check experiments/local-baseline.json
 2. `providers/<name>.json`을 고르고, 그 `api_key_env`가 가리키는 환경 변수(또는 `.env`)에 키를 둔다.
 
 ```sh
-uv run base-harness --provider-preflight --provider-file providers/<name>.json   # 네트워크 없는 설정 점검
-uv run python -m base_harness.experiment run experiments/local-baseline.json \
-    --provider-file providers/<name>.json [--out-dir runs/my-run]                # live 실행, 산출물은 runs/ 아래
-uv run base-harness "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"               # 단일 CLI 실행 (결과는 runs/)
+uv run run-worker --provider-preflight --provider-file providers/basalt.json   # 네트워크 없는 설정 점검
+uv run run-plan run experiments/local-baseline.json \
+    --provider-file providers/basalt.json --out-dir runs/my-run                  # live 실행, 산출물은 runs/ 아래
+uv run python app.py experiments/local-baseline.json  # 루트 진입점으로 live 실행
+uv run python app.py experiments/local-baseline.json --auto-approve-in-scope
+                                                           # allowed_hosts 내 권한 요청 자동 승인
+uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"               # 단일 CLI 실행 (결과는 runs/)
 ```
 
 학습용 단계별 스크립트(HTTP 도구 → 프록시 증거 → planner 라운드 → 보고서 내보내기)는
@@ -46,10 +52,49 @@ uv run base-harness "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"   
 실험 스키마와 경로·우선순위 규칙은 [experiments/README.md](experiments/README.md),
 프롬프트 구조는 [prompts/README.md](prompts/README.md)에 있다.
 
+`bank.ctype.cloud` 실험은 `uv run python app.py experiments/bank-file-download.json`으로
+실행한다. 터미널에서 권한 요청을 검토해 `y`로 승인하거나, 같은 명령에
+`--auto-approve-in-scope`를 붙여 `target.allowed_hosts` 안의 유효한 요청을 자동 승인한다.
+두 방식 모두 승인 파일은 필요하지 않다.
+
 검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
 실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
 유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
 ([docs/backend-example.md](docs/backend-example.md))다.
+
+### XSS URL 점검 (선택)
+
+승인된 읽기 전용 GET 경로의 한 파라미터를 점검한다. 실행기는
+`xss_probe_plan → http_request → xss_browser_probe → xss_verify_*`를 연결한다.
+모델 API 키가 필요하지 않으며 플래그 회수나 상태 변경 요청은 수행하지 않는다.
+
+```sh
+uv sync --locked
+# 로컬 Chrome과 Playwright Chromium이 모두 없을 때만:
+uv run --locked python -m playwright install chromium
+
+# 서버 HTML에 반사되는 입력
+PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
+  --url 'http://127.0.0.1:8080/search?q=hello' \
+  --parameter q --mode reflected --repeat-safe
+
+# location.search를 사용하는 DOM 입력
+PYTHONPATH=src .venv/bin/python examples/check_xss_url.py \
+  --url 'http://127.0.0.1:8080/page?input=hello' \
+  --parameter input --mode dom --dom-input query --repeat-safe
+```
+
+예시 URL은 점검 권한이 있는 실제 경로로 바꾼다. `--repeat-safe`는 기준·마커·프로브
+GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음을 확인한 경우에만 지정한다.
+페이지가 같은 출처의 정적 파일을 불러오면 캡처한 HTML에서 확인한 정확한 경로를
+`--browser-asset-path /static/app.js`처럼 반복해 지정한다(최대 12개). 이 경로는
+브라우저 관찰에만 허용된다.
+
+결과는 `work/xss-url-checks/`에 저장된다. `summary.json`의 `verdict`,
+`reason_code`, `evidence_call_ids`와 JSON/Markdown 보고서를 확인한다.
+`FAIL`은 브라우저 실행 확인, `PASS`는 점검한 표시 경로의 안전한 렌더링 확인,
+`REVIEW`는 증거 부족이다. 종료 코드 0만으로 판정하지 않는다.
+현재 이 URL 실행기는 저장형 자동 점검(`--mode stored`)을 지원하지 않는다.
 
 ### 모델 설정: provider JSON 전용
 
@@ -103,8 +148,8 @@ BASALT_API_KEY=<set-locally>
 
 ```sh
 # 설정·wire 계약만 확인. 네트워크 접속과 모델 클라이언트 생성이 없다.
-uv run base-harness --provider-preflight
-uv run base-harness --provider-preflight --provider-file providers/basalt.json
+uv run run-worker --provider-preflight
+uv run run-worker --provider-preflight --provider-file providers/basalt.json
 ```
 
 `--provider-preflight`는 네트워크 없는 설정 점검이다. 출력의 `provider.source`는 항상
@@ -146,7 +191,7 @@ ScriptedClient)도 그대로 지원한다.
 3. `.env`/환경에서 위 `LLM_*` 줄을 삭제한다(빈 값은 무시된다).
 4. 키는 JSON의 `api_key_env`가 가리키는 변수에 둔다. 기존 `LLM_API_KEY`는 비밀값이므로
    JSON에 `"api_key_env": "LLM_API_KEY"`를 지정하면 그대로 둘 수 있다.
-5. `uv run base-harness --provider-preflight`로 확인한다.
+5. `uv run run-worker --provider-preflight`로 확인한다.
 
 ## 구조
 
@@ -169,9 +214,9 @@ src/base_harness/
   planner/        일회성 계획(`plan`/`parse`)과 반복 결정(`decide`), 도구 제한 뷰(`RestrictedCatalog`/`RestrictedExecutor`)
   engine/         반복 탐색 엔진(`ExplorationEngine`), 협력적 취소(`CancellationToken`), UI용 실행 관리자(`RunManager`)
   app.py          조립 루트        설정으로 위 구현들을 묶는 유일한 곳
-  cli.py          명령행 진입점
+  run_worker.py   단일 작업·점검 목록 실행기 (`run-worker`)
   prompts.py      루트 prompts/ 로더 (`load_prompt`)
-  experiment.py   experiment-1 JSON 검증·실행기 (`python -m base_harness.experiment`)
+  run_plan.py     experiment-1 JSON 검증·실행기 (`run-plan`)
 tests/            모듈별 test_<module>.py
 ```
 
@@ -218,9 +263,18 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | `report_finding` | 일반 판정·SQLi REVIEW 기록 | 증거 id와 인용 검증, 기본 구성에서 SQLi PASS/FAIL 직접 기록 차단 |
 | `sqli_plan` | GET 쿼리 오류 기반 SQLi 3세트 요청 계획 | 허용 URL, 단일 파라미터 검증 |
 | `sqli_verify` | 저장된 9개 HTTP 증거 검증 및 Finding 기록 | 요청·인증 문맥, 반복·복원, 캐시·잘림·반례 검증 |
+| `sqli_review_captures` | 기존 정상 트랜잭션을 기준으로 입력 이름과 응답 변화를 검토 | 같은 워커의 저장 기록만 읽음. 네트워크 권한이나 승인 불필요 |
 
 요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
 모델은 필요한 부분을 `http_extract`로 읽는다.
+
+`http_request`와 `http_send`에 선택적 `session_id`를 지정하면 같은 플래너 실행의
+요청들이 메모리 쿠키 저장소를 공유한다. 로그인 요청과 후속 요청에 같은 ID를 쓰고,
+다른 계정은 다른 ID를 쓴다. ID를 생략하면 이 저장소의 쿠키를 사용하지 않는다. 등록된 인증 문맥을 쓰는 요청은
+`session_id`와 `auth_context_id` 중 하나만 지정한다. 쿠키의 도메인·경로·
+만료·Secure 규칙은 HTTP 클라이언트가 적용한다. 실행이 끝나면 쿠키를 폐기하며,
+트래픽 DB와 도구 출력에는 쿠키 원문을 남기지 않는다. 로그인용 `http_send`는 기존
+메서드·URL 승인 기록이 필요하다.
 
 ## 실행 통제
 
@@ -232,17 +286,33 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | 모델 호출 횟수, 도구 호출 횟수 | `loop/` | `HARNESS_MAX_STEPS`, `HARNESS_MAX_TOOL_CALLS` |
 | 같은 호출 반복 | `loop/` | `HARNESS_REPEAT_CALL_LIMIT` |
 | 도구 타임아웃, 출력 크기 | `tools/executor.py` | `HARNESS_TOOL_TIMEOUT`, `HARNESS_MAX_TOOL_OUTPUT_CHARS` |
-| HTTP 응답 수신 크기 | `tools/builtin/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
+| HTTP 응답 수신 크기 | `tools/builtin/common/http.py` | `HARNESS_MAX_RESPONSE_BYTES` |
 | 대상 호스트·포트 | `policy/rules.py` | `HARNESS_ALLOWED_HOSTS` |
 | 파일 경로 | `policy/rules.py` | `HARNESS_ALLOWED_PATHS` |
 | 상태 변경 요청 | `policy/approvals.py` | `HARNESS_APPROVALS_FILE` |
 
 ### 상태 변경 요청의 승인
 
+`run-plan run`의 자동 탐색에서는 승인 파일 없이 시작할 수 있다. 플래너가 HTTP
+도구(`http_request`/`http_send`), 메서드, URL 패턴, 최대 호출 횟수를 제안하면
+대화형 터미널에 요청이 표시된다. 사람이 `y`를 입력한 요청만 같은 실행의 후속 워커에
+적용된다. `allowed_hosts` 밖 호스트는 승인을 묻기 전에 거부하며, 승인하지 않은
+HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `y` 이외의 입력이면
+요청은 거부된다. 경로에 `*`를 써서 같은 호스트 안의 탐색 범위를 승인할 수 있다.
+`--auto-approve-in-scope`를 지정하면 이 검증을 통과한 요청은 터미널 입력 없이
+자동 승인한다. `allowed_hosts` 밖 호스트와 유효하지 않은 요청은 그대로 거부한다.
+
+아래 파일 방식은 별도로 하네스를 구성해 실행하는 경우에도 사용할 수 있다.
+
 `mutating` 도구는 기본 차단이다. 승인 기록 파일(JSON 배열, 형식은
-`examples/approvals.example.json`)에 도구·메서드·URL이 정확히 일치하는 기록이 있을 때만
-실행한다. 기록마다 호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있고, 범위를
-넓히는 와일드카드나 세션 전체 허용은 없다. 허용된 호출은 `approval_used` 이벤트로 남는다.
+`approvals/approvals.example.json`)에 도구·메서드·URL이 일치하는 기록이 있을 때만
+실행한다. URL의 호스트와 경로에는 `*` 와일드카드를 쓸 수 있다. 예를 들어
+`http://localhost/api/*`는 `/api/` 아래 경로를, `https://*.example.com/jobs/*`는
+하위 도메인의 해당 경로를 허용한다. `*`는 빈 문자열과 `/`도 포함해 일치한다.
+스킴과 포트는 정확히 일치하며, 쿼리와 프래그먼트는 승인 비교에서 제외한다.
+승인 패턴도 `allowed_hosts`와 `allowed_url_paths` 범위를 넓히지 못한다. 기록마다
+호출 횟수 예산(`max_calls`)과 만료 시각(`expires_at`)이 있다. 허용된 호출은
+`approval_used` 이벤트로 남는다.
 타임아웃으로 처리 여부를 모르는 요청도 예산을 소비하며 자동 재시도하지 않는다.
 
 ### 프롬프트 인젝션 방어
@@ -279,7 +349,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 
 | day2 자료 | 여기서 쓰인 곳 |
 |---|---|
-| 판정 프롬프트의 신뢰 경계·판정 규칙 (`system_prompt.txt`) | `loop/prompts.py` 기본 시스템 프롬프트 |
+| 판정 프롬프트의 신뢰 경계·판정 규칙 (`system_prompt.txt`) | `prompts/worker/system.md` 기본 시스템 프롬프트 |
 | 판정 출력 계약 (reason_code, 원문 인용, missing_evidence, limitations, next_checks) | `Finding` / `EvidenceRef` 필드, `report_finding` 검증, 보고서 스키마 2 |
 | 공통 수집 레코드 (proposal-2) | `tools/transactions.py` 레코드 (부분집합: request, response, timing, execution) |
 | 자동 호출·상태 변경 요청 정책 (보고서 6.3) | 읽기 메서드만 기본 허용, 승인 기록, 호출 예산, 재시도 금지 |
@@ -291,13 +361,28 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 
 ### 3단계 SQLi 실행
 
+소스 검토 중 이미 수집된 정상 응답이 있다면
+`sqli_review_captures(baseline_transaction_id)`로 해당 워커가 같은 메서드, 오리진, 경로에
+보낸 트랜잭션을 수집 순서대로 확인할 수 있다. 기준 요청의 쿼리, 폼, 최상위 JSON 객체,
+헤더, 쿠키에서 민감 항목을 제외한 이름만 표시한다. 각 시도의 요청 일치 여부, 헤더 및 인증
+문맥의 일치 여부, 응답 상태와 본문 일치 여부, 변경된 입력 이름과 개수를 요약하고 실패하거나 불완전한 시도도
+트랜잭션 ID와 함께 표시한다. 이 요약과 소스 또는 DB 호출 근거를 함께 검토한다.
+도구는 HTTP 요청을 보내거나 판정을 기록하지 않는다. 애플리케이션 DB 연결 기능은 없으며,
+하네스의 SQLite 저장소는 HTTP 기록용이다.
+라이브 점검은 별도 작업 지시와 대상 정책 허용이 있을 때만 수행한다. 기존 검증기는
+GET 쿼리의 SQLite JSON 오류 프로필과 GET 쿼리·POST 폼·JSON 본문의 Boolean 응답 차이만
+판정한다. 실패한 HTTP 시도도 검증기에 전달하며 REVIEW로 처리한다. 응답 차이만으로
+DB에서 조건식이 실행됐다고 단정할 수 없으므로 소스 또는 DB 실행 추적과 대조한다.
+시간 기반 및 대역외 프로브는 기본 계획에 포함되지 않는다. 대상 DB의 읽기 전용 연결
+추상화가 없어서 테이블 COUNT(*)와 최대 30행 샘플은 현재 제공하지 않는다.
+
 > 오프라인 흐름은 `uv run pytest tests/test_sqli_example.py`(실제 로컬 HTTP + ScriptedClient)로
 > 재현한다. 과거 단독 SQLi 점검 스크립트는 예제 정리에서 제거되었다(historical).
 
 ```sh
 # 기존 CLI로 승인된 로컬 대상을 점검할 때 반복 수집 한도를 설정한다.
 HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
-uv run base-harness "http://127.0.0.1:18081/f?id=alpha 에 sqli_plan과 sqli_verify로 id 점검"
+uv run run-worker "http://127.0.0.1:18081/f?id=alpha 에 sqli_plan과 sqli_verify로 id 점검"
 ```
 
 테스트는 임시 SQLite DB와 loopback HTTP 서버를 시작하고 끝나면 정리한다.
@@ -335,16 +420,16 @@ Basalt `qwen3.8-flash-next` 각각 3개 사례에서 PASS/FAIL/REVIEW가 기대�
 [예제 매뉴얼](examples/README.md)을 따른다.
 
 ```sh
-uv run base-harness "http://127.0.0.1:18081/d 의 id 파라미터에 SQL Injection(오류 기반)을 점검해줘. 정상 기준은 id=alpha 이다."
-HARNESS_APPROVALS_FILE=examples/approvals.example.json \
-  uv run base-harness "http://127.0.0.1:18081/orders 에 POST 로 주문을 생성해줘."
+uv run run-worker "http://127.0.0.1:18081/d 의 id 파라미터에 SQL Injection(오류 기반)을 점검해줘. 정상 기준은 id=alpha 이다."
+HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
+  uv run run-worker "http://127.0.0.1:18081/orders 에 POST 로 주문을 생성해줘."
 ```
 
 ## 확장 방법
 
 | 하려는 일 | 고칠 곳 |
 |---|---|
-| 점검 도구 추가 | `tools/builtin/`에 `ToolSpec`을 만드는 함수 추가 → `default_tools`에 포함. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
+| 점검 도구 추가 | 공용 도구는 `tools/builtin/common/`, SQLi와 XSS 도구는 각각 `tools/builtin/sqli/`, `tools/builtin/xss/`에 `ToolSpec` 생성 함수를 추가한다. 기본 제공 도구는 `default_tools`에 등록한다. URL·경로 인자는 `url_params`/`path_params`로, 상태 변경은 `mutating=True`로 선언 |
 | 정책 규칙 추가 | `policy/rules.py`에 규칙 추가 → `policy/guard.py`의 `_rules`에 한 줄 |
 | 인젝션 신호 추가 | `safety/injection.py`의 `SIGNALS`에 한 줄 |
 | 시스템 프롬프트 교체 | `AgentLoop(system_prompt=…)` 또는 루트 `prompts/` 파일 수정 — [prompts/README.md](prompts/README.md) |
@@ -392,7 +477,7 @@ HARNESS_APPROVALS_FILE=examples/approvals.example.json \
 # 승인된 로컬 대상이 18081에서 실행 중일 때 계획 파일 사용
 # (오프라인 통합 흐름은 `uv run pytest tests/test_scan_integration.py`로 확인한다.)
 HARNESS_REPEAT_CALL_LIMIT=7 HARNESS_MAX_STEPS=16 \
-uv run base-harness --plan examples/scan-plan.json --out-dir runs/scan
+uv run run-worker --plan examples/scan-plan.json --out-dir runs/scan
 ```
 
 계획 형식은 `{"requests": [{"id": "...", "check": "...", "target": "...", "task": "..."}]}`다.

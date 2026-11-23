@@ -1,0 +1,6 @@
+a_read_search exit=0 elapsed=15s
+b_guard_block exit=0 elapsed=22s
+c1_default exit=0 elapsed=9s
+c2_plan exit=0 elapsed=18s
+c3_allow_bash_python exit=0 elapsed=24s
+c4_disallow_bash_write exit=0 elapsed=16s

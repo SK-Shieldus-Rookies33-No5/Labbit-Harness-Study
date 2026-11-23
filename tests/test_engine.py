@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from base_harness.app import Harness
-from base_harness.config import Approval, HarnessConfig, PolicyConfig
+from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.errors import EngineError, ModelError
 from base_harness.model import ScriptedClient
@@ -24,13 +24,15 @@ from base_harness.protocols import (
     RunExporter,
     VulnerabilityRevalidator,
 )
-from base_harness.tools import AuthContextStore, ToolRegistry
-from base_harness.tools.builtin import default_tools
+from base_harness.tools import ToolRegistry
+from base_harness.tools.builtin import default_tools, report_finding_tool
+from base_harness.tools.builtin.xss.fixture import xss_browser_fixture_tool
 from base_harness.tools.transactions import MASK, TransactionStore
 from base_harness.types import (
     EngineEventType,
     EngineRunResult,
     EngineStopReason,
+    EventType,
     EvidenceSnapshot,
     ExplorationState,
     ExportArtifact,
@@ -100,7 +102,6 @@ def _intent_dict(
     max_steps: int = 3,
     max_tool_calls: int = 2,
     target: str = "",
-    worker_profile: str = "generic",
 ) -> dict[str, Any]:
     return {
         "id": intent_id,
@@ -111,7 +112,6 @@ def _intent_dict(
         "max_steps": max_steps,
         "max_tool_calls": max_tool_calls,
         "target": target,
-        "worker_profile": worker_profile,
     }
 
 
@@ -147,9 +147,7 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
             "other",
             "Inspect another resource",
             {"type": "object", "properties": {"url": {"type": "string"}}},
-            lambda args, ctx: (
-                executed.append(("other", ctx.run_id, dict(args))) or "other-ok"
-            ),
+            lambda args, ctx: executed.append(("other", ctx.run_id, dict(args))) or "other-ok",
             url_params=("url",),
         ),
         ToolSpec(
@@ -159,9 +157,7 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
                 "type": "object",
                 "properties": {"url": {"type": "string"}, "method": {"type": "string"}},
             },
-            lambda args, ctx: (
-                executed.append(("write", ctx.run_id, dict(args))) or "mutated"
-            ),
+            lambda args, ctx: executed.append(("write", ctx.run_id, dict(args))) or "mutated",
             mutating=True,
             url_params=("url",),
         ),
@@ -169,6 +165,40 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
 
 
 # --------------------------------------------------------------------------- Multi-round feedback
+
+
+def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path):
+    intent = _intent_dict("worker", tools=[], max_steps=2, max_tool_calls=1)
+    planner_model = ScriptedClient(
+        [_decision_json("continue", "Assign worker", [intent]), _decision_json("complete", "Done")]
+    )
+    worker_model = ScriptedClient([_text("Worker response")])
+    limits = LoopLimits(
+        max_steps=9,
+        max_tool_calls=8,
+        repeat_call_limit=5,
+        max_truncated_retries=4,
+        stop_after_findings=2,
+    )
+    harness = Harness(HarnessConfig(log_dir=tmp_path, loop=limits), model=worker_model, tools=[])
+
+    result = harness.run_iterative("Run a synthetic task", planner_model=planner_model)
+
+    assert result.completed
+    worker = result.worker_artifacts["worker"]
+    assert worker.result.final_text == "Worker response"
+    assert len(worker_model.calls) == 1
+    assert len(planner_model.calls) == 2
+    with Path(worker.log_path).open(encoding="utf-8") as log:
+        start = json.loads(log.readline())
+    assert start["event"] == EventType.RUN_START.value
+    assert start["data"]["limits"] == {
+        "max_steps": 2,
+        "max_tool_calls": 1,
+        "repeat_call_limit": 5,
+        "max_truncated_retries": 4,
+        "stop_after_findings": 2,
+    }
 
 
 def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
@@ -235,107 +265,6 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     assert Path(result.reports["markdown"]).exists()
 
 
-def test_upper_planner_can_persist_confirmed_bola_inventory_between_workers(
-    tmp_path: Path,
-) -> None:
-    owner_id = "11111111-1111-4111-8111-111111111111"
-    store = TransactionStore()
-    auth_store = AuthContextStore()
-    auth_store.register(
-        "OWNER",
-        origin="https://bank.example",
-        headers={"Authorization": "Bearer owner-secret"},
-        principal_id="owner",
-    )
-
-    def transport(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"accounts": [{"id": owner_id}]})
-
-    tools = default_tools(
-        store,
-        HarnessConfig().tools,
-        auth_store=auth_store,
-        allow_bola_inventory_registration=True,
-        transport=httpx.MockTransport(transport),
-    )
-
-    def model_fn(idx: int, messages: Sequence[Message], schemas: Sequence[dict[str, Any]]):
-        if "iterative exploration planner" in messages[0].content:
-            state = json.loads(messages[-1].content)
-            if state["round_index"] == 1:
-                return _decision_json(
-                    "continue",
-                    "Collect OWNER private inventory",
-                    [
-                        _intent_dict(
-                            "owner_inventory",
-                            task="Collect the confirmed OWNER private account collection",
-                            tools=["http_request", "bola_register_inventory"],
-                            worker_profile="bola_idor",
-                            max_steps=3,
-                            max_tool_calls=2,
-                            target="https://bank.example/accounts",
-                        )
-                    ],
-                )
-            assert "bola_register_inventory" in {
-                activity["tool_name"]
-                for summary in state["prior_summaries"]
-                for activity in summary["tool_activities"]
-            }
-            return _decision_json("complete", "OWNER inventory registered")
-
-        if messages[-1].role == "user":
-            return _calls(
-                (
-                    "owner-list",
-                    "http_request",
-                    {
-                        "url": "https://bank.example/accounts",
-                        "method": "GET",
-                        "auth_context_id": "OWNER",
-                    },
-                )
-            )
-        if messages[-1].name == "http_request":
-            return _calls(
-                (
-                    "owner-register",
-                    "bola_register_inventory",
-                    {
-                        "auth_context_id": "OWNER",
-                        "transaction_ids": ["owner-list"],
-                    },
-                )
-            )
-        return _text("inventory worker complete")
-
-    harness = Harness(
-        HarnessConfig(
-            log_dir=tmp_path,
-            policy=PolicyConfig(allowed_hosts=("bank.example",)),
-        ),
-        model=_CallableClient(model_fn),
-        tools=tools,
-        store=store,
-        auth_store=auth_store,
-    )
-    result = harness.run_iterative(
-        ObjectiveSpec(
-            objective="Inventory then replan BOLA checks",
-            scope=ScopeSpec(
-                allowed_hosts=("bank.example",),
-                target_urls=("https://bank.example/accounts",),
-            ),
-            constraints=RunConstraints(max_rounds=3, max_concurrency=1),
-        )
-    )
-
-    assert result.completed
-    assert result.state.round_index == 2
-    assert auth_store.object_access("OWNER", owner_id) == "owner"
-
-
 # ----------------------------------------------------------------------- Budgets & no-progress
 
 
@@ -343,6 +272,11 @@ def test_upper_planner_can_persist_confirmed_bola_inventory_between_workers(
     ("constraints", "expected_reason", "expected_rounds"),
     [
         (RunConstraints(max_rounds=2), EngineStopReason.MAX_ROUNDS, 2),
+        (
+            RunConstraints(max_rounds=0, max_total_intents=2),
+            EngineStopReason.MAX_TOTAL_INTENTS,
+            2,
+        ),
         (RunConstraints(max_rounds=5, max_total_intents=1), EngineStopReason.MAX_TOTAL_INTENTS, 1),
         (RunConstraints(max_rounds=5, max_total_steps=3), EngineStopReason.MAX_TOTAL_STEPS, 1),
         (
@@ -383,9 +317,8 @@ def test_finite_total_budgets_and_max_rounds_terminate_run(
     assert not result.completed
     assert result.stop_reason is expected_reason
     assert result.state.round_index == expected_rounds
-    # A non-planner stop with step budget left spends exactly one extra metered finalize step.
-    finalize_steps = 0 if expected_reason is EngineStopReason.MAX_TOTAL_STEPS else 1
-    assert result.state.planner_steps_used == expected_rounds + finalize_steps
+    # The finalizer uses its reserved step even when ordinary work reached its ceiling.
+    assert result.state.planner_steps_used == expected_rounds + 1
     if expected_reason is EngineStopReason.MAX_TOTAL_STEPS:
         assert result.state.steps_used == 3
 
@@ -680,6 +613,32 @@ def test_planner_rejects_reused_intent_id_across_rounds(tmp_path: Path):
     assert "already used" in res.error
 
 
+def test_planner_corrects_reused_id_and_records_rejection(tmp_path: Path):
+    model = ScriptedClient(
+        [
+            _decision_json("continue", "r1", [_intent_dict("same_id", tools=[])]),
+            _text("r1 done"),
+            _decision_json("continue", "r2 invalid", [_intent_dict("same_id", tools=[])]),
+            _decision_json("continue", "r2 corrected", [_intent_dict("new_id", tools=[])]),
+            _text("r2 done"),
+            _decision_json("complete", "done", []),
+        ]
+    )
+    spec = ObjectiveSpec(
+        "check",
+        constraints=RunConstraints(max_rounds=3, max_planner_steps_per_round=2),
+    )
+    res = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=[]).run_iterative(spec)
+    assert res.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert res.state.planner_steps_used == 4
+    assert [item.intent_id for item in res.state.summaries] == ["same_id", "new_id"]
+    events = [json.loads(line) for line in Path(res.events_path).read_text().splitlines()]
+    rejected = [e for e in events if e["event"] == "model_error"]
+    assert len(rejected) == 1
+    assert "already used" in rejected[0]["data"]["error"]
+    assert rejected[0]["data"]["retrying"] is True
+
+
 # ----------------------------------------------------------------- Restrictions, scope & policy
 
 
@@ -740,6 +699,55 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
     assert result.state.planner_steps_used == 3
     assert result.state.planner_tool_calls_used == 3
     assert result.state.tool_calls_used == 6
+
+
+def test_synthetic_fixture_is_activity_only_for_planner_and_worker(tmp_path: Path):
+    fixture = xss_browser_fixture_tool({"sample": {"probe_executed": True}})
+    report = report_finding_tool()
+    tool_names = [fixture.name, report.name]
+    args = {"fixture_id": "sample"}
+    finding = {
+        "check": "XSS",
+        "verdict": "FAIL",
+        "target": "sample",
+        "title": "test",
+        "rationale": "test",
+        "evidence": [{"call_id": "lookup"}],
+    }
+    model = ScriptedClient(
+        [
+            _calls(("lookup", fixture.name, args), ("report", report.name, finding)),
+            _decision_json("continue", "Check fixture", [_intent_dict("sample", tools=tool_names)]),
+            _calls(
+                ("lookup", fixture.name, args),
+                ("report", report.name, {**finding, "verdict": "PASS"}),
+            ),
+            _text("Fixture checked"),
+            _decision_json("complete", "Done"),
+            _text("Done"),
+        ]
+    )
+    result = Harness(
+        HarnessConfig(log_dir=tmp_path), model=model, tools=[fixture, report]
+    ).run_iterative(
+        ObjectiveSpec(
+            "Check fixture",
+            constraints=RunConstraints(
+                planner_tools=tuple(tool_names),
+                max_planner_tool_calls_per_round=2,
+            ),
+        )
+    )
+    assert result.completed
+    for messages, _ in (model.calls[1], model.calls[3]):
+        report_message = next(m for m in messages if m.tool_call_id == "report")
+        assert "unknown evidence call_id: lookup" in report_message.content
+    (summary,) = result.state.summaries
+    assert [(a.tool_name, a.status.value) for a in summary.tool_activities] == [
+        (fixture.name, "ok"),
+        (report.name, "error"),
+    ]
+    assert summary.evidence_ids == summary.transaction_ids == summary.findings == ()
 
 
 def test_scope_narrows_policy_and_rejects_widening(tmp_path: Path):
@@ -1055,8 +1063,17 @@ def test_protocols_and_revalidator_integration_with_fake_worker():
                 "w1", intent.task, StopReason.COMPLETED, "done", (finding,), 1, 1, "", ""
             )
             summary = IntentExecutionSummary(
-                intent.id, "w1", round_index, intent.intent, intent.target,
-                StopReason.COMPLETED, "done", 1, 1, findings=(finding,), progressed=True,
+                intent.id,
+                "w1",
+                round_index,
+                intent.intent,
+                intent.target,
+                StopReason.COMPLETED,
+                "done",
+                1,
+                1,
+                findings=(finding,),
+                progressed=True,
             )
             return WorkerExecutionArtifact(intent.id, "w1", result, "", "", summary=summary)
 
@@ -1226,9 +1243,10 @@ def test_pre_schedule_budget_reservation_blocks_concurrent_overshoot():
         constraints=RunConstraints(max_total_steps=5, max_concurrency=2),
     )
     result = engine.run(spec)
-    # Aggregate overflow is fitted (not fatal): 5 steps - 1 planner = 4 -> a keeps 3, b clamps to 1.
+    # Five total steps reserve one for finalization: after the planner, a fits and b is dropped.
     assert result.status is RunLifecycleStatus.COMPLETED
-    assert worker_calls[:2] == ["a", "b"]
+    assert worker_calls[0] == "a"
+    assert "b" not in worker_calls
     assert result.state.steps_used <= 5
 
 

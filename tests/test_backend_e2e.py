@@ -1072,7 +1072,7 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
             with zipfile.ZipFile(path) as zf:
                 for name in zf.namelist():
                     assert secret.encode() not in zf.read(name), f"{path.name}:{name}"
-    report = json.loads((run_dir / "run.report.json").read_text(encoding="utf-8"))
+    report = json.loads((run_dir / "run-report.json").read_text(encoding="utf-8"))
     finding = report["vulnerabilities"][0]["finding"]
     assert finding["rationale"].endswith("sid=[masked] is set with HttpOnly and Path=/.")
     assert finding["limitations"][1].startswith("Session cookie value '[masked]' is exposed")

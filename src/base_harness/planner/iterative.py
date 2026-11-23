@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 from uuid import uuid4
 
@@ -15,7 +15,6 @@ from base_harness.errors import ModelError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
-    WORKER_PROFILE_NAMES,
     EventType,
     ExplorationState,
     FinishReason,
@@ -28,9 +27,9 @@ from base_harness.types import (
     ToolContext,
     ToolResult,
     ToolStatus,
-    allowed_worker_tools,
     to_jsonable,
 )
+from base_harness.worker_profiles import load_profiles
 
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
@@ -74,6 +73,9 @@ def decision_schema(
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision."""
     tool_names = catalog.names()
+    permission_tool_names = [
+        name for name in tool_names if name in {"http_request", "http_send", "browser_login"}
+    ]
     return {
         "type": "object",
         "additionalProperties": False,
@@ -82,6 +84,23 @@ def decision_schema(
             "action": {"type": "string", "enum": [a.value for a in PlannerAction]},
             "summary": _NONBLANK_TEXT,
             "stop_reason": {"type": "string"},
+            "permission_requests": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["tool", "method", "url", "max_calls"],
+                    "properties": {
+                        "tool": {"enum": permission_tool_names} if permission_tool_names else False,
+                        "method": {
+                            "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]
+                        },
+                        "url": {"type": "string", "minLength": 1, "maxLength": 2048},
+                        "max_calls": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                },
+            },
             "intents": {
                 "type": "array",
                 **({} if max_intents is None else {"maxItems": max_intents}),
@@ -99,6 +118,7 @@ def decision_schema(
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
+                        "profile_id": {"enum": sorted(load_profiles())},
                         "intent": _NONBLANK_TEXT,
                         "task": _NONBLANK_TEXT,
                         "instructions": _NONBLANK_TEXT,
@@ -119,7 +139,6 @@ def decision_schema(
                         },
                         "target": {"type": "string"},
                         "rationale": {"type": "string"},
-                        "worker_profile": {"type": "string", "enum": list(WORKER_PROFILE_NAMES)},
                     },
                 },
             },
@@ -178,15 +197,12 @@ def build_decision_messages(
         if planner_tool_names
         else "planner/iterative_instruction_no_tools.md"
     )
-    profile_tools = {
-        name: allowed_worker_tools(name, catalog.names()) for name in WORKER_PROFILE_NAMES
-    }
     system_prompt = load_prompt(
         "planner/iterative_system.md",
+        sqli_guidance=load_prompt("planner/sqli_guidance.md"),
         planner_instruction=planner_instruction,
         schema=json.dumps(schema),
         worker_tool_schemas=json.dumps(catalog.schemas()),
-        worker_profiles=json.dumps(profile_tools),
     )
     if planner_tool_names:
         system_prompt += "\n" + load_prompt(
@@ -219,13 +235,19 @@ def build_decision_messages(
         "metadata": to_jsonable(spec.metadata),
         "round_index": round_index,
         "remaining_budgets": {
-            "rounds": max(0, spec.constraints.max_rounds - state.round_index),
+            "rounds": (
+                None
+                if spec.constraints.max_rounds == 0
+                else max(0, spec.constraints.max_rounds - state.round_index)
+            ),
             "intents": eff_intents,
             "max_intents_this_round": max_round_intents,
             "total_steps": eff_steps,
             "total_tool_calls": eff_tools,
             "per_intent_max_steps": loop_limits.max_steps,
             "per_intent_max_tool_calls": loop_limits.max_tool_calls,
+            "per_intent_min_steps": spec.constraints.min_intent_steps,
+            "per_intent_min_tool_calls": spec.constraints.min_intent_tool_calls,
         },
         "prior_decisions": [
             {
@@ -408,7 +430,7 @@ def _execute_planner_tool(
         result = executor.execute(call, context)
     except Exception as exc:
         result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
-    if result.status is ToolStatus.OK and not result.findings:
+    if result.ok and not result.findings and not result.synthetic:
         evidence_ids.add(call.id)
     if event_sink is not None:
         event_sink.emit(
@@ -420,6 +442,7 @@ def _execute_planner_tool(
             duration_ms=result.duration_ms,
             truncated=result.truncated,
             content=result.content,
+            synthetic=result.synthetic,
         )
         if result.status is ToolStatus.BLOCKED:
             event_sink.emit(
@@ -481,6 +504,13 @@ def validate_decision_payload(
     if action is not PlannerAction.CONTINUE and raw_intents:
         raise error_cls(f"{action.value} decision must not schedule intents")
 
+    requests = tuple(data.get("permission_requests", ()))
+    if requests and action is not PlannerAction.CONTINUE:
+        raise error_cls("permission requests require a continue decision")
+    selected_tools = {name for item in raw_intents for name in item["tools"]}
+    if any(request["tool"] not in selected_tools for request in requests):
+        raise error_cls("permission request tool must be selected by an intent")
+
     intents = tuple(
         IntentTask(
             id=item["id"],
@@ -492,9 +522,25 @@ def validate_decision_payload(
             max_tool_calls=item["max_tool_calls"],
             target=item.get("target", ""),
             rationale=item.get("rationale", ""),
-            worker_profile=item.get("worker_profile", "generic"),
+            profile_id=item.get("profile_id", "general"),
         )
         for item in raw_intents
+    )
+    intents = tuple(
+        replace(
+            item,
+            max_steps=min(
+                loop_limits.max_steps,
+                max(item.max_steps, spec.constraints.min_intent_steps),
+            ),
+            max_tool_calls=min(
+                loop_limits.max_tool_calls,
+                max(item.max_tool_calls, spec.constraints.min_intent_tool_calls),
+            ),
+        )
+        if item.tools
+        else item
+        for item in intents
     )
     if len({item.id for item in intents}) != len(intents):
         raise error_cls("duplicate intent IDs in decision")
@@ -511,11 +557,6 @@ def validate_decision_payload(
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):
             raise error_cls(f"unknown tool in intent {item.id}")
-        disallowed = set(item.tools) - set(
-            allowed_worker_tools(item.worker_profile, catalog.names())
-        )
-        if disallowed:
-            raise error_cls(f"tools outside {item.worker_profile} profile in intent {item.id}")
 
     return PlannerDecision(
         round_index=state.round_index + 1 if round_index is None else round_index,
@@ -525,6 +566,7 @@ def validate_decision_payload(
         stop_reason=data.get("stop_reason", ""),
         planner_steps=planner_steps,
         planner_tool_calls=planner_tool_calls,
+        permission_requests=requests,
     )
 
 
@@ -536,5 +578,6 @@ def decision_to_json(decision: PlannerDecision) -> str:
             "summary": decision.summary,
             "stop_reason": decision.stop_reason,
             "intents": [asdict(item) for item in decision.intents],
+            "permission_requests": list(decision.permission_requests),
         }
     )

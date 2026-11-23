@@ -1,0 +1,1 @@
+Review consecutive stored HTTP transactions for one BOLA/IDOR case. Supply transaction IDs in collection order and identify the object location. Current HTTP captures do not attest the authenticated principal for each request. Context labels and registered ownership alone therefore yield at most REVIEW. Evidence citations identify stored HTTP status codes.

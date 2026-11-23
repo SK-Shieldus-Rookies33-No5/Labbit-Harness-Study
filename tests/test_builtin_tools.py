@@ -1,6 +1,5 @@
 """기본 도구를 네트워크 없이 검증한다."""
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -8,11 +7,12 @@ import pytest
 
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
-from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools import ToolRegistry
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools, read_file_tool, report_finding_tool
-from base_harness.tools.builtin.bola_scan_plan import bola_scan_plan_tool
+from base_harness.tools.builtin.file_download.case import TraversalCase
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolStatus, Verdict
+from base_harness.types import ToolContext, ToolOutput, Verdict
 
 CONTEXT = ToolContext("run", "call", frozenset({"http1"}), timeout_s=1.5)
 
@@ -26,203 +26,80 @@ def test_default_tools_register() -> None:
         "http_extract",
         "http_compare",
         "read_file",
+        "discover_endpoints",
+        "bola_find_candidates",
+        "bola_scan_plan",
+        "xss_reflection_context",
+        "xss_discover_inputs",
+        "xss_js_discover_inputs",
+        "xss_probe_plan",
+        "xss_verify_stored",
+        "xss_verify_stored_generic",
+        "xss_verify_reflected",
+        "xss_verify_dom",
         "report_finding",
         "sqli_plan",
         "sqli_verify",
         "blind_sqli_plan",
         "blind_sqli_verify",
-        "discover_endpoints",
-        "bola_find_candidates",
-        "bola_replay_plan",
-        "bola_scan_plan",
-        "bola_plan",
-        "bola_verify",
-        "bola_verify_case",
+        "sqli_review_captures",
     ]
 
 
-def test_bola_inventory_tool_requires_explicit_operator_enabled_registry() -> None:
+def test_registered_e2e_tool_uses_scoped_browser_policy() -> None:
     registry = ToolRegistry()
     registry.register_all(
         default_tools(
             TransactionStore(),
             ToolLimits(),
-            allow_bola_inventory_registration=True,
+            browser_login_policy=PolicyConfig(allowed_hosts=("bank.test",)),
         )
     )
-    assert "bola_register_inventory" in registry.names()
+    tool = registry.get("prepare_e2e_body")
+    assert tool is not None
+    assert tool.url_params == ("page_url", "request_url")
+    assert tool.mutating is False
 
 
-def test_temporary_bola_scan_plan_is_immutable_and_classifies_methods() -> None:
-    tool = bola_scan_plan_tool()
-    arguments = {
-        "origin": "https://target.example",
-        "with_bystander": True,
-        "cases": [
-            {
-                "case_id": "read-1",
-                "method": "GET",
-                "endpoint": "https://target.example/accounts/{object_id}",
-                "location": "path",
-                "owner_context_id": "OWNER",
-                "requester_context_id": "REQUESTER",
-                "evidence_mode": "json_object",
-            },
-            {
-                "case_id": "write-1",
-                "method": "PATCH",
-                "endpoint": "https://target.example/accounts/{object_id}",
-                "location": "path",
-                "owner_context_id": "OWNER",
-                "requester_context_id": "REQUESTER",
-                "evidence_mode": "candidate_only",
-            },
-            {
-                "case_id": "delete-1",
-                "method": "DELETE",
-                "endpoint": "https://target.example/accounts/{object_id}",
-                "location": "path",
-                "owner_context_id": "OWNER",
-                "requester_context_id": "REQUESTER",
-                "evidence_mode": "candidate_only",
-            },
-        ],
-    }
-    output = tool.handler(arguments, ToolContext("run", "plan"))
-    assert not output.is_error
-    document = json.loads(output.content)
-    assert document["profile"] == "temporary-bola-replan-v2"
-    assert len(document["automatic_read_cases"]) == 1
-    assert len(document["approval_required_write_cases"]) == 1
-    assert len(document["prohibited_delete_cases"]) == 1
-    assert document["decision"] == "continue"
-    assert document["next_case"]["case_id"] == "read-1"
-
-    replanned = tool.handler(
-        {
-            **arguments,
-            "completed_case_ids": ["read-1"],
-            "last_result": {
-                "case_id": "read-1",
-                "verdict": "PASS",
-                "reason_code": "DENIED",
-            },
-        },
-        ToolContext("run", "replan"),
-    )
-    assert not replanned.is_error
-    replanned_document = json.loads(replanned.content)
-    assert replanned_document["decision"] == "continue"
-    assert replanned_document["next_case"]["case_id"] == "write-1"
-
-    completed = tool.handler(
-        {
-            **arguments,
-            "completed_case_ids": ["read-1", "write-1"],
-            "last_result": {
-                "case_id": "write-1",
-                "verdict": "PASS",
-                "reason_code": "WRITE_DENIED",
-            },
-        },
-        ToolContext("run", "complete"),
-    )
-    completed_document = json.loads(completed.content)
-    assert completed_document["decision"] == "complete"
-    assert completed_document["next_case"] is None
-
-    changed = {**arguments, "with_bystander": False}
-    rejected = tool.handler(changed, ToolContext("run", "plan-again"))
-    assert rejected.is_error
-    assert "immutable BOLA candidate inventory" in rejected.content
-
-
-def test_bola_scan_plan_accepts_large_inventory_without_truncated_result() -> None:
-    tool = bola_scan_plan_tool()
+def test_default_tools_with_auth_register_complete_bola_suite() -> None:
     registry = ToolRegistry()
-    registry.register(tool)
-    executor = DefaultToolExecutor(
-        registry,
-        DefaultPolicyGuard(PolicyConfig(allowed_hosts=("target.example",))),
-        ToolLimits(max_output_chars=20_000),
+    registry.register_all(
+        default_tools(TransactionStore(), ToolLimits(), auth_store=AuthContextStore())
     )
-    cases = [
-        {
-            "case_id": f"read-{index}",
-            "method": "GET",
-            "endpoint": f"https://target.example/accounts/{index}",
-            "location": "path",
-            "owner_context_id": "OWNER",
-            "requester_context_id": "REQUESTER",
-            "evidence_mode": "json_object",
-        }
-        for index in range(630)
-    ]
-
-    result = executor.execute(
-        ToolCall(
-            "large-plan",
-            "bola_scan_plan",
-            {
-                "origin": "https://target.example",
-                "with_bystander": False,
-                "cases": cases,
-            },
-        ),
-        ToolContext("large-run", "large-plan"),
-    )
-
-    assert result.status is ToolStatus.OK
-    assert not result.truncated
-    document = json.loads(result.content)
-    assert document["automatic_read_count"] == 630
-    assert "automatic_read_cases" not in document
-    assert document["next_case"]["case_id"] == "read-0"
-
-
-def test_bola_replanner_prioritizes_same_surface_after_fail() -> None:
-    tool = bola_scan_plan_tool()
-
-    def case(case_id: str, endpoint: str) -> dict[str, str]:
-        return {
-            "case_id": case_id,
-            "method": "GET",
-            "endpoint": endpoint,
-            "location": "path",
-            "owner_context_id": "OWNER",
-            "requester_context_id": "REQUESTER",
-            "evidence_mode": "json_object",
-        }
-
-    arguments = {
-        "origin": "https://target.example",
-        "with_bystander": False,
-        "cases": [
-            case("account-1", "https://target.example/accounts/{object_id}"),
-            case("transfer-1", "https://target.example/transfers/{object_id}"),
-            case("account-2", "https://target.example/accounts/{object_id}"),
-        ],
+    assert {name for name in registry.names() if name.startswith("bola_")} == {
+        "bola_find_candidates",
+        "bola_scan_plan",
+        "bola_plan",
+        "bola_replay_plan",
+        "bola_register_inventory",
+        "bola_verify_case",
     }
-    initial = json.loads(tool.handler(arguments, ToolContext("run", "plan")).content)
-    assert initial["next_case"]["case_id"] == "account-1"
 
-    replanned = tool.handler(
-        {
-            **arguments,
-            "completed_case_ids": ["account-1"],
-            "last_result": {
-                "case_id": "account-1",
-                "verdict": "FAIL",
-                "reason_code": "BOLA_CASE_READ_CONFIRMED",
-            },
-        },
-        ToolContext("run", "replan"),
+
+def test_default_tools_with_download_evidence_register_download_suite() -> None:
+    url = "https://example.test/download?file=normal.txt"
+    case = TraversalCase(
+        case_id="download-1",
+        baseline_url=url,
+        parameter="file",
+        probe_values=("outside.txt",),
+        normal_marker="normal-file-marker-12345",
+        outside_marker="outside-file-marker-12345",
     )
-    document = json.loads(replanned.content)
-    assert document["decision"] == "continue"
-    assert document["next_case"]["case_id"] == "account-2"
-    assert document["remaining_case_ids"] == ["account-2", "transfer-1"]
-    assert "FAIL 결과를 반영" in document["last_result_interpretation"]
+    registry = ToolRegistry()
+    registry.register_all(
+        default_tools(
+            TransactionStore(),
+            ToolLimits(),
+            observed_download_urls=(url,),
+            file_download_case=case,
+        )
+    )
+    assert {
+        "file_download_inspect_request",
+        "file_download_plan",
+        "file_download_verify",
+    } <= set(registry.names())
 
 
 def test_blind_sqli_plan_url_is_checked_by_policy_guard() -> None:
@@ -387,3 +264,118 @@ def test_day2_output_contract_fields_are_recorded() -> None:
     assert finding.reason_code == "INCOMPLETE_TEST"
     assert finding.missing_evidence == ("정상 기준 응답",)
     assert (finding.limitations, finding.next_checks) == (("단일 파라미터",), ("기준 요청 3회",))
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "BOLA",
+        "IDOR",
+        "BOLA / IDOR",
+        "bola_idor",
+        "IDOR-BOLA",
+        "ＢＯＬＡ",
+        "BOLA: read",
+        "Broken Object Level Authorization",
+        "Insecure Direct Object References",
+    ],
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_limits_bola_verdict(check, verdict):
+    report = next(t for t in default_tools(stored(), ToolLimits()) if t.name == "report_finding")
+    args = {**quoted("500", "/response/status"), "check": check, "verdict": verdict}
+    output = report.handler(args, CONTEXT)
+    assert output.is_error == (verdict != "REVIEW")
+    assert bool(output.findings) == (verdict == "REVIEW")
+
+
+def test_bola_review_still_validates_evidence():
+    args = {**finding_args("REVIEW"), "check": "IDOR", "evidence": [{"call_id": "unknown"}]}
+    output = report_finding_tool(require_bola_verifier=True).handler(args, CONTEXT)
+    assert output.is_error and not output.findings
+    assert "unknown evidence" in output.content
+
+
+@pytest.mark.parametrize("check, enforce", [("corridor", True), ("headers", True), ("IDOR", False)])
+def test_bola_restriction_preserves_other_reporting_contracts(check, enforce):
+    args = {**finding_args("PASS"), "check": check, "evidence": [{"call_id": "http1"}]}
+    report = report_finding_tool(require_bola_verifier=enforce)
+    assert ("this tool accepts REVIEW only" in report.description) == enforce
+    output = report.handler(args, CONTEXT)
+    assert not output.is_error and output.findings[0].check == check
+
+
+@pytest.mark.parametrize(
+    "check", ["xss", "stored_xss", "reflected-xss", "DOM XSS", "Cross Site Scripting", "ＸＳＳ"]
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_requires_xss_verifier(check, verdict):
+    report = next(
+        t for t in default_tools(TransactionStore(), ToolLimits()) if t.name == "report_finding"
+    )
+    output = report.handler(
+        {**finding_args(verdict), "check": check, "evidence": [{"call_id": "http1"}]},
+        CONTEXT,
+    )
+    assert output.is_error == (verdict != "REVIEW")
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        "file-download-path-traversal",
+        "file_download_path_traversal",
+        "file download",
+        "path traversal",
+        "directory traversal",
+        "ＦＩＬＥ－ＤＯＷＮＬＯＡＤ－ＰＡＴＨ－ＴＲＡＶＥＲＳＡＬ",
+    ],
+)
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_default_report_requires_file_download_verifier(check, verdict):
+    report = next(
+        tool
+        for tool in default_tools(TransactionStore(), ToolLimits())
+        if tool.name == "report_finding"
+    )
+    output = report.handler(
+        {**finding_args(verdict), "check": check, "evidence": [{"call_id": "http1"}]},
+        CONTEXT,
+    )
+    if verdict == "REVIEW":
+        assert not output.is_error and output.findings[0].verdict == verdict
+    else:
+        assert output.is_error and "file_download_verify" in output.content
+        assert not output.findings
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+@pytest.mark.parametrize("scan_check", ["file-download-path-traversal", "file-download-integrity"])
+def test_file_download_scan_scope_with_different_finding_label(scan_check, verdict):
+    report = next(
+        tool
+        for tool in default_tools(TransactionStore(), ToolLimits())
+        if tool.name == "report_finding"
+    )
+    context = ToolContext("run", "finding", frozenset({"http1"}), scan_check=scan_check)
+    output = report.handler(
+        {
+            **finding_args(verdict),
+            "check": "file-download-content-type",
+            "evidence": [{"call_id": "http1"}],
+        },
+        context,
+    )
+    if scan_check == "file-download-path-traversal" and verdict != "REVIEW":
+        assert output.is_error and "file_download_verify" in output.content
+        assert not output.findings
+    else:
+        assert not output.is_error and output.findings[0].verdict == verdict
+
+
+def test_bola_review_rejects_quote_missing_from_stored_response() -> None:
+    args = {**quoted("200", "/response/status"), "check": "IDOR", "verdict": "REVIEW"}
+    report = report_finding_tool(stored(), require_bola_verifier=True)
+    output = report.handler(args, CONTEXT)
+    assert output.is_error and "quote not found" in output.content
+    assert not output.findings

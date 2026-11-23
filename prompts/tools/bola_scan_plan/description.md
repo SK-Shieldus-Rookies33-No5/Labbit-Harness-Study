@@ -1,0 +1,1 @@
+Classify model-proposed BOLA cases by method and select the next case from reported progress. The inventory is fixed per run. Reported completion and verdicts are proposals, not verified findings or approval. This tool sends no requests.

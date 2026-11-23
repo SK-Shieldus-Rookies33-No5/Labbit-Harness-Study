@@ -25,11 +25,11 @@ from base_harness.deadline import (
 )
 from base_harness.engine import CancellationToken, ExplorationEngine
 from base_harness.errors import ModelError
-from base_harness.experiment import ExperimentError, load_experiment
 from base_harness.loop import AgentLoop
 from base_harness.model import OpenAICompatClient, ScriptedClient
 from base_harness.planner import Planner
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.run_plan import ExperimentError, load_experiment
 from base_harness.tools import ToolRegistry
 from base_harness.tools.executor import DefaultToolExecutor
 from base_harness.types import (
@@ -337,7 +337,8 @@ def test_planner_can_make_more_than_two_tool_calls_in_one_round():
     assert result.state.planner_steps_used == 5 and len(ran) == 4  # old cap of 2 would fail
 
 
-def test_planner_round_timeout_abandons_planner_and_synthesizes():
+@pytest.mark.parametrize("max_total_steps", [1, 24])
+def test_planner_round_timeout_abandons_planner_and_only_uses_reserved_step(max_total_steps):
     clock = FakeClock()
     release = Event()
 
@@ -348,7 +349,9 @@ def test_planner_round_timeout_abandons_planner_and_synthesizes():
     planner = FakePlanner([_continue(_task("a"))], on_decide=hang)
     worker = FakeWorker()
     try:
-        result, events = _run(planner, worker, clock)
+        result, events = _run(
+            planner, worker, clock, replace(TIMED, max_total_steps=max_total_steps)
+        )
     finally:
         release.set()
     assert result.stop_reason is EngineStopReason.DEADLINE_EXCEEDED
@@ -360,7 +363,12 @@ def test_planner_round_timeout_abandons_planner_and_synthesizes():
     ]
     assert worker.executed == []
     assert any(e.event == EngineEventType.PLANNER_ROUND_TIMEOUT.value for e in events)
-    assert result.synthesis_status is SynthesisStatus.COMPLETED  # reserve still available
+    if max_total_steps == 1:
+        assert planner.finalize_remaining == []
+        assert result.synthesis_status is SynthesisStatus.UNAVAILABLE
+    else:
+        assert len(planner.finalize_remaining) == 1
+        assert result.synthesis_status is SynthesisStatus.COMPLETED
     assert planner.decide_remaining[0] == pytest.approx(100.0)  # round deadline, not run
 
 
@@ -394,13 +402,15 @@ def test_finalize_reserve_is_honoured_after_workers_use_all_work_time():
     assert planner.finalize_remaining == [pytest.approx(100.0)]  # full reserve
 
 
-def test_finalize_timeout_is_recorded_not_raised():
+@pytest.mark.parametrize("wait_for_abandonment", [False, True])
+def test_finalize_timeout_is_recorded_not_raised(wait_for_abandonment):
     clock = FakeClock()
     release = Event()
 
     def slow() -> None:
         clock.advance(500)  # reserve is 100 s
-        release.wait(5)
+        if wait_for_abandonment:
+            release.wait(5)
 
     planner = FakePlanner([_continue(_task("a"))], on_finalize=slow)
     worker = FakeWorker(on_execute=lambda item: clock.advance(499.5))
@@ -409,6 +419,9 @@ def test_finalize_timeout_is_recorded_not_raised():
     finally:
         release.set()
     assert result.synthesis_status is SynthesisStatus.FAILED
+    assert result.state.planner_steps_used == 2
+    assert result.stop_reason is EngineStopReason.DEADLINE_EXCEEDED
+    assert result.exit_code == 2
     final = [e for e in events if e.event == EngineEventType.FINAL_SYNTHESIS.value][0]
     assert "timed out" in final.data["detail"]
     assert result.status is RunLifecycleStatus.COMPLETED

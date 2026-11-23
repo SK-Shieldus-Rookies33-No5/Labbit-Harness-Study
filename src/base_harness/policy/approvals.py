@@ -1,5 +1,6 @@
 """상태 변경 도구를 명시적 승인 기록으로만 허용하고 실행 횟수 예산을 관리한다."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,6 +37,21 @@ def normalize_url(url: str) -> str:
     return f"{scheme}://{(parts.hostname or '').lower()}:{port}{parts.path or '/'}"
 
 
+def approval_url_matches(pattern: str, url: str) -> bool:
+    """Match only host and path wildcards; scheme and port retain exact semantics."""
+    expected = urlsplit(normalize_url(pattern))
+    actual = urlsplit(normalize_url(url))
+    if expected.scheme != actual.scheme or expected.port != actual.port:
+        return False
+
+    def matches(glob: str, value: str) -> bool:
+        return re.fullmatch(re.escape(glob).replace(r"\*", ".*"), value) is not None
+
+    return matches(expected.hostname or "", actual.hostname or "") and matches(
+        expected.path or "/", actual.path or "/"
+    )
+
+
 class ApprovalLedger:
     """승인 기록과 남은 호출 횟수. 하네스 인스턴스 하나가 실행들에 걸쳐 공유한다.
 
@@ -54,6 +70,11 @@ class ApprovalLedger:
         self._clock = clock
         self._lock = Lock()
 
+    def grant(self, approval: Approval) -> None:
+        """Add an approval accepted during this run."""
+        with self._lock:
+            self._approvals = (*self._approvals, approval)
+
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
         """상태 변경 도구가 아니면 의견 없음(None). 맞는 기록이 없으면 거부한다."""
         if not spec.mutating:
@@ -66,7 +87,7 @@ class ApprovalLedger:
             for a in self._approvals
             if a.tool == spec.name
             and a.method == method
-            and (normalize_url(a.url) if a.url else "") == url
+            and (approval_url_matches(a.url, url) if a.url else not url)
         ]
         if not matches:
             return PolicyDecision.deny(
@@ -105,6 +126,9 @@ class PromptingApprovalLedger:
         self._declined: set[tuple[str, str, str]] = set()
         self._sequence = 0
         self._lock = Lock()
+
+    def grant(self, approval: Approval) -> None:
+        self._static.grant(approval)
 
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
         decision = self._static.check(spec, arguments)

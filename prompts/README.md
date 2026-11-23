@@ -14,16 +14,38 @@
 
 | 파일 | 사용 코드 | 자리표시자 |
 |---|---|---|
-| `worker/system.md` | `loop/prompts.py` `DEFAULT_SYSTEM_PROMPT` | `sqli_verdict` |
+| `worker/system.md` | `base_harness.prompts.DEFAULT_SYSTEM_PROMPT` | `sqli_workflow`, `sqli_evidence`, `sqli_verdict` |
+| `tools/sqli/workflow.md` | 위 `sqli_workflow` 값 (코드·설정 근거의 6단계 SQLi 점검 순서) | 없음 |
+| `tools/sqli/evidence.md` | 위 `sqli_evidence` 값 (허용된 테이블 개수·최소 샘플의 맥락 증거 수집) | 없음 |
 | `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (SQLi 판정 규칙) | 없음 |
+| `tools/xss_reflection_context/verdict.md` | xss_reflection_context 도구 설명 (저장된 HTML 반사 관찰 해석) | 없음 |
+| `tools/xss_discover_inputs/description.md` | xss_discover_inputs 도구 설명 | 없음 |
+| `tools/xss_js_discover_inputs/description.md` | xss_js_discover_inputs 도구 설명 | 없음 |
+| `tools/file_download_inspect_request/description.md` | 명시 등록하는 파일 다운로드 요청 분석 도구 설명 | 없음 |
+| `tools/file_download_plan/description.md` | 명시 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
+| `tools/file_download_verify/description.md` | 명시 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
+| `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
+| `tools/bola_find_candidates/description.md` | bola_find_candidates 도구 설명 | 없음 |
+| `tools/bola_scan_plan/description.md` | bola_scan_plan 도구 설명 | 없음 |
+| `tools/bola_plan/description.md` | 두 인증 주체의 BOLA 실행 순서 계획 도구 설명 | 없음 |
+| `tools/bola_replay_plan/description.md` | 인증 저장소를 구성했을 때 등록하는 BOLA 단일 식별자 재요청 계획 도구 설명 | 없음 |
+| `tools/bola_register_inventory/description.md` | 선택 등록하는 BOLA 소유 객체 목록 도구 설명 | 없음 |
+| `tools/bola_verify_case/description.md` | 선택 등록하는 BOLA 사례 판정 도구 설명 | 없음 |
+| `tools/xss_browser_fixture/description.md` | 명시 등록하는 오프라인 합성 관찰 조회 도구 `xss_browser_fixture`의 설명 | 없음 |
+| `tools/xss_browser_observe/description.md` | 명시 등록하는 실제 저장형 XSS 브라우저 관찰 도구 설명 | 없음 |
+| `tools/xss_browser_probe/description.md` | 명시 등록하는 반사형·DOM XSS 기준/프로브 브라우저 관찰 도구 설명 | 없음 |
+| `tools/xss_verify_reflected/description.md` | 반사형 XSS HTTP·브라우저 증거 판정 도구 설명 | 없음 |
+| `tools/xss_verify_dom/description.md` | DOM XSS fragment·브라우저 증거 판정 도구 설명 | 없음 |
+| `tools/xss_verify_stored/description.md` | 저장형 XSS HTTP·브라우저 증거 판정 도구 설명 | 없음 |
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
-| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `sqli_guidance`, `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/sqli_guidance.md` | 두 플래너 시스템 프롬프트의 SQLi 계획 지침 | 없음 |
 | `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
 | `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |
 | `planner/finalize_system.md` | `build_finalize_messages` | 없음 |
-| `planner/plan_system.md` | `planner/planning.py` `Planner.plan` | `schema`, `limits`, `tool_schemas` |
+| `planner/plan_system.md` | `planner/planning.py` `Planner.plan` | `sqli_guidance`, `schema`, `limits`, `tool_schemas` |
 
 코드에 남긴 것: 반복 호출 경고(`loop/agent_loop.py`), 도구 출력 경계/경고 줄, user 메시지의 JSON payload —
 런타임 값으로 조립되는 하네스 출력이다.

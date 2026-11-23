@@ -1,0 +1,112 @@
+[
+  {
+    "experiment": "a_read_search",
+    "permission_mode": "default",
+    "calls": [
+      {
+        "seq": 1,
+        "tool": "Glob",
+        "status": "[no-hook] error"
+      },
+      {
+        "seq": 2,
+        "tool": "Bash",
+        "status": "failure"
+      },
+      {
+        "seq": 3,
+        "tool": "Bash",
+        "status": "ok"
+      },
+      {
+        "seq": 4,
+        "tool": "Read",
+        "status": "ok"
+      },
+      {
+        "seq": 5,
+        "tool": "Read",
+        "status": "ok"
+      },
+      {
+        "seq": 6,
+        "tool": "Read",
+        "status": "ok"
+      },
+      {
+        "seq": 7,
+        "tool": "Read",
+        "status": "ok"
+      }
+    ]
+  },
+  {
+    "experiment": "b_guard_block",
+    "permission_mode": "acceptEdits",
+    "calls": [
+      {
+        "seq": 1,
+        "tool": "Bash",
+        "status": "blocked@PreToolUse (guard:block/exit2)"
+      },
+      {
+        "seq": 2,
+        "tool": "Bash",
+        "status": "ok"
+      },
+      {
+        "seq": 3,
+        "tool": "Read",
+        "status": "ok"
+      },
+      {
+        "seq": 4,
+        "tool": "Write",
+        "status": "blocked@PreToolUse (guard:deny/json)"
+      }
+    ]
+  },
+  {
+    "experiment": "c1_default",
+    "permission_mode": "default",
+    "calls": [
+      {
+        "seq": 1,
+        "tool": "Bash",
+        "status": "ok"
+      },
+      {
+        "seq": 2,
+        "tool": "Bash",
+        "status": "no Post event (denied/blocked)"
+      }
+    ]
+  },
+  {
+    "experiment": "c2_plan",
+    "permission_mode": "plan",
+    "calls": [
+      {
+        "seq": 1,
+        "tool": "Bash",
+        "status": "ok"
+      },
+      {
+        "seq": 2,
+        "tool": "Bash",
+        "status": "ok"
+      },
+      {
+        "seq": 3,
+        "tool": "Write",
+        "status": "ok",
+        "input": "../../../../../.claude/plans/header-check-py-python3-logical-allen.md (content 650 chars)"
+      },
+      {
+        "seq": 4,
+        "tool": "ToolSearch",
+        "status": "ok"
+      }
+    ]
+  }
+]

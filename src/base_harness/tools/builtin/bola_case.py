@@ -63,7 +63,7 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
         if ids != sorted(ids, key=order.index):
             return ToolOutput("Transactions must be supplied in collection order", is_error=True)
         try:
-            if not auth_store.distinct(args["owner_context_id"], args["requester_context_id"]):
+            if not auth_store.credentials_distinct(args["owner_context_id"], args["requester_context_id"]):
                 return ToolOutput("owner and requester credentials must be distinct", is_error=True)
         except AuthContextError as exc:
             return ToolOutput(str(exc), is_error=True)
@@ -174,8 +174,8 @@ def evaluate_case(
             return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥 ID가 누락됨")
         try:
             distinct = (
-                auth_store.distinct(owner_context, bystander_context)
-                and auth_store.distinct(requester_context, bystander_context)
+                auth_store.credentials_distinct(owner_context, bystander_context)
+                and auth_store.credentials_distinct(requester_context, bystander_context)
             )
         except AuthContextError as exc:
             return review("CONFLICTING_CONTEXT", str(exc))

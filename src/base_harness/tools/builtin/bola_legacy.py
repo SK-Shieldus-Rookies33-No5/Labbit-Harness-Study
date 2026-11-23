@@ -20,7 +20,7 @@ def bola_tools(store: TransactionStore, auth_store: AuthContextStore) -> list[To
     def plan(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         owner, requester = args["owner_context_id"], args["requester_context_id"]
         try:
-            if not auth_store.distinct(owner, requester):
+            if not auth_store.credentials_distinct(owner, requester):
                 return ToolOutput("owner and requester credentials must be distinct", is_error=True)
             owner_meta = auth_store.metadata(owner)
             requester_meta = auth_store.metadata(requester)
@@ -157,7 +157,7 @@ def bola_tools(store: TransactionStore, auth_store: AuthContextStore) -> list[To
             return ToolOutput("Use successful HTTP calls from this run only", is_error=True)
         owner, requester = args["owner_context_id"], args["requester_context_id"]
         try:
-            if not auth_store.distinct(owner, requester):
+            if not auth_store.credentials_distinct(owner, requester):
                 return ToolOutput("owner and requester credentials are not distinct", is_error=True)
         except AuthContextError as exc:
             return ToolOutput(str(exc), is_error=True)
