@@ -139,8 +139,9 @@ def default_tools(
         ),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
-        *([bola_plan_tool(auth_store)] if auth_store is not None else []),
-        *([legacy_bola_tools(store, auth_store)[1]] if auth_store is not None else []),
+        *([legacy_bola_tools(store, auth_store)[0] if legacy_bola else bola_plan_tool(auth_store)]
+          if auth_store is not None else []),
+        *([legacy_bola_tools(store, auth_store)[1]] if legacy_bola and auth_store is not None else []),
         *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
         *([bola_register_inventory_tool(store, auth_store)] if auth_store is not None else []),
         *((legacy_bola_case_tools if legacy_bola else bola_case_tools)(store, auth_store)

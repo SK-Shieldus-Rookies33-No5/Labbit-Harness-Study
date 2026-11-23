@@ -202,7 +202,9 @@ def bola_discovery_tools(
         if not values:
             return ToolOutput("No object identifiers found in inventory responses", is_error=True)
         try:
-            auth_store.declare_owned_objects(context_id, values)
+            auth_store.declare_owned_objects(
+                context_id, values, assume_no_delegation=True
+            )
         except AuthContextError as exc:
             return ToolOutput(str(exc), is_error=True)
         return ToolOutput(

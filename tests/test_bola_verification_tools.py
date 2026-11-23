@@ -53,6 +53,7 @@ def kit(respond, *, declare_authorization=True):
             ToolLimits(),
             auth_store=auth,
             transport=httpx.MockTransport(respond),
+            legacy_bola=True,
         )
     }
     return store, specs

@@ -488,6 +488,12 @@ def validate_decision_payload(
     per-intent caps stay hard.
     """
     data = parse_strict_json(content, spec.constraints.max_plan_chars, error_cls)
+    # Accept plans emitted by the older BOLA planner while retaining the current schema.
+    if isinstance(data, dict) and isinstance(data.get("intents"), list):
+        for item in data["intents"]:
+            if isinstance(item, dict) and "worker_profile" in item and "profile_id" not in item:
+                legacy = item.pop("worker_profile")
+                item["profile_id"] = "general" if legacy == "generic" else legacy
     # Intent COUNT (per-round cap or remaining intents) and aggregate steps/tool-calls are NOT
     # fatal here: the engine fits intents to what remains (types.fit_intents_to_budget). Only
     # schema and per-intent caps stay hard. The prompt still advertises max_intents_this_round.

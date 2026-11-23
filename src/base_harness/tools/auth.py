@@ -143,13 +143,17 @@ class AuthContextStore:
             return "delegated"
         return "unknown" if context.delegated_object_ids is None else "none"
 
-    def declare_owned_objects(self, context_id: str, object_ids: set[str]) -> None:
+    def declare_owned_objects(
+        self, context_id: str, object_ids: set[str], *, assume_no_delegation: bool = False
+    ) -> None:
         """신뢰된 정상 응답에서 확인한 소유 객체를 실행 중 단조 증가 방식으로 등록한다."""
         with self._lock:
             context = self._get(context_id)
             context.owned_object_ids = (context.owned_object_ids or frozenset()) | frozenset(
                 object_ids
             )
+            if assume_no_delegation and context.delegated_object_ids is None:
+                context.delegated_object_ids = frozenset()
 
     def inventory_writer(self, context_id: str, url: str):
         """Bind operator confirmation to this particular registration and origin."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -88,6 +89,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (HarnessError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    if "json" in result.reports:
+        source = Path(result.reports["json"])
+        shutil.copyfile(source, source.with_name("run.report.json"))
     _print_iterative_summary(result)
     return EXIT_OK if result.stop_reason.value == "planner_completed" else EXIT_INCOMPLETE
 

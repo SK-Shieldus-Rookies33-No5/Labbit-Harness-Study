@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import time
 from collections.abc import Callable
@@ -414,6 +415,7 @@ def _exchange(
                         "state": "captured",
                         "text": raw.decode(response.charset_encoding or "utf-8", errors="replace"),
                         "bytes": len(raw),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
                         "truncated": truncated,
                     },
                 }

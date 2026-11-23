@@ -575,6 +575,11 @@ class IntentTask:
     rationale: str = ""
     profile_id: str = "general"
 
+    @property
+    def worker_profile(self) -> str:
+        """Compatibility name used by the legacy BOLA CLI."""
+        return "generic" if self.profile_id == "general" else self.profile_id
+
 
 class PlannerAction(StrEnum):
     CONTINUE = "continue"

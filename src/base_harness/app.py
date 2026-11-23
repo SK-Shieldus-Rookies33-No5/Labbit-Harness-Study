@@ -200,7 +200,8 @@ class Harness:
             tools
             if tools is not None
             else default_tools(
-                self._store, config.tools, auth_store=auth_store,
+                self._store, config.tools,
+                auth_store=self._auth_store if self._legacy_bola else auth_store,
                 legacy_bola=self._legacy_bola,
                 xss_observations=self._xss_observations
             )
@@ -1366,6 +1367,8 @@ class _LoopIntentWorker:
         ]
         if profile_status:
             prompt_parts.append(f"Runtime profile status: {profile_status}")
+        if self._profile_setup is not None and intent.profile_id == "bola_idor":
+            prompt_parts.append("BOLA/IDOR specialist profile")
         if intent.target:
             prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
         prompt_parts.append(intent.instructions)
