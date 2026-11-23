@@ -225,14 +225,14 @@ loader. Earlier sections of this report that cite the removed scripts are histor
 | `run_backend.py` | `tests/support/backend_acceptance.py` (maintainer offline acceptance CLI, opt-in `--live`) |
 | `sqli_fixture.py`, `fixture_target.py` | `tests/support/sqli_fixture.py`, `tests/support/example_target.py` (test-only loopback fixtures) |
 | `run_sqli_check.py`, `run_scan.py` | `tests/test_sqli_example.py`, `tests/test_scan_integration.py` |
-| `run_planner.py`, `run_iterative.py` | `examples/03_planner/planner_rounds.py`; declarative: `experiments/local-baseline.json` + `python -m base_harness.experiment` |
+| `run_planner.py`, `run_iterative.py` | `examples/03_planner/planner_rounds.py`; declarative: `experiments/local-baseline.json` + `run-plan` |
 | `benchmark_capture.py`, `hash_artifacts.py`, `prepare_owasp.py`, `remote_model.py`, `run_day2_dataset.py`, `run_owasp.py`, `run_remote_smoke.py`, `run_sqlmap_agent.py`, `run_sqlmap_baseline.py`, `run_sqlmap_scan.py`, `summarize_day2_results.py`, `summarize_owasp.py`, `supervise_owasp.py` | removed without replacement (historical experiments; core SQLi/sqlmap/owasp tool modules in `src/` are untouched) |
 
 New layout: `examples/01_http_tools/http_tools.py`, `02_proxy_evidence/proxy_evidence.py`,
 `03_planner/planner_rounds.py`, `04_reporting/reporter_workflow.py` (manual: `examples/README.md`);
-retained CLI inputs `examples/scan-plan.json`, `examples/approvals.example.json`;
-`experiments/` (`local-baseline.json`, `README.md`; runner `uv run python -m base_harness.experiment check|run`,
-console script `base-harness-experiment`); `providers/*.json` model configs; `runs/` outputs (gitignored).
+retained CLI inputs `examples/scan-plan.json`, `approvals/approvals.example.json`;
+`experiments/` (`local-baseline.json`, `README.md`; runner `uv run run-plan check|run`,
+console script `run-plan`); `providers/*.json` model configs; `runs/` outputs (gitignored).
 Prompts: root `prompts/` (`worker/`, `planner/`, `tools/sqli/`; see [prompts/README.md](../prompts/README.md)),
 loaded via `base_harness.prompts.load_prompt`; packaged with hatchling `force-include`.
 
@@ -240,14 +240,14 @@ Known limitations of this maintenance:
 
 - The worker `events.jsonl` logs model-supplied tool-call arguments (for example an `Authorization`
   header the model put in a request) unmasked. This is a library gap and was not fixed here.
-- The `04_reporting` example reconstructs state from a finished run's `run.report.json` because no
+- The `04_reporting` example reconstructs state from a finished run's `run-report.json` (or legacy `run.report.json`) because no
   public API reloads a finished run into `RunManager`.
 - Live model/provider paths (`experiment run`, `planner_rounds.py`, `backend_acceptance.py --live`)
   were not verified; only offline tests, `--help`, `experiment check` and `--provider-preflight` apply.
 
 검증 결과 (2026-11-17, Opus 통합 검증): `uv run pytest` 799 passed; `uv run ruff check .` 통과;
 `git diff --check`와 새 파일 공백 검사 통과; README·docs·examples·experiments·prompts의 상대 링크 모두 해석됨;
-`examples/0N_*/*.py --help`를 저장소 밖 cwd에서 실행해 4개 모두 성공; `uv run python -m base_harness.experiment check
+`examples/0N_*/*.py --help`를 저장소 밖 cwd에서 실행해 4개 모두 성공; `uv run run-plan check
 experiments/local-baseline.json` 종료 코드 0(네트워크·모델 호출 없음). 시간 예산(`docs/execution-limits.md`)은
 가짜 시계 기반 결정적 테스트(`tests/test_time_budgets.py`)로만 검증했다. 실제 모델·provider를 쓰는 경로
 (`experiment run`, `03_planner`, `backend_acceptance.py --live`)는 실행하지 않았다.

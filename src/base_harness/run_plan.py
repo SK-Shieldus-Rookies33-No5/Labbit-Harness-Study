@@ -4,8 +4,8 @@
     result = run_experiment(cfg)                                  # provider JSON 모델로 실행
 
 CLI:
-    python -m base_harness.experiment check experiments/local-baseline.json
-    python -m base_harness.experiment run   experiments/local-baseline.json [--provider-file P]
+    run-plan check experiments/local-baseline.json
+    run-plan run   experiments/local-baseline.json [--provider-file P]
 
 원칙
   * 입력 전용: 설정 JSON은 실험을 *서술*만 한다. 산출물은 `output.dir`(기본 runs/…) 아래에 쓴다.
@@ -26,7 +26,7 @@ import json
 import math
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,13 +34,15 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from base_harness.app import Harness
-from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
 from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
     RunConstraints,
+    RunSnapshot,
     ScopeSpec,
     objective_exit_code,
 )
@@ -213,6 +215,8 @@ _BUDGET_RANGES: dict[str, tuple[int, int]] = {
     "max_total_intents": (1, 1000),
     "max_total_steps": (1, 10_000),
     "max_total_tool_calls": (1, 10_000),
+    "min_intent_steps": (0, 200),
+    "min_intent_tool_calls": (0, 1000),
     "max_concurrency": (1, 16),
     "max_no_progress_rounds": (1, 100),
     "max_planner_steps_per_round": (1, 100),
@@ -227,6 +231,7 @@ _TIME_FIELDS: dict[str, str] = {  # timeouts JSON 키 -> RunConstraints 필드 (
 _NULLABLE_TIMES = frozenset({"run_s", "planner_round_s", "request_s"})
 _TIME_MAX_S = 86_400
 WAIT_GRACE_S = 60.0  # 파생 run_wait_s = run_s + 이 값(엔진이 run_s 안에 끝내고 남는 여유)
+CANCEL_WAIT_TIMEOUT_S = 15.0  # 취소 요청 후 정상 종료를 추가로 기다리는 상한(초)
 _LOOP_RANGES: dict[str, tuple[int, int]] = {
     "max_steps": (1, 200),
     "max_tool_calls": (1, 1000),
@@ -274,8 +279,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     budget: dict[str, Any] = {
         k: r.integer(v, f"$.budgets.{k}", *_BUDGET_RANGES[k])
         for k, v in b.items()
-        if k in _BUDGET_RANGES
-        and not (k == "max_rounds" and type(v) is int and v == 0)
+        if k in _BUDGET_RANGES and not (k == "max_rounds" and type(v) is int and v == 0)
     }
     if "max_rounds" in b and type(b["max_rounds"]) is int and b["max_rounds"] == 0:
         budget["max_rounds"] = 0
@@ -347,6 +351,10 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
             finalize_reserve_s=reserve_s,
         )
         loop = LoopLimits(**loop_kwargs)
+        if constraints.min_intent_steps > loop.max_steps:
+            raise ValueError("min_intent_steps must not exceed loop.max_steps")
+        if constraints.min_intent_tool_calls > loop.max_tool_calls:
+            raise ValueError("min_intent_tool_calls must not exceed loop.max_tool_calls")
     except ValueError as exc:  # 방어용: 범위 검사를 통과했는데 라이브러리가 거부하는 경우
         raise ExperimentError(f"{source}: {exc}") from None
     return ExperimentConfig(
@@ -424,12 +432,44 @@ def effective_config(
 
 
 # --------------------------------------------------------------------------- 러너
+def _review_permissions(requests: tuple[Approval, ...]) -> bool:
+    """Require an explicit terminal confirmation for each planner proposal batch."""
+    if not sys.stdin.isatty():
+        print("권한 승인에는 대화형 터미널이 필요합니다.", file=sys.stderr)
+        return False
+    for request in requests:
+        print(json.dumps(dataclasses.asdict(request), ensure_ascii=True, indent=2), file=sys.stderr)
+    print("위 권한 요청을 승인합니까? [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        return sys.stdin.readline().strip().lower() == "y"
+    except KeyboardInterrupt:
+        return False
+
+
+def _run_lifecycle(
+    manager: RunManager, spec: ObjectiveSpec, run_id: str, wait_timeout_s: float
+) -> RunSnapshot:
+    """Start the run and select the latest snapshot after a bounded cancellation wait."""
+    manager.start_run(spec, run_id=run_id, background=True)
+    try:
+        return manager.wait(run_id, timeout_s=wait_timeout_s)
+    except (TimeoutError, KeyboardInterrupt) as exc:
+        manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
+        try:
+            return manager.wait(run_id, timeout_s=CANCEL_WAIT_TIMEOUT_S)
+        except TimeoutError:
+            # Cancellation is still settling. The caller reports this non-terminal snapshot.
+            return manager.get_snapshot(run_id)
+
+
 def run_experiment(
     cfg: ExperimentConfig,
     *,
     model: ModelClient | None = None,  # 테스트 전용 주입 지점(문서화하지 않는 비공개 용도)
     out_dir: str | Path | None = None,
     provider_file: str | Path | None = None,
+    permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
+    auto_approve_in_scope: bool = False,
 ) -> ExperimentResult:
     """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
 
@@ -446,6 +486,12 @@ def run_experiment(
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
+    if auto_approve_in_scope:
+        record["permission_approval"] = "auto_in_scope"
+    elif permission_reviewer is not None:
+        record["permission_approval"] = "interactive"
+    else:
+        record["permission_approval"] = "none"
     if model is None:
         record["provider_selection"]["model"] = base_config.model.model
         record["provider_selection"]["file"] = (
@@ -473,19 +519,10 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={"experiment": cfg.name},
     )
-    manager = harness.create_manager(out_dir=base_dir)
+    reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
+    manager = harness.create_manager(out_dir=base_dir, permission_reviewer=reviewer)
     try:
-        manager.start_run(spec, run_id=run_id, background=True)
-        try:
-            snapshot = manager.wait(run_id, timeout_s=cfg.wait_timeout_s)
-        except (TimeoutError, KeyboardInterrupt) as exc:
-            manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
-            try:
-                snapshot = manager.wait(run_id, timeout_s=15.0)
-            except TimeoutError:
-                # Still settling after cancel: report the current (non-terminal) snapshot;
-                # a missing/non-terminal outcome maps to exit code 1.
-                snapshot = manager.get_snapshot(run_id)
+        snapshot = _run_lifecycle(manager, spec, run_id, cfg.wait_timeout_s)
         result = manager.get_result(run_id)
         outcome = result.objective_outcome if result is not None else None
         artifacts = manager.get_artifacts(run_id)
@@ -508,7 +545,7 @@ def run_experiment(
 # --------------------------------------------------------------------------- CLI
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="base-harness-experiment", description="experiment-1 JSON 설정 검증/실행"
+        prog="run-plan", description="experiment-1 JSON 설정 검증/실행"
     )
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_ in (
@@ -519,6 +556,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("config", type=Path, help="experiments/*.json")
         p.add_argument("--provider-file", help="provider-1 JSON (JSON provider_file보다 우선)")
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
+        if name == "run":
+            p.add_argument(
+                "--auto-approve-in-scope",
+                action="store_true",
+                help="allowed_hosts 안의 유효한 HTTP 권한 요청을 자동 승인",
+            )
     return parser
 
 
@@ -535,7 +578,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
-        result = run_experiment(cfg, out_dir=args.out_dir, provider_file=args.provider_file)
+        result = run_experiment(
+            cfg,
+            out_dir=args.out_dir,
+            provider_file=args.provider_file,
+            permission_reviewer=_review_permissions,
+            auto_approve_in_scope=args.auto_approve_in_scope,
+        )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return CONFIG_ERROR_EXIT

@@ -128,7 +128,8 @@ class _ManagedRun:
                 status=self.status,
                 stop_reason=self.stop_reason,
                 objective_outcome=derive_objective_outcome(
-                    self.status, self.stop_reason, self.state.assessed_outcome
+                    self.status, self.stop_reason,
+                    self.state.assessed_outcome, self.state.incomplete_work,
                 ),
                 round_index=self.state.round_index,
                 steps_used=self.state.steps_used,
@@ -368,7 +369,8 @@ class RunManager:
                         "status": entry.status,
                         "stop_reason": entry.stop_reason,
                         "objective_outcome": derive_objective_outcome(
-                            entry.status, entry.stop_reason, entry.state.assessed_outcome
+                            entry.status, entry.stop_reason,
+                            entry.state.assessed_outcome, entry.state.incomplete_work,
                         ),
                         "out_dir": str(entry.run_dir),
                         "events_path": result.events_path

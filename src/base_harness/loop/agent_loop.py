@@ -11,7 +11,7 @@ from uuid import uuid4
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError
-from base_harness.loop.prompts import DEFAULT_SYSTEM_PROMPT
+from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
 from base_harness.protocols import (
     EventSink,
     ModelClient,

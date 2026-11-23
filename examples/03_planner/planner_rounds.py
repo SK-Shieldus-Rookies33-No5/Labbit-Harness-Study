@@ -10,7 +10,7 @@
 실행:  uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:8000/ \
            --provider-file providers/<name>.json [--max-rounds 4] [--out-dir runs/examples/planner]
 종료 코드: objective achieved 0 · failed 1 · incomplete 2 · cancelled 130
-같은 일을 JSON 으로 서술해 돌리려면 `python -m base_harness.experiment run experiments/<file>.json`.
+같은 일을 JSON 으로 서술해 돌리려면 `run-plan run experiments/<file>.json`.
 """
 
 from __future__ import annotations

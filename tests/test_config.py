@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import pytest
 
-from base_harness.cli import main
 from base_harness.config import (
     LEGACY_MODEL_ENV,
     HarnessConfig,
@@ -14,6 +13,7 @@ from base_harness.config import (
     resolve_provider_file,
 )
 from base_harness.errors import ConfigError
+from base_harness.run_worker import main
 
 PROVIDER = {
     "schema_version": "provider-1",

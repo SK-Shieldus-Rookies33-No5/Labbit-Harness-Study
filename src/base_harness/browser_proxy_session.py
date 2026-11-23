@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.proxy_cookie_auth import (
+from base_harness.proxy_cookie_auth import (
     ProxyCookieCaptureError,
     _capture_target,
     capture_phpsessid_via_proxy,

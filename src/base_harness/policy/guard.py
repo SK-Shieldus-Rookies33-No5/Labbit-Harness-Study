@@ -3,12 +3,13 @@
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
+from threading import Lock
 from typing import Any
 
-from base_harness.config import PolicyConfig
+from base_harness.config import Approval, PolicyConfig
 from base_harness.types import PolicyDecision, ToolSpec
 
-from .approvals import ApprovalLedger
+from .approvals import ApprovalLedger, approval_url_matches
 from .rules import path_scope, url_scope
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
@@ -26,16 +27,47 @@ class DefaultPolicyGuard:
         config: PolicyConfig,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        require_http_permissions: bool = False,
     ) -> None:
+        self._require_http_permissions = require_http_permissions
+        self._http_permissions: tuple[Approval, ...] = ()
+        self._permission_used: dict[str, int] = {}
+        self._permission_lock = Lock()
+        self._ledger = ApprovalLedger(config.approvals, clock=clock)
         self._rules: tuple[tuple[str, Rule], ...] = (
             ("url_scope", partial(url_scope, config=config)),
             ("path_scope", partial(path_scope, config=config)),
-            ("approval", ApprovalLedger(config.approvals, clock=clock).check),
+            ("approval", self._ledger.check),
         )
 
+    def grant_approval(self, approval: Approval) -> None:
+        self._ledger.grant(approval)
+        self.grant_http_permission(approval)
+
+    def grant_http_permission(self, permission: Approval) -> None:
+        with self._permission_lock:
+            self._http_permissions = (*self._http_permissions, permission)
+
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision:
+        matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""
         for name, rule in self._rules:
+            if name == "approval" and self._require_http_permissions and spec.name in {
+                "http_request", "http_send"
+            }:
+                method = str(arguments.get("method", "GET")).upper()
+                url = arguments.get("url", "")
+                if isinstance(url, str):
+                    matching_permissions = tuple(
+                        item for item in self._http_permissions
+                        if item.tool == spec.name
+                        and item.method == method
+                        and approval_url_matches(item.url, url)
+                    )
+                if not matching_permissions:
+                    return PolicyDecision.deny(
+                        "permission", "HTTP target and method need interactive approval"
+                    )
             try:
                 decision = rule(spec, arguments)
             except Exception as exc:
@@ -45,4 +77,18 @@ class DefaultPolicyGuard:
             if not decision.allowed:
                 return decision
             approval_ref = decision.approval_ref or approval_ref
+        if matching_permissions and not spec.mutating:
+            with self._permission_lock:
+                matching_permission = next(
+                    (
+                        item for item in matching_permissions
+                        if self._permission_used.get(item.approval_ref, 0) < item.max_calls
+                    ),
+                    None,
+                )
+                if matching_permission is None:
+                    return PolicyDecision.deny("permission", "approved call budget exhausted")
+                used = self._permission_used.get(matching_permission.approval_ref, 0)
+                self._permission_used[matching_permission.approval_ref] = used + 1
+            approval_ref = matching_permission.approval_ref
         return PolicyDecision.allow(approval_ref=approval_ref)

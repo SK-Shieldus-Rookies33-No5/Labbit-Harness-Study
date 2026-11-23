@@ -214,6 +214,52 @@ def test_write_reports(tmp_path: Path) -> None:
     assert paths["markdown"].read_text(encoding="utf-8") == MarkdownReporter().render(result())
 
 
+def test_worker_markdown_embeds_only_matching_stored_masked_http(tmp_path: Path) -> None:
+    finding = replace(
+        result().findings[0],
+        evidence=(EvidenceRef("call-1", "stored", "/response/body/text", "observed"),),
+    )
+    run = replace(result(), findings=(finding,))
+    transactions = tmp_path / "transactions.jsonl"
+    foreign = {
+        "run_id": "other-run",
+        "transaction_id": "call-1",
+        "request": {"method": "DELETE", "url": "https://foreign.test"},
+    }
+    stored = {
+        "run_id": run.run_id,
+        "transaction_id": "call-1",
+        "request": {
+            "method": "POST",
+            "url": "https://example.test/a?api_key=secret-key&safe=1",
+            "body": {"text": '{"password":"request-secret","ok":true}'},
+        },
+        "response": {
+            "status": 201,
+            "reason": "Created",
+            "body": {"text": "<script>alert(1)</script> observed", "truncated": True},
+        },
+    }
+    transactions.write_text(
+        json.dumps(foreign) + "\n" + json.dumps(stored) + "\n", encoding="utf-8"
+    )
+    markdown = write_reports(run, tmp_path / "out", transactions_path=transactions)[
+        "markdown"
+    ].read_text(encoding="utf-8")
+    assert markdown.index("- 판정: PASS") < markdown.index("- 저장된 HTTP 증거:")
+    assert r"POST https://example.test/a?api\_key=\[masked\]&amp;safe=1 → 201 Created" in markdown
+    assert "근거 필드 /response/body/text:" in markdown
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in markdown
+    assert "(수집 중 잘림)" in markdown
+    for secret in ("secret-key", "request-secret", "foreign.test", "<script>"):
+        assert secret not in markdown
+
+
+def test_worker_markdown_marks_missing_stored_http() -> None:
+    text = MarkdownReporter().render(result())
+    assert "call-1: 저장된 HTTP 기록 없음" in text
+
+
 def test_markdown_shows_reason_quote_and_follow_ups() -> None:
     finding = Finding(
         check="sqli",

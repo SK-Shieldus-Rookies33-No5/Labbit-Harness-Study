@@ -449,6 +449,8 @@ class RunConstraints:
     기본 max_run_seconds=1800은 이전에 시간 제한이 없던 라이브러리 호출자에게 동작 변경이다
     (30분을 넘는 실행은 deadline_exceeded로 끝난다; 무제한이 필요하면 None).
     호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다.
+    min_intent_*는 도구를 선택한 워커 intent의 계획 예산 하한이다. 전체 잔여 예산이
+    부족하면 엔진의 배정 단계에서 낮아질 수 있다.
     max_total_steps가 2 이상이면 마지막 1단계를 선택적 종료 평가용으로 예약한다.
     max_total_steps=1이면 플래너 결정 1회만 허용하고 종료 평가는 생략한다.
     플래너 라운드당 상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의
@@ -466,6 +468,8 @@ class RunConstraints:
     max_total_intents: int = 8
     max_total_steps: int = 24
     max_total_tool_calls: int = 60
+    min_intent_steps: int = 0
+    min_intent_tool_calls: int = 0
     max_concurrency: int = 2
     max_no_progress_rounds: int = 2
     stop_on_worker_failure: bool = False
@@ -493,6 +497,10 @@ class RunConstraints:
             value = getattr(self, key)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{key} must be a positive integer")
+        for key in ("min_intent_steps", "min_intent_tool_calls"):
+            value = getattr(self, key)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{key} must be a non-negative integer")
         if type(self.max_rounds) is not int or self.max_rounds < 0:
             raise ValueError("max_rounds must be a non-negative integer")
         if (
@@ -566,6 +574,7 @@ class IntentTask:
     target: str = ""
     rationale: str = ""
     candidate_id: str = ""  # 선택한 XSS 입력 후보. 빈 값은 기존 일반 작업을 뜻한다.
+    profile_id: str = "general"
 
 
 class PlannerAction(StrEnum):
@@ -585,6 +594,7 @@ class PlannerDecision:
     stop_reason: str = ""
     planner_steps: int = 1
     planner_tool_calls: int = 0
+    permission_requests: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -962,15 +972,19 @@ class EngineStopReason(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
 
 
+def needs_auth_assessment(work: Sequence[IncompleteWork]) -> bool:
+    return any(item.reason == "authentication_failed" for item in work)
+
+
 def derive_objective_outcome(
     status: RunLifecycleStatus,
     stop_reason: EngineStopReason | None,
     assessed_outcome: ObjectiveOutcome | None = None,
+    incomplete_work: Sequence[IncompleteWork] = (),
 ) -> ObjectiveOutcome | None:
     """Derive objective outcome from run status, stop reason, and optional assessment.
 
-    Returns None while the run is not terminal. A planner COMPLETE stays ACHIEVED even if earlier
-    intents were budget-dropped or errored: the planner's final judgement is not overridden.
+    A planner COMPLETE with authentication failures requires an explicit final assessment.
     """
     if not status.is_terminal or stop_reason is None:
         return None
@@ -979,6 +993,10 @@ def derive_objective_outcome(
     if status is RunLifecycleStatus.FAILED:
         return ObjectiveOutcome.FAILED
     if stop_reason is EngineStopReason.PLANNER_COMPLETED:
+        if assessed_outcome is ObjectiveOutcome.INCOMPLETE or (
+            assessed_outcome is None and needs_auth_assessment(incomplete_work)
+        ):
+            return ObjectiveOutcome.INCOMPLETE
         return ObjectiveOutcome.ACHIEVED
     if stop_reason in {
         EngineStopReason.PLANNER_ABORTED,
@@ -1010,6 +1028,7 @@ class EngineEventType(StrEnum):
     PLANNER_TOOL_CALL = "planner_tool_call"
     PLANNER_TOOL_RESULT = "planner_tool_result"
     PLANNER_DECISION = "planner_decision"
+    PERMISSION_DECISION = "permission_decision"
     INTENT_SCHEDULED = "intent_scheduled"
     INTENT_STARTED = "intent_started"
     WORKER_EVENT = "worker_event"
@@ -1129,7 +1148,7 @@ class EngineRunResult:
     @property
     def objective_outcome(self) -> ObjectiveOutcome:
         outcome = derive_objective_outcome(
-            self.status, self.stop_reason, self.state.assessed_outcome
+            self.status, self.stop_reason, self.state.assessed_outcome, self.state.incomplete_work
         )
         return outcome if outcome is not None else ObjectiveOutcome.FAILED
 

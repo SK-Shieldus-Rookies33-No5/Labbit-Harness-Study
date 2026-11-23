@@ -22,6 +22,36 @@ from dotenv import load_dotenv
 from base_harness.errors import ConfigError
 
 
+def read_e2e_secret(name: str) -> str | None:
+    """Read a validated E2E field secret at the configuration boundary."""
+    return os.environ.get(name)
+
+
+def claude_code_environment() -> dict[str, str]:
+    """Keep executable discovery, native sign-in paths, and OS keyring access."""
+    names = (
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+    )
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     """OpenAI 호환 엔드포인트 설정. LM Studio / vLLM / OpenAI 를 값만 바꿔 쓴다."""
@@ -63,14 +93,14 @@ class ToolLimits:
 class Approval:
     """상태 변경 요청 하나에 대한 명시적 허용 기록.
 
-    도구·메서드·URL이 모두 일치하는 호출만 허용한다. 범위를 넓히는 와일드카드는 없다.
+    도구·메서드·URL이 일치하는 호출만 허용한다. URL의 호스트와 경로에 `*`를 쓸 수 있다.
     `max_calls`는 실제 실행 횟수 예산이고, `expires_at`(ISO 8601)이 지나면 무효다.
     """
 
     approval_ref: str
     tool: str
     method: str  # 대문자 HTTP 메서드
-    url: str  # 쿼리를 제외한 scheme://host[:port]/path 가 정확히 일치해야 한다
+    url: str  # 쿼리 제외; 호스트·경로의 *만 와일드카드로 해석
     max_calls: int = 1
     expires_at: str = ""  # 빈 문자열이면 만료 없음
     note: str = ""  # 승인자, 복구·중복 방지 방법 등
@@ -186,7 +216,7 @@ class HarnessConfig:
                 repeat_safe_get_targets=_csv(
                     env, "HARNESS_XSS_REPEAT_SAFE_GET_TARGETS", d_policy.repeat_safe_get_targets
                 ),
-                approvals=_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
+                approvals=load_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
         )
@@ -413,7 +443,7 @@ _APPROVAL_REQUIRED = ("approval_ref", "tool", "method", "url")
 _APPROVAL_OPTIONAL = ("max_calls", "expires_at", "note")
 
 
-def _approvals(path: str) -> tuple[Approval, ...]:
+def load_approvals(path: str | os.PathLike[str]) -> tuple[Approval, ...]:
     """승인 기록 파일(JSON 배열)을 읽는다. 형식 오류는 시작 시점에 실패한다."""
     if not path:
         return ()

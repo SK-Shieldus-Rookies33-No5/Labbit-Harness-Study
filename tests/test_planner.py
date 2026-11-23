@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from base_harness.app import Harness
-from base_harness.audit import read_events
+from base_harness.audit import MemoryEventLog, read_events
 from base_harness.config import HarnessConfig, LoopLimits
 from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
@@ -14,11 +14,15 @@ from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, Plann
 from base_harness.planner.iterative import build_decision_messages, compute_budgets
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
+    EventType,
     ExplorationState,
     FinishReason,
+    IntentTask,
     Message,
     ModelResponse,
     ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
     RunConstraints,
     StopReason,
     ToolCall,
@@ -68,6 +72,62 @@ def planner(responses=(), **kwargs):
     registry = ToolRegistry()
     registry.register_all(specs([]))
     return Planner(ScriptedClient(responses), registry, **kwargs)
+
+
+def test_form_inspection_cannot_request_post_permission():
+    registry = ToolRegistry()
+    registry.register_all(
+        [
+            ToolSpec(name, name, {"type": "object"}, lambda _args, _ctx: "ok")
+            for name in ("prepare_e2e_body", "http_request")
+        ]
+    )
+    decision = {
+        "action": "continue",
+        "summary": "inspect rendered login form",
+        "intents": [
+            {
+                "id": "inspect_login",
+                "intent": "inspect form",
+                "task": "Find rendered fields",
+                "instructions": "Use inspect mode",
+                "tools": ["prepare_e2e_body"],
+                "max_steps": 3,
+                "max_tool_calls": 2,
+            }
+        ],
+        "permission_requests": [
+            {
+                "tool": "prepare_e2e_body",
+                "method": "POST",
+                "url": "https://example.test/auth/login/password",
+                "max_calls": 1,
+            }
+        ],
+    }
+    with pytest.raises(PlannerError, match="invalid decision at permission_requests"):
+        Planner(ScriptedClient([]), registry).parse_decision(
+            ObjectiveSpec("Inspect form"), json.dumps(decision)
+        )
+
+
+def test_worker_budget_floor_prevents_underallocated_tool_intent():
+    spec = ObjectiveSpec(
+        "Explore one page",
+        constraints=RunConstraints(min_intent_steps=40, min_intent_tool_calls=60),
+    )
+    decision = planner(loop_limits=LoopLimits(max_steps=80, max_tool_calls=100)).parse_decision(
+        spec,
+        json.dumps(
+            {
+                "action": "continue",
+                "summary": "inspect page",
+                "intents": [task(intent="read page", max_steps=5, max_tool_calls=3)],
+            }
+        ),
+    )
+    assert decision.intents[0].max_steps == 40
+    assert decision.intents[0].max_tool_calls == 60
 
 
 def test_plan_runs_different_isolated_loops_and_preserves_artifacts(tmp_path):
@@ -120,6 +180,38 @@ def test_unadvertised_tool_is_blocked_and_allowed_tool_still_passes_policy(tmp_p
     assert "not allowed for this planned task" in blocked[0]
     assert "blocked by policy" in blocked[1]
     assert "status=ok" in blocked[2]
+
+
+def test_plan_profile_narrows_tools_and_appends_skill(tmp_path, monkeypatch):
+    from base_harness import worker_profiles
+
+    profile_dir = tmp_path / "profiles" / "workers"
+    skill_dir = tmp_path / "skills"
+    profile_dir.mkdir(parents=True)
+    skill_dir.mkdir()
+    (skill_dir / "read.md").write_text("Read only the assigned evidence.", encoding="utf-8")
+    (profile_dir / "reader.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "reader",
+            "allowed_tools": ["read"],
+            "skill_paths": ["read.md"],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", profile_dir)
+    monkeypatch.setattr(worker_profiles, "SKILL_ROOT", skill_dir)
+    executed = []
+    model = ScriptedClient([text("done")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    plan = planner().parse(
+        "check", json.dumps({"tasks": [task(tools=["read", "other"], profile_id="reader")]})
+    )
+    assert harness.run_plan(plan).completed
+    messages, schemas = model.calls[0]
+    assert "Specialist for first" in messages[0].content
+    assert "Read only the assigned evidence." in messages[0].content
+    assert [s["function"]["name"] for s in schemas] == ["read"]
 
 
 @pytest.mark.parametrize(
@@ -291,3 +383,55 @@ def test_iterative_decision_prompt_forbids_markdown_and_retains_strict_validatio
     ):
         with pytest.raises(PlannerError):
             Planner(ScriptedClient([bad_response]), registry).decide("check")
+
+
+def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    prior = IntentTask("used", "inspect", "inspect", "inspect", ("read",), 2, 1)
+    state = ExplorationState(
+        run_id="r1",
+        round_index=1,
+        decisions=(PlannerDecision(1, PlannerAction.CONTINUE, "prior", (prior,)),),
+    )
+
+    def decision(intent_id):
+        return text(
+            json.dumps(
+                {
+                    "action": "continue",
+                    "summary": "inspect",
+                    "intents": [
+                        {
+                            "id": intent_id,
+                            "intent": "inspect",
+                            "task": "inspect",
+                            "instructions": "inspect",
+                            "tools": ["read"],
+                            "max_steps": 2,
+                            "max_tool_calls": 1,
+                        }
+                    ],
+                }
+            )
+        )
+
+    model = ScriptedClient([decision("used"), decision("new")])
+    log = MemoryEventLog("r1")
+    spec = ObjectiveSpec("check", constraints=RunConstraints(max_planner_steps_per_round=2))
+    result = Planner(model, registry).decide(spec, state, event_sink=log)
+    assert result.intents[0].id == "new"
+    assert result.planner_steps == 2
+    assert len(model.calls) == 2
+    assert "intent IDs already used" in model.calls[1][0][-1].content
+    errors = log.of_type(EventType.MODEL_ERROR)
+    assert len(errors) == 1
+    assert errors[0]["data"]["retrying"] is True
+
+    one_step_log = MemoryEventLog("r1")
+    one_step = ObjectiveSpec("check", constraints=RunConstraints(max_planner_steps_per_round=1))
+    with pytest.raises(PlannerError, match="intent IDs already used"):
+        Planner(ScriptedClient([decision("used")]), registry).decide(
+            one_step, state, event_sink=one_step_log
+        )
+    assert one_step_log.of_type(EventType.MODEL_ERROR)[0]["data"]["retrying"] is False

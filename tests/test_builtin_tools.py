@@ -8,7 +8,9 @@ import pytest
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import ToolRegistry
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools, read_file_tool, report_finding_tool
+from base_harness.tools.builtin.file_download.case import TraversalCase
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, Verdict
 
@@ -42,7 +44,64 @@ def test_default_tools_register() -> None:
         "sqli_verify",
         "blind_sqli_plan",
         "blind_sqli_verify",
+        "sqli_review_captures",
     ]
+
+
+def test_registered_e2e_tool_uses_scoped_browser_policy() -> None:
+    registry = ToolRegistry()
+    registry.register_all(
+        default_tools(
+            TransactionStore(),
+            ToolLimits(),
+            browser_login_policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        )
+    )
+    tool = registry.get("prepare_e2e_body")
+    assert tool is not None
+    assert tool.url_params == ("page_url", "request_url")
+    assert tool.mutating is False
+
+
+def test_default_tools_with_auth_register_complete_bola_suite() -> None:
+    registry = ToolRegistry()
+    registry.register_all(
+        default_tools(TransactionStore(), ToolLimits(), auth_store=AuthContextStore())
+    )
+    assert {name for name in registry.names() if name.startswith("bola_")} == {
+        "bola_find_candidates",
+        "bola_scan_plan",
+        "bola_plan",
+        "bola_replay_plan",
+        "bola_register_inventory",
+        "bola_verify_case",
+    }
+
+
+def test_default_tools_with_download_evidence_register_download_suite() -> None:
+    url = "https://example.test/download?file=normal.txt"
+    case = TraversalCase(
+        case_id="download-1",
+        baseline_url=url,
+        parameter="file",
+        probe_values=("outside.txt",),
+        normal_marker="normal-file-marker-12345",
+        outside_marker="outside-file-marker-12345",
+    )
+    registry = ToolRegistry()
+    registry.register_all(
+        default_tools(
+            TransactionStore(),
+            ToolLimits(),
+            observed_download_urls=(url,),
+            file_download_case=case,
+        )
+    )
+    assert {
+        "file_download_inspect_request",
+        "file_download_plan",
+        "file_download_verify",
+    } <= set(registry.names())
 
 
 def test_blind_sqli_plan_url_is_checked_by_policy_guard() -> None:

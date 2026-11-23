@@ -12,11 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 from base_harness.tools.auth import AuthContextError, AuthContextStore
-from base_harness.tools.browser_proxy_session import (
+from base_harness.browser_proxy_session import (
     _safe_upstream_reason,
     capture_phpsessid_with_browser,
 )
-from base_harness.tools.proxy_cookie_auth import ProxyCookieCaptureError
+from base_harness.proxy_cookie_auth import ProxyCookieCaptureError
 from base_harness.traffic.tls import ProxyTLS
 
 

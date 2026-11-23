@@ -88,6 +88,7 @@ from base_harness.types import (
     XssCandidateAssessment,
     XssInputCandidate,
     derive_objective_outcome,
+    needs_auth_assessment,
     fit_intents_to_budget,
     redact_event_data,
     to_jsonable,
@@ -170,6 +171,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
     ) -> None:
@@ -179,6 +181,7 @@ class ExplorationEngine:
         self._planner_executor = planner_executor
         self._revalidator = revalidator
         self._exporter = exporter
+        self._permission_gate = permission_gate
         self._clock = clock
 
     def _timestamp(self) -> str:
@@ -260,6 +263,12 @@ class ExplorationEngine:
             worker_run_id: str = "",
             **data: Any,
         ) -> EngineEvent:
+            """Assign sequence and deliver callbacks synchronously in that same order.
+
+            The callback runs under event_lock by design. Moving it outside the lock
+            would let concurrent planner and worker threads deliver events out of order.
+            A slow callback therefore applies backpressure to event producers.
+            """
             nonlocal seq_counter
             name = event.value if isinstance(event, EngineEventType) else str(event)
             with event_lock:
@@ -382,8 +391,8 @@ class ExplorationEngine:
                     ),
                 ),
             )
-            # Reserve the planner's own MAXIMUM cost for this round so the budgets shown to (and
-            # used by) the planner are net of what it will consume; actual cost is <= this.
+            # Advertise the normal planner cost. A decision-validation retry is charged before
+            # intent fitting, so the effective worker plan still respects the shared budget.
             planner_max_steps = (
                 round_spec.constraints.max_planner_steps_per_round
                 if constraints.planner_tools
@@ -492,6 +501,35 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
                 break
+
+            if decision.permission_requests:
+                permitted = False
+                if self._permission_gate is not None:
+                    try:
+                        permitted = self._permission_gate(decision.permission_requests)
+                    except Exception:
+                        permitted = False
+                emit(
+                    EngineEventType.PERMISSION_DECISION,
+                    round_index=round_index,
+                    requests=decision.permission_requests,
+                    approved=permitted,
+                )
+                if not permitted:
+                    acc.record_decision(replace(decision, intents=()))
+                    for pending in decision.intents:
+                        acc.skipped_intent_ids.append(pending.id)
+                        acc.add_incomplete(pending.id, round_index, "permission_denied")
+                        emit(
+                            EngineEventType.INTENT_SKIPPED,
+                            round_index=round_index,
+                            intent_id=pending.id,
+                            reason="permission_denied",
+                        )
+                    final_status = RunLifecycleStatus.FAILED
+                    final_reason = EngineStopReason.PLANNER_ABORTED
+                    final_error = "permission request denied"
+                    break
 
             if decision.intents and work_deadline.insufficient():
                 # The decision arrived (just) too late to start any worker: keep it for the
@@ -632,6 +670,7 @@ class ExplorationEngine:
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         if final_status is RunLifecycleStatus.COMPLETED and (
             final_reason is not EngineStopReason.PLANNER_COMPLETED
+            or needs_auth_assessment(acc.incomplete_work)
         ):
             # The synthesis gets the full reserve carved out of the overall deadline, even when
             # workers used all of the remaining work time (total run <= max_run + abandon grace).
@@ -662,7 +701,7 @@ class ExplorationEngine:
             status=final_status,
             stop_reason=final_reason,
             objective_outcome=derive_objective_outcome(
-                final_status, final_reason, final_state.assessed_outcome
+                final_status, final_reason, final_state.assessed_outcome, final_state.incomplete_work
             ),
             incomplete_work=len(final_state.incomplete_work),
             synthesis_status=final_state.synthesis_status,
@@ -1473,6 +1512,19 @@ class _RunAccumulator:
                     self._seen_tool_observations.add(obs_sig)
                     new_observations = True
 
+        login_failures = [
+            act for act in summary.tool_activities
+            if act.tool_name == "browser_login" and act.status is not ToolStatus.OK
+        ]
+        if login_failures:
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "authentication_failed",
+                login_failures[-1].preview or "browser login did not complete",
+                len(login_failures),
+            )
+
         new_transactions = False
         for transaction_id in summary.transaction_ids:
             tx_sig = (summary.worker_run_id, transaction_id)
@@ -1511,13 +1563,14 @@ class _RunAccumulator:
             novel_text = True
 
         if summary.tool_error_count and _only_tool_errors(summary):
-            self.add_incomplete(
-                intent.id,
-                summary.round_index,
-                "tool_errors",
-                summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
-                summary.tool_error_count,
-            )
+            if not login_failures:
+                self.add_incomplete(
+                    intent.id,
+                    summary.round_index,
+                    "tool_errors",
+                    summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
+                    summary.tool_error_count,
+                )
             return False
         if summary.stop_reason is not StopReason.COMPLETED:
             self.add_incomplete(

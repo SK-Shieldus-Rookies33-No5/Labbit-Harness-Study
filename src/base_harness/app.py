@@ -17,10 +17,11 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
-from base_harness.errors import ModelError
+from base_harness.errors import ModelError, ToolRegistrationError
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import OpenAICompatClient
 from base_harness.planner import (
@@ -49,6 +50,8 @@ from base_harness.redaction import (
 )
 from base_harness.report import write_reports
 from base_harness.report.exporter import (
+    RUN_REPORT_JSON_NAME,
+    RUN_REPORT_MARKDOWN_NAME,
     DefaultRunExporter,
     atomic_write_bytes,
     render_report_json,
@@ -68,6 +71,8 @@ from base_harness.report.revalidation import (
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.adapters.skill import SkillDefinition
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
@@ -94,6 +99,19 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.worker_profiles import WorkerProfileDefinition, select_profile
+
+
+def _profile_instructions(profile: WorkerProfileDefinition) -> tuple[str, ...]:
+    root = worker_profiles.SKILL_ROOT.resolve()
+    instructions = []
+    for index, raw in enumerate(profile.skill_paths):
+        try:
+            skill = SkillDefinition.from_file(root / raw, skill_root=root)
+        except (OSError, ValueError, ToolRegistrationError) as exc:
+            raise ValueError(f"{profile.source}: skill_paths[{index}] {raw!r}: {exc}") from exc
+        instructions.append(skill.instructions)
+    return tuple(instructions)
 
 
 def _with_traffic_db(revision: ReportRevisionResult, db_path: Path) -> ReportRevisionResult:
@@ -314,7 +332,7 @@ class Harness:
             result=result,
             log_path=log_path,
             transactions_path=transactions_path,
-            reports=write_reports(result, out_dir),
+            reports=write_reports(result, out_dir, transactions_path=transactions_path),
             browser_observations_path=browser_observations_path,
         )
 
@@ -350,7 +368,8 @@ class Harness:
         outputs: dict[str, RunOutput] = {}
         directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
         for task in plan.tasks:
-            catalog = RestrictedCatalog(self._registry, task.tools)
+            profile = select_profile(task.profile_id)
+            catalog = RestrictedCatalog(self._registry, profile.tools_for(task.tools))
             output = self._run(
                 task.task,
                 out_dir=directory,
@@ -366,6 +385,10 @@ class Harness:
                         "worker/specialist_task.md",
                         task_id=task.id,
                         instructions=task.instructions,
+                    )
+                    + "".join(
+                        "\n\n" + instructions
+                        for instructions in _profile_instructions(profile)
                     )
                 ),
             )
@@ -497,6 +520,7 @@ class Harness:
         exporter: RunExporter | None = None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
+        permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     ) -> RunManager:
         """Create a framework-independent RunManager for concurrent UI/service lifecycle control."""
         base_dir = out_dir if out_dir is not None else self._config.log_dir
@@ -522,6 +546,7 @@ class Harness:
                 exporter=exporter,
                 use_http_proxy=use_http_proxy,
                 proxy_config=proxy_config,
+                permission_reviewer=permission_reviewer,
                 register_cleanup=register_cleanup,
                 pop_cleanup=run_cleanup,
             )
@@ -751,6 +776,7 @@ class Harness:
         exporter: RunExporter | None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
+        permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
         register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
         pop_cleanup: Callable[[Path], None] | None = None,
     ) -> ExplorationEngine:
@@ -766,12 +792,68 @@ class Harness:
             )
 
         scoped_policy = _scoped_policy(self._config.policy, spec.scope)
+
+        def permission_gate(
+            requests: tuple[dict[str, Any], ...],
+            guard: DefaultPolicyGuard,
+            proxy_guard: DefaultPolicyGuard | None = None,
+        ) -> bool:
+            if permission_reviewer is None:
+                return False
+            proposals: list[Approval] = []
+            for request in requests:
+                tool = run_registry.get(request["tool"])
+                raw_url = request["url"]
+                parsed = urlsplit(raw_url)
+                if (
+                    tool is None
+                    or request["tool"] not in {"http_request", "http_send", "browser_login"}
+                    or (
+                        tool.mutating
+                        and request["method"] not in {"POST", "PUT", "PATCH", "DELETE"}
+                    )
+                    or (
+                        not tool.mutating
+                        and request["method"] not in {"GET", "HEAD", "OPTIONS"}
+                    )
+                    or tool.url_params != ("url",)
+                    or parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or "*" in parsed.netloc
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or parsed.query
+                    or parsed.fragment
+                    or scoped_policy.url_scope_error("url", raw_url) is not None
+                ):
+                    return False
+                proposals.append(
+                    Approval(
+                        approval_ref=f"RUN-{uuid4().hex[:12]}",
+                        tool=request["tool"],
+                        method=request["method"],
+                        url=raw_url,
+                        max_calls=request["max_calls"],
+                    )
+                )
+            if not permission_reviewer(tuple(proposals)):
+                return False
+            for approval in proposals:
+                if approval.tool in {"http_send", "browser_login"}:
+                    guard.grant_approval(approval)
+                else:
+                    guard.grant_http_permission(approval)
+                if proxy_guard is not None and approval.tool == "http_send":
+                    proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+            return True
+
         if self._custom_tools is not None:
             run_store = self._store
             run_registry = self._registry
-            run_executor = DefaultToolExecutor(
-                run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+            run_guard = DefaultPolicyGuard(
+                scoped_policy, require_http_permissions=permission_reviewer is not None
             )
+            run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
             planner = Planner(
                 planner_model if planner_model is not None else self._model,
                 run_registry,
@@ -793,12 +875,14 @@ class Harness:
                 planner=planner,
                 worker=worker,
                 planner_executor=run_executor,
+                permission_gate=lambda requests: permission_gate(requests, run_guard),
                 revalidator=revalidator,
                 exporter=exporter,
                 on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
             )
 
         run_store = TransactionStore()
+        run_auth_store = AuthContextStore()
         active_proxy_url: HttpForwardProxy | None = None
 
         def proxy_url_source() -> HttpForwardProxy | None:
@@ -806,11 +890,19 @@ class Harness:
 
         run_registry = ToolRegistry()
         run_registry.register_all(
-            default_tools(run_store, self._config.tools, proxy=proxy_url_source)
+            default_tools(
+                run_store,
+                self._config.tools,
+                auth_store=run_auth_store,
+                proxy=proxy_url_source,
+                browser_login_policy=scoped_policy,
+            )
         )
-        run_executor = DefaultToolExecutor(
-            run_registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+        run_guard = DefaultPolicyGuard(
+            scoped_policy, require_http_permissions=permission_reviewer is not None
         )
+        run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
+        proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
             planner_model if planner_model is not None else self._model,
             run_registry,
@@ -830,7 +922,7 @@ class Harness:
         )
 
         def open_resources() -> Callable[[], None]:
-            nonlocal active_proxy_url
+            nonlocal active_proxy_url, proxy_guard
             traffic_store = self.open_traffic_store(run_dir / "traffic.sqlite3")
             proxy_server: HttpForwardProxy | None = None
             closed_flag = False
@@ -839,11 +931,12 @@ class Harness:
                 run_store.set_durable_sink(traffic_store)
                 if effective_proxy:
                     proxy_policy = _proxy_policy(scoped_policy)
+                    proxy_guard = DefaultPolicyGuard(proxy_policy)
                     proxy_server = HttpForwardProxy(
                         traffic_store,
                         policy=proxy_policy,
                         scope=spec.scope,
-                        guard=DefaultPolicyGuard(proxy_policy),
+                        guard=proxy_guard,
                         config=effective_proxy_cfg,
                     ).start()
                     active_proxy_url = proxy_server
@@ -864,6 +957,7 @@ class Harness:
                 active_proxy_url = None
                 run_store.set_durable_sink(None)
                 run_store.cookie_sessions.discard(run_dir.name)
+                run_auth_store.clear()
                 try:
                     if proxy_server is not None:
                         proxy_server.close()
@@ -885,6 +979,7 @@ class Harness:
             planner=planner,
             worker=worker,
             planner_executor=run_executor,
+            permission_gate=lambda requests: permission_gate(requests, run_guard, proxy_guard),
             revalidator=revalidator,
             exporter=exporter,
             on_open_resources=open_resources,
@@ -912,6 +1007,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         planner_executor: ToolExecutor | None,
         revalidator: VulnerabilityRevalidator | None,
         exporter: RunExporter | None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None,
         on_open_resources: Callable[[], Callable[[], None]],
     ) -> None:
         super().__init__(
@@ -920,6 +1016,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             planner_executor=planner_executor,
             revalidator=revalidator,
             exporter=exporter,
+            permission_gate=permission_gate,
         )
         self._on_open_resources = on_open_resources
 
@@ -1177,6 +1274,29 @@ class _ForwardingEventSink:
             self._callback(payload)
 
 
+@dataclass(frozen=True, slots=True)
+class WorkerProfile:
+    """Resolved inputs for an intent's worker loop."""
+
+    model: ModelClient
+    allowed_tool_names: tuple[str, ...]
+    loop_limits: LoopLimits
+    skill_ids: tuple[str, ...] = ()
+
+    @classmethod
+    def general(
+        cls, *, model: ModelClient, intent: IntentTask, limits: LoopLimits
+    ) -> WorkerProfile:
+        """Bind the general worker to the model and already-validated intent budget."""
+        return cls(
+            model=model,
+            allowed_tool_names=intent.tools,
+            loop_limits=replace(
+                limits, max_steps=intent.max_steps, max_tool_calls=intent.max_tool_calls
+            ),
+        )
+
+
 class _LoopIntentWorker:
     """Executes one IntentTask inside a fresh, tool-restricted, policy-guarded AgentLoop."""
 
@@ -1220,13 +1340,14 @@ class _LoopIntentWorker:
         log_path = worker_dir / f"{worker_run_id}.events.jsonl"
         transactions_path = worker_dir / f"{worker_run_id}.transactions.jsonl"
 
-        catalog = RestrictedCatalog(self._registry, intent.tools)
-        executor = RestrictedExecutor(self._executor, catalog)
-        limits = replace(
-            self._config.loop,
-            max_steps=intent.max_steps,
-            max_tool_calls=intent.max_tool_calls,
+        definition = select_profile(intent.profile_id)
+        profile = WorkerProfile.general(
+            model=self._model, intent=intent, limits=self._config.loop
         )
+        catalog = RestrictedCatalog(
+            self._registry, definition.tools_for(profile.allowed_tool_names)
+        )
+        executor = RestrictedExecutor(self._executor, catalog)
         prompt_parts = [
             self._system_prompt,
             load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
@@ -1241,6 +1362,7 @@ class _LoopIntentWorker:
                 "from a candidate URL, response text, or another parameter's test."
             )
         prompt_parts.append(intent.instructions)
+        prompt_parts.extend(_profile_instructions(definition))
         system_prompt = "\n\n".join(prompt_parts)
 
         masked_transactions: dict[str, dict[str, Any]] = {}
@@ -1259,11 +1381,11 @@ class _LoopIntentWorker:
                     raw_sink, worker_run_id, event_callback, known_secrets
                 )
                 loop = AgentLoop(
-                    _CancellableModelClient(self._model, cancel_check),
+                    _CancellableModelClient(profile.model, cancel_check),
                     catalog,
                     executor,
                     sink,
-                    limits,
+                    profile.loop_limits,
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                 )
@@ -1276,7 +1398,7 @@ class _LoopIntentWorker:
             self._store.discard(worker_run_id)
 
         result = replace(result, log_path=str(log_path))
-        reports = write_reports(result, worker_dir)
+        reports = write_reports(result, worker_dir, transactions_path=transactions_path)
         summary = _summarize_worker(
             intent=intent,
             worker_run_id=worker_run_id,
@@ -1617,10 +1739,10 @@ def _write_engine_reports(
         events_path=events_path or result.events_path,
     )
     json_path = atomic_write_bytes(
-        run_dir, "run.report.json", render_report_json(enriched).encode("utf-8")
+        run_dir, RUN_REPORT_JSON_NAME, render_report_json(enriched).encode("utf-8")
     )
     md_path = atomic_write_bytes(
-        run_dir, "run.report.md", render_report_markdown(enriched).encode("utf-8")
+        run_dir, RUN_REPORT_MARKDOWN_NAME, render_report_markdown(enriched).encode("utf-8")
     )
     reports = {"json": str(json_path), "markdown": str(md_path)}
     traffic_db_path = run_dir / "traffic.sqlite3"

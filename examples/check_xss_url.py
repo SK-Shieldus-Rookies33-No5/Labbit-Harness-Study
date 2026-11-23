@@ -36,7 +36,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     playwright_browser_observer,
 )
 from base_harness.tools.builtin.xss.canary_tool import xss_canary_transfer_tool
-from base_harness.tools.proxy_cookie_auth import (
+from base_harness.proxy_cookie_auth import (
     ProxyCookieCaptureError,
     capture_phpsessid_via_proxy,
 )

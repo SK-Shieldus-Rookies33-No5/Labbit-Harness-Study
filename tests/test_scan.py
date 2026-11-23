@@ -9,11 +9,11 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from base_harness.app import Harness
-from base_harness.cli import main
 from base_harness.config import HarnessConfig, ToolLimits
 from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
 from base_harness.report.scan import evidence_links, write_scan_report
+from base_harness.run_worker import main
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
@@ -84,6 +84,8 @@ def test_multiple_checks_and_same_call_id_across_runs(tmp_path):
     paths, report = h.run_scan(requests)
     validate("scan-v1", report)
     assert json.loads(paths["json"].read_text()) == report
+    markdown = paths["markdown"].read_text(encoding="utf-8")
+    assert "http1: GET http://localhost/items → 200 OK" in markdown
     assert report["summary"] == {
         "verdict": "REVIEW",
         "requests": 2,
@@ -216,7 +218,7 @@ def test_plan_schema_and_cli_validation(tmp_path):
 
 def test_cli_runs_plan_and_prints_report_paths(tmp_path, monkeypatch, capsys):
     h = harness(tmp_path, script())
-    monkeypatch.setattr("base_harness.cli.Harness", lambda config: h)
+    monkeypatch.setattr("base_harness.run_worker.Harness", lambda config: h)
     provider = tmp_path / "provider.json"
     provider.write_text(
         json.dumps(

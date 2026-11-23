@@ -15,9 +15,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 from base_harness.redaction import is_sensitive_name, mask_text
 from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.browser_proxy_session import capture_phpsessid_with_browser
+from base_harness.browser_proxy_session import capture_phpsessid_with_browser
 from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
-from base_harness.tools.proxy_cookie_auth import ProxyCookieCaptureError
+from base_harness.proxy_cookie_auth import ProxyCookieCaptureError
 
 if __package__:
     from .check_xss_url import (

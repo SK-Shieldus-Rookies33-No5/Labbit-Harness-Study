@@ -14,7 +14,7 @@ import pytest
 from base_harness.config import PolicyConfig
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools.auth import AuthContextError, AuthContextStore
-from base_harness.tools.proxy_cookie_auth import (
+from base_harness.proxy_cookie_auth import (
     ProxyCookieCaptureError,
     ProxyCookieHandoff,
     capture_phpsessid_via_proxy,

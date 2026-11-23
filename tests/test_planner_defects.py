@@ -392,7 +392,7 @@ def test_objective_outcome_mapping_and_exit_codes_are_centralised():
             assert derive_objective_outcome(status, reason, ObjectiveOutcome.ACHIEVED) is outcome
     assert (
         derive_objective_outcome(S.COMPLETED, R.PLANNER_COMPLETED, ObjectiveOutcome.INCOMPLETE)
-        is ObjectiveOutcome.ACHIEVED
+        is ObjectiveOutcome.INCOMPLETE
     )
     assert derive_objective_outcome(S.RUNNING, None) is None
     assert objective_exit_code(None) == 1
@@ -407,6 +407,28 @@ def test_planner_complete_is_achieved_exit_zero_and_no_finalize_call():
     assert result.synthesis_status is SynthesisStatus.NOT_ATTEMPTED
     finish = _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0]
     assert finish.data["objective_outcome"] == "achieved"
+
+
+@pytest.mark.parametrize("assessment", [ObjectiveOutcome.INCOMPLETE, ObjectiveOutcome.ACHIEVED])
+def test_auth_failure_requires_final_assessment_on_complete(assessment):
+    class Assess(_FakePlanner):
+        def finalize(self, spec, state, **kwargs):
+            assert any(w.reason == "authentication_failed" for w in state.incomplete_work)
+            return PlannerFinalization(
+                "Reviewed objective against worker evidence", objective_outcome=assessment
+            )
+
+    worker = _FakeWorker(
+        tool_calls=1, activities=(ToolActivitySummary("login", "browser_login", ToolStatus.ERROR),)
+    )
+    result, events = _run(
+        Assess([_continue(1, _task("check")), _complete()]), worker, RunConstraints()
+    )
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert result.state.assessed_outcome is assessment
+    assert result.objective_outcome is assessment
+    finish = _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0]
+    assert finish.data["objective_outcome"] == assessment
 
 
 def test_planner_complete_stays_achieved_even_with_earlier_budget_dropped_work():
@@ -804,8 +826,8 @@ def test_plan003_basalt_shape_no_progress_with_budget_left_is_incomplete_end_to_
         assert payload["synthesis_status"] == "completed"
         assert "SQLi validation was not performed" in payload["final_synthesis"]
         markdown = render_report_markdown(result)
-        assert "Objective Outcome:** `incomplete`" in markdown
-        assert "## Final Synthesis (completed)" in markdown
+        assert "목표 결과:** `incomplete`" in markdown
+        assert "## 최종 요약 (completed)" in markdown
         exported = manager.export_run(snap.run_id, ExportFormat.JSON)
         assert exported.path
     finally:

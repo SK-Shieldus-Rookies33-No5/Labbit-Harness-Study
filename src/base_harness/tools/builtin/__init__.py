@@ -10,15 +10,23 @@ from base_harness.types import ToolSpec
 from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
+from .bola.inventory import bola_register_inventory_tool
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
+from .common.browser_login import browser_login_tool
+from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
 from .cve import cve_applicability_tool
+from .file_download.case import TraversalCase
+from .file_download.plan import file_download_plan_tool
+from .file_download.surface import surface_tools
+from .file_download.verify import file_download_verify_tool
 from .sqli import sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
+from .sqli.capture_review import sqli_review_captures_tool
 from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.capability import xss_capability_tools
@@ -40,7 +48,10 @@ from .xss.xss_context import xss_reflection_context_tool
 
 __all__ = [
     "blind_sqli_tools",
+    "browser_login_tool",
+    "prepare_e2e_body_tool",
     "bola_find_candidates_tool",
+    "bola_register_inventory_tool",
     "bola_plan_tool",
     "bola_case_tools",
     "bola_scan_plan_tool",
@@ -48,10 +59,13 @@ __all__ = [
     "default_tools",
     "cve_applicability_tool",
     "discover_endpoints_tool",
+    "file_download_plan_tool",
+    "file_download_verify_tool",
     "http_tools",
     "read_file_tool",
     "report_finding_tool",
     "sqlmap_scan_tool",
+    "surface_tools",
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
     "xss_js_discover_inputs_tool",
@@ -81,6 +95,9 @@ def default_tools(
     xss_live_browser: bool = False,
     xss_browser_policy: PolicyConfig | None = None,
     xss_browser_observer: BrowserObserver | None = None,
+    observed_download_urls: tuple[str, ...] = (),
+    file_download_case: TraversalCase | None = None,
+    browser_login_policy: PolicyConfig | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -90,13 +107,34 @@ def default_tools(
         raise ValueError("xss_live_browser requires a network-confined operator observer")
     return [
         *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
+        *(
+            [browser_login_tool(auth_store, browser_login_policy)]
+            if auth_store is not None and browser_login_policy is not None
+            else []
+        ),
         read_file_tool(),
+        *(
+            [prepare_e2e_body_tool(browser_login_policy)]
+            if browser_login_policy is not None
+            else []
+        ),
         discover_endpoints_tool(store),
         cve_applicability_tool(store),
+        *(surface_tools(observed_download_urls) if observed_download_urls else []),
+        *(
+            [
+                file_download_plan_tool(file_download_case),
+                file_download_verify_tool(store, file_download_case),
+            ]
+            if file_download_case is not None
+            else []
+        ),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),
         *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
+        *([bola_register_inventory_tool(store, auth_store)] if auth_store is not None else []),
+        *(bola_case_tools(store, auth_store) if auth_store is not None else []),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
@@ -161,4 +199,5 @@ def default_tools(
         ),
         *sqli_tools(store),
         *blind_sqli_tools(store),
+        sqli_review_captures_tool(store),
     ]

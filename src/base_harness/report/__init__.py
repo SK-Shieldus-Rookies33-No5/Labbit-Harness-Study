@@ -14,11 +14,13 @@ from .reporter import (
     load_report_history,
 )
 from .revalidation import SafeHttpVulnerabilityRevalidator, load_revalidation_history
+from .summary import FindingsSummary, summarize_findings
 from .writer import write_reports
 
 __all__ = [
     "EvidenceBindingOutcome",
     "EvidenceBindingSpec",
+    "FindingsSummary",
     "JsonReporter",
     "MarkdownReporter",
     "ReportHistory",
@@ -30,5 +32,6 @@ __all__ = [
     "VulnerabilityEvidenceStatus",
     "load_report_history",
     "load_revalidation_history",
+    "summarize_findings",
     "write_reports",
 ]

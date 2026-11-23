@@ -586,10 +586,14 @@ def test_secret_redaction_and_atomic_revision_history_retention(tmp_path: Path) 
             note="First binding revision",
         )
         assert rev1.revision == 1
-        rev0_json = run_dir / "revisions" / "run.report.rev-0000.json"
-        rev0_md = run_dir / "revisions" / "run.report.rev-0000.md"
+        rev0_json = run_dir / "revisions" / "run-report-rev-0000.json"
+        rev0_md = run_dir / "revisions" / "run-report-rev-0000.md"
         assert rev0_json.read_text(encoding="utf-8") == '{"initial": true}\n'
         assert rev0_md.read_text(encoding="utf-8") == "# Initial Engine Report\n"
+        assert initial_json.read_text(encoding="utf-8") == '{"initial": true}\n'
+        assert initial_md.read_text(encoding="utf-8") == "# Initial Engine Report\n"
+        assert Path(rev1.json_path).name == "run-report.json"
+        assert Path(rev1.markdown_path).name == "run-report.md"
 
         # Revision 2: integrate independent revalidation outcome and verify history accumulates.
         def fixed_headers_transport(_req: httpx.Request) -> httpx.Response:
@@ -658,7 +662,7 @@ def test_secret_redaction_and_atomic_revision_history_retention(tmp_path: Path) 
         ):
             assert secret not in all_text
         assert "[masked]" in all_text
-        assert "Independent Revalidation History" in Path(rev2.markdown_path).read_text(
+        assert "독립 재검증 이력" in Path(rev2.markdown_path).read_text(
             encoding="utf-8"
         )
         # No dangling temp files left behind.
@@ -934,6 +938,26 @@ def _store(tmp_path: Path) -> _LocalDurableTrafficStore:
     return _LocalDurableTrafficStore(tmp_path / "traffic.sqlite3")
 
 
+def test_revision_markdown_embeds_bound_stored_http_below_verdict(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        traffic.append(
+            run_id="run-1",
+            intent_id="intent-headers",
+            worker_run_id="worker-a",
+            record=_tx("tx-a", "/a?token=secret-value", "<b>observed</b>"),
+        )
+        result = _multi_result([("v-a", "worker-a", "/a")], out_dir=tmp_path / "out")
+        revision = TrafficReporter(traffic)(result)
+        markdown = Path(revision.markdown_path).read_text(encoding="utf-8")
+        assert markdown.index("[FAIL]") < markdown.index("저장된 HTTP 증거:")
+        assert r"GET http://127.0.0.1:18080/a?token=\[masked\] → 200 OK" in markdown
+        assert "&lt;b&gt;observed&lt;/b&gt;" in markdown
+        assert "secret-value" not in markdown
+    finally:
+        traffic.close()
+
+
 def test_multi_vulnerability_each_searches_own_scope_and_no_hit(tmp_path: Path) -> None:
     traffic = _store(tmp_path)
     try:
@@ -1017,8 +1041,8 @@ def test_all_candidates_rejected_is_rejected_with_reason_codes(tmp_path: Path) -
             sorted({"CROSS_RUN_OR_MISSING_TRAFFIC", "QUOTE_MISMATCH", "WORKER_SCOPE_MISMATCH"})
         )
         assert not rev.added_snapshots and outcome.bound_snapshot_ids == ()
-        md = (tmp_path / "out" / "run.report.md").read_text(encoding="utf-8")
-        assert "All candidate evidence rejected" in md
+        md = (tmp_path / "out" / "run-report.md").read_text(encoding="utf-8")
+        assert "모든 후보 증거가 거부됨" in md
     finally:
         traffic.close()
 
@@ -1142,13 +1166,13 @@ def test_history_round_trip_and_old_history_compat(tmp_path: Path) -> None:
         )
         loaded = load_report_history(out, expected_run_id="run-1")
         assert loaded.revisions[-1].vulnerability_outcomes == rev.vulnerability_outcomes
-        doc = json.loads((out / "run.report.json").read_text(encoding="utf-8"))
+        doc = json.loads((out / "run-report.json").read_text(encoding="utf-8"))
         assert doc["vulnerability_outcomes"][0]["status"] in {"bound", "no_evidence"}
         assert doc["summary"]["evidence_workflow_statuses"]["bound"] + doc["summary"][
             "evidence_workflow_statuses"
         ]["no_evidence"] == 1
-        md = (out / "run.report.md").read_text(encoding="utf-8")
-        assert "Evidence Workflow" in md
+        md = (out / "run-report.md").read_text(encoding="utf-8")
+        assert "증거 처리" in md
 
         hist_path = out / "revisions" / "report.history.json"
         raw = json.loads(hist_path.read_text(encoding="utf-8"))
@@ -1164,6 +1188,35 @@ def test_history_round_trip_and_old_history_compat(tmp_path: Path) -> None:
         hist_path.write_text(json.dumps(raw), encoding="utf-8")
         with pytest.raises(EvidenceBindingError):
             load_report_history(out, expected_run_id="run-1")
+    finally:
+        traffic.close()
+
+
+def test_new_revision_keeps_legacy_history_artifact_paths(tmp_path: Path) -> None:
+    traffic = _store(tmp_path)
+    try:
+        out = tmp_path / "out"
+        reporter = TrafficReporter(traffic)
+        first = reporter(
+            _multi_result([("v-a", "worker-a", "/a")], out_dir=out),
+            auto_discover=False,
+        )
+        old_json = out / "revisions" / "run.report.rev-0001.json"
+        old_md = out / "revisions" / "run.report.rev-0001.md"
+        old_json.write_bytes(Path(first.revision_json_path).read_bytes())
+        old_md.write_bytes(Path(first.revision_markdown_path).read_bytes())
+        history_path = out / "revisions" / "report.history.json"
+        history_doc = json.loads(history_path.read_text(encoding="utf-8"))
+        history_doc["revisions"][0]["json_path"] = str(old_json)
+        history_doc["revisions"][0]["markdown_path"] = str(old_md)
+        history_path.write_text(json.dumps(history_doc), encoding="utf-8")
+
+        second = reporter(first.result, auto_discover=False, out_dir=out)
+        assert second.revision == 2
+        assert second.history.revisions[0].json_path == str(old_json)
+        assert second.history.revisions[0].markdown_path == str(old_md)
+        assert Path(second.revision_json_path).name == "run-report-rev-0002.json"
+        assert old_json.read_bytes() == Path(first.revision_json_path).read_bytes()
     finally:
         traffic.close()
 
@@ -1265,8 +1318,8 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
         )
         revision = TrafficReporter(traffic)(result)
         assert revision.revision == 1
-        files = {p.name: p for p in out.rglob("run.report*")}
-        for name in ("run.report.rev-0001.json", "run.report.json"):
+        files = {p.name: p for p in out.rglob("run-report*")}
+        for name in ("run-report-rev-0001.json", "run-report.json"):
             doc = json.loads(files[name].read_text(encoding="utf-8"))
             assert doc["status"] == "completed"
             assert doc["objective_outcome"] == "incomplete"
@@ -1277,12 +1330,12 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
             assert doc["incomplete_work"][0]["intent_id"] == "probe_1"
             assert doc["summary"]["objective_outcome"] == "incomplete"
             assert doc["summary"]["incomplete_work_total"] == 1
-        for name in ("run.report.rev-0001.md", "run.report.md"):
+        for name in ("run-report-rev-0001.md", "run-report.md"):
             md = files[name].read_text(encoding="utf-8")
-            assert "| Objective Outcome | `incomplete` |" in md
-            assert "## Incomplete Work" in md and "probe_1" in md
-            assert "## Final Synthesis (completed)" in md
-            assert "not that the objective succeeded" in md
+            assert "| 목표 결과 | `incomplete` |" in md
+            assert "## 미완료 작업" in md and "probe_1" in md
+            assert "## 최종 요약 (completed)" in md
+            assert "목표 달성 여부는 목표 결과를 확인하세요" in md
             assert "topsecret-token-123" not in md
     finally:
         traffic.close()

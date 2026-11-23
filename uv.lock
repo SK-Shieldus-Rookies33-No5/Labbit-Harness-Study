@@ -43,12 +43,8 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "openai" },
-    { name = "python-dotenv" },
-]
-
-[package.optional-dependencies]
-browser = [
     { name = "playwright" },
+    { name = "python-dotenv" },
 ]
 
 [package.dev-dependencies]
@@ -64,10 +60,9 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "openai", specifier = ">=3.50.0" },
-    { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.56,<2" },
+    { name = "playwright", specifier = ">=1.56,<2" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
 ]
-provides-extras = ["browser"]
 
 [package.metadata.requires-dev]
 dev = [

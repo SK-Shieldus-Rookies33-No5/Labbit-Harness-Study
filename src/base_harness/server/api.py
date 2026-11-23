@@ -81,6 +81,7 @@ _CONSTRAINT_POS_INTS = (
     "max_planner_steps_per_round",
     "max_plan_chars",
 )
+_CONSTRAINT_NONNEG_INTS = ("min_intent_steps", "min_intent_tool_calls")
 # 시간 예산(초). None 허용 여부는 RunConstraints와 같다.
 _CONSTRAINT_TIMES = {
     "max_run_seconds": True,
@@ -546,6 +547,7 @@ def _parse_constraints(raw: Any) -> RunConstraints:
         )
     allowed = {
         *_CONSTRAINT_POS_INTS,
+        *_CONSTRAINT_NONNEG_INTS,
         "max_planner_tool_calls_per_round",
         "stop_on_worker_failure",
         "planner_tools",
@@ -561,6 +563,15 @@ def _parse_constraints(raw: Any) -> RunConstraints:
                     HTTPStatus.BAD_REQUEST,
                     "invalid_constraints",
                     f"{k} must be int >= {minimum}",
+                )
+            kwargs[k] = raw[k]
+    for k in _CONSTRAINT_NONNEG_INTS:
+        if k in raw:
+            if type(raw[k]) is not int or raw[k] < 0:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_constraints",
+                    f"{k} must be int >= 0",
                 )
             kwargs[k] = raw[k]
     if "max_planner_tool_calls_per_round" in raw:

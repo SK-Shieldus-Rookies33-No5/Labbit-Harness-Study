@@ -5,7 +5,7 @@
 
 - 시간 예산: `types.py` `RunConstraints`, `deadline.py`, `engine/runtime.py` 모듈 독스트링
 - 루프·도구·모델: `config.py`, `loop/agent_loop.py`, `tools/executor.py`, `model/openai_compat.py`
-- 실험 JSON: `experiment.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
+- 실험 JSON: `run_plan.py` · HTTP 제약: `server/api.py` · 대기·취소: `engine/manager.py`
 
 ## 1. 한도의 출처와 우선순위
 
@@ -22,7 +22,7 @@
 
 **우선순위**
 
-- 실험 러너(`base_harness.experiment`)는 JSON을 완전한 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 `target.allowed_hosts`만 넘기고 경로 허용과 승인은 비운 상태다. 모델은 provider 파일에서만 온다.
+- 실행 명세 러너(`run-plan`, 루트 `app.py`)는 JSON을 실험 설정의 원천으로 쓴다. `loop`와 도구 타임아웃은 `HARNESS_*` 값을 **덮어쓴다**. 정책은 처음에 `target.allowed_hosts`만 넘기고 사전 승인 파일은 사용하지 않는다. 플래너의 HTTP 권한 요청은 실행 중 사람의 `y` 입력 또는 `--auto-approve-in-scope`로 승인할 수 있다. 어느 경우든 `allowed_hosts`는 상한이다. 모델은 provider 파일에서만 온다.
 - HTTP 요청은 `constraints`에 없는 키를 `400 invalid_constraints`로 거부한다. 생략한 키는 `RunConstraints` 기본값이다.
 - 라이브러리는 명시한 인자가 기본값보다 우선한다. `HarnessConfig.from_env()`는 `LoopLimits`와 `ToolLimits`만 `HARNESS_*`에서 읽는다. `RunConstraints`에는 환경 변수가 없다.
 - provider 파일 선택: `--provider-file` > JSON의 `provider_file` > 환경 `LLM_PROVIDER_FILE`. 셋 다 없으면 `no model provider file selected` 오류이며 대체 값은 없다.
@@ -38,6 +38,8 @@
 | `max_total_intents` | 8 | 실행 전체 intent 상한 |
 | `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커 + 종료 평가 1단계 예약) |
 | `max_total_tool_calls` | 60 | 실행 전체 도구 호출 상한 |
+| `min_intent_steps` | 0 | 도구를 선택한 intent에 보장하려는 계획 단계 예산 하한. 실제 배정은 전체 잔여 예산으로 제한 |
+| `min_intent_tool_calls` | 0 | 도구를 선택한 intent에 보장하려는 계획 도구 호출 예산 하한. 실제 배정은 전체 잔여 예산으로 제한 |
 | `max_concurrency` | 2 | 라운드 안 워커 동시 실행 수 |
 | `max_no_progress_rounds` | 2 | 연속 무진전 라운드 상한 |
 | `stop_on_worker_failure` | `False` | 워커 실패 시 나머지 intent 중단 |
@@ -82,7 +84,7 @@
 
 참고: `ModelConfig()`를 직접 만들면 `reasoning_effort`의 기본값은 `"none"`이지만, provider JSON에서 읽으면 `reasoning`을 생략할 때 빈 값이 된다.
 
-**실험 JSON `timeouts`** (`experiment.py`)
+**실험 JSON `timeouts`** (`run_plan.py`)
 
 | 키 | 기본값 | 대응 필드 | 비고 |
 |---|---|---|---|
@@ -158,13 +160,13 @@
 - 목표 결과가 없거나 종료되지 않았으면 `failed`(1)로 본다.
 - **합성 상태** (`synthesis_status`): `not_attempted`(합성 조건 아님: 플래너 완료, 실패, 취소 등), `completed`, `unavailable`(플래너에 합성 기능이 없거나 단계 예산이 없음), `failed`(호출 실패, 시간 초과, 빈 텍스트).
 
-**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
+**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `permission_denied`(권한 요청 거부), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
 
 **워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `output_truncated`, `timeout`.
 
-**이벤트**: `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`), `cancel_requested`, `engine_run_finished`.
+**이벤트**: `permission_decision`(제안 요청과 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`), `cancel_requested`, `engine_run_finished`.
 
-**CLI 종료 코드** (`python -m base_harness.experiment run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
+**CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 
 ## 7. 취소와 버려진 작업
 
@@ -183,6 +185,7 @@
 | 로컬 HTTP 제어면·SSE | `max_concurrent_connections`, `max_concurrent_streams`, `request_timeout_s`, `max_stream_duration_s`, 이벤트 페이지 크기 | [server.md](server.md) |
 | 도구 어댑터 | `ShellAdapter`·`MCPAdapter`의 `timeout_s`, 출력 크기 | [adapters.md](adapters.md) |
 | 상태 변경 승인 | 승인 기록의 `max_calls`, `expires_at` | [README](../README.md#상태-변경-요청의-승인) |
+| 단독 Claude Code 후처리기 (`base_harness.postprocess`) | `--timeout` (기본 `120`초, 최대 `600`초), `MAX_INPUT_BYTES` (`131,072`), `MAX_OUTPUT_BYTES` (`65,536`), 종료 코드 `0`/`1`/`2`/`124`/`130` | [postprocess.md](postprocess.md) |
 
 ## 9. 기준 설정 확인
 
@@ -191,5 +194,5 @@
 저장소 루트에서 다음 명령을 실행하면 모델 호출 없이 기본값까지 반영한 유효 설정을 확인할 수 있다.
 
 ```sh
-uv run python -m base_harness.experiment check experiments/local-baseline.json
+uv run run-plan check experiments/local-baseline.json
 ```
