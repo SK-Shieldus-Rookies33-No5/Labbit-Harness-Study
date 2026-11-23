@@ -5,30 +5,25 @@ import json
 import pytest
 
 from base_harness.tools.builtin.file_download.surface import (
+    file_download_find_candidates_tool,
     inspect_download_url,
-    surface_tools,
 )
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
 
 
 def test_query_and_path_downloads_expose_possible_inputs():
     query = inspect_download_url("https://one.test/api/export?documentKey=abc&lang=ko")
     path = inspect_download_url("https://two.test/files/42/content")
-    assert [(point.location, point.parameter) for point in query] == [("query", "documentKey")]
+    assert [(point.location, point.parameter) for point in query] == [
+        ("query", "documentKey"),
+        ("query", "lang"),
+    ]
     assert [(point.location, point.parameter) for point in path] == [("path_segment", "42")]
-    assert not inspect_download_url("https://three.test/export?width=42")
-
-
-def test_inspection_tool_only_accepts_observed_urls_and_never_sends_requests():
-    observed = "https://example.test/download?file=sample.pdf"
-    tool = surface_tools((observed,))[0]
-    context = ToolContext("run-1", "inspect-1")
-    result = tool.handler({"observation_id": "download-1"}, context)
-    assert not result.is_error
-    data = json.loads(result.content)
-    assert data["confirmed_selector"] is False
-    assert data["possible_inputs"][0]["parameter"] == "file"
-    assert tool.handler({"url": "https://example.test/other"}, context).is_error
+    assert [
+        (point.location, point.parameter)
+        for point in inspect_download_url("https://three.test/export?width=42")
+    ] == [("query", "width")]
 
 
 @pytest.mark.parametrize(
@@ -41,7 +36,7 @@ def test_inspection_tool_only_accepts_observed_urls_and_never_sends_requests():
 )
 def test_invalid_observed_url_is_rejected(url):
     with pytest.raises(ValueError):
-        surface_tools((url,))
+        inspect_download_url(url)
 
 
 @pytest.mark.parametrize(
@@ -61,25 +56,51 @@ def test_invalid_observed_url_is_rejected(url):
 )
 def test_private_or_ambiguous_url_is_rejected_without_echo(url):
     with pytest.raises(ValueError) as exc:
-        surface_tools((url,))
+        inspect_download_url(url)
     assert url not in str(exc.value) and "private" not in str(exc.value)
 
 
-def test_observation_snapshot_and_model_output_hide_values():
-    urls = ["https://host.test/files/private-filename.pdf?documentKey=private-value&lang=private"]
-    tool = surface_tools(urls)[0]
-    urls.append("https://other.test/files/x")
-    ctx = ToolContext("run", "inspect")
-    output = tool.handler({"observation_id": "download-1"}, ctx)
+def test_candidate_output_hides_file_values_and_requires_same_run_evidence():
+    store = TransactionStore()
+    store.add(
+        "run",
+        {
+            "run_id": "run",
+            "transaction_id": "http-1",
+            "request": {
+                "method": "GET",
+                "url": "https://host.test/files/private-filename.pdf?documentKey=private-value",
+            },
+            "response": {
+                "status": 200,
+                "headers": [{"name": "Content-Type", "value": "application/pdf"}],
+                "body": {"state": "captured", "text": "pdf", "truncated": False},
+            },
+        },
+    )
+    tool = file_download_find_candidates_tool(store)
+    ctx = ToolContext("run", "inspect", frozenset({"http-1"}))
+    output = tool.handler({"transaction_ids": ["http-1"]}, ctx)
     assert not output.is_error
-    points = json.loads(output.content)["possible_inputs"]
-    assert [(p["parameter"], p["path_segment_index"]) for p in points] == [
-        ("documentKey", None),
-        (None, 2),
+    points = json.loads(output.content)["candidates"][0]["possible_inputs"]
+    assert [(p["location"], p["parameter"], p["path_segment_index"]) for p in points] == [
+        ("query", "documentKey", None),
+        ("path_segment", None, 2),
     ]
     assert "private" not in json.dumps(tool.function_schema()) + output.content
-    assert tool.handler({"observation_id": "download-2"}, ctx).is_error
+    assert tool.handler({"transaction_ids": ["http-1"]}, ToolContext("other", "inspect")).is_error
 
 
 def test_duplicate_decoded_names_and_segments_are_not_unique():
     assert not inspect_download_url("https://host.test/files/a/%61?file=one&%66ile=two")
+
+
+def test_filename_value_precedes_directory_without_parameter_name_rules():
+    points = inspect_download_url(
+        "https://host.test/get?location=/public/docs/&resource=report.pdf&locale=ko"
+    )
+    assert [(point.parameter, point.basis) for point in points] == [
+        ("resource", "filename-shaped value"),
+        ("location", "path-shaped value"),
+        ("locale", "observed query value"),
+    ]

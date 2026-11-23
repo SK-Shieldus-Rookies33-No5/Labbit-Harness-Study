@@ -12,6 +12,28 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, Verdict
 
 
+def test_operator_case_plan_then_verify_in_same_run():
+    from base_harness.config import ToolLimits
+    from base_harness.tools.builtin import default_tools
+
+    store = TransactionStore()
+    case = _case()
+    specs = {
+        tool.name: tool for tool in default_tools(store, ToolLimits(), file_download_case=case)
+    }
+    planner = specs["file_download_plan"]
+    verifier = specs["file_download_verify"]
+    assert verifier.handler({"transaction_ids": ["http-0"]}, ToolContext("run", "verify")).is_error
+    result = planner.handler({}, ToolContext("run", "plan"))
+    assert not result.is_error
+    assert planner.handler({"outside_confirmed": True}, ToolContext("run", "plan")).is_error
+    for index in range(3):
+        store.add("run", _record(case, index))
+    context = ToolContext("run", "verify", frozenset(f"http-{i}" for i in range(3)))
+    output = verifier.handler({"transaction_ids": [f"http-{i}" for i in range(3)]}, context)
+    assert output.findings[0].verdict is Verdict.PASS
+
+
 def _case() -> TraversalCase:
     return TraversalCase(
         case_id="download-1",

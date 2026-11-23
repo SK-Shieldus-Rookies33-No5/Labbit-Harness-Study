@@ -10,11 +10,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from base_harness.prompts import load_prompt
 from base_harness.redaction import is_sensitive_name
-from base_harness.types import ToolOutput, ToolSpec
-
-_FILE_KEYS = re.compile(r"(?:file|path|name|attachment|document|object|key|(?:^|[_-])id$)", re.I)
-_FILE_PARENTS = {"files", "attachments", "documents", "objects"}
-_STATIC_SEGMENTS = {"download", "export", "content", "view", "preview"}
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 
 @dataclass(frozen=True)
@@ -85,72 +82,112 @@ def inspect_download_url(url: str) -> tuple[MutationPoint, ...]:
     result: list[MutationPoint] = []
     counts = Counter(name for name, _ in pairs)
     for name, value in pairs:
-        if value and counts[name] == 1 and _FILE_KEYS.search(name):
-            result.append(MutationPoint("query", name, value, "file-related query name"))
+        if value and counts[name] == 1:
+            if re.search(r"\.[A-Za-z0-9]{1,10}$", value):
+                basis = "filename-shaped value"
+            elif "/" in value or "\\" in value:
+                basis = "path-shaped value"
+            else:
+                basis = "observed query value"
+            result.append(MutationPoint("query", name, value, basis))
+    result.sort(
+        key=lambda point: {
+            "filename-shaped value": 0,
+            "path-shaped value": 1,
+            "observed query value": 2,
+        }[point.basis]
+    )
     segment_counts = Counter(decoded)
     for index, value in enumerate(segments):
-        if (
-            not value
-            or decoded[index].lower() in _STATIC_SEGMENTS
-            or segment_counts[decoded[index]] != 1
-        ):
+        if not value or segment_counts[decoded[index]] != 1:
             continue
-        parent = segments[index - 1].lower() if index else ""
-        if parent in _FILE_PARENTS or ("." in value and index == len(segments) - 1):
-            result.append(MutationPoint("path_segment", value, value, "file-like path segment"))
+        if index >= len(segments) - 2 and ("." in decoded[index] or decoded[index].isdigit()):
+            result.append(MutationPoint("path_segment", value, value, "terminal path value"))
     return tuple(result)
 
 
-def surface_tools(observed_urls: tuple[str, ...]) -> list[ToolSpec]:
-    """Let the model inspect only URLs already observed by discovery."""
-    observed_urls = tuple(observed_urls)
-    if (
-        not observed_urls
-        or len(observed_urls) > 100
-        or not all(isinstance(url, str) for url in observed_urls)
-        or len(set(observed_urls)) != len(observed_urls)
-    ):
-        raise ValueError("Use 1..100 distinct observed download URLs")
-    observations = {}
-    for index, url in enumerate(observed_urls, start=1):
-        points = inspect_download_url(url)
-        segments = urlsplit(url).path.split("/")
-        observations[f"download-{index}"] = [
-            {
-                "location": point.location,
-                "parameter": point.parameter if point.location == "query" else None,
-                "path_segment_index": (
-                    segments.index(point.parameter) if point.location == "path_segment" else None
-                ),
-                "basis": point.basis,
-            }
-            for point in points
-        ]
+def file_download_find_candidates_tool(store: TransactionStore) -> ToolSpec:
+    """Find actual downloads in same-worker HTTP evidence, without exposing file values."""
 
-    def inspect(arguments, _context):
-        observation_id = arguments.get("observation_id")
-        if not isinstance(observation_id, str) or observation_id not in observations:
-            return ToolOutput("Unknown download observation", is_error=True)
+    def find(arguments: dict, context: ToolContext) -> ToolOutput:
+        from .observed import is_download_response
+
+        ids = arguments.get("transaction_ids")
+        if (
+            set(arguments) != {"transaction_ids"}
+            or not isinstance(ids, list)
+            or not 1 <= len(ids) <= 50
+            or any(not isinstance(cid, str) or cid not in context.evidence_ids for cid in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            return ToolOutput("Use 1..50 distinct same-run HTTP transaction IDs", is_error=True)
+        candidates = []
+        rejected = []
+        for cid in ids:
+            record = store.get(context.run_id, cid)
+            if record is None or record.get("run_id") != context.run_id:
+                return ToolOutput("Unknown same-run HTTP transaction", is_error=True)
+            if not is_download_response(record):
+                response = record.get("response") or {}
+                rejected.append(
+                    {
+                        "transaction_id": cid,
+                        "status": response.get("status"),
+                        "reason": "not_successful_get_download",
+                    }
+                )
+                continue
+            try:
+                points = inspect_download_url(record["request"]["url"])
+            except (KeyError, TypeError, ValueError):
+                rejected.append({"transaction_id": cid, "reason": "uninspectable_download_url"})
+                continue
+            if points:
+                candidates.append(
+                    {
+                        "baseline_transaction_id": cid,
+                        "possible_inputs": [
+                            {
+                                "location": p.location,
+                                "parameter": p.parameter if p.location == "query" else None,
+                                "path_segment_index": (
+                                    urlsplit(record["request"]["url"])
+                                    .path.split("/")
+                                    .index(p.parameter)
+                                    if p.location == "path_segment"
+                                    else None
+                                ),
+                                "basis": p.basis,
+                            }
+                            for p in points
+                        ],
+                        "confirmed_selector": False,
+                    }
+                )
+            else:
+                rejected.append(
+                    {"transaction_id": cid, "reason": "no_file_selector_in_observed_url"}
+                )
         return ToolOutput(
-            json.dumps(
-                {
-                    "observation_id": observation_id,
-                    "possible_inputs": observations[observation_id],
-                    "confirmed_selector": False,
-                }
-            )
+            json.dumps({"candidates": candidates, "rejected": rejected}, ensure_ascii=False)
         )
 
-    return [
-        ToolSpec(
-            name="file_download_inspect_request",
-            description=load_prompt("tools/file_download_inspect_request/description.md"),
-            parameters={
-                "type": "object",
-                "properties": {"observation_id": {"type": "string", "enum": list(observations)}},
-                "required": ["observation_id"],
-                "additionalProperties": False,
+    return ToolSpec(
+        name="file_download_find_candidates",
+        description=load_prompt("tools/file_download_find_candidates/description.md"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "transaction_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "uniqueItems": True,
+                    "items": {"type": "string"},
+                }
             },
-            handler=inspect,
-        )
-    ]
+            "required": ["transaction_ids"],
+            "additionalProperties": False,
+        },
+        handler=find,
+    )

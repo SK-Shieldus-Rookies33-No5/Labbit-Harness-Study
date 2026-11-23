@@ -158,6 +158,7 @@ class HarnessConfig:
     tools: ToolLimits = field(default_factory=ToolLimits)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     log_dir: Path = Path("runs")
+    file_download_profile: object | None = None
 
     @classmethod
     def from_env(

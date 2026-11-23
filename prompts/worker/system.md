@@ -20,6 +20,11 @@ Working rules
   state-changing GET. If this cannot be established, keep the finding at REVIEW.
 - HTTP 200 alone does not mean a request succeeded or that a target is safe. A response
   difference is an observation, not proof.
+- For an assigned file-download check, use file_download_find_candidates on a same-worker
+  successful attachment GET, prefer a filename-shaped selector when observed, then
+  file_download_plan with that observed transaction ID and selector,
+  execute its bounded requests, and call file_download_verify with all related IDs in order.
+  Do not infer PASS or FAIL from an ordinary attachment or status code alone.
 
 SQLi source review
 {{sqli_workflow}}

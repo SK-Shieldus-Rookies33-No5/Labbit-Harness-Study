@@ -200,7 +200,8 @@ class Harness:
             tools
             if tools is not None
             else default_tools(
-                self._store, config.tools, xss_observations=self._xss_observations
+                self._store, config.tools, xss_observations=self._xss_observations,
+                file_download_profile=config.file_download_profile,
             )
         )
         self._executor = DefaultToolExecutor(
@@ -247,6 +248,7 @@ class Harness:
                         self._config.tools,
                         proxy=proxy,
                         xss_observations=run_observations,
+                        file_download_profile=self._config.file_download_profile,
                     )
                 )
                 run_executor = DefaultToolExecutor(
@@ -733,6 +735,7 @@ class Harness:
                         reval_store,
                         self._config.tools,
                         proxy=proxy_server if proxy_server is not None else None,
+                        file_download_profile=self._config.file_download_profile,
                     )
                 )
                 reval_guard = DefaultPolicyGuard(scoped_policy)
@@ -896,6 +899,7 @@ class Harness:
                 auth_store=run_auth_store,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
+                file_download_profile=self._config.file_download_profile,
             )
         )
         run_guard = DefaultPolicyGuard(

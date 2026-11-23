@@ -38,6 +38,7 @@ from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfi
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
+from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
@@ -76,6 +77,7 @@ class ExperimentConfig:
     output_dir: Path
     provider_file: Path | None
     source: Path  # 읽어 들인 JSON 파일(절대 경로)
+    file_download: TraversalProfile | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -93,7 +95,7 @@ class ExperimentConfig:
             "base_url": self.target.base_url,
             "allowed_hosts": list(self.target.allowed_hosts),
         }
-        return {
+        result = {
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
@@ -111,6 +113,13 @@ class ExperimentConfig:
             "provider_file": str(self.provider_file) if self.provider_file else None,
             "output": {"dir": str(self.output_dir)},
         }
+        if self.file_download is not None:
+            result["file_download"] = {
+                "target_path": self.file_download.target_path,
+                "max_depth": self.file_download.max_depth,
+                "expected_markers": list(self.file_download.expected_markers),
+            }
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +271,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         data,
         "$",
         required=("schema_version", "name", "objective", "target"),
-        optional=("budgets", "loop", "timeouts", "provider_file", "output"),
+        optional=("budgets", "loop", "timeouts", "provider_file", "output", "file_download"),
     )
     if top["schema_version"] != SCHEMA_VERSION:
         raise r.fail(
@@ -272,6 +281,30 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     objective = r.string(top["objective"], "$.objective")
 
     target = _load_target(r, top["target"])
+    file_download = None
+    if "file_download" in top:
+        raw_download = r.obj(
+            top["file_download"],
+            "$.file_download",
+            required=("target_path",),
+            optional=("max_depth", "expected_markers"),
+        )
+        try:
+            file_download = TraversalProfile(
+                target_path=r.string(raw_download["target_path"], "$.file_download.target_path"),
+                max_depth=r.integer(
+                    raw_download.get("max_depth", 4), "$.file_download.max_depth", 1, 6
+                ),
+                expected_markers=tuple(
+                    r.strings(
+                        raw_download.get("expected_markers", []),
+                        "$.file_download.expected_markers",
+                        min_items=0,
+                    )
+                ),
+            )
+        except ValueError as exc:
+            raise r.fail("$.file_download", str(exc)) from None
 
     b = r.obj(
         top.get("budgets", {}), "$.budgets", optional=(*_BUDGET_RANGES, "stop_on_worker_failure")
@@ -368,6 +401,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         output_dir=output_dir,
         provider_file=provider,
         source=source,
+        file_download=file_download,
     )
 
 
@@ -511,6 +545,7 @@ def run_experiment(
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
         policy=PolicyConfig(allowed_hosts=hosts),
         log_dir=base_dir,
+        file_download_profile=cfg.file_download,
     )
     harness = Harness(harness_config, model=model)
     spec = ObjectiveSpec(

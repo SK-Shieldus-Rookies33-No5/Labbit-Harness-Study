@@ -70,6 +70,24 @@ def mutated(**changes):
     return data
 
 
+def test_file_download_profile_is_strict_and_round_trips(tmp_path):
+    data = mutated(file_download={
+        "target_path": "/etc/passwd", "max_depth": 3,
+        "expected_markers": ["root:", ":0:0:"],
+    })
+    cfg = load_experiment(write(tmp_path, data))
+    assert cfg.file_download is not None
+    assert cfg.file_download.probes()[0] == "/etc/passwd"
+    assert cfg.to_dict()["file_download"] == data["file_download"]
+    assert load_experiment(write(tmp_path, mutated(file_download={
+        "target_path": "/etc/passwd"
+    }))).file_download.expected_markers == ()
+    with pytest.raises(ExperimentError, match="file_download"):
+        load_experiment(write(tmp_path, mutated(file_download={
+            "target_path": "/etc/passwd", "unknown": True
+        })))
+
+
 class Scripted:
     """플래너: 1라운드 intent 1개 → 2라운드 complete. 워커: 도구 없이 텍스트(네트워크 없음)."""
 
@@ -230,7 +248,9 @@ def test_bank_download_experiment_is_valid_and_time_limited():
     cfg = load_experiment(ROOT / "experiments" / "bank-file-download.json")
     assert cfg.target.base_url == "https://bank.ctype.cloud/"
     assert cfg.constraints.max_rounds == 0
-    assert cfg.constraints.max_run_seconds == 600
+    assert cfg.constraints.max_run_seconds == 2400
+    assert cfg.file_download is not None
+    assert cfg.file_download.target_path == "/etc/passwd"
 
 
 def test_time_limited_experiment_can_disable_round_cap(tmp_path):

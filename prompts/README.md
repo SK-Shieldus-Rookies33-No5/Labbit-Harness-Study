@@ -21,9 +21,9 @@
 | `tools/xss_reflection_context/verdict.md` | xss_reflection_context 도구 설명 (저장된 HTML 반사 관찰 해석) | 없음 |
 | `tools/xss_discover_inputs/description.md` | xss_discover_inputs 도구 설명 | 없음 |
 | `tools/xss_js_discover_inputs/description.md` | xss_js_discover_inputs 도구 설명 | 없음 |
-| `tools/file_download_inspect_request/description.md` | 명시 등록하는 파일 다운로드 요청 분석 도구 설명 | 없음 |
-| `tools/file_download_plan/description.md` | 명시 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
-| `tools/file_download_verify/description.md` | 명시 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
+| `tools/file_download_find_candidates/description.md` | 저장된 HTTP 기록에서 다운로드 후보를 찾는 도구 설명 | 없음 |
+| `tools/file_download_plan/description.md` | 기본 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
+| `tools/file_download_verify/description.md` | 기본 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
 | `tools/bola_find_candidates/description.md` | bola_find_candidates 도구 설명 | 없음 |
 | `tools/bola_scan_plan/description.md` | bola_scan_plan 도구 설명 | 없음 |

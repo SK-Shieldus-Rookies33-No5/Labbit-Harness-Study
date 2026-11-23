@@ -1,0 +1,1 @@
+Inspect same-worker HTTP transaction IDs for successful GET file responses. Return possible file selector positions from observed URLs and explain rejected samples without exposing file values or claiming a vulnerability. Supply a candidate baseline_transaction_id to file_download_plan only after a real downloadable response is observed.

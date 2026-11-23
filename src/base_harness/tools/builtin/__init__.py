@@ -21,8 +21,9 @@ from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
-from .file_download.plan import file_download_plan_tool
-from .file_download.surface import surface_tools
+from .file_download.observed import TraversalProfile
+from .file_download.plan import DownloadPlans, file_download_plan_tool
+from .file_download.surface import file_download_find_candidates_tool
 from .file_download.verify import file_download_verify_tool
 from .sqli import sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
@@ -61,11 +62,11 @@ __all__ = [
     "discover_endpoints_tool",
     "file_download_plan_tool",
     "file_download_verify_tool",
+    "file_download_find_candidates_tool",
     "http_tools",
     "read_file_tool",
     "report_finding_tool",
     "sqlmap_scan_tool",
-    "surface_tools",
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
     "xss_js_discover_inputs_tool",
@@ -95,8 +96,8 @@ def default_tools(
     xss_live_browser: bool = False,
     xss_browser_policy: PolicyConfig | None = None,
     xss_browser_observer: BrowserObserver | None = None,
-    observed_download_urls: tuple[str, ...] = (),
     file_download_case: TraversalCase | None = None,
+    file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
@@ -105,6 +106,7 @@ def default_tools(
         raise ValueError("xss_live_browser requires an explicit browser policy")
     if xss_live_browser and xss_browser_observer is None:
         raise ValueError("xss_live_browser requires a network-confined operator observer")
+    download_plans = DownloadPlans()
     return [
         *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
         *(
@@ -120,15 +122,9 @@ def default_tools(
         ),
         discover_endpoints_tool(store),
         cve_applicability_tool(store),
-        *(surface_tools(observed_download_urls) if observed_download_urls else []),
-        *(
-            [
-                file_download_plan_tool(file_download_case),
-                file_download_verify_tool(store, file_download_case),
-            ]
-            if file_download_case is not None
-            else []
-        ),
+        file_download_find_candidates_tool(store),
+        file_download_plan_tool(file_download_case, download_plans, store, file_download_profile),
+        file_download_verify_tool(store, file_download_case, download_plans),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),
