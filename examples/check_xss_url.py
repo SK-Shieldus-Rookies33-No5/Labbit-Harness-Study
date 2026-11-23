@@ -25,6 +25,10 @@ from uuid import uuid4
 from base_harness.app import Harness
 from base_harness.audit import read_events
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.proxy_cookie_auth import (
+    ProxyCookieCaptureError,
+    capture_phpsessid_via_proxy,
+)
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
@@ -36,10 +40,6 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     playwright_browser_observer,
 )
 from base_harness.tools.builtin.xss.canary_tool import xss_canary_transfer_tool
-from base_harness.proxy_cookie_auth import (
-    ProxyCookieCaptureError,
-    capture_phpsessid_via_proxy,
-)
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 
@@ -1136,7 +1136,10 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="/EXACT/PATH",
-        help="Operator-confirmed same-origin GET API path with a query of at most 512 characters (max 8)",
+        help=(
+            "Operator-confirmed same-origin GET API path with a query of at most "
+            "512 characters (max 8)"
+        ),
     )
     parser.add_argument(
         "--browser-versioned-font-path",

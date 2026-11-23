@@ -21,14 +21,14 @@ from base_harness.app import Harness
 from base_harness.audit import read_events
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
 from base_harness.model import ScriptedClient
-from base_harness.redaction import is_sensitive_name, mask_text
-from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.builtin import XssObservationStore, default_tools
-from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
 from base_harness.proxy_cookie_auth import (
     ProxyCookieCaptureError,
     capture_phpsessid_via_proxy,
 )
+from base_harness.redaction import is_sensitive_name, mask_text
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin import XssObservationStore, default_tools
+from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse
 

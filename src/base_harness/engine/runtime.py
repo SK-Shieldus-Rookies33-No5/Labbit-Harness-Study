@@ -88,8 +88,8 @@ from base_harness.types import (
     XssCandidateAssessment,
     XssInputCandidate,
     derive_objective_outcome,
-    needs_auth_assessment,
     fit_intents_to_budget,
+    needs_auth_assessment,
     redact_event_data,
     to_jsonable,
 )
@@ -701,7 +701,10 @@ class ExplorationEngine:
             status=final_status,
             stop_reason=final_reason,
             objective_outcome=derive_objective_outcome(
-                final_status, final_reason, final_state.assessed_outcome, final_state.incomplete_work
+                final_status,
+                final_reason,
+                final_state.assessed_outcome,
+                final_state.incomplete_work,
             ),
             incomplete_work=len(final_state.incomplete_work),
             synthesis_status=final_state.synthesis_status,
