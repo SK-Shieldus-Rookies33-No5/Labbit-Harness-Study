@@ -102,4 +102,5 @@ DEFAULT_SYSTEM_PROMPT = load_prompt(
     sqli_workflow=load_prompt("tools/sqli/workflow.md"),
     sqli_evidence=load_prompt("tools/sqli/evidence.md"),
     sqli_verdict=load_prompt("tools/sqli/verdict.md"),
+    blind_sqli_verdict=load_prompt("tools/sqli/blind_verdict.md"),
 )

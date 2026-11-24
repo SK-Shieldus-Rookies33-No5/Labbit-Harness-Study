@@ -14,10 +14,11 @@
 
 | 파일 | 사용 코드 | 자리표시자 |
 |---|---|---|
-| `worker/system.md` | `base_harness.prompts.DEFAULT_SYSTEM_PROMPT` | `sqli_workflow`, `sqli_evidence`, `sqli_verdict` |
+| `worker/system.md` | `base_harness.prompts.DEFAULT_SYSTEM_PROMPT` | `sqli_workflow`, `sqli_evidence`, `sqli_verdict`, `blind_sqli_verdict` |
 | `tools/sqli/workflow.md` | 위 `sqli_workflow` 값 (코드·설정 근거의 6단계 SQLi 점검 순서) | 없음 |
 | `tools/sqli/evidence.md` | 위 `sqli_evidence` 값 (허용된 테이블 개수·최소 샘플의 맥락 증거 수집) | 없음 |
 | `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (SQLi 판정 규칙) | 없음 |
+| `tools/sqli/blind_verdict.md` | 위 `blind_sqli_verdict` 값 (Boolean-only blind SQLi 판정 규칙) | 없음 |
 | `tools/xss_reflection_context/verdict.md` | xss_reflection_context 도구 설명 (저장된 HTML 반사 관찰 해석) | 없음 |
 | `tools/xss_discover_inputs/description.md` | xss_discover_inputs 도구 설명 | 없음 |
 | `tools/xss_js_discover_inputs/description.md` | xss_js_discover_inputs 도구 설명 | 없음 |

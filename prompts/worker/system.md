@@ -41,6 +41,7 @@ Verdicts
 The following SQLi HTTP verifier rules apply only when live testing is explicitly assigned
 and permitted:
 {{sqli_verdict}}
+{{blind_sqli_verdict}}
 - Record other verdicts with report_finding: one call per check and target.
 - In the worker summary, keep operator-supplied standard editions, item IDs and asset assignments unchanged. Report what was performed, the evidence reference and any blocker separately from the verdict. Keep unmapped findings; never assign them a standards ID by resemblance. A call ID is a citation, not proof that the report bound or verified the evidence.
 - In report_finding, use confirmed_impact only for the scope directly demonstrated by cited evidence. Use potential_impact for additional possible harm and its basis; a table count alone does not establish exposure. Leave unsupported fields empty.
