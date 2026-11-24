@@ -1,0 +1,42 @@
+{
+  "schema_version": "experiment-1",
+  "name": "bank-file-download",
+  "objective": "On {base_url}, independently discover board pages and file download links from observed same-origin HTML, JavaScript references, and API responses. In the first round, plan only a GET of the root page. In later rounds, inspect observed same-origin JavaScript and API references before planning other requests. If authentication is needed, use operator-provided test credentials supplied outside this experiment file. First inspect the observed login page, POST endpoint, and exact form selectors without submitting credentials. In a later round, assign browser_login only after those details and an explicit POST permission are available. If credentials are unavailable, report the authentication gap and continue with in-scope evidence. Only after that worker returns an auth_context_id may the planner assign authenticated board requests in a subsequent round. Keep each worker to one narrow deliverable and have it stop after reporting that result. If a worker reaches max_steps or max_tool_calls, the planner must read its partial results and assign only the remaining step to a new intent in the next round; do not restart completed discovery or repeat an identical blocked call. Confirm candidate endpoints by requesting them; do not assume endpoint names or query parameters. If a real downloadable attachment is found, compare its normal GET response with bounded path-variation probes derived from that same attachment, then repeat the normal request. Use only this host. Do not request guessed private files, system files, or unrelated users' attachments. Record exact HTTP evidence IDs, request and response differences, and authentication or discovery gaps. Report REVIEW unless a registered dedicated verifier produces a supported verdict; do not infer PASS or FAIL from status codes alone. Separate completed probes from untested candidates in the final summary.",
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud",
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 50,
+    "max_total_intents": 200,
+    "max_total_steps": 2400,
+    "max_total_tool_calls": 1600,
+    "max_concurrency": 4,
+    "max_no_progress_rounds": 10,
+    "max_planner_steps_per_round": 20,
+    "max_planner_tool_calls_per_round": 10,
+    "min_intent_steps": 40,
+    "min_intent_tool_calls": 60
+  },
+  "loop": {
+    "max_steps": 160,
+    "max_tool_calls": 160,
+    "repeat_call_limit": 3
+  },
+  "timeouts": {
+    "run_s": 2400,
+    "planner_round_s": 300,
+    "request_s": 180,
+    "finalize_reserve_s": 180,
+    "run_wait_s": 2460,
+    "tool_s": 60
+  },
+  "provider_file": "../providers/basalt.json",
+  "output": {
+    "dir": "../runs/experiments/bank-file-download"
+  }
+}
