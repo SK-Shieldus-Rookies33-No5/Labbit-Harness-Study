@@ -17,7 +17,7 @@
 | `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
-| `docs/` | 정본 문서: [execution-limits](docs/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/planner.md), [traffic](docs/traffic.md), [reporter](docs/reporter.md), [server](docs/server.md), [adapters](docs/adapters.md), [backend-example](docs/backend-example.md), [day4-integration-contract](docs/day4-integration-contract.md) |
+| `docs/` | 정본 문서: [execution-limits](docs/runtime/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/runtime/planner.md), [traffic](docs/api/traffic.md), [reporter](docs/api/reporter.md), [server](docs/api/server.md), [adapters](docs/runtime/adapters.md), [backend-example](docs/api/backend-example.md), [day4-integration-contract](docs/engineering/day4-integration-contract.md) |
 
 ## 빠른 시작
 
@@ -60,7 +60,7 @@ uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"     
 검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
 실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
 유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
-([docs/backend-example.md](docs/backend-example.md))다.
+([docs/api/backend-example.md](docs/api/backend-example.md))다.
 
 ### XSS URL 점검 (선택)
 
@@ -102,16 +102,16 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 순회한다. 작은따옴표 JavaScript 문자열에 반사되는 단순 함수 문맥도 무해한 변수
 프로브와 브라우저 증거로 검증한다. 후보별 `PASS`는 전체 서비스 안전 판정으로
 확대하지 않는다. 실행 예시와 한계는
-[`docs/xss-linked-exploration.md`](docs/xss-linked-exploration.md)에 정리했다.
+[`docs/xss/xss-linked-exploration.md`](docs/xss/xss-linked-exploration.md)에 정리했다.
 
 문맥별 실행 확인 구문을 최대 3개 순서대로 시험하려면 `--max-probes 3`을 지정한다.
 확인된 `FAIL` 뒤에는 `--characterize-impact --canary-cookie-transfer`로 제한된
 영향 시험과 합성 쿠키 전송 시도 관찰을 이어갈 수 있다. 실제 세션 쿠키 값이나
 플래그는 수집하지 않는다. 실행 순서와 결과 해석은
-[`docs/xss-iterative-objectives.md`](docs/xss-iterative-objectives.md)를 본다.
+[`docs/xss/xss-iterative-objectives.md`](docs/xss/xss-iterative-objectives.md)를 본다.
 
 기존 로그인 브라우저에서 `PHPSESSID`를 로컬 프록시로 캡처해 점검 도구에
-전달하는 방법은 [`docs/xss-proxy-session.md`](docs/xss-proxy-session.md)를 본다.
+전달하는 방법은 [`docs/xss/xss-proxy-session.md`](docs/xss/xss-proxy-session.md)를 본다.
 전용 브라우저 로그인부터 시작하는 한 URL 실행기는
 `PYTHONPATH=src .venv/bin/python examples/check_xss_auto.py 'https://approved.example.test/search?q=test'`다.
 
@@ -298,7 +298,7 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 ## 실행 통제
 
 한도와 범위는 모두 프로그램이 강제한다. 모델의 판단에 맡기는 통제는 없다.
-실행 시간·호출 예산·무진전·동시성·종료 코드·취소의 정본은 [docs/execution-limits.md](docs/execution-limits.md)다.
+실행 시간·호출 예산·무진전·동시성·종료 코드·취소의 정본은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md)다.
 
 | 통제 | 위치 | 설정 |
 |---|---|---|
@@ -480,7 +480,7 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
   타임아웃으로 끊긴다.
 - 도구 타임아웃은 데몬 스레드 기반이라, 시간이 초과된 핸들러는 결과만 버려지고 백그라운드에서
   끝날 때까지 돈다. 핸들러는 자체 I/O 타임아웃(`ToolContext.timeout_s`)을 지켜야 한다.
-  (버려진 스레드의 동작은 [docs/execution-limits.md](docs/execution-limits.md) §7)
+  (버려진 스레드의 동작은 [docs/runtime/execution-limits.md](docs/runtime/execution-limits.md) §7)
 - 도구 호출은 순차 실행이다. 병렬 실행은 넣지 않았다.
 - 컨텍스트 압축이 없다. `max_steps`와 출력 크기 제한으로 길이를 통제한다.
 
@@ -515,7 +515,7 @@ JSON Schema Draft 2020-12로 계약을 명시했다.
 | `schemas/scan-v1.schema.json` | 통합 보고서: scan_id/summary/coverage/findings/runs |
 
 공통 수집·보고 계층과 취약점별 planner/verifier의 경계, 실제 구현 범위와 안정성 테스트 매핑은
-[`docs/day4-integration-contract.md`](docs/day4-integration-contract.md)에 정리했다.
+[`docs/engineering/day4-integration-contract.md`](docs/engineering/day4-integration-contract.md)에 정리했다.
 
 기존 schema_version 2 보고서 형식을 유지하며 통합 보고서는 별도의 `schema_version: "scan-1"`을
 사용한다. `findings`는 항목 종류와 무관하게 check, verdict, title, target, rationale, evidence,
@@ -583,15 +583,15 @@ flowchart LR
     ST --> PD
 ```
 
-See [docs/planner.md](docs/planner.md) for the full target vs actual Mermaid diagrams,
+See [docs/runtime/planner.md](docs/runtime/planner.md) for the full target vs actual Mermaid diagrams,
 public contracts, defaults, extension protocols (`VulnerabilityRevalidator`, `RunExporter`),
 and limitations (including daemon-thread tool timeouts and cooperative cancellation).
 The execution-limit semantics (budgets, time clipping, outcomes, exit codes) are defined in
-[docs/execution-limits.md](docs/execution-limits.md).
+[docs/runtime/execution-limits.md](docs/runtime/execution-limits.md).
 Real-model planner rounds against your own authorized target:
 `uv run python examples/03_planner/planner_rounds.py --target URL --provider-file providers/<name>.json`
 (see [examples/README.md](examples/README.md)); the `RunManager` HTTP/SSE flow is covered by
-[docs/server.md](docs/server.md) and the maintainer acceptance CLI.
+[docs/api/server.md](docs/api/server.md) and the maintainer acceptance CLI.
 
 HTTPS 프록시는 CONNECT 연결의 TLS를 종료하여 HTTP와 동일한 요청별 정책 검사,
 민감정보 마스킹 및 트래픽 기록을 적용합니다. 공용 HTTP 도구는 실행 중인

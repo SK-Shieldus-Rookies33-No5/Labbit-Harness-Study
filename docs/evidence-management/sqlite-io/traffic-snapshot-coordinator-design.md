@@ -30,7 +30,7 @@ flowchart LR
     U3 --> U5([요청별 읽기와 대여 해제])
 ```
 
-외부 API는 [2A 명세](../../evidence-improvement-roadmap.md)를 유지한다. `as_of_seq`는 SQL 행의 상한이며 파일 세대 키가 아니다. `503`의 `reason`과 `next_action`, 손상 시 `500`, 빈 DB의 `200`을 유지한다.
+외부 API는 [2A 명세](../evidence-improvement-roadmap.md)를 유지한다. `as_of_seq`는 SQL 행의 상한이며 파일 세대 키가 아니다. `503`의 `reason`과 `next_action`, 손상 시 `500`, 빈 DB의 `200`을 유지한다.
 
 내부 제안: `Harness` 인스턴스가 `SnapshotCoordinator` 하나를 소유한다. `with coordinator.acquire(run_id, trusted_db_path, deadline) as lease:`가 사본 수명을 보장하고, `lease.open_reader()`는 요청 전용 읽기 연결을 반환한다. 코디네이터는 HTTP 결과·필터·인용문을 저장하지 않는다. WAL 없는 직접 읽기는 기존 경로를 유지한다.
 

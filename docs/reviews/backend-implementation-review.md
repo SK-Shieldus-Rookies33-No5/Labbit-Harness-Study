@@ -83,7 +83,7 @@ responses. The example now leaves a third-intent budget slot available for the f
 completion decision and requires real completion/feedback/second-endpoint evidence instead of
 accepting any terminal budget stop. Explicit provider-file inputs now consistently receive bounded
 runtime overrides (45-second call timeout, 2048 tokens, no retries, reasoning disabled) without
-editing provider files. Detailed safe evidence is in [backend-example.md](backend-example.md).
+editing provider files. Detailed safe evidence is in [backend-example.md](../api/backend-example.md).
 
 **Attempt 3 was not a clean security acceptance run:** its old predicate printed `ok` despite
 `server.secrets_masked=False`. The model copied the synthetic Set-Cookie value from raw HTTP tool
@@ -122,8 +122,8 @@ was made. The remaining post-baseline files for the coordinator's subsequent fea
 `src/base_harness/{app,redaction}.py`, `src/base_harness/model/openai_compat.py`,
 `src/base_harness/planner/iterative.py`, `src/base_harness/tools/builtin/common/http.py`,
 `tests/test_{http_tools,model,planner,backend_e2e}.py`, `examples/run_backend.py` (historical; now `tests/support/backend_acceptance.py`),
-`docs/backend-example.md`, and reviewer updates to `docs/backend-implementation-review.md`,
-`docs/iterative-engine-report.md`, and `docs/planner.md`. Unrelated working-tree edits remain excluded.
+`docs/api/backend-example.md`, and reviewer updates to `docs/reviews/backend-implementation-review.md`,
+`docs/reviews/iterative-engine-report.md`, and `docs/runtime/planner.md`. Unrelated working-tree edits remain excluded.
 
 ## Reporter workflow feature review (branch `chanhyeong/reporter-workflow`, base `2e0dcbd`)
 
@@ -136,7 +136,7 @@ Gaps closed:
 4. HTTP could not submit explicit bindings or target a subset: `POST /runs/{id}/report` accepts `bindings`, `vulnerability_ids`, `max_auto_candidates`; responses include `report_revision`; `GET /runs/{id}/report/revisions` lists history.
 5. No per-vulnerability traffic search: `search_traffic(..., vulnerability_id=...)` and `GET /runs/{id}/traffic?vulnerability_id=`.
 6. `Harness.search_traffic` applied `text_query` after pagination: now applied before pagination over a bounded scan.
-7. The stale integration-recommendation section of [reporter.md](reporter.md) was replaced with the implemented "Integrated API".
+7. The stale integration-recommendation section of [reporter.md](../api/reporter.md) was replaced with the implemented "Integrated API".
 
 Tests: `tests/test_reporter.py` (multi-vulnerability scoped search, no-hit, all-rejected, skipped/unknown ids, truncation, repeated invocation, Mapping bindings, history round-trip/back-compat, id collision), `tests/test_manager_operations.py`, `tests/test_server.py`, and `tests/test_reporter_workflow.py` (real `Harness.create_manager` + `LocalRunServer`: invalid quote and cross-run transaction rejected, no-evidence, repeated POST, events and responses free of secrets).
 
@@ -157,7 +157,7 @@ Registered and resolved in [iterative-engine-report.md](iterative-engine-report.
 ## Public usage
 
 Maintainer acceptance (formerly `examples/run_backend.py`; now `tests/support/backend_acceptance.py`).
-User-facing staged scripts: [examples/README.md](../examples/README.md) (real APIs, user-supplied target); declarative runs: [experiments/README.md](../experiments/README.md).
+User-facing staged scripts: [examples/README.md](../../examples/README.md) (real APIs, user-supplied target); declarative runs: [experiments/README.md](../../experiments/README.md).
 
 ```sh
 uv run python tests/support/backend_acceptance.py --out-dir /tmp/harness-backend-demo
@@ -181,8 +181,8 @@ manager.shutdown()
 
 `LocalRunServer` exposes start/list/snapshot/cancel/results/artifacts, traffic search (including per-vulnerability), report update with explicit bindings, report revision history,
 revalidation, paginated events/SSE, and exports. HTTP starts are asynchronous; synchronous starts
-are rejected. [server.md](server.md) documents request schemas and limits. [traffic.md](traffic.md),
-[reporter.md](reporter.md), [adapters.md](adapters.md), and [planner.md](planner.md) document public
+are rejected. [server.md](../api/server.md) documents request schemas and limits. [traffic.md](../api/traffic.md),
+[reporter.md](../api/reporter.md), [adapters.md](../runtime/adapters.md), and [planner.md](../runtime/planner.md) document public
 contracts and lifecycle ownership.
 
 ## Changed files (task-owned)
@@ -191,15 +191,15 @@ contracts and lifecycle ownership.
   new `src/base_harness/redaction.py`, `tests/test_architecture.py`, `tests/test_manager_operations.py`.
 - Traffic/proxy: new `src/base_harness/traffic/{__init__,store,proxy}.py`,
   `src/base_harness/tools/transactions.py`, `src/base_harness/tools/builtin/{__init__,http}.py`,
-  `tests/test_{traffic,proxy,traffic_integration}.py`, `docs/traffic.md`.
+  `tests/test_{traffic,proxy,traffic_integration}.py`, `docs/api/traffic.md`.
 - Reporting/revalidation: new `src/base_harness/report/{reporter,revalidation}.py`,
-  `tests/test_{reporter,revalidation}.py`, `docs/reporter.md`.
+  `tests/test_{reporter,revalidation}.py`, `docs/api/reporter.md`.
 - Server/export: new `src/base_harness/server/{__init__,api}.py`,
-  `src/base_harness/report/exporter.py`, `tests/test_{server,exports}.py`, `docs/server.md`.
+  `src/base_harness/report/exporter.py`, `tests/test_{server,exports}.py`, `docs/api/server.md`.
 - Adapters: new `src/base_harness/tools/adapters/{__init__,shell,skill,mcp}.py`,
-  `tests/test_adapters.py`, `docs/adapters.md`.
-- Acceptance/docs: `examples/run_backend.py` (historical; now `tests/support/backend_acceptance.py`), `tests/test_backend_e2e.py`, `docs/backend-example.md`,
-  `docs/backend-implementation-review.md`, `docs/planner.md`, `docs/iterative-engine-report.md`.
+  `tests/test_adapters.py`, `docs/runtime/adapters.md`.
+- Acceptance/docs: `examples/run_backend.py` (historical; now `tests/support/backend_acceptance.py`), `tests/test_backend_e2e.py`, `docs/api/backend-example.md`,
+  `docs/reviews/backend-implementation-review.md`, `docs/runtime/planner.md`, `docs/reviews/iterative-engine-report.md`.
 
 Existing `.gitignore`, provider examples, and `examples/run_iterative.py` (historical) edits belong to other
 work and were not authored by this task. The user's target Mermaid diagram is preserved verbatim;
@@ -233,7 +233,7 @@ New layout: `examples/01_http_tools/http_tools.py`, `02_proxy_evidence/proxy_evi
 retained CLI inputs `examples/scan-plan.json`, `approvals/approvals.example.json`;
 `experiments/` (`local-baseline.json`, `README.md`; runner `uv run run-plan check|run`,
 console script `run-plan`); `providers/*.json` model configs; `runs/` outputs (gitignored).
-Prompts: root `prompts/` (`worker/`, `planner/`, `tools/sqli/`; see [prompts/README.md](../prompts/README.md)),
+Prompts: root `prompts/` (`worker/`, `planner/`, `tools/sqli/`; see [prompts/README.md](../../prompts/README.md)),
 loaded via `base_harness.prompts.load_prompt`; packaged with hatchling `force-include`.
 
 Known limitations of this maintenance:
@@ -248,6 +248,6 @@ Known limitations of this maintenance:
 검증 결과 (2026-11-17, Opus 통합 검증): `uv run pytest` 799 passed; `uv run ruff check .` 통과;
 `git diff --check`와 새 파일 공백 검사 통과; README·docs·examples·experiments·prompts의 상대 링크 모두 해석됨;
 `examples/0N_*/*.py --help`를 저장소 밖 cwd에서 실행해 4개 모두 성공; `uv run run-plan check
-experiments/local-baseline.json` 종료 코드 0(네트워크·모델 호출 없음). 시간 예산(`docs/execution-limits.md`)은
+experiments/local-baseline.json` 종료 코드 0(네트워크·모델 호출 없음). 시간 예산(`docs/runtime/execution-limits.md`)은
 가짜 시계 기반 결정적 테스트(`tests/test_time_budgets.py`)로만 검증했다. 실제 모델·provider를 쓰는 경로
 (`experiment run`, `03_planner`, `backend_acceptance.py --live`)는 실행하지 않았다.

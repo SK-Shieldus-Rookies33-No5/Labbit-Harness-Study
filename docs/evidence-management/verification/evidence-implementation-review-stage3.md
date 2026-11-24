@@ -3,7 +3,7 @@
 작성 일시: 2026-11-23 14:54 KST (UTC+09:00)
 수정 일시: 2026-11-23 15:04 KST (UTC+09:00) — §8 후속 후보 최종 부록 추가. §1~§7은 이전 후보 기록이므로 그대로 둔다.
 
-대상은 단계 3 실제 후보(`src/base_harness/report/revision_export.py`, 매니저·API 연결, `tests/test_revision_exports.py`)다. [결과 문서](evidence-stage3-revision-export-results.md)와 함께 [로드맵](../../evidence-improvement-roadmap.md) AC3-1~6 및 [test-strategy.md](../../test-strategy.md)에 대조했다. 구현·배포·다른 에이전트의 파일은 바꾸지 않았다. 실험은 세션 스크래치의 합성 fixture와 사본에서 오프라인으로만 했다.
+대상은 단계 3 실제 후보(`src/base_harness/report/revision_export.py`, 매니저·API 연결, `tests/test_revision_exports.py`)다. [결과 문서](evidence-stage3-revision-export-results.md)와 함께 [로드맵](../evidence-improvement-roadmap.md) AC3-1~6 및 [test-strategy.md](../../engineering/test-strategy.md)에 대조했다. 구현·배포·다른 에이전트의 파일은 바꾸지 않았다. 실험은 세션 스크래치의 합성 fixture와 사본에서 오프라인으로만 했다.
 
 ## 1. 판정
 
@@ -88,7 +88,7 @@ cd base-harness
 
 ## 8. 최종 부록 — 입력 상한·중단 복구 후속 후보 (2026-11-23 15:04 KST)
 
-대조 대상은 [후속 결과](evidence-stage3-export-limits-results.md), 위 §5의 수정 요청 4건, [test-strategy.md](../../test-strategy.md)다. 구현과 배포는 바꾸지 않았다. 실험은 세션 스크래치의 합성 fixture로 오프라인에서만 했다.
+대조 대상은 [후속 결과](evidence-stage3-export-limits-results.md), 위 §5의 수정 요청 4건, [test-strategy.md](../../engineering/test-strategy.md)다. 구현과 배포는 바꾸지 않았다. 실험은 세션 스크래치의 합성 fixture로 오프라인에서만 했다.
 
 ### 8.1 후보 식별
 

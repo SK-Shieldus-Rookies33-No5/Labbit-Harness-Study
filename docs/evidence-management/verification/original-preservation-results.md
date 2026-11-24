@@ -2,7 +2,7 @@
 
 작성 일시: 2026-11-23 15:32 KST (UTC+09:00)
 
-검토자 프로그램은 `submit --kind original`의 표준 입력에서 받은 바이트를 암호화한다. 수집기·프록시·에이전트에서 원본을 가져오지 않는다. 공개 보고서는 선택한 run의 서명된 ID만 받는다. 과거 파일을 탐색하거나 마스킹된 문장을 되돌리는 과정은 없다. [유즈케이스 UML](../../diagrams/original-preservation-usecases.svg) · [PlantUML 원본](../../diagrams/original-preservation-usecases.puml) · [HTTP 명세](../../server.md)
+검토자 프로그램은 `submit --kind original`의 표준 입력에서 받은 바이트를 암호화한다. 수집기·프록시·에이전트에서 원본을 가져오지 않는다. 공개 보고서는 선택한 run의 서명된 ID만 받는다. 과거 파일을 탐색하거나 마스킹된 문장을 되돌리는 과정은 없다. [유즈케이스 UML](../diagrams/original-preservation-usecases.svg) · [PlantUML 원본](../diagrams/original-preservation-usecases.puml) · [HTTP 명세](../../api/server.md)
 
 ### 권한 경계
 

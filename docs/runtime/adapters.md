@@ -100,7 +100,7 @@ for newline-delimited JSON-RPC 2.0 over stdio) and publishes only explicitly all
 
 - Inspected `chanhyeong/day4-common-contract` (`180129a`) and `chanhyeong/day4-integration-contract` (`d853f7e`) via `git show` / `git diff` without checkout or merge:
   - `chanhyeong/day4-integration-contract` is already an ancestor of `main` and contains dataset evaluation scripts (`examples/run_day2_dataset.py`, `examples/summarize_day2_results.py` — historical; both scripts were removed in the examples cleanup, see `examples/README.md`); no adapter code exists there.
-  - `chanhyeong/day4-common-contract` was already incorporated onto `main` as `a6640e1` (`docs/day4-integration-contract.md`, HTTP duplicate transaction ID protection); it defines the shared `ToolSpec` / `ToolContext` / `ToolOutput` / `ToolResult` contract and no adapter code.
+  - `chanhyeong/day4-common-contract` was already incorporated onto `main` as `a6640e1` (`docs/engineering/day4-integration-contract.md`, HTTP duplicate transaction ID protection); it defines the shared `ToolSpec` / `ToolContext` / `ToolOutput` / `ToolResult` contract and no adapter code.
 - **Reuse decision:** Reused existing contracts on `main` (`ToolSpec`, `ToolContext`, `ToolOutput`, `ToolResult`, `ToolStatus`, `ToolCall`, `Finding`, `freeze_mapping`, `redact_event_data` in `base_harness.types`; `PolicyGuard`, `ToolExecutor`, `ToolCatalog` in `base_harness.protocols`; `ToolLimits` in `base_harness.config`; `ToolRegistrationError` in `base_harness.errors`; `ToolRegistry`, `DefaultToolExecutor` in `base_harness.tools`) and the process-group termination pattern from `src/base_harness/tools/builtin/sqli/sqlmap.py`.
 
 ## Integration Status and Optional Wiring

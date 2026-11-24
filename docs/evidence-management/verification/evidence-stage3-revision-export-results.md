@@ -2,7 +2,7 @@
 
 작성 일시: 2026-11-23 14:49 KST (UTC+09:00)
 
-`GET /runs/{run_id}/report/revisions/{revision}/exports/{format}`에서 `json`과 `evidence_zip`을 제공한다. 이력 파일과 등록된 리비전 JSON을 각각 한 번 읽고 2B의 마스킹, 항목 연결, 인용 판독 결과를 사용한다. 실행 디렉터리 핸들을 고정한 채 `exports/rev-NNNN/` 아래 임시 파일을 쓴 뒤 원자적으로 교체한다. 응답에는 이번 호출에서 생성해 게시한 바이트를 사용한다. [API 계약](../../server.md) · [인수 기준](../../evidence-improvement-roadmap.md)
+`GET /runs/{run_id}/report/revisions/{revision}/exports/{format}`에서 `json`과 `evidence_zip`을 제공한다. 이력 파일과 등록된 리비전 JSON을 각각 한 번 읽고 2B의 마스킹, 항목 연결, 인용 판독 결과를 사용한다. 실행 디렉터리 핸들을 고정한 채 `exports/rev-NNNN/` 아래 임시 파일을 쓴 뒤 원자적으로 교체한다. 응답에는 이번 호출에서 생성해 게시한 바이트를 사용한다. [API 계약](../../api/server.md) · [인수 기준](../evidence-improvement-roadmap.md)
 
 | 인수 기준 | 합성 입력과 관찰 결과 |
 |---|---|

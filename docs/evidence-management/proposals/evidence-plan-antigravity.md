@@ -3,7 +3,7 @@
 작성 일시: 2026-11-23 10:50 KST (UTC+09:00)
 수정 일시: 2026-11-23 14:22 KST (UTC+09:00)
 
-기준 커밋 및 근거 문서: `base-harness` `0969ad7`, [플래너 run의 objective와 세션 goal](../background/planner-objective-and-session-goals.md), [로컬 HTTP API 및 내보내기](../../server.md), [Callable Reporter 및 재검증](../../reporter.md), [트래픽 저장소 및 공통 마스킹](../../traffic.md), [하네스 테스트 평가 및 개편 기준](../../test-strategy.md).
+기준 커밋 및 근거 문서: `base-harness` `0969ad7`, [플래너 run의 objective와 세션 goal](../background/planner-objective-and-session-goals.md), [로컬 HTTP API 및 내보내기](../../api/server.md), [Callable Reporter 및 재검증](../../api/reporter.md), [트래픽 저장소 및 공통 마스킹](../../api/traffic.md), [하네스 테스트 평가 및 개편 기준](../../engineering/test-strategy.md).
 
 ---
 
@@ -41,7 +41,7 @@
 | **2. 검색 완전성** | [`report/reporter.py#L1268-L1309`](../../../src/base_harness/report/reporter.py#L1268-L1309), [`L1383-L1416`](../../../src/base_harness/report/reporter.py#L1383-L1416) | 자동 탐색이 `_AUTO_SEARCH_MAX_SCAN=2000`에서 중단돼도 L1298이 `search_truncated = len(usable) > max_auto_candidates`만 검사해, 2,001번째에 유일 일치 기록이 있을 때 `search_truncated=False`, `status="no_evidence"`로 오표시함. L1291에서 `response is None` 거래를 조용히 버려 응답 없는 요청만 있는 경우를 숨김. 자동 관찰 스냅샷(`field=""`, `quote=""`)과 인용 검증 스냅샷(`field`+`quote` 일치)을 같은 `BOUND`/`ALREADY_BOUND`로 취급함. |
 | **3. 과거 리비전 조회** | [`server/api.py#L868-L871`](../../../src/base_harness/server/api.py#L868-L871), [`L1201-L1216`](../../../src/base_harness/server/api.py#L1201-L1216), [`engine/manager.py#L435-L453`](../../../src/base_harness/engine/manager.py#L435-L453), [`L525`](../../../src/base_harness/engine/manager.py#L525) | `GET /runs/{run_id}/report/revisions`는 메타데이터만 반환하며 특정 리비전 본문(`rev 0`, `rev N`) 조회·내보내기 API가 없음. `RunManager`는 최신 `entry.result`만 메모리에 유지하므로 리비전 2 이후 리비전 1의 증거만 조회·내보내기할 경로가 없음. |
 | **3. 내보내기 덮어쓰기** | [`report/exporter.py#L749-L756`](../../../src/base_harness/report/exporter.py#L749-L756), [`engine/manager.py#L535-L555`](../../../src/base_harness/engine/manager.py#L535-L555), [`server/api.py#L1514-L1586`](../../../src/base_harness/server/api.py#L1514-L1586) | `_FORMAT_META`가 `JSON`/`MARKDOWN` 파일명을 정본 이름(`run-report.json`, `run-report.md`)으로 지정해, `run_dir` 루트에 내보내기가 실행되면 리비전 메타데이터가 담긴 정본 보고서를 초기 보고서 형식으로 덮어쓸 위험이 있음. 또한 HTTP JSON export가 `raw_bytes`를 무시하고 최신 `EngineRunResult`만 직렬화해 리비전 정보(`binding_outcomes`, `vulnerability_outcomes`, `revision`)가 소실됨. |
-| **4. 인용/ZIP 추적성** | [`report/exporter.py#L50-L70`](../../../src/base_harness/report/exporter.py#L50-L70), [`L193-L258`](../../../src/base_harness/report/exporter.py#L193-L258), [`L619-L688`](../../../src/base_harness/report/exporter.py#L619-L688) | ZIP `manifest.json`에 결론(`final_synthesis`, `incomplete_work`)–판정 항목–스냅샷–인용 대응과 확인 불가 사유(`vulnerability_outcomes`), 해시 검증 한계 설명이 없음. `evidence/*.json`에 인용 검증 상태(`quote_verified` vs `observation_only`)와 역참조 `vulnerability_id`가 없음. `render_http_evidence_lines`는 비문자열 포인터(`/response/headers` 등)의 인용 일치 여부를 판별하지 않음. `CSV_COLUMNS`에 `docs/server.md`가 명시한 `objective_outcome` 열도 실제로 누락되어 있음. |
+| **4. 인용/ZIP 추적성** | [`report/exporter.py#L50-L70`](../../../src/base_harness/report/exporter.py#L50-L70), [`L193-L258`](../../../src/base_harness/report/exporter.py#L193-L258), [`L619-L688`](../../../src/base_harness/report/exporter.py#L619-L688) | ZIP `manifest.json`에 결론(`final_synthesis`, `incomplete_work`)–판정 항목–스냅샷–인용 대응과 확인 불가 사유(`vulnerability_outcomes`), 해시 검증 한계 설명이 없음. `evidence/*.json`에 인용 검증 상태(`quote_verified` vs `observation_only`)와 역참조 `vulnerability_id`가 없음. `render_http_evidence_lines`는 비문자열 포인터(`/response/headers` 등)의 인용 일치 여부를 판별하지 않음. `CSV_COLUMNS`에 `docs/api/server.md`가 명시한 `objective_outcome` 열도 실제로 누락되어 있음. |
 
 ---
 
@@ -298,7 +298,7 @@ flowchart LR
   - `evidence/NNNN_<id>.json`:
     - `verification_level`, `quote_verification` (`field`, `quote`, `pointer_resolved`, `quote_matched`, `status`, `excerpt`), `referenced_by_vulnerability_ids`, `reference_provenance`(교차 워커 참조 시).
   - `vulnerabilities.csv`:
-    - 기존 19개 열 순서 그대로 유지하고, 끝부분에 4개 열을 가산한다: `objective_outcome` (`docs/server.md` L165와의 기존 불일치 해소), `evidence_status`, `verification_level`, `revision` (모두 `sanitize_csv_cell` 통과).
+    - 기존 19개 열 순서 그대로 유지하고, 끝부분에 4개 열을 가산한다: `objective_outcome` (`docs/api/server.md` L165와의 기존 불일치 해소), `evidence_status`, `verification_level`, `revision` (모두 `sanitize_csv_cell` 통과).
 - **ZIP 무결성 검증 vs 추적성 검증의 분리 헬퍼 제공**:
   - `verify_evidence_zip_integrity(zip_bytes) -> ZipIntegrityReport`: 모든 멤버의 안전 경로, 심볼릭 링크 부재, 크기 및 SHA-256 일치만 검사.
   - `verify_evidence_zip_traceability(zip_bytes) -> ZipTraceabilityReport`: `manifest.json` → `vulnerabilities/*.json` → `evidence/*.json` 간 ID 대응, `run_id`/`revision` 일치, 각 인용 스냅샷의 `masked_transaction` 내 RFC 6901 포인터+인용 재대조, 미검증 항목의 명시적 사유 존재 여부를 독립 검증. (해시가 모두 정상이어도 인용 불일치나 결론–근거 단절이 있으면 추적성 검증이 실패함을 명시적으로 구별.)
@@ -346,7 +346,7 @@ flowchart LR
 
 ## 7. 합성 오프라인 테스트 설계
 
-[docs/test-strategy.md](../../test-strategy.md)의 원칙(ISO/IEC/IEEE 29119-4 경계값·동치 분할·상태 전이, OWASP WSTG/ASVS 허용·거부 쌍, 구현 재호출 없는 독립 입력 대조, 부작용 검사, 음성 대조군/결함 주입)에 따라 외부 네트워크·실제 모델 호출 없는 100% 결정적 오프라인 테스트를 설계한다.
+[docs/engineering/test-strategy.md](../../engineering/test-strategy.md)의 원칙(ISO/IEC/IEEE 29119-4 경계값·동치 분할·상태 전이, OWASP WSTG/ASVS 허용·거부 쌍, 구현 재호출 없는 독립 입력 대조, 부작용 검사, 음성 대조군/결함 주입)에 따라 외부 네트워크·실제 모델 호출 없는 100% 결정적 오프라인 테스트를 설계한다.
 
 ### 테스트 매트릭스
 
@@ -383,7 +383,7 @@ flowchart LR
 1. **다일 목표 영속화 및 run 체크포인트/재개 정책**: `planner-objective-and-session-goals.md` 제안 2·3(동일 run 중단점 복원 vs 동일 목표의 후속 run 연결, 누적 예산 vs 재개 예산)은 단일 run 보고·증거 추적성 개선이 완료된 뒤 실제 장기 실행 요구 시 별도 설계한다.
 2. **다중 프로세스 잠금 및 다중 파일 원자적 트랜잭션 복구**: 현재 `_get_path_lock`과 `RunManager` 락은 단일 프로세스 소유 전제이며, 파일별 `fsync+os.replace` 순서 쓰기(`rev-NNNN.*` → `run-report.*` → `report.history.json`)를 유지한다. 프로세스 간 파일 락(`flock`)이나 저널 기반 다중 파일 복구는 다중 워커 서버 운영 요구 시 착수한다.
 3. **대용량 트래픽 저장소용 SQLite 스키마 v2 / FTS5 전문 인덱싱**: 수만~수십만 건 이상의 거래에서 `text_query` 전수 검색이 필요해질 때 스키마 마이그레이션과 함께 도입한다.
-4. **워커 원시 진단 로그(`.events.jsonl`, `.transactions.jsonl`) 마스킹 정책 변경**: `docs/test-strategy.md`와 `docs/server.md`가 정의한 로컬 진단 로그 경계에 따라 API·내보내기 노출 차단에 집중하고, 워커 원시 로그 저장 정책은 별도 보안 결정으로 분리한다.
+4. **워커 원시 진단 로그(`.events.jsonl`, `.transactions.jsonl`) 마스킹 정책 변경**: `docs/engineering/test-strategy.md`와 `docs/api/server.md`가 정의한 로컬 진단 로그 경계에 따라 API·내보내기 노출 차단에 집중하고, 워커 원시 로그 저장 정책은 별도 보안 결정으로 분리한다.
 5. **증거 ZIP의 암호학적 서명(부인 방지)**: SHA-256은 우발적 손상 및 멤버 일치성 대조용이며, 키 관리·전자서명(Sigstore/GPG 등)은 외부 감사 제출 요구 시 도입한다.
 6. **`LocalRunServer` 인증·인가 및 비루프백 서비스화**: 현행 단일 로컬 사용자 루프백 신뢰 범위를 유지한다.
 7. **신규 수집기·능동 스캐너 자동화·재실행 기반 자동 검증**: 본 계획의 목적은 이미 저장된 증거의 보호·검색·조회·추적성 완결이므로 범위 밖으로 둔다.

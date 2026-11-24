@@ -2,7 +2,7 @@
 
 작성 일시: 2026-11-23 15:37 KST (UTC+09:00)
 
-대상은 현재의 원본 보존 후보(`src/base_harness/reviewer_vault.py`, `src/base_harness/original_receipts.py`, 서버·보고서 연결, `tests/test_original_preservation.py`)다. [결과 문서](original-preservation-results.md)(SHA-256 앞 16자 `7f6345de63872e83`)와 함께 [test-strategy.md](../../test-strategy.md)에 대조했다. 일반 합성 fixture(임시 디렉터리, 무작위 32바이트 합성 키, 고유 canary가 든 합성 바이트, loopback HTTP)만 사용했다. 실제 비밀·운영 자료·실제 키는 열지 않았고, 구현과 실행 도구도 바꾸지 않았다. 결함 주입은 스크래치 사본에서만 수행했다.
+대상은 현재의 원본 보존 후보(`src/base_harness/reviewer_vault.py`, `src/base_harness/original_receipts.py`, 서버·보고서 연결, `tests/test_original_preservation.py`)다. [결과 문서](original-preservation-results.md)(SHA-256 앞 16자 `7f6345de63872e83`)와 함께 [test-strategy.md](../../engineering/test-strategy.md)에 대조했다. 일반 합성 fixture(임시 디렉터리, 무작위 32바이트 합성 키, 고유 canary가 든 합성 바이트, loopback HTTP)만 사용했다. 실제 비밀·운영 자료·실제 키는 열지 않았고, 구현과 실행 도구도 바꾸지 않았다. 결함 주입은 스크래치 사본에서만 수행했다.
 
 ## 1. 판정
 

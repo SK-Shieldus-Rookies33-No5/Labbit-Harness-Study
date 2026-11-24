@@ -53,7 +53,7 @@ flowchart LR
 보안 판정의 PASS나 모든 도구 호출의 성공을 뜻하지 않는다.
 
 Run the planner example against your own authorized target (see
-[examples/README.md](../examples/README.md); the former `examples/run_planner.py` was removed
+[examples/README.md](../../examples/README.md); the former `examples/run_planner.py` was removed
 in the examples cleanup). It needs a real provider; there is no offline or scripted-model mode.
 Select a provider-1 JSON file (`--provider-file` > `LLM_PROVIDER_FILE`; model settings live only in
 that JSON) and export the key named by its `api_key_env`:
@@ -65,7 +65,7 @@ uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:80
 
 The same run can be described declaratively with `experiments/*.json`
 (`uv run python app.py <experiment.json>` or `uv run run-plan run <experiment.json>`;
-see [experiments/README.md](../experiments/README.md)). The earlier standalone planner
+see [experiments/README.md](../../experiments/README.md)). The earlier standalone planner
 example uses registered default tools and its task plan does not grant permissions.
 For iterative experiment runs, the planner may include `permission_requests` in a
 `continue` decision. Each request identifies an HTTP tool, method, URL pattern, and
@@ -224,7 +224,7 @@ flowchart TD
 ## Examples and acceptance
 
 `examples/run_iterative.py` was removed in the examples cleanup; see
-[examples/README.md](../examples/README.md). Multi-round planner runs against your own authorized
+[examples/README.md](../../examples/README.md). Multi-round planner runs against your own authorized
 target use a real provider (no offline/scripted mode in the examples):
 
 ```sh
@@ -232,7 +232,7 @@ uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:80
   --provider-file providers/<name>.json
 ```
 
-The `RunManager` + HTTP/SSE flow is documented in [server.md](server.md); maintainers verify it
+The `RunManager` + HTTP/SSE flow is documented in [server.md](../api/server.md); maintainers verify it
 offline with `tests/support/backend_acceptance.py` and `tests/test_backend_e2e.py`.
 
 ## Public API & contracts
@@ -387,8 +387,8 @@ Time budgets, cancellation grace, abandoned threads, and the wall-clock bound ar
 
 The earlier target-versus-actual diagrams and deferred-component table above describe the
 `d3ea043` baseline. The backend integration now adds concrete implementations; see
-[backend implementation review](backend-implementation-review.md) for final acceptance status
-and [traffic](traffic.md), [Reporter/revalidation](reporter.md), [server/exports](server.md),
+[backend implementation review](../reviews/backend-implementation-review.md) for final acceptance status
+and [traffic](../api/traffic.md), [Reporter/revalidation](../api/reporter.md), [server/exports](../api/server.md),
 and [adapters](adapters.md) for exact supported behavior.
 
 `Harness(..., use_http_proxy=True)` opts default iterative HTTP tools into the local HTTP
@@ -433,4 +433,4 @@ in outgoing findings, final text, and events. HTTP credential header values are 
 presentation while raw in-memory exchanges remain available for verification. This is not general
 secret detection: transformed, unknown, short, or body-only free-text secrets may remain; response
 bodies stay model-visible, and single-loop `Harness.run` has only the header presentation change.
-See the dated live diagnosis and offline leak regression in [backend-example.md](backend-example.md).
+See the dated live diagnosis and offline leak regression in [backend-example.md](../api/backend-example.md).

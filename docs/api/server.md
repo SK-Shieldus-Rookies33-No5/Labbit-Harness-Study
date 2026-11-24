@@ -85,7 +85,7 @@ Request body (strictly validated; unknown keys rejected with `400`):
 ```
 
 The `constraints` keys, their defaults, and the time-budget rules are defined in
-[execution-limits.md](execution-limits.md) (§1, §3, §4); unknown keys are rejected with `400`.
+[execution-limits.md](../runtime/execution-limits.md) (§1, §3, §4); unknown keys are rejected with `400`.
 
 Alternatively, `objective`/`scope`/`constraints`/`metadata` may be nested under `"spec": {...}` (cannot be combined with top-level spec fields). `background` defaults to `true`; `"background": false` is rejected with `400` (`sync_run_not_supported`) so HTTP request handlers do not block indefinitely on run completion. Returns `201 Created` with sanitized `RunSnapshot` (`409` on duplicate `run_id`, `413` on oversized body, `415` on non-JSON `Content-Type`).
 
@@ -142,7 +142,7 @@ Triggers post-run report revision and evidence binding via `RunManager.update_re
 
 A report POST accepts `original_evidence_ids`, up to 64 distinct opaque IDs. The service verifies each Ed25519 receipt against the request run ID and its pinned public key. Invalid, cross-run and unconfigured references return 400 without publishing a revision. With no IDs, `original_unavailable_reason` can be `already_masked`, `not_collected`, `stored_copy`, `empty_submission`, `storage_failed` or `submission_too_large`.
 
-The new JSON revision's `original_evidence` contains `status` and `ids`. `receipt_verified` identifies a verified preservation receipt. `not_submitted` means this revision received no receipt. A declared absence uses `unavailable` with a `reason`. Historical reads present missing metadata as `legacy_unknown`. Reading a stored revision with a receipt requires the trusted public key after restart. An unverifiable reference returns 422 before serving the revision or trace. Original submission and recovery use a separate local reviewer CLI. The report API accepts no original bytes, vault path or reviewer secret. [Usage and verification](evidence-management/verification/original-preservation-results.md) · [Use cases](diagrams/original-preservation-usecases.svg)
+The new JSON revision's `original_evidence` contains `status` and `ids`. `receipt_verified` identifies a verified preservation receipt. `not_submitted` means this revision received no receipt. A declared absence uses `unavailable` with a `reason`. Historical reads present missing metadata as `legacy_unknown`. Reading a stored revision with a receipt requires the trusted public key after restart. An unverifiable reference returns 422 before serving the revision or trace. Original submission and recovery use a separate local reviewer CLI. The report API accepts no original bytes, vault path or reviewer secret. [Usage and verification](../evidence-management/verification/original-preservation-results.md) · [Use cases](../evidence-management/diagrams/original-preservation-usecases.svg)
 
 ### `GET /runs/{run_id}/report/revisions`
 Returns `200 OK` with `{"run_id": "...", "revisions": [...]}`: sanitized persisted revision metadata (including baseline revision `0` when pre-existing reports were archived) (revision, note, counts, added snapshot ids, binding and vulnerability outcomes, revalidation statuses) without filesystem paths. `404` if unknown run, `501` if report history is not configured.
@@ -167,9 +167,9 @@ Without an offset, a unique literal match can carry a span. A repeated match wit
 selection yields `quote_check: "ambiguous"`, `quote_span: null`, and an empty excerpt. This
 also applies to historical spans that picked the first occurrence without recording an explicit
 selection. Older bindings with no span field retain `legacy_unknown`. An excerpt can contain
-HTTP evidence paths present in the sanitized response body. [Follow-up verification](evidence-management/verification/evidence-stage2b-followup-results.md)
+HTTP evidence paths present in the sanitized response body. [Follow-up verification](../evidence-management/verification/evidence-stage2b-followup-results.md)
 
-The acceptance record includes the error matrix and citation rules. [Revision read results](evidence-stage2b-revision-read-results.md)
+The acceptance record includes the error matrix and citation rules. [Revision read results](../evidence-management/verification/evidence-stage2b-revision-read-results.md)
 
 ### `GET /runs/{run_id}/report/revisions/{revision}/exports/{format}`
 
@@ -181,7 +181,7 @@ Trace `items[]` entries contain `vulnerability_id`, `verdict`, `snapshot_ids`, `
 
 Unsupported formats return 400, a loaded nonterminal run returns 409 and an unconfigured manager returns 501. For this endpoint, `max_export_bytes` applies separately to each opened input file (registration history and revision), the attachment, and the sum of all uncompressed ZIP entries including the manifest. Oversized inputs return 413 before parsing. A bounded read detects growth beyond the limit and returns 413, or 422 when a change in size is observed within the limit. Checking the history can precede revision lookup errors. Input and output budgets are independent comparisons against the same setting. Allowed files can require substantially more Python heap than their byte size and processing has no hard deadline or RSS ceiling.
 
-On a local POSIX filesystem, publishers take an exclusive lock on the opened revision export directory. A later publisher can reclaim the reserved staging file left by a terminated process after acquiring that lock. Legacy UUID temporary files are left for maintenance after writers are stopped. The server synchronizes newly linked directories, staging file contents and the directory after the atomic replacement. A publication I/O error returns a generic 500. A failure synchronizing the directory after replacement can leave the new complete file visible with uncertain durability. Unsafe output paths return 403. [Follow-up verification](evidence-management/verification/evidence-stage3-export-limits-results.md)
+On a local POSIX filesystem, publishers take an exclusive lock on the opened revision export directory. A later publisher can reclaim the reserved staging file left by a terminated process after acquiring that lock. Legacy UUID temporary files are left for maintenance after writers are stopped. The server synchronizes newly linked directories, staging file contents and the directory after the atomic replacement. A publication I/O error returns a generic 500. A failure synchronizing the directory after replacement can leave the new complete file visible with uncertain durability. Unsafe output paths return 403. [Follow-up verification](../evidence-management/verification/evidence-stage3-export-limits-results.md)
 
 
 ### `POST /runs/{run_id}/revalidate`

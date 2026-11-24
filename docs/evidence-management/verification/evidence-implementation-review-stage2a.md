@@ -5,9 +5,9 @@
 수정 일시: 2026-11-23 13:29 KST (UTC+09:00) — 부록 R3(`tests/test_traffic_snapshot_copy.py` 검토) 추가
 수정 일시: 2026-11-23 13:50 KST (UTC+09:00) — 부록 R2·R1(후속 수정 재검토) 추가
 
-검토 대상은 [개선 로드맵](../../evidence-improvement-roadmap.md) 단계 2A(A.3, AC2A-1~7)의 구현이다. 1단계 출력 보호 검토와 분리했다. 1단계 변경은 "2A가 1단계 정제를 깨뜨렸는가"와 "현재 작업 트리의 전체 회귀"만 본다. 저장소 코드는 수정하지 않았다. 결함 주입과 HEAD 대조는 스크래치 디렉터리 사본에서만 수행했다. 모든 실행은 합성 fixture를 사용한 오프라인 실행이며, 외부 대상과 네트워크는 사용하지 않았다.
+검토 대상은 [개선 로드맵](../evidence-improvement-roadmap.md) 단계 2A(A.3, AC2A-1~7)의 구현이다. 1단계 출력 보호 검토와 분리했다. 1단계 변경은 "2A가 1단계 정제를 깨뜨렸는가"와 "현재 작업 트리의 전체 회귀"만 본다. 저장소 코드는 수정하지 않았다. 결함 주입과 HEAD 대조는 스크래치 디렉터리 사본에서만 수행했다. 모든 실행은 합성 fixture를 사용한 오프라인 실행이며, 외부 대상과 네트워크는 사용하지 않았다.
 
-기준 상태: base-harness HEAD `0969ad7` + 미커밋 작업 트리(2026-11-23 11:23 KST 기준 mtime). 검토 시 `app.py`·`traffic/store.py`는 11:23, `report/reporter.py`·`server/api.py`는 11:22, `docs/server.md`·`docs/reporter.md`는 11:21에 마지막으로 수정된 상태였다.
+기준 상태: base-harness HEAD `0969ad7` + 미커밋 작업 트리(2026-11-23 11:23 KST 기준 mtime). 검토 시 `app.py`·`traffic/store.py`는 11:23, `report/reporter.py`·`server/api.py`는 11:22, `docs/api/server.md`·`docs/api/reporter.md`는 11:21에 마지막으로 수정된 상태였다.
 
 ## 1. 결론
 
@@ -75,7 +75,7 @@
 | --- | --- | --- | --- |
 | **D1** | 중 | 쉬지 않고 append하는 writer 프로세스가 있으면 `/traffic` 읽기가 **370회 중 370회** `TrafficStoreUnreadable("traffic WAL changed during snapshot creation")`로 실패했다(4초 측정). 사본을 2회 시도한 뒤 바로 포기하기 때문이다(`store.py:212-221`). 같은 예외는 `/traffic`에서 500 `traffic_store_unreadable`(손상과 같은 코드)이 되고, `POST /report`에서는 200 + `storage=unreadable`(`app.py:722-729`)이 된다. 초당 2·10·50건으로 쓰는 writer에서는 6개 조합 모두 0건 실패였다(시드 100·3,000행). | 실행 중인 run을 조회하다 쓰기가 몰리면 "손상"으로 오보한다. 일시적 경합과 영구 손상을 구분할 수 없어 감사자가 오판할 수 있다. |
 | **D2** | 낮음 | 0바이트 `traffic.sqlite3`는 `no such table: traffic_meta` → 500 `traffic_store_unreadable`이다. 파일은 변경되지 않는다. AC2A-7의 "빈 DB"는 스키마를 초기화한 DB로만 시험했다. | 스키마 이전에 중단된 생성(0바이트)을 손상으로 볼지 빈 저장소로 볼지 명세에 없다. |
-| **D3** | 낮음 | 새 사유 코드 `TRAFFIC_STORE_UNREADABLE`(`reporter.py:1591`)이 `docs/reporter.md`와 로드맵 A.3·A.6에 없다. `reporter.md:106`에는 `TRAFFIC_STORE_MISSING`만 적혀 있다. | 소비자가 모르는 사유 코드를 받게 된다. |
+| **D3** | 낮음 | 새 사유 코드 `TRAFFIC_STORE_UNREADABLE`(`reporter.py:1591`)이 `docs/api/reporter.md`와 로드맵 A.3·A.6에 없다. `reporter.md:106`에는 `TRAFFIC_STORE_MISSING`만 적혀 있다. | 소비자가 모르는 사유 코드를 받게 된다. |
 | **D4** | 낮음 | SQL 경로의 `search.scanned`가 페이지 길이다(`app.py:647`). `server.md:134`에는 적혀 있지만, 로드맵 A.3은 "실제로 읽은 행 수"로 정의한다. 명세 원칙상 바꿔야 하면 "이 부록을 먼저 고친다"(로드맵 `:43`)고 했는데, 고쳐지지 않았다. | 명세와 구현 문서가 불일치한다. |
 
 ## 6. 1단계 정제 회귀 (2A 범위 밖, 통합 차단 사유)
@@ -118,14 +118,14 @@ HEAD 사본에 작업 트리 파일 일부만 덮어써 원인을 분리했다.
 
 ## 9. 문서 시각 규칙 점검 ([docs/AGENTS.md](../../AGENTS.md))
 
-- `docs/server.md:3`, `docs/reporter.md:3`: 둘 다 `수정 일시: 2026-11-23 11:21 KST (UTC+09:00)`이다. 파일 mtime(11:21:41 KST)과 일치하고 형식도 맞다. 두 문서에는 `작성 일시`가 없지만, 최초 작성 시각을 확인할 수 없으면 추정하지 않는다는 규칙에 부합한다. **준수.**
+- `docs/api/server.md:3`, `docs/api/reporter.md:3`: 둘 다 `수정 일시: 2026-11-23 11:21 KST (UTC+09:00)`이다. 파일 mtime(11:21:41 KST)과 일치하고 형식도 맞다. 두 문서에는 `작성 일시`가 없지만, 최초 작성 시각을 확인할 수 없으면 추정하지 않는다는 규칙에 부합한다. **준수.**
 - 참고: 이후 11:22~11:23에 `api.py`·`reporter.py`·`app.py`·`store.py`가 수정되었다. 문서 본문이 그 변경을 반영해야 하는지는 확인하지 않았다. 다만 D3·D4의 누락은 그 시점 이전부터 있었다.
 
 ## 10. 구현자용 수정 지시
 
 1. **D1:** `_private_wal_snapshot`의 실패를 "손상"과 분리한다. 경합 실패는 짧은 백오프 재시도(예: 최대 5회, 총 대기 1초 이하) 후 별도 코드로 보고한다. 예를 들어 `/traffic`은 `503 traffic_store_busy`, 보고서는 `storage=busy` 또는 기존 `unreadable` + `unverified_reason`으로 구분한다. 코드 이름을 정하기 전에 로드맵 A.3·A.6을 먼저 고친다. 동시 writer 프로세스를 띄운 회귀 테스트를 추가한다.
 2. **D2:** 0바이트 DB의 판정(손상 500 또는 빈 저장소 200·0)을 로드맵 A.3 상태표에 명시하고 테스트를 추가한다.
-3. **D3:** `TRAFFIC_STORE_UNREADABLE`을 `docs/reporter.md`와 로드맵 A.3에 등록한다.
+3. **D3:** `TRAFFIC_STORE_UNREADABLE`을 `docs/api/reporter.md`와 로드맵 A.3에 등록한다.
 4. **D4:** 로드맵 A.3의 `search.scanned` 정의를 구현(SQL 경로 = 페이지에 실린 행)에 맞추거나, 구현을 명세에 맞춘다.
 5. **G1·G3·G4·G5**에 해당하는 단언을 `tests/test_reporter_workflow.py`에 추가한다. 2-run 격리, `as_of_seq`→501, 보고서 `storage` 라벨, 2,000행 `no_evidence`가 대상이다.
 6. **통합 차단 해소(1단계 담당):** 원시 워커 감사 로그(`audit/jsonl.py`, `audit/reader.py`)에서 `sanitize_output`을 걷어내거나, XSS 증거 연결에 필요한 필드를 보존하도록 범위를 좁힌다. `tests/test_app.py:101`은 의도한 동작(basename)에 맞게 갱신하거나 구현을 되돌린다. `experiments/bank-file-download.json` 변경은 해당 작업자에게 확인한다.
@@ -148,14 +148,14 @@ D1을 수정한 뒤에는 쉬지 않고 append하는 writer 프로세스를 띄�
 
 ## 12. 수정 결과 재검토 (2026-11-23 11:49 KST)
 
-대조한 문서는 [수정 결과](evidence-stage2a-review-fix-results.md), 이 문서의 §1~§11, [test-strategy.md](../../test-strategy.md)다. 구현과 테스트 코드는 수정하지 않았다. 2B도 시작하지 않았다. 결함 주입은 스크래치 사본에서만 수행했다.
+대조한 문서는 [수정 결과](evidence-stage2a-review-fix-results.md), 이 문서의 §1~§11, [test-strategy.md](../../engineering/test-strategy.md)다. 구현과 테스트 코드는 수정하지 않았다. 2B도 시작하지 않았다. 결함 주입은 스크래치 사본에서만 수행했다.
 
 ### 12.1 기준 상태 확인
 
 | 항목 | 관찰 |
 | --- | --- |
 | 작업 트리 `git diff --binary \| sha256sum` | `6189fecf…fda078`이다. 수정 결과 문서가 기록한 최종 실행 직전 값과 같다. 재검토 실행 전후에 바뀌지 않았다. |
-| `docs/patches/evidence-stage2a-review-fix.patch` | SHA-256 `b7c5139c…968d49`로 문서 기록과 같다. `git apply -R --check` 통과. 대상 파일은 9개(문서 3, 소스 5, 테스트 1)다. |
+| `docs/evidence-management/patches/evidence-stage2a-review-fix.patch` | SHA-256 `b7c5139c…968d49`로 문서 기록과 같다. `git apply -R --check` 통과. 대상 파일은 9개(문서 3, 소스 5, 테스트 1)다. |
 | 118건 명령 (7개 파일) | **118 통과, 0 실패** (6.36초) |
 | `-k 'audit or last_allowed'` | **11 통과**, 29 deselected. 118건 집합의 일부다. 수정 전부터 있던 2A 테스트 5건과 새 테스트 6건으로 구성된다. |
 | ruff (변경 소스 5개 + 테스트) | 통과 |
@@ -274,7 +274,7 @@ cd base-harness
 
 ## 부록 R2·R1. 저널 대기 사유와 포화 쓰기 후속 수정 재검토 (2026-11-23 13:50 KST)
 
-대조 대상: [결과 문서](evidence-stage2a-r2-r1-results.md), [test-strategy.md](../../test-strategy.md), 로드맵 A.0·A.3·A.6. 코드·테스트를 바꾸지 않았고 스캐너도 실행하지 않았다. 2B는 시작하지 않았다.
+대조 대상: [결과 문서](evidence-stage2a-r2-r1-results.md), [test-strategy.md](../../engineering/test-strategy.md), 로드맵 A.0·A.3·A.6. 코드·테스트를 바꾸지 않았고 스캐너도 실행하지 않았다. 2B는 시작하지 않았다.
 
 ### 후보 식별
 

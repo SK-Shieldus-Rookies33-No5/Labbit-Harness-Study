@@ -36,14 +36,14 @@
 .venv/bin/python -m pytest -o addopts='' -q tests/test_reporter_workflow.py -k 'audit or last_allowed'
 .venv/bin/ruff check src/base_harness/{traffic/store.py,errors.py,app.py,server/api.py,report/reporter.py} tests/test_reporter_workflow.py
 git diff --check
-git apply -R --check docs/patches/evidence-stage2a-review-fix.patch
+git apply -R --check docs/evidence-management/patches/evidence-stage2a-review-fix.patch
 ```
 
-2A 시작 시점의 파일 사본을 기준으로 만든 [이번 수정의 diff](../../patches/evidence-stage2a-review-fix.patch) SHA-256은 `b7c5139cc6b719722769566ad3a39d7529fd8651cf5d31beef72a73716968d49`다. `git diff --binary`는 추적 파일만 포함하고, 이번 수정 패치는 당시 미추적이었던 로드맵의 변경분도 포함한다. 패치에 포함된 파일은 다음과 같다.
+2A 시작 시점의 파일 사본을 기준으로 만든 [이번 수정의 diff](../patches/evidence-stage2a-review-fix.patch) SHA-256은 `b7c5139cc6b719722769566ad3a39d7529fd8651cf5d31beef72a73716968d49`다. `git diff --binary`는 추적 파일만 포함하고, 이번 수정 패치는 당시 미추적이었던 로드맵의 변경분도 포함한다. 패치에 포함된 파일은 다음과 같다.
 
-- `docs/evidence-improvement-roadmap.md`
-- `docs/reporter.md`
-- `docs/server.md`
+- `docs/evidence-management/evidence-improvement-roadmap.md`
+- `docs/api/reporter.md`
+- `docs/api/server.md`
 - `src/base_harness/app.py`
 - `src/base_harness/errors.py`
 - `src/base_harness/report/reporter.py`

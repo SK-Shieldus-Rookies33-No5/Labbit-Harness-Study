@@ -3,7 +3,7 @@
 작성 일시: 2026-11-23 14:27 KST (UTC+09:00)
 수정 일시: 2026-11-23 14:39 KST (UTC+09:00) — §8 후속 후보 검토 추가. §1~§7은 이전 후보 기록이므로 그대로 둔다.
 
-대상은 Codex가 구현한 2B다(`src/base_harness/report/revision_view.py`, 매니저·API 연결, `tests/test_revision_views.py`). 함께 [결과 문서](../../evidence-stage2b-revision-read-results.md)를 [test-strategy.md](../../test-strategy.md)와 [로드맵](../../evidence-improvement-roadmap.md) AC2B-1~6에 대조했다. 구현과 다른 에이전트의 파일은 바꾸지 않았다. 실험은 세션 스크래치의 합성 fixture로 오프라인에서만 했다. 단계 3과 배포는 진행하지 않았다.
+대상은 Codex가 구현한 2B다(`src/base_harness/report/revision_view.py`, 매니저·API 연결, `tests/test_revision_views.py`). 함께 [결과 문서](evidence-stage2b-revision-read-results.md)를 [test-strategy.md](../../engineering/test-strategy.md)와 [로드맵](../evidence-improvement-roadmap.md) AC2B-1~6에 대조했다. 구현과 다른 에이전트의 파일은 바꾸지 않았다. 실험은 세션 스크래치의 합성 fixture로 오프라인에서만 했다. 단계 3과 배포는 진행하지 않았다.
 
 ## 1. 판정
 
@@ -78,7 +78,7 @@ cd base-harness
 
 ## 8. 후속 후보 검토 (2026-11-23 14:39 KST)
 
-대조한 문서는 [후속 결과](evidence-stage2b-followup-results.md), [test-strategy.md](../../test-strategy.md), 로드맵 A.1·A.4다. 코드는 바꾸지 않았고 배포도 하지 않았다. 실험은 세션 스크래치의 합성 fixture로 오프라인에서만 했다.
+대조한 문서는 [후속 결과](evidence-stage2b-followup-results.md), [test-strategy.md](../../engineering/test-strategy.md), 로드맵 A.1·A.4다. 코드는 바꾸지 않았고 배포도 하지 않았다. 실험은 세션 스크래치의 합성 fixture로 오프라인에서만 했다.
 
 ### 8.1 후보 식별
 

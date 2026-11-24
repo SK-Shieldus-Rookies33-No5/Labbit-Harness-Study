@@ -5,7 +5,7 @@ removed `examples/run_backend.py`) and `tests/test_backend_e2e.py` demonstrate a
 `base-harness` backend execution pipeline against an isolated loopback HTTP fixture
 (`SyntheticBackendServer`) with no external network access. For the user-facing staged
 scripts (HTTP tools, proxy evidence, planner rounds, reporting; real APIs against your own
-authorized target, no bundled server or fake model) see [`examples/README.md`](../examples/README.md).
+authorized target, no bundled server or fake model) see [`examples/README.md`](../../examples/README.md).
 
 ---
 

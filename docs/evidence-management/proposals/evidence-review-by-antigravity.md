@@ -180,7 +180,7 @@
   3. **권고안(무파괴 가산 내장 + 바이트 스트림 HTTP 서빙)**:
      - **멤버 레이아웃 유지**: 기존 5종 멤버 목록과 `vulnerabilities.json == [member]` 불변식(`test_exports.py:357`)을 그대로 유지하고, `manifest.json`(결론·`revision`·`incomplete_work`·`integrity_scope`·`traceability` 매핑), `vulnerabilities/*.json`(`evidence_links`·`evidence_workflow`), `evidence/*.json`(`verification_level`·`quote_verification`·`quote_found_in_field`·`quote_span`·`placeholder_only`)에 **가산 필드**로 추적성을 내장한다(`base-harness-export-1` 완전 하위 호환). 별도 `verdicts.json` 멤버는 명시적 v2 요구가 생길 때만 버전 분리해 제공한다.
      - **바이트 스트림과 아키텍처 경계 양립**: HTTP 리비전 내보내기는 Codex 안의 바이트 스트림 원칙을 채택하되 `test_architecture.py`(`server ⊥ report`)를 지키기 위해 `RunManager`에 선택적 `export_revision_bytes` 콜백을 주입한다(원본 보고서·리비전·최신 내보내기 파일 무변경 보장). 파일 경로가 필요한 라이브러리 `export_run(..., revision=...)` 호출만 `run_dir / "exports" / f"rev-{n:04d}"`로 격리하고, `DefaultRunExporter`는 `revisions/report.history.json`이 있는 디렉터리 루트의 정본 `run-report.{json,md}` 덮어쓰기를 거부한다.
-     - **필수 누락 버그 동시 수정**: `server/api.py:1581-1585`(HTTP JSON export가 `raw_bytes`를 버리고 최신 `EngineRunResult`만 재직렬화하는 버그)와 `exporter.py:50-70`(`docs/server.md:165`와 어긋나 누락된 `objective_outcome` 등 CSV 후미 가산 열)을 함께 바로잡는다.
+     - **필수 누락 버그 동시 수정**: `server/api.py:1581-1585`(HTTP JSON export가 `raw_bytes`를 버리고 최신 `EngineRunResult`만 재직렬화하는 버그)와 `exporter.py:50-70`(`docs/api/server.md:165`와 어긋나 누락된 `objective_outcome` 등 CSV 후미 가산 열)을 함께 바로잡는다.
 
 ---
 

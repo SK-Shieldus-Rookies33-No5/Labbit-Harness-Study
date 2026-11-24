@@ -40,7 +40,7 @@
 
 - 목표의 URL 쿼리, 최종 요약의 Windows 경로, 이벤트의 Bearer 값, 판단 근거의 JSON 비밀번호, 개정 메모의 토큰을 각각 다른 합성 표식으로 검사했다. CSV의 대상·인용 열과 Markdown의 대상·필드 줄에서 HTTP 경로를 확인했고, 서술에 들어간 같은 경로는 치환됨을 별도로 확인했다.
 - 공개 정제의 멱등성, 거절 인용의 보조 키 제거, 숫자 예산 보존을 검사했다. 공개용 불투명 식별자는 `ctx-1`부터 `ctx-999999`까지의 예약된 표기를 선택했다. 임의 텍스트·목록 형태의 `auth_context_id`는 마스킹한다. 이 계약은 수집 시점의 인증 문맥 등록 방식을 변경하지 않는다.
-- 사용자 정의 CSV·JSON·Markdown·ZIP에서 해석할 수 없는 산출물은 일반 오류로 응답하고 원본 파일은 보존했다. 정상 ZIP은 전달 전후의 멤버 순서와 각 멤버 바이트가 일치했다. 심볼릭 링크, 잘못된 JSON, 객체가 아닌 초기 보고서를 거부할 때 새 리비전 본문이 생기지 않는지 확인했다. [다운로드 계약](../../server.md)
+- 사용자 정의 CSV·JSON·Markdown·ZIP에서 해석할 수 없는 산출물은 일반 오류로 응답하고 원본 파일은 보존했다. 정상 ZIP은 전달 전후의 멤버 순서와 각 멤버 바이트가 일치했다. 심볼릭 링크, 잘못된 JSON, 객체가 아닌 초기 보고서를 거부할 때 새 리비전 본문이 생기지 않는지 확인했다. [다운로드 계약](../../api/server.md)
 
 독립 리뷰에서 놓친 다섯 가지 변형을 별도 Python 프로세스에서 주입한 뒤 해당 시험 하나만 실행했다. 소스 파일은 변경하지 않았다.
 
@@ -56,4 +56,4 @@
 
 ## 후속 패치 경계
 
-후속 작업 시작 시 HEAD 대비 추적 파일 diff의 SHA-256은 `4f08149023a6c6ecbed16f47b23fb38e87d73ebc985686eaab0108c4a8f19881`이었다. 이 스냅샷을 별도 인덱스에 적용해 만든 시작 트리는 `3e8e4bd5ab1dab268394b51fd890cd9ea382d69d`이다. 그 트리에서 이 작업으로 바뀐 소스·계약·시험만 추린 패치의 SHA-256은 `6040dcaae55ea823fb770a4a358b7e0cabfd9f09c4c8c8b0e91e3fe27abcd084`이다. 현재 작업 트리에서 `git apply --reverse --check docs/patches/evidence-stage1-review-fix.patch`가 통과했다. 이 결과 문서는 패치 바깥에 있다. [후속 변경 패치](../../patches/evidence-stage1-review-fix.patch)
+후속 작업 시작 시 HEAD 대비 추적 파일 diff의 SHA-256은 `4f08149023a6c6ecbed16f47b23fb38e87d73ebc985686eaab0108c4a8f19881`이었다. 이 스냅샷을 별도 인덱스에 적용해 만든 시작 트리는 `3e8e4bd5ab1dab268394b51fd890cd9ea382d69d`이다. 그 트리에서 이 작업으로 바뀐 소스·계약·시험만 추린 패치의 SHA-256은 `6040dcaae55ea823fb770a4a358b7e0cabfd9f09c4c8c8b0e91e3fe27abcd084`이다. 현재 작업 트리에서 `git apply --reverse --check docs/evidence-management/patches/evidence-stage1-review-fix.patch`가 통과했다. 이 결과 문서는 패치 바깥에 있다. [후속 변경 패치](../patches/evidence-stage1-review-fix.patch)

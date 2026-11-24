@@ -11,9 +11,9 @@ It is an advisory text-processing wrapper over **finalized, already-sanitized** 
 `src/base_harness/postprocess.py` is decoupled from the harness execution loop and model-client stack:
 
 - **No `AgentLoop` or engine coupling:** Imports only Python standard library modules plus `claude_code_environment` from `base_harness.config`. It does not import `base_harness.loop`, `base_harness.engine`, `base_harness.planner`, `base_harness.model`, `base_harness.tools`, `base_harness.policy`, or `base_harness.report`.
-- **Architecture boundary preserved:** Consistent with [tests/test_architecture.py](../tests/test_architecture.py), `src/base_harness/config.py` remains the only module reading `os.environ` (via `claude_code_environment()`).
+- **Architecture boundary preserved:** Consistent with [tests/test_architecture.py](../../tests/test_architecture.py), `src/base_harness/config.py` remains the only module reading `os.environ` (via `claude_code_environment()`).
 - **Separate from `provider-1` JSON:** It does not call `HarnessConfig.from_env()`, read `LLM_PROVIDER_FILE` / `providers/*.json`, or use OpenAI-compatible `/v1/responses` endpoints.
-- **Verified offline boundary:** [tests/test_postprocess_cli.py](../tests/test_postprocess_cli.py) sets `sys.modules["base_harness.loop"] = None` in `sitecustomize.py` and exercises both `--mode report` and `--mode evaluate` against a temporary stub executable named `claude` on `PATH`.
+- **Verified offline boundary:** [tests/test_postprocess_cli.py](../../tests/test_postprocess_cli.py) sets `sys.modules["base_harness.loop"] = None` in `sitecustomize.py` and exercises both `--mode report` and `--mode evaluate` against a temporary stub executable named `claude` on `PATH`.
 
 ---
 
@@ -49,7 +49,7 @@ Running `python -m base_harness.postprocess` sends the entire `stdin` payload ac
 
 - **No automatic redaction in `postprocess.py`:** `base_harness.postprocess` does **not** import or run `base_harness.redaction` on `stdin`. It only validates encoding, non-emptiness, NUL bytes, and byte length.
 - **Caller sanitization responsibility:** Pipe **only finalized, already-sanitized text artifacts**—such as a completed, redacted `run-report.md`, `revisions/run-report-rev-NNNN.md`, `<scan_id>.scan.md`, or an operator-reviewed summary.
-- **Do not pipe raw logs or secrets:** Never pipe unredacted worker `.events.jsonl` files (see [backend-implementation-review.md](backend-implementation-review.md#examplesprompts-maintenance-2026-11-17) noting unmasked tool arguments in worker event logs), `.env` files, raw credentials, or unmasked captures.
+- **Do not pipe raw logs or secrets:** Never pipe unredacted worker `.events.jsonl` files (see [backend-implementation-review.md](../reviews/backend-implementation-review.md#examplesprompts-maintenance-2026-11-17) noting unmasked tool arguments in worker event logs), `.env` files, raw credentials, or unmasked captures.
 
 ### `stdin` Validation Rules
 
@@ -65,13 +65,13 @@ Running `python -m base_harness.postprocess` sends the entire `stdin` payload ac
 
 ### Why `--bare` Is Omitted & How `claude` Is Invoked
 
-The [Claude Code 2.1.330 help excerpt](evidence/agent-runtime/claude-bare-help.txt) states that `--bare` skips OAuth/keychain reads and restricts Anthropic auth to an API key or `apiKeyHelper`. The [launcher](../src/base_harness/postprocess.py) omits `--bare` and applies explicit restriction flags plus [environment allowlisting](../src/base_harness/config.py) instead:
+The [Claude Code 2.1.330 help excerpt](../reviews/evidence/agent-runtime/claude-bare-help.txt) states that `--bare` skips OAuth/keychain reads and restricts Anthropic auth to an API key or `apiKeyHelper`. The [launcher](../../src/base_harness/postprocess.py) omits `--bare` and applies explicit restriction flags plus [environment allowlisting](../../src/base_harness/config.py) instead:
 
 - **Executable lookup & clean cwd:** Resolves `claude` via `shutil.which("claude")` and executes `os.path.abspath(executable)` directly with `shell=False`, `start_new_session=True`, and an isolated temporary working directory under `/tmp` (`base-harness-postprocess-*`).
 - **Process-group termination:** If `claude` is still running when exiting the context (e.g., timeout, output cap exceeded, or `BrokenPipeError`/interrupt), `os.killpg(process.pid, signal.SIGKILL)` terminates the child process group.
 - **Explicit restriction & source flags:** Invokes `claude` with:
   `--print --input-format text --output-format text --safe-mode --restricted --setting-sources "" --tools "" --disable-slash-commands --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}' --disallowedTools "mcp__*" --no-session-persistence --permission-mode dontAsk --permission-prompts none --system-prompt ...`
-- **Allowlisted environment (`claude_code_environment()` in [src/base_harness/config.py](../src/base_harness/config.py)):** Forwards only:
+- **Allowlisted environment (`claude_code_environment()` in [src/base_harness/config.py](../../src/base_harness/config.py)):** Forwards only:
   - Executable/locale: `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`
   - Native Claude Code config & OS keyring/D-Bus: `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`
   - Proxy & TLS trust: `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `https_proxy`, `http_proxy`, `no_proxy`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`
@@ -187,7 +187,7 @@ printf '%s\n' \
 
 | Status | Scope | What Is Established |
 |---|---|---|
-| **Verified (offline)** | [tests/test_postprocess_cli.py](../tests/test_postprocess_cli.py) | Invokes `python -m base_harness.postprocess` with `sys.modules["base_harness.loop"] = None` against a fake temporary `claude` script on `PATH`: verifies `AgentLoop` independence, `--mode report\|evaluate` forwarding of `stdin` as literal data without shell expansion (`$(...)`, backticks, `$HOME`), empty `stdout` on child failure despite partial output, and failure diagnostics when `claude` is missing. |
-| **Verified (offline)** | [tests/test_architecture.py](../tests/test_architecture.py) | Verifies module import isolation and that `src/base_harness/config.py` remains the only module reading `os.environ`. |
+| **Verified (offline)** | [tests/test_postprocess_cli.py](../../tests/test_postprocess_cli.py) | Invokes `python -m base_harness.postprocess` with `sys.modules["base_harness.loop"] = None` against a fake temporary `claude` script on `PATH`: verifies `AgentLoop` independence, `--mode report\|evaluate` forwarding of `stdin` as literal data without shell expansion (`$(...)`, backticks, `$HOME`), empty `stdout` on child failure despite partial output, and failure diagnostics when `claude` is missing. |
+| **Verified (offline)** | [tests/test_architecture.py](../../tests/test_architecture.py) | Verifies module import isolation and that `src/base_harness/config.py` remains the only module reading `os.environ`. |
 | **Verified (CLI help review)** | Installed Claude Code `2.1.330` `--help` | Confirmed `--bare` precludes OAuth/subscription sign-in and that managed hooks may still apply outside `--bare`. |
 | **Untested (no live run)** | Live `claude` (`2.1.330`) & upstream LLM | **No live `claude` invocation or live model call was run.** Live OAuth/keychain/subscription sign-in resolution, actual billing path, quota/rate-limit handling, `--model` acceptance, and runtime interaction of `--safe-mode`, `--restricted`, `--setting-sources ""`, and managed hooks remain untested. |

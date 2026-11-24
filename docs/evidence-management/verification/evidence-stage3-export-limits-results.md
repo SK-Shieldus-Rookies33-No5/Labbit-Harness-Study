@@ -27,7 +27,7 @@ Linux, Python 3.12.14에서 독립 검토와 같은 구조로 만든 **이력 14
 
 압축이 잘 되는 합성 본문 35,019 B에서 ZIP 첨부는 3,940 B, manifest를 포함한 비압축 합계는 75,783 B였다. 75,783 B는 허용하고 75,782 B에서는 413과 기존 출력 mtime·내용 불변을 확인했다. 이때 두 입력과 최종 첨부는 모두 한도 안에 있다. 임시 소스 사본에서 `_check_limit(expanded, limit)` 한 줄만 제거하자 동일 시험이 예상한 413 없이 성공 응답을 받아 실패했다. 첫 임시 사본에는 저장소의 prompts 디렉터리가 없어 수집 오류가 발생했다. 해당 디렉터리를 연결해 재실행한 사본에서만 결함 검출을 확인했다.
 
-JSON의 항목 필수 키는 `vulnerability_id`, `evidence_state`, `verdict`, `snapshot_ids`, `finding`, `search`, `snapshots`, `rejected`다. 저장된 사유가 있으면 `unverified_reason`을 포함한다. 실행 ID, 리비전 번호, `run_loaded`는 내보내기 최상위에 있다. 인용을 확인한 항목과 보류 사유가 있는 항목에서 실제 키 집합을 각각 비교했다. [API 계약](../../server.md)
+JSON의 항목 필수 키는 `vulnerability_id`, `evidence_state`, `verdict`, `snapshot_ids`, `finding`, `search`, `snapshots`, `rejected`다. 저장된 사유가 있으면 `unverified_reason`을 포함한다. 실행 ID, 리비전 번호, `run_loaded`는 내보내기 최상위에 있다. 인용을 확인한 항목과 보류 사유가 있는 항목에서 실제 키 집합을 각각 비교했다. [API 계약](../../api/server.md)
 
 ### 검증 명령
 

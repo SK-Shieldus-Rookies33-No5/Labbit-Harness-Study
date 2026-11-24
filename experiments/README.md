@@ -22,9 +22,9 @@
 | `name` | O | `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`; run_id 접두사 |
 | `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환 |
 | `target` | O | `{"base_url": "http://host:port/", "allowed_hosts": ["host:port"]}` — 사용자가 직접 선언한 대상만. `allowed_hosts`에 대상 호스트가 있어야 함 |
-| `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `min_intent_steps`(0–200) `min_intent_tool_calls`(0–1000) `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 두 `min_intent_*` 값은 각각 `loop.max_steps`·`loop.max_tool_calls` 이하. 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/execution-limits.md](../docs/execution-limits.md) §1·§4·§5**가 정본이다 |
-| `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/execution-limits.md)) |
-| `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
+| `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `min_intent_steps`(0–200) `min_intent_tool_calls`(0–1000) `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 두 `min_intent_*` 값은 각각 `loop.max_steps`·`loop.max_tool_calls` 이하. 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/runtime/execution-limits.md](../docs/runtime/execution-limits.md) §1·§4·§5**가 정본이다 |
+| `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/runtime/execution-limits.md)) |
+| `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/runtime/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
 | `provider_file` | | provider JSON 경로(아래 경로 규칙) |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 
@@ -54,7 +54,7 @@
 | `timeouts.run_s`, `planner_round_s`, `finalize_reserve_s` | 실험 작성자 | 실행 전체 600초 중 일반 작업 510초, 최종 판정 90초. 계획 결정 1회는 최대 120초 | 엔진이 단계별 마감을 관리한다. 한도로 멈추면 엔진이 `Planner.finalize()`를 호출하고 플래너가 기존 결과로 도구 없이 판정한다. |
 | `timeouts.request_s`, `tool_s` | 실험 작성자. 모델 제공자 설정과 개별 도구 스펙도 적용 | 모델 HTTP 요청 1회에 최대 90초, 도구 호출 1회의 기본값 15초 | `OpenAICompatClient`가 제공자 타임아웃과 남은 시간을 함께 적용한다. `DefaultToolExecutor`는 도구별 타임아웃이 있으면 그 값을 사용하고 남은 시간으로 제한한다. |
 
-예를 들어 마지막 도구 호출로 점검을 마치면 종료 사유는 `max_total_tool_calls`다. 최종 판정에서 기존 기록으로 목표 달성을 확인하면 `objective_outcome=achieved`(종료 코드 0), 근거가 부족하면 `incomplete`(2)다. 라이브러리 기본값과 다른 종료 사유는 [실행 한도 문서](../docs/execution-limits.md)에 있다.
+예를 들어 마지막 도구 호출로 점검을 마치면 종료 사유는 `max_total_tool_calls`다. 최종 판정에서 기존 기록으로 목표 달성을 확인하면 `objective_outcome=achieved`(종료 코드 0), 근거가 부족하면 `incomplete`(2)다. 라이브러리 기본값과 다른 종료 사유는 [실행 한도 문서](../docs/runtime/execution-limits.md)에 있다.
 
 ## 경로·우선순위
 

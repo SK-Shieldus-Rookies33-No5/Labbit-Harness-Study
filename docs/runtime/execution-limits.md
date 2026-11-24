@@ -9,7 +9,7 @@
 
 ## 1. 한도의 출처와 우선순위
 
-실험 CLI에서는 **실험 작성자**가 JSON에 상한을 정한다. HTTP로 실행할 때는 **API 호출자**가 요청의 `constraints`를, 라이브러리를 직접 쓸 때는 **호출 코드 작성자**가 `RunConstraints`를 지정한다. 이 객체는 한 번의 엔진 실행에 적용된다. **플래너**는 주어진 범위 안에서 각 `IntentTask`의 예산을 제안하고, **엔진**은 전체 잔여량에 맞춰 워커에 배정한다. **워커**는 배정된 intent 하나를 `AgentLoop`로 실행한다. 시간 제한을 포함한 필드별 설정 주체·적용 객체·집행 주체는 [로컬 기준 설정 표](../experiments/README.md#로컬-기준-설정)에 정리했다.
+실험 CLI에서는 **실험 작성자**가 JSON에 상한을 정한다. HTTP로 실행할 때는 **API 호출자**가 요청의 `constraints`를, 라이브러리를 직접 쓸 때는 **호출 코드 작성자**가 `RunConstraints`를 지정한다. 이 객체는 한 번의 엔진 실행에 적용된다. **플래너**는 주어진 범위 안에서 각 `IntentTask`의 예산을 제안하고, **엔진**은 전체 잔여량에 맞춰 워커에 배정한다. **워커**는 배정된 intent 하나를 `AgentLoop`로 실행한다. 시간 제한을 포함한 필드별 설정 주체·적용 객체·집행 주체는 [로컬 기준 설정 표](../../experiments/README.md#로컬-기준-설정)에 정리했다.
 
 | 한도 | 실험 JSON (`experiment-1`) | HTTP `POST /runs` `constraints` | 라이브러리 객체 | 환경 변수 (`.env`) |
 |---|---|---|---|---|
@@ -95,7 +95,7 @@
 | `tool_s` | 30 | `ToolLimits.timeout_s` | |
 | `run_wait_s` | `run_s` + 60 (`run_s`가 `null`이면 86400) | 매니저 대기 한도 | 초과하면 취소 |
 
-실험 JSON 관계 검사: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s + 1`. 위반하면 설정 오류(종료 코드 64)다. 키별 허용 범위는 [experiments/README.md](../experiments/README.md)의 표를 본다.
+실험 JSON 관계 검사: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s + 1`. 위반하면 설정 오류(종료 코드 64)다. 키별 허용 범위는 [experiments/README.md](../../experiments/README.md)의 표를 본다.
 
 ## 2. 범위와 단위
 
@@ -139,7 +139,7 @@
 
 ## 5. 무진전과 동시성
 
-- **무진전** (`max_no_progress_rounds`, 기본 2): 새 Finding, 트랜잭션, 자산, OK 관찰 또는 최종 텍스트가 있으면 워커가 `max_steps`/`max_tool_calls`로 끝나도 진전이다. 증거 없는 후보는 실패 이유와 함께 다음 planner 라운드에 전달되며 다른 후보로 전환하면 기존 후보의 무진전 streak를 이어받지 않는다. 같은 후보 구성에서 무진전이 이 값만큼 연속되면 종료 사유는 `no_progress`가 된다. 종료 평가는 그때까지 쌓인 결과로 목표 달성 여부를 판정한다(§6). 의미 정의와 2026-11-17 결함 기록은 [planner.md](planner.md)와 [iterative-engine-report.md](iterative-engine-report.md#plan-004--budget-stopped-evidence-is-misclassified-as-no-progress)를 본다.
+- **무진전** (`max_no_progress_rounds`, 기본 2): 새 Finding, 트랜잭션, 자산, OK 관찰 또는 최종 텍스트가 있으면 워커가 `max_steps`/`max_tool_calls`로 끝나도 진전이다. 증거 없는 후보는 실패 이유와 함께 다음 planner 라운드에 전달되며 다른 후보로 전환하면 기존 후보의 무진전 streak를 이어받지 않는다. 같은 후보 구성에서 무진전이 이 값만큼 연속되면 종료 사유는 `no_progress`가 된다. 종료 평가는 그때까지 쌓인 결과로 목표 달성 여부를 판정한다(§6). 의미 정의와 2026-11-17 결함 기록은 [planner.md](planner.md)와 [iterative-engine-report.md](../reviews/iterative-engine-report.md#plan-004--budget-stopped-evidence-is-misclassified-as-no-progress)를 본다.
 - **워커 동시성** (`max_concurrency`, 기본 2): 라운드마다 만드는 워커 풀 크기는 `min(max_concurrency, intent 수)`다.
 - **실행 동시성** (`RunManager(max_concurrent_runs=…)`, `Harness.create_manager()` 기본 4): 백그라운드 실행을 담는 풀 크기다. `RunConstraints`의 값이 아니다.
 - 한 워커 안의 도구 호출은 순차 실행한다.
@@ -181,15 +181,15 @@
 
 | 영역 | 한도 예 | 문서 |
 |---|---|---|
-| 트래픽 캡처 프록시 | `max_request_body_bytes`, `upstream_timeout_s`, `client_timeout_s`, `max_request_duration_s`, `max_total_requests` | [traffic.md](traffic.md) |
-| 로컬 HTTP 제어면·SSE | `max_concurrent_connections`, `max_concurrent_streams`, `request_timeout_s`, `max_stream_duration_s`, 이벤트 페이지 크기 | [server.md](server.md) |
+| 트래픽 캡처 프록시 | `max_request_body_bytes`, `upstream_timeout_s`, `client_timeout_s`, `max_request_duration_s`, `max_total_requests` | [traffic.md](../api/traffic.md) |
+| 로컬 HTTP 제어면·SSE | `max_concurrent_connections`, `max_concurrent_streams`, `request_timeout_s`, `max_stream_duration_s`, 이벤트 페이지 크기 | [server.md](../api/server.md) |
 | 도구 어댑터 | `ShellAdapter`·`MCPAdapter`의 `timeout_s`, 출력 크기 | [adapters.md](adapters.md) |
-| 상태 변경 승인 | 승인 기록의 `max_calls`, `expires_at` | [README](../README.md#상태-변경-요청의-승인) |
+| 상태 변경 승인 | 승인 기록의 `max_calls`, `expires_at` | [README](../../README.md#상태-변경-요청의-승인) |
 | 단독 Claude Code 후처리기 (`base_harness.postprocess`) | `--timeout` (기본 `120`초, 최대 `600`초), `MAX_INPUT_BYTES` (`131,072`), `MAX_OUTPUT_BYTES` (`65,536`), 종료 코드 `0`/`1`/`2`/`124`/`130` | [postprocess.md](postprocess.md) |
 
 ## 9. 기준 설정 확인
 
-로컬 헤더 점검 예시의 설정값은 [local-baseline.json](../experiments/local-baseline.json)에 있다. 예산 배분과 결과 해석은 [실험 안내](../experiments/README.md#로컬-기준-설정)를 참고한다.
+로컬 헤더 점검 예시의 설정값은 [local-baseline.json](../../experiments/local-baseline.json)에 있다. 예산 배분과 결과 해석은 [실험 안내](../../experiments/README.md#로컬-기준-설정)를 참고한다.
 
 저장소 루트에서 다음 명령을 실행하면 모델 호출 없이 기본값까지 반영한 유효 설정을 확인할 수 있다.
 

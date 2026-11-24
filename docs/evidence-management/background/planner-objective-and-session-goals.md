@@ -46,7 +46,7 @@ Codex와 OpenCode의 goal에서 비교한 것은 **누가 완료를 선언하는
 
 첫 개선의 수용 기준은 간단하다. **검토자가 원본 로그를 열거나 실행을 반복하지 않고도, 특정 리비전의 결론 하나에서 출발해 마스킹된 인용문을 확인하거나 확인 불가 사유를 말할 수 있어야 한다.** 먼저 기존 보고서 한 건으로 이 동선을 검증하고, 연결이 끊기는 지점에만 표시 필드나 조회 기능을 추가한다.
 
-참고: [트래픽 조회 및 리비전 API](../../server.md) · [증거 바인딩과 검색 결과](../../reporter.md) · [증거 ZIP 생성](../../../src/base_harness/report/exporter.py#L618).
+참고: [트래픽 조회 및 리비전 API](../../api/server.md) · [증거 바인딩과 검색 결과](../../api/reporter.md) · [증거 ZIP 생성](../../../src/base_harness/report/exporter.py#L618).
 
 ### 독립 검토 결과와 개선 순서
 
@@ -66,6 +66,6 @@ Claude는 **과거 리비전 접근성**을 가장 큰 공백으로 봤다. Hydr
 
 ## 구현 근거
 
-- base-harness: [플래너 라운드 입력](../../../src/base_harness/planner/iterative.py#L180-L281), [종료와 최종 평가 분기](../../../src/base_harness/engine/runtime.py#L645-L690), [목표 달성 판정 규칙](../../../src/base_harness/types.py#L926-L969), [실행 한도](../../execution-limits.md).
+- base-harness: [플래너 라운드 입력](../../../src/base_harness/planner/iterative.py#L180-L281), [종료와 최종 평가 분기](../../../src/base_harness/engine/runtime.py#L645-L690), [목표 달성 판정 규칙](../../../src/base_harness/types.py#L926-L969), [실행 한도](../../runtime/execution-limits.md).
 - Codex: [유휴 시 자동 계속](https://github.com/openai/codex/blob/553c764e8b99fa519e9c6eb9b657875ef0f5e1c1/codex-rs/ext/goal/src/runtime.rs#L434-L531), [모델의 목표 상태 변경](https://github.com/openai/codex/blob/553c764e8b99fa519e9c6eb9b657875ef0f5e1c1/codex-rs/ext/goal/src/tool.rs#L265-L336), [목표 상태와 예산 계상](https://github.com/openai/codex/blob/553c764e8b99fa519e9c6eb9b657875ef0f5e1c1/codex-rs/state/src/runtime/goals.rs).
 - OpenCode: [goal 플러그인](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/core/src/plugin/goal.ts). `judge`, `idle`, `settle` 및 `/goal resume` 분기에서 판정·대기·재개 정책을 확인할 수 있다.

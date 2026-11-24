@@ -6,7 +6,7 @@
 
 > **최신 상태:** 아래 판정은 11:27 KST 기록이다. 2A·2B·3 이후 현재 트리 기준 재평가는 [부록 R2 (2026-11-23 15:07 KST)](#부록-r2-2a2b3-이후-현재-트리-재평가-2026-11-23-1507-kst)를 따른다. 결론은 **차단 유지**다.
 
-**판정: 차단(blocking).** 1단계 변경은 결과 API의 `final_synthesis`, 거절된 인용, 리비전·이력 파일, HTTP 내보내기의 누출 지점을 대부분 막았다. 새 테스트 두 건도 주요 누출 경로를 실제로 검출한다(4절의 결함 주입 9건 중 7건 검출). 그러나 1단계 변경만 적용한 트리에서 **기존 테스트 10건이 새로 실패한다.** 원인은 공개 출력이 아닌 워커 진단 로그와 스캔 보고서까지 경로를 지운 것이다. 그 결과 XSS 증거 연결이 끊기고 스캔 보고서의 `log_path` 계약이 바뀐다. 이 회귀는 [테스트 전략](../../test-strategy.md)이 우선순위로 둔 "증거 손실"에 해당한다. 아울러 보고된 "142 passed"는 실행 명령과 대상이 기록되지 않아 재현할 수 없다.
+**판정: 차단(blocking).** 1단계 변경은 결과 API의 `final_synthesis`, 거절된 인용, 리비전·이력 파일, HTTP 내보내기의 누출 지점을 대부분 막았다. 새 테스트 두 건도 주요 누출 경로를 실제로 검출한다(4절의 결함 주입 9건 중 7건 검출). 그러나 1단계 변경만 적용한 트리에서 **기존 테스트 10건이 새로 실패한다.** 원인은 공개 출력이 아닌 워커 진단 로그와 스캔 보고서까지 경로를 지운 것이다. 그 결과 XSS 증거 연결이 끊기고 스캔 보고서의 `log_path` 계약이 바뀐다. 이 회귀는 [테스트 전략](../../engineering/test-strategy.md)이 우선순위로 둔 "증거 손실"에 해당한다. 아울러 보고된 "142 passed"는 실행 명령과 대상이 기록되지 않아 재현할 수 없다.
 
 ## 1. 리뷰 범위
 
@@ -52,7 +52,7 @@
 | `tests/test_app.py:64` `test_scan_flow_links_finding_log_and_http_record` (단언 `:101`) | `report["run"]["log_path"]`가 절대 경로에서 파일명으로 바뀜 | `report/json_reporter.py:37-38`의 `sanitize_output` + `public_log_path`. 스캔 JSON 보고서 v1의 `run.log_path` 키 의미 변경 |
 | `tests/test_xss_browser_probe_report.py` 2건(`:155`), `tests/test_xss_verify_dom.py` 5건, `tests/test_xss_verify_reflected.py` 2건 | 브라우저 관찰과 HTTP 출처의 연결 실패. 판정이 PASS/FAIL 대신 REVIEW로 떨어짐 | `audit/jsonl.py:51`(쓰기 시 정제)와 `audit/reader.py:18`(읽기 시 정제). 두 파일을 HEAD로 되돌리면 9건 모두 통과한다. `reader.py`만 되돌리면 `test_xss_verify_reflected` 2건은 여전히 실패하므로 두 지점이 모두 관여한다 |
 
-`sanitize_output`은 `log_path`·`transactions_path`·`events_path`·`out_dir` 키를 지우고 서술 문자열의 호스트 경로를 `[path]`로 바꾼다. 워커 JSONL과 스캔 보고서는 후처리가 증거를 다시 연결하는 내부 진단 자료다. [server.md](../../server.md)도 `.events.jsonl`은 API로 제공하지 않는 원시 로그로 규정한다. 로드맵 1단계가 다루는 범위는 **공개 출력**이다. 내부 로그의 경로를 지우는 일은 로드맵 1단계의 "이벤트" 범위를 넘어선다.
+`sanitize_output`은 `log_path`·`transactions_path`·`events_path`·`out_dir` 키를 지우고 서술 문자열의 호스트 경로를 `[path]`로 바꾼다. 워커 JSONL과 스캔 보고서는 후처리가 증거를 다시 연결하는 내부 진단 자료다. [server.md](../../api/server.md)도 `.events.jsonl`은 API로 제공하지 않는 원시 로그로 규정한다. 로드맵 1단계가 다루는 범위는 **공개 출력**이다. 내부 로그의 경로를 지우는 일은 로드맵 1단계의 "이벤트" 범위를 넘어선다.
 
 **수정 지시**
 1. `audit/jsonl.py`와 `audit/reader.py`에서 `sanitize_output`을 빼거나, 자격증명만 가리고 경로는 남기는 별도 함수로 바꾼다. 경로 키를 지우지 않고 `redact_paths=False`로 처리하는 식이다. 워커 로그의 경로 정제가 필요하다면, XSS 연결기가 어떤 필드를 읽는지 먼저 정하고 별도 단계로 진행한다.
@@ -71,7 +71,7 @@
 - 결함 주입 결과(4절 표의 형식)
 - 미검증 조건
 
-이 기록은 [로드맵](../../evidence-improvement-roadmap.md)이나 이 문서 옆에 둔다.
+이 기록은 [로드맵](../evidence-improvement-roadmap.md)이나 이 문서 옆에 둔다.
 
 **재검증 기준:** 기록된 명령을 다른 사람이 실행했을 때 같은 수치가 나와야 한다.
 
@@ -91,7 +91,7 @@
 | 거부 경로(테스트 전략 3조) | 새 심볼릭 링크 거부 4곳에 테스트가 없다. 해당 위치는 `reporter.py`의 `_deserialize_report_history`·`_persist` 계열, `revalidation.py`의 `load_revalidation_history`, `api.py`의 내보내기 경로 상위 디렉터리 검사다. 초기 보고서 JSON이 손상됐을 때 이제 `EvidenceBindingError`가 나는 동작 변경(`reporter.py:1902`)에도 테스트가 없다 | 각 거부에 대해 반환 오류와 부작용 없음(새 리비전·history 미생성)을 함께 단언한다. 같은 구조의 정상 경로를 허용 대조군으로 둔다 |
 | 공통 정제 단위 계층 | `sanitize_output`의 규칙에 단위 테스트가 없다. 해당 규칙은 거절 판별(`redaction.py:519`), 증거 키 경로 보존, JSON 문자열 재직렬화, 민감 키의 비스칼라 값 마스킹이다. 모두 HTTP 통합 테스트로만 간접 검증된다 | `tests/` 아래에 정제 단위 테스트를 둔다. 기존 `test_traffic.py`의 마스킹 테스트 옆이 적절하다. 다음을 표 형식으로 고정한다: 규칙별 입력→기대 출력, **멱등성**(`sanitize_output(sanitize_output(x)) == sanitize_output(x)`), 채택 인용과 필드 값의 바이트 일치 |
 | 마스킹 범위 확대 | `is_sensitive_name`이 참이면 이제 dict·list 값도 통째로 `[masked]`가 된다. 이전에는 스칼라 값만 가렸다. 적용 범위도 디스크 이벤트 JSONL과 리비전 JSON까지 넓어졌다. 그래서 감사에 필요한 비밀이 아닌 식별자(`auth_context_id`)와 예산 수치(`token_budget`)가 디스크에서도 가려진다 | 비밀이 아닌 식별자 허용 목록을 정하거나, 이 손실을 의도된 것으로 명시한다. 어느 쪽이든 테스트로 고정한다 |
-| 확장 내보내기 호환 | `api.py:618` `_public_zip`은 `base-harness-export-1` 스키마와 정해진 멤버 이름만 허용한다(`:637`). JSON 내보내기도 스키마 두 종만 허용한다(`:1612`). 이 때문에 [server.md](../../server.md)가 허용하는 사용자 정의 `RunExporter`의 산출물이 이제 `500 invalid_export`가 된다 | 실패 폐쇄를 유지할지, 범용 정제로 응답할지 coordinator가 결정한다. 결정 내용을 server.md에 명시하고 사용자 정의 exporter 사례 테스트를 추가한다 |
+| 확장 내보내기 호환 | `api.py:618` `_public_zip`은 `base-harness-export-1` 스키마와 정해진 멤버 이름만 허용한다(`:637`). JSON 내보내기도 스키마 두 종만 허용한다(`:1612`). 이 때문에 [server.md](../../api/server.md)가 허용하는 사용자 정의 `RunExporter`의 산출물이 이제 `500 invalid_export`가 된다 | 실패 폐쇄를 유지할지, 범용 정제로 응답할지 coordinator가 결정한다. 결정 내용을 server.md에 명시하고 사용자 정의 exporter 사례 테스트를 추가한다 |
 | 기본 ZIP 바이트 | HTTP로 제공되는 ZIP은 디스크 ZIP을 다시 조립한 것이다. 민감값이 없는 고정 fixture에서 디스크 바이트와 같은지 검증되지 않았다. 로드맵 AC3-5의 전제다 | 정제가 멱등이면 디스크 ZIP과 응답 ZIP의 멤버 바이트가 같아야 한다. 이를 단언하는 테스트를 추가한다 |
 | 격리 | 새 테스트는 기존 `stack` fixture, `_tx`, `HOST`, `ScriptedEngine`을 재사용한다(적합). 다만 `ScriptedEngine.run`을 몽키패치하면서 비공개 속성 `engine._run_dir`에 의존한다(`:557` 부근). `manager.export_run` 몽키패치는 테스트 함수 범위로 한정되어 있다 | fixture 확장(예: 추가 거래와 결론을 주입하는 `stack` 변형)으로 바꿔 비공개 속성 의존을 없앤다 |
 | 사례 구조(테스트 전략 1조) | `:548` 테스트 하나(약 107줄)가 출력면 7곳, 구형 파일 2종, 다음 개정까지 검사한다. 계약과 놓칠 결함이 문서화되어 있지 않고, 실패해도 어느 출력면이 원인인지 바로 알기 어렵다 | 출력면별 또는 계약별로 나누거나 parametrize한다. 각 사례의 docstring에 보호 계약과 놓칠 결함을 한 줄로 적는다 |
@@ -153,7 +153,7 @@
 
 ## 부록 R1. 후속 수정 재검토 (2026-11-23 11:40 KST)
 
-**대상:** [후속 수정 결과](evidence-stage1-review-fix-results.md)와 [후속 패치](../../patches/evidence-stage1-review-fix.patch). 패치가 바꾼 파일은 `docs/server.md`, `redaction.py`, `report/exporter.py`, `report/json_reporter.py`, `report/reporter.py`, `server/api.py`, `types.py`, `tests/test_reporter_workflow.py`, 신규 `tests/test_evidence_output_boundaries.py`다. 대조 기준은 현재 작업 트리, 그리고 [테스트 전략](../../test-strategy.md) 1–5조와 「결과 해석」 절이다. 2A 파일과 구현·테스트 파일은 고치지 않았다.
+**대상:** [후속 수정 결과](evidence-stage1-review-fix-results.md)와 [후속 패치](../patches/evidence-stage1-review-fix.patch). 패치가 바꾼 파일은 `docs/api/server.md`, `redaction.py`, `report/exporter.py`, `report/json_reporter.py`, `report/reporter.py`, `server/api.py`, `types.py`, `tests/test_reporter_workflow.py`, 신규 `tests/test_evidence_output_boundaries.py`다. 대조 기준은 현재 작업 트리, 그리고 [테스트 전략](../../engineering/test-strategy.md) 1–5조와 「결과 해석」 절이다. 2A 파일과 구현·테스트 파일은 고치지 않았다.
 
 **판정: 차단 유지.** 이번 재검토에서 확인한 항목은 모두 해소됐다. 이전 리뷰에서 미검출이던 5건이 이제 검출되고, 로컬 보고서 경로 계약이 복구됐으며, 사용자 정의 다운로드 거부와 공개 마스킹도 확인했다. 그러나 **XSS 증거 연결 9건의 원인 지점이 그대로 남아 있고, 전체 스위트는 실행되지 않았다.** 이 상태로는 1단계를 완료로 판정할 수 없다.
 
@@ -163,7 +163,7 @@
 
 | 항목 | 명령·방법 | 결과 |
 | --- | --- | --- |
-| 패치 무결성 | `sha256sum docs/patches/evidence-stage1-review-fix.patch`, `git apply --reverse --check` | SHA-256 `6040dcaa…d084`가 결과 문서와 일치, 역적용 검사 통과 |
+| 패치 무결성 | `sha256sum docs/evidence-management/patches/evidence-stage1-review-fix.patch`, `git apply --reverse --check` | SHA-256 `6040dcaa…d084`가 결과 문서와 일치, 역적용 검사 통과 |
 | 대상 묶음 | 결과 문서의 180건 명령을 현재 작업 트리에서 그대로 실행(`-p no:cacheprovider -o addopts=''`) | **180 passed**. 결과 문서와 일치 |
 | 전체 수집 | `pytest --collect-only tests` | **1546건 수집.** 수집만 했을 뿐 **실행·통과가 아니다** |
 | 결함 주입 | 스크래치 사본에 한 줄씩 결함을 넣고 같은 180건 묶음을 실행. 저장소 파일은 변경하지 않음 | R1.2 표 |
@@ -247,7 +247,7 @@ C1–C4는 하나씩 제거하면 검출되지 않는다. `test_custom_export_fa
 
 **판정: 차단 유지.** 공개·디스크 출력 보호와 로컬 보고서 계약은 현재 트리에서 다시 통과했다(현행 재현). 그러나 차단 원인인 워커 JSONL 쓰기 시 정제(`audit/jsonl.py`)와 XSS 연결 9건의 관련 파일이 검토 당시와 같고, 이들의 통과를 보여 주는 기록이 없다. 같은 후보에서 디스크 보호와 공통 시험 호환성을 함께 승인한 근거([기준선 영수증](../release-decisions/evidence-baseline-receipt.md))도 여전히 미확인이다. 2A(§12)·2B·3의 기능 승인은 이 판정과 별개이며, 1단계 차단을 해제하지 않는다.
 
-이번 작업에서 읽은 문서: 이 리뷰, [후속 수정 결과](evidence-stage1-review-fix-results.md), [종합 결정](../release-decisions/evidence-blocker-decision.md), [기준선 영수증](../release-decisions/evidence-baseline-receipt.md), [교차 검토](../release-decisions/evidence-blocker-cross-review-opencode2.md), [test-strategy.md](../../test-strategy.md). 실험 설정 본문, 자격증명, 원시 로그, 실자료는 열지 않았다. 구현은 바꾸지 않았다.
+이번 작업에서 읽은 문서: 이 리뷰, [후속 수정 결과](evidence-stage1-review-fix-results.md), [종합 결정](../release-decisions/evidence-blocker-decision.md), [기준선 영수증](../release-decisions/evidence-baseline-receipt.md), [교차 검토](../release-decisions/evidence-blocker-cross-review-opencode2.md), [test-strategy.md](../../engineering/test-strategy.md). 실험 설정 본문, 자격증명, 원시 로그, 실자료는 열지 않았다. 구현은 바꾸지 않았다.
 
 ### R2.1 관련 파일 지문: 검토 당시와 현재
 

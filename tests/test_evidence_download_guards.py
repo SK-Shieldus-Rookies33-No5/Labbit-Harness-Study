@@ -5,7 +5,7 @@ an otherwise valid artifact, and every case first shows that the untouched artif
 A guard that is removed on its own is therefore detected by its own case, and an implementation
 that rejects everything is detected by the allow control.
 
-Contracts (docs/server.md, download boundary):
+Contracts (docs/api/server.md, download boundary):
   C1  Markdown is served only from the run's registered report path.
   C2  Markdown must carry the registered report header with the matching run ID.
   C3  CSV must use exactly the built-in column list, in order.

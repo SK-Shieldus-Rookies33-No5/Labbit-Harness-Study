@@ -5,24 +5,24 @@
 
 **목표:** 검토자가 특정 보고서 리비전에서 결론 하나를 골랐을 때, 실행을 반복하지 않고도 당시 마스킹된 근거를 확인하거나 확인할 수 없는 이유를 설명할 수 있게 한다. 이를 위해 출력 보호를 먼저 완료하고, 검색 결과의 의미와 리비전 조회를 정비한 뒤, 같은 정보를 내보내기에 연결한다.
 
-기준은 [기존 검토](evidence-management/background/planner-objective-and-session-goals.md)와 base-harness `0969ad7`이다. 네 독립 초안과 열두 건의 상호 평가를 종합했고, 다음과 같이 계획 확정과 구현 승인을 구분한다.
+기준은 [기존 검토](background/planner-objective-and-session-goals.md)와 base-harness `0969ad7`이다. 네 독립 초안과 열두 건의 상호 평가를 종합했고, 다음과 같이 계획 확정과 구현 승인을 구분한다.
 
 | 단계 | 확정된 인도물·인수 기준 | 현재 상태와 다음 행동 |
 |---|---|---|
-| 2A | 검색의 시점·범위·저장 상태를 반환한다. AC2A-1~7. | 기능 승인. [독립 검토 및 R3 부록](evidence-management/verification/evidence-implementation-review-stage2a.md)에서 기존 118건과 청크 복사 시험 4건을 함께 실행해 122건 통과. R2(남은 저널)는 원본을 변경하지 않고 대기 사유를 구분하고, R1(쓰기 포화)은 쓰기 종료 후 조회를 기본으로 한다. 자동 복구나 실시간 읽기 성공은 보장하지 않는다. |
-| 2B | 당시 저장된 리비전만 읽는 공통 모듈 → 리비전 본문 API → 항목·인용 위치 조회 순으로 구현한다. AC2B-1~6. | 직접 조회 구현 요청에 따라 작업 트리에서 AC2B-1~6을 검증했다. 1차 독립 검토 후 등록 목록·설정 루트·인용 위치를 보완했다. [초기 기록](evidence-stage2b-revision-read-results.md) · [후속 검증](evidence-management/verification/evidence-stage2b-followup-results.md) |
-| 3 | 2B의 읽기 모듈로 리비전 지정 JSON 생성 → 확장 ZIP과 `trace.json` 생성 → ZIP 단독 대조 순으로 구현한다. AC3-1~6. | 저장 리비전 내보내기 구현 및 AC3-1~6 시험 완료. 독립 검토 후 입력 상한·게시 복구·압축 전 한도·항목 계약을 보완했다. [후속 시험](evidence-management/verification/evidence-stage3-export-limits-results.md) [실행 기록](evidence-management/verification/evidence-stage3-revision-export-results.md) |
+| 2A | 검색의 시점·범위·저장 상태를 반환한다. AC2A-1~7. | 기능 승인. [독립 검토 및 R3 부록](verification/evidence-implementation-review-stage2a.md)에서 기존 118건과 청크 복사 시험 4건을 함께 실행해 122건 통과. R2(남은 저널)는 원본을 변경하지 않고 대기 사유를 구분하고, R1(쓰기 포화)은 쓰기 종료 후 조회를 기본으로 한다. 자동 복구나 실시간 읽기 성공은 보장하지 않는다. |
+| 2B | 당시 저장된 리비전만 읽는 공통 모듈 → 리비전 본문 API → 항목·인용 위치 조회 순으로 구현한다. AC2B-1~6. | 직접 조회 구현 요청에 따라 작업 트리에서 AC2B-1~6을 검증했다. 1차 독립 검토 후 등록 목록·설정 루트·인용 위치를 보완했다. [초기 기록](verification/evidence-stage2b-revision-read-results.md) · [후속 검증](verification/evidence-stage2b-followup-results.md) |
+| 3 | 2B의 읽기 모듈로 리비전 지정 JSON 생성 → 확장 ZIP과 `trace.json` 생성 → ZIP 단독 대조 순으로 구현한다. AC3-1~6. | 저장 리비전 내보내기 구현 및 AC3-1~6 시험 완료. 독립 검토 후 입력 상한·게시 복구·압축 전 한도·항목 계약을 보완했다. [후속 시험](verification/evidence-stage3-export-limits-results.md) [실행 기록](verification/evidence-stage3-revision-export-results.md) |
 
-**착수·병합 조건:** [기준선 조사 기록](evidence-management/release-decisions/evidence-baseline-receipt.md)에서는 공개 출력·디스크 보호·기존 호환성이 같은 후보에서 승인된 기록을 찾지 못했다. [종합 결정](evidence-management/release-decisions/evidence-blocker-decision.md)에 따라 혼합 트리는 병합하지 않는다. 사용자가 2B 조회 경로의 로컬 구현을 후속 요청했다. 병합 심사에는 같은 후보의 버전·승인자·전체 시험 결과가 필요하다. 2A 선택 시험의 통과는 그 승인을 대신하지 않는다.
+**착수·병합 조건:** [기준선 조사 기록](release-decisions/evidence-baseline-receipt.md)에서는 공개 출력·디스크 보호·기존 호환성이 같은 후보에서 승인된 기록을 찾지 못했다. [종합 결정](release-decisions/evidence-blocker-decision.md)에 따라 혼합 트리는 병합하지 않는다. 사용자가 2B 조회 경로의 로컬 구현을 후속 요청했다. 병합 심사에는 같은 후보의 버전·승인자·전체 시험 결과가 필요하다. 2A 선택 시험의 통과는 그 승인을 대신하지 않는다.
 
 ## 어떤 제안을 채택했나
 
 | 작성자 | 독립 계획 / 다른 세 안에 대한 평가 | 종합안에 반영한 내용 |
 | --- | --- | --- |
-| Claude | [초안](evidence-management/proposals/evidence-plan-claude.md) / [평가](evidence-management/proposals/evidence-review-by-claude.md) | 리비전의 항목 하나에서 근거까지 조회하는 동선, 기존 API 호환, 구형 파일을 반환할 때도 정제하는 정책 |
-| OpenCode 2 Astra | [초안](evidence-management/proposals/evidence-plan-opencode2.md) / [평가](evidence-management/proposals/evidence-review-by-opencode2.md) | 조회와 내보내기가 공유하는 리비전 읽기 모델, 문자열 인용 위치, 마스킹 표지만 일치할 때의 오판 방지 |
-| Codex Astra | [초안](evidence-management/proposals/evidence-plan-codex.md) / [평가](evidence-management/proposals/evidence-review-by-codex.md) | 조회 시작 시점의 범위 고정, 거절 인용문 생략, 호스트 경로와 검토 대상 HTTP 경로 구분, 구형 자료의 제한적 조회 |
-| Antigravity Hydrogen | [초안](evidence-management/proposals/evidence-plan-antigravity.md) / [평가](evidence-management/proposals/evidence-review-by-antigravity.md) | 비생성 읽기 전용 저장소, 검색 상한 두 종류의 경계 시험, SQL 조건으로 계산 가능한 정확한 일치 건수, 내보내기 경로별 점검 |
+| Claude | [초안](proposals/evidence-plan-claude.md) / [평가](proposals/evidence-review-by-claude.md) | 리비전의 항목 하나에서 근거까지 조회하는 동선, 기존 API 호환, 구형 파일을 반환할 때도 정제하는 정책 |
+| OpenCode 2 Astra | [초안](proposals/evidence-plan-opencode2.md) / [평가](proposals/evidence-review-by-opencode2.md) | 조회와 내보내기가 공유하는 리비전 읽기 모델, 문자열 인용 위치, 마스킹 표지만 일치할 때의 오판 방지 |
+| Codex Astra | [초안](proposals/evidence-plan-codex.md) / [평가](proposals/evidence-review-by-codex.md) | 조회 시작 시점의 범위 고정, 거절 인용문 생략, 호스트 경로와 검토 대상 HTTP 경로 구분, 구형 자료의 제한적 조회 |
+| Antigravity Hydrogen | [초안](proposals/evidence-plan-antigravity.md) / [평가](proposals/evidence-review-by-antigravity.md) | 비생성 읽기 전용 저장소, 검색 상한 두 종류의 경계 시험, SQL 조건으로 계산 가능한 정확한 일치 건수, 내보내기 경로별 점검 |
 
 ## 이견에 대한 결정
 
@@ -44,13 +44,13 @@
 
 **이번 범위 밖:** 새 수집기, 전체 운영 자료 마이그레이션, 모든 텍스트 검색의 정확한 전체 건수, 다중 프로세스 쓰기 복구, UI 개편. 이미 보관된 민감 자료의 조사·보존 정책은 신규 출력의 정제와 별도로 결정해야 한다. 이번 계획 수립만으로 과거 파일이 정제되거나 위 시험이 통과한 것은 아니다.
 
-**사전 알파 범위 결정 (2026-11-24 사용자 결정):** 이전 형식 자료를 읽거나 현재 형식으로 마이그레이션하는 작업은 새로 계획하지 않는다. 이미 구현·검증 기록이 있는 동작(예: 2B의 `legacy_unknown` 표시)은 당시 기록대로 두며, 이 결정으로 확장하지 않는다. 인증 컨텍스트 참조에 대한 적용은 [회귀 기록](evidence-management/verification/auth-context-evidence-link-regression.md)에 있다.
+**사전 알파 범위 결정 (2026-11-24 사용자 결정):** 이전 형식 자료를 읽거나 현재 형식으로 마이그레이션하는 작업은 새로 계획하지 않는다. 이미 구현·검증 기록이 있는 동작(예: 2B의 `legacy_unknown` 표시)은 당시 기록대로 두며, 이 결정으로 확장하지 않는다. 인증 컨텍스트 참조에 대한 적용은 [회귀 기록](verification/auth-context-evidence-link-regression.md)에 있다.
 
 ---
 
 ## 부록 A. API 명세 (구현 전 확정안)
 
-이 부록은 위 로드맵의 1 → 2A → 2B → 3 단계를 HTTP 계약으로 옮긴 것이다. 기준은 `0969ad7`의 [server.md](server.md)와 [`server/api.py`](../src/base_harness/server/api.py)의 실제 라우트다. 범위는 **이미 저장된 보고서·스냅샷·트래픽의 사후 감사**이며 새 수집이나 실행 재개는 없다. 아래 필드·코드 이름은 구현 시 그대로 쓰는 것을 원칙으로 하고, 바꿔야 하면 이 부록을 먼저 고친다.
+이 부록은 위 로드맵의 1 → 2A → 2B → 3 단계를 HTTP 계약으로 옮긴 것이다. 기준은 `0969ad7`의 [server.md](../api/server.md)와 [`server/api.py`](../../src/base_harness/server/api.py)의 실제 라우트다. 범위는 **이미 저장된 보고서·스냅샷·트래픽의 사후 감사**이며 새 수집이나 실행 재개는 없다. 아래 필드·코드 이름은 구현 시 그대로 쓰는 것을 원칙으로 하고, 바꿔야 하면 이 부록을 먼저 고친다.
 
 ### A.0 공통 규약
 
@@ -423,9 +423,9 @@ GET /runs/run-demo/traffic?text_query=root:x&limit=2
 
 ## 부록 D. 다이어그램 소스와 렌더 검증
 
-- 소스: `docs/diagrams/evidence-audit-usecases.puml` (`!pragma layout smetana`, Graphviz 불필요).
+- 소스: `docs/evidence-management/diagrams/evidence-audit-usecases.puml` (`!pragma layout smetana`, Graphviz 불필요).
 - 렌더 도구: PlantUML 1.2024.7 (Maven Central `net.sourceforge.plantuml:plantuml:1.2024.7`, 배포 SHA-1 대조 통과), OpenJDK 17. 네트워크 없이 로컬에서 렌더했다.
-- 명령: `java -jar plantuml-1.2024.7.jar -tsvg -charset UTF-8 docs/diagrams/evidence-audit-usecases.puml`
+- 명령: `java -jar plantuml-1.2024.7.jar -tsvg -charset UTF-8 docs/evidence-management/diagrams/evidence-audit-usecases.puml`
 - 동등성 검증: SVG를 소스에서 다시 생성해 기존 파일과 바이트를 비교하고, 소스의 행위자·유즈케이스 라벨과 관계 스테레오타입이 SVG 텍스트에 모두 있는지 확인했다. 결과는 아래 표에 기록한다.
 
 | 검사 | 결과 (2026-11-23 KST) |

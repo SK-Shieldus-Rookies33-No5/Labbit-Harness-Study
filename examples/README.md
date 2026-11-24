@@ -72,7 +72,7 @@ uv run python examples/02_proxy_evidence/proxy_evidence.py --target http://127.0
 수명 주기: `with` 블록이 프록시 → 저장소 순으로 닫으며 활성 핸들러 스레드를 기다립니다.
 **이 예제는 평문 HTTP를 다룹니다.** `https://` 대상은 인자 검증에서 거부됩니다.
 범위 밖 `example.invalid:443`으로 보낸 `CONNECT`는 허용 호스트 검사에서 403으로 거절됩니다.
-프록시 자체의 HTTPS 검사와 임시 CA 신뢰 설정은 [트래픽 문서](../docs/traffic.md)를 참고하세요.
+프록시 자체의 HTTPS 검사와 임시 CA 신뢰 설정은 [트래픽 문서](../docs/api/traffic.md)를 참고하세요.
 프록시는 루프백에만 바인드하고 요청 수·크기·시간에 상한이 있습니다.
 존재하지 않는 업스트림을 만들어 내지 않습니다. 대상이 응답하지 않으면 실패를 그대로 보고합니다.
 

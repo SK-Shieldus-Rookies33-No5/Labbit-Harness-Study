@@ -4,8 +4,8 @@
 수정 일시: 2026-11-23 14:22 KST (UTC+09:00)
 
 기준 상태: `base-harness` HEAD `0969ad7cd4965416cb0d8c7b6bcd46ff2ebda810`, 작업 트리 `git diff --binary` SHA-256 `6189fecf3b01acbc5ba34a92844e95f00b1db54acb369d1cea5f882c11fda078`  
-근거 문서: [1단계 독립 리뷰 및 부록 R1](../verification/evidence-implementation-review-stage1.md) · [1단계 후속 수정 결과](../verification/evidence-stage1-review-fix-results.md) · [2A 독립 리뷰 및 §12 재검토](../verification/evidence-implementation-review-stage2a.md) · [2A 수정 결과](../verification/evidence-stage2a-review-fix-results.md) · [증거 개선 로드맵](../../evidence-improvement-roadmap.md) · [테스트 전략](../../test-strategy.md) · [서버 및 다운로드 계약](../../server.md)  
-범위 및 제약: 본 문서는 **사후 감사 저장소·출력 경계·릴리스 게이트·호환성 계약**의 계획만 다룬다. [test-strategy.md](../../test-strategy.md)를 준수하며 **오프라인 일반 감사 자료(합성 JSONL·SQLite·보고서·내보내기 fixture)**만 사용한다. 취약점 자동 검증·증거 연결·판정 개선 방법 및 재현 시나리오, 코드/테스트 변경, 다른 차단 해소 초안 참조는 제외한다.
+근거 문서: [1단계 독립 리뷰 및 부록 R1](../verification/evidence-implementation-review-stage1.md) · [1단계 후속 수정 결과](../verification/evidence-stage1-review-fix-results.md) · [2A 독립 리뷰 및 §12 재검토](../verification/evidence-implementation-review-stage2a.md) · [2A 수정 결과](../verification/evidence-stage2a-review-fix-results.md) · [증거 개선 로드맵](../evidence-improvement-roadmap.md) · [테스트 전략](../../engineering/test-strategy.md) · [서버 및 다운로드 계약](../../api/server.md)
+범위 및 제약: 본 문서는 **사후 감사 저장소·출력 경계·릴리스 게이트·호환성 계약**의 계획만 다룬다. [test-strategy.md](../../engineering/test-strategy.md)를 준수하며 **오프라인 일반 감사 자료(합성 JSONL·SQLite·보고서·내보내기 fixture)**만 사용한다. 취약점 자동 검증·증거 연결·판정 개선 방법 및 재현 시나리오, 코드/테스트 변경, 다른 차단 해소 초안 참조는 제외한다.
 
 ---
 
@@ -55,17 +55,17 @@
 - **내용**: 혼합 트리를 **책임 경계별로 3개 패치/커밋으로 분리**한다.
   1. **단위 S0 (무관 변경 격리)**: `experiments/*`, `prompts/*` 등 증거 로드맵 외 변경 제거.
   2. **단위 S1 (공개 출력 보호 1단계-Public + 2A 검색 완전성 선행 병합)**:
-     - HEAD `0969ad7` 위에 1단계 **공개 출력 경계**(로드맵 A.0–A.2 본래 범위: `redaction.py`, `server/api.py`, `report/{exporter,reporter,revalidation,json_reporter,markdown_reporter}.py`, `types.py`, `app.py`·`engine/manager.py`의 엔진 이벤트/API 경계, `docs/server.md`, `tests/test_evidence_download_guards.py`, `tests/test_evidence_output_boundaries.py` 중 공개 출력 시험)와 **이미 승인된 2A 변경**(`traffic/store.py`, `errors.py`, `app.py`, `engine/manager.py`, `report/reporter.py`, `server/api.py`, `docs/{server,reporter,evidence-improvement-roadmap}.md`, `tests/test_reporter_workflow.py`)만 cleanly 적용한다.
+     - HEAD `0969ad7` 위에 1단계 **공개 출력 경계**(로드맵 A.0–A.2 본래 범위: `redaction.py`, `server/api.py`, `report/{exporter,reporter,revalidation,json_reporter,markdown_reporter}.py`, `types.py`, `app.py`·`engine/manager.py`의 엔진 이벤트/API 경계, `docs/api/server.md`, `tests/test_evidence_download_guards.py`, `tests/test_evidence_output_boundaries.py` 중 공개 출력 시험)와 **이미 승인된 2A 변경**(`traffic/store.py`, `errors.py`, `app.py`, `engine/manager.py`, `report/reporter.py`, `server/api.py`, `docs/{server,reporter,evidence-improvement-roadmap}.md`, `tests/test_reporter_workflow.py`)만 cleanly 적용한다.
      - **`src/base_harness/audit/jsonl.py`와 `src/base_harness/audit/reader.py`는 HEAD 상태로 유지**하고, 워커 디스크 로그 시험(`test_worker_log_credentials_are_removed_on_disk`)은 단위 S2로 이관한다.
   3. **단위 S2 (후속 — 내부 진단 JSONL 보호 정책, 대안 3으로 진행)**: 별도 계약 설계·승인·검증 후 독립 병합한다.
 - **위험**:
   - **회귀 위험(낮음)**: 1단계 리뷰 격리 실험에서 확인됐듯 `audit/jsonl.py`·`audit/reader.py` 및 `experiments/`를 제외하면 HEAD 기준 기존 회귀 실패가 0건이 된다.
-  - **잔여 보안 위험(중하 — 범위 내 명시 수용 필요)**: S2 병합 전까지 워커 원시 `.events.jsonl`은 기존 `0969ad7`과 동일하게 로컬 진단 로그 경계로 남는다([docs/server.md](../../server.md) 및 [docs/test-strategy.md](../../test-strategy.md#L66)가 이미 API·내보내기 바깥의 로컬 진단 파일로 규정한 경계). 반면 모든 공개 API(`/result`, `/events`, `/report`, `/exports/*`), 엔진 이벤트(`engine.events.jsonl`), 디스크 보고서·이력·재검증 이력·ZIP은 S1에서 완전히 보호된다.
+  - **잔여 보안 위험(중하 — 범위 내 명시 수용 필요)**: S2 병합 전까지 워커 원시 `.events.jsonl`은 기존 `0969ad7`과 동일하게 로컬 진단 로그 경계로 남는다([docs/api/server.md](../../api/server.md) 및 [docs/engineering/test-strategy.md](../../engineering/test-strategy.md#L66)가 이미 API·내보내기 바깥의 로컬 진단 파일로 규정한 경계). 반면 모든 공개 API(`/result`, `/events`, `/report`, `/exports/*`), 엔진 이벤트(`engine.events.jsonl`), 디스크 보고서·이력·재검증 이력·ZIP은 S1에서 완전히 보호된다.
   - **패치 분리 실수 위험(낮음)**: `app.py`, `engine/manager.py`, `server/api.py`, `report/reporter.py`에 1단계와 2A 변경이 함께 있으므로 분리 커밋 직후 `test_architecture.py`·공개 경계 결함 주입(M1–M10, M12–M14, C1–C4)·2A 118건으로 누락 여부를 반드시 재확인해야 한다.
 - **노력**: 낮음~중간 (0.5~1 작업 단위). 제외할 코드가 `audit/jsonl.py`(3줄) + `audit/reader.py`(4줄) + 테스트 1건으로 물리적 경계가 매우 좁다.
 - **승인 근거 (채택 조건)**:
-  - [증거 개선 로드맵 §A.0–A.2](../../evidence-improvement-roadmap.md#L45-L95)의 1단계 원래 범위가 **공개 출력 경계**이며, 2A(`118/0` 승인)와 공개 출력 보호(67건 + 180건 통과)를 즉시 안정 브랜치에 착지시켜 2B 착수 차단을 풀 수 있다.
-  - **필수 승인 게이트**: (a) S0 분리 완료, (b) S1 트리에서 전체 스위트 신규 실패 0건 확인(별도 CI/오너 실행), (c) S1 릴리스 노트와 [test-strategy.md](../../test-strategy.md) 미검증 범위에 "워커 원시 `.events.jsonl`은 S2로 분리됨"을 명시.
+  - [증거 개선 로드맵 §A.0–A.2](../evidence-improvement-roadmap.md#L45-L95)의 1단계 원래 범위가 **공개 출력 경계**이며, 2A(`118/0` 승인)와 공개 출력 보호(67건 + 180건 통과)를 즉시 안정 브랜치에 착지시켜 2B 착수 차단을 풀 수 있다.
+  - **필수 승인 게이트**: (a) S0 분리 완료, (b) S1 트리에서 전체 스위트 신규 실패 0건 확인(별도 CI/오너 실행), (c) S1 릴리스 노트와 [test-strategy.md](../../engineering/test-strategy.md) 미검증 범위에 "워커 원시 `.events.jsonl`은 S2로 분리됨"을 명시.
 
 #### 대안 3. 호환성 계약 재설계 (Compatibility Contract Redesign — 내부 저장소 vs 공개 투영 이원화)
 - **내용**: 내부 진단 저장소(`audit/jsonl.py`, `audit/reader.py`)에 공개 투영 함수 `sanitize_output`을 재사용하던 결합을 끊고, **`base_harness.redaction`(`SHARED`) 수준에서 2개 정제 계약을 명시적으로 분리**한다(취약점 검증·연결·판정 로직은 일절 변경하지 않음).
@@ -82,7 +82,7 @@
   - **보안 위험(낮음)**: 워커 디스크 `.events.jsonl`의 자격증명 보호(M11)와 기존 내부 소비자 호환성(9건 회귀 해소)을 동시에 달성한다.
 - **노력**: 중간 (1~2 작업 단위). `redaction.py` 내부용 정제 함수 분리 + `audit/jsonl.py`·`audit/reader.py` 2파일 수정 + 일반 감사 단위 테스트 추가 + 로드맵 A.0/`server.md` 갱신 + 전체 스위트 재검증.
 - **승인 근거 (채택 조건)**:
-  - **구조적 근본 해법**: [test-strategy.md](../../test-strategy.md#L66)가 구분한 "저수준 진단 감사 저장소"와 "공개 출력 경계"의 책임 분리를 코드 계약으로 영구 고정한다.
+  - **구조적 근본 해법**: [test-strategy.md](../../engineering/test-strategy.md#L66)가 구분한 "저수준 진단 감사 저장소"와 "공개 출력 경계"의 책임 분리를 코드 계약으로 영구 고정한다.
   - **필수 승인 게이트**: (a) `JsonlEventLog` + `read_events` 단위 테스트에서 9종 구조 보존(경로 키·문자열 경로·중첩 dict/list·무해 텍스트) + 자격증명 제거(M11) + 결함 주입(자격증명 마스킹 제거 시 실패) 통과, (b) `test_architecture.py` 통과, (c) 전체 스위트 HEAD 대비 신규 실패 0건 확인.
 
 ### 2.2 대안 비교 매트릭스 및 권고안
@@ -103,7 +103,7 @@
 
 ## 3. 2A 잔여 위험 R1–R3 보완 계획 (오프라인 일반 감사 자료 기반)
 
-[2A 재검토 §12.3–§12.5](../verification/evidence-implementation-review-stage2a.md#L182-L222)가 식별한 비차단 잔여 위험 3건은 모두 [`src/base_harness/traffic/store.py`](../../../src/base_harness/traffic/store.py)의 읽기 전용 스냅샷·저널 검사 계층에 국한된다. 모든 보완은 **"원본 DB·WAL·SHM·저널 파일의 바이트 무변경(sidecar-free / zero-mutation audit)"** 불변식을 유지하며, [증거 개선 로드맵](../../evidence-improvement-roadmap.md#L43) 원칙에 따라 **계약 변경이 필요한 항목은 부록 A.3·A.6을 먼저 갱신한 뒤** 구현한다.
+[2A 재검토 §12.3–§12.5](../verification/evidence-implementation-review-stage2a.md#L182-L222)가 식별한 비차단 잔여 위험 3건은 모두 [`src/base_harness/traffic/store.py`](../../../src/base_harness/traffic/store.py)의 읽기 전용 스냅샷·저널 검사 계층에 국한된다. 모든 보완은 **"원본 DB·WAL·SHM·저널 파일의 바이트 무변경(sidecar-free / zero-mutation audit)"** 불변식을 유지하며, [증거 개선 로드맵](../evidence-improvement-roadmap.md#L43) 원칙에 따라 **계약 변경이 필요한 항목은 부록 A.3·A.6을 먼저 갱신한 뒤** 구현한다.
 
 ### 3.1 R1 — 포화 쓰기(Saturated Writer) 하 감사 읽기 기아(지속 `503`)
 
@@ -168,7 +168,7 @@
     3. **`test_readonly_store_unit_contracts` (2A 저장소 단위 보강)**:
        - `read_only=True`, `open_on_append=True`, `last_seq`, `has_after`, 확장 `count`, `verify_snapshot`, 심볼릭 링크 거부(`traffic.sqlite3` / `-wal` / `-shm` / `-journal`)를 HTTP 계층 없이 직접 단언.
   - **미검증 한계 명시 (`test-strategy.md` 5조)**:
-    - 청크 간 기한 검사는 단일 `read(1 MiB)` 시스템 콜이 느린 디스크/네트워크 파일시스템에서 커널 블로킹되는 벽시계 지연을 강제 인터럽트하지 못한다. 이 한계는 테스트 문서와 `docs/traffic.md`에 계속 명시한다.
+    - 청크 간 기한 검사는 단일 `read(1 MiB)` 시스템 콜이 느린 디스크/네트워크 파일시스템에서 커널 블로킹되는 벽시계 지연을 강제 인터럽트하지 못한다. 이 한계는 테스트 문서와 `docs/api/traffic.md`에 계속 명시한다.
 
 ### 3.4 R1–R3 우선순위·노력·위험 요약
 
@@ -210,7 +210,7 @@ flowchart LR
 
 ### 4.3 `test-strategy.md` 준수 검증 기준 (일반 오프라인 감사 자료 한정)
 
-모든 단계(S1, S2, 2A-patch2)의 완료 판정은 테스트 통과 개수만으로 하지 않으며, [test-strategy.md](../../test-strategy.md) 1–5조에 따라 다음을 모두 충족해야 한다.
+모든 단계(S1, S2, 2A-patch2)의 완료 판정은 테스트 통과 개수만으로 하지 않으며, [test-strategy.md](../../engineering/test-strategy.md) 1–5조에 따라 다음을 모두 충족해야 한다.
 
 1. **계약과 놓칠 결함 명시(1조)**: 신규·수정 시험마다 docstring에 보호 계약과 검출 대상 결함 1줄을 기록한다(예: R3 청크 기한, R3 크기 상한, R2 `PERSIST` vs hot journal, R1 WAL salt 리셋, S2 내부 감사 구조 보존 + 자격증명 제거).
 2. **독립 기대값(2조)**: 기대값은 고정된 합성 입력(카나리 문자열, 3 MiB 고정 바이트, 커밋 수, 28B 저널 헤더)에서 직접 계산하며, 구현 함수를 다시 호출해 기대값을 만들지 않는다.

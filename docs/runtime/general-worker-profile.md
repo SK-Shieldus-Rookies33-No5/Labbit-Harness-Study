@@ -1,11 +1,11 @@
 # 범용 워커 프로필
 
-[`WorkerProfile.general()`](../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
+[`WorkerProfile.general()`](../../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
 
 | 설정 | 범용 기본값 |
 |---|---|
 | 모델 | 하네스가 전달한 워커용 `ModelClient`. 모델 이름이나 제공자를 고정하지 않는다. |
-| 도구 | 해당 intent의 `tools`만 사용한다. 빈 목록이면 도구 없이 실행한다. [도구 카탈로그와 실행기](../src/base_harness/planner/restricted.py)가 목록을 집행한다. |
+| 도구 | 해당 intent의 `tools`만 사용한다. 빈 목록이면 도구 없이 실행한다. [도구 카탈로그와 실행기](../../src/base_harness/planner/restricted.py)가 목록을 집행한다. |
 | 예산 | `max_steps`, `max_tool_calls`는 검증된 intent 값, 나머지는 하네스의 `LoopLimits`를 상속한다. 팩토리 자체가 예산 승인이나 검증을 대신하지 않는다. |
 | 스킬 | `skill_ids=()`. 기본으로 로드하는 절차가 없고 도구 권한도 추가하지 않는다. |
 
@@ -19,7 +19,7 @@ getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/a
 
 여기서 참고한 점은 에이전트에 보이는 자원과 스킬 목록을 구분한다는 것이다. 이 선언은 가시성 API의 근거이며 실행 권한의 집행을 증명하지는 않는다. 우리 구현에서는 기존 `allowed_tool_names`와 `skill_ids`를 구분하고, 도구 집행은 기존 실행기에 맡긴다. 작업별 본문과 지시는 intent에 남는다. 이 프로필은 Claude Code 보고서 CLI를 호출하지 않는다.
 
-기존 실행 계약의 회귀 검증: [반복 엔진 테스트](../tests/test_engine.py).
+기존 실행 계약의 회귀 검증: [반복 엔진 테스트](../../tests/test_engine.py).
 
 ## JSON 프로필 작성
 

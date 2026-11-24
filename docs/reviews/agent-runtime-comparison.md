@@ -21,5 +21,5 @@
 
 - Claude Code: [호출 순번·도구·훅 상태 발췌](evidence/agent-runtime/claude-calls.json)와 [동일 사례의 프로세스 종료 코드](evidence/agent-runtime/claude-exits.txt)를 실험 이름으로 대조할 수 있다. 호출 자료는 실험 타임라인에서 비교에 필요한 필드만 추린 것이며 전체 대화 로그는 아니다.
 - Codex: [실행 설정·이벤트 종류·파일 검증 결과](evidence/agent-runtime/codex-events.json). `settings`는 실행 기록, `cases`는 두 쓰기 사례의 JSONL 이벤트 순서, 파일명과 바이트 수는 실행 전후 검증 기록에서 발췌했다. 파일 미생성은 확인했지만 read-only 사례의 커널 차단 원인은 확정되지 않는다.
-- 내장 실행: [`planner/restricted.py`](../src/base_harness/planner/restricted.py), [`app.py`](../src/base_harness/app.py)의 `_LoopIntentWorker`, [`test_engine.py`](../tests/test_engine.py).
-- 외부 실행: [후처리 계약](postprocess.md), [`postprocess.py`](../src/base_harness/postprocess.py), [가짜 CLI 통합 테스트](../tests/test_postprocess_cli.py). 호출·오류 처리를 검증한 것이며 실제 구독 과금이나 외부 CLI 내부 집행을 검증한 것은 아니다.
+- 내장 실행: [`planner/restricted.py`](../../src/base_harness/planner/restricted.py), [`app.py`](../../src/base_harness/app.py)의 `_LoopIntentWorker`, [`test_engine.py`](../../tests/test_engine.py).
+- 외부 실행: [후처리 계약](../runtime/postprocess.md), [`postprocess.py`](../../src/base_harness/postprocess.py), [가짜 CLI 통합 테스트](../../tests/test_postprocess_cli.py). 호출·오류 처리를 검증한 것이며 실제 구독 과금이나 외부 CLI 내부 집행을 검증한 것은 아니다.

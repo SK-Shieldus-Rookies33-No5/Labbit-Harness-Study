@@ -2,14 +2,14 @@
 
 Proxy and store limits below are specific to this subsystem. Run-level limits (time budgets,
 cancellation, abandoned threads, raw-record behaviour after a run settles) are defined in
-[execution-limits.md](execution-limits.md).
+[execution-limits.md](../runtime/execution-limits.md).
 
 The traffic and redaction subsystem provides:
 
-1. **Shared Redaction (`base_harness.redaction`)** ([`src/base_harness/redaction.py`](../src/base_harness/redaction.py)): Single source of truth for credential redaction and UTF-8 body bounding across `TrafficStore`, `TransactionStore`, and `Reporter`/revalidation modules.
-2. **`TrafficStore` & `TrafficEntry`** ([`src/base_harness/traffic/store.py`](../src/base_harness/traffic/store.py)): SQLite-backed durable, thread-safe, run-scoped storage for masked and bounded HTTP transactions.
-3. **`HttpForwardProxy` & `ProxyConfig`** ([`src/base_harness/traffic/proxy.py`](../src/base_harness/traffic/proxy.py)): Concrete, loopback-default, policy-enforced HTTP/1.1 forward proxy that forwards allowed HTTP and HTTPS requests, enforces explicit `PolicyGuard` approval on mutating methods, bounds accepted connections and cumulative request duration, settles handlers cleanly on `close()`, and captures exchanges into `TrafficStore`.
-4. **`TransactionStore` & `Harness` Integration** ([`src/base_harness/tools/transactions.py`](../src/base_harness/tools/transactions.py), [`src/base_harness/tools/builtin/common/http.py`](../src/base_harness/tools/builtin/common/http.py), [`src/base_harness/app.py`](../src/base_harness/app.py)): Persists per-run `traffic.sqlite3` automatically for default iterative tools, correlates worker calls via `worker_binding`, avoids duplicate keys when `HttpForwardProxy` and `http_tools` capture the same call, and settles all run-local resources deterministically in both `Harness.run_iterative` and `Harness.create_manager`.
+1. **Shared Redaction (`base_harness.redaction`)** ([`src/base_harness/redaction.py`](../../src/base_harness/redaction.py)): Single source of truth for credential redaction and UTF-8 body bounding across `TrafficStore`, `TransactionStore`, and `Reporter`/revalidation modules.
+2. **`TrafficStore` & `TrafficEntry`** ([`src/base_harness/traffic/store.py`](../../src/base_harness/traffic/store.py)): SQLite-backed durable, thread-safe, run-scoped storage for masked and bounded HTTP transactions.
+3. **`HttpForwardProxy` & `ProxyConfig`** ([`src/base_harness/traffic/proxy.py`](../../src/base_harness/traffic/proxy.py)): Concrete, loopback-default, policy-enforced HTTP/1.1 forward proxy that forwards allowed HTTP and HTTPS requests, enforces explicit `PolicyGuard` approval on mutating methods, bounds accepted connections and cumulative request duration, settles handlers cleanly on `close()`, and captures exchanges into `TrafficStore`.
+4. **`TransactionStore` & `Harness` Integration** ([`src/base_harness/tools/transactions.py`](../../src/base_harness/tools/transactions.py), [`src/base_harness/tools/builtin/common/http.py`](../../src/base_harness/tools/builtin/common/http.py), [`src/base_harness/app.py`](../../src/base_harness/app.py)): Persists per-run `traffic.sqlite3` automatically for default iterative tools, correlates worker calls via `worker_binding`, avoids duplicate keys when `HttpForwardProxy` and `http_tools` capture the same call, and settles all run-local resources deterministically in both `Harness.run_iterative` and `Harness.create_manager`.
 
 ---
 
@@ -207,7 +207,7 @@ manager = harness.create_manager(use_http_proxy=True)
 
 ### Remaining Shared Test Registry Note
 
-In [`tests/test_architecture.py`](../tests/test_architecture.py) (owned by the integrator), add `"redaction"` to `SHARED` and `"traffic"` to `MODULES`:
+In [`tests/test_architecture.py`](../../tests/test_architecture.py) (owned by the integrator), add `"redaction"` to `SHARED` and `"traffic"` to `MODULES`:
 
 ```python
 SHARED = {"types", "protocols", "errors", "config", "redaction"}
