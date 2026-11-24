@@ -933,6 +933,29 @@ class RevalidationResult:
     detail: str = ""
 
 
+CSV_COLUMNS: tuple[str, ...] = (
+    "run_id",
+    "vulnerability_id",
+    "intent_id",
+    "worker_run_id",
+    "status",
+    "revalidation_status",
+    "check",
+    "verdict",
+    "title",
+    "target",
+    "reason_code",
+    "rationale",
+    "remediation",
+    "snapshot_ids",
+    "evidence_call_ids",
+    "evidence_quotes",
+    "missing_evidence",
+    "limitations",
+    "next_checks",
+)
+
+
 class ExportFormat(StrEnum):
     JSON = "json"
     MARKDOWN = "markdown"

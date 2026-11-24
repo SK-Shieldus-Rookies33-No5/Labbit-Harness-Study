@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+from base_harness.redaction import public_record_digest, same_recorded_context
 from base_harness.types import Finding, RunResult, ScanRequest, Verdict, to_jsonable
 
 from .json_reporter import JsonReporter
@@ -378,6 +379,14 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             and e["data"].get("call_id") == cid
         ]
 
+    def context_link(left: dict, right: dict) -> bool:
+        if same_recorded_context(left, right):
+            return True
+        reason = "인증 컨텍스트 참조 누락 또는 불일치: 동일 컨텍스트 여부를 확인할 수 없음"
+        if reason not in issues:
+            issues.append(reason)
+        return False
+
     def approved_xss_write(
         cid: str, calls: list[int], outcomes: list[int], record: dict
     ) -> bool:
@@ -407,6 +416,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             and args.get("url") == request.get("url")
             and _successful_http_record(record)
             and approval.get("arguments") == args
+            and context_link(args, request)
             and isinstance(approval.get("approval_ref"), str)
             and bool(approval["approval_ref"])
             and calls[0] < outcomes[0] < approval_lines[0]
@@ -540,8 +550,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                         and isinstance(request, dict)
                         and call["arguments"].get("method", "GET") == request.get("method")
                         and call["arguments"].get("url") == request.get("url")
-                        and call["arguments"].get("auth_context_id")
-                        == request.get("auth_context_id")
+                        and context_link(call["arguments"], request)
                         for call, result_data, request in (
                             (baseline_call, baseline_result, baseline_request),
                             (probe_call, probe_result, probe_request),
@@ -865,9 +874,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 if len(rows) != 1:
                     return False
                 http_records.append(rows[0])
-                hashes.append(
-                    hashlib.sha256(json.dumps(rows[0], sort_keys=True).encode()).hexdigest()
-                )
+                hashes.append(public_record_digest(rows[0]))
 
             script_string_execution = (
                 variant == "reflected"

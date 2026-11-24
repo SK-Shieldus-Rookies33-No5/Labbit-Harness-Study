@@ -162,6 +162,7 @@ def test_all_four_renderers_share_findings_summary() -> None:
             revalidation_entries=(),
             history=ReportHistory(run_id=result.run_id),
             issues=(),
+            original_evidence={"ids": []},
         )
     )
     rev_md = _render_revision_markdown(
@@ -174,6 +175,7 @@ def test_all_four_renderers_share_findings_summary() -> None:
         revalidation_entries=(),
         history=ReportHistory(run_id=result.run_id),
         issues=(),
+        original_evidence={"ids": []},
     )
 
     for payload in (export_json, rev_json):

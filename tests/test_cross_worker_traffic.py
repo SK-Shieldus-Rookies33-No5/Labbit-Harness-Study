@@ -97,6 +97,46 @@ class Env:
 URL = "http://127.0.0.1:18080/api/users"
 
 
+@pytest.mark.parametrize("kind", ["issued", "anonymous", "raw", "malformed"])
+def test_reference_copy_preserves_only_issued_context_and_retries(kind, monkeypatch):
+    env = Env()
+    request = {"url": URL}
+    if kind != "anonymous":
+        request["auth_context_id"] = "source-context"
+    with env.worker("wA", "intent-a"):
+        env.store.add("wA", {"transaction_id": "tx", "request": request})
+    with env.worker("wB", "intent-b"):
+        ref, error = env.store.resolve_reference("wB", "tx")
+        assert ref and not error
+        if kind == "raw":
+            ref["request"]["auth_context_id"] = "raw"
+            ref["request"]["context_ref"] = "cr1-" + "0" * 32
+        elif kind == "malformed":
+            ref["request"]["context_ref"] = "malformed"
+        scopes = []
+
+        def fail(**kwargs):
+            scopes.append(kwargs["context_scope"])
+            raise RuntimeError("write failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(env.traffic, "append", fail)
+            assert "write failed" in env.store.persist_reference("wB", "tx")
+        assert scopes == ["wB"] and env.traffic.get(RUN, "wB", "tx") is None
+        assert env.store.persist_reference("wB", "tx") == ""
+        assert env.store.persist_reference("wB", "tx") == ""
+    [copy] = env.traffic.search(run_id=RUN, worker_run_id="wB")
+    saved = copy.record["request"]
+    if kind == "issued":
+        assert saved == env.traffic.get(RUN, "wA", "tx").record["request"]
+        assert saved["auth_context_id"] == "[masked]" and saved["context_ref"].startswith("cr1-")
+        assert not TrafficReporter(env.traffic)._reference_provenance_error(copy, _result("wB"))
+    elif kind == "anonymous":
+        assert "auth_context_id" not in saved and "context_ref" not in saved
+    else:
+        assert saved["auth_context_id"] == "[masked]" and "context_ref" not in saved
+
+
 def test_cross_worker_read_after_source_store_discard() -> None:
     env = Env()
     env.capture("wA", "intent-a", "call-1", URL)
@@ -334,6 +374,47 @@ def _forge(env: Env, **overrides: Any) -> None:
         record=record,
         source=overrides.pop("source", "reference"),
     )
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_authenticated_reference_retains_only_original_context(tmp_path, tampered):
+    env = Env()
+    with env.worker("wA", "intent-a"):
+        env.store.add("wA", {
+            "transaction_id": "call-1", "run_id": "wA",
+            "request": {"url": URL, "method": "GET", "auth_context_id": "fixture-name"},
+            "response": {"status": 200},
+        })
+    source = env.traffic.get(RUN, "wA", "call-1").record
+    assert source["request"]["auth_context_id"] == "[masked]"
+    ref = source["request"]["context_ref"]
+    if tampered:
+        _forge(env, record={"request": {**source["request"], "context_ref": "cr1-" + "0" * 32}})
+    else:
+        with env.worker("wB", "intent-b"):
+            copy, error = env.store.resolve_reference("wB", "call-1")
+            assert copy is not None and not error
+            assert not env.store.persist_reference("wB", "call-1")
+        assert env.traffic.get(RUN, "wB", "call-1").record["request"]["context_ref"] == ref
+    revision = TrafficReporter(env.traffic).verify_and_bind(
+        _result("wB"), bindings_by_vulnerability={"vuln-1": [EvidenceBindingSpec("call-1")]},
+        auto_discover=False, out_dir=tmp_path,
+    )
+    assert revision.binding_outcomes[0].reason_code == (
+        "REFERENCE_PROVENANCE_INVALID" if tampered else "BOUND"
+    )
+
+
+def test_unbound_context_scope_matches_public_export(tmp_path):
+    env = Env()
+    env.store.add("scope-a", {
+        "transaction_id": "t", "worker_run_id": "other-worker",
+        "request": {"url": URL, "method": "GET", "auth_context_id": "fixture-name"},
+    })
+    env.store.export("scope-a", tmp_path / "transactions.jsonl")
+    exported = json.loads((tmp_path / "transactions.jsonl").read_text())
+    durable = env.traffic.get("scope-a", "other-worker", "t")
+    assert durable.record["request"]["context_ref"] == exported["request"]["context_ref"]
 
 
 @pytest.mark.parametrize(

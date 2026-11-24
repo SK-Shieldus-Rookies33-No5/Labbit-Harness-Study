@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from base_harness.redaction import sanitize_output
+
 
 def read_events(path: Path) -> list[dict[str, Any]]:
     """빈 줄은 건너뛰고 마지막 미완성 줄만 무시한다."""
@@ -13,7 +15,7 @@ def read_events(path: Path) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         try:
-            records.append(json.loads(line))
+            records.append(sanitize_output(json.loads(line)))
         except json.JSONDecodeError:
             if index != len(lines) - 1 or line.endswith(("\n", "\r")):
                 raise

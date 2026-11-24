@@ -3,14 +3,15 @@
 from collections.abc import Mapping
 from typing import Any
 
+from base_harness.redaction import public_log_path, sanitize_output_text
 from base_harness.types import RunResult, StopReason, Verdict
 
 from .exporter import escape_markdown_controls, mask_export_text, render_http_evidence_lines
 
 
-def _cell(value: object) -> str:
+def _cell(value: object, *, redact_paths: bool = True) -> str:
     return (
-        str(value)
+        sanitize_output_text(str(value), redact_paths=redact_paths)
         .replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("\r\n", "<br>")
@@ -43,7 +44,7 @@ class MarkdownReporter:
             ("도구 호출 수", result.tool_calls),
             ("시작", result.started_at),
             ("종료", result.ended_at),
-            ("로그 경로", result.log_path),
+            ("로그 경로", public_log_path(result.log_path)),
         )
         lines.extend(f"| {label} | {_cell(value)} |" for label, value in metadata)
         lines.extend(["", "## 판정 요약", "", "| 판정 | 개수 |", "| --- | --- |"])
@@ -80,7 +81,7 @@ class MarkdownReporter:
                 )
             lines.extend(
                 [
-                    f"- 대상: {_cell(finding.target)}",
+                    f"- 대상: {_cell(finding.target, redact_paths=False)}",
                     f"- 판단 근거: {_cell(finding.rationale)}",
                 ]
             )
@@ -108,7 +109,7 @@ class MarkdownReporter:
                 lines.append(f"  - {_cell(ref.call_id)} — {_cell(mask_export_text(ref.note))}")
                 if ref.quote and ref.call_id not in (masked_transactions or {}):
                     lines.append(
-                        f"    - 인용 `{_cell(ref.field)}`: {_cell(mask_export_text(ref.quote))}"
+                        f"    - 인용 `{_cell(ref.field)}`: {_cell(ref.quote, redact_paths=False)}"
                     )
             if not finding.evidence:
                 lines.append("  - 없음")
@@ -121,5 +122,5 @@ class MarkdownReporter:
                     lines.append(f"- {label}:")
                     lines.extend(f"  - {_cell(item)}" for item in items)
             lines.extend([f"- 개선 방안: {_cell(finding.remediation)}", ""])
-        lines.extend(["## 모델 최종 응답", "", result.final_text, ""])
+        lines.extend(["## 모델 최종 응답", "", sanitize_output_text(result.final_text), ""])
         return escape_markdown_controls("\n".join(lines))

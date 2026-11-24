@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from base_harness.redaction import mask_transaction_record
+from base_harness.redaction import mask_transaction_record, projected_arguments
 from base_harness.tools.transactions import MASK, TransactionStore, mask_record
 from base_harness.traffic import (
     TRAFFIC_DB_SCHEMA_VERSION,
@@ -21,6 +21,41 @@ from base_harness.traffic import (
     TrafficStoreClosedError,
     redact_traffic_record,
 )
+
+
+@pytest.mark.parametrize(("worker", "scope", "expected"), [
+    ("w1", None, "w1"), ("", None, "r"), ("   ", None, "r"), (" w1 ", None, " w1 "),
+    ("w1", "s", "s"), ("w1", " s ", " s "),
+])
+def test_effective_context_scope(worker, scope, expected):
+    req = {"auth_context_id": "opaque"}
+    with TrafficStore(":memory:") as db:
+        row = db.append(run_id="r", worker_run_id=worker, context_scope=scope,
+                        record={"transaction_id": "tx", "request": req})
+        assert row.record["request"] == projected_arguments(req, expected)
+        assert row.worker_run_id == worker
+
+
+def test_invalid_scope_preserves_pending_connection_and_rows(tmp_path):
+    path = tmp_path / "traffic.db"
+    with TrafficStore(path) as writer:
+        writer.append(run_id="r", record={"transaction_id": "existing"})
+    with TrafficStore(path, open_on_append=True) as db:
+        conn = db._conn
+        query = "SELECT count(*), max(seq), record_json FROM traffic_entries"
+        before = tuple(conn.execute(query).fetchone())
+        for scope in ("", "  ", 0, 123, True, [], ["s"]):
+            for source in ("tool", "reference", "proxy"):
+                for req in ({}, {"auth_context_id": "private"}):
+                    message = "^context_scope must be a nonempty string or None$"
+                    with pytest.raises(ValueError, match=message):
+                        db.append(run_id="r", source=source, context_scope=scope,
+                                  record={"transaction_id": "new", "request": req})
+        for run, worker in ((" ", " "), ("r", 123)):
+            with pytest.raises(ValueError):
+                db.append(run_id=run, worker_run_id=worker, record={"transaction_id": "new"})
+        assert db._pending_write and conn is db._conn
+        assert tuple(conn.execute(query).fetchone()) == before
 
 
 def _sample_record(

@@ -26,12 +26,11 @@ from zipfile import ZipFile, ZipInfo
 from base_harness.errors import HarnessError
 from base_harness.redaction import (
     MASK,
-    is_sensitive_name,
-    mask_text,
-    mask_transaction_record,
-    mask_url,
+    sanitize_output,
+    sanitize_output_text,
 )
 from base_harness.types import (
+    CSV_COLUMNS,
     EngineRunResult,
     EvidenceSnapshot,
     ExportArtifact,
@@ -47,39 +46,6 @@ RUN_REPORT_JSON_NAME = "run-report.json"
 RUN_REPORT_MARKDOWN_NAME = "run-report.md"
 _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 
-CSV_COLUMNS: tuple[str, ...] = (
-    "run_id",
-    "vulnerability_id",
-    "intent_id",
-    "worker_run_id",
-    "status",
-    "revalidation_status",
-    "check",
-    "verdict",
-    "title",
-    "target",
-    "reason_code",
-    "rationale",
-    "remediation",
-    "snapshot_ids",
-    "evidence_call_ids",
-    "evidence_quotes",
-    "missing_evidence",
-    "limitations",
-    "next_checks",
-)
-
-_KV_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])("
-    r"(?:access_token|refresh_token|api_key|apikey|client_secret|"
-    r"password|passwd|secret|session_id|sid|token)="
-    r")([^&\s\"';<>]+)"
-)
-_JSON_PAIR_SECRET_RE = re.compile(
-    r"(?i)(\"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|"
-    r"api_key|apikey|password|passwd|secret|token|access_token|refresh_token|"
-    r"client_secret|session_id|sid)\"\s*:\s*)\"([^\"\\]*(?:\\.[^\"\\]*)*)\""
-)
 _FORMULA_START_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _FORMULA_CHARS = ("=", "+", "-", "@")
 _SAFE_ZIP_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -162,16 +128,12 @@ class ExportOperationResult:
 
 def mask_export_text(text: str) -> str:
     """Mask tokens, secret headers, URL credentials, and inline secret pairs using shared rules."""
-    if not text:
-        return text
-    masked = mask_text(text)
-    masked = _KV_SECRET_RE.sub(rf"\1{MASK}", masked)
-    return _JSON_PAIR_SECRET_RE.sub(rf'\1"{MASK}"', masked)
+    return sanitize_output_text(text, redact_paths=False)
 
 
 def mask_export_mapping(value: Any) -> Any:
     """Recursively mask sensitive keys, HTTP transactions, URLs, and JSON text for export."""
-    return _mask_node(to_jsonable(value))
+    return sanitize_output(to_jsonable(value))
 
 
 def escape_markdown_controls(text: str) -> str:
@@ -258,40 +220,7 @@ def render_http_evidence_lines(
     return lines
 
 
-def _mask_node(node: Any) -> Any:
-    if isinstance(node, str):
-        stripped = node.strip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                return json.dumps(_mask_node(parsed), ensure_ascii=False)
-        return mask_export_text(node)
-    if isinstance(node, list):
-        return [_mask_node(item) for item in node]
-    if isinstance(node, dict):
-        if "request" in node or "response" in node:
-            tx_masked = mask_transaction_record(node)
-            return {
-                k: (_mask_node(v) if k not in {"request", "response", "execution"} else v)
-                for k, v in tx_masked.items()
-            }
-        masked: dict[str, Any] = {}
-        for key, item in node.items():
-            key_str = str(key)
-            if is_sensitive_name(key_str) and isinstance(item, (str, int, float, bool)):
-                masked[key_str] = MASK
-            elif key_str == "url" and isinstance(item, str):
-                masked[key_str] = mask_url(mask_export_text(item))
-            else:
-                masked[key_str] = _mask_node(item)
-        return masked
-    return node
-
-
-def sanitize_csv_cell(value: Any) -> str:
+def sanitize_csv_cell(value: Any, *, redact_paths: bool = True) -> str:
     """Mask secrets and neutralize spreadsheet formula injection for a single CSV cell."""
     if value is None:
         raw = ""
@@ -299,7 +228,8 @@ def sanitize_csv_cell(value: Any) -> str:
         raw = value.value
     else:
         raw = str(value)
-    masked = mask_export_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+    masked = sanitize_output_text(raw, redact_paths=redact_paths)
+    masked = masked.replace("\r\n", "\n").replace("\r", "\n")
     if not masked:
         return ""
     if masked.startswith(_FORMULA_START_PREFIXES) or masked.lstrip(" \t\r\n").startswith(
@@ -398,13 +328,13 @@ def _csv_row_for_vulnerability(vuln: VulnerabilityRecord) -> CsvVulnerabilityRow
         check=sanitize_csv_cell(finding.check),
         verdict=sanitize_csv_cell(finding.verdict),
         title=sanitize_csv_cell(finding.title),
-        target=sanitize_csv_cell(finding.target),
+        target=sanitize_csv_cell(finding.target, redact_paths=False),
         reason_code=sanitize_csv_cell(finding.reason_code),
         rationale=sanitize_csv_cell(finding.rationale),
         remediation=sanitize_csv_cell(finding.remediation),
         snapshot_ids=sanitize_csv_cell("; ".join(vuln.snapshot_ids)),
         evidence_call_ids=sanitize_csv_cell(call_ids),
-        evidence_quotes=sanitize_csv_cell(quotes),
+        evidence_quotes=sanitize_csv_cell(quotes, redact_paths=False),
         missing_evidence=sanitize_csv_cell("; ".join(finding.missing_evidence)),
         limitations=sanitize_csv_cell("; ".join(finding.limitations)),
         next_checks=sanitize_csv_cell("; ".join(finding.next_checks)),
@@ -426,6 +356,10 @@ def render_vulnerabilities_csv(
 
 
 def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any]:
+    finding = to_jsonable(vuln.finding)
+    for key in ("confirmed_impact", "potential_impact"):
+        if not finding[key]:
+            finding.pop(key)
     return mask_export_mapping(
         {
             "vulnerability_id": vuln.vulnerability_id,
@@ -435,7 +369,7 @@ def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any
             "status": vuln.status.value,
             "revalidation_status": vuln.revalidation_status.value,
             "snapshot_ids": list(vuln.snapshot_ids),
-            "finding": to_jsonable(vuln.finding),
+            "finding": finding,
         }
     )
 
@@ -471,7 +405,7 @@ def render_report_json(result: EngineRunResult) -> str:
         "completed": result.completed,
         "objective_outcome": result.objective_outcome.value,
         "exit_code": result.exit_code,
-        "final_synthesis": mask_export_text(result.final_synthesis),
+        "final_synthesis": sanitize_output_text(result.final_synthesis),
         "impact_scope": mask_export_mapping(impact_scope(result)),
         "synthesis_status": result.synthesis_status.value,
         "incomplete_work": mask_export_mapping(result.incomplete_work),
@@ -485,7 +419,7 @@ def render_report_json(result: EngineRunResult) -> str:
         "objective": mask_export_mapping(result.objective),
         "started_at": result.started_at,
         "ended_at": result.ended_at,
-        "error": mask_export_text(result.error),
+        "error": sanitize_output_text(result.error),
         "skipped_intent_ids": list(result.skipped_intent_ids),
         "state": mask_export_mapping(result.state),
         "vulnerabilities": [_sanitized_vulnerability_payload(v) for v in result.vulnerabilities],
@@ -502,7 +436,7 @@ def render_report_json(result: EngineRunResult) -> str:
             for intent_id, art in sorted(result.worker_artifacts.items())
         },
         "exports": [
-            {"format": exp.format.value, "description": mask_export_text(exp.description)}
+            {"format": exp.format.value, "description": sanitize_output_text(exp.description)}
             for exp in result.exports
         ],
     }
@@ -514,9 +448,9 @@ def render_report_markdown(result: EngineRunResult) -> str:
     _validate_run_isolation(result)
     summary = summarize_findings(result)
 
-    def cell(val: Any) -> str:
+    def cell(val: Any, *, redact_paths: bool = True) -> str:
         return (
-            mask_export_text(str(val))
+            sanitize_output_text(str(val), redact_paths=redact_paths)
             .replace("\\", "\\\\")
             .replace("|", "\\|")
             .replace("\r\n", "<br>")
@@ -569,7 +503,7 @@ def render_report_markdown(result: EngineRunResult) -> str:
         for v in result.vulnerabilities:
             lines.append(
                 f"- `{cell(v.vulnerability_id)}` [{v.finding.verdict.value}] "
-                f"**{cell(v.finding.check)}** on `{cell(v.finding.target)}` "
+                f"**{cell(v.finding.check)}** on `{cell(v.finding.target, redact_paths=False)}` "
                 f"(상태={v.status.value}, 재검증={v.revalidation_status.value}, "
                 f"스냅샷={len(v.snapshot_ids)})"
             )
@@ -675,7 +609,7 @@ def build_evidence_zip_bytes(result: EngineRunResult) -> tuple[bytes, EvidenceZi
             status=result.status.value,
             stop_reason=result.stop_reason.value,
             objective_outcome=result.objective_outcome.value,
-            objective=mask_export_text(result.objective.objective),
+            objective=sanitize_output_text(result.objective.objective),
             vulnerability_count=len(result.vulnerabilities),
             snapshot_count=len(result.evidence_snapshots),
             members=tuple(members),

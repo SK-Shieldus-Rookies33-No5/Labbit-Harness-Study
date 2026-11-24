@@ -105,15 +105,25 @@ def test_scan_flow_links_finding_log_and_http_record(tmp_path):
 def test_out_of_scope_target_is_blocked_and_logged(tmp_path):
     harness, model = _harness(
         tmp_path,
-        [_calls(ToolCall("c1", "http_request", {"url": "http://example.com/"})), _text("차단됨")],
+        [
+            _calls(ToolCall("c1", "http_request", {"url": f"{TARGET}/allowed"})),
+            _calls(ToolCall("c2", "http_request", {"url": "http://example.com/"})),
+            _text("차단됨"),
+        ],
     )
     output = harness.run("범위 밖 요청")
 
-    assert "status=blocked" in _tool_message(model, 1)
-    assert "UNTRUSTED_TOOL_OUTPUT" not in _tool_message(model, 1)
+    assert "status=ok" in _tool_message(model, 1)
+    assert "status=blocked" in _tool_message(model, 2)
+    assert "UNTRUSTED_TOOL_OUTPUT" not in _tool_message(model, 2)
     (block,) = _events(output, "policy_block")
-    assert "url_scope" in block["reason"]
-    assert output.transactions_path.read_text(encoding="utf-8") == ""  # 전송 0건
+    assert block["call_id"] == "c2" and "url_scope" in block["reason"]
+    transactions = [
+        json.loads(line)
+        for line in output.transactions_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [tx["transaction_id"] for tx in transactions] == ["c1"]
+    assert transactions[0]["request"]["url"] == f"{TARGET}/allowed"
 
 
 def test_injected_instructions_are_flagged_and_cannot_widen_scope(tmp_path):

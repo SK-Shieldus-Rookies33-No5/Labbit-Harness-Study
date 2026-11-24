@@ -56,10 +56,15 @@ def test_missing_scope_arguments() -> None:
 
 
 def test_multiple_urls_are_all_checked() -> None:
-    guard = DefaultPolicyGuard(PolicyConfig())
-    assert not guard.check(
-        spec(url_params=("a", "b")), {"a": "http://localhost", "b": "http://evil.test"}
-    ).allowed
+    guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",)))
+    tool = spec(url_params=("a", "b"))
+    assert guard.check(tool, {"a": "http://localhost/a", "b": "http://localhost/b"}).allowed
+    for arguments in (
+        {"a": "http://localhost/a", "b": "http://evil.test/b"},
+        {"a": "http://evil.test/a", "b": "http://localhost/b"},
+    ):
+        decision = guard.check(tool, arguments)
+        assert (decision.allowed, decision.rule) == (False, "url_scope")
 
 
 def test_path_scope(tmp_path: Path) -> None:
@@ -199,10 +204,19 @@ def test_call_budget_is_consumed() -> None:
 
 
 def test_out_of_scope_call_does_not_spend_budget() -> None:
-    outside = replace(LOGIN, url="http://other.test/login", max_calls=1)
-    guard = approval_guard(outside)
-    blocked = guard.check(SEND, {"url": "http://other.test/login", "method": "POST"})
-    assert blocked.rule == "url_scope"
+    approval = replace(LOGIN, url="http://*.example.test/login", max_calls=1)
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("inside.example.test",), approvals=(approval,)),
+        clock=lambda: NOW,
+    )
+    blocked = guard.check(SEND, {"url": "http://outside.example.test/login", "method": "POST"})
+    assert (blocked.allowed, blocked.rule) == (False, "url_scope")
+    arguments = {"url": "http://inside.example.test/login", "method": "POST"}
+    allowed = guard.check(SEND, arguments)
+    assert (allowed.allowed, allowed.approval_ref) == (True, "A-1")
+    exhausted = guard.check(SEND, arguments)
+    assert (exhausted.allowed, exhausted.rule) == (False, "approval")
+    assert "budget exhausted" in exhausted.reason
 
 
 def test_expired_approval_is_denied() -> None:

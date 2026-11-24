@@ -7,6 +7,7 @@ quote를 더했다. 버전 1의 키는 그대로다.
 import json
 from dataclasses import asdict
 
+from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.types import RunResult, Verdict
 
 
@@ -36,4 +37,6 @@ class JsonReporter:
             "findings": findings,
             "final_text": final_text,
         }
-        return json.dumps(payload, indent=2, ensure_ascii=False)
+        safe = sanitize_output(payload)
+        safe["run"]["log_path"] = sanitize_output_text(run["log_path"], redact_paths=False)
+        return json.dumps(safe, indent=2, ensure_ascii=False)

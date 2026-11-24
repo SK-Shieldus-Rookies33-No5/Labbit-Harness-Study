@@ -1,0 +1,659 @@
+--- a/docs/evidence-improvement-roadmap.md
++++ b/docs/evidence-improvement-roadmap.md
+@@ -1,7 +1,7 @@
+ # 저장된 증거의 보호·검색·리비전 조회 개선 계획
+ 
+ 작성 일시: 2026-11-23 10:57 KST (UTC+09:00)
+-수정 일시: 2026-11-23 11:05 KST (UTC+09:00) — 부록 A(API 명세)·B(유즈케이스 UML)·C(추적 매트릭스)·D(다이어그램 검증) 추가
++수정 일시: 2026-11-23 11:41 KST (UTC+09:00)
+ 
+ **목표:** 검토자가 특정 보고서 리비전에서 결론 하나를 골랐을 때, 실행을 반복하지 않고도 당시 마스킹된 근거를 확인하거나 확인할 수 없는 이유를 설명할 수 있게 한다. 이를 위해 출력 보호를 먼저 완료하고, 검색 결과의 의미와 리비전 조회를 정비한 뒤, 같은 정보를 내보내기에 연결한다.
+ 
+@@ -110,7 +110,7 @@
+ | `has_more` | bool \| null | 이 페이지 뒤에 일치 행이 있으면 `true`, 없음이 확정되면 `false`, 범위 제한으로 모르면 `null` |
+ | `search.storage` | `"available"` \| `"not_configured"` | DB 파일 존재 여부. 조회는 DB를 **만들지 않는다**(읽기 전용, `mode=ro`) |
+ | `search.coverage` | `"complete"` \| `"scan_limited"` | 필터 범위를 끝까지 검사했는지 |
+-| `search.scanned` | int | 실제로 읽은 행 수 |
++| `search.scanned` | int | SQL 경로는 반환 페이지 행 수, 텍스트 경로는 본문 일치를 검사한 행 수 |
+ | `search.scan_limit` | int \| null | 적용된 스캔 상한(`text_query` 경로 5,000). SQL 경로는 `null` |
+ | `search.as_of_seq` | int \| null | 이 검색에 고정한 상한 순번. 저장소가 없으면 `null` |
+ 
+@@ -121,9 +121,10 @@
+ | 상황 | HTTP | `entries` | `matched_total` | `has_more` | `search` |
+ | --- | --- | --- | --- | --- | --- |
+ | DB 파일 없음 | 200 | `[]` | `null` | `false` | `storage=not_configured`, `coverage=complete`, `scanned=0` |
+-| 빈 DB 또는 일치 0건, 끝까지 검사 | 200 | `[]` | `0` | `false` | `storage=available`, `coverage=complete` |
+-| `text_query`, 5,000행에서 멈추고 남은 행 있음 | 200 | 찾은 만큼 | `null` | `null` | `coverage=scan_limited`, `scanned=5000`, `scan_limit=5000` |
+-| DB 손상·스키마 불일치 | 500 | — | — | — | 오류 `traffic_store_unreadable` |
++| v1 스키마가 유효한 빈 DB 또는 일치 0건, 끝까지 검사 | 200 | `[]` | `0` | `false` | `storage=available`, `coverage=complete` |
++| `text_query`, 5,000행에서 멈추고 남은 행 있음 | 200 | 찾은 만큼 | `null` | 다음 일치를 관측하면 `true`, 그 외 `null` | `coverage=scan_limited`, `scanned=5000`, `scan_limit=5000` |
++| 일시 경합·활성 rollback journal·사본 확보 기한 초과 | 503 | — | — | — | 오류 `traffic_store_busy`, 재시도 가능 |
++| 0바이트·DB 손상·스키마 불일치 | 500 | — | — | — | 오류 `traffic_store_unreadable` |
+ | 트래픽 검색 미구성 매니저 | 501 | — | — | — | 오류 `not_implemented`(현행) |
+ 
+ ```http
+@@ -148,13 +149,15 @@
+ 
+ | 키 | 의미 |
+ | --- | --- |
+-| `search.storage` | `available` \| `not_configured` \| `unreadable` |
++| `search.storage` | `available` \| `not_configured` \| `busy` \| `unreadable` |
+ | `search.coverage` | `complete` \| `scan_limited` \| `not_searched` |
+ | `search.scanned`, `search.scan_limit` | 읽은 행 수, 자동 검색 상한(2,000) |
+ | `search.candidate_limited` | 응답이 있는 후보가 `max_auto_candidates`를 넘었는지 |
+ | `search.no_response_count` | 범위·대상이 맞지만 `response`가 없는 거래 수(건너뛰지 않고 집계) |
+ | `search.as_of_seq` | 검색에 고정한 상한 순번 |
+ | `search_truncated` | **정정:** `coverage = scan_limited` 또는 `candidate_limited`이면 `true` |
++
++내장 사후 보고서의 명시 바인딩은 동일한 읽기 트랜잭션에서 거래 ID를 조회한다. 따라서 자동 검색의 실행별 고정 순번 이후에 커밋된 행도 볼 수 없다. 경합은 `storage=busy`, 손상은 `storage=unreadable`로 기록하고 명시 바인딩을 각각 `TRAFFIC_STORE_BUSY`, `TRAFFIC_STORE_UNREADABLE`로 거절한다.
+ 
+ 기존 `status` 값(`bound`, `already_bound`, `no_evidence`, `rejected`, `skipped`)은 그대로 둔다. "확인할 수 없음"은 새 상태값이 아니라 `status = no_evidence`와 `search`의 조합으로 표현하고, 판정 표시는 A.4의 `evidence_state`가 맡는다. DB 파일이 없으면 저장소를 열지 않고 `storage = not_configured`로 기록하며, 명시 바인딩은 `reason_code = TRAFFIC_STORE_MISSING`으로 거절한다. `revalidate`도 실제로 기록할 프로브가 있을 때만 쓰기용 저장소를 연다.
+ 
+@@ -295,6 +298,8 @@
+ | 422 | `revision_unreadable`, `revision_schema_unsupported` | 리비전 경로 3종 | 신규 |
+ | 500 | `cross_run_traffic` | `/traffic` | 현행 |
+ | 500 | `cross_run_evidence` | 항목 조회, 리비전 내보내기 | 신규 |
++| 503 | `traffic_store_busy` | `/traffic` | 신규 |
++| 200 | 바인딩 사유 `TRAFFIC_STORE_BUSY`, `TRAFFIC_STORE_UNREADABLE` | `/report` | 신규 |
+ | 500 | `traffic_store_unreadable` | `/traffic` | 신규 |
+ | 501 | `not_implemented` | 미구성 매니저 | 현행 |
+ 
+--- a/docs/reporter.md
++++ b/docs/reporter.md
+@@ -1,6 +1,6 @@
+ # Callable Reporter & Independent Safe Vulnerability Revalidation
+ 
+-수정 일시: 2026-11-23 11:21 KST (UTC+09:00)
++수정 일시: 2026-11-23 11:41 KST (UTC+09:00)
+ 
+ This document describes the concrete `TrafficReporter` and `SafeHttpVulnerabilityRevalidator`
+ implementations in `src/base_harness/report/reporter.py` and
+@@ -103,7 +103,7 @@
+ | `rejected` | candidates existed, all were rejected, and nothing was previously bound |
+ | `skipped` | not selected via `vulnerability_ids`; record copied unchanged |
+ 
+-Each new item also records `search.storage` (available, not_configured, unreadable), `coverage` (complete, scan_limited, not_searched), `scanned`, `scan_limit` (2,000), `candidate_limited`, `no_response_count` and `as_of_seq`. Counts describe examined records. The returned candidate cap and scanned input coverage are independent. A matched request lacking a response contributes to `no_response_count`. An explicit binding to a missing store is rejected with `TRAFFIC_STORE_MISSING`. Older outcomes have no recorded search metadata.
++Each new item also records `search.storage` (available, not_configured, busy, unreadable), `coverage` (complete, scan_limited, not_searched), `scanned`, `scan_limit` (2,000), `candidate_limited`, `no_response_count` and `as_of_seq`. Counts describe examined records. The returned candidate cap and scanned input coverage are independent. A matched request lacking a response contributes to `no_response_count`. An explicit binding to a missing store is rejected with `TRAFFIC_STORE_MISSING`. Contention rejects explicit bindings with `TRAFFIC_STORE_BUSY`; a zero-byte, corrupt or incompatible store uses `TRAFFIC_STORE_UNREADABLE`. Both report `coverage=not_searched`. The built-in explicit lookup shares the automatic search read transaction and its committed view. Older outcomes have no recorded search metadata.
+ 
+ Outcome fields: `vulnerability_id`, `status`, `searched`, `search_filters` (run/intent/worker/target masked/limit), `discovered_count`, `search_truncated`, `accepted_count`, `rejected_count`, `added_snapshot_ids`, `bound_snapshot_ids`, `reason_codes` (sorted distinct binding reason codes), `detail` (masked). New snapshot ids never collide with existing ones (`snap-{worker[:8]}-{seq}` increments until unique). Old `report.history.json` files without `vulnerability_outcomes` still load; unknown status values are rejected fail-closed. The reporter never changes `finding.verdict` or `status`.
+ 
+--- a/docs/server.md
++++ b/docs/server.md
+@@ -1,6 +1,6 @@
+ # Local HTTP API, SSE Streaming & Run Exports
+ 
+-수정 일시: 2026-11-23 11:35 KST (UTC+09:00)
++수정 일시: 2026-11-23 11:41 KST (UTC+09:00)
+ 
+ `base_harness.server` provides a bounded, loopback-only stdlib HTTP control plane and Server-Sent Events (SSE) stream over `RunManager`, paired with `base_harness.report.exporter.DefaultRunExporter` for formula-safe CSV and deterministic Evidence ZIP exports.
+ 
+@@ -131,7 +131,7 @@
+ - `vulnerability_id` derives the intent/worker/target scope from that vulnerability record; it cannot be combined with `intent_id`, `worker_run_id` or `target` (`400 invalid_query_param`), and an unknown id returns `404 vulnerability_not_found`.
+ - `text_query` is applied before `limit`/`offset` pagination.
+ - The built-in reader returns `entries`, `total` and `returned_count` (both page length), `matched_total`, `has_more`, and `search`. Reuse `search.as_of_seq` on subsequent pages to exclude later inserts. SQL filters share the count query's scope. Text matching inspects up to 5,000 scoped records before pagination. In a partial search, `matched_total` is null and `has_more` is null unless a later match was observed.
+-- `search` reports `storage`, `coverage`, `scanned`, `scan_limit` and the pinned sequence. For direct SQL pages, `scanned` counts records materialized in the page. Missing DB returns `not_configured` with unknown total and no next page. A valid empty DB returns `available` and an exact count of zero. An unreadable DB returns `500 traffic_store_unreadable`. Unknown run, unconfigured search and cross-run rows retain their 404, 501 and 500 responses. Legacy custom search callbacks keep their earlier response shape.
++- `search` reports `storage`, `coverage`, `scanned`, `scan_limit` and the pinned sequence. For direct SQL pages, `scanned` counts records materialized in the page. Missing DB returns `not_configured` with unknown total and no next page. A valid empty DB returns `available` and an exact count of zero. An existing zero-byte file has no valid schema. A changing snapshot, a nonempty rollback journal or an expired snapshot copy budget returns `503 traffic_store_busy`. An unreadable DB returns `500 traffic_store_unreadable`. Unknown run, unconfigured search and cross-run rows retain their 404, 501 and 500 responses. Legacy custom search callbacks keep their earlier response shape.
+ 
+ ### `POST /runs/{run_id}/report`
+ Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
+--- a/src/base_harness/app.py
++++ b/src/base_harness/app.py
+@@ -20,7 +20,12 @@
+ from base_harness.audit import JsonlEventLog
+ from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
+ from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
+-from base_harness.errors import ModelError, ToolRegistrationError, TrafficStoreUnreadable
++from base_harness.errors import (
++    ModelError,
++    ToolRegistrationError,
++    TrafficStoreBusy,
++    TrafficStoreUnreadable,
++)
+ from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
+ from base_harness.model import OpenAICompatClient
+ from base_harness.planner import (
+@@ -719,14 +724,18 @@
+             store = TrafficStore(db_path, read_only=True)
+         except FileNotFoundError:
+             revision = render(None, "not_configured")
++        except TrafficStoreBusy:
++            revision = render(None, "busy")
+         except (sqlite3.Error, TrafficSchemaError, OSError):
+             revision = render(None, "unreadable")
+         else:
+-            with store:
+-                try:
++            try:
++                with store:
+                     revision = render(store, "available")
+-                except (sqlite3.Error, TrafficSchemaError):
+-                    revision = render(None, "unreadable")
++            except TrafficStoreBusy:
++                revision = render(None, "busy")
++            except (sqlite3.Error, TrafficSchemaError):
++                revision = render(None, "unreadable")
+         return _with_traffic_db(revision, db_path)
+ 
+     def revalidate_run(
+--- a/src/base_harness/errors.py
++++ b/src/base_harness/errors.py
+@@ -37,3 +37,7 @@
+ 
+ class TrafficStoreUnreadable(HarnessError):
+     """Stored traffic could not be opened or decoded for audit."""
++
++
++class TrafficStoreBusy(HarnessError):
++    """A stable read-only traffic snapshot is temporarily unavailable."""
+--- a/src/base_harness/report/reporter.py
++++ b/src/base_harness/report/reporter.py
+@@ -1585,11 +1585,10 @@
+             )
+ 
+         if self._store is None:
+-            reason = (
+-                "TRAFFIC_STORE_MISSING"
+-                if self._storage == "not_configured"
+-                else "TRAFFIC_STORE_UNREADABLE"
+-            )
++            reason = {
++                "not_configured": "TRAFFIC_STORE_MISSING",
++                "busy": "TRAFFIC_STORE_BUSY",
++            }.get(self._storage, "TRAFFIC_STORE_UNREADABLE")
+             return reject(reason, f"traffic storage {self._storage}")
+         raw_entry = self._store.get(
+             run_id=result.run_id,
+--- a/src/base_harness/server/api.py
++++ b/src/base_harness/server/api.py
+@@ -25,7 +25,13 @@
+ from urllib.parse import parse_qs, unquote, urlsplit
+ 
+ from base_harness.engine import RunManager
+-from base_harness.errors import EngineError, HarnessError, PlanningError, TrafficStoreUnreadable
++from base_harness.errors import (
++    EngineError,
++    HarnessError,
++    PlanningError,
++    TrafficStoreBusy,
++    TrafficStoreUnreadable,
++)
+ from base_harness.protocols import RunExporter
+ from base_harness.redaction import (
+     MASK,
+@@ -1125,6 +1131,10 @@
+             raise NotImplementedError("as_of_seq is not configured")
+         try:
+             raw = (reader or self.server.manager.search_traffic)(run_id, **filters)
++        except TrafficStoreBusy as exc:
++            raise _HttpApiError(
++                HTTPStatus.SERVICE_UNAVAILABLE, "traffic_store_busy", "traffic store is busy"
++            ) from exc
+         except TrafficStoreUnreadable as exc:
+             raise _HttpApiError(
+                 HTTPStatus.INTERNAL_SERVER_ERROR,
+--- a/src/base_harness/traffic/store.py
++++ b/src/base_harness/traffic/store.py
+@@ -3,10 +3,11 @@
+ from __future__ import annotations
+ 
+ import json
+-import shutil
++import os
+ import sqlite3
+ import stat
+ import tempfile
++import time
+ from collections.abc import Mapping
+ from contextlib import suppress
+ from dataclasses import dataclass
+@@ -15,7 +16,7 @@
+ from threading import RLock
+ from typing import Any
+ 
+-from base_harness.errors import HarnessError
++from base_harness.errors import HarnessError, TrafficStoreBusy
+ from base_harness.redaction import DEFAULT_MAX_BODY_BYTES, MASK, redact_traffic_record
+ from base_harness.types import freeze_mapping
+ 
+@@ -27,6 +28,8 @@
+     "서버 처리 시간이나 네트워크 RTT가 아니다."
+ )
+ 
++_SNAPSHOT_SECONDS = 1.0
++_SNAPSHOT_ATTEMPTS = 5
+ _DEFAULT_MAX_SEARCH_LIMIT = 500
+ _EXPECTED_COLUMNS = frozenset(
+     {
+@@ -156,6 +159,9 @@
+                     initial_stat = path.stat()
+                     if not stat.S_ISREG(initial_stat.st_mode):
+                         raise TrafficSchemaError("invalid traffic store file")
++                    self._check_rollback_journal(path)
++                    if initial_stat.st_size == 0:
++                        raise TrafficSchemaError("empty traffic store file")
+                     try:
+                         wal_stat = wal.stat()
+                     except FileNotFoundError:
+@@ -173,7 +179,7 @@
+         self._conn = sqlite3.connect(
+             destination,
+             uri=read_only and not memory,
+-            timeout=30.0,
++            timeout=0 if read_only and not memory else 30.0,
+             check_same_thread=False,
+             isolation_level=None,
+         )
+@@ -195,9 +201,40 @@
+                     raise TrafficSchemaError("incompatible traffic store schema")
+             else:
+                 self._init_and_verify_schema()
+-        except Exception:
++        except Exception as exc:
+             self._conn.close()
++            if read_only and not memory:
++                self._check_snapshot_error(exc)
+             raise
++
++    @staticmethod
++    def _check_rollback_journal(path: Path) -> None:
++        # The immutable SQLite reader would skip recovery. Leave it to the writer.
++        journal = Path(f"{path}-journal")
++        try:
++            info = journal.lstat()
++        except FileNotFoundError:
++            return
++        if not stat.S_ISREG(info.st_mode):
++            raise TrafficSchemaError("unsafe rollback journal")
++        if info.st_size:
++            raise TrafficStoreBusy("rollback journal present")
++
++    @staticmethod
++    def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
++        # Copy only the original extent even when another process appends continuously.
++        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++        with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
++            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
++                raise TrafficSchemaError("invalid snapshot source")
++            while size:
++                if time.monotonic() >= deadline:
++                    raise TrafficStoreBusy("snapshot copy deadline exceeded")
++                chunk = src.read(min(size, 1024 * 1024))
++                if not chunk:
++                    raise TrafficStoreBusy("snapshot source truncated")
++                dst.write(chunk)
++                size -= len(chunk)
+ 
+     def _private_wal_snapshot(self, path: Path, wal: Path) -> str:
+         """Read pending committed WAL frames without writing SQLite read marks to the source."""
+@@ -208,17 +245,22 @@
+ 
+         self._audit_dir = tempfile.TemporaryDirectory(prefix="traffic-audit-")
+         copy = Path(self._audit_dir.name) / "traffic.sqlite3"
+-        # A checkpoint, replacement, or writer racing either copy invalidates the pair.
+-        for _ in range(2):
++        deadline = time.monotonic() + _SNAPSHOT_SECONDS
++        for attempt in range(_SNAPSHOT_ATTEMPTS):
+             try:
+                 before = version(path), version(wal)
+-                shutil.copyfile(path, copy)
+-                shutil.copyfile(wal, str(copy) + "-wal")
+-                if before == (version(path), version(wal)):
++                self._copy_snapshot_file(path, copy, before[0][1], deadline)
++                self._copy_snapshot_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
++                self._check_rollback_journal(path)
++                if before == (version(path), version(wal)) and time.monotonic() < deadline:
+                     return copy.as_uri() + "?mode=ro"
+-            except FileNotFoundError:
++            except (FileNotFoundError, TrafficStoreBusy):
++                pass
++            remaining = deadline - time.monotonic()
++            if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
+                 break
+-        raise TrafficSchemaError("traffic WAL changed during snapshot creation")
++            time.sleep(min(0.01 * (2**attempt), remaining))
++        raise TrafficStoreBusy("stable traffic snapshot unavailable")
+ 
+     def _discard_private_snapshot(self) -> None:
+         if self._audit_dir is not None:
+@@ -237,8 +279,12 @@
+     def __enter__(self) -> TrafficStore:
+         return self
+ 
+-    def __exit__(self, *_: object) -> None:
+-        self.close()
++    def __exit__(self, _type: object, error: object, _traceback: object) -> None:
++        try:
++            if isinstance(error, (sqlite3.Error, TrafficSchemaError)):
++                self._check_snapshot_error(error)
++        finally:
++            self.close()
+ 
+     def close(self) -> None:
+         """Close the SQLite connection cleanly (idempotent)."""
+@@ -248,20 +294,27 @@
+                 self._discard_private_snapshot()
+                 self._closed = True
+ 
++    def _check_snapshot_error(self, error: BaseException) -> None:
++        self.verify_snapshot()
++        code = getattr(error, "sqlite_errorcode", 0)
++        if self._read_only and code and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
++            raise TrafficStoreBusy("traffic store is busy") from error
++
+     def verify_snapshot(self) -> None:
+         """Detect a concurrent checkpoint/replacement during a sidecar-free audit read."""
+         initial = self._snapshot_stat
+         if initial is not None:
+             try:
+                 current = Path(self._path).stat()
+-            except OSError as exc:
+-                raise TrafficSchemaError("traffic snapshot is no longer available") from exc
++            except FileNotFoundError as exc:
++                raise TrafficStoreBusy("traffic snapshot is no longer available") from exc
+             if (current.st_ino, current.st_size, current.st_ctime_ns) != (
+                 initial.st_ino,
+                 initial.st_size,
+                 initial.st_ctime_ns,
+             ):
+-                raise TrafficSchemaError("traffic snapshot changed during audit")
++                raise TrafficStoreBusy("traffic snapshot changed during audit")
++            self._check_rollback_journal(Path(self._path))
+ 
+     def _require_open(self) -> None:
+         if self._closed:
+--- a/tests/test_reporter_workflow.py
++++ b/tests/test_reporter_workflow.py
+@@ -789,6 +789,7 @@
+         return outcome
+ 
+     first = report()
++    assert first["status"] == "no_evidence"
+     assert first["search"]["scanned"] == 2000
+     assert first["search"]["coverage"] == "complete" and not first["search_truncated"]
+     _audit_rows(db, "run_one", 1, start=2000, target="/none")
+@@ -823,6 +824,7 @@
+     params = {"vulnerability_id": "v-none", "limit": 10, "status_code": 200}
+     first = client.get(url + "/traffic", params=params).json()
+     seq = first["search"]["as_of_seq"]
++    assert first["search"]["scanned"] == 10
+     assert first["matched_total"] == 35 and first["has_more"] and first["total"] == 10
+     _audit_rows(db, "run_one", 5, start=35, target="/none")
+     for offset, count, more in [(10, 10, True), (30, 5, False)]:
+@@ -870,6 +872,7 @@
+     assert (
+         rejected["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_MISSING"
+     )
++    assert _outcomes(rejected)["item"]["search"]["storage"] == "not_configured"
+     assert _outcomes(rejected)["item"]["search"]["coverage"] == "not_searched"
+     assert client.post(url + "/revalidate").status_code == 200
+     assert list(db.parent.glob("traffic.sqlite3*")) == []
+@@ -975,3 +978,269 @@
+     response = client.get("/runs/run_one/exports/csv")
+     assert response.status_code == 403 and response.json()["error"]["code"] == "unsafe_export_path"
+     assert original.read_text() == "private field"
++
++
++def test_audit_two_run_shared_database_scope(stack, monkeypatch):
++    import sqlite3
++    from contextlib import closing
++
++    manager, client, root = stack
++    db = root / "traffic.sqlite3"
++    _audit_rows(db, "run_one", 5000, last_text="selected")
++    _audit_rows(db, "run_two", 1, last_text="foreign-only")
++    # A later same-run row in another worker places the foreign row inside the pin.
++    with TrafficStore(db) as store:
++        pin = store.append(
++            run_id="run_one",
++            worker_run_id="other",
++            intent_id="i",
++            record=_tx("pin", "/other", "ordinary"),
++        ).seq
++    _audit_rows(db, "run_two", 1, start=1, last_text="foreign-only")
++    url = "/runs/run_one/traffic"
++    params = {"worker_run_id": "worker-none"}
++    page = client.get(url, params={**params, "limit": 1}).json()
++    assert page["matched_total"] == 5000 and page["search"]["as_of_seq"] == pin
++    text = client.get(url, params={**params, "text_query": "selected"}).json()
++    assert text["matched_total"] == 1 and text["search"]["coverage"] == "complete"
++    assert text["entries"][0]["transaction_id"] == "audit-4999"
++    with closing(sqlite3.connect(db)) as conn:
++        assert conn.execute(
++            "SELECT COUNT(*) FROM traffic_entries WHERE run_id='run_two'"
++        ).fetchone() == (2,)
++    monkeypatch.setattr(manager, "search_traffic_page", None)
++    unsupported = client.get(url, params={"as_of_seq": pin})
++    assert (
++        unsupported.status_code == 501 and unsupported.json()["error"]["code"] == "not_implemented"
++    )
++
++
++def test_audit_zero_bytes_and_rollback_journal(stack):
++    _, client, root = stack
++    db = root / "traffic.sqlite3"
++    journal = root / "traffic.sqlite3-journal"
++    # Abruptly exit with dirty pages spilled in DELETE-journal mode.
++    import subprocess
++    import sys
++
++    subprocess.run(
++        [
++            sys.executable,
++            "-c",
++            """
++import os, sqlite3, sys
++conn = sqlite3.connect(sys.argv[1])
++assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
++conn.execute("PRAGMA cache_size=2")
++conn.execute("CREATE TABLE fixture(payload BLOB)")
++conn.executemany("INSERT INTO fixture VALUES (zeroblob(4096))", [()] * 100)
++conn.commit()
++conn.execute("UPDATE fixture SET payload=randomblob(4096)")
++os._exit(0)
++""",
++            str(db),
++        ],
++        check=True,
++        timeout=5,
++    )
++    assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
++    before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
++    query = "/runs/run_one/traffic"
++    report = "/runs/run_one/report"
++    options = {
++        "bindings": {"v-none": [{"transaction_id": "absent"}]},
++        "vulnerability_ids": ["v-none"],
++    }
++    response = client.get(query)
++    assert response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
++    body = client.post(report, json=options).json()
++    search = _outcomes(body)["v-none"]["search"]
++    assert (search["storage"], search["coverage"]) == ("busy", "not_searched")
++    assert body["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_BUSY"
++    assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
++    # A separate SQLite client performs its normal rollback recovery.
++    import sqlite3
++    from contextlib import closing
++
++    with closing(sqlite3.connect(db)) as recovery:
++        assert recovery.execute("SELECT payload FROM fixture LIMIT 1").fetchone() == (bytes(4096),)
++    assert not journal.exists()
++    assert client.get(query).status_code == 200
++    db.write_bytes(b"")
++    response = client.get(query)
++    assert (
++        response.status_code == 500
++        and response.json()["error"]["code"] == "traffic_store_unreadable"
++    )
++    body = client.post(report, json=options).json()
++    assert _outcomes(body)["v-none"]["search"]["storage"] == "unreadable"
++    assert (
++        body["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_UNREADABLE"
++    )
++    assert {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")} == {db.name: b""}
++
++
++def test_audit_checkpoint_during_immutable_read(stack, monkeypatch):
++    _, client, root = stack
++    original = TrafficStore.count
++
++    def checkpoint(store, **scope):
++        counted = original(store, **scope)
++        _audit_rows(root / "traffic.sqlite3", "run_one", 1)
++        return counted
++
++    monkeypatch.setattr(TrafficStore, "count", checkpoint)
++    response = client.get("/runs/run_one/traffic")
++    assert response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
++
++
++def _audit_saturated_writer(db, ready, stop, progress):
++    import sqlite3
++    from contextlib import closing
++
++    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
++        conn.execute("PRAGMA wal_autocheckpoint=0")
++        while not stop.is_set():
++            seq = progress.value + 1
++            conn.execute(
++                "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
++                "source,created_at,method,url,status_code,record_json) "
++                "VALUES ('run_one','fixture','writer',?,'fixture','now','GET','/fixture',200,'{}')",
++                (f"writer-{seq}",),
++            )
++            progress.value = seq
++            ready.set()
++
++
++def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp_path):
++    import multiprocessing
++    import tempfile
++    import time
++
++    _, client, root = stack
++    private = tmp_path / "private"
++    private.mkdir()
++    monkeypatch.setattr(tempfile, "tempdir", str(private))
++    context = multiprocessing.get_context("spawn")
++    ready, stop = context.Event(), context.Event()
++    progress = context.Value("i", 0)
++    writer = context.Process(
++        target=_audit_saturated_writer, args=(root / "traffic.sqlite3", ready, stop, progress)
++    )
++    writer.start()
++    try:
++        assert ready.wait(5)
++        # Force at least one real commit inside each WAL-copy interval.
++        copy = TrafficStore._copy_snapshot_file
++
++        def overlapping_copy(source, target, size, deadline):
++            copy(source, target, size, deadline)
++            if source.name.endswith("-wal"):
++                start = progress.value
++                while progress.value == start and time.monotonic() < deadline:
++                    time.sleep(0.001)
++                assert progress.value > start
++
++        monkeypatch.setattr(TrafficStore, "_copy_snapshot_file", staticmethod(overlapping_copy))
++        start = time.monotonic()
++        response = client.get("/runs/run_one/traffic")
++        assert response.status_code == 503
++        assert response.json()["error"]["code"] == "traffic_store_busy"
++        assert time.monotonic() - start < 2
++        assert list(private.iterdir()) == []
++    finally:
++        stop.set()
++        writer.join(5)
++        if writer.is_alive():
++            writer.terminate()
++            writer.join(5)
++    assert writer.exitcode == 0
++    page = client.get("/runs/run_one/traffic", params={"worker_run_id": "writer"}).json()
++    assert page["matched_total"] == progress.value > 0
++    assert list(private.iterdir()) == []
++    monkeypatch.setattr(TrafficStore, "_copy_snapshot_file", staticmethod(copy))
++    with TrafficStore(root / "traffic.sqlite3") as idle_writer:
++        idle_writer.append(
++            run_id="run_one",
++            worker_run_id="idle",
++            intent_id="i",
++            record=_tx("stable-wal", "/none", "fixture"),
++        )
++        assert (
++            client.get("/runs/run_one/traffic", params={"transaction_id": "stable-wal"}).json()[
++                "matched_total"
++            ]
++            == 1
++        )
++        assert list(private.iterdir()) == []
++
++
++def test_audit_explicit_binding_shares_automatic_snapshot(stack, monkeypatch):
++    _, client, root = stack
++    db = root / "traffic.sqlite3"
++    original = TrafficStore.last_seq
++    with TrafficStore(db) as writer:
++
++        def append(tx_id):
++            return writer.append(
++                run_id="run_one",
++                intent_id="intent-x",
++                worker_run_id="worker-none",
++                record=_tx(tx_id, "/none", "fixture"),
++            ).seq
++
++        before = append("pre-snapshot")
++
++        def commit_after_pin(store, run_id):
++            pin = original(store, run_id)
++            assert append("after-pin") > pin
++            return pin
++
++        monkeypatch.setattr(TrafficStore, "last_seq", commit_after_pin)
++        body = client.post(
++            "/runs/run_one/report",
++            json={
++                "vulnerability_ids": ["v-none"],
++                "bindings": {
++                    "v-none": [{"transaction_id": "after-pin"}, {"transaction_id": "pre-snapshot"}]
++                },
++            },
++        ).json()
++        assert _outcomes(body)["v-none"]["search"]["as_of_seq"] == before
++        decisions = {b["transaction_id"]: b for b in body["report_revision"]["binding_outcomes"]}
++        assert decisions["after-pin"]["reason_code"] == "CROSS_RUN_OR_MISSING_TRAFFIC"
++        assert not decisions["after-pin"]["accepted"]
++        assert decisions["pre-snapshot"]["accepted"]
++
++
++def test_audit_expired_private_copy_budget(stack, monkeypatch, tmp_path):
++    import tempfile
++
++    import base_harness.traffic.store as storage
++
++    _, client, root = stack
++    with TrafficStore(root / "traffic.sqlite3") as writer:
++        writer.append(
++            run_id="run_one",
++            worker_run_id="idle",
++            intent_id="i",
++            record=_tx("deadline-row", "/none", "stored"),
++        )
++        source = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
++        private = tmp_path / "budget"
++        private.mkdir()
++        monkeypatch.setattr(tempfile, "tempdir", str(private))
++        # First read sets the deadline; the next chunk begins after it expired.
++        ticks = iter([0.0, 2.0])
++
++        def no_backoff(_):
++            pytest.fail("slept beyond the copy deadline")
++
++        clock = SimpleNamespace(monotonic=lambda: next(ticks, 2.0), sleep=no_backoff)
++        monkeypatch.setattr(storage, "time", clock)
++        response = client.get("/runs/run_one/traffic")
++        assert (
++            response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
++        )
++        assert {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")} == source
++        assert list(private.iterdir()) == []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -11,8 +12,16 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-from base_harness.errors import HarnessError
-from base_harness.redaction import mask_record, mask_text
+from base_harness.errors import HarnessError, TrafficReadWait
+from base_harness.original_receipts import reference_record
+from base_harness.redaction import (
+    mask_record,
+    mask_text,
+    public_log_path,
+    sanitize_output,
+    sanitize_output_markdown,
+    sanitize_output_text,
+)
 from base_harness.types import (
     EngineRunResult,
     EvidenceRef,
@@ -78,6 +87,29 @@ def resolve_pointer(document: Any, pointer: str) -> Any:
             current = current[int(token)]
         else:
             raise PointerError(f"no value at {pointer!r} (stopped at {token!r})")
+    return current
+
+
+def resolve_revision_pointer(document: Any, pointer: str) -> Any:
+    """Resolve an archived citation using RFC 6901 escape and array-index rules."""
+    if not pointer:
+        return document
+    if not pointer.startswith("/") or re.search(r"~(?![01])", pointer):
+        raise PointerError("invalid archived pointer")
+    current = document
+    for part in pointer[1:].split("/"):
+        token = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif (
+            isinstance(current, list)
+            and re.fullmatch(r"0|[1-9][0-9]*", token)
+            and len(token) <= len(str(len(current)))
+            and int(token) < len(current)
+        ):
+            current = current[int(token)]
+        else:
+            raise PointerError("unresolved archived pointer")
     return current
 
 
@@ -164,6 +196,14 @@ class EvidenceBindingSpec:
     quote: str = ""
     note: str = ""
 
+    quote_start: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.quote_start is not None and (
+            type(self.quote_start) is not int or self.quote_start < 0 or not self.quote
+        ):
+            raise ValueError("quote_start requires a nonnegative integer and a quote")
+
 
 @dataclass(frozen=True, slots=True)
 class EvidenceBindingOutcome:
@@ -180,6 +220,11 @@ class EvidenceBindingOutcome:
     reason_code: str
     detail: str
     snapshot_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.accepted:
+            object.__setattr__(self, "quote", "")
+        object.__setattr__(self, "detail", sanitize_output_text(self.detail))
 
 
 class VulnerabilityEvidenceStatus(StrEnum):
@@ -209,7 +254,11 @@ class VulnerabilityEvidenceOutcome:
     reason_codes: tuple[str, ...] = ()
     detail: str = ""
 
+    search: Mapping[str, Any] | None = None
+
     def __post_init__(self) -> None:
+        if self.search is not None:
+            object.__setattr__(self, "search", freeze_mapping(dict(self.search)))
         object.__setattr__(self, "status", VulnerabilityEvidenceStatus(self.status))
         object.__setattr__(
             self,
@@ -236,7 +285,10 @@ class ReportRevisionMetadata:
     revalidation_statuses: Mapping[str, str] = field(default_factory=dict)
     vulnerability_outcomes: tuple[VulnerabilityEvidenceOutcome, ...] = ()
 
+    quote_spans: Mapping[str, Any] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
+        object.__setattr__(self, "quote_spans", freeze_mapping(dict(self.quote_spans)))
         object.__setattr__(
             self,
             "revalidation_statuses",
@@ -440,6 +492,8 @@ def _matches_search_filters(
 def _deserialize_report_history(
     path: Path, *, expected_run_id: str | None = None
 ) -> ReportHistory:
+    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+        raise EvidenceBindingError("unsafe report history path")
     if not path.exists():
         return ReportHistory(run_id=expected_run_id or "")
     try:
@@ -497,8 +551,9 @@ def _deserialize_report_history(
                     VulnerabilityEvidenceOutcome(
                         vulnerability_id=str(vo.get("vulnerability_id", "")),
                         status=VulnerabilityEvidenceStatus(str(vo.get("status", ""))),
+                        search=vo.get("search"),
                         searched=bool(vo.get("searched", False)),
-                        search_filters=dict(vo.get("search_filters") or {}),
+                        search_filters=sanitize_output(dict(vo.get("search_filters") or {})),
                         discovered_count=int(vo.get("discovered_count", 0)),
                         search_truncated=bool(vo.get("search_truncated", False)),
                         accepted_count=int(vo.get("accepted_count", 0)),
@@ -510,7 +565,7 @@ def _deserialize_report_history(
                             str(x) for x in (vo.get("bound_snapshot_ids") or ())
                         ),
                         reason_codes=tuple(str(x) for x in (vo.get("reason_codes") or ())),
-                        detail=str(vo.get("detail", "")),
+                        detail=sanitize_output_text(str(vo.get("detail", ""))),
                     )
                 )
             except (ValueError, TypeError) as exc:
@@ -523,7 +578,7 @@ def _deserialize_report_history(
                 revision=int(item.get("revision", 0)),
                 run_id=rev_run_id,
                 created_at=str(item.get("created_at", "")),
-                note=str(item.get("note", "")),
+                note=sanitize_output_text(str(item.get("note", ""))),
                 json_path=str(item.get("json_path", "")),
                 markdown_path=str(item.get("markdown_path", "")),
                 vulnerabilities_count=int(item.get("vulnerabilities_count", 0)),
@@ -537,6 +592,7 @@ def _deserialize_report_history(
                     for k, v in (item.get("revalidation_statuses") or {}).items()
                 },
                 vulnerability_outcomes=tuple(vuln_outcomes),
+                quote_spans=item.get("quote_spans", {}),
             )
         )
     return ReportHistory(
@@ -558,28 +614,13 @@ def load_report_history(
 
 def _cell(value: object) -> str:
     return (
-        str(value)
+        sanitize_output_text(str(value))
         .replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("\r\n", "<br>")
         .replace("\r", "<br>")
         .replace("\n", "<br>")
     )
-
-
-def _mask_report_payload_urls(node: Any) -> Any:
-    """Recursively mask URL secrets across target/finding_target/url fields in report JSON."""
-    if isinstance(node, dict):
-        out: dict[str, Any] = {}
-        for key, value in node.items():
-            if key in {"target", "finding_target", "url"} and isinstance(value, str):
-                out[key] = _mask_target_or_text(value)
-            else:
-                out[key] = _mask_report_payload_urls(value)
-        return out
-    if isinstance(node, list):
-        return [_mask_report_payload_urls(item) for item in node]
-    return node
 
 
 def _render_revision_json(
@@ -593,8 +634,15 @@ def _render_revision_json(
     revalidation_entries: tuple[RevalidationHistoryEntry, ...],
     history: ReportHistory,
     issues: tuple[str, ...],
+    original_evidence: dict,
 ) -> str:
-    base_payload = _mask_report_payload_urls(to_jsonable(result))
+    base_payload = to_jsonable(result)
+    recorded_spans = {
+        sid: span for meta in history.revisions for sid, span in meta.quote_spans.items()
+    }
+    for snapshot in base_payload["evidence_snapshots"]:
+        if snapshot["snapshot_id"] in recorded_spans:
+            snapshot["quote_span"] = to_jsonable(recorded_spans[snapshot["snapshot_id"]])
     findings_summary = summarize_findings(result)
     status_counts = {
         s.value: sum(1 for vuln in result.vulnerabilities if vuln.status is s)
@@ -613,6 +661,7 @@ def _render_revision_json(
         "generated_at": created_at,
         "note": note,
         **base_payload,
+        "original_evidence": original_evidence,
         # Lifecycle `status` COMPLETED only means the engine settled; objective_outcome says
         # whether the objective was met (same semantics as the initial exporter report).
         "objective_outcome": result.objective_outcome.value,
@@ -620,7 +669,7 @@ def _render_revision_json(
         "synthesis_status": result.synthesis_status.value,
         "final_synthesis": masked_synthesis,
         "impact_scope": impact_scope(result),
-        "incomplete_work": _mask_report_payload_urls(to_jsonable(result.incomplete_work)),
+        "incomplete_work": to_jsonable(result.incomplete_work),
         "summary": {
             "objective_outcome": result.objective_outcome.value,
             "synthesis_status": result.synthesis_status.value,
@@ -648,7 +697,7 @@ def _render_revision_json(
         "revision_history": to_jsonable(history.revisions),
         "issues": list(issues),
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(sanitize_output(payload), indent=2, ensure_ascii=False) + "\n"
 
 
 def _render_workflow_lines(outcome: VulnerabilityEvidenceOutcome) -> list[str]:
@@ -663,6 +712,19 @@ def _render_workflow_lines(outcome: VulnerabilityEvidenceOutcome) -> list[str]:
     if outcome.reason_codes:
         parts.append("사유 코드 " + ", ".join(f"`{c}`" for c in outcome.reason_codes))
     lines = [f"- **증거 처리:** {_cell('; '.join(parts))}"]
+    if outcome.search is not None:
+        search = outcome.search
+        lines.append(
+            f"  - 저장소: {search['storage']}, 검색 범위: {search['coverage']}, "
+            f"검사 행: {search['scanned']}/{search['scan_limit']}, "
+            f"응답 없는 거래: {search['no_response_count']}, "
+            f"후보 수 제한: {'예' if search['candidate_limited'] else '아니요'}"
+        )
+        if search.get("next_action"):
+            lines.append(
+                f"  - 저장소 대기 사유: {_cell(search['reason'])}, "
+                f"후속 조치: {_cell(search['next_action'])}"
+            )
     if outcome.search_filters:
         filters = json.dumps(
             to_jsonable(outcome.search_filters), ensure_ascii=False, sort_keys=True
@@ -690,6 +752,7 @@ def _render_revision_markdown(
     revalidation_entries: tuple[RevalidationHistoryEntry, ...],
     history: ReportHistory,
     issues: tuple[str, ...],
+    original_evidence: dict,
 ) -> str:
     findings_summary = summarize_findings(result)
     snaps_by_id = {s.snapshot_id: s for s in result.evidence_snapshots}
@@ -724,6 +787,10 @@ def _render_revision_markdown(
         f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
         f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
     ]
+    refs = ", ".join(f"`{value}`" for value in original_evidence["ids"]) or original_evidence.get(
+        "reason", "제출 참조 없음"
+    )
+    lines.append(f"| 별도 보관 원본 참조 | {refs} |")
     if findings_summary.authenticated_exploration_incomplete:
         lines.append("| 인증 탐색 | 미완료 (브라우저 로그인 실패) |")
     if note:
@@ -772,7 +839,8 @@ def _render_revision_markdown(
             finding = vuln.finding
             lines.extend(
                 [
-                    f"### `{vuln.vulnerability_id}` {finding.title} [{finding.verdict.value}]",
+                    f"### `{_cell(vuln.vulnerability_id)}` {_cell(finding.title)} "
+                    f"[{finding.verdict.value}]",
                     "",
                     "- **저장된 HTTP 증거:**",
                 ]
@@ -796,16 +864,16 @@ def _render_revision_markdown(
                     f"- **상태:** `{vuln.status.value}`",
                     f"- **재검증 상태:** `{vuln.revalidation_status.value}`",
                     f"- **작업 / 워커 실행:** `{vuln.intent_id}` / `{vuln.worker_run_id}`",
-                    f"- **판단 근거:** {finding.rationale}",
+                    f"- **판단 근거:** {_cell(finding.rationale)}",
                 ]
             )
             if finding.reason_code:
                 lines.append(f"- **사유 코드:** `{finding.reason_code}`")
             if finding.remediation:
-                lines.append(f"- **개선 방안:** {finding.remediation}")
+                lines.append(f"- **개선 방안:** {_cell(finding.remediation)}")
             if finding.missing_evidence:
                 lines.append(
-                    f"- **부족한 증거:** {', '.join(finding.missing_evidence)}"
+                    f"- **부족한 증거:** {_cell(', '.join(finding.missing_evidence))}"
                 )
             lines.append(f"- **결합된 스냅샷 ID:** {', '.join(vuln.snapshot_ids) or '없음'}")
             workflow = outcomes_by_vuln.get(vuln.vulnerability_id)
@@ -868,7 +936,7 @@ def _render_revision_markdown(
                     lines.append(
                         f"  - `{rev_entry.entry_id}` [{rev_entry.status.value} / "
                         f"{rev_entry.reason_code}] 기록 시각 `{rev_entry.recorded_at}` "
-                        f"(새 스냅샷=`{fresh_id}`): {rev_entry.detail}"
+                        f"(새 스냅샷=`{fresh_id}`): {_cell(rev_entry.detail)}"
                     )
             lines.append("")
 
@@ -897,7 +965,7 @@ def _render_revision_markdown(
             preview = redact_event_data(summary.final_text, max_str_chars=200)
             lines.append(
                 f"- 라운드 {summary.round_index} `{summary.intent_id}` "
-                f"(`{summary.worker_run_id}`, {summary.stop_reason.value}): {preview}"
+                f"(`{summary.worker_run_id}`, {summary.stop_reason.value}): {_cell(preview)}"
             )
 
     if history.revisions:
@@ -920,11 +988,22 @@ def _render_revision_markdown(
 
 
 _BINDING_MAPPING_KEYS = frozenset(
-    {"transaction_id", "worker_run_id", "intent_id", "field", "quote", "note"}
+    {"transaction_id", "worker_run_id", "intent_id", "field", "quote", "note", "quote_start"}
 )
 MAX_AUTO_CANDIDATES_LIMIT = 50
 _AUTO_SEARCH_PAGE = 50
 _AUTO_SEARCH_MAX_SCAN = 2000
+
+
+def _citation_value(record: Mapping, field: str, quote: str) -> tuple[Any, str]:
+    public = sanitize_output(
+        {"masked_transaction": to_jsonable(record), "field": field, "quote": quote}
+    )
+    try:
+        value = resolve_revision_pointer(public["masked_transaction"], public["field"])
+    except PointerError:
+        value = None
+    return value, public["quote"]
 
 
 def _binding_spec_from_mapping(item: Mapping[Any, Any]) -> EvidenceBindingSpec:
@@ -932,6 +1011,8 @@ def _binding_spec_from_mapping(item: Mapping[Any, Any]) -> EvidenceBindingSpec:
     if unknown:
         raise ValueError(f"unsupported binding keys: {unknown}")
     for key, value in item.items():
+        if key == "quote_start" and type(value) is int:
+            continue
         if not isinstance(value, str):
             raise ValueError(f"binding field {key!r} must be a string")
     return EvidenceBindingSpec(**{str(k): v for k, v in item.items()})
@@ -963,8 +1044,14 @@ class TrafficReporter:
         self,
         traffic_store: TrafficStoreProtocol | Any,
         *,
+        storage: str | None = None,
+        wait_reason: TrafficReadWait | None = None,
+        original_receipt_public_key: bytes | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._original_receipt_public_key = original_receipt_public_key
+        self._wait_reason = wait_reason
+        self._storage = storage or ("available" if traffic_store is not None else "not_configured")
         self._store = traffic_store
         self._clock = clock
 
@@ -987,10 +1074,14 @@ class TrafficReporter:
         include_persisted_revalidation: bool = True,
         vulnerability_ids: Sequence[str] | None = None,
         max_auto_candidates: int = 5,
+        original_evidence_ids: Sequence[str] = (),
+        original_unavailable_reason: str | None = None,
     ) -> ReportRevisionResult:
         return self.verify_and_bind(
             result,
             bindings_by_vulnerability=bindings_by_vulnerability,
+            original_evidence_ids=original_evidence_ids,
+            original_unavailable_reason=original_unavailable_reason,
             auto_discover=auto_discover,
             revalidation=revalidation,
             out_dir=out_dir,
@@ -1022,6 +1113,8 @@ class TrafficReporter:
         if offset < 0:
             raise ValueError("offset must be >= 0")
 
+        if self._store is None:
+            return ()
         store_max_limit = int(getattr(self._store, "_max_search_limit", 500) or 500)
         has_client_filters = (
             target is not None or status_code is not None or bool(text_query)
@@ -1084,9 +1177,7 @@ class TrafficReporter:
         self,
         result: EngineRunResult,
         *,
-        bindings_by_vulnerability: Mapping[
-            str, Sequence[EvidenceBindingSpec | EvidenceRef]
-        ]
+        bindings_by_vulnerability: Mapping[str, Sequence[EvidenceBindingSpec | EvidenceRef]]
         | None = None,
         auto_discover: bool = True,
         revalidation: RunRevalidationReport
@@ -1099,8 +1190,16 @@ class TrafficReporter:
         include_persisted_revalidation: bool = True,
         vulnerability_ids: Sequence[str] | None = None,
         max_auto_candidates: int = 5,
+        original_evidence_ids: Sequence[str] = (),
+        original_unavailable_reason: str | None = None,
     ) -> ReportRevisionResult:
         """Verify scoped traffic evidence, create new immutable snapshots, and persist revisions."""
+        original_evidence = reference_record(
+            result.run_id,
+            original_evidence_ids,
+            original_unavailable_reason,
+            self._original_receipt_public_key,
+        )
         if (
             isinstance(max_auto_candidates, bool)
             or not isinstance(max_auto_candidates, int)
@@ -1146,6 +1245,21 @@ class TrafficReporter:
         existing_snaps_by_id: dict[str, EvidenceSnapshot] = {
             snap.snapshot_id: snap for snap in all_snapshots
         }
+        explicit_starts: dict[str, int] = {}
+        if effective_out_dir is not None and any(
+            isinstance(spec, EvidenceBindingSpec) and spec.quote_start is not None
+            for group in normalized_bindings.values()
+            for spec in group
+        ):
+            prior = load_report_history(effective_out_dir, expected_run_id=result.run_id)
+            explicit_starts = {
+                sid: span["start"]
+                for meta in prior.revisions
+                for sid, span in meta.quote_spans.items()
+                if isinstance(span, Mapping)
+                and span.get("source") == "explicit"
+                and type(span.get("start")) is int
+            }
         added_snapshots: list[EvidenceSnapshot] = []
         binding_outcomes: list[EvidenceBindingOutcome] = []
         issues: list[str] = []
@@ -1174,13 +1288,29 @@ class TrafficReporter:
                     if strict:
                         raise EvidenceBindingError(msg)
 
+        last_seq = getattr(self._store, "last_seq", None)
+        as_of_seq = last_seq(result.run_id) if callable(last_seq) else None
         for vuln in result.vulnerabilities:
+            search = {
+                "storage": self._storage,
+                "coverage": "not_searched",
+                "scanned": 0,
+                "scan_limit": _AUTO_SEARCH_MAX_SCAN,
+                "as_of_seq": as_of_seq,
+                "no_response_count": 0,
+                "candidate_limited": False,
+            }
+            if self._wait_reason is not None:
+                search.update(
+                    reason=self._wait_reason.value, next_action=self._wait_reason.next_action
+                )
             if selected_ids is not None and vuln.vulnerability_id not in selected_ids:
                 updated_vulns.append(vuln)
                 vuln_outcomes.append(
                     VulnerabilityEvidenceOutcome(
                         vulnerability_id=vuln.vulnerability_id,
                         status=VulnerabilityEvidenceStatus.SKIPPED,
+                        search=search,
                         bound_snapshot_ids=tuple(vuln.snapshot_ids),
                         detail="not selected by vulnerability_ids; record unchanged",
                     )
@@ -1192,19 +1322,20 @@ class TrafficReporter:
             vuln_evidence = list(vuln.finding.evidence)
 
             # Index existing populated snapshots already attached to this vulnerability.
-            populated_keys: set[tuple[str, str, str, str]] = set()
+            populated_keys: set[tuple[str, str, str, str, int | None]] = set()
             populated_tx_ids: set[str] = set()
             for sid in vuln_snap_ids:
                 existing = existing_snaps_by_id.get(sid)
                 if existing is not None and bool(existing.masked_transaction):
-                    populated_keys.add(
-                        (
-                            existing.worker_run_id,
-                            existing.transaction_id or existing.call_id,
-                            existing.field,
-                            existing.quote,
-                        )
+                    key = (
+                        existing.worker_run_id,
+                        existing.transaction_id or existing.call_id,
+                        existing.field,
+                        existing.quote,
                     )
+                    populated_keys.add((*key, None))
+                    if sid in explicit_starts:
+                        populated_keys.add((*key, explicit_starts[sid]))
                     populated_tx_ids.add(existing.transaction_id or existing.call_id)
 
             candidates: list[EvidenceBindingSpec] = []
@@ -1243,9 +1374,7 @@ class TrafficReporter:
                         )
                     )
                 else:
-                    raise TypeError(
-                        f"unsupported binding spec type {type(item).__name__!r}"
-                    )
+                    raise TypeError(f"unsupported binding spec type {type(item).__name__!r}")
 
             had_populated = bool(populated_keys)
             searched = False
@@ -1254,7 +1383,7 @@ class TrafficReporter:
             search_truncated = False
 
             # 3. Auto-discover scoped traffic if vulnerability has no populated snapshot yet.
-            if auto_discover and not populated_keys and not candidates:
+            if self._store is not None and auto_discover and not populated_keys and not candidates:
                 searched = True
                 search_filters = {
                     "run_id": result.run_id,
@@ -1266,38 +1395,50 @@ class TrafficReporter:
                 usable: list[TrafficEntryView] = []
                 store_max = int(getattr(self._store, "_max_search_limit", 500) or 500)
                 batch_size = max(1, min(_AUTO_SEARCH_PAGE, store_max))
+                scope = {
+                    "run_id": result.run_id,
+                    "intent_id": vuln.intent_id or None,
+                    "worker_run_id": vuln.worker_run_id or None,
+                }
+                if as_of_seq is not None:
+                    scope["as_of_seq"] = as_of_seq
                 scanned = 0
-                while len(usable) <= max_auto_candidates and scanned < _AUTO_SEARCH_MAX_SCAN:
-                    raw_batch = list(
-                        self._store.search(
-                            run_id=result.run_id,
-                            intent_id=vuln.intent_id or None,
-                            worker_run_id=vuln.worker_run_id or None,
-                            limit=batch_size,
-                            offset=scanned,
-                        )
-                    )
-                    if not raw_batch:
-                        break
-                    for raw in raw_batch:
+                search["coverage"] = "complete"
+                while scanned < _AUTO_SEARCH_MAX_SCAN:
+                    take = min(batch_size, _AUTO_SEARCH_MAX_SCAN - scanned)
+                    batch = self._store.search(**scope, limit=take, offset=scanned)
+                    consumed = 0
+                    for raw in batch:
+                        consumed += 1
+                        scanned += 1
                         view = _normalize_traffic_entry(raw, fallback_run_id=result.run_id)
-                        if view.run_id != result.run_id:
-                            continue
-                        if not _matches_search_filters(
-                            view,
-                            target=vuln.finding.target,
-                            status_code=None,
-                            text_query=None,
+                        if view.run_id != result.run_id or not _matches_search_filters(
+                            view, target=vuln.finding.target, status_code=None, text_query=None
                         ):
                             continue
-                        if isinstance(view.masked_record.get("response"), Mapping):
+                        if not isinstance(view.masked_record.get("response"), Mapping):
+                            search["no_response_count"] += 1
+                        else:
                             usable.append(view)
                             if len(usable) > max_auto_candidates:
+                                search["candidate_limited"] = True
                                 break
-                    scanned += len(raw_batch)
-                    if len(raw_batch) < batch_size:
+                    if search["candidate_limited"] or len(batch) < take:
                         break
-                search_truncated = len(usable) > max_auto_candidates
+                search["scanned"] = scanned
+                if consumed < len(batch):
+                    search["coverage"] = "scan_limited"
+                elif scanned == _AUTO_SEARCH_MAX_SCAN or search["candidate_limited"]:
+                    has_after = getattr(self._store, "has_after", None)
+                    if has_after is not None and batch:
+                        remaining = has_after(after_seq=batch[-1].seq, **scope)
+                    else:
+                        remaining = bool(self._store.search(**scope, limit=1, offset=scanned))
+                    if remaining:
+                        search["coverage"] = "scan_limited"
+                search_truncated = (
+                    search["coverage"] == "scan_limited" or search["candidate_limited"]
+                )
                 usable = usable[:max_auto_candidates]
                 discovered_count = len(usable)
                 for entry in usable:
@@ -1332,14 +1473,16 @@ class TrafficReporter:
                     vuln_added_ids.append(new_snap.snapshot_id)
                     if new_snap.snapshot_id not in vuln_snap_ids:
                         vuln_snap_ids.append(new_snap.snapshot_id)
-                    populated_keys.add(
-                        (
-                            new_snap.worker_run_id,
-                            new_snap.transaction_id,
-                            new_snap.field,
-                            new_snap.quote,
-                        )
+                    key = (
+                        new_snap.worker_run_id,
+                        new_snap.transaction_id,
+                        new_snap.field,
+                        new_snap.quote,
                     )
+                    populated_keys.add((*key, None))
+                    if spec.quote_start is not None:
+                        explicit_starts[new_snap.snapshot_id] = spec.quote_start
+                        populated_keys.add((*key, spec.quote_start))
                     new_ref = EvidenceRef(
                         call_id=new_snap.call_id,
                         note=new_snap.note,
@@ -1390,21 +1533,33 @@ class TrafficReporter:
                 detail = "vulnerability already has verified snapshot(s); nothing new bound"
             elif not own:
                 status = VulnerabilityEvidenceStatus.NO_EVIDENCE
-                detail = (
-                    "search returned no usable traffic"
-                    if searched
-                    else "no candidate evidence and auto-discovery disabled"
-                )
+                if self._storage != "available":
+                    detail = "traffic unavailable for verification"
+                elif search["no_response_count"]:
+                    detail = "matching requests have no recorded response"
+                elif search["coverage"] == "scan_limited":
+                    detail = "no usable evidence within the inspected range"
+                elif searched:
+                    detail = "search returned no usable traffic"
+                else:
+                    detail = "no candidate evidence and auto-discovery disabled"
             else:
                 status = VulnerabilityEvidenceStatus.REJECTED
                 detail = f"all {len(own)} candidate evidence item(s) rejected"
-            if search_truncated:
-                detail += f"; search truncated at {max_auto_candidates} candidates"
+            if self._storage != "available":
+                detail += f"; traffic storage {self._storage}"
+            if search["coverage"] == "scan_limited":
+                detail += f"; partial search ({search['scanned']} rows examined)"
+            if search["candidate_limited"]:
+                detail += f"; candidate limit {max_auto_candidates}"
+            if search["no_response_count"]:
+                detail += f"; {search['no_response_count']} matching transactions without responses"
             vuln_outcomes.append(
                 VulnerabilityEvidenceOutcome(
                     vulnerability_id=vuln.vulnerability_id,
                     status=status,
                     searched=searched,
+                    search=search,
                     search_filters=search_filters,
                     discovered_count=discovered_count,
                     search_truncated=search_truncated,
@@ -1433,6 +1588,9 @@ class TrafficReporter:
             evidence_snapshots=tuple(all_snapshots),
         )
 
+        verify_snapshot = getattr(self._store, "verify_snapshot", None)
+        if verify_snapshot is not None:
+            verify_snapshot()
         created_at = _utc_now_iso(self._clock)
         revision = 1
         json_path_str = ""
@@ -1457,6 +1615,8 @@ class TrafficReporter:
                 out_dir=effective_out_dir,
                 created_at=created_at,
                 note=note or "Traffic verification and report revision",
+                original_evidence=original_evidence,
+                explicit_starts=explicit_starts,
                 added_snapshot_ids=tuple(s.snapshot_id for s in added_snapshots),
                 binding_outcomes=tuple(binding_outcomes),
                 vulnerability_outcomes=tuple(vuln_outcomes),
@@ -1486,7 +1646,7 @@ class TrafficReporter:
         result: EngineRunResult,
         vuln: VulnerabilityRecord,
         spec: EvidenceBindingSpec,
-        existing_keys: set[tuple[str, str, str, str]],
+        existing_keys: set[tuple[str, str, str, str, int | None]],
         next_seq: int,
         taken_ids: Mapping[str, Any] | None = None,
     ) -> tuple[EvidenceBindingOutcome, EvidenceSnapshot | None]:
@@ -1532,6 +1692,12 @@ class TrafficReporter:
                 f"vulnerability intent_id {vuln.intent_id!r}",
             )
 
+        if self._store is None:
+            reason = {
+                "not_configured": "TRAFFIC_STORE_MISSING",
+                "busy": "TRAFFIC_STORE_BUSY",
+            }.get(self._storage, "TRAFFIC_STORE_UNREADABLE")
+            return reject(reason, f"traffic storage {self._storage}")
         raw_entry = self._store.get(
             run_id=result.run_id,
             worker_run_id=vuln.worker_run_id,
@@ -1619,11 +1785,23 @@ class TrafficReporter:
                 "evidence quote requires a non-empty JSON Pointer field",
             )
 
+        if spec.quote_start is not None:
+            value, quote = _citation_value(entry.masked_record, effective_field, spec.quote)
+            if (
+                not isinstance(value, str)
+                or not quote
+                or not value.startswith(quote, spec.quote_start)
+            ):
+                return reject(
+                    "QUOTE_POSITION_MISMATCH", "quote does not match the requested position"
+                )
+
         dedup_key = (
             vuln.worker_run_id,
             entry.transaction_id or spec.transaction_id,
             effective_field,
             spec.quote,
+            spec.quote_start,
         )
         if dedup_key in existing_keys:
             return (
@@ -1785,6 +1963,8 @@ class TrafficReporter:
         out_dir: Path,
         created_at: str,
         note: str,
+        original_evidence: dict,
+        explicit_starts: dict[str, int],
         added_snapshot_ids: tuple[str, ...],
         binding_outcomes: tuple[EvidenceBindingOutcome, ...],
         revalidation_entries: tuple[RevalidationHistoryEntry, ...],
@@ -1806,9 +1986,13 @@ class TrafficReporter:
         are ordered (rev-NNNN.{json,md} -> run-report.{json,md} -> report.history.json) and are
         not a multi-file atomic transaction.
         """
+        if out_dir.is_symlink():
+            raise EvidenceBindingError("unsafe report directory")
         out_dir.mkdir(parents=True, exist_ok=True)
         with _get_path_lock(out_dir):
             revisions_dir = out_dir / "revisions"
+            if revisions_dir.is_symlink():
+                raise EvidenceBindingError("unsafe revisions directory")
             revisions_dir.mkdir(parents=True, exist_ok=True)
             history_path = revisions_dir / "report.history.json"
             latest_json_path = out_dir / RUN_REPORT_JSON_NAME
@@ -1820,6 +2004,8 @@ class TrafficReporter:
                 latest_md_path if latest_md_path.exists() else out_dir / "run.report.md"
             )
 
+            if prior_json_path.is_symlink() or prior_md_path.is_symlink():
+                raise EvidenceBindingError("unsafe initial report path")
             prior_history = _deserialize_report_history(
                 history_path, expected_run_id=result.run_id
             )
@@ -1831,10 +2017,11 @@ class TrafficReporter:
                     with_existing_id = ""
                     try:
                         existing_doc = json.loads(prior_json_path.read_text(encoding="utf-8"))
-                        if isinstance(existing_doc, Mapping):
-                            with_existing_id = str(existing_doc.get("run_id", ""))
-                    except ValueError:
-                        with_existing_id = ""
+                        if not isinstance(existing_doc, Mapping):
+                            raise ValueError("expected a report object")
+                        with_existing_id = str(existing_doc.get("run_id", ""))
+                    except ValueError as exc:
+                        raise EvidenceBindingError("invalid initial report JSON") from exc
                     if with_existing_id and with_existing_id != result.run_id:
                         raise EvidenceBindingError(
                             f"existing report {prior_json_path} belongs to run_id "
@@ -1844,10 +2031,14 @@ class TrafficReporter:
                 rev0_md = revisions_dir / "run-report-rev-0000.md"
                 if prior_json_path.exists():
                     _atomic_write_text(
-                        rev0_json, prior_json_path.read_text(encoding="utf-8")
+                        rev0_json,
+                        json.dumps(sanitize_output(existing_doc), ensure_ascii=False) + "\n",
                     )
                 if prior_md_path.exists():
-                    _atomic_write_text(rev0_md, prior_md_path.read_text(encoding="utf-8"))
+                    archived_md = sanitize_output_markdown(
+                        prior_md_path.read_text(encoding="utf-8"), result
+                    )
+                    _atomic_write_text(rev0_md, archived_md)
                 revisions_list.append(
                     ReportRevisionMetadata(
                         revision=0,
@@ -1877,7 +2068,35 @@ class TrafficReporter:
             reports_map["revision_markdown"] = str(rev_md_path)
             enriched_result = replace(result, reports=reports_map)
 
+            # Save offsets in the exact public string that the immutable archive will contain.
+            # Older accepted snapshots keep their original recorded span (or its absence).
+            new_ids = set(added_snapshot_ids)
+            quote_spans = {}
+            for snapshot in enriched_result.evidence_snapshots:
+                if snapshot.snapshot_id not in new_ids or not snapshot.quote:
+                    continue
+                value, quote = _citation_value(
+                    snapshot.masked_transaction, snapshot.field, snapshot.quote
+                )
+                start = explicit_starts.get(snapshot.snapshot_id)
+                if start is not None:
+                    span = {
+                        "start": start,
+                        "end": start + len(quote),
+                        "unit": "codepoint",
+                        "source": "explicit",
+                    }
+                else:
+                    first = value.find(quote) if isinstance(value, str) and quote else -1
+                    span = (
+                        {"start": first, "end": first + len(quote), "unit": "codepoint"}
+                        if first >= 0 and value.find(quote, first + 1) < 0
+                        else None
+                    )
+                quote_spans[snapshot.snapshot_id] = span
+
             meta = ReportRevisionMetadata(
+                quote_spans=quote_spans,
                 revision=next_revision,
                 run_id=result.run_id,
                 created_at=created_at,
@@ -1901,6 +2120,7 @@ class TrafficReporter:
             )
 
             json_text = _render_revision_json(
+                original_evidence=original_evidence,
                 result=enriched_result,
                 revision=next_revision,
                 created_at=created_at,
@@ -1912,6 +2132,7 @@ class TrafficReporter:
                 issues=issues,
             )
             md_text = _render_revision_markdown(
+                original_evidence=original_evidence,
                 result=enriched_result,
                 revision=next_revision,
                 created_at=created_at,
@@ -1922,9 +2143,22 @@ class TrafficReporter:
                 history=updated_history,
                 issues=issues,
             )
-            history_text = (
-                json.dumps(to_jsonable(updated_history), indent=2, ensure_ascii=False) + "\n"
-            )
+            public_history = sanitize_output(to_jsonable(updated_history))
+            for revision_meta, public in zip(
+                updated_history.revisions, public_history["revisions"], strict=True
+            ):
+                for key in ("json_path", "markdown_path"):
+                    stored = getattr(revision_meta, key)
+                    if stored:
+                        path = Path(stored)
+                        if path.is_relative_to(out_dir):
+                            path = path.relative_to(out_dir)
+                        public[key] = (
+                            public_log_path(path.as_posix())
+                            if not path.is_absolute() and ".." not in path.parts
+                            else ""
+                        )
+            history_text = json.dumps(public_history, indent=2, ensure_ascii=False) + "\n"
 
             # Ordered per-file atomic writes: immutable revision files, canonical reports, history.
             _atomic_write_text(rev_json_path, json_text)

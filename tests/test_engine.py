@@ -1332,6 +1332,17 @@ def test_ui_events_redact_secrets_and_manager_returns_defensive_copies(tmp_path:
         assert "super-secret-cookie" not in serialized_events
         assert "X" * 600 not in serialized_events
         assert "[masked]" in serialized_events
+        event_path = tmp_path / "red1" / "engine.events.jsonl"
+        persisted = [
+            json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()
+        ]
+        assert [event["seq"] for event in persisted] == list(range(1, len(events) + 1))
+        assert [event["event"] for event in persisted] == [event.event for event in events]
+        assert all(event["run_id"] == "red1" for event in persisted)
+        persisted_text = event_path.read_text(encoding="utf-8")
+        for secret in ("top-secret-jwt", "super-secret-cookie", "X" * 600):
+            assert secret not in persisted_text
+        assert "[masked]" in persisted_text
 
         state = manager.get_state("red1")
         assert "super-secret-cookie" not in state.summaries[0].tool_activities[0].preview

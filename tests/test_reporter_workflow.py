@@ -6,7 +6,11 @@ engine, and the HTTP API is exercised over the loopback `LocalRunServer`.
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import json
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
@@ -23,6 +27,7 @@ from base_harness.errors import EngineError
 from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.traffic import TrafficStore
 from base_harness.types import (
+    EngineEvent,
     EngineRunResult,
     EngineStopReason,
     EvidenceSnapshot,
@@ -539,3 +544,792 @@ for _name in (
     "export_run", "shutdown", "get_report_history",
 ):
     setattr(_LegacyManager, _name, _delegate(_name))
+
+
+def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkeypatch):
+    manager, client, first = stack
+    secret = "test-credential-47"
+    path = "/home/fixture/audit-note"
+    note = f"Review complete token={secret} at {path}"
+    omitted = "unique rejected candidate"
+    evidence = "/etc/passwd"
+    markers = {
+        "objective": "objective-canary",
+        "synthesis": "synthesis-canary",
+        "event": "event-canary",
+        "rationale": "rationale-canary",
+    }
+    original_run = ScriptedEngine.run
+
+    def fixture_run(engine, spec, *, run_id, on_event, **kwargs):
+        base = original_run(engine, spec, run_id=run_id, **kwargs)
+        with TrafficStore(engine._run_dir / "traffic.sqlite3") as store:
+            store.append(
+                run_id=run_id,
+                intent_id="intent-x",
+                worker_run_id="worker-a",
+                record=_tx("tx-path", evidence, evidence),
+            )
+        on_event(
+            EngineEvent(
+                seq=1,
+                ts="fixture",
+                run_id=run_id,
+                event="fixture",
+                data={"detail": "Bearer event-canary"},
+            )
+        )
+        first_vuln = base.vulnerabilities[0]
+        finding = replace(
+            first_vuln.finding,
+            rationale='Review complete {"password":"rationale-canary"}',
+            target=HOST + evidence,
+        )
+        return replace(
+            base,
+            state=replace(base.state, final_synthesis=note + r" C:\Users\fixture\synthesis-canary"),
+            vulnerabilities=(replace(first_vuln, finding=finding),),
+        )
+
+    monkeypatch.setattr(ScriptedEngine, "run", fixture_run)
+    manager.run(
+        ObjectiveSpec("Review https://site.test/?token=objective-canary"), run_id="audit_fixture"
+    )
+    run_dir = first.parent / "audit_fixture"
+    url = "/runs/audit_fixture"
+
+    def public(response):
+        assert response.status_code == 200, response.text
+        return response
+
+    def assert_clean(data):
+        for field, token in {
+            **markers,
+            "note": secret,
+            "local path": path,
+            "quote": omitted,
+        }.items():
+            assert token not in data, field
+
+    result = public(client.get(url + "/result")).json()
+    assert "Review complete" in result["final_synthesis"]
+    assert_clean(json.dumps(result))
+    bindings = [
+        {"transaction_id": "tx-path", "field": "/response/body/text", "quote": quote}
+        for quote in (evidence, omitted)
+    ]
+    report = public(
+        client.post(url + "/report", json={"note": note, "bindings": {"v-a": bindings}})
+    )
+    assert_clean(report.text)
+    accepted, rejected = report.json()["report_revision"]["binding_outcomes"]
+    assert accepted["accepted"] and accepted["quote"] == evidence
+    assert not rejected["accepted"] and rejected["quote"] == "" and rejected["quote_omitted"]
+    for suffix in (
+        "/events",
+        "/report/revisions",
+        "/exports/json",
+        "/exports/markdown",
+        "/exports/csv",
+    ):
+        response = public(client.get(url + suffix))
+        assert_clean(response.text)
+        if suffix.startswith("/exports"):
+            assert evidence in response.text
+        if suffix == "/exports/csv":
+            (row,) = csv.DictReader(io.StringIO(response.text))
+            assert row["target"] == HOST + evidence
+            assert row["evidence_quotes"] == "/response/body/text: " + evidence
+            assert "Review complete" in row["rationale"]
+        if suffix == "/exports/markdown":
+            lines = response.text.splitlines()
+            assert f"- **대상:** `{HOST}{evidence}`" in lines
+            assert any(
+                "근거 필드 /response/body/text" in line and line.endswith(evidence)
+                for line in lines
+            )
+            assert any("판단 근거" in line and "Review complete" in line for line in lines)
+    zip_bytes = public(client.get(url + "/exports/evidence_zip")).content
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        for member in archive.namelist():
+            assert_clean(archive.read(member).decode())
+        snapshot = json.loads(
+            archive.read(
+                next(n for n in archive.namelist() if n.startswith("evidence/") and "0002_" in n)
+            )
+        )
+        assert (
+            snapshot["quote"]
+            == evidence
+            == snapshot["masked_transaction"]["response"]["body"]["text"]
+        )
+    for file in run_dir.rglob("*"):
+        if file.suffix in {".json", ".md", ".jsonl", ".csv"}:
+            assert_clean(file.read_text())
+    # Simulate an existing report written by an older release. Downloads must read
+    # that file (including its revision-only fields) without modifying its bytes.
+    saved = run_dir / "run-report.json"
+    doc = json.loads(saved.read_bytes())
+    doc["legacy_marker"] = "old file"
+    doc["issues"] = [note]
+    doc["binding_outcomes"][1]["quote"] = omitted
+    saved.write_text(json.dumps(doc))
+    before = hashlib.sha256(saved.read_bytes()).digest()
+    downloaded = public(client.get(url + "/exports/json"))
+    assert downloaded.json()["legacy_marker"] == "old file"
+    assert_clean(downloaded.text)
+    assert hashlib.sha256(saved.read_bytes()).digest() == before
+
+    history = run_dir / "revisions/report.history.json"
+    old_history = json.loads(history.read_bytes())
+    old_history["revisions"][-1]["note"] = note
+    old_history["revisions"][-1]["binding_outcomes"][1]["quote"] = omitted
+    history.write_text(json.dumps(old_history))
+    before = history.read_bytes()
+    assert_clean(public(client.get(url + "/report/revisions")).text)
+    assert history.read_bytes() == before
+    public(client.post(url + "/report", json={"note": "next revision"}))
+    assert_clean(history.read_text())
+
+
+
+def test_legacy_zip_download_checks_disk_members_and_preserves_source(stack, monkeypatch):
+    manager, client, run_dir = stack
+    url = "/runs/run_one"
+    secret = "test-legacy-token"
+    path = "/home/fixture/archived"
+    note = f"token={secret} at {path}"
+    current = client.get(url + "/exports/evidence_zip")
+    assert current.status_code == 200
+    zip_bytes = current.content
+    # A custom exporter can return an existing archive. Recheck its actual
+    # contents, including its comment and member metadata, at download time.
+    from base_harness.types import ExportArtifact, ExportFormat
+
+    legacy_zip = run_dir / "legacy.zip"
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as source, zipfile.ZipFile(legacy_zip, "w") as old:
+        manifest = json.loads(source.read("manifest.json"))
+        old.comment = note.encode()
+        for member in manifest["members"]:
+            name = member["arcname"]
+            data = source.read(name)
+            if name == "vulnerabilities.csv":
+                data = data.replace(b"missing headers", note.encode())
+            elif name.endswith(".json") and name.startswith("evidence/"):
+                item = json.loads(data)
+                item["note"] = note
+                data = json.dumps(item).encode()
+            member.update(size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            old.writestr(name, data)
+        old.writestr("manifest.json", json.dumps(manifest))
+    artifact = ExportArtifact(format=ExportFormat.EVIDENCE_ZIP, path=str(legacy_zip))
+    monkeypatch.setattr(manager, "export_run", lambda run_id, fmt: artifact)
+    before = legacy_zip.read_bytes()
+    download = client.get(url + "/exports/evidence_zip")
+    assert download.status_code == 200
+    public_zip = download.content
+    with zipfile.ZipFile(io.BytesIO(public_zip)) as z:
+        assert z.comment == b""
+        for m in json.loads(z.read("manifest.json"))["members"]:
+            member_bytes = z.read(m["arcname"])
+            assert secret not in member_bytes.decode() and path not in member_bytes.decode()
+            assert m["sha256"] == hashlib.sha256(member_bytes).hexdigest()
+    assert legacy_zip.read_bytes() == before
+
+
+def _audit_rows(db, run_id, count, *, start=0, last_text="", target="/elsewhere", response=True):
+    """Write bounded-search fixtures directly to the existing v1 schema."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db)) as conn, conn:
+        for i in range(start, start + count):
+            tx = _tx(f"audit-{i}", target, last_text if i == start + count - 1 else "ordinary")
+            # This fixture represents already stored traffic and contains no credentials.
+            tx["request"]["headers"] = []
+            if response:
+                tx["response"]["headers"] = []
+            else:
+                tx.pop("response")
+            conn.execute(
+                "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+                "source,created_at,method,url,status_code,record_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "intent-x",
+                    "worker-none",
+                    tx["transaction_id"],
+                    "tool",
+                    "fixture",
+                    "GET",
+                    HOST + target,
+                    200 if response else None,
+                    json.dumps(tx),
+                ),
+            )
+
+
+def test_audit_search_boundaries_and_readonly_snapshot(stack):
+    _, client, root = stack
+    url = "/runs/run_one"
+    db = root / "traffic.sqlite3"
+    params = {"worker_run_id": "worker-none", "text_query": "last-match"}
+    _audit_rows(db, "run_one", 2000)
+
+    def report():
+        r = client.post(url + "/report", json={"vulnerability_ids": ["v-none"]})
+        assert r.status_code == 200, r.text
+        outcome = _outcomes(r.json())["v-none"]
+        persisted = json.loads((root / "run-report.json").read_bytes())["vulnerability_outcomes"]
+        assert (
+            next(v["search"] for v in persisted if v["vulnerability_id"] == "v-none")
+            == outcome["search"]
+        )
+        return outcome
+
+    first = report()
+    assert first["status"] == "no_evidence"
+    assert first["search"]["scanned"] == 2000
+    assert first["search"]["coverage"] == "complete" and not first["search_truncated"]
+    _audit_rows(db, "run_one", 1, start=2000, target="/none")
+    limited = report()
+    assert limited["status"] == "no_evidence" and limited["search_truncated"]
+    assert limited["search"]["coverage"] == "scan_limited"
+    assert not limited["search"]["candidate_limited"]
+    _audit_rows(db, "run_one", 2999, start=2001, last_text="last-match")
+    page = client.get(url + "/traffic", params=params).json()
+    assert page["matched_total"] == page["total"] == 1
+    assert page["entries"][0]["transaction_id"] == "audit-4999"
+    assert page["has_more"] is False and page["search"]["coverage"] == "complete"
+
+    _audit_rows(db, "run_one", 1, start=5000, last_text="later-only")
+    files_before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    later = client.get(url + "/traffic", params={**params, "text_query": "later-only"}).json()
+    assert later["matched_total"] is None and later["has_more"] is None and later["total"] == 0
+    assert later["search"]["scanned"] == later["search"]["scan_limit"] == 5000
+    assert later["search"]["coverage"] == "scan_limited"
+    resumed = client.get(
+        url + "/traffic", params={**params, "as_of_seq": page["search"]["as_of_seq"]}
+    )
+    assert resumed.json() == page
+    assert files_before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+
+
+def test_audit_sql_pages_and_report_candidate_metadata(stack):
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    url = "/runs/run_one"
+    _audit_rows(db, "run_one", 35, target="/none")
+    params = {"vulnerability_id": "v-none", "limit": 10, "status_code": 200}
+    first = client.get(url + "/traffic", params=params).json()
+    seq = first["search"]["as_of_seq"]
+    assert first["search"]["scanned"] == 10
+    assert first["matched_total"] == 35 and first["has_more"] and first["total"] == 10
+    _audit_rows(db, "run_one", 5, start=35, target="/none")
+    for offset, count, more in [(10, 10, True), (30, 5, False)]:
+        page = client.get(
+            url + "/traffic", params={**params, "offset": offset, "as_of_seq": seq}
+        ).json()
+        assert page["matched_total"] == 35 and page["total"] == page["returned_count"] == count
+        assert (
+            page["has_more"] is more and page["entries"][0]["transaction_id"] == f"audit-{offset}"
+        )
+    outcome = _outcomes(
+        client.post(url + "/report", json={"vulnerability_ids": ["v-none"]}).json()
+    )["v-none"]
+    assert outcome["search_truncated"] and outcome["search"]["candidate_limited"]
+    assert outcome["accepted_count"] == 5
+    assert client.get(url + "/traffic", params={"as_of_seq": "-1"}).status_code == 400
+
+
+def test_missing_empty_corrupt_and_response_only_audit_states(stack):
+    manager, client, root = stack
+
+    class OfflineEngine:
+        def run(self, spec, *, run_id, **kwargs):
+            v = _with_run(_vuln("item", "worker-none", "/none"), run_id)
+            v = replace(v, finding=replace(v.finding, check="fixture-unsupported"))
+            return EngineRunResult(
+                run_id=run_id,
+                objective=spec,
+                status=RunLifecycleStatus.COMPLETED,
+                stop_reason=EngineStopReason.PLANNER_COMPLETED,
+                state=ExplorationState(run_id=run_id),
+                vulnerabilities=(v,),
+            )
+
+    manager._factory = lambda *_: OfflineEngine()
+    manager.run(ObjectiveSpec("offline audit"), run_id="audit_empty")
+    url = "/runs/audit_empty"
+    db = root.parent / "audit_empty" / "traffic.sqlite3"
+    page = client.get(url + "/traffic").json()
+    assert page["matched_total"] is None and page["has_more"] is False
+    assert page["search"]["storage"] == "not_configured" and page["search"]["as_of_seq"] is None
+    rejected = client.post(
+        url + "/report", json={"bindings": {"item": [{"transaction_id": "absent"}]}}
+    ).json()
+    assert (
+        rejected["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_MISSING"
+    )
+    assert _outcomes(rejected)["item"]["search"]["storage"] == "not_configured"
+    assert _outcomes(rejected)["item"]["search"]["coverage"] == "not_searched"
+    assert client.post(url + "/revalidate").status_code == 200
+    assert list(db.parent.glob("traffic.sqlite3*")) == []
+    with TrafficStore(db):
+        pass
+    page = client.get(url + "/traffic").json()
+    assert page["matched_total"] == 0 and page["search"]["storage"] == "available"
+    assert page["search"]["as_of_seq"] == 0
+    _audit_rows(db, "audit_empty", 3, response=False, target="/none")
+    observed = _outcomes(client.post(url + "/report").json())["item"]
+    assert observed["status"] == "no_evidence" and observed["search"]["no_response_count"] == 3
+    assert observed["search"]["coverage"] == "complete"
+    db.write_bytes(b"synthetic-corrupt-db")
+    error = client.get(url + "/traffic")
+    assert error.status_code == 500 and error.json()["error"]["code"] == "traffic_store_unreadable"
+    assert (
+        _outcomes(client.post(url + "/report").json())["item"]["search"]["storage"] == "unreadable"
+    )
+    assert db.read_bytes() == b"synthetic-corrupt-db"
+
+
+def test_audit_active_wal_reads_committed_rows_without_mutating_sources(stack):
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    with TrafficStore(db) as writer:
+        writer.append(
+            run_id="run_one",
+            worker_run_id="worker-none",
+            intent_id="intent-x",
+            record=_tx("wal-committed", "/none", "visible before checkpoint"),
+        )
+        before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        assert "traffic.sqlite3-wal" in before
+        page = client.get("/runs/run_one/traffic", params={"transaction_id": "wal-committed"})
+        assert page.status_code == 200
+        assert page.json()["matched_total"] == 1
+        assert "visible before checkpoint" in page.text and BEARER not in page.text
+        assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+
+
+def test_report_last_allowed_row_is_inspected(stack):
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    _audit_rows(db, "run_one", 1999)
+    _audit_rows(db, "run_one", 1, start=1999, target="/none")
+    response = client.post("/runs/run_one/report", json={"vulnerability_ids": ["v-none"]})
+    outcome = _outcomes(response.json())["v-none"]
+    assert outcome["status"] == "bound" and not outcome["search_truncated"]
+    assert outcome["search"]["coverage"] == "complete" and outcome["search"]["scanned"] == 2000
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("csv", b"private_column\ncanary-custom-csv\n"),
+        ("json", b'{"run_id":"run_one","schema_version":"custom","private":"canary-custom-json"}'),
+        ("markdown", b"# private format\ncanary-custom-markdown"),
+        ("evidence_zip", b"not a zip: canary-custom-archive"),
+    ],
+)
+def test_custom_export_fails_closed(stack, monkeypatch, name, body):
+    from base_harness.types import ExportArtifact, ExportFormat
+
+    manager, client, root = stack
+    target = root / "custom-export"
+    target.write_bytes(body)
+    artifact = ExportArtifact(format=ExportFormat(name), path=str(target))
+    monkeypatch.setattr(manager, "export_run", lambda *_: artifact)
+    response = client.get("/runs/run_one/exports/" + name)
+    assert response.status_code == 500
+    assert response.json() == {"error": {"code": "invalid_export", "message": "unreadable export"}}
+    assert target.read_bytes() == body
+
+
+def test_public_archive_member_bytes_match_clean_source(stack):
+    manager, client, _ = stack
+    from base_harness.types import ExportFormat
+
+    source = manager.export_run("run_one", ExportFormat.EVIDENCE_ZIP)
+    download = client.get("/runs/run_one/exports/evidence_zip")
+    assert download.status_code == 200
+    with (
+        zipfile.ZipFile(source.path) as stored,
+        zipfile.ZipFile(io.BytesIO(download.content)) as served,
+    ):
+        assert served.namelist() == stored.namelist()
+        for name in stored.namelist():
+            assert served.read(name) == stored.read(name), name
+
+
+def test_export_rejects_symlinked_parent_inside_run(stack, monkeypatch):
+    from base_harness.types import ExportArtifact, ExportFormat
+
+    manager, client, root = stack
+    actual = root / "actual"
+    actual.mkdir()
+    original = actual / "data.csv"
+    original.write_text("private field")
+    alias = root / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    art = ExportArtifact(format=ExportFormat.CSV, path=str(alias / original.name))
+    monkeypatch.setattr(manager, "export_run", lambda *_: art)
+    response = client.get("/runs/run_one/exports/csv")
+    assert response.status_code == 403 and response.json()["error"]["code"] == "unsafe_export_path"
+    assert original.read_text() == "private field"
+
+
+def test_audit_two_run_shared_database_scope(stack, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    manager, client, root = stack
+    db = root / "traffic.sqlite3"
+    _audit_rows(db, "run_one", 5000, last_text="selected")
+    _audit_rows(db, "run_two", 1, last_text="foreign-only")
+    # A later same-run row in another worker places the foreign row inside the pin.
+    with TrafficStore(db) as store:
+        pin = store.append(
+            run_id="run_one",
+            worker_run_id="other",
+            intent_id="i",
+            record=_tx("pin", "/other", "ordinary"),
+        ).seq
+    _audit_rows(db, "run_two", 1, start=1, last_text="foreign-only")
+    url = "/runs/run_one/traffic"
+    params = {"worker_run_id": "worker-none"}
+    page = client.get(url, params={**params, "limit": 1}).json()
+    assert page["matched_total"] == 5000 and page["search"]["as_of_seq"] == pin
+    text = client.get(url, params={**params, "text_query": "selected"}).json()
+    assert text["matched_total"] == 1 and text["search"]["coverage"] == "complete"
+    assert text["entries"][0]["transaction_id"] == "audit-4999"
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM traffic_entries WHERE run_id='run_two'"
+        ).fetchone() == (2,)
+    monkeypatch.setattr(manager, "search_traffic_page", None)
+    unsupported = client.get(url, params={"as_of_seq": pin})
+    assert (
+        unsupported.status_code == 501 and unsupported.json()["error"]["code"] == "not_implemented"
+    )
+
+
+@pytest.mark.parametrize("sample", ["clean_persist", "unknown_contents"])
+def test_audit_journal_presence_requests_owner_review(stack, sample):
+    import sqlite3
+    from contextlib import closing
+
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    journal = root / "traffic.sqlite3-journal"
+    query = "/runs/run_one/traffic"
+    normal = client.get(query).json()
+    if sample == "clean_persist":
+        with closing(sqlite3.connect(db)) as owner, owner:
+            assert owner.execute("PRAGMA journal_mode=PERSIST").fetchone() == ("persist",)
+            owner.execute("CREATE TABLE fixture (n INTEGER)")
+            owner.execute("INSERT INTO fixture VALUES (1)")
+        assert journal.stat().st_size > 0
+    else:
+        journal.write_bytes(b"incomplete synthetic journal")
+    before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    response = client.get(query)
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "traffic_store_busy"
+    assert error["reason"] == "rollback_journal_present"
+    assert error["next_action"] == "consult_store_owner"
+    assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    assert normal["matched_total"] > 0
+
+
+def test_audit_zero_bytes_and_rollback_journal(stack):
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    journal = root / "traffic.sqlite3-journal"
+    # Abruptly exit with dirty pages spilled in DELETE-journal mode.
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+conn.execute("PRAGMA cache_size=2")
+conn.execute("CREATE TABLE fixture(payload BLOB)")
+conn.executemany("INSERT INTO fixture VALUES (zeroblob(4096))", [()] * 100)
+conn.commit()
+conn.execute("UPDATE fixture SET payload=randomblob(4096)")
+os._exit(0)
+""",
+            str(db),
+        ],
+        check=True,
+        timeout=5,
+    )
+    assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
+    before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    query = "/runs/run_one/traffic"
+    report = "/runs/run_one/report"
+    options = {
+        "bindings": {"v-none": [{"transaction_id": "absent"}]},
+        "vulnerability_ids": ["v-none"],
+    }
+    response = client.get(query)
+    assert response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
+    assert response.json()["error"]["reason"] == "rollback_journal_present"
+    assert response.json()["error"]["next_action"] == "consult_store_owner"
+    body = client.post(report, json=options).json()
+    search = _outcomes(body)["v-none"]["search"]
+    assert search["reason"] == "rollback_journal_present"
+    assert search["next_action"] == "consult_store_owner"
+    assert "consult_store_owner" in (root / "run-report.md").read_text()
+    assert (search["storage"], search["coverage"]) == ("busy", "not_searched")
+    assert body["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_BUSY"
+    assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    # A separate SQLite client performs its normal rollback recovery.
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db)) as recovery:
+        assert recovery.execute("SELECT payload FROM fixture LIMIT 1").fetchone() == (bytes(4096),)
+    assert not journal.exists()
+    assert client.get(query).status_code == 200
+    db.write_bytes(b"")
+    response = client.get(query)
+    assert (
+        response.status_code == 500
+        and response.json()["error"]["code"] == "traffic_store_unreadable"
+    )
+    body = client.post(report, json=options).json()
+    assert _outcomes(body)["v-none"]["search"]["storage"] == "unreadable"
+    assert (
+        body["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_UNREADABLE"
+    )
+    assert {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")} == {db.name: b""}
+
+
+@pytest.mark.parametrize("journal_appears", [False, True])
+def test_audit_checkpoint_during_immutable_read(stack, monkeypatch, journal_appears):
+    _, client, root = stack
+    original = TrafficStore.count
+
+    def checkpoint(store, **scope):
+        counted = original(store, **scope)
+        _audit_rows(root / "traffic.sqlite3", "run_one", 1)
+        if journal_appears:
+            (root / "traffic.sqlite3-journal").write_bytes(b"synthetic unresolved journal")
+        return counted
+
+    monkeypatch.setattr(TrafficStore, "count", checkpoint)
+    response = client.get("/runs/run_one/traffic")
+    assert response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
+    observed = "rollback_journal_present" if journal_appears else "snapshot_unavailable"
+    assert response.json()["error"]["reason"] == observed
+
+
+def _audit_saturated_writer(db, ready, stop, progress):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        while not stop.is_set():
+            seq = progress.value + 1
+            conn.execute(
+                "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+                "source,created_at,method,url,status_code,record_json) "
+                "VALUES ('run_one','fixture','writer',?,'fixture','now','GET','/fixture',200,'{}')",
+                (f"writer-{seq}",),
+            )
+            progress.value = seq
+            ready.set()
+
+
+def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp_path):
+    import multiprocessing
+    import tempfile
+    import time
+
+    _, client, root = stack
+    private = tmp_path / "private"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))
+    context = multiprocessing.get_context("spawn")
+    ready, stop = context.Event(), context.Event()
+    progress = context.Value("i", 0)
+    writer = context.Process(
+        target=_audit_saturated_writer, args=(root / "traffic.sqlite3", ready, stop, progress)
+    )
+    query = "/runs/run_one/traffic"
+    filters = {"worker_run_id": "writer", "limit": 1}
+    copied_wal_bytes = []
+    writer.start()
+    try:
+        assert ready.wait(5)
+        # The WAL has changed by the end of each main DB copy.
+        copy = TrafficStore._copy_snapshot_file
+
+        def overlapping_copy(source, target, size, deadline):
+            copy(source, target, size, deadline)
+            if source.name.endswith("-wal"):
+                copied_wal_bytes.append(target.stat().st_size)
+            elif not stop.is_set():
+                start = progress.value
+                while progress.value == start and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                assert progress.value > start
+
+        monkeypatch.setattr(TrafficStore, "_copy_snapshot_file", staticmethod(overlapping_copy))
+        start = time.monotonic()
+        response = client.get(query, params=filters)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "traffic_store_busy"
+        assert response.json()["error"]["reason"] == "snapshot_unavailable"
+        assert response.json()["error"]["next_action"] == "retry_after_writes_settle"
+        assert sum(copied_wal_bytes) == 0
+        assert time.monotonic() - start < 2
+        assert list(private.iterdir()) == []
+    finally:
+        stop.set()
+        writer.join(5)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(5)
+    assert writer.exitcode == 0
+    page = client.get(query, params=filters).json()
+    assert page["matched_total"] == progress.value > 0
+    assert page["entries"][0]["transaction_id"] == "writer-1"
+    assert list(private.iterdir()) == []
+    monkeypatch.setattr(TrafficStore, "_copy_snapshot_file", staticmethod(copy))
+    with TrafficStore(root / "traffic.sqlite3") as idle_writer:
+        idle_writer.append(
+            run_id="run_one",
+            worker_run_id="idle",
+            intent_id="i",
+            record=_tx("stable-wal", "/none", "fixture"),
+        )
+        assert (
+            client.get("/runs/run_one/traffic", params={"transaction_id": "stable-wal"}).json()[
+                "matched_total"
+            ]
+            == 1
+        )
+        assert list(private.iterdir()) == []
+
+
+def test_audit_rechecks_source_after_private_wal_copy(stack, monkeypatch):
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    copy = TrafficStore._copy_snapshot_file
+    with TrafficStore(db) as writer:
+        committed = []
+
+        def commit():
+            tx = f"late-wal-{len(committed)}"
+            writer.append(
+                run_id="run_one",
+                worker_run_id="late-writer",
+                intent_id="i",
+                record=_tx(tx, "/none", "audit fixture"),
+            )
+            committed.append(tx)
+
+        commit()
+
+        def change_after_copy(source, target, size, deadline):
+            copy(source, target, size, deadline)
+            if source.name.endswith("-wal"):
+                commit()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TrafficStore, "_copy_snapshot_file", staticmethod(change_after_copy))
+            body = client.post(
+                "/runs/run_one/report", json={"vulnerability_ids": ["v-none"]}
+            ).json()
+        search = _outcomes(body)["v-none"]["search"]
+        assert search["storage"] == "busy" and search["coverage"] == "not_searched"
+        assert search["reason"] == "snapshot_unavailable"
+        assert search["next_action"] == "retry_after_writes_settle"
+        assert len(committed) > 1
+        before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        page = client.get("/runs/run_one/traffic", params={"worker_run_id": "late-writer"}).json()
+        assert page["matched_total"] == len(committed)
+        assert [row["transaction_id"] for row in page["entries"]] == committed
+        assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+
+
+def test_audit_explicit_binding_shares_automatic_snapshot(stack, monkeypatch):
+    _, client, root = stack
+    db = root / "traffic.sqlite3"
+    original = TrafficStore.last_seq
+    with TrafficStore(db) as writer:
+
+        def append(tx_id):
+            return writer.append(
+                run_id="run_one",
+                intent_id="intent-x",
+                worker_run_id="worker-none",
+                record=_tx(tx_id, "/none", "fixture"),
+            ).seq
+
+        before = append("pre-snapshot")
+
+        def commit_after_pin(store, run_id):
+            pin = original(store, run_id)
+            assert append("after-pin") > pin
+            return pin
+
+        monkeypatch.setattr(TrafficStore, "last_seq", commit_after_pin)
+        body = client.post(
+            "/runs/run_one/report",
+            json={
+                "vulnerability_ids": ["v-none"],
+                "bindings": {
+                    "v-none": [{"transaction_id": "after-pin"}, {"transaction_id": "pre-snapshot"}]
+                },
+            },
+        ).json()
+        assert _outcomes(body)["v-none"]["search"]["as_of_seq"] == before
+        decisions = {b["transaction_id"]: b for b in body["report_revision"]["binding_outcomes"]}
+        assert decisions["after-pin"]["reason_code"] == "CROSS_RUN_OR_MISSING_TRAFFIC"
+        assert not decisions["after-pin"]["accepted"]
+        assert decisions["pre-snapshot"]["accepted"]
+
+
+def test_audit_expired_private_copy_budget(stack, monkeypatch, tmp_path):
+    import tempfile
+
+    import base_harness.traffic.store as storage
+
+    _, client, root = stack
+    with TrafficStore(root / "traffic.sqlite3") as writer:
+        writer.append(
+            run_id="run_one",
+            worker_run_id="idle",
+            intent_id="i",
+            record=_tx("deadline-row", "/none", "stored"),
+        )
+        source = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        private = tmp_path / "budget"
+        private.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(private))
+        # First read sets the deadline; the next chunk begins after it expired.
+        ticks = iter([0.0, 2.0])
+
+        def no_backoff(_):
+            pytest.fail("slept beyond the copy deadline")
+
+        clock = SimpleNamespace(monotonic=lambda: next(ticks, 2.0), sleep=no_backoff)
+        monkeypatch.setattr(storage, "time", clock)
+        response = client.get("/runs/run_one/traffic")
+        assert (
+            response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
+        )
+        assert {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")} == source
+        assert list(private.iterdir()) == []

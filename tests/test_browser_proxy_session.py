@@ -118,18 +118,23 @@ def test_browser_capture_uses_separate_scoped_browser_for_https(
     secret = "0123456789abcdef0123456789abcdef"
     auth_store = AuthContextStore()
     real_launch = BrowserType.launch
-    launch_modes: list[str] = []
+    launched: list[tuple[str, object]] = []
 
     def launch(self, **kwargs):
         if "proxy" in kwargs:
-            launch_modes.append("capture")
+            mode = "capture"
             assert "--ignore-certificate-errors" in kwargs.get("args", [])
         else:
-            launch_modes.append("login")
+            mode = "login"
+            assert "--ignore-certificate-errors" not in kwargs.get("args", [])
             # Only the local test server has a private CA. The production
             # login browser still verifies the target's real certificate.
             kwargs["args"] = [*kwargs.get("args", []), "--ignore-certificate-errors"]
-        return real_launch(self, **kwargs)
+        browser = real_launch(self, **kwargs)
+        # The optional Chrome channel can fail before Chromium starts.
+        # Only a successful launch creates a browser whose isolation we can test.
+        launched.append((mode, browser))
+        return browser
 
     monkeypatch.setattr(BrowserType, "launch", launch)
     with _authenticated_html(secret, https=True) as (origin, requests, ca_file):
@@ -146,7 +151,8 @@ def test_browser_capture_uses_separate_scoped_browser_for_https(
             target, auth_store, "operator-session",
             confirm_login=confirm_login, headless=True, timeout_s=15,
         )
-        assert launch_modes == ["login", "capture"]
+        assert [mode for mode, _ in launched] == ["login", "capture"]
+        assert launched[0][1] is not launched[1][1]
         assert any(
             path == "/search?q=one" and cookie == f"PHPSESSID={secret}"
             for path, cookie in requests

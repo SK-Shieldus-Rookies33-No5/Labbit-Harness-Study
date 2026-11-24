@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -21,7 +23,13 @@ from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
-from base_harness.errors import ModelError, ToolRegistrationError
+from base_harness.errors import (
+    ModelError,
+    ToolRegistrationError,
+    TrafficReadWait,
+    TrafficStoreBusy,
+    TrafficStoreUnreadable,
+)
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import OpenAICompatClient
 from base_harness.planner import (
@@ -47,6 +55,7 @@ from base_harness.redaction import (
     is_sensitive_name,
     mask_known_secrets,
     mask_text,
+    sanitize_output,
 )
 from base_harness.report import write_reports
 from base_harness.report.exporter import (
@@ -68,6 +77,8 @@ from base_harness.report.revalidation import (
     DEFAULT_REQUIRED_SECURITY_HEADERS,
     SafeHttpVulnerabilityRevalidator,
 )
+from base_harness.report.revision_export import export_report_revision
+from base_harness.report.revision_view import load_revision_view
 from base_harness.report.scan import write_scan_report
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
@@ -76,6 +87,8 @@ from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
+from base_harness.traffic.page_snapshot import TrafficPageSnapshots
+from base_harness.traffic.store import TrafficSchemaError
 from base_harness.types import (
     EngineEvent,
     EngineRunResult,
@@ -176,6 +189,7 @@ class Harness:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         use_http_proxy: bool = False,
         proxy_config: ProxyConfig | None = None,
+        original_receipt_public_key: bytes | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -186,6 +200,13 @@ class Harness:
             raise ValueError(
                 "use_http_proxy / proxy_config requires default tools (tools must be None)"
             )
+        if original_receipt_public_key is not None and (
+            not isinstance(original_receipt_public_key, bytes)
+            or len(original_receipt_public_key) != 32
+        ):
+            raise ValueError("reviewer verification requires a 32-byte Ed25519 public key")
+        self._original_receipt_public_key = original_receipt_public_key
+        self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
@@ -492,7 +513,8 @@ class Harness:
 
         def on_event(event: EngineEvent) -> None:
             with events_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(to_jsonable(event), ensure_ascii=False) + "\n")
+                public_event = sanitize_output(to_jsonable(event))
+                handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
 
         engine = self._build_engine(
             objective_spec,
@@ -579,7 +601,14 @@ class Harness:
             update_report=self.update_report,
             revalidate=revalidate_cb,
             search_traffic=self.search_traffic,
+            search_traffic_page=self.search_traffic_page,
             report_history=_load_history,
+            revision_view=partial(
+                load_revision_view, receipt_public_key=self._original_receipt_public_key
+            ),
+            _revision_export=partial(
+                export_report_revision, receipt_public_key=self._original_receipt_public_key
+            ),
             on_run_cleanup=run_cleanup,
         )
 
@@ -587,7 +616,18 @@ class Harness:
         self, run_id: str, run_dir: Path, **filters: Any
     ) -> tuple[TrafficEntry, ...]:
         """Search masked durable traffic strictly scoped to `run_id` inside `run_dir`."""
-        allowed_keys = {
+        return self.search_traffic_page(run_id, run_dir, **filters)["entries"]
+
+    def search_traffic_page(self, run_id: str, run_dir: Path, **filters: Any) -> dict[str, Any]:
+        """Describe coverage of a bounded, read-only search over one run."""
+        text_query = filters.pop("text_query", None)
+        offset = filters.pop("offset", 0)
+        limit = filters.pop("limit", None)
+        if limit is None:
+            limit = _TEXT_QUERY_MAX_MATCHES if text_query else 100
+        if type(limit) is not int or not 1 <= limit <= 500 or type(offset) is not int or offset < 0:
+            raise ValueError("invalid traffic pagination")
+        allowed = {
             "intent_id",
             "worker_run_id",
             "transaction_id",
@@ -597,55 +637,87 @@ class Harness:
             "url_prefix",
             "target",
             "status_code",
-            "text_query",
-            "limit",
-            "offset",
+            "as_of_seq",
         }
-        unknown = sorted(set(filters) - allowed_keys)
-        if unknown:
-            raise ValueError(f"unsupported search_traffic filter(s): {unknown}")
-        db_path = Path(run_dir) / "traffic.sqlite3"
-        if not db_path.exists():
-            return ()
+        if set(filters) - allowed:
+            raise ValueError("unsupported search_traffic filter(s)")
+        requested_seq = filters.pop("as_of_seq", None)
+        if requested_seq is not None and (type(requested_seq) is not int or requested_seq < 0):
+            raise ValueError("invalid as_of_seq")
+        search = {
+            "storage": "not_configured",
+            "coverage": "complete",
+            "scanned": 0,
+            "scan_limit": _TEXT_QUERY_MAX_SCAN if text_query else None,
+            "as_of_seq": None,
+        }
+        missing = {
+            "run_id": run_id,
+            "entries": (),
+            "total": 0,
+            "returned_count": 0,
+            "matched_total": None,
+            "has_more": False,
+            "search": search,
+        }
 
-        text_query = filters.get("text_query")
-        limit = filters.get("limit")
-        offset = filters.get("offset", 0)
-        scope = {
-            key: filters.get(key)
-            for key in (
-                "intent_id", "worker_run_id", "transaction_id", "call_id", "source",
-                "method", "url_prefix", "target", "status_code",
-            )
-        }
-        with self.open_traffic_store(db_path) as traffic_store:
+        def query(store: TrafficStore) -> dict[str, Any]:
+            seq = store.last_seq(run_id)
+            if requested_seq is not None:
+                seq = min(seq, requested_seq)
+            scope = dict(filters, run_id=run_id, as_of_seq=seq)
+            page_search = dict(search, storage="available", as_of_seq=seq)
             if not text_query:
-                return traffic_store.search(
-                    run_id=run_id, **scope, limit=limit, offset=offset
+                matched = store.count(**scope)
+                entries = (
+                    store.search(**scope, limit=limit, offset=offset) if offset < matched else ()
                 )
-            # Apply text_query BEFORE pagination over a bounded scan, so pages are correct.
-            needle = str(text_query).lower()
-            batch = min(int(getattr(traffic_store, "_max_search_limit", 500) or 500), 200)
-            wanted = offset + (limit if limit is not None else _TEXT_QUERY_MAX_MATCHES)
-            matched: list[TrafficEntry] = []
-            scanned = 0
-            while scanned < _TEXT_QUERY_MAX_SCAN and len(matched) < wanted:
-                page = traffic_store.search(
-                    run_id=run_id, **scope, limit=batch, offset=scanned
+                page_search["scanned"] = len(entries)
+                more = offset + len(entries) < matched
+            else:
+                needle = str(text_query).lower()
+                page_hits = []
+                match_count = 0
+                scanned = 0
+                while scanned < _TEXT_QUERY_MAX_SCAN:
+                    batch = store.search(**scope, limit=200, offset=scanned)
+                    scanned += len(batch)
+                    for entry in batch:
+                        record_text = json.dumps(to_jsonable(entry.record), ensure_ascii=False)
+                        if needle in record_text.lower():
+                            if offset <= match_count < offset + limit:
+                                page_hits.append(entry)
+                            match_count += 1
+                    if len(batch) < 200:
+                        break
+                limited = scanned == _TEXT_QUERY_MAX_SCAN and store.has_after(
+                    **scope, after_seq=batch[-1].seq
                 )
-                if not page:
-                    break
-                scanned += len(page)
-                matched.extend(
-                    entry
-                    for entry in page
-                    if needle
-                    in json.dumps(to_jsonable(entry.record), ensure_ascii=False).lower()
+                page_search.update(
+                    scanned=scanned, coverage="scan_limited" if limited else "complete"
                 )
-                if len(page) < batch:
-                    break
-        end = offset + limit if limit is not None else None
-        return tuple(matched[offset:end])
+                entries = tuple(page_hits)
+                matched = None if limited else match_count
+                more = match_count > offset + limit
+                if limited and not more:
+                    more = None
+            store.verify_snapshot()
+            return dict(
+                missing,
+                search=page_search,
+                entries=entries,
+                total=len(entries),
+                returned_count=len(entries),
+                matched_total=matched,
+                has_more=more,
+            )
+
+        try:
+            return self._traffic_pages.read(run_id, run_dir / "traffic.sqlite3", query)
+        except FileNotFoundError:
+            return missing
+        except (sqlite3.Error, TrafficSchemaError, OSError) as exc:
+            raise TrafficStoreUnreadable("traffic store is unreadable") from exc
 
     def update_report(
         self, result: EngineRunResult, run_dir: Path, **options: Any
@@ -653,6 +725,8 @@ class Harness:
         """Bind durable traffic evidence and persist an atomic report revision."""
         allowed_keys = {
             "bindings_by_vulnerability",
+            "original_evidence_ids",
+            "original_unavailable_reason",
             "vulnerability_ids",
             "max_auto_candidates",
             "auto_discover",
@@ -664,23 +738,39 @@ class Harness:
         if unknown:
             raise ValueError(f"unsupported update_report option(s): {unknown}")
 
-        run_path = Path(run_dir)
-        db_path = run_path / "traffic.sqlite3"
-        with self.open_traffic_store(db_path) as traffic_store:
-            reporter = TrafficReporter(traffic_store)
-            revision = reporter.verify_and_bind(
-                result,
-                bindings_by_vulnerability=options.get("bindings_by_vulnerability"),
-                vulnerability_ids=options.get("vulnerability_ids"),
-                max_auto_candidates=options.get("max_auto_candidates", 5),
-                auto_discover=options.get("auto_discover", True),
-                out_dir=run_path,
-                note=options.get("note", ""),
-                strict=options.get("strict", False),
-                include_persisted_revalidation=options.get(
-                    "include_persisted_revalidation", True
-                ),
-            )
+        return self._audit_revision(result, run_dir, **options)
+
+    def _audit_revision(
+        self, result: EngineRunResult, run_dir: Path, **options: Any
+    ) -> ReportRevisionResult:
+        db_path = run_dir / "traffic.sqlite3"
+
+        def render(
+            store: TrafficStore | None, storage: str, wait_reason: TrafficReadWait | None = None
+        ) -> ReportRevisionResult:
+            return TrafficReporter(
+                store,
+                storage=storage,
+                wait_reason=wait_reason,
+                original_receipt_public_key=self._original_receipt_public_key,
+            ).verify_and_bind(result, out_dir=run_dir, **options)
+
+        try:
+            store = TrafficStore(db_path, read_only=True)
+        except FileNotFoundError:
+            revision = render(None, "not_configured")
+        except TrafficStoreBusy as exc:
+            revision = render(None, "busy", exc.reason)
+        except (sqlite3.Error, TrafficSchemaError, OSError):
+            revision = render(None, "unreadable")
+        else:
+            try:
+                with store:
+                    revision = render(store, "available")
+            except TrafficStoreBusy as exc:
+                revision = render(None, "busy", exc.reason)
+            except (sqlite3.Error, TrafficSchemaError):
+                revision = render(None, "unreadable")
         return _with_traffic_db(revision, db_path)
 
     def revalidate_run(
@@ -716,7 +806,11 @@ class Harness:
         note = str(options.get("note", "") or "Independent revalidation and report revision")
         strict = bool(options.get("strict", False))
 
-        with self.open_traffic_store(db_path) as traffic_store:
+        with TrafficStore(
+            db_path,
+            max_body_bytes=max(1, self._config.tools.max_response_bytes),
+            open_on_append=True,
+        ) as traffic_store:
             proxy_server: HttpForwardProxy | None = None
             try:
                 if effective_proxy and self._custom_tools is None:
@@ -757,17 +851,10 @@ class Harness:
                 if proxy_server is not None:
                     proxy_server.close()
 
-            revalidated_result = _merge_revalidation_snapshots(reval_report.result, reval_report)
-            revision = TrafficReporter(traffic_store).verify_and_bind(
-                revalidated_result,
-                revalidation=reval_report,
-                out_dir=run_path,
-                note=note,
-                strict=strict,
-                include_persisted_revalidation=True,
-            )
-
-        return _with_traffic_db(revision, db_path)
+        revalidated_result = _merge_revalidation_snapshots(reval_report.result, reval_report)
+        return self._audit_revision(
+            revalidated_result, run_path, revalidation=reval_report, note=note, strict=strict
+        )
 
     def _build_engine(
         self,
