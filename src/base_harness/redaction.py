@@ -6,12 +6,34 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
+from pathlib import PureWindowsPath
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
-from base_harness.types import to_jsonable
+from base_harness.types import EngineRunResult, to_jsonable
 
 MASK = "[masked]"
+_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])("
+    r"(?:access_token|refresh_token|api_key|apikey|client_secret|"
+    r"password|passwd|secret|session_id|sid|token)="
+    r")([^&\s\"';<>]+)"
+)
+_JSON_PAIR_SECRET_RE = re.compile(
+    r"(?i)(\"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|"
+    r"api_key|apikey|password|passwd|secret|token|access_token|refresh_token|"
+    r"client_secret|session_id|sid)\"\s*:\s*)\"([^\"\\]*(?:\\.[^\"\\]*)*)\""
+)
+_PUBLIC_CONTEXT_HANDLE = re.compile(r"ctx-[1-9][0-9]{0,5}")
+_CONTEXT_VALUE_RE = re.compile(
+    r'(?i)(?P<key>"auth_context_id"\s*:\s*|\bauth_context_id=)'
+    r'(?:"(?P<quoted>(?:[^"\\]|\\.)*)"|(?P<plain>[^\s&;,<>]+))'
+)
+_HOST_PATH_RE = re.compile(
+    r"(?<![a-zA-Z0-9_/.-])(?:/(?:Users|home|tmp|var|private|etc|opt|srv|root|mnt|Volumes|usr|workspace)/|[A-Za-z]:\\)"
+    r"[^\s'\"`,;)}>\]]+"
+)
+
 DEFAULT_MAX_BODY_BYTES = 262_144
 
 _SECRET_HEADERS = frozenset(
@@ -436,6 +458,126 @@ def mask_transaction_record(
     return redact_traffic_record(record, max_body_bytes=max_body_bytes)
 
 
+def _mask_context_value(match: re.Match[str]) -> str:
+    quoted = match["quoted"] is not None
+    value = match["quoted"] if quoted else match["plain"]
+    safe = value if _PUBLIC_CONTEXT_HANDLE.fullmatch(value) else MASK
+    return match["key"] + (f'"{safe}"' if quoted else safe)
+
+
+def sanitize_output_text(text: str, *, redact_paths: bool = True) -> str:
+    """Mask credentials everywhere and local paths in narrative output."""
+    masked = mask_text(text)
+    masked = _KV_SECRET_RE.sub(rf"\1{MASK}", masked)
+    masked = _JSON_PAIR_SECRET_RE.sub(rf'\1"{MASK}"', masked)
+    masked = _CONTEXT_VALUE_RE.sub(_mask_context_value, masked)
+    return _HOST_PATH_RE.sub("[path]", masked) if redact_paths else masked
+
+
+def public_log_path(path: str) -> str:
+    """Keep safe relative log references in the worker report schema."""
+    parsed = PureWindowsPath(path)
+    if parsed.anchor or ".." in parsed.parts:
+        path = parsed.name
+    return sanitize_output_text(path)
+
+
+def sanitize_output_markdown(text: str, result: EngineRunResult) -> str:
+    """Preserve independently evidenced paths in rendered HTTP evidence lines."""
+    paths = set()
+    for snap in result.evidence_snapshots:
+        for section in ("request", "response"):
+            part = snap.masked_transaction.get(section)
+            if isinstance(part, Mapping):
+                body = part.get("body")
+                if isinstance(body, Mapping):
+                    paths.update(_HOST_PATH_RE.findall(str(body.get("text", ""))))
+        paths.update(_HOST_PATH_RE.findall(snap.quote))
+    paths.update(v.finding.target for v in result.vulnerabilities)
+
+    def evidence_path(match: re.Match[str]) -> str:
+        return match[0] if match[0] in paths else "[path]"
+
+    lines = []
+    for line in text.splitlines(keepends=True):
+        evidence = line.lstrip().startswith(
+            ("- 요청 본문:", "- 응답 본문:", "- 근거 필드 ", "- **대상:**", "- 대상:")
+        )
+        clean = sanitize_output_text(line, redact_paths=False)
+        lines.append(_HOST_PATH_RE.sub(evidence_path if evidence else "[path]", clean))
+    return "".join(lines)
+
+
+def sanitize_output(value: Any, *, redact_paths: bool = True) -> Any:
+    """Build a public copy of a JSON-compatible report, event or HTTP record."""
+    if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                if isinstance(parsed, (dict, list)):
+                    clean = sanitize_output(parsed, redact_paths=redact_paths)
+                    if clean != parsed:
+                        return json.dumps(clean, ensure_ascii=False)
+        return sanitize_output_text(value, redact_paths=redact_paths)
+    if isinstance(value, list):
+        return [sanitize_output(item, redact_paths=redact_paths) for item in value]
+    if not isinstance(value, dict):
+        return value
+
+    if isinstance(value.get("request"), dict) or isinstance(value.get("response"), dict):
+        value = mask_transaction_record(value)
+    rejected = value.get("accepted") is False and "quote" in value
+    secret_header = is_sensitive_name(str(value.get("name", "")))
+    clean = {}
+    for key, item in value.items():
+        if rejected and key.startswith("quote_"):
+            continue
+        if key in {"out_dir", "events_path", "transactions_path", "log_path"} and redact_paths:
+            continue
+        if rejected and key == "quote":
+            clean.update(quote="", quote_omitted=True)
+        elif key == "token_budget" and type(item) is int and item >= 0:
+            clean[key] = item
+        elif key == "auth_context_id":
+            # Only bounded, reserved audit handles are public. A free-form name can be a credential.
+            clean[key] = (
+                item
+                if isinstance(item, str) and _PUBLIC_CONTEXT_HANDLE.fullmatch(item)
+                else MASK
+            )
+        elif (is_sensitive_name(key) and item is not None) or (key == "value" and secret_header):
+            clean[key] = MASK
+        elif key in {"json_path", "markdown_path"} and isinstance(item, str):
+            clean[key] = sanitize_output_text(PureWindowsPath(item).name)
+        elif key == "reports" and isinstance(item, dict):
+            clean[key] = {
+                k: sanitize_output_text(PureWindowsPath(v).name)
+                for k, v in item.items()
+                if isinstance(v, str) and v
+            }
+        elif key == "exports" and isinstance(item, list):
+            entries = []
+            for entry in item:
+                if isinstance(entry, dict) and "path" in entry:
+                    entry = dict(entry)
+                    path = entry.pop("path")
+                    if path:
+                        entry["filename"] = PureWindowsPath(path).name
+                entries.append(sanitize_output(entry, redact_paths=redact_paths))
+            clean[key] = entries
+        elif key in {"url", "target", "finding_target"} and isinstance(item, str):
+            clean[key] = sanitize_output_text(mask_url(item), redact_paths=False)
+        else:
+            evidence = key in {"request", "response", "field"} or (
+                key == "quote" and ("field" in value or "snapshot_id" in value)
+            )
+            clean[key] = sanitize_output(item, redact_paths=redact_paths and not evidence)
+    return clean
+
+
 __all__ = [
     "DEFAULT_MAX_BODY_BYTES",
     "MASK",
@@ -448,4 +590,7 @@ __all__ = [
     "mask_transaction_record",
     "mask_url",
     "redact_traffic_record",
+    "sanitize_output",
+    "sanitize_output_markdown",
+    "sanitize_output_text",
 ]

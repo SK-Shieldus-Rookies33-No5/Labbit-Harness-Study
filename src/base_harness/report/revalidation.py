@@ -25,6 +25,7 @@ from base_harness.redaction import (
     mask_text,
     mask_url,
     redact_traffic_record,
+    sanitize_output,
 )
 from base_harness.types import (
     EngineRunResult,
@@ -620,10 +621,11 @@ def _evaluate_header_value(name: str, values: Sequence[str]) -> tuple[str, str]:
 
 
 def _serialize_history(history: RevalidationHistory) -> dict[str, Any]:
-    return to_jsonable(history)
+    return sanitize_output(to_jsonable(history))
 
 
 def _deserialize_entry(raw: Mapping[str, Any]) -> RevalidationHistoryEntry:
+    raw = sanitize_output(dict(raw))
     fresh_raw = raw.get("fresh_snapshot")
     fresh_snap: EvidenceSnapshot | None = None
     if isinstance(fresh_raw, Mapping):
@@ -688,6 +690,8 @@ def load_revalidation_history(
     history_path: Path, *, expected_run_id: str | None = None
 ) -> RevalidationHistory:
     """Load persisted revalidation history JSON and enforce run_id integrity checks."""
+    if history_path.is_symlink() or history_path.parent.is_symlink():
+        raise RevalidationError("unsafe revalidation history path")
     if not history_path.exists():
         return RevalidationHistory(run_id=expected_run_id or "")
     try:

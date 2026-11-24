@@ -351,9 +351,24 @@ def test_evidence_zip_deterministic_structure_redaction_and_safe_member_names(tm
             assert len(member_bytes) == member_meta["size_bytes"]
             assert hashlib.sha256(member_bytes).hexdigest() == member_meta["sha256"]
 
+        vulnerabilities = json.loads(zf.read("vulnerabilities.json"))
+        member_vulnerability = json.loads(zf.read("vulnerabilities/0001_etc_passwd.json"))
+        csv_rows = list(csv.DictReader(io.StringIO(zf.read("vulnerabilities.csv").decode("utf-8"))))
+        assert vulnerabilities == [member_vulnerability]
+        assert len(csv_rows) == 1
+        assert {row["run_id"] for row in csv_rows} == {manifest_doc["run_id"]}
+        assert csv_rows[0]["vulnerability_id"] == member_vulnerability["vulnerability_id"]
+        assert member_vulnerability["vulnerability_id"] == "../../etc/passwd"
+        assert csv_rows[0]["evidence_call_ids"] == "call-1"
+
         evidence_doc = json.loads(
             zf.read("evidence/0001_Windows_system32_config.json").decode("utf-8")
         )
+        assert member_vulnerability["snapshot_ids"] == [evidence_doc["snapshot_id"]]
+        assert csv_rows[0]["snapshot_ids"] == evidence_doc["snapshot_id"] == r"..\..\Windows\system32\config"
+        assert evidence_doc["transaction_id"] == "tx-1"
+        assert member_vulnerability["run_id"] == evidence_doc["run_id"] == "run-exp-1"
+        assert evidence_doc["call_id"] == "call-1"
         evidence_raw = json.dumps(evidence_doc)
         for secret in (
             "raw-snapshot-bearer",

@@ -8,6 +8,7 @@ from threading import Lock
 from types import TracebackType
 from typing import Any, TextIO
 
+from base_harness.redaction import sanitize_output
 from base_harness.types import EventType
 
 from .events import timestamp, to_jsonable, utc_now, warn
@@ -47,7 +48,7 @@ class JsonlEventLog:
                     "event": event.value,
                     "data": to_jsonable(data),
                 }
-                line = json.dumps(record, ensure_ascii=False)
+                line = json.dumps(sanitize_output(record), ensure_ascii=False)
                 self._file.write(line + "\n")
                 self._file.flush()
             except Exception:
