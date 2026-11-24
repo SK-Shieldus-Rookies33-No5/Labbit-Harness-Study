@@ -84,6 +84,10 @@ class MarkdownReporter:
                     f"- 판단 근거: {_cell(finding.rationale)}",
                 ]
             )
+            if finding.confirmed_impact and finding.verdict is Verdict.FAIL and finding.evidence:
+                lines.append(f"- 확인된 영향 범위: {_cell(finding.confirmed_impact)}")
+            if finding.potential_impact:
+                lines.append(f"- 그 외 가능성 (미확인): {_cell(finding.potential_impact)}")
             if finding.collection:
                 collection = finding.collection
                 lines.append(

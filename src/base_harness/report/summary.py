@@ -2,10 +2,41 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from base_harness.types import EngineRunResult, Verdict, freeze_mapping
+from base_harness.types import EngineRunResult, RevalidationStatus, Verdict, freeze_mapping
+
+
+def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
+    groups: dict[str, list[dict[str, str]]] = {"confirmed": [], "potential": []}
+    for vuln in result.vulnerabilities:
+        f = vuln.finding
+        entry = {"vulnerability_id": vuln.vulnerability_id, "target": f.target}
+        if (
+            f.confirmed_impact and f.verdict is Verdict.FAIL and f.evidence
+            and vuln.revalidation_status not in (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
+        ):
+            groups["confirmed"].append({
+                **entry, "impact": f.confirmed_impact,
+                "evidence_refs": ", ".join(ref.call_id for ref in f.evidence),
+            })
+        if f.potential_impact:
+            groups["potential"].append({**entry, "impact": f.potential_impact})
+    return groups
+
+
+def impact_lines(result: EngineRunResult, cell: Callable[[str], str]) -> list[str]:
+    groups = impact_scope(result)
+    lines = []
+    for key, label in (("confirmed", "확인된 영향 범위"), ("potential", "그 외 가능성 (미확인)")):
+        lines.extend(["", f"## {label}", ""])
+        for item in groups[key]:
+            refs = f" (근거: {cell(item['evidence_refs'])})" if "evidence_refs" in item else ""
+            lines.append(f"- {cell(item['vulnerability_id'])} · {cell(item['target'])}: {cell(item['impact'])}{refs}")
+        if not groups[key]:
+            lines.append("별도로 기록된 내용 없음.")
+    return lines
 
 
 @dataclass(frozen=True, slots=True)

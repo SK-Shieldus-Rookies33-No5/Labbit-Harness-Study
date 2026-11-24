@@ -40,7 +40,7 @@ from base_harness.types import (
     to_jsonable,
 )
 
-from .summary import summarize_findings
+from .summary import impact_lines, impact_scope, summarize_findings
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 RUN_REPORT_JSON_NAME = "run-report.json"
@@ -472,6 +472,7 @@ def render_report_json(result: EngineRunResult) -> str:
         "objective_outcome": result.objective_outcome.value,
         "exit_code": result.exit_code,
         "final_synthesis": mask_export_text(result.final_synthesis),
+        "impact_scope": mask_export_mapping(impact_scope(result)),
         "synthesis_status": result.synthesis_status.value,
         "incomplete_work": mask_export_mapping(result.incomplete_work),
         "summary": {
@@ -559,6 +560,7 @@ def render_report_markdown(result: EngineRunResult) -> str:
             )
     lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
     lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
+    lines.extend(impact_lines(result, cell))
     lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")

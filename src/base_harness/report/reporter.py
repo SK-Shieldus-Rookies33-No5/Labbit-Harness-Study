@@ -46,7 +46,7 @@ from .revalidation import (
     _utc_now_iso,
     load_revalidation_history,
 )
-from .summary import summarize_findings
+from .summary import impact_lines, impact_scope, summarize_findings
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -619,6 +619,7 @@ def _render_revision_json(
         "exit_code": result.exit_code,
         "synthesis_status": result.synthesis_status.value,
         "final_synthesis": masked_synthesis,
+        "impact_scope": impact_scope(result),
         "incomplete_work": _mask_report_payload_urls(to_jsonable(result.incomplete_work)),
         "summary": {
             "objective_outcome": result.objective_outcome.value,
@@ -737,6 +738,7 @@ def _render_revision_markdown(
     for rstatus in RevalidationStatus:
         count = sum(1 for v in result.vulnerabilities if v.revalidation_status is rstatus)
         lines.append(f"| 재검증 | {rstatus.value} | {count} |")
+    lines.extend(impact_lines(result, _cell))
 
     lines.extend(
         [

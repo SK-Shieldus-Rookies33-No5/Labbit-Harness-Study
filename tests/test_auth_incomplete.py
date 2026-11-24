@@ -1,6 +1,7 @@
 """A failed login remains visible after an otherwise useful worker intent."""
 
 import json
+from dataclasses import replace
 
 from base_harness.engine.runtime import _RunAccumulator
 from base_harness.report import FindingsSummary, summarize_findings
@@ -13,6 +14,7 @@ from base_harness.report.reporter import (
 from base_harness.types import (
     EngineRunResult,
     EngineStopReason,
+    EvidenceRef,
     Finding,
     IncompleteWork,
     IntentExecutionSummary,
@@ -141,6 +143,11 @@ def test_all_four_renderers_share_findings_summary() -> None:
         ),
     )
     summary = summarize_findings(result)
+    first, *others = result.vulnerabilities
+    result = replace(result, vulnerabilities=(replace(first, finding=replace(
+        first.finding, confirmed_impact="파일 한 건 열람", potential_impact="다른 파일 노출 가능",
+        evidence=(EvidenceRef("http-1"),),
+    )), *others))
 
     export_json = json.loads(render_report_json(result))
     export_md = render_report_markdown(result)
@@ -170,6 +177,8 @@ def test_all_four_renderers_share_findings_summary() -> None:
     )
 
     for payload in (export_json, rev_json):
+        assert [e["impact"] for e in payload["impact_scope"]["confirmed"]] == ["파일 한 건 열람"]
+        assert [e["impact"] for e in payload["impact_scope"]["potential"]] == ["다른 파일 노출 가능"]
         assert payload["summary"]["confirmed_findings"] == summary.confirmed_findings == 1
         assert payload["summary"]["review_findings"] == summary.review_findings == 2
         assert (
@@ -181,6 +190,10 @@ def test_all_four_renderers_share_findings_summary() -> None:
     assert rev_json["summary"]["verdicts"] == dict(summary.verdict_counts)
 
     assert "- **기록된 취약점:** 4" in export_md
+    for md in (export_md, rev_md):
+        confirmed, possible = md.split("## 확인된 영향 범위")[1].split("## 그 외 가능성 (미확인)")
+        assert "파일 한 건 열람" in confirmed and "http-1" in confirmed
+        assert "다른 파일 노출 가능" not in confirmed and "다른 파일 노출 가능" in possible
     assert "- **확정 취약점 (FAIL):** 1" in export_md
     assert "- **추가 확인 필요 (REVIEW):** 2" in export_md
     assert "- **인증 탐색:** 미완료 (브라우저 로그인 실패)" in export_md
