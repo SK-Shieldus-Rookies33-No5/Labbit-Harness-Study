@@ -73,8 +73,7 @@ def _registry() -> ToolRegistry:
 def test_default_system_prompt_includes_sqli_workflow_and_korean_reporting_instruction():
     korean_reporting = (
         "- Write finding titles, rationales, remediation, missing evidence, and the final "
-        "human summary in Korean. Preserve URLs, IDs, HTTP quotations and bodies, status "
-        "codes, reason codes, verdict values, and tool arguments exactly as observed.\n"
+        "human summary in Korean."
     )
     assert DEFAULT_SYSTEM_PROMPT.count(korean_reporting) == 1
     workflow = load_prompt("tools/sqli/workflow.md")
@@ -124,7 +123,11 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     prompt = model.calls[0][0][0].content
     assert prompt.count(guidance) == 1
     profile_property = '"profile_id": {"enum": ["general"]}, '
-    assert prompt.replace(guidance, "").replace(profile_property, "") == BASELINE["plan"]
+    prefix, schema = prompt.replace(guidance, "").replace(profile_property, "").split("\nSchema: ")
+    baseline_prefix, baseline_schema = BASELINE["plan"].split("\nSchema: ")
+    assert prefix.startswith(baseline_prefix + "\nFor standards reporting,")
+    assert "If no baseline was supplied, standards coverage is not assessed." in prefix
+    assert schema == baseline_schema
 
 
 def test_worker_intent_assembly_matches_baseline_expressions():

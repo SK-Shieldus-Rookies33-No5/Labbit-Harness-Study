@@ -113,6 +113,8 @@ def report_finding_tool(
             for item in arguments.get("evidence", [])
         )
         verdict = Verdict(arguments["verdict"])
+        if arguments.get("confirmed_impact") and (verdict is not Verdict.FAIL or not evidence):
+            return ToolOutput("Confirmed impact requires a FAIL finding with evidence", is_error=True)
         problem = _problem(verdict, evidence, context, store)
         if problem:
             return ToolOutput(problem, is_error=True)
@@ -131,6 +133,8 @@ def report_finding_tool(
             title=arguments["title"],
             target=arguments["target"],
             rationale=arguments["rationale"],
+            confirmed_impact=arguments.get("confirmed_impact", ""),
+            potential_impact=arguments.get("potential_impact", ""),
             evidence=evidence,
             remediation=arguments.get("remediation", ""),
             reason_code=arguments.get("reason_code", ""),
@@ -171,6 +175,8 @@ def report_finding_tool(
                 "title": {"type": "string"},
                 "target": {"type": "string"},
                 "rationale": {"type": "string"},
+                "confirmed_impact": {"type": "string", "description": "Only the impact directly demonstrated by the cited application-path evidence. Omit if unknown."},
+                "potential_impact": {"type": "string", "description": "Possible further harm, including the basis and what remains unverified. Do not include raw sample values."},
                 "evidence": {
                     "type": "array",
                     "default": [],

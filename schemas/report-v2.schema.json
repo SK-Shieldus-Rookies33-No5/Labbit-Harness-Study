@@ -193,6 +193,8 @@
               "type": "string"
             }
           },
+          "confirmed_impact": {"type": "string"},
+          "potential_impact": {"type": "string"},
           "limitations": {
             "type": "array",
             "items": {

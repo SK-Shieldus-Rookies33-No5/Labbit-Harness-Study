@@ -110,6 +110,8 @@ class Finding:
     limitations: tuple[str, ...] = ()  # 적용 범위와 수집 한계
     next_checks: tuple[str, ...] = ()  # 후속 확인
     collection: dict[str, Any] | None = None  # 계획 단계별 HTTP 수집 상태
+    confirmed_impact: str = ""  # 실제 애플리케이션 경로에서 관찰한 영향만
+    potential_impact: str = ""  # 추가 피해 가능성 (확인된 노출과 구분)
 
 
 # --------------------------------------------------------------------------- 도구

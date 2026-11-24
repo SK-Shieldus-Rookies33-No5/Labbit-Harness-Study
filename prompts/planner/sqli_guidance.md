@@ -19,3 +19,4 @@ Record provenance and redactions. Respect any explicit exclusion of data access.
 assume the catalog contains DB access; if it does not, plan to report that evidence as
 unavailable. A direct DB count and sample describe table context, not what was reachable
 through a vulnerable application path. Keep that access assessment separate.
+In a closing decision, distinguish the defect, observed data and scale, demonstrated application impact, and remaining unknowns. Cite evidence references rather than sample values.

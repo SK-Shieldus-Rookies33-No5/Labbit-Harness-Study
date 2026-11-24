@@ -1203,6 +1203,7 @@ def write_scan_report(
                     reason_code="XSS_BROWSER_REPORT_LINK_UNAVAILABLE",
                     rationale="브라우저 런타임 관찰과 HTTP 원본의 보고서 연결이 불충분합니다.",
                     remediation="",
+                    confirmed_impact="",
                     missing_evidence=(
                         *finding.missing_evidence,
                         "같은 실행의 브라우저 관찰·원본 HTTP 이벤트와 저장 줄 연결",

@@ -17,6 +17,9 @@ class JsonReporter:
         run = asdict(result)
         findings = run.pop("findings")
         for finding in findings:
+            for key in ("confirmed_impact", "potential_impact"):
+                if not finding[key]:
+                    finding.pop(key)
             if finding.get("collection") is None:
                 finding.pop("collection", None)
         final_text = run.pop("final_text")

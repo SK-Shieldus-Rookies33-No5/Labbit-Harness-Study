@@ -158,6 +158,8 @@
               "additionalProperties": false
             }
           },
+          "confirmed_impact": {"type": "string"},
+          "potential_impact": {"type": "string"},
           "missing_evidence": {
             "type": "array",
             "items": {
@@ -507,6 +509,8 @@
                   "additionalProperties": false
                 }
               },
+              "confirmed_impact": {"type": "string"},
+              "potential_impact": {"type": "string"},
               "missing_evidence": {
                 "type": "array",
                 "items": {

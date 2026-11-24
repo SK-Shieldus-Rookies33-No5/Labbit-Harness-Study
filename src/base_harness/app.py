@@ -1186,6 +1186,8 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
             title=text(finding.title),
             target=text(finding.target),
             rationale=text(finding.rationale),
+            confirmed_impact=text(finding.confirmed_impact),
+            potential_impact=text(finding.potential_impact),
             remediation=text(finding.remediation),
             evidence=tuple(
                 replace(ref, note=text(ref.note), quote=text(ref.quote))
