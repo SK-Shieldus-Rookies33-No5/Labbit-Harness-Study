@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
+import secrets
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import PureWindowsPath
@@ -35,6 +38,58 @@ _HOST_PATH_RE = re.compile(
 )
 
 DEFAULT_MAX_BODY_BYTES = 262_144
+
+# Private to the writer process. Offline readers compare persisted references;
+# they do not need the key and cannot regenerate missing legacy references.
+_CONTEXT_KEY = secrets.token_bytes(32)
+_CONTEXT_REF = re.compile(r"cr1-[0-9a-f]{32}")
+
+
+def projected_arguments(arguments: dict, run_id: str) -> dict:
+    projected = dict(arguments)
+    projected.pop("context_ref", None)  # Ignore any caller-supplied reference.
+    if "auth_context_id" in projected:
+        raw = projected["auth_context_id"]
+        projected["auth_context_id"] = MASK
+        if run_id and isinstance(raw, str) and raw.strip() and not any(
+            marker in raw.lower() for marker in ("[masked]", "[redacted]", "[path]")
+        ):
+            message = json.dumps([run_id, raw], ensure_ascii=True).encode()
+            digest = hmac.digest(_CONTEXT_KEY, message, "sha256")
+            projected["context_ref"] = "cr1-" + digest[:16].hex()
+    return projected
+
+
+def public_transaction(
+    record: Mapping[str, Any], run_id: str, *, max_body_bytes: int | None = None,
+    reference_copy: bool = False,
+) -> dict:
+    """Project a raw transaction once, before either hashing or persistence."""
+    safe = redact_traffic_record(record, max_body_bytes=max_body_bytes)
+    if isinstance(safe.get("request"), dict):
+        request = safe["request"]
+        # A stored citation carries the original writer's opaque reference.
+        # Shape permits storage only; Reporter separately checks the original.
+        if not (reference_copy and same_recorded_context(request, request)):
+            safe["request"] = projected_arguments(request, "" if reference_copy else run_id)
+    return safe
+
+
+def public_record_digest(record: dict) -> str:
+    """Hash the persisted representation, without re-projecting an issued reference."""
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def same_recorded_context(left: dict, right: dict) -> bool:
+    if all(k not in obj for obj in (left, right) for k in ("auth_context_id", "context_ref")):
+        return True
+    ref = left.get("context_ref")
+    return (
+        left.get("auth_context_id") == right.get("auth_context_id") == MASK
+        and isinstance(ref, str)
+        and _CONTEXT_REF.fullmatch(ref) is not None
+        and ref == right.get("context_ref")
+    )
 
 _SECRET_HEADERS = frozenset(
     {

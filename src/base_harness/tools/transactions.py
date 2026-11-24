@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from base_harness.redaction import MASK, mask_record, mask_text
+from base_harness.redaction import MASK, mask_record, mask_text, public_transaction
 from base_harness.tools.cookie_sessions import CookieSessionStore
 
 SCHEMA_VERSION = "base-harness-tx-1"
@@ -201,6 +201,7 @@ class TransactionStore:
                         worker_run_id=durable_worker_run_id,
                         record=record,
                         source="tool",
+                        **({"context_scope": run_id} if durable_worker_run_id != run_id else {}),
                     )
             records[transaction_id] = record
 
@@ -216,7 +217,7 @@ class TransactionStore:
         """실행의 마스킹된 트랜잭션 사본을 반환한다."""
         with self._lock:
             return {
-                transaction_id: mask_record(record)
+                transaction_id: public_transaction(record, run_id)
                 for transaction_id, record in self._runs.get(run_id, {}).items()
             }
 
@@ -227,7 +228,8 @@ class TransactionStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as file:
             for record in records:
-                file.write(json.dumps(mask_record(record), ensure_ascii=False) + "\n")
+                safe = public_transaction(record, run_id)
+                file.write(json.dumps(safe, ensure_ascii=False) + "\n")
         return len(records)
 
     def discard(self, run_id: str) -> None:

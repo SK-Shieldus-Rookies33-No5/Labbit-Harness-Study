@@ -16,9 +16,10 @@ from base_harness.prompts import load_prompt
 from base_harness.redaction import (
     harvest_record_secrets,
     is_sensitive_name,
-    mask_record,
     mask_text,
     mask_url,
+    public_record_digest,
+    public_transaction,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
@@ -511,9 +512,7 @@ def xss_browser_probe_tool(
                     "source_transaction_id": arguments["probe_call_id"],
                     "display_url": _redacted(probe_url),
                     "http_record_sha256": [
-                        hashlib.sha256(
-                            json.dumps(mask_record(record), sort_keys=True).encode("utf-8")
-                        ).hexdigest()
+                        public_record_digest(public_transaction(record, context.run_id))
                         for record in records
                     ],
                     "observed_at": observed_at.isoformat(),

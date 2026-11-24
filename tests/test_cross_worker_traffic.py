@@ -336,6 +336,47 @@ def _forge(env: Env, **overrides: Any) -> None:
     )
 
 
+@pytest.mark.parametrize("tampered", [False, True])
+def test_authenticated_reference_retains_only_original_context(tmp_path, tampered):
+    env = Env()
+    with env.worker("wA", "intent-a"):
+        env.store.add("wA", {
+            "transaction_id": "call-1", "run_id": "wA",
+            "request": {"url": URL, "method": "GET", "auth_context_id": "fixture-name"},
+            "response": {"status": 200},
+        })
+    source = env.traffic.get(RUN, "wA", "call-1").record
+    assert source["request"]["auth_context_id"] == "[masked]"
+    ref = source["request"]["context_ref"]
+    if tampered:
+        _forge(env, record={"request": {**source["request"], "context_ref": "cr1-" + "0" * 32}})
+    else:
+        with env.worker("wB", "intent-b"):
+            copy, error = env.store.resolve_reference("wB", "call-1")
+            assert copy is not None and not error
+            assert not env.store.persist_reference("wB", "call-1")
+        assert env.traffic.get(RUN, "wB", "call-1").record["request"]["context_ref"] == ref
+    revision = TrafficReporter(env.traffic).verify_and_bind(
+        _result("wB"), bindings_by_vulnerability={"vuln-1": [EvidenceBindingSpec("call-1")]},
+        auto_discover=False, out_dir=tmp_path,
+    )
+    assert revision.binding_outcomes[0].reason_code == (
+        "REFERENCE_PROVENANCE_INVALID" if tampered else "BOUND"
+    )
+
+
+def test_unbound_context_scope_matches_public_export(tmp_path):
+    env = Env()
+    env.store.add("scope-a", {
+        "transaction_id": "t", "worker_run_id": "other-worker",
+        "request": {"url": URL, "method": "GET", "auth_context_id": "fixture-name"},
+    })
+    env.store.export("scope-a", tmp_path / "transactions.jsonl")
+    exported = json.loads((tmp_path / "transactions.jsonl").read_text())
+    durable = env.traffic.get("scope-a", "other-worker", "t")
+    assert durable.record["request"]["context_ref"] == exported["request"]["context_ref"]
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

@@ -17,7 +17,12 @@ from threading import RLock
 from typing import Any
 
 from base_harness.errors import HarnessError, TrafficReadWait, TrafficStoreBusy
-from base_harness.redaction import DEFAULT_MAX_BODY_BYTES, MASK, redact_traffic_record
+from base_harness.redaction import (
+    DEFAULT_MAX_BODY_BYTES,
+    MASK,
+    public_transaction,
+    redact_traffic_record,
+)
 from base_harness.types import freeze_mapping
 
 TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
@@ -469,6 +474,7 @@ class TrafficStore:
         worker_run_id: str = "",
         record: Mapping[str, Any],
         source: str = "tool",
+        context_scope: str | None = None,
     ) -> TrafficEntry:
         """Mask, bound, and atomically persist one HTTP transaction record."""
         if not isinstance(run_id, str) or not run_id.strip():
@@ -480,7 +486,10 @@ class TrafficStore:
         if not isinstance(source, str) or not source.strip():
             raise ValueError("source must be a nonempty string")
 
-        masked = redact_traffic_record(record, max_body_bytes=self._max_body_bytes)
+        masked = public_transaction(
+            record, (worker_run_id or run_id) if context_scope is None else context_scope,
+            max_body_bytes=self._max_body_bytes, reference_copy=source == "reference",
+        )
         raw_tx = masked.get("transaction_id") or masked.get("call_id")
         if not isinstance(raw_tx, str) or not raw_tx.strip():
             raise ValueError("record must contain a nonempty 'transaction_id'")
