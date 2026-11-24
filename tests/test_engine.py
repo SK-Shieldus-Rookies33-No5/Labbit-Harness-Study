@@ -1331,18 +1331,22 @@ def test_ui_events_redact_secrets_and_manager_returns_defensive_copies(tmp_path:
         assert "top-secret-jwt" not in serialized_events
         assert "super-secret-cookie" not in serialized_events
         assert "X" * 600 not in serialized_events
-        assert "[masked]" in serialized_events
-        event_path = tmp_path / "red1" / "engine.events.jsonl"
-        persisted = [
-            json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()
-        ]
+        # Public worker events omit payloads entirely (including masking markers).
+        public_workers = [to_jsonable(e.data) for e in events if e.event == "worker_event"]
+        assert {"tool_call", "tool_result"} <= {d["worker_event"]["event"] for d in public_workers}
+        for data in public_workers:
+            assert set(data) == {"worker_event"}
+            worker = data["worker_event"]
+            assert worker["run_id"]
+            assert set(worker) <= {"seq", "event", "ts", "run_id"}
+        persisted = manager.archive("red1").events("red1")
         assert [event["seq"] for event in persisted] == list(range(1, len(events) + 1))
         assert [event["event"] for event in persisted] == [event.event for event in events]
         assert all(event["run_id"] == "red1" for event in persisted)
-        persisted_text = event_path.read_text(encoding="utf-8")
+        persisted_text = json.dumps(persisted)
         for secret in ("top-secret-jwt", "super-secret-cookie", "X" * 600):
             assert secret not in persisted_text
-        assert "[masked]" in persisted_text
+        assert [e["data"] for e in persisted if e["event"] == "worker_event"] == public_workers
 
         state = manager.get_state("red1")
         assert "super-secret-cookie" not in state.summaries[0].tool_activities[0].preview
