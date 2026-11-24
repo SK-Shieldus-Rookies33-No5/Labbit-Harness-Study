@@ -1,5 +1,7 @@
 """Registered authentication contexts bind the credentials sent by common HTTP."""
 
+import json
+
 import httpx
 
 from base_harness.config import ToolLimits
@@ -90,6 +92,56 @@ def test_auth_context_cookie_is_reused_on_same_origin() -> None:
     assert cookies == [None, "sid=owner-cookie"]
     assert "owner-cookie" not in first.content
     assert "owner-cookie" not in second.content
+
+
+def test_same_origin_credentials_remain_bound_to_selected_context() -> None:
+    seen: list[tuple[str | None, str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append((request.headers.get("authorization"), request.headers.get("cookie")))
+        return httpx.Response(200, text="ordinary response")
+
+    store = TransactionStore()
+    auth = AuthContextStore()
+    for identity in ("owner", "delegate"):
+        auth.register(
+            identity,
+            origin="https://site.test",
+            headers={"Authorization": f"Bearer {identity}-secret"},
+            principal_id=identity,
+        )
+    request_tool = http_tools(
+        store, ToolLimits(), auth_store=auth, transport=httpx.MockTransport(respond)
+    )[0]
+
+    for identity in ("owner", "delegate"):
+        output = request_tool.handler(
+            {"url": "https://site.test/accounts", "auth_context_id": identity},
+            ToolContext("run", identity),
+        )
+        assert not output.is_error
+        assert "secret" not in output.content
+
+    rejected = request_tool.handler(
+        {
+            "url": "https://site.test/accounts",
+            "auth_context_id": "owner",
+            "headers": {"authorization": "Bearer delegate-secret"},
+        },
+        ToolContext("run", "override"),
+    )
+    assert rejected.is_error
+    assert "request failed: AuthContextError" in rejected.content
+    assert "delegate-secret" not in rejected.content
+    assert seen == [("Bearer owner-secret", None), ("Bearer delegate-secret", None)]
+    rejected_record = store.get("run", "override")
+    assert rejected_record["request"].get("auth_context_id") is None
+    assert "delegate-secret" not in json.dumps(store.records("run")["override"])
+    bound = [
+        store.get("run", identity)["request"]["auth_context_id"]
+        for identity in ("owner", "delegate")
+    ]
+    assert bound == ["owner", "delegate"]
 
 
 def test_concurrent_http_calls_cannot_reuse_id_or_race_context_cookie_updates():
