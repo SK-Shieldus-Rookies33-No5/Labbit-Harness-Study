@@ -123,9 +123,9 @@ def test_proxy_captures_masks_binds_and_refuses_out_of_scope_connect(tmp_path: P
     assert "accepted=True BOUND" in proc.stdout and "403 Forbidden" in proc.stdout
     assert upstream[0]["headers"]["authorization"].endswith(AUTH_SECRET)
     assert not [h for h in upstream[0]["headers"] if h.startswith("x-harness-")]
-    with TrafficStore(tmp_path / "traffic.sqlite3") as store:
-        run_ids = {p.name for p in (tmp_path / "report").iterdir()}
-        entries = store.search(run_id=next(iter(run_ids)))
+    folder = next((tmp_path / "report").iterdir())
+    with TrafficStore(folder / "run.sqlite3") as store:
+        entries = store.search(run_id=folder.name)
     assert [e.source for e in entries] == ["proxy"] and entries[0].transaction_id == "tx-1"
     for path in tmp_path.rglob("*"):
         if path.is_file():
@@ -144,14 +144,18 @@ def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
     report_dir = next((tmp_path / "proxy" / "report").iterdir())
     shutil.copytree(report_dir, run_dir)
-    shutil.copy(tmp_path / "proxy" / "traffic.sqlite3", run_dir / "traffic.sqlite3")
-    doc = json.loads((run_dir / "run-report.json").read_text())
+    from base_harness.run_db import RunDB
+    archive = RunDB(run_dir / "run.sqlite3")
+    run_id = archive.run_id()
+    doc = json.loads(archive.report(run_id,"json"))
     extra = json.loads(json.dumps(doc["vulnerabilities"][0]))
     extra.update(vulnerability_id="vuln-2", snapshot_ids=[])
     extra["finding"]["target"] = target_url.replace("/api/items?id=1", "/never-fetched")
     extra["finding"]["evidence"] = []
     doc["vulnerabilities"].append(extra)  # 요청한 적 없는 경로 → 증거 없음 사례
-    (run_dir / "run-report.json").write_text(json.dumps(doc))
+    doc["revision"] = 2
+    archive.publish(run_id,2,{**archive.history(run_id)[-1],"revision":2},
+                    json.dumps(doc).encode(),archive.report(run_id,"markdown"),previous=1)
 
     out = tmp_path / "out"
     proc = run(
@@ -174,8 +178,8 @@ def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "vuln-2: no_evidence" in proc.stdout  # 증거 없음
     assert "accepted=False QUOTE_MISMATCH" in proc.stdout  # 거부된 바인딩
-    assert "[(1, 'reporting example')]" in proc.stdout
-    assert (run_dir / "run-report.json").read_text() == json.dumps(doc)  # 입력 실행은 수정되지 않음
+    assert "(3, 'reporting example')" in proc.stdout
+    assert archive.report(run_id,"json") == json.dumps(doc).encode()
     rows = list(
         csv.DictReader((out / "run.vulnerabilities.csv").open(encoding="utf-8", newline=""))
     )
@@ -187,8 +191,8 @@ def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
 
     legacy_dir = tmp_path / "legacy-run"
     shutil.copytree(run_dir, legacy_dir)
-    (legacy_dir / "run-report.json").rename(legacy_dir / "run.report.json")
-    (legacy_dir / "run-report.md").rename(legacy_dir / "run.report.md")
+    (legacy_dir / "run.report.json").write_text("unregistered report")
+    (legacy_dir / "run.report.md").write_text("unregistered markdown")
     old_json = (legacy_dir / "run.report.json").read_bytes()
     old_markdown = (legacy_dir / "run.report.md").read_bytes()
     legacy_out = tmp_path / "legacy-out"

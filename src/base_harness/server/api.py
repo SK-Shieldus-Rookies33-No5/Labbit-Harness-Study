@@ -541,7 +541,7 @@ def _parse_constraints(raw: Any) -> RunConstraints:
 
 
 def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None, bool]:
-    spec_keys = {"objective", "scope", "constraints", "metadata", "required_work"}
+    spec_keys = {"objective", "scope", "constraints", "metadata", "required_work", "criteria"}
     _check_keys(
         payload,
         spec_keys | {"spec", "run_id", "background"},
@@ -592,6 +592,7 @@ def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None
             constraints=_parse_constraints(src.get("constraints")),
             metadata=meta,
             required_work=src.get("required_work", {}),
+            criteria=src.get("criteria", {}),
         )
     except ValueError as exc:
         raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", str(exc)) from None
@@ -905,7 +906,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     handler()
                     return
                 if tail[:2] == ["report", "revisions"] and (
-                    len(tail) == 3 or (len(tail) == 5 and tail[3] in ("items", "exports"))
+                    len(tail) == 3
+                    or (len(tail) == 5 and tail[3] in ("items", "exports", "published"))
                 ):
                     if method != "GET":
                         raise _HttpApiError(
@@ -914,6 +916,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     self._require_query(query)
                     if not re.fullmatch(r"0|[1-9][0-9]{0,3}", tail[2]):
                         raise _HttpApiError(400, "invalid_revision", "invalid revision number")
+                    if len(tail) == 5 and tail[3] == "published":
+                        self._send_published(run_id, tail[4], revision=int(tail[2]))
+                        return
                     if len(tail) == 5 and tail[3] == "exports":
                         fmt = tail[4]
                         if fmt not in ("json", "evidence_zip"):
@@ -961,6 +966,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             self._send_error_json(exc.status, exc.code, str(exc))
         except _HttpApiError as exc:
             self._send_error_json(exc.status, exc.code, exc.message, headers=exc.headers)
+        except TrafficStoreBusy as exc:
+            self._send_store_busy(exc)
         except (PlanningError, ValueError) as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "validation_error", str(exc))
         except EngineError as exc:
@@ -1187,25 +1194,6 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             raise NotImplementedError("as_of_seq is not configured")
         try:
             raw = (reader or self.server.manager.search_traffic)(run_id, **filters)
-        except TrafficStoreBusy as exc:
-            if exc.reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT:
-                reason = TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
-                message = "nonempty rollback journal present; consult the store owner"
-            else:
-                reason = TrafficReadWait.SNAPSHOT_UNAVAILABLE
-                message = "stable snapshot unavailable; retry after writes settle"
-            self._send_json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {
-                    "error": {
-                        "code": "traffic_store_busy",
-                        "message": message,
-                        "reason": reason.value,
-                        "next_action": reason.next_action,
-                    }
-                },
-            )
-            return
         except TrafficStoreUnreadable as exc:
             raise _HttpApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1633,6 +1621,13 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "invalid_export_format", f"invalid format: {raw_format!r}"
             ) from exc
 
+        reader = getattr(self.server.manager, "read_public_report", None)
+        # Only the built-in archive exporter can omit materializing its disposable file.
+        # An extension's actual output must cross the file and format checks below.
+        native = getattr(self.server.manager.export_run, "__func__", None) is RunManager.export_run
+        if native and reader and fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN}:
+            self._send_published(run_id,fmt.value)
+            return
         snap = self.server.manager.get_snapshot(run_id)
         result = self.server.manager.get_result(run_id)
         if result is None:
@@ -1655,6 +1650,13 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 raise
 
         raw_bytes = self._read_safe_export_bytes(artifact, snap.out_dir)
+        if reader and fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN}:
+            self._send_published(run_id, fmt.value, candidate=raw_bytes)
+            return
+        if result.settlement and result.settlement.get("parent"):
+            result = self.server.manager.get_result(run_id)
+            if result is None:
+                raise _HttpApiError(HTTPStatus.CONFLICT, "missing_result", "settlement unavailable")
         if fmt is ExportFormat.MARKDOWN and (
             not result.reports.get("markdown")
             or Path(artifact.path).resolve() != Path(result.reports["markdown"]).resolve()
@@ -1665,6 +1667,49 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         safe_bytes, ctype, suffix = self._prepare_served_export(fmt, raw_bytes, result)
         safe_id = _SAFE_FILENAME_RE.sub("_", run_id).strip("._") or "run"
         self._send_attachment(safe_bytes, ctype, f"{safe_id}.{suffix}")
+
+    def _send_published(self, run_id, fmt, revision=None, *, candidate=None):
+        if fmt not in ("json", "markdown"):
+            raise _HttpApiError(400, "invalid_export_format", "invalid public report format")
+        reader = getattr(self.server.manager, "read_public_report", None)
+        if not reader:
+            raise NotImplementedError("public archive not configured")
+        archive = self.server.manager.archive(run_id)
+        number = revision if revision is not None else archive.summary(run_id)["latest_revision"]
+        try:
+            content = reader(
+                run_id, fmt, revision=number, limit=self.server.config.max_export_bytes
+            )
+        except KeyError:
+            if revision is None:
+                raise _HttpApiError(409, "run_not_finished", "report unavailable") from None
+            raise _HttpApiError(404, "revision_not_found", "report unavailable") from None
+        if candidate is not None and candidate != content:
+            raise _HttpApiError(500, "invalid_export", "unreadable export")
+        try:
+            result = archive.result(run_id, revision=number)
+            clean, _, _ = self._prepare_served_export(ExportFormat(fmt), content, result)
+            # JSON formatting belongs to the publication. Check the public projection
+            # semantically, and return the original bytes only if nothing needed removing.
+            unchanged = (
+                json.loads(clean) == _parse_json_object(content)
+                if fmt == "json"
+                else clean == content
+            )
+            if not unchanged:
+                raise ValueError("nonpublic report")
+        except (
+            _HttpApiError,
+            KeyError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            RecursionError,
+        ) as exc:
+            raise _HttpApiError(500, "invalid_export", "unreadable export") from exc
+        ctype, suffix = ("application/json", "json") if fmt == "json" else ("text/markdown", "md")
+        label = run_id if revision is None else f"{run_id}.rev-{revision:04d}"
+        self._send_attachment(content, ctype + "; charset=utf-8", f"{label}.{suffix}")
 
     def _send_attachment(self, safe_bytes: bytes, ctype: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)
@@ -1789,6 +1834,14 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         raise _HttpApiError(
             HTTPStatus.BAD_REQUEST, "invalid_export_format", f"invalid format: {fmt!r}"
         )
+
+    def _send_store_busy(self, exc: TrafficStoreBusy) -> None:
+        reason = exc.reason
+        message = ("nonempty rollback journal present; consult the store owner"
+                   if reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+                   else "stable snapshot unavailable; retry after writes settle")
+        self._send_json(503, {"error": {"code": "traffic_store_busy", "message": message,
+                                        "reason": reason.value, "next_action": reason.next_action}})
 
     def _send_engine_error(self, exc: EngineError) -> None:
         msg, low = str(exc), str(exc).lower()

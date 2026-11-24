@@ -1,6 +1,8 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-23 15:32 KST (UTC+09:00)
+수정 일시: 2026-11-24 17:27 KST (UTC+09:00)
+
+현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
 `base_harness.server` provides a bounded, loopback-only stdlib HTTP control plane and Server-Sent Events (SSE) stream over `RunManager`, paired with `base_harness.report.exporter.DefaultRunExporter` for formula-safe CSV and deterministic Evidence ZIP exports.
 

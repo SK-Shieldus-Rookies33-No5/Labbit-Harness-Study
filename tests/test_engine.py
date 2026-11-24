@@ -184,7 +184,7 @@ def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path
 
     result = harness.run_iterative("Run a synthetic task", planner_model=planner_model)
 
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     worker = result.worker_artifacts["worker"]
     assert worker.result.final_text == "Worker response"
     assert len(worker_model.calls) == 1
@@ -247,7 +247,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     )
     result = harness.run_iterative(spec)
 
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     assert result.status is RunLifecycleStatus.COMPLETED
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
     assert result.state.round_index == 3
@@ -261,8 +261,9 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     assert any(n.kind == "intent" for n in result.state.nodes)
     assert any(e.relation == "observed" for e in result.state.edges)
     assert Path(result.events_path).exists()
-    assert Path(result.reports["json"]).exists()
-    assert Path(result.reports["markdown"]).exists()
+    from base_harness.run_db import RunDB
+    assert RunDB(result.events_path).report(result.run_id, "json")
+    assert RunDB(result.events_path).report(result.run_id, "markdown")
 
 
 # ----------------------------------------------------------------------- Budgets & no-progress
@@ -390,7 +391,7 @@ def test_worker_failure_can_be_recovered_or_fail_fast(tmp_path: Path):
             constraints=RunConstraints(max_concurrency=1, stop_on_worker_failure=False),
         )
     )
-    assert tolerant.completed
+    assert tolerant.status is RunLifecycleStatus.COMPLETED and not tolerant.completed
     assert tolerant.state.summaries[0].stop_reason is StopReason.MODEL_ERROR
     assert tolerant.state.summaries[1].stop_reason is StopReason.COMPLETED
 
@@ -451,7 +452,7 @@ def test_bounded_concurrency_cap_and_order_preservation(tmp_path: Path):
             constraints=RunConstraints(max_rounds=2, max_intents_per_round=4, max_concurrency=2),
         )
     )
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     assert peak == 2
     assert [s.intent_id for s in result.state.summaries] == ["w1", "w2", "w3", "w4"]
 
@@ -632,7 +633,8 @@ def test_planner_corrects_reused_id_and_records_rejection(tmp_path: Path):
     assert res.stop_reason is EngineStopReason.PLANNER_COMPLETED
     assert res.state.planner_steps_used == 4
     assert [item.intent_id for item in res.state.summaries] == ["same_id", "new_id"]
-    events = [json.loads(line) for line in Path(res.events_path).read_text().splitlines()]
+    from base_harness.run_db import RunDB
+    events = RunDB(res.events_path).events(res.run_id)
     rejected = [e for e in events if e["event"] == "model_error"]
     assert len(rejected) == 1
     assert "already used" in rejected[0]["data"]["error"]
@@ -694,7 +696,7 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
         ),
     )
     result = harness.run_iterative(spec)
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     assert [name for name, _, _ in executed] == ["read", "read"]
     assert result.state.planner_steps_used == 3
     assert result.state.planner_tool_calls_used == 3
@@ -738,7 +740,7 @@ def test_synthetic_fixture_is_activity_only_for_planner_and_worker(tmp_path: Pat
             ),
         )
     )
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     for messages, _ in (model.calls[1], model.calls[3]):
         report_message = next(m for m in messages if m.tool_call_id == "report")
         assert "unknown evidence call_id: lookup" in report_message.content
@@ -797,7 +799,7 @@ def test_scope_narrows_policy_and_rejects_widening(tmp_path: Path):
     res = narrowed_harness.run_iterative(
         ObjectiveSpec("Narrowed", scope=ScopeSpec(target_urls=("http://127.0.0.1:8080/api",)))
     )
-    assert res.completed
+    assert res.status is RunLifecycleStatus.COMPLETED and not res.completed
     assert not executed
     assert res.state.summaries[0].tool_activities[0].status.value == "blocked"
 
@@ -933,7 +935,7 @@ def test_evidence_isolation_snapshots_and_concurrent_runs(tmp_path: Path):
     harness = Harness(config, model=_CallableClient(isolation_model_fn), tools=tools, store=store)
     res = harness.run_iterative("Check isolation")
 
-    assert res.completed
+    assert res.status is RunLifecycleStatus.COMPLETED and not res.completed
     # Forged cross-run citation was rejected by report_finding; only valid finding was recorded.
     r2_activities = res.state.summaries[1].tool_activities
     assert r2_activities[0].status.value == "error"
@@ -1085,7 +1087,7 @@ def test_protocols_and_revalidator_integration_with_fake_worker():
     assert isinstance(planner, IntentPlanner)
     assert isinstance(worker, IntentWorker)
     res = ExplorationEngine(planner, worker, revalidator=_Revalidator()).run("obj")
-    assert res.completed
+    assert res.status is RunLifecycleStatus.COMPLETED and not res.completed
     assert len(res.vulnerabilities) == 1
     assert res.vulnerabilities[0].revalidation_status is RevalidationStatus.CONFIRMED
     # Verify ExplorationState snapshots and VulnerabilityRecord remain JSON-serializable.

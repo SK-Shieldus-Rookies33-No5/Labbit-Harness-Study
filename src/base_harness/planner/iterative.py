@@ -84,6 +84,7 @@ def decision_schema(
             "action": {"type": "string", "enum": [a.value for a in PlannerAction]},
             "summary": _NONBLANK_TEXT,
             "stop_reason": {"type": "string"},
+            "proposed_outcome": {"enum": ["achieved", "incomplete"]},
             "permission_requests": {
                 "type": "array",
                 "maxItems": 20,
@@ -568,6 +569,8 @@ def validate_decision_payload(
         raise error_cls(f"invalid decision at {path}: {error.message[:300]}")
 
     action = PlannerAction(data["action"])
+    if action is PlannerAction.CONTINUE and "proposed_outcome" in data:
+        raise error_cls("only a terminal decision proposes an outcome")
     raw_intents = data["intents"]
     if action is PlannerAction.CONTINUE and not raw_intents:
         raise error_cls("continue decision must include at least one intent")
@@ -642,6 +645,7 @@ def validate_decision_payload(
         planner_steps=planner_steps,
         planner_tool_calls=planner_tool_calls,
         permission_requests=requests,
+        proposed_outcome=data.get("proposed_outcome"),
     )
 
 

@@ -526,8 +526,10 @@ def test_initial_engine_reports_redact_objective_and_finding_secrets(tmp_path: P
                 constraints=RunConstraints(max_rounds=2),
             )
         )
-        json_text = Path(result.reports["json"]).read_text(encoding="utf-8")
-        md_text = Path(result.reports["markdown"]).read_text(encoding="utf-8")
+        from base_harness.run_db import RunDB
+        archive = RunDB(result.events_path)
+        json_text = archive.report(result.run_id,"json").decode()
+        md_text = archive.report(result.run_id,"markdown").decode()
         parsed_json = json.loads(json_text)
         assert parsed_json["run_id"] == result.run_id
         for secret in (
@@ -616,8 +618,8 @@ def test_run_manager_search_update_report_revalidate_and_exports(tmp_path: Path)
 
             # 2. Update report revision
             rev_1 = manager.update_report("mgr-e2e", note="bind check")
-            assert rev_1.reports["traffic_db"].endswith("traffic.sqlite3")
-            assert Path(rev_1.reports["history"]).exists()
+            assert rev_1.reports["traffic_db"].endswith("run.sqlite3")
+            assert manager.get_report_history("mgr-e2e").revisions
 
             # 3. Revalidate after upstream fixes header -> runs through proxy with no dup writes
             with upstream.lock:
@@ -669,7 +671,7 @@ def test_run_manager_cleanup_closes_resources_when_planner_fails(tmp_path: Path)
     try:
         snap = manager.start_run("Fail cleanup test", run_id="mgr-fail")
         assert snap.status is RunLifecycleStatus.FAILED
-        db_path = Path(snap.out_dir) / "traffic.sqlite3"
+        db_path = Path(snap.out_dir) / "run.sqlite3"
         assert db_path.exists()
         with TrafficStore(db_path) as reopened:
             assert reopened.count(run_id="mgr-fail") == 0

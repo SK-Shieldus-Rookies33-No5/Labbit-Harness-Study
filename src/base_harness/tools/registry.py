@@ -7,16 +7,19 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from base_harness.errors import ToolRegistrationError
-from base_harness.types import ToolSpec
+from base_harness.types import REVIEW_TOOL_NAMES, ToolSpec
 
 
 class ToolRegistry:
     """중복 없는 도구 목록과 함수 스키마를 보관한다."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_run_archive: bool = False) -> None:
         self._specs: dict[str, ToolSpec] = {}
+        self._allow_run_archive = allow_run_archive
 
     def register(self, spec: ToolSpec) -> None:
+        if spec.name in REVIEW_TOOL_NAMES and not self._allow_run_archive:
+            raise ToolRegistrationError("tool name reserved for run archive adapters")
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,63}", spec.name):
             raise ToolRegistrationError(f"invalid tool name: {spec.name!r}")
         if spec.name in self._specs:

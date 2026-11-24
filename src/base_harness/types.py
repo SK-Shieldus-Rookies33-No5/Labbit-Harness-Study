@@ -17,7 +17,26 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
+from base_harness.settlement import Criteria
+
 Role = Literal["system", "user", "assistant", "tool"]
+REVIEW_PROFILE_ID = "reporting_audit"
+REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read")
+
+
+@dataclass(frozen=True, slots=True)
+class CitedObservation:
+    """Report-only attribution approved for publication; not authored evidence."""
+
+    cited_by: str
+    origin: tuple[str, str, str, int] = dc_field(repr=False)  # run, producer, transaction, seq
+
+    def __post_init__(self):
+        if (type(self.origin) is not tuple or len(self.origin) != 4
+                or type(self.origin[3]) is not int or self.origin[3] <= 0
+                or any(type(value) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+                       for value in (*self.origin[:3], self.cited_by))):
+            raise ValueError("invalid citation identity")
 
 
 # --------------------------------------------------------------------------- 메시지
@@ -567,6 +586,7 @@ class ObjectiveSpec:
     constraints: RunConstraints = dc_field(default_factory=RunConstraints)
     metadata: Mapping[str, str] = dc_field(default_factory=dict)
     required_work: Mapping[str, tuple[str, ...]] = dc_field(default_factory=dict)
+    criteria: Criteria = dc_field(default_factory=Criteria)
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -581,6 +601,7 @@ class ObjectiveSpec:
             raise ValueError("metadata must be a mapping of string keys and values")
         object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(self, "required_work", normalize_required_work(self.required_work))
+        object.__setattr__(self, "criteria", Criteria.parse(self.criteria))
 
 
 @dataclass(frozen=True, slots=True)
@@ -618,6 +639,7 @@ class PlannerDecision:
     planner_steps: int = 1
     planner_tool_calls: int = 0
     permission_requests: tuple[dict[str, Any], ...] = ()
+    proposed_outcome: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1145,6 +1167,7 @@ class RunSnapshot:
     ended_at: str = ""
     error: str = ""
     out_dir: str = ""
+    settlement: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1184,8 +1207,11 @@ class EngineRunResult:
     started_at: str = ""
     ended_at: str = ""
     error: str = ""
+    settlement: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.settlement is not None:
+            object.__setattr__(self, "settlement", freeze_mapping(self.settlement))
         object.__setattr__(self, "worker_artifacts", freeze_mapping(self.worker_artifacts))
         object.__setattr__(self, "reports", freeze_mapping(self.reports))
 
@@ -1195,6 +1221,8 @@ class EngineRunResult:
 
     @property
     def objective_outcome(self) -> ObjectiveOutcome:
+        if self.settlement is not None:
+            return ObjectiveOutcome(self.settlement["objective_outcome"])
         outcome = derive_objective_outcome(
             self.status, self.stop_reason, self.state.assessed_outcome, self.state.incomplete_work
         )

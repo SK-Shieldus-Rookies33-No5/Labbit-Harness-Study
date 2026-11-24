@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import os
+import re
 import sqlite3
+import stat
+import struct
 import tempfile
 import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +24,516 @@ MAX_REPORT = 32 << 20
 MAX_EVENT = 1 << 20
 MAX_BACKUP = 4 << 30
 _PUBLICATION = ContextVar("archive_publication", default=None)
+
+
+# Retrospective review is deliberately independent of RunDB.connect and the
+# operator/detail APIs. These values are constructed only in trusted host code.
+REVIEW_OPERATIONS = ("capture", "summary", "events", "revisions")
+_REVIEW_LISTS = {"capture": "observations", "events": "events", "revisions": "revisions"}
+_REVIEW_TOKEN = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
+
+
+class ReviewFailure(Exception):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(status)
+
+
+def review_json(value):
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def review_error(status):
+    return review_json({"status": status})
+
+
+def review_identifier(value):
+    return type(value) is str and 0 < len(value) <= 128 and bool(_REVIEW_TOKEN.fullmatch(value))
+
+
+def review_object(raw, *, max_bytes=2048, max_depth=1):
+    """Bound bytes and structural nesting before JSON decoding."""
+    def invalid(*_):
+        raise ReviewFailure("invalid_request")
+
+    def pairs(items):
+        result = dict(items)
+        if len(result) != len(items):
+            invalid()
+        return result
+
+    if type(raw) is not str or len(raw) > max_bytes:
+        invalid()
+    try:
+        if len(raw.encode("utf-8")) > max_bytes:
+            invalid()
+        depth = quoted = escaped = 0
+        for char in raw:
+            if quoted:
+                if escaped:
+                    escaped = 0
+                elif char == "\\":
+                    escaped = 1
+                elif char == '"':
+                    quoted = 0
+            elif char == '"':
+                quoted = 1
+            elif char in "{[":
+                depth += 1
+                if depth > max_depth:
+                    invalid()
+            elif char in "}]":
+                depth -= 1
+        value = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid)
+    except (ValueError, RecursionError):
+        invalid()
+    if type(value) is not dict:
+        invalid()
+    return value
+
+
+def _review_b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def review_unb64(value, size):
+    if type(value) is not str or not _REVIEW_TOKEN.fullmatch(value):
+        raise ValueError()
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if len(raw) != size or _review_b64(raw) != value:
+        raise ValueError()
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSelection:
+    """Already selected by report policy, never parsed from model messages."""
+
+    operations: frozenset[str]
+    captures: tuple[tuple[int, str, str], ...] = ()  # seq, producer, transaction
+    events: tuple[tuple[int, str | None], ...] = ()  # seq, independently approved producer
+    revisions: tuple[int, ...] = ()
+    head: bool = False
+
+    def __post_init__(self):
+        def key(value, low=1, high=2**63 - 1):
+            return type(value) is int and low <= value <= high
+
+        if (type(self.operations) is not frozenset
+                or any(type(name) is not str for name in self.operations)
+                or not self.operations <= set(REVIEW_OPERATIONS)
+                or type(self.head) is not bool
+                or (self.head and "revisions" not in self.operations)):
+            raise ValueError()
+        for name, rows in (
+            ("capture", self.captures), ("events", self.events), ("revisions", self.revisions)
+        ):
+            if type(rows) is not tuple or len(rows) > 256 or (rows and name not in self.operations):
+                raise ValueError()
+        if not all(type(r) is tuple and len(r) == 3 and key(r[0])
+                   and review_identifier(r[1]) and review_identifier(r[2]) for r in self.captures):
+            raise ValueError()
+        if not all(type(r) is tuple and len(r) == 2 and key(r[0])
+                   and (r[1] is None or review_identifier(r[1])) for r in self.events):
+            raise ValueError()
+        if not all(key(r, 0, 9999) for r in self.revisions):
+            raise ValueError()
+        for name in ("captures", "events", "revisions"):
+            rows = getattr(self, name)
+            keys = rows if name == "revisions" else tuple(row[0] for row in rows)
+            if len(set(keys)) != len(keys):
+                raise ValueError()
+            object.__setattr__(self, name, tuple(sorted(rows)))
+        if len({row[1:] for row in self.captures}) != len(self.captures):
+            raise ValueError()
+
+    def refs(self, operation):
+        return self.captures if operation == "capture" else getattr(self, operation)
+
+
+def _review_owned_file(info):
+    return (
+        stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o022
+    )
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ReviewArchive:
+    """Pinned local file under a host-held no-replacement directory lease.
+
+    The trusted host must exclude other writers/path manipulators (including
+    same-uid actors), and retain a live WAL writer/sidecar lease for live mode.
+    SQLite's leased writer keeps the live inode in use. Never acquire a raw
+    descriptor on the live file: closing it would drop this process's SQLite
+    POSIX locks. Ownership and pin checks supplement the lease.
+    """
+
+    path: Path
+    run: str
+    mode: str
+    fd: int | None
+    closed: bool
+    pin: tuple[int, ...]
+
+    def __init__(self, path, run, *, mode):
+        if mode not in ("live", "backup") or not review_identifier(run):
+            raise ValueError()
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "run", run)
+        path = Path(path)
+        object.__setattr__(self, "path", path.parent.resolve(strict=True) / path.name)
+        object.__setattr__(self, "closed", False)
+        object.__setattr__(self, "fd", None)
+        object.__setattr__(self, "pin", self._fingerprint(self.path.lstat()))
+        try:
+            self.check()
+            if mode == "backup":
+                fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                object.__setattr__(self, "fd", fd)
+                self.check()
+        except BaseException:
+            self.close()
+            raise
+
+    def _fingerprint(self, info):
+        if not _review_owned_file(info):
+            raise ReviewFailure("unavailable")
+        identity = (info.st_dev, info.st_ino)
+        return identity if self.mode == "live" else (
+            *identity, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+        )
+
+    def check(self):
+        if self.closed:
+            raise ReviewFailure("unavailable")
+        parent = self.path.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                or parent.st_mode & 0o022):
+            raise ReviewFailure("unavailable")
+        if self._fingerprint(self.path.lstat()) != self.pin:
+            raise ReviewFailure("unavailable")
+        if self.fd is not None and self._fingerprint(os.fstat(self.fd)) != self.pin:
+            raise ReviewFailure("unavailable")
+        for suffix in ("-wal", "-shm", "-journal"):
+            required = self.mode == "live" and suffix != "-journal"
+            try:
+                info = Path(f"{self.path}{suffix}").lstat()
+            except FileNotFoundError:
+                if not required:
+                    continue
+                raise ReviewFailure("unavailable") from None
+            if not required or not _review_owned_file(info):
+                raise ReviewFailure("unavailable")
+            if suffix == "-wal" and 0 < info.st_size < 32:  # SQLite WAL header
+                raise ReviewFailure("unavailable")
+
+    def close(self):
+        object.__setattr__(self, "closed", True)
+        if self.fd is not None:
+            fd = self.fd
+            object.__setattr__(self, "fd", None)
+            os.close(fd)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewBinding:
+    archive: ReviewArchive
+    selection: ReviewSelection
+    grant_id: bytes
+    generation: int
+    cursor_key: bytes
+    alias_key: bytes
+    summary: tuple[str, str, str] | None = None
+    head: int | None = None
+
+    def alias(self, kind, *parts):
+        payload = review_json((kind, self.archive.run, *parts)).encode("ascii")
+        return _review_b64(hmac.digest(self.alias_key, payload, "sha256")[:16])
+
+    def cursor(self, operation, index):
+        message = struct.pack(">B16sIBH", 1, self.grant_id, self.generation,
+                              REVIEW_OPERATIONS.index(operation), index)
+        return _review_b64(message + hmac.digest(self.cursor_key, message, "sha256"))
+
+    def position(self, operation, cursor, size):
+        if cursor is None:
+            return 0
+        try:
+            raw = review_unb64(cursor, 56)
+            index = int.from_bytes(raw[22:24], "big")
+            if 0 < index < size and hmac.compare_digest(self.cursor(operation, index), cursor):
+                return index
+        except (ValueError, TypeError):
+            pass
+        raise ReviewFailure("invalid_request")
+
+
+def _review_row(db, sql, params=()):
+    rows = db.execute(sql, params).fetchmany(2)
+    if len(rows) != 1:
+        raise ReviewFailure("unavailable")
+    return rows[0]
+
+
+def _review_integer_key(db, table, key):
+    # Only use rowid seeks on a real ordinary table with an INTEGER PK alias.
+    # PK indexes, composite keys, views, and WITHOUT ROWID tables are rejected.
+    rows = db.execute(
+        "SELECT type,wr FROM pragma_table_list WHERE schema='main' AND name=?", (table,)
+    ).fetchmany(2)
+    pk = db.execute(
+        "SELECT name,type FROM pragma_table_xinfo(?) WHERE pk != 0 LIMIT 2", (table,)
+    ).fetchall()
+    if (rows != [("table", 0)] or pk != [(key, "INTEGER")] or db.execute(
+        "SELECT 1 FROM pragma_index_list(?) WHERE origin='pk' LIMIT 1", (table,)
+    ).fetchone()):
+        raise ReviewFailure("unavailable")
+
+
+def _review_traffic_schema(db):
+    _review_integer_key(db, "traffic_entries", "seq")
+    if _review_row(
+        db, "SELECT type FROM pragma_table_list WHERE schema='main' AND name='traffic_meta'"
+    ) != ("table",):
+        raise ReviewFailure("unavailable")
+    if _review_row(db, "SELECT value FROM traffic_meta WHERE key='schema_version'") != (
+        "base-harness-traffic-sqlite-1",
+    ):
+        raise ReviewFailure("unavailable")
+    unique = db.execute(
+        'SELECT indexes.name, info.seqno, info.name FROM pragma_index_list(\'traffic_entries\') '
+        'AS indexes JOIN pragma_index_info(indexes.name) AS info WHERE indexes."unique"=1 '
+        "AND indexes.partial=0 ORDER BY indexes.name, info.seqno LIMIT 65"
+    ).fetchall()
+    if len(unique) > 64:
+        raise ReviewFailure("unavailable")
+    columns = {}
+    for name, _, column in unique:
+        columns.setdefault(name, []).append(column)
+    if ["run_id", "worker_run_id", "transaction_id"] not in columns.values():
+        raise ReviewFailure("unavailable")
+
+
+def close_review_connection(db):
+    """Owner-thread cleanup; caller synchronizes against interrupt."""
+    try:
+        db.set_progress_handler(None, 0)
+        db.rollback()
+    finally:
+        db.close()
+
+
+def review_summary(values):
+    from base_harness.types import EngineStopReason, ObjectiveOutcome, RunLifecycleStatus
+
+    if len(values) != 3 or any(type(value) is not str for value in values):
+        raise ReviewFailure("unavailable")
+    try:
+        return tuple(enum(value).value for enum, value in zip(
+            (RunLifecycleStatus, EngineStopReason, ObjectiveOutcome), values, strict=True
+        ))
+    except ValueError:
+        raise ReviewFailure("unavailable") from None
+
+
+class RunDBReviewReader:
+    """Review projections only. Guards control authority and connection lifetime."""
+
+    def __init__(self, binding, guard, *, clock=time.monotonic):
+        self.binding = binding
+        self.guard = guard
+        self.clock = clock
+
+    def _check(self, operation, deadline):
+        self.guard.check(operation)
+        if self.clock() >= deadline:
+            raise ReviewFailure("timeout")
+
+    @contextmanager
+    def _snapshot(self, operation, deadline):
+        self._check(operation, deadline)
+        archive = self.binding.archive
+        uri = archive.path.as_uri() + "?mode=ro"
+        if archive.mode == "backup":
+            uri += "&immutable=1"
+
+        def open_db():
+            archive.check()
+            self._check(operation, deadline)
+            return sqlite3.connect(uri, uri=True, timeout=0)
+
+        with self.guard.connection(operation, open_db) as db:
+            try:
+                def progress():
+                    try:
+                        self._check(operation, deadline)
+                    except ReviewFailure:
+                        return 1
+                    return 0
+
+                db.set_progress_handler(progress, 500)
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_EVENT + 4096)
+                db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                if archive.mode == "live" and _review_row(db, "PRAGMA main.journal_mode") != (
+                    "wal",
+                ):
+                    raise ReviewFailure("unavailable")
+                _review_integer_key(db, "archive", "singleton")
+                run, version = _review_row(
+                    db, "SELECT run,version FROM archive WHERE singleton=1"
+                )
+                if run != archive.run or type(version) is not int or version != VERSION:
+                    raise ReviewFailure("unavailable")
+                yield db
+            except sqlite3.Error:
+                self._check(operation, deadline)
+                raise ReviewFailure("unavailable") from None
+
+    def _validate(self, db, operation):
+        if operation == "capture":
+            _review_traffic_schema(db)
+        elif operation == "events":
+            _review_integer_key(db, "public_events", "seq")
+        elif operation == "revisions":
+            _review_integer_key(db, "public_reports", "revision")
+
+    def _item(self, db, operation, ref):
+        from base_harness.types import EngineEventType
+
+        alias = self.binding.alias
+        run = self.binding.archive.run
+        if operation == "capture":
+            seq, worker, tx = ref
+            (status,) = _review_row(
+                db, "SELECT status_code FROM traffic_entries NOT INDEXED "
+                "WHERE seq=? AND run_id=? COLLATE "
+                "BINARY AND worker_run_id=? COLLATE BINARY AND transaction_id=? COLLATE BINARY "
+                "AND source='proxy' COLLATE BINARY", (seq, run, worker, tx),
+            )
+            if type(status) is not int or not 100 <= status <= 599:
+                raise ReviewFailure("unavailable")
+            return dict(run=alias("run"), producer_worker=alias("worker", worker),
+                        transaction=alias("transaction", worker, tx),
+                        relation="observed_response", status_code=status)
+        if operation == "events":
+            seq, worker = ref
+            if worker is None:
+                (kind,) = _review_row(db, "SELECT event FROM public_events WHERE seq=?", (seq,))
+            else:
+                kind, matches = _review_row(
+                    db, "SELECT event, json_type(body,'$.worker_run_id')='text' AND "
+                    "json_extract(body,'$.worker_run_id')=? COLLATE BINARY "
+                    "FROM public_events WHERE seq=?", (worker, seq),
+                )
+                if matches != 1:
+                    raise ReviewFailure("unavailable")
+            if type(kind) is not str or kind not in {value.value for value in EngineEventType}:
+                raise ReviewFailure("unavailable")
+            item = dict(event=alias("event", seq), kind=kind)
+            if worker is not None:
+                item["producer_worker"] = alias("worker", worker)
+            return item
+        _review_row(db, "SELECT revision FROM public_reports WHERE revision=?", (ref,))
+        item = dict(revision=alias("revision", ref))
+        if self.binding.selection.head:
+            item["current"] = self.binding.head == ref
+        return item
+
+    def freeze(self, deadline):
+        """Validate the entire selection at issuance; freeze summary and head."""
+        summary = head = None
+        selection = self.binding.selection
+        with self._snapshot(None, deadline) as db:
+            for operation in _REVIEW_LISTS:
+                refs = selection.refs(operation)
+                if refs:
+                    self._validate(db, operation)
+                for ref in refs:
+                    self._check(None, deadline)
+                    self._item(db, operation, ref)
+            if selection.head:
+                (head,) = _review_row(db, "SELECT head FROM archive WHERE singleton=1")
+                if head is not None and (type(head) is not int or not 0 <= head <= 9999):
+                    raise ReviewFailure("unavailable")
+            if "summary" in selection.operations and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='runs' AND type='table'"
+            ).fetchone():
+                rows = db.execute(
+                    "SELECT json_extract(body,'$.status'), json_extract(body,'$.stop_reason'),"
+                    "json_extract(body,'$.objective_outcome') FROM runs LEFT JOIN decisions "
+                    "ON runs.current=decisions.id AND runs.run=decisions.run "
+                    "WHERE runs.run=? AND runs.current IS NOT NULL LIMIT 2",
+                    (self.binding.archive.run,),
+                ).fetchall()
+                if rows:
+                    if len(rows) != 1:
+                        raise ReviewFailure("unavailable")
+                    summary = review_summary(rows[0])
+        with self.guard.delivery(None):
+            self._check(None, deadline)
+            self.binding.archive.check()
+        return summary, head
+
+    def read(self, operation, *, deadline, cap, limit=25, cursor=None):
+        self._check(operation, deadline)
+        if operation not in self.binding.selection.operations:
+            raise ReviewFailure("denied")
+        if type(limit) is not int or not 1 <= limit <= 50 or (
+            cursor is not None and (type(cursor) is not str or len(cursor) > 128)
+        ):
+            raise ReviewFailure("invalid_request")
+        refs = () if operation == "summary" else self.binding.selection.refs(operation)
+        start = self.binding.position(operation, cursor, len(refs))
+        with self._snapshot(operation, deadline) as db:
+            if operation == "summary":
+                summary = self.binding.summary
+                content = review_error("missing") if summary is None else review_json(dict(
+                    zip(("status", "lifecycle", "stop_reason", "objective_outcome"),
+                        ("ok", *summary), strict=True)
+                ))
+            else:
+                if refs:
+                    self._validate(db, operation)
+                content = self._page(db, operation, refs, start, limit, cap, deadline)
+        with self.guard.delivery(operation):
+            self._check(operation, deadline)
+            self.binding.archive.check()
+            if len(content) > cap:
+                raise ReviewFailure("unavailable")
+            return content
+
+    def _page(self, db, operation, refs, start, limit, cap, deadline):
+        key = _REVIEW_LISTS[operation]
+        prefix = f'{{"status":"ok","{key}":['
+
+        def suffix(index):
+            cursor = self.binding.cursor(operation, index) if index < len(refs) else None
+            return '],"next_cursor":' + review_json(cursor) + "}"
+
+        items = []
+        sizes = [len(prefix)]
+        for index in range(start, min(len(refs), start + limit)):
+            self._check(operation, deadline)
+            item = review_json(self._item(db, operation, refs[index]))
+            if len(item) > 240:
+                raise ReviewFailure("unavailable")
+            sizes.append(sizes[-1] + len(item) + bool(items))
+            items.append(item)
+            if sizes[-1] + len('],"next_cursor":null}') > cap:
+                break
+        # A terminal page has a shorter suffix, so the final prefix can fit
+        # even when one of the smaller, nonterminal prefixes does not.
+        for count in range(len(items), -1, -1):
+            if count == 0 and start < len(refs):
+                break
+            tail = suffix(start + count)
+            if sizes[count] + len(tail) <= cap:
+                return prefix + ",".join(items[:count]) + tail
+        raise ReviewFailure("unavailable")
 
 
 def active_connection(path):
@@ -63,6 +579,7 @@ _PUBLIC_TABLES = frozenset(
         "receipts",
         "alerts",
         "public_revalidation",
+        "capture_script_elements",
     }
 )
 
@@ -70,21 +587,32 @@ _PUBLIC_TABLES = frozenset(
 def publish_correction(db, run, decision):
     """Advance the published report and settlement pointers in the writer's same transaction."""
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
-        return
+        raise ValueError("cannot correct before the first public report is published")
     row = db.execute(
         "SELECT revision,meta,json,markdown FROM public_reports JOIN archive "
         "ON revision=head WHERE run=?",
         (run,),
     ).fetchone()
     if row is None:
-        return
+        raise ValueError("cannot correct before the first public report is published")
     n, meta_text, old_json, old_md = row
     from base_harness.redaction import sanitize_output, sanitize_output_text
     from base_harness.types import ObjectiveOutcome, objective_exit_code
 
     public = sanitize_output(decision)
     doc, meta = json.loads(old_json), json.loads(meta_text)
+    if doc.get("run_id") != run or (doc.get("settlement") or {}).get("id") != public["parent"]:
+        raise ValueError("report head does not match correction parent")
+    if public["assessment"] == "complete" and any(
+        item.get("reason") == "required_work_unfinished"
+        for work in (doc.get("incomplete_work", ()), doc.get("state", {}).get("incomplete_work", ()))
+        for item in work
+    ):
+        raise ValueError("cannot mark unfinished mandatory work complete")
+    replaces_correction = "operator_correction" in doc
     revision = n + 1
+    if revision > 9999:
+        raise ValueError("report revision limit reached")
     now = datetime.now(UTC).isoformat()
     doc.update(
         revision=revision,
@@ -97,6 +625,7 @@ def publish_correction(db, run, decision):
         exit_code=objective_exit_code(ObjectiveOutcome(public["objective_outcome"])),
     )
     doc.get("summary", {})["objective_outcome"] = public["objective_outcome"]
+    doc["operator_correction"] = {"parent": decision["parent"], "reason": public["reason"]}
     meta.update(
         revision=revision,
         created_at=now,
@@ -105,20 +634,48 @@ def publish_correction(db, run, decision):
         binding_outcomes=[],
         vulnerability_outcomes=[],
     )
+    if isinstance(doc.get("revision_history"), list):
+        doc["revision_history"].append(meta.copy())
+    doc["note"] = meta["note"]
     lines = old_md.decode().splitlines()
+    if replaces_correction:
+        marker = f"## 운영자 정정 · {n}"
+        if marker not in lines:
+            raise ValueError("missing prior operator correction section")
+        lines = lines[: len(lines) - 1 - lines[::-1].index(marker)]
+    # Only the report header carries authoritative decisions; identically named rows
+    # in later evidence tables are historical observations, never decision fields.
+    outcome_rows = 0
+    reason_text = " ".join(sanitize_output_text(public["reason"]).splitlines())
     for i, line in enumerate(lines):
+        if line.startswith("## "):
+            break
         if line.startswith("- **목표 결과:**"):
             lines[i] = f"- **목표 결과:** `{public['objective_outcome']}`"
+            outcome_rows += 1
         elif line.startswith("| 목표 결과 |"):
             lines[i] = f"| 목표 결과 | `{public['objective_outcome']}` |"
+            outcome_rows += 1
         elif line.startswith(("- **판정:**", "| 판정 |")):
-            text = (
-                f"`{public['id']}` · `{public['assessment']}` · "
-                f"{sanitize_output_text(public['reason'])}"
-            )
+            text = f"`{public['id']}` · `{public['assessment']}` · {reason_text}"
             lines[i] = f"- **판정:** {text}" if line.startswith("-") else f"| 판정 | {text} |"
         elif line.startswith("| 개정 번호 |"):
             lines[i] = f"| 개정 번호 | {revision} |"
+        elif line.startswith("| 생성 시각 |"):
+            lines[i] = f"| 생성 시각 | {now} |"
+    if outcome_rows != 1:
+        raise ValueError("cannot identify public report decision header")
+    lines.extend(
+        [
+            "",
+            f"## 운영자 정정 · {revision}",
+            "",
+            f"- 이전 판정: `{public['parent']}`",
+            f"- 정정 판정: `{public['id']}` · `{public['objective_outcome']}`",
+            f"- 종료 코드: `{doc['exit_code']}`",
+            "- 정정 사유: " + reason_text,
+        ]
+    )
     db.execute(
         "INSERT INTO public_reports VALUES(?,?,?,?)",
         (
@@ -138,8 +695,9 @@ def _bounded(data, limit):
 
 
 class RunDB:
-    def __init__(self, path):
+    def __init__(self, path, *, live=False):
         self.path = Path(path)
+        self.live = live
 
     @contextmanager
     def connect(self, *, write=False, live=False):
@@ -155,17 +713,46 @@ class RunDB:
         journal = Path(f"{self.path}-journal")
         if journal.exists() and journal.stat().st_size:
             from base_harness.errors import TrafficReadWait, TrafficStoreBusy
-            raise TrafficStoreBusy("nonempty rollback journal present",
-                                   reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT)
+
+            raise TrafficStoreBusy(
+                "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+            )
         uri = self.path.resolve().as_uri() + ("?mode=rwc" if write else "?mode=ro")
-        if not write and not live and not any(
-            Path(str(self.path) + suffix).exists() for suffix in ("-wal","-journal")
-        ):
-            uri += "&immutable=1"
-        with closing(sqlite3.connect(uri, timeout=5, uri=True)) as db, db:
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_REPORT + (2 << 20))
-            yield db
+        before = None
+        if not (write or live or self.live):
+            baseline = self.path.stat()
+            if not any(Path(str(self.path) + s).exists() for s in ("-wal", "-journal")):
+                before = baseline
+                uri += "&immutable=1"
+        try:
+            with closing(sqlite3.connect(uri, timeout=5, uri=True)) as db, db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_REPORT + (2 << 20))
+                yield db
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            ):
+                from base_harness.errors import TrafficStoreBusy
+
+                raise TrafficStoreBusy("public archive temporarily locked") from exc
+            raise
+        finally:
+            if before is not None:
+                from base_harness.errors import TrafficStoreBusy
+
+                try:
+                    after = self.path.stat()
+                except FileNotFoundError as exc:
+                    raise TrafficStoreBusy("archive replaced during snapshot read") from exc
+                if (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns) != (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_ctime_ns,
+                ):
+                    raise TrafficStoreBusy("archive changed during snapshot read")
 
     def initialize(self, run):
         active = active_connection(self.path)
@@ -175,12 +762,22 @@ class RunDB:
         # Traffic owns SQLite user_version=1; archive/settlement version independently.
         with self.connect(write=True) as db:
             self._check_tables(db)
-            if db.execute("PRAGMA user_version").fetchone()[0] not in (0,1):
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise ValueError("incompatible public run database format")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-            if "archive" not in tables and "traffic_entries" in tables and db.execute(
-                "SELECT 1 FROM traffic_entries WHERE run_id<>? LIMIT 1", (run,)
-            ).fetchone():
+            if (
+                "archive" not in tables
+                and "runs" in tables
+                and db.execute("SELECT 1 FROM runs WHERE run<>? LIMIT 1", (run,)).fetchone()
+            ):
+                raise ValueError("mixed-run settlement database cannot become an archive")
+            if (
+                "archive" not in tables
+                and "traffic_entries" in tables
+                and db.execute(
+                    "SELECT 1 FROM traffic_entries WHERE run_id<>? LIMIT 1", (run,)
+                ).fetchone()
+            ):
                 raise ValueError("mixed-run traffic database cannot become a public archive")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -210,7 +807,9 @@ class RunDB:
 
     def has_traffic(self):
         with self.connect() as db:
-            return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='traffic_meta'").fetchone())
+            return bool(
+                db.execute("SELECT 1 FROM sqlite_schema WHERE name='traffic_meta'").fetchone()
+            )
 
     def append_events(self, events):
         with self.connect(write=True) as db:
@@ -255,7 +854,14 @@ class RunDB:
                     "SELECT body FROM public_events WHERE seq>? AND (? IS NULL OR intent=?) "
                     "AND (? IS NULL OR json_extract(body,'$.round_index')=?) "
                     "ORDER BY seq LIMIT ?",
-                    (after, intent, intent, round_index, round_index, limit if limit is not None else -1),
+                    (
+                        after,
+                        intent,
+                        intent,
+                        round_index,
+                        round_index,
+                        limit if limit is not None else -1,
+                    ),
                 )
             ]
 
@@ -274,9 +880,11 @@ class RunDB:
                 raise ValueError("report head changed; revision not published")
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
                 current = db.execute("SELECT current FROM runs WHERE run=?", (run,)).fetchone()
-                if current and current[0] and (json.loads(json_bytes).get("settlement") or {}).get(
-                    "id"
-                ) != current[0]:
+                if (
+                    current
+                    and current[0]
+                    and (json.loads(json_bytes).get("settlement") or {}).get("id") != current[0]
+                ):
                     raise ValueError("settlement changed; report not published")
             db.execute(
                 "INSERT INTO public_reports VALUES(?,?,?,?)",
@@ -311,7 +919,6 @@ class RunDB:
                 "error": result.error,
             }
         )
-        md = f"# Run {run}\n\n{doc['status']} / {doc['objective_outcome']}\n"
         self.publish(
             run,
             0,
@@ -324,7 +931,11 @@ class RunDB:
                 "evidence_snapshots_count": 0,
             },
             json.dumps(doc, ensure_ascii=False).encode() + b"\n",
-            md.encode(),
+            (
+                f"# 반복 탐색 보고서\n\n- **실행 ID:** `{run}`\n"
+                f"- **실행 상태:** `{doc['status']}`\n"
+                f"- **목표 결과:** `{doc['objective_outcome']}`\n"
+            ).encode(),
             previous=None,
         )
 
@@ -338,32 +949,46 @@ class RunDB:
 
     def outcome(self, run):
         with self.connect() as db:
-            self.identity(db,run)
+            self.identity(db, run)
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
                 return None
-            row = db.execute("SELECT body FROM decisions JOIN runs ON current=id "
-                             "WHERE runs.run=?", (run,)).fetchone()
+            row = db.execute(
+                "SELECT body FROM decisions JOIN runs ON current=id WHERE runs.run=?", (run,)
+            ).fetchone()
             return json.loads(row[0]) if row else None
 
     def summary(self, run):
         with self.connect() as db:
             db.execute("BEGIN")
-            self.identity(db,run)
+            self.identity(db, run)
             head, start, end = db.execute("SELECT head,started_at,ended_at FROM archive").fetchone()
-            last, = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
+            (last,) = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
             status = outcome = stop = missing = reason = None
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
-                row = db.execute("SELECT body,criteria FROM decisions JOIN runs ON current=id "
-                                 "WHERE runs.run=?", (run,)).fetchone()
+                row = db.execute(
+                    "SELECT body,criteria FROM decisions JOIN runs ON current=id WHERE runs.run=?",
+                    (run,),
+                ).fetchone()
                 if row:
                     d = json.loads(row[0])
-                    status,outcome,stop = d["status"],d["objective_outcome"],d["stop_reason"]
+                    status, outcome, stop = d["status"], d["objective_outcome"], d["stop_reason"]
                     reason = d["reason"]
-                    missing = sorted(key for key, state in d["validations"].items()
-                                     if state == "missing")
-            return dict(run_id=run,revision=head,latest_revision=head,started_at=start,
-                        ended_at=end,last_event_seq=last,status=status or "running",
-                        objective_outcome=outcome,stop_reason=stop,missing_criteria=missing,reason=reason)
+                    missing = sorted(
+                        key for key, state in d["validations"].items() if state == "missing"
+                    )
+            return dict(
+                run_id=run,
+                revision=head,
+                latest_revision=head,
+                started_at=start,
+                ended_at=end,
+                last_event_seq=last,
+                status=status or "running",
+                objective_outcome=outcome,
+                stop_reason=stop,
+                missing_criteria=missing,
+                reason=reason,
+            )
 
     def traffic(self, run, worker, transaction):
         with self.connect() as db:
@@ -376,6 +1001,80 @@ class RunDB:
             if not row:
                 raise KeyError("unknown public traffic record")
             return json.loads(row[0])
+
+    def capture_graph(self, run, *, after=0, limit=50):
+        """Page observed public response provenance without copying response bodies."""
+        if type(after) is not int or not 0 <= after < 2**63 or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid capture graph cursor or limit")
+        with self.connect() as db:
+            self.identity(db, run)
+            rows = []
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='traffic_entries'").fetchone():
+                rows = db.execute(
+                    """SELECT seq, worker_run_id, transaction_id,
+                       (SELECT CASE WHEN count(*)=1 THEN max(json_extract(h.value,'$.value')) END
+                        FROM json_each(t.record_json,'$.response.headers') h
+                        WHERE lower(json_extract(h.value,'$.name'))='content-type'),
+                       json_extract(record_json,'$.response.body.truncated')
+                       FROM traffic_entries t WHERE run_id=? AND source='proxy' AND seq>?
+                       AND json_type(record_json,'$.response.status')='integer'
+                       ORDER BY seq LIMIT ?""", (run, after, limit)
+                ).fetchall()
+            indexed = {}
+            parents = {}
+            if rows and "url" in {r[1] for r in db.execute("PRAGMA table_info(traffic_entries)")}:
+                # Match only already observed same-worker responses. A Referer
+                # identifies a referring URL, not a JS import or navigation proof.
+                for seq, worker, tx, _, _ in rows:
+                    referers = db.execute(
+                        """SELECT json_extract(h.value,'$.value') FROM traffic_entries t,
+                           json_each(t.record_json,'$.request.headers') h
+                           WHERE t.seq=? AND lower(json_extract(h.value,'$.name'))='referer'""",
+                        (seq,),
+                    ).fetchall()
+                    if len(referers) != 1:
+                        continue
+                    url = referers[0][0]
+                    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+                        continue
+                    if any(marker in url for marker in ("?", "#", "[", "]", "@", "%")):
+                        continue
+                    matches = db.execute(
+                        """SELECT transaction_id FROM traffic_entries WHERE run_id=?
+                           AND worker_run_id=? AND seq<? AND source='proxy' AND url=?
+                           AND status_code BETWEEN 200 AND 299 LIMIT 2""",
+                        (run, worker, seq, url),
+                    ).fetchall()
+                    if len(matches) == 1:
+                        parents[seq] = matches[0][0]
+            if rows and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='capture_script_elements'"
+            ).fetchone():
+                ids = [row[0] for row in rows]
+                params = ",".join("?" for _ in ids)
+                indexed = dict(db.execute(
+                    f"SELECT seq,nodes FROM capture_script_elements WHERE seq IN ({params})", ids
+                ))
+        edges = []
+        for seq, worker, tx, media, truncated in rows:
+            provenance = {"run_id": run, "worker_run_id": worker, "transaction_id": tx}
+            mime = str(media or "").partition(";")[0].strip().lower()
+            kind = {"text/html": "document", "text/javascript": "script",
+                    "application/javascript": "script", "application/ecmascript": "script",
+                    "text/ecmascript": "script"}.get(mime, "other")
+            edges.append({"from": {"run_id": run, "worker_run_id": worker},
+                          "relation": "observed_response", "provenance": provenance,
+                          "to": {"transaction_id": tx, "kind": kind},
+                          "seq": seq, "body_truncated": None if truncated is None else bool(truncated)})
+            if seq in parents and kind in {"document", "script"}:
+                edges.append({"from": {"transaction_id": parents[seq], "worker_run_id": worker},
+                              "relation": "referrer_of", "provenance": provenance,
+                              "to": {"transaction_id": tx, "kind": kind}, "seq": seq})
+            for node in json.loads(indexed.get(seq, "[]")):
+                edges.append({"from": {"transaction_id": tx, "worker_run_id": worker},
+                              "relation": "contains_script_element", "to": node, "seq": seq,
+                              "provenance": provenance})
+        return {"edges": edges, "next_after": rows[-1][0] if rows else after}
 
     def append_revalidation(self, run, record):
         with self.connect(write=True) as db:
@@ -411,7 +1110,7 @@ class RunDB:
                 raise ValueError("report exceeds read limit")
             return row[1]
 
-    def result(self, run):
+    def result(self, run, *, revision=None):
         """Rehydrate only public value objects; never restore executable workers or file handles."""
         from dataclasses import fields, is_dataclass
         from enum import Enum
@@ -442,7 +1141,7 @@ class RunDB:
                 )
             return cls(raw) if isinstance(cls, type) and issubclass(cls, Enum) else raw
 
-        doc = json.loads(self.report(run, "json"))
+        doc = json.loads(self.report(run, "json", revision))
         if doc["run_id"] != run:
             raise ValueError("wrong report run")
         for row in doc["state"].get("summaries", []):

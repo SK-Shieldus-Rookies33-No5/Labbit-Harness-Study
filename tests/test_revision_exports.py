@@ -212,8 +212,7 @@ def test_written_revision_and_restart_no_latest_or_db(workflow_stack, monkeypatc
     bind("b")
     assert client.get(BASE + "/2/items/v-b").json()["evidence_state"] == "quote_verified"
     assert client.get(BASE + "/1/items/v-b").json()["snapshots"] == []
-    for p in root.glob("traffic.sqlite3*"):
-        p.unlink()
+    assert (root / "run.sqlite3").is_file()
     before = tree(root)
     with restarted(root.parent) as (fresh, client):
         guards = []
@@ -224,7 +223,6 @@ def test_written_revision_and_restart_no_latest_or_db(workflow_stack, monkeypatc
             (TrafficStore, "__init__"),
             (TrafficStore, "_private_wal_snapshot"),
             (TrafficStore, "_copy_snapshot_file"),
-            (sqlite3, "connect"),
         ]:
             spy = Mock(side_effect=AssertionError(name))
             monkeypatch.setattr(obj, name, spy)

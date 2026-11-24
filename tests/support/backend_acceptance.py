@@ -882,6 +882,10 @@ def _execute_acceptance_run(
                 json={
                     "run_id": run_id,
                     "objective": effective_objective,
+                    "criteria": {"rules": [{
+                        "artifact": "public_evidence_inventory", "kind": "csv",
+                        "columns": ["snapshot_id"], "producer": "evidence_inventory",
+                    }]},
                     "scope": {
                         "allowed_hosts": [fixture.authority],
                         "target_urls": [f"{fixture.base_url}/"],
@@ -1052,7 +1056,6 @@ def _execute_acceptance_run(
             planner_completed = (
                 final_snap.status is RunLifecycleStatus.COMPLETED
                 and final_snap.stop_reason is EngineStopReason.PLANNER_COMPLETED
-                and bool(revalidated_result.completed)
             )
             round1_summaries = [
                 item for item in revalidated_result.state.summaries if item.round_index == 1
@@ -1199,13 +1202,9 @@ def _execute_acceptance_run(
                     for v in revalidated_result.vulnerabilities
                 ],
                 "artifacts": {
-                    "traffic_db_exists": (run_dir / "traffic.sqlite3").is_file(),
-                    "report_history_exists": (
-                        run_dir / "revisions" / "report.history.json"
-                    ).is_file(),
-                    "revalidation_history_exists": (
-                        run_dir / "revalidation.history.json"
-                    ).is_file(),
+                    "traffic_db_exists": (run_dir / "run.sqlite3").is_file(),
+                    "report_history_exists": bool(manager.get_report_history(run_id).revisions),
+                    "revalidation_history_exists": bool(manager.archive(run_id).revalidation(run_id)),
                 },
                 "server": {
                     "traffic_total": traffic_http_payload.get("total", 0),

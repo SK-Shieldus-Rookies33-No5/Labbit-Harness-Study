@@ -211,7 +211,7 @@ def test_engine_keeps_zero_tool_intent_when_tool_budget_is_exhausted():
     result, events = _run(planner, worker, RunConstraints(max_total_tool_calls=1, max_rounds=3))
     assert [i.id for i in worker.executed] == ["synth"]
     assert not _events(events, EngineEventType.PLANNER_DECISION_ADJUSTED)
-    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED
+    assert result.settlement["reason"] == "criteria_unspecified"
 
 
 def test_plan001_planner_overspend_clamps_boundary_intent_and_run_continues():
@@ -398,25 +398,27 @@ def test_objective_outcome_mapping_and_exit_codes_are_centralised():
     assert objective_exit_code(None) == 1
 
 
-def test_planner_complete_is_achieved_exit_zero_and_no_finalize_call():
+def test_planner_complete_without_criteria_is_incomplete_without_finalize_call():
     planner = _FakePlanner([_continue(1, _task("a", 1, 0)), _complete()])
     result, events = _run(planner, _FakeWorker(), RunConstraints())
-    assert result.completed
-    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED and result.exit_code == 0
+    assert not result.completed
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE and result.exit_code == 2
     assert planner.finalize_calls == 0
     assert result.synthesis_status is SynthesisStatus.NOT_ATTEMPTED
     finish = _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0]
-    assert finish.data["objective_outcome"] == "achieved"
+    assert finish.data["objective_outcome"] == "incomplete"
 
 
-@pytest.mark.parametrize("attempt,expected", [("other", "incomplete"), ("a2", "achieved")])
-def test_settlement_credits_only_declared_completed_attempts(attempt, expected):
+@pytest.mark.parametrize("attempt,missing_ids", [("other", ["delivery"]), ("a2", [])])
+def test_declared_completed_attempt_accounts_for_work_but_not_artifact(attempt, missing_ids):
     spec = ObjectiveSpec("Goal", required_work={"delivery": ("a1", "a2")})
     planner = _FakePlanner([_continue(1, _task(attempt, 1, 0)), _complete()])
     result = ExplorationEngine(planner, _FakeWorker()).run(spec)
-    assert result.objective_outcome.value == expected
-    missing = [w.intent_id for w in result.incomplete_work if w.reason == "required_work_unfinished"]
-    assert missing == (["delivery"] if expected == "incomplete" else [])
+    assert result.objective_outcome.value == "incomplete"
+    missing = [
+        w.intent_id for w in result.incomplete_work if w.reason == "required_work_unfinished"
+    ]
+    assert missing == missing_ids
     assert planner.finalize_calls == 0
 
 
@@ -437,12 +439,12 @@ def test_auth_failure_requires_final_assessment_on_complete(assessment):
     )
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
     assert result.state.assessed_outcome is assessment
-    assert result.objective_outcome is assessment
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
     finish = _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0]
-    assert finish.data["objective_outcome"] == assessment
+    assert finish.data["objective_outcome"] == "incomplete"
 
 
-def test_planner_complete_stays_achieved_even_with_earlier_budget_dropped_work():
+def test_planner_complete_without_criteria_keeps_earlier_budget_dropped_work():
     planner = _FakePlanner(
         [_continue(1, _task("a"), _task("b"), _task("c")), _complete()], planner_steps=2
     )
@@ -452,8 +454,7 @@ def test_planner_complete_stays_achieved_even_with_earlier_budget_dropped_work()
         RunConstraints(max_total_steps=7, max_intents_per_round=3, max_rounds=3),
     )
     assert [w.intent_id for w in result.state.incomplete_work] == ["c"]  # dropped work recorded
-    # ...but the planner's own COMPLETE is never overridden by recovery prose.
-    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED
+    assert result.settlement["reason"] == "criteria_unspecified"
 
 
 def test_failure_and_cancel_outcomes_and_exit_codes():
@@ -547,7 +548,7 @@ def test_budget_stopped_worker_with_new_evidence_is_progress_and_remains_incompl
 
     result, events = _run(planner, _BudgetWorker(), RunConstraints(max_no_progress_rounds=1))
 
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     assert result.state.no_progress_rounds == 0
     assert result.state.assets[-1].value == "https://example.test/api/new"
     assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [
@@ -586,7 +587,7 @@ def test_distinct_failed_candidate_gets_next_planner_round_before_no_progress_st
 
     result, _ = _run(planner, _EmptyWorker(), RunConstraints(max_no_progress_rounds=2))
 
-    assert result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
     assert [w.reason for w in result.state.incomplete_work] == ["no_progress", "no_progress"]
     assert result.state.round_index == 3
 
@@ -609,7 +610,7 @@ def test_finalize_failure_and_missing_capability_keep_outcome_incomplete():
     assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
 
 
-def test_terminal_assessment_can_achieve_on_step_limit_without_rewriting_stop_reason():
+def test_terminal_claim_without_evidence_preserves_step_limit():
     class _AssessedPlanner(_FakePlanner):
         def finalize(self, *args, **kwargs):
             self.finalize_calls += 1
@@ -620,13 +621,13 @@ def test_terminal_assessment_can_achieve_on_step_limit_without_rewriting_stop_re
     assessed = _AssessedPlanner([_continue(1, _task("a", 1, 0))])
     result, events = _run(assessed, _FakeWorker(), RunConstraints(max_total_steps=3))
     assert result.stop_reason is EngineStopReason.MAX_TOTAL_STEPS
-    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED
-    assert result.exit_code == 0 and result.completed
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    assert result.exit_code == 2 and not result.completed
     assert result.state.assessed_outcome is ObjectiveOutcome.ACHIEVED
     assert result.state.steps_used == 3
     assert (
         _events(events, EngineEventType.ENGINE_RUN_FINISHED)[0].data["objective_outcome"]
-        == "achieved"
+        == "incomplete"
     )
 
 
@@ -845,7 +846,7 @@ def test_plan003_basalt_shape_no_progress_with_budget_left_is_incomplete_end_to_
         manager.shutdown()
 
 
-@pytest.mark.parametrize(("assessment", "exit_code"), [("incomplete", 2), ("achieved", 0)])
+@pytest.mark.parametrize(("assessment", "exit_code"), [("incomplete", 2), ("achieved", 2)])
 def test_plan003_http_result_and_snapshot_expose_objective_outcome(
     tmp_path: Path, assessment: str, exit_code: int
 ):
@@ -875,20 +876,20 @@ def test_plan003_http_result_and_snapshot_expose_objective_outcome(
                 snap = client.get("/runs/plan003").json()
             assert snap["status"] == "completed"
             assert snap["stop_reason"] == "no_progress"
-            assert snap["objective_outcome"] == assessment
+            assert snap["objective_outcome"] == "incomplete"
             result = client.get("/runs/plan003/result").json()
             assert result["stop_reason"] == "no_progress"
-            assert result["objective_outcome"] == assessment
+            assert result["objective_outcome"] == "incomplete"
             assert result["state"]["assessed_outcome"] == assessment
             assert result["completed"] is (exit_code == 0)
             assert result["exit_code"] == exit_code
             assert result["synthesis_status"] == "completed"
             assert "SQLi validation was not performed" in result["final_synthesis"]
-            assert client.get("/runs/plan003/artifacts").json()["objective_outcome"] == assessment
+            assert client.get("/runs/plan003/artifacts").json()["objective_outcome"] == "incomplete"
             saved = manager.get_result("plan003")
             assert saved is not None
             report = json.loads(render_report_json(saved))
-            assert report["objective_outcome"] == assessment
+            assert report["objective_outcome"] == "incomplete"
             assert report["exit_code"] == exit_code
     finally:
         manager.shutdown()
@@ -926,7 +927,7 @@ def test_one_step_budget_runs_only_the_planner(tmp_path: Path, complete: bool):
     if complete:
         assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
         assert result.synthesis_status is SynthesisStatus.NOT_ATTEMPTED
-        assert result.exit_code == 0
+        assert result.exit_code == 2
     else:
         assert result.stop_reason is EngineStopReason.MAX_TOTAL_STEPS
         assert result.synthesis_status is SynthesisStatus.UNAVAILABLE
@@ -1003,7 +1004,7 @@ def test_plan003_tool_errors_are_visible_to_planner_and_not_counted_as_progress(
     assert model.finalize_calls == 1
 
 
-def test_plan003_planner_complete_is_achieved_exit_zero_end_to_end(tmp_path: Path):
+def test_plan003_planner_complete_without_evidence_exit_two_end_to_end(tmp_path: Path):
     def planner_fn(payload: dict[str, Any]) -> ModelResponse:
         if payload["round_index"] == 1:
             return _stalled_planner(payload)
@@ -1011,8 +1012,8 @@ def test_plan003_planner_complete_is_achieved_exit_zero_end_to_end(tmp_path: Pat
 
     model = _Model(planner_fn)
     result = _basic_harness(tmp_path, model).run_iterative(ObjectiveSpec("Goal"))
-    assert result.completed
-    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED and result.exit_code == 0
+    assert not result.completed
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE and result.exit_code == 2
     assert model.finalize_calls == 0
 
 

@@ -691,12 +691,15 @@ def load_revalidation_history(
     history_path: Path, *, expected_run_id: str | None = None
 ) -> RevalidationHistory:
     """Load persisted revalidation history JSON and enforce run_id integrity checks."""
+    from base_harness.run_db import RunDB
     if history_path.is_symlink() or history_path.parent.is_symlink():
         raise RevalidationError("unsafe revalidation history path")
     if not history_path.exists():
         return RevalidationHistory(run_id=expected_run_id or "")
     try:
-        payload = json.loads(history_path.read_text(encoding="utf-8"))
+        db = RunDB(history_path)
+        run = expected_run_id or db.run_id()
+        payload = {"run_id":run, "entries":db.revalidation(run)}
     except (OSError, ValueError) as exc:
         raise RevalidationError(
             f"failed to load revalidation history from {history_path}: {exc}"
@@ -852,7 +855,7 @@ class SafeHttpVulnerabilityRevalidator:
             evidence_snapshots=tuple(merged_snapshots),
         )
         history_path = (
-            str(effective_out_dir / "revalidation.history.json")
+            str(effective_out_dir / "run.sqlite3")
             if effective_out_dir is not None
             else ""
         )
@@ -1333,25 +1336,11 @@ class SafeHttpVulnerabilityRevalidator:
         if out_dir is None:
             return
         with _get_path_lock(out_dir):
-            history_path = out_dir / "revalidation.history.json"
-            existing_entries: tuple[RevalidationHistoryEntry, ...] = ()
-            if history_path.exists():
-                existing_entries = load_revalidation_history(
-                    history_path, expected_run_id=entry.run_id
-                ).entries
-            seen_ids = {item.entry_id for item in existing_entries}
-            merged = list(existing_entries)
-            if entry.entry_id not in seen_ids:
-                merged.append(entry)
-            persisted = RevalidationHistory(
-                schema_version=REVALIDATION_HISTORY_SCHEMA_VERSION,
-                run_id=entry.run_id,
-                entries=tuple(merged),
-            )
-            _atomic_write_text(
-                history_path,
-                json.dumps(_serialize_history(persisted), indent=2, ensure_ascii=False) + "\n",
-            )
+            from base_harness.run_db import NAME, RunDB
+            out_dir.mkdir(parents=True, exist_ok=True)
+            db = RunDB(out_dir / NAME)
+            db.initialize(entry.run_id)
+            db.append_revalidation(entry.run_id,sanitize_output(to_jsonable(entry)))
 
 
 IndependentRevalidator = SafeHttpVulnerabilityRevalidator

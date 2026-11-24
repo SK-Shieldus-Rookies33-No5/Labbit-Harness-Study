@@ -342,7 +342,8 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
     )
 
     # Planner completion means the run ended; it does not turn tool prose into XSS PASS.
-    assert result.completed
+    assert result.status.value == "completed"
+    assert result.settlement["reason"] == "criteria_unspecified"
     assert [summary.intent_id for summary in result.state.summaries] == [
         "discover", "keyword", "board_id"
     ]
@@ -352,7 +353,8 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
     assert [item.verdict for item in result.state.candidate_assessments] == [
         Verdict.REVIEW, Verdict.REVIEW
     ]
-    report = json.loads(Path(result.reports["json"]).read_text(encoding="utf-8"))
+    from base_harness.run_db import RunDB
+    report = json.loads(RunDB(result.reports["run_db"]).report(result.run_id, "json"))
     assert {item["candidate_id"] for item in report["state"]["input_candidates"]} == {
         item["candidate_id"] for item in candidates
     }
@@ -435,13 +437,14 @@ def test_candidate_assessment_requires_a_probe_of_the_selected_parameter(
         finding_evidence_call_ids=("baseline", "probe"),
     ).run_iterative(_spec())
 
-    assert result.completed
+    assert result.status.value == "completed" and not result.completed
     assert len(result.state.candidate_assessments) == 1
     assert result.state.candidate_assessments[0].verdict.value == expected_verdict
     assert result.state.candidate_assessments[0].evidence_call_ids == (
         ("baseline", "probe") if expected_verdict == "FAIL" else ()
     )
-    report = json.loads(Path(result.reports["json"]).read_text(encoding="utf-8"))
+    from base_harness.run_db import RunDB
+    report = json.loads(RunDB(result.reports["run_db"]).report(result.run_id, "json"))
     assert {item["candidate_id"] for item in report["state"]["input_candidates"]} == {
         candidate["candidate_id"],
         other_candidate["candidate_id"],
@@ -505,6 +508,6 @@ def test_invalid_surface_map_candidate_is_not_promoted(tmp_path: Path, failure: 
         max_output_chars=max_output_chars,
     ).run_iterative(_spec())
 
-    assert result.completed
+    assert result.status.value == "completed" and not result.completed
     assert result.state.input_candidates == ()
     assert result.state.summaries[0].discovered_input_candidates == ()

@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from base_harness.types import REVIEW_PROFILE_ID
+
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = (
     _SOURCE_ROOT
@@ -51,6 +53,8 @@ def load_profiles() -> dict[str, WorkerProfileDefinition]:
             raise ValueError(f"{path}: schema_version must be 1")
         if not isinstance(profile_id, str) or not _ID.fullmatch(profile_id):
             raise ValueError(f"{path}: invalid id {profile_id!r}")
+        if profile_id == REVIEW_PROFILE_ID:
+            raise ValueError(f"{path}: profile id reserved for private retrospective review")
         if profile_id in profiles:
             raise ValueError(
                 f"{path}: duplicate id {profile_id!r} (also {profiles[profile_id].source})"

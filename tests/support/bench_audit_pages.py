@@ -93,7 +93,7 @@ def test_stable_wal_pages(stack, monkeypatch):  # noqa: F811
     with ExitStack() as cleanup, ThreadPoolExecutor(10) as pool:
         writers = []
         for run in ("run_one", "run_two"):
-            db = root.parent / run / "traffic.sqlite3"
+            db = root.parent / run / "run.sqlite3"
             writer = cleanup.enter_context(closing(sqlite3.connect(db)))
             writers.append(writer)
             writer.execute("PRAGMA wal_autocheckpoint=0")

@@ -1,6 +1,8 @@
 # Callable Reporter & Independent Safe Vulnerability Revalidation
 
-수정 일시: 2026-11-23 13:42 KST (UTC+09:00)
+수정 일시: 2026-11-24 17:27 KST (UTC+09:00)
+
+현재 반복 실행에서는 아래의 레거시 파일 예시 대신 `run.sqlite3`가 정본이다. 리포터는 공개 JSON·Markdown 바이트와 인용 메타데이터를 같은 리비전에 게시한다. `load_report_history`와 `RunDB.report`는 기존 실행 경로가 아닌 DB 속 실행 ID·리비전을 사용한다. [최신 저장 계약](../engineering/portable-run-storage.md).
 
 This document describes the concrete `TrafficReporter` and `SafeHttpVulnerabilityRevalidator`
 implementations in `src/base_harness/report/reporter.py` and

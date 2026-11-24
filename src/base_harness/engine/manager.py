@@ -17,6 +17,8 @@ from uuid import uuid4
 from base_harness.errors import EngineError, PlanningError, RevisionReadError
 from base_harness.protocols import RunExporter
 from base_harness.redaction import sanitize_output
+from base_harness.run_db import NAME, RunDB, active_connection, publication
+from base_harness.settlement import SettlementStore
 from base_harness.types import (
     EngineEvent,
     EngineEventType,
@@ -32,7 +34,6 @@ from base_harness.types import (
     RunLifecycleStatus,
     RunSnapshot,
     VulnerabilityRecord,
-    derive_objective_outcome,
     freeze_mapping,
     redact_event_data,
     to_jsonable,
@@ -106,7 +107,8 @@ class _ManagedRun:
     vulnerabilities: tuple[VulnerabilityRecord, ...] = ()
     evidence_snapshots: tuple[EvidenceSnapshot, ...] = ()
     active_intent_ids: tuple[str, ...] = ()
-    events: list[EngineEvent] = field(default_factory=list)
+    last_seq: int = 0
+    finished_event: bool = False
     events_path: Path = field(init=False)
     result: EngineRunResult | None = None
     last_report_revision: Any | None = None
@@ -118,20 +120,19 @@ class _ManagedRun:
 
     def __post_init__(self) -> None:
         self.state = ExplorationState(run_id=self.run_id)
-        self.events_path = self.run_dir / "engine.events.jsonl"
+        self.events_path = self.run_dir / NAME
 
     def snapshot(self) -> RunSnapshot:
         with self.lock:
             scheduled = sum(len(d.intents) for d in self.state.decisions)
+            result = self.current_result()
             return RunSnapshot(
                 run_id=self.run_id,
                 objective=self.objective,
                 status=self.status,
                 stop_reason=self.stop_reason,
-                objective_outcome=derive_objective_outcome(
-                    self.status, self.stop_reason,
-                    self.state.assessed_outcome, self.state.incomplete_work,
-                ),
+                objective_outcome=result.objective_outcome if result else None,
+                settlement=result.settlement if result else None,
                 round_index=self.state.round_index,
                 steps_used=self.state.steps_used,
                 tool_calls_used=self.state.tool_calls_used,
@@ -143,12 +144,33 @@ class _ManagedRun:
                 findings_count=len(self.state.findings),
                 vulnerabilities_count=len(self.vulnerabilities),
                 evidence_snapshots_count=len(self.evidence_snapshots),
-                last_event_seq=self.events[-1].seq if self.events else 0,
+                last_event_seq=self.last_seq,
                 started_at=self.started_at,
                 ended_at=self.ended_at,
                 error=self.error,
                 out_dir=str(self.run_dir),
             )
+
+    @property
+    def ledger(self) -> SettlementStore:
+        return SettlementStore(self.run_dir / NAME)
+
+    def record_events(self, *events):
+        RunDB(self.events_path).append_events([sanitize_output(to_jsonable(e)) for e in events])
+        self.last_seq = events[-1].seq
+        self.finished_event |= any(
+            e.event == EngineEventType.ENGINE_RUN_FINISHED.value for e in events
+        )
+
+    def current_result(self) -> EngineRunResult | None:
+        result = self.result
+        if result is not None and result.settlement is not None:
+            decision = self.ledger.read(self.run_id)
+            if not decision:
+                raise EngineError("published settlement is missing")
+            if decision["id"] != result.settlement["id"]:
+                return replace(result, settlement=decision, exports=())
+        return result
 
 
 class RunManager:
@@ -200,6 +222,7 @@ class RunManager:
         self._report_history = report_history
         self._on_run_cleanup = on_run_cleanup
         self._runs: dict[str, _ManagedRun] = {}
+        self._archives: dict[str, Path] = {}
         self._table_lock = RLock()
         self._pool = ThreadPoolExecutor(max_workers=max_concurrent_runs)
         self._closed = False
@@ -225,7 +248,7 @@ class RunManager:
         with self._table_lock:
             if self._closed:
                 raise EngineError("RunManager has been shut down")
-            if effective_run_id in self._runs:
+            if effective_run_id in self._runs or effective_run_id in self._archives:
                 raise EngineError(f"run already exists: {effective_run_id}")
             entry = _ManagedRun(
                 run_id=effective_run_id,
@@ -233,6 +256,17 @@ class RunManager:
                 run_dir=run_dir,
                 cancel_token=CancellationToken(),
             )
+            run_dir.mkdir(parents=True, exist_ok=True)
+            if run_dir.is_symlink() or entry.events_path.exists():
+                raise EngineError(f"unsafe or previously recorded run: {effective_run_id}")
+            try:
+                # Reserve across manager processes. A restart reads the archived ledger;
+                # it does not schedule another job under an existing run identity.
+                entry.ledger.path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError as exc:
+                raise EngineError(f"run ledger already exists: {effective_run_id}") from exc
+            entry.ledger.start(effective_run_id, objective_spec.criteria)
+            RunDB(entry.events_path).initialize(effective_run_id)
             self._runs[effective_run_id] = entry
 
         if background:
@@ -263,12 +297,51 @@ class RunManager:
         return copy.deepcopy(entry.snapshot())
 
     def get_snapshot(self, run_id: str) -> RunSnapshot:
-        return copy.deepcopy(self._require(run_id).snapshot())
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+        if entry:
+            return copy.deepcopy(entry.snapshot())
+        archive = self.archive(run_id)
+        decision = archive.outcome(run_id)
+        metadata = archive.summary(run_id)
+        if decision is None:
+            raise EngineError("archived run has no terminal decision")
+        result = archive.result(run_id)
+        state = result.state
+        return RunSnapshot(
+            run_id=run_id,
+            objective=result.objective,
+            status=RunLifecycleStatus(decision["status"]),
+            stop_reason=EngineStopReason(decision["stop_reason"]),
+            objective_outcome=ObjectiveOutcome(decision["objective_outcome"]),
+            round_index=state.round_index,
+            steps_used=state.steps_used,
+            tool_calls_used=state.tool_calls_used,
+            planner_steps_used=state.planner_steps_used,
+            planner_tool_calls_used=state.planner_tool_calls_used,
+            intents_scheduled=sum(len(d.intents) for d in state.decisions),
+            intents_completed=state.intents_executed,
+            findings_count=len(state.findings),
+            vulnerabilities_count=len(result.vulnerabilities),
+            evidence_snapshots_count=len(result.evidence_snapshots),
+            error=result.error,
+            started_at=result.started_at or metadata["started_at"],
+            ended_at=result.ended_at or metadata["ended_at"],
+            last_event_seq=metadata["last_event_seq"],
+            settlement=decision,
+            out_dir=str(archive.path.parent),
+        )
+
+    def read_public_report(self, run_id, fmt="json", *, revision=None, limit=32 << 20):
+        return self.archive(run_id).report(run_id, fmt, revision, limit=limit)
 
     def list_runs(self, *, status: RunLifecycleStatus | None = None) -> tuple[RunSnapshot, ...]:
         with self._table_lock:
             entries = list(self._runs.values())
         snapshots = [copy.deepcopy(entry.snapshot()) for entry in entries]
+        with self._table_lock:
+            archives = tuple(self._archives)
+        snapshots.extend(self.get_snapshot(run) for run in archives)
         if status is not None:
             snapshots = [snap for snap in snapshots if snap.status is status]
         return tuple(snapshots)
@@ -281,9 +354,12 @@ class RunManager:
                 return copy.deepcopy(entry.snapshot())
             entry.cancel_token.cancel(reason)
             entry.status = RunLifecycleStatus.CANCEL_REQUESTED
-            if entry.future is not None and entry.future.cancel():
+            def publish_queued_cancel():
                 ended = _utc_now_iso()
-                seq = (entry.events[-1].seq if entry.events else 0) + 1
+                decision = entry.ledger.settle(
+                    entry.run_id, "cancelled", EngineStopReason.CANCELLED.value
+                )
+                seq = entry.last_seq + 1
                 cancel_event = EngineEvent(
                     seq=seq,
                     ts=ended,
@@ -300,14 +376,10 @@ class RunManager:
                         "status": RunLifecycleStatus.CANCELLED.value,
                         "stop_reason": EngineStopReason.CANCELLED.value,
                         "objective_outcome": ObjectiveOutcome.CANCELLED.value,
+                        "settlement": decision,
                     },
                 )
-                entry.events.extend([cancel_event, finish_event])
-                entry.run_dir.mkdir(parents=True, exist_ok=True)
-                with entry.events_path.open("a", encoding="utf-8") as handle:
-                    for ev in (cancel_event, finish_event):
-                        public_event = sanitize_output(to_jsonable(ev))
-                        handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
+                entry.record_events(cancel_event, finish_event)
                 entry.status = RunLifecycleStatus.CANCELLED
                 entry.stop_reason = EngineStopReason.CANCELLED
                 entry.ended_at = ended
@@ -318,11 +390,16 @@ class RunManager:
                     status=RunLifecycleStatus.CANCELLED,
                     stop_reason=EngineStopReason.CANCELLED,
                     state=entry.state,
+                    settlement=decision,
                     events_path=str(entry.events_path),
                     started_at=entry.started_at,
                     ended_at=ended,
                     error=reason,
                 )
+                RunDB(entry.events_path).publish_summary(entry.result)
+            if entry.future is not None and entry.future.cancel():
+                with publication(entry.events_path):
+                    publish_queued_cancel()
                 entry.done_event.set()
             return copy.deepcopy(entry.snapshot())
 
@@ -339,13 +416,9 @@ class RunManager:
             raise ValueError("after_seq must be a non-negative integer")
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("limit must be a positive integer")
-        entry = self._require(run_id)
-        with entry.lock:
-            filtered = [
-                copy.deepcopy(event)
-                for event in entry.events
-                if event.seq > after_seq and (intent_id is None or event.intent_id == intent_id)
-            ]
+        filtered = [EngineEvent(**row) for row in self.archive(run_id).events(
+            run_id, after_seq, limit + 1 if limit is not None else None, intent_id
+        )]
         page = filtered[:limit] if limit is not None else filtered
         has_more = len(filtered) > len(page)
         next_cursor = page[-1].seq if page else after_seq
@@ -357,30 +430,40 @@ class RunManager:
         )
 
     def get_state(self, run_id: str) -> ExplorationState:
+        if run_id not in self._runs:
+            return self.archive(run_id).result(run_id).state
         entry = self._require(run_id)
         with entry.lock:
             return copy.deepcopy(entry.state)
 
     def get_result(self, run_id: str) -> EngineRunResult | None:
+        if run_id not in self._runs:
+            return self.archive(run_id).result(run_id)
         entry = self._require(run_id)
         with entry.lock:
-            return copy.deepcopy(entry.result)
+            return copy.deepcopy(entry.current_result())
 
     def get_artifacts(self, run_id: str) -> Mapping[str, Any]:
         """Return JSON-serializable, defensively frozen paths and artifacts for UI inspection."""
+        if run_id not in self._runs:
+            result = self.archive(run_id).result(run_id)
+            return freeze_mapping(to_jsonable({
+                "run_id":run_id,"status":result.status,"stop_reason":result.stop_reason,
+                "objective_outcome":result.objective_outcome,"settlement":result.settlement,
+                "reports":result.reports, "vulnerabilities":result.vulnerabilities,
+                "evidence_snapshots":result.evidence_snapshots,"exports":[],"worker_artifacts":{},
+            }))
         entry = self._require(run_id)
         with entry.lock:
-            result = entry.result
+            result = entry.current_result()
             return freeze_mapping(
                 to_jsonable(
                     {
                         "run_id": entry.run_id,
                         "status": entry.status,
                         "stop_reason": entry.stop_reason,
-                        "objective_outcome": derive_objective_outcome(
-                            entry.status, entry.stop_reason,
-                            entry.state.assessed_outcome, entry.state.incomplete_work,
-                        ),
+                        "objective_outcome": result.objective_outcome if result else None,
+                        "settlement": result.settlement if result else None,
                         "out_dir": str(entry.run_dir),
                         "events_path": result.events_path
                         if result is not None and result.events_path
@@ -435,7 +518,9 @@ class RunManager:
         vulnerability_id: str | None,
         filters: dict[str, Any],
     ) -> Any:
-        entry = self._require(run_id)
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+        directory = entry.run_dir if entry else self.archive(run_id).path
         if callback is None:
             raise NotImplementedError("traffic search is not configured")
         if vulnerability_id is not None:
@@ -444,19 +529,38 @@ class RunManager:
                 raise ValueError(
                     "vulnerability_id cannot be combined with intent_id, worker_run_id, or target"
                 )
-            with entry.lock:
-                records = entry.result.vulnerabilities if entry.result else entry.vulnerabilities
-                record = next((v for v in records if v.vulnerability_id == vulnerability_id), None)
+            if entry:
+                with entry.lock:
+                    records = (
+                        entry.result.vulnerabilities if entry.result else entry.vulnerabilities
+                    )
+                    record = next(
+                        (
+                            {
+                                "intent_id": v.intent_id,
+                                "worker_run_id": v.worker_run_id,
+                                "finding": {"target": v.finding.target},
+                            }
+                            for v in records
+                            if v.vulnerability_id == vulnerability_id
+                        ),
+                        None,
+                    )
+            else:
+                records = json.loads(self.read_public_report(run_id))["vulnerabilities"]
+                record = next(
+                    (v for v in records if v["vulnerability_id"] == vulnerability_id), None
+                )
             if record is None:
                 raise EngineError(f"unknown vulnerability_id: {vulnerability_id}")
             filters = {
                 **filters,
-                "intent_id": record.intent_id or None,
-                "worker_run_id": record.worker_run_id or None,
-                "target": record.finding.target or None,
+                "intent_id": record["intent_id"] or None,
+                "worker_run_id": record["worker_run_id"] or None,
+                "target": record["finding"]["target"] or None,
             }
             filters = {k: v for k, v in filters.items() if v is not None}
-        return copy.deepcopy(callback(run_id, entry.run_dir, **filters))
+        return copy.deepcopy(callback(run_id, directory, **filters))
 
     def get_report_revision(self, run_id: str) -> Any | None:
         """Return the LATEST report revision recorded by this manager (deep copy).
@@ -480,6 +584,11 @@ class RunManager:
         with self._table_lock:
             entry = self._runs.get(run_id)
             directory = entry.run_dir if entry is not None else self._out_dir / run_id
+            mounted = self._archives.get(run_id)
+        if mounted:
+            return self._revision_view(
+                mounted.parent, run_id, revision, item_id, False, archive_path=mounted
+            )
         return self._revision_view(directory, run_id, revision, item_id, entry is not None)
 
     def export_report_revision(self, run_id: str, revision: int, fmt: str, limit: int) -> bytes:
@@ -495,13 +604,21 @@ class RunManager:
             with entry.lock:
                 if not entry.status.is_terminal:
                     raise RevisionReadError(409, "run_not_finished")
+        if run_id in self._archives:
+            path = self._archives[run_id]
+            return self._revision_export(
+                path.parent, run_id, revision, fmt, limit, False, archive_path=path
+            )
         return self._revision_export(directory, run_id, revision, fmt, limit, entry is not None)
 
     def get_report_history(self, run_id: str) -> Any:
         """Return the durable report revision history via the injected loader."""
-        entry = self._require(run_id)
         if self._report_history is None:
             raise NotImplementedError("report history is not configured")
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+        if entry is None:
+            return self._report_history(run_id, self.archive(run_id).path)
         with entry.operation_lock:
             return copy.deepcopy(self._report_history(run_id, entry.run_dir))
 
@@ -539,7 +656,7 @@ class RunManager:
             with entry.lock:
                 if not entry.done_event.is_set() or entry.result is None:
                     raise EngineError(f"run {run_id!r} has not settled")
-                original = copy.deepcopy(entry.result)
+                original = copy.deepcopy(entry.current_result())
             returned = callback(original, entry.run_dir, **options)
             revision: Any | None = None
             updated = returned
@@ -553,6 +670,7 @@ class RunManager:
                 or updated.objective != original.objective
                 or updated.status != original.status
                 or updated.stop_reason != original.stop_reason
+                or updated.settlement != original.settlement
             ):
                 raise EngineError("post-run operation changed run identity or lifecycle")
             snapshots = {s.snapshot_id: s for s in updated.evidence_snapshots}
@@ -566,16 +684,13 @@ class RunManager:
                 data.update(_revision_event_summary(revision))
             with entry.lock:
                 event = EngineEvent(
-                    seq=(entry.events[-1].seq if entry.events else 0) + 1,
+                    seq=entry.last_seq + 1,
                     ts=_utc_now_iso(),
                     run_id=run_id,
                     event=event_name,
                     data=redact_event_data(data),
                 )
-                with entry.events_path.open("a", encoding="utf-8") as handle:
-                    public_event = sanitize_output(to_jsonable(event))
-                    handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
-                entry.events.append(event)
+                entry.record_events(event)
                 entry.exports.clear()
                 entry.result = replace(updated, exports=())
                 entry.vulnerabilities = updated.vulnerabilities
@@ -589,9 +704,23 @@ class RunManager:
 
     def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact:
         """Retrieve a concrete report or invoke an injected RunExporter extension."""
+        if fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN}:
+            archive = self.archive(run_id)
+            try:
+                data = archive.report(run_id, fmt.value)
+            except KeyError:
+                pass
+            else:
+                # An explicitly requested file export is a disposable copy, never a read input.
+                import tempfile
+                suffix = ".json" if fmt is ExportFormat.JSON else ".md"
+                with tempfile.NamedTemporaryFile(dir=archive.path.parent, suffix=suffix,
+                                                 prefix="export-", delete=False) as handle:
+                    handle.write(data)
+                return ExportArtifact(format=fmt,path=handle.name,description="Public report copy")
         entry = self._require(run_id)
         with entry.operation_lock, entry.lock:
-            result = entry.result
+            result = entry.current_result()
             if result is None or not entry.done_event.is_set():
                 raise EngineError(f"run {run_id!r} has not finished")
             if fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN} and fmt.value in result.reports:
@@ -621,6 +750,29 @@ class RunManager:
             raise EngineError(f"unknown run_id: {run_id}")
         return entry
 
+    def archive(self, run_id):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id):
+            raise EngineError("invalid run identifier")
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+            mounted = self._archives.get(run_id)
+        path = mounted or (entry.run_dir if entry else self._out_dir / run_id) / NAME
+        if not path.is_file():
+            raise EngineError(f"unknown run_id: {run_id}")
+        return RunDB(path, live=entry is not None)
+
+    def mount_archive(self, database: Path) -> str:
+        """Mount a copied DB read-only by its own recorded ID, irrespective of filename."""
+        archive = RunDB(database)
+        run = archive.run_id()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run):
+            raise EngineError("invalid archived run identifier")
+        with self._table_lock:
+            if run in self._runs or run in self._archives:
+                raise EngineError("run already registered")
+            self._archives[run] = archive.path.resolve()
+        return run
+
     def _execute_run(self, entry: _ManagedRun) -> None:
         try:
             entry.run_dir.mkdir(parents=True, exist_ok=True)
@@ -633,12 +785,26 @@ class RunManager:
                     )
                 entry.started_at = _utc_now_iso()
 
+            deferred_finish = None
             def on_event(event: EngineEvent) -> None:
+                nonlocal deferred_finish
                 with entry.lock:
-                    entry.events.append(event)
-                    with entry.events_path.open("a", encoding="utf-8") as handle:
-                        public_event = sanitize_output(to_jsonable(event))
-                        handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
+                    if event.event == EngineEventType.ENGINE_RUN_FINISHED.value:
+                        if active_connection(entry.events_path) is None:
+                            deferred_finish = event
+                            return
+                        ref = event.data.get("settlement") or {}
+                        decision = entry.ledger.read(entry.run_id, ref.get("id"))
+                        if decision is None:
+                            decision = entry.ledger.settle(
+                                entry.run_id, event.data["status"], event.data["stop_reason"]
+                            )
+                        event = replace(event, data=redact_event_data({
+                            **event.data, "settlement": decision,
+                            "objective_outcome": decision["objective_outcome"],
+                            "status": decision["status"], "stop_reason": decision["stop_reason"],
+                        }))
+                    entry.record_events(event)
 
             def on_state(
                 state: ExplorationState,
@@ -653,20 +819,44 @@ class RunManager:
                     entry.active_intent_ids = active
 
             engine = self._factory(entry.objective, entry.run_dir)
+            reports: Mapping[str, str] = {}
+            events_path = str(entry.events_path)
+            published = False
+
+            def publish_result(result):
+                nonlocal reports, events_path, published
+                if self._on_run_complete is not None:
+                    reports, custom = self._on_run_complete(result, entry.run_dir)
+                    events_path = custom or events_path
+                else:
+                    RunDB(entry.events_path).publish_summary(result)
+                    reports = {"run_db": str(entry.events_path)}
+                published = True
+
             result = engine.run(
                 entry.objective,
                 run_id=entry.run_id,
                 cancel_token=entry.cancel_token,
+                settlement_store=entry.ledger,
+                publish_result=publish_result,
                 on_event=on_event,
                 on_state=on_state,
             )
-
-            reports: Mapping[str, str] = {}
-            events_path = str(entry.events_path)
-            if self._on_run_complete is not None:
-                reports, custom_events_path = self._on_run_complete(result, entry.run_dir)
-                if custom_events_path:
-                    events_path = custom_events_path
+            # A custom engine can return a legacy result without emitting the terminal event.
+            if not published:
+                with publication(entry.events_path):
+                    decision = entry.ledger.read(entry.run_id) or entry.ledger.settle(
+                        entry.run_id, result.status.value, result.stop_reason.value,
+                        unfinished=[w.intent_id for w in result.incomplete_work
+                                    if w.reason == "required_work_unfinished"],
+                    )
+                    result = replace(result, settlement=decision)
+                    publish_result(result)
+                    on_event(deferred_finish or EngineEvent(
+                        run_id=entry.run_id,seq=entry.last_seq + 1,
+                        ts=_utc_now_iso(),event=EngineEventType.ENGINE_RUN_FINISHED.value,
+                        data={"status":result.status.value,"stop_reason":result.stop_reason.value},
+                    ))
 
             final_result = replace(
                 result,
@@ -692,8 +882,18 @@ class RunManager:
                 if isinstance(exc, PlanningError)
                 else EngineStopReason.PLANNER_ABORTED
             )
-            with entry.lock:
-                seq = (entry.events[-1].seq if entry.events else 0) + 1
+            with entry.lock, publication(entry.events_path):
+                conn = active_connection(entry.events_path)
+                entry.last_seq, entry.finished_event = conn.execute(
+                    "SELECT coalesce(max(seq),0),coalesce(max(event='engine_run_finished'),0) "
+                    "FROM public_events"
+                ).fetchone()
+                decision = entry.ledger.read(entry.run_id)
+                if decision is None:
+                    decision = entry.ledger.settle(entry.run_id, "failed", stop_reason.value)
+                status = RunLifecycleStatus(decision["status"])
+                stop_reason = EngineStopReason(decision["stop_reason"])
+                seq = entry.last_seq + 1
                 err_event = EngineEvent(
                     seq=seq,
                     ts=ended,
@@ -701,15 +901,17 @@ class RunManager:
                     event=EngineEventType.ENGINE_RUN_FINISHED.value,
                     data=redact_event_data(
                         {
-                            "status": RunLifecycleStatus.FAILED.value,
+                            "status": status.value,
                             "stop_reason": stop_reason.value,
-                            "objective_outcome": ObjectiveOutcome.FAILED.value,
+                            "objective_outcome": decision["objective_outcome"],
+                            "settlement": decision,
                             "error": str(exc),
                         }
                     ),
                 )
-                entry.events.append(err_event)
-                entry.status = RunLifecycleStatus.FAILED
+                if not entry.finished_event:
+                    entry.record_events(err_event)
+                entry.status = status
                 entry.stop_reason = stop_reason
                 entry.ended_at = ended
                 entry.error = str(redact_event_data(str(exc) or type(exc).__name__))
@@ -717,7 +919,8 @@ class RunManager:
                 entry.result = EngineRunResult(
                     run_id=entry.run_id,
                     objective=entry.objective,
-                    status=RunLifecycleStatus.FAILED,
+                    status=status,
+                    settlement=decision,
                     stop_reason=stop_reason,
                     state=entry.state,
                     vulnerabilities=entry.vulnerabilities,
@@ -727,13 +930,13 @@ class RunManager:
                     ended_at=ended,
                     error=entry.error,
                 )
+                RunDB(entry.events_path).publish_summary(entry.result)
         finally:
             try:
                 if self._on_run_cleanup is not None:
                     self._on_run_cleanup(entry.run_dir)
             except Exception as exc:
                 with entry.lock:
-                    entry.status = RunLifecycleStatus.FAILED
                     entry.error = str(redact_event_data(str(exc)))
                     if entry.result is not None:
                         entry.result = replace(

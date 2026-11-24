@@ -22,6 +22,12 @@ from base_harness.report.reporter import (
     load_report_history,
 )
 from base_harness.report.revalidation import SafeHttpVulnerabilityRevalidator
+from base_harness.run_db import NAME, RunDB
+
+
+def _report(out, fmt, revision=None):
+    db = RunDB(out / NAME)
+    return db.report(db.run_id(),fmt,revision).decode()
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
@@ -588,14 +594,11 @@ def test_secret_redaction_and_atomic_revision_history_retention(tmp_path: Path) 
             note="First binding revision",
         )
         assert rev1.revision == 1
-        rev0_json = run_dir / "revisions" / "run-report-rev-0000.json"
-        rev0_md = run_dir / "revisions" / "run-report-rev-0000.md"
-        assert rev0_json.read_text(encoding="utf-8") == '{"initial": true}\n'
-        assert rev0_md.read_text(encoding="utf-8") == "# Initial Engine Report\n"
+        with pytest.raises(KeyError):
+            _report(run_dir,"json",0)  # Arbitrary sidecars are not imported.
         assert initial_json.read_text(encoding="utf-8") == '{"initial": true}\n'
         assert initial_md.read_text(encoding="utf-8") == "# Initial Engine Report\n"
-        assert Path(rev1.json_path).name == "run-report.json"
-        assert Path(rev1.markdown_path).name == "run-report.md"
+        assert rev1.revision == 1 and not rev1.json_path
 
         # Revision 2: integrate independent revalidation outcome and verify history accumulates.
         def fixed_headers_transport(_req: httpx.Request) -> httpx.Response:
@@ -634,23 +637,16 @@ def test_secret_redaction_and_atomic_revision_history_retention(tmp_path: Path) 
         assert reval_report.outcomes[0].fresh_snapshot in rev2.result.evidence_snapshots
 
         history = load_report_history(run_dir)
-        assert [r.revision for r in history.revisions] == [0, 1, 2]
-        assert Path(rev1.revision_json_path).exists()
-        assert Path(rev1.revision_markdown_path).exists()
-        assert Path(rev2.revision_json_path).exists()
-        assert Path(rev2.revision_markdown_path).exists()
-        assert Path(rev2.json_path).read_text(encoding="utf-8") == Path(
-            rev2.revision_json_path
-        ).read_text(encoding="utf-8")
-        assert Path(rev2.markdown_path).read_text(encoding="utf-8") == Path(
-            rev2.revision_markdown_path
-        ).read_text(encoding="utf-8")
+        assert [r.revision for r in history.revisions] == [1, 2]
+        for fmt in ("json","markdown"):
+            assert _report(run_dir,fmt,1) != _report(run_dir,fmt,2)
+            assert _report(run_dir,fmt) == _report(run_dir,fmt,2)
 
         # Verify no raw secrets leak into snapshots, JSON, or Markdown reports.
         all_text = "\n".join(
             [
-                Path(rev2.json_path).read_text(encoding="utf-8"),
-                Path(rev2.markdown_path).read_text(encoding="utf-8"),
+                _report(run_dir,"json"),
+                _report(run_dir,"markdown"),
                 json.dumps(to_jsonable(rev2.result.evidence_snapshots[0].masked_transaction)),
             ]
         )
@@ -664,9 +660,7 @@ def test_secret_redaction_and_atomic_revision_history_retention(tmp_path: Path) 
         ):
             assert secret not in all_text
         assert "[masked]" in all_text
-        assert "독립 재검증 이력" in Path(rev2.markdown_path).read_text(
-            encoding="utf-8"
-        )
+        assert "독립 재검증 이력" in _report(run_dir,"markdown")
         # No dangling temp files left behind.
         assert not list(run_dir.rglob("*.tmp"))
     finally:
@@ -864,14 +858,14 @@ def test_report_history_run_id_validation_query_masking_and_concurrent_revisions
         )
         assert "raw-target-secret" not in rev1.updated_vulnerabilities[0].finding.target
         assert "raw-target-secret" not in rev1.added_snapshots[0].finding_target
-        assert "raw-target-secret" not in Path(rev1.json_path).read_text(encoding="utf-8")
-        assert "raw-target-secret" not in Path(rev1.markdown_path).read_text(encoding="utf-8")
+        assert "raw-target-secret" not in _report(run_dir,"json")
+        assert "raw-target-secret" not in _report(run_dir,"markdown")
 
         # Run-ID mismatch on load_report_history and writing foreign run_id into run_dir.
-        with pytest.raises(EvidenceBindingError, match="run_id"):
+        with pytest.raises(ValueError, match="identity"):
             load_report_history(run_dir, expected_run_id="run-other")
         foreign_res = _sample_engine_result(run_id="run-other", out_dir=run_dir)
-        with pytest.raises(EvidenceBindingError, match="run_id"):
+        with pytest.raises(ValueError, match="identity"):
             reporter(foreign_res, auto_discover=False, out_dir=run_dir)
 
         # Concurrent revisions to the same out_dir must retain all revision entries.
@@ -951,9 +945,9 @@ def test_revision_markdown_embeds_bound_stored_http_below_verdict(tmp_path: Path
         )
         result = _multi_result([("v-a", "worker-a", "/a")], out_dir=tmp_path / "out")
         revision = TrafficReporter(traffic)(result)
-        markdown = Path(revision.markdown_path).read_text(encoding="utf-8")
+        markdown = _report(tmp_path / "out","markdown",revision.revision)
         assert markdown.index("[FAIL]") < markdown.index("저장된 HTTP 증거:")
-        assert r"GET http://127.0.0.1:18080/a?token=\[masked\] → 200 OK" in markdown
+        assert "GET http://127.0.0.1:18080/a?token=[masked] → 200 OK" in markdown
         assert "&lt;b&gt;observed&lt;/b&gt;" in markdown
         assert "secret-value" not in markdown
     finally:
@@ -1043,7 +1037,7 @@ def test_all_candidates_rejected_is_rejected_with_reason_codes(tmp_path: Path) -
             sorted({"CROSS_RUN_OR_MISSING_TRAFFIC", "QUOTE_MISMATCH", "WORKER_SCOPE_MISMATCH"})
         )
         assert not rev.added_snapshots and outcome.bound_snapshot_ids == ()
-        md = (tmp_path / "out" / "run-report.md").read_text(encoding="utf-8")
+        md = _report(tmp_path / "out","markdown")
         assert "모든 후보 증거가 거부됨" in md
     finally:
         traffic.close()
@@ -1168,26 +1162,27 @@ def test_history_round_trip_and_old_history_compat(tmp_path: Path) -> None:
         )
         loaded = load_report_history(out, expected_run_id="run-1")
         assert loaded.revisions[-1].vulnerability_outcomes == rev.vulnerability_outcomes
-        doc = json.loads((out / "run-report.json").read_text(encoding="utf-8"))
+        doc = json.loads(_report(out,"json"))
         assert doc["vulnerability_outcomes"][0]["status"] in {"bound", "no_evidence"}
         assert doc["summary"]["evidence_workflow_statuses"]["bound"] + doc["summary"][
             "evidence_workflow_statuses"
         ]["no_evidence"] == 1
-        md = (out / "run-report.md").read_text(encoding="utf-8")
+        md = _report(out,"markdown")
         assert "증거 처리" in md
 
-        hist_path = out / "revisions" / "report.history.json"
-        raw = json.loads(hist_path.read_text(encoding="utf-8"))
-        for item in raw["revisions"]:
-            item.pop("vulnerability_outcomes", None)
-        hist_path.write_text(json.dumps(raw), encoding="utf-8")
+        db = RunDB(out / NAME)
+        raw = db.history("run-1")[0]
+        raw.pop("vulnerability_outcomes",None)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE public_reports SET meta=?", (json.dumps(raw),))
         old = load_report_history(out, expected_run_id="run-1")
         assert all(r.vulnerability_outcomes == () for r in old.revisions)
 
-        raw["revisions"][-1]["vulnerability_outcomes"] = [
+        raw["vulnerability_outcomes"] = [
             {"vulnerability_id": "v-a", "status": "mystery"}
         ]
-        hist_path.write_text(json.dumps(raw), encoding="utf-8")
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE public_reports SET meta=?", (json.dumps(raw),))
         with pytest.raises(EvidenceBindingError):
             load_report_history(out, expected_run_id="run-1")
     finally:
@@ -1203,22 +1198,15 @@ def test_new_revision_keeps_legacy_history_artifact_paths(tmp_path: Path) -> Non
             _multi_result([("v-a", "worker-a", "/a")], out_dir=out),
             auto_discover=False,
         )
-        old_json = out / "revisions" / "run.report.rev-0001.json"
-        old_md = out / "revisions" / "run.report.rev-0001.md"
-        old_json.write_bytes(Path(first.revision_json_path).read_bytes())
-        old_md.write_bytes(Path(first.revision_markdown_path).read_bytes())
-        history_path = out / "revisions" / "report.history.json"
-        history_doc = json.loads(history_path.read_text(encoding="utf-8"))
-        history_doc["revisions"][0]["json_path"] = str(old_json)
-        history_doc["revisions"][0]["markdown_path"] = str(old_md)
-        history_path.write_text(json.dumps(history_doc), encoding="utf-8")
+        old = _report(out,"json",1)
+        (out / "revisions").mkdir()
+        (out / "revisions/report.history.json").write_text("arbitrary private sidecar")
 
         second = reporter(first.result, auto_discover=False, out_dir=out)
         assert second.revision == 2
-        assert second.history.revisions[0].json_path == str(old_json)
-        assert second.history.revisions[0].markdown_path == str(old_md)
-        assert Path(second.revision_json_path).name == "run-report-rev-0002.json"
-        assert old_json.read_bytes() == Path(first.revision_json_path).read_bytes()
+        assert not second.history.revisions[0].json_path
+        assert old == _report(out,"json",1)
+        assert "arbitrary private sidecar" not in _report(out,"json",2)
     finally:
         traffic.close()
 
@@ -1320,9 +1308,8 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
         )
         revision = TrafficReporter(traffic)(result)
         assert revision.revision == 1
-        files = {p.name: p for p in out.rglob("run-report*")}
-        for name in ("run-report-rev-0001.json", "run-report.json"):
-            doc = json.loads(files[name].read_text(encoding="utf-8"))
+        for number in (1,None):
+            doc = json.loads(_report(out,"json",number))
             assert doc["status"] == "completed"
             assert doc["objective_outcome"] == "incomplete"
             assert doc["exit_code"] == 2
@@ -1332,8 +1319,8 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
             assert doc["incomplete_work"][0]["intent_id"] == "probe_1"
             assert doc["summary"]["objective_outcome"] == "incomplete"
             assert doc["summary"]["incomplete_work_total"] == 1
-        for name in ("run-report-rev-0001.md", "run-report.md"):
-            md = files[name].read_text(encoding="utf-8")
+        for number in (1,None):
+            md = _report(out,"markdown",number)
             assert "| 목표 결과 | `incomplete` |" in md
             assert "## 미완료 작업" in md and "probe_1" in md
             assert "## 최종 요약 (completed)" in md

@@ -1,0 +1,359 @@
+"""Local CSV/summary producers; no model, server, proxy, target or tool execution."""
+
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
+
+from base_harness.app import _write_engine_reports
+from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
+from base_harness.run_plan import main
+from base_harness.run_db import NAME, RunDB
+from base_harness.server.api import (
+    _parse_start_run,
+    _RunHttpHandler,
+    _serialize_result,
+    _serialize_snapshot,
+)
+from base_harness.settlement import Criteria, IntegrityError, Rule, SettlementStore, digest
+from base_harness.types import (
+    ExportFormat,
+    ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
+    StopReason,
+)
+
+CSV = b"name\nAda\n"
+EMPTY = b"name\n"
+RULE = Rule("table", "csv", allow_empty=True, columns=("name",))
+SUMMARY = Rule("summary", "summary", allow_empty=True, source="table")
+EXTRA = Rule("extra", "csv", required=False, columns=("tag",))
+CRITERIA = Criteria((RULE, SUMMARY, EXTRA))
+
+
+def summary(data=CSV, rows=1):
+    return json.dumps({"source_sha256": digest(data), "rows": rows}).encode()
+
+
+def send(store, artifact="table", data=CSV, **options):
+    defaults = dict(origin="job", attempt=f"worker-{artifact}", sha256=digest(data), completed=True)
+    return store.receive("job", artifact, data=data, **(defaults | options))
+
+
+def start(tmp_path, criteria=CRITERIA):
+    store = SettlementStore(tmp_path / NAME)
+    RunDB(store.path).initialize("job")
+    store.start("job", criteria)
+    return store
+
+
+def finish(store, status="completed"):
+    return store.settle("job", status, "planner_completed" if status == "completed" else status)
+
+
+@pytest.mark.parametrize(
+    "case,reason,validation",
+    [
+        ("missing", "required_evidence_unverified", "missing"),
+        ("wrong_run", "required_evidence_unverified", "invalid"),
+        ("hash", "required_evidence_unverified", "invalid"),
+        ("rows", "required_evidence_unverified", "invalid"),
+        ("wrong_source", "inconsistent_set", "valid"),
+        ("good", "verified", "valid"),
+    ],
+)
+def test_summary_evidence(tmp_path, case, reason, validation):
+    store = start(tmp_path)
+    send(store)
+    if case != "missing":
+        data = summary(EMPTY if case == "wrong_source" else CSV, 42 if case == "rows" else 1)
+        options = (
+            {"origin": "other"}
+            if case == "wrong_run"
+            else {"sha256": "zzz"}
+            if case == "hash"
+            else {}
+        )
+        send(store, "summary", data, **options)
+    d = finish(store)
+    assert (d["reason"], d["validations"]["summary"]) == (reason, validation)
+    assert d["objective_outcome"] == ("achieved" if case == "good" else "incomplete")
+
+
+@pytest.mark.parametrize(
+    "completed,allowed,outcome",
+    [(True, True, "achieved"), (False, True, "incomplete"), (True, False, "incomplete")],
+)
+def test_negative_requires_performed_and_allowed(tmp_path, completed, allowed, outcome):
+    rule = Rule("table", "csv", columns=("name",), allow_empty=allowed)
+    store = start(tmp_path, Criteria((rule,)))
+    send(store, data=EMPTY, completed=completed)
+    d = finish(store)
+    assert d["objective_outcome"] == outcome
+    assert d["validations"]["table"] == ("valid_empty" if outcome == "achieved" else "invalid")
+
+
+@pytest.mark.parametrize(
+    "selection,reason", [("unique", "conflicting_results"), ("lowest_hash", "verified")]
+)
+def test_select_coherent_set_before_tiebreak(tmp_path, selection, reason):
+    store = start(tmp_path, Criteria((RULE, SUMMARY), selection))
+    for data in (CSV, EMPTY, CSV):
+        send(store, data=data)
+        send(store, "summary", summary(data, int(data == CSV)))
+    d = finish(store)
+    assert d["reason"] == reason
+    if selection == "lowest_hash":
+        chosen = min((CSV, EMPTY), key=digest)
+        assert d["selected"] == {
+            "table": digest(chosen),
+            "summary": digest(summary(chosen, int(chosen == CSV))),
+        }
+
+
+@pytest.mark.parametrize("status,code", [("cancelled", 130), ("failed", 1)])
+def test_complete_evidence_independent_of_lifecycle(tmp_path, status, code):
+    store = start(tmp_path, Criteria((RULE,)))
+    send(store)
+    decision = finish(store, status)
+    assert decision["assessment"] == "complete" and decision["objective_outcome"] == status
+    # Directory name is the managed run identifier for the offline CLI.
+    (tmp_path / "job").mkdir()
+    store.path.rename(tmp_path / "job" / NAME)
+    assert main(["status", str(tmp_path / "job")]) == code
+
+
+def test_cutoff_restart_concurrent_publication_and_divergence(tmp_path):
+    store = start(tmp_path)
+    seq, _ = send(store)
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(lambda _: finish(SettlementStore(store.path)), range(2))
+    assert a == b and a["cutoff"] == seq
+    assert send(store, "summary", summary())[1] == "late_receipt"
+    assert [r["disposition"] for r in store.receipt_history("job")] == ["accepted", "late_receipt"]
+    assert finish(SettlementStore(store.path)) == a
+    with pytest.raises(IntegrityError):
+        finish(store, "cancelled")
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("select count(*) from decisions").fetchone() == (1,)
+        assert db.execute("select count(*) from alerts").fetchone() == (1,)
+        db.execute("update receipts set data=? where seq=?", (EMPTY, seq))
+    with pytest.raises(IntegrityError):
+        store.open_receipt("job", seq)
+    assert store.read("job") == a
+
+
+def test_free_text_never_infers_success(tmp_path):
+    planner = FakePlanner(
+        [PlannerDecision(1, PlannerAction.COMPLETE, "achieved", proposed_outcome="achieved")]
+    )
+    result = ExplorationEngine(planner, FakeWorker()).run(
+        "write CSV", settlement_store=SettlementStore(tmp_path / "db")
+    )
+    assert (result.status.value, result.settlement["reason"], result.exit_code) == (
+        "completed",
+        "criteria_unspecified",
+        2,
+    )
+
+
+def test_real_final_event_consumers_cas_and_replay(tmp_path, capsys):
+    directory = tmp_path / "job"
+    store = SettlementStore(directory / NAME)
+
+    def produce(intent):
+        if intent.id == "first":
+            send(store, completed=False, attempt="timed-out")
+            send(store, "extra", b"wrong header\n", attempt="optional")
+        else:
+            send(store, attempt="successor")
+            send(store, "summary", summary(), attempt="writer")
+
+    planner = FakePlanner(
+        [
+            _continue(_task("first")),
+            _continue(_task("second")),
+            PlannerDecision(3, PlannerAction.COMPLETE, "stop"),
+        ]
+    )
+
+    class Worker(FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            if intent.id == "first":
+                return replace(
+                    artifact,
+                    result=replace(artifact.result, stop_reason=StopReason.MAX_STEPS),
+                    summary=replace(artifact.summary, stop_reason=StopReason.MAX_STEPS),
+                )
+            return artifact
+
+    engine = ExplorationEngine(planner, Worker(on_execute=produce))
+    manager = RunManager(
+        engine,
+        out_dir=tmp_path,
+        on_run_complete=lambda r, p: (_write_engine_reports(r, p), ""),
+    )
+    try:
+        result = manager.run(ObjectiveSpec("offline conversion", criteria=CRITERIA), run_id="job")
+        original = store.read("job")
+        assert original["objective_outcome"] == "achieved" and result.exit_code == 0
+        assert original["validations"]["extra"] == "invalid"
+        event = RunDB(store.path).events("job")[-1]
+        assert event["data"]["settlement"] == original
+        assert json.loads(RunDB(store.path).report("job", "json"))["settlement"] == original
+        assert original["id"] in RunDB(store.path).report("job", "markdown").decode()
+        assert _serialize_snapshot(manager.get_snapshot("job"))["settlement"] == original
+        assert _serialize_result(result)["settlement"] == original
+        assert main(["status", str(directory)]) == 0
+        assert json.loads(capsys.readouterr().out)["id"] == original["id"]
+
+        def correct(reason):
+            return store.correct("job", original["id"], reason=reason, assessment="incomplete")
+
+        with ThreadPoolExecutor(2) as pool:
+            rows = list(pool.map(correct, ("review A", "review B")))
+        winner, loser = sorted(rows, key=lambda row: row["conflict"])
+        assert (
+            not winner["conflict"] and loser["conflict"] and loser["current"] == winner["current"]
+        )
+        corrected = winner["decision"]
+        assert manager.get_result("job").exit_code == 2
+        # Exercise actual GET handlers in-process, capturing the response without a socket.
+        http = object.__new__(_RunHttpHandler)
+        http.server = SimpleNamespace(manager=manager, exporter=None)
+        responses = []
+        http._send_json = lambda status, data: responses.append((status, data))
+        for handler in (
+            http._handle_get_result,
+            http._handle_get_snapshot,
+            http._handle_get_artifacts,
+        ):
+            handler("job", {})
+        assert [(status, d["settlement"]) for status, d in responses] == [(200, corrected)] * 3
+        assert _serialize_snapshot(manager.get_snapshot("job"))["settlement"] == corrected
+        assert manager.get_artifacts("job")["settlement"]["id"] == corrected["id"]
+        exported = manager.export_run("job", ExportFormat.JSON)
+        assert json.loads(Path(exported.path).read_text())["settlement"] == corrected
+        assert main(["status", str(directory)]) == 2
+        child = store.correct("job", corrected["id"], reason="new review", assessment="complete")
+        replay = correct(corrected["reason"])
+        assert replay == {"decision": corrected, "current": child["current"], "conflict": False}
+        assert store.read("job", original["id"]) == original
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("cancel,code", [(True, 130), (False, 1)])
+def test_engine_cancel_or_abort_after_valid_receipt(tmp_path, cancel, code):
+    store = SettlementStore(tmp_path / "db")
+    token = CancellationToken()
+
+    def produce(intent):
+        send(store)
+        if cancel:
+            token.cancel("offline cancellation")
+
+    planner = FakePlanner(
+        [_continue(_task("write")), PlannerDecision(2, PlannerAction.ABORT, "stop")]
+    )
+    engine = ExplorationEngine(planner, FakeWorker(produce))
+    events = []
+    result = engine.run(
+        ObjectiveSpec("offline", criteria=Criteria((RULE,))),
+        run_id="job",
+        settlement_store=store,
+        cancel_token=token,
+        on_event=events.append,
+    )
+    assert result.exit_code == code
+    assert result.settlement["assessment"] == "complete"
+    assert events[-1].data["settlement"] == result.settlement
+
+
+def test_pinned_criteria_and_duplicate_content(tmp_path):
+    store = start(tmp_path)
+    with pytest.raises(IntegrityError):
+        store.start("job", Criteria((RULE,)))
+    for data in (EMPTY, CSV, CSV):
+        send(store, data=data)
+    send(store, "summary", summary(CSV))
+    decision = finish(store)
+    assert decision["reason"] == "verified"
+    assert decision["selected"]["table"] == digest(CSV)
+
+
+def test_attempt_scope(tmp_path):
+    store = SettlementStore(tmp_path / "db")
+    rule = replace(RULE, attempts=("permitted",))
+    store.start("job", Criteria((rule,)))
+    send(store, attempt="different")
+    decision = finish(store)
+    assert decision["validations"]["table"] == "invalid"
+    assert decision["objective_outcome"] == "incomplete"
+
+
+def test_semantic_summary_duplicate_and_retry_after_correction(tmp_path):
+    store = start(tmp_path)
+    send(store)
+    send(store, "summary", summary())
+    send(store, "summary", json.dumps({"rows": 1, "source_sha256": digest(CSV)}).encode())
+    base = finish(store)
+    assert base["objective_outcome"] == "achieved"
+    with pytest.raises(ValueError, match="before the first public report"):
+        store.correct("job", base["id"], reason="review", assessment="incomplete")
+    assert finish(store) == base
+    archive = RunDB(store.path)
+    assert archive.history("job") == []
+    initial = json.dumps({"run_id":"job","settlement":base,"objective_outcome":"achieved"}).encode()
+    archive.publish("job",0,{"run_id":"job","revision":0}, initial,
+                    b"# Report\n" + "- **목표 결과:** `achieved`\n".encode(),previous=None)
+    revised = store.correct("job", base["id"], reason="review", assessment="incomplete")
+    assert finish(store) == revised["decision"]
+    assert archive.report("job","json",0) == initial
+    assert json.loads(archive.report("job","json"))["settlement"]["id"] == revised["current"]
+
+
+def test_queued_cancel_and_factory_failure_publish_once(tmp_path):
+    entered, release = Event(), Event()
+
+    def factory(spec, directory):
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("offline factory unavailable")
+
+    manager = RunManager(factory, out_dir=tmp_path, max_concurrent_runs=1)
+    try:
+        manager.start_run("first", run_id="first", background=True)
+        assert entered.wait(5)
+        spec, _, _ = _parse_start_run(
+            {
+                "objective": "queued",
+                "criteria": {"rules": [{"artifact": "table", "kind": "csv", "columns": ["name"]}]},
+            }
+        )
+        queued = manager.start_run(spec, run_id="job", background=True)
+        assert queued.settlement is None and queued.objective_outcome is None
+        store = SettlementStore(tmp_path / "job" / NAME)
+        send(store)
+        manager.cancel_run("job")
+        release.set()
+        for name, expected in (("job", "cancelled"), ("first", "failed")):
+            snap = manager.wait(name, timeout_s=5)
+            result = manager.get_result(name)
+            assert snap.settlement["objective_outcome"] == expected
+            assert snap.settlement == result.settlement
+            events = RunDB(result.events_path).events(name)
+            final = [e for e in events if e["event"] == "engine_run_finished"]
+            assert len(final) == 1 and final[0]["data"]["settlement"]["id"] == snap.settlement["id"]
+        assert manager.get_snapshot("job").settlement["assessment"] == "complete"
+    finally:
+        release.set()
+        manager.shutdown()

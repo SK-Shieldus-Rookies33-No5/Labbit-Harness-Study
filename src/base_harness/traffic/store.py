@@ -25,6 +25,7 @@ from base_harness.redaction import (
     resolve_context_scope,
 )
 from base_harness.types import freeze_mapping
+from base_harness.traffic.document_structure import script_elements
 
 TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
 TRAFFIC_DB_USER_VERSION = 1
@@ -60,6 +61,10 @@ class TrafficError(HarnessError):
 
 class TrafficSchemaError(TrafficError, ValueError):
     """Raised when the traffic SQLite database schema or version is incompatible."""
+
+
+class TrafficNotConfigured(FileNotFoundError):
+    """A valid public run archive has no traffic component."""
 
 
 class TrafficStoreClosedError(TrafficError, RuntimeError):
@@ -196,6 +201,20 @@ class TrafficStore:
             if read_only and not memory:
                 self._conn.execute("BEGIN")
                 version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0 and self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='archive'"
+                ).fetchone() and not self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name IN ('traffic_meta','traffic_entries')"
+                ).fetchone():
+                    if not self._pending_write:
+                        raise TrafficNotConfigured("no public traffic component")
+                    # A report-only run database has no traffic yet. Reads stay empty until
+                    # the first append initializes traffic in the shared file.
+                    self._conn.close()
+                    self._discard_private_snapshot()
+                    self._snapshot_stat = None
+                    self._connect(":memory:",read_only=False,memory=True)
+                    return
                 meta = self._conn.execute(
                     "SELECT value FROM traffic_meta WHERE key='schema_version'"
                 ).fetchone()
@@ -432,6 +451,10 @@ class TrafficStore:
                         f"traffic_entries table is missing required columns: {missing}"
                     )
                 self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS capture_script_elements "
+                    "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
+                )
+                self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
                     "ON traffic_entries (run_id, seq)"
                 )
@@ -513,6 +536,7 @@ class TrafficStore:
             else datetime.now(UTC).isoformat()
         )
         record_json = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
+        elements = script_elements(resp) if source == "proxy" else []
 
         with self._lock:
             self._require_open()
@@ -526,6 +550,12 @@ class TrafficStore:
                 self._pending_write = False
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
+                ).fetchone() and self._conn.execute(
+                    "SELECT run FROM archive WHERE singleton=1"
+                ).fetchone() != (run_id,):
+                    raise TrafficSchemaError("traffic record belongs to another archive")
                 cursor = self._conn.execute(
                     """
                     INSERT INTO traffic_entries (
@@ -555,6 +585,11 @@ class TrafficStore:
                     ),
                 )
                 seq = int(cursor.lastrowid or 0)
+                if elements:
+                    self._conn.execute(
+                        "INSERT INTO capture_script_elements VALUES (?,?)",
+                        (seq, json.dumps(elements)),
+                    )
                 self._conn.execute("COMMIT")
             except sqlite3.IntegrityError as exc:
                 with suppress(sqlite3.Error):

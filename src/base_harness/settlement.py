@@ -278,6 +278,10 @@ class SettlementStore:
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript(_SCHEMA)
         with self._tx() as db:
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
+                from base_harness.run_db import RunDB
+
+                RunDB.identity(db, run)
             frozen = canonical(asdict(criteria))
             if len(frozen.encode()) > 65536 or len(criteria.rules) > 128:
                 raise ValueError("settlement criteria exceed public storage limit")
@@ -313,9 +317,9 @@ class SettlementStore:
                 not rule
                 or not completed
                 or origin != run
+                or len(data) > 1 << 20
                 or digest(data) != sha256
                 or (rule.attempts and attempt not in rule.attempts)
-                or len(data) > 1 << 20
                 or disposition == "late_receipt"
             ):
                 data = b""
@@ -496,6 +500,7 @@ class SettlementStore:
         ):
             raise ValueError("correction requires a reason and assessment")
         from base_harness.redaction import sanitize_output_text
+
         reason = sanitize_output_text(reason.strip())
         if len(reason.encode()) > 4096:
             raise ValueError("correction reason exceeds limit")
@@ -512,6 +517,8 @@ class SettlementStore:
             body = json.loads(
                 db.execute("SELECT body FROM decisions WHERE id=?", (parent,)).fetchone()[0]
             )
+            if assessment == "complete" and body.get("unfinished"):
+                raise ValueError("cannot mark unfinished mandatory work complete")
             body.update(id=key, parent=parent, reason=reason, assessment=assessment)
             if body["status"] == "completed":
                 body["objective_outcome"] = "achieved" if assessment == "complete" else "incomplete"

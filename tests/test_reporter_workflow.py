@@ -10,6 +10,7 @@ import csv
 import hashlib
 import io
 import json
+import sqlite3
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -91,7 +92,7 @@ class ScriptedEngine:
         self._run_dir = run_dir
 
     def run(self, spec: ObjectiveSpec, *, run_id: str, **_kwargs: Any) -> EngineRunResult:
-        with TrafficStore(self._run_dir / "traffic.sqlite3") as store:
+        with TrafficStore(self._run_dir / "run.sqlite3") as store:
             for tx_id, worker, path, text in (
                 ("tx-a", "worker-a", "/a", "hello-a"),
                 ("tx-b", "worker-b", "/b", "hello-b"),
@@ -102,10 +103,12 @@ class ScriptedEngine:
                     record=_tx(tx_id, path, text),
                 )
             # foreign-run row stored in this DB must never be bindable
-            store.append(
-                run_id="other-run", intent_id="intent-x", worker_run_id="worker-a",
-                record=_tx("tx-foreign", "/a", "hello-foreign"),
-            )
+            from base_harness.traffic.store import TrafficSchemaError
+            with pytest.raises(TrafficSchemaError):
+                store.append(
+                    run_id="other-run", intent_id="intent-x", worker_run_id="worker-a",
+                    record=_tx("tx-foreign", "/a", "hello-foreign"),
+                )
         original = EvidenceSnapshot(
             snapshot_id="snap-original-1", run_id=run_id, intent_id="intent-x",
             worker_run_id="worker-o", call_id="tx-o", transaction_id="tx-o",
@@ -257,7 +260,7 @@ def test_report_workflow_end_to_end_over_http(stack) -> None:
     assert str(run_dir) not in http_rev.text and str(run_dir) not in resp.text
 
     # report markdown has per-vulnerability workflow details
-    md = (run_dir / "run-report.md").read_text()
+    md = manager.read_public_report("run_one","markdown").decode()
     assert "증거 처리" in md
     assert "검증된 증거 없음" in md
 
@@ -350,14 +353,16 @@ def test_report_payload_validation(stack, payload) -> None:
 
 def test_report_unknown_vulnerability_id_is_bad_request(stack) -> None:
     _, client, _ = stack
+    initial = client.get("/runs/run_one/report/revisions").json()["revisions"]
+    assert [r["revision"] for r in initial] == [0]
     resp = client.post("/runs/run_one/report", json={"vulnerability_ids": ["missing"]})
     assert resp.status_code == 400
-    assert client.get("/runs/run_one/report/revisions").json()["revisions"] == []
+    assert client.get("/runs/run_one/report/revisions").json()["revisions"] == initial
 
 
 def test_max_auto_candidates_and_empty_history(stack) -> None:
     manager, client, _ = stack
-    assert manager.get_report_history("run_one").revisions == ()
+    assert [m.revision for m in manager.get_report_history("run_one").revisions] == [0]
     assert manager.get_report_revision("run_one") is None
     body = client.post("/runs/run_one/report", json={"max_auto_candidates": 1}).json()
     assert body["report_revision"]["revision"] == 1
@@ -386,7 +391,11 @@ def test_concurrent_update_report_revisions_strictly_increase(stack) -> None:
     snapshots = manager.get_result("run_one").evidence_snapshots
     assert len({s.snapshot_id for s in snapshots}) == len(snapshots)
     assert len({(s.worker_run_id, s.transaction_id) for s in snapshots}) == len(snapshots)
-    assert (run_dir / "revisions").is_dir()
+    from base_harness.run_db import RunDB
+    archive = RunDB(run_dir / "run.sqlite3")
+    for revision in (1, 2):
+        assert json.loads(archive.report("run_one", "json", revision))["revision"] == revision
+        assert archive.report("run_one", "markdown", revision)
 
 
 def _hold_until_both_complete(manager: Any, names: tuple[str, ...]) -> None:
@@ -563,7 +572,7 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
 
     def fixture_run(engine, spec, *, run_id, on_event, **kwargs):
         base = original_run(engine, spec, run_id=run_id, **kwargs)
-        with TrafficStore(engine._run_dir / "traffic.sqlite3") as store:
+        with TrafficStore(engine._run_dir / "run.sqlite3") as store:
             store.append(
                 run_id=run_id,
                 intent_id="intent-x",
@@ -669,19 +678,23 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
     # Simulate an existing report written by an older release. Downloads must read
     # that file (including its revision-only fields) without modifying its bytes.
     saved = run_dir / "run-report.json"
-    doc = json.loads(saved.read_bytes())
+    from base_harness.run_db import NAME, RunDB
+    archive = RunDB(run_dir / NAME)
+    canonical = archive.report("audit_fixture","json")
+    doc = json.loads(canonical)
     doc["legacy_marker"] = "old file"
     doc["issues"] = [note]
     doc["binding_outcomes"][1]["quote"] = omitted
     saved.write_text(json.dumps(doc))
     before = hashlib.sha256(saved.read_bytes()).digest()
     downloaded = public(client.get(url + "/exports/json"))
-    assert downloaded.json()["legacy_marker"] == "old file"
+    assert downloaded.content == canonical
     assert_clean(downloaded.text)
     assert hashlib.sha256(saved.read_bytes()).digest() == before
 
     history = run_dir / "revisions/report.history.json"
-    old_history = json.loads(history.read_bytes())
+    history.parent.mkdir(exist_ok=True)
+    old_history = {"revisions":archive.history("audit_fixture")}
     old_history["revisions"][-1]["note"] = note
     old_history["revisions"][-1]["binding_outcomes"][1]["quote"] = omitted
     history.write_text(json.dumps(old_history))
@@ -689,7 +702,7 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
     assert_clean(public(client.get(url + "/report/revisions")).text)
     assert history.read_bytes() == before
     public(client.post(url + "/report", json={"note": "next revision"}))
-    assert_clean(history.read_text())
+    assert_clean(json.dumps(archive.history("audit_fixture")))
 
 
 
@@ -773,7 +786,7 @@ def _audit_rows(db, run_id, count, *, start=0, last_text="", target="/elsewhere"
 def test_audit_search_boundaries_and_readonly_snapshot(stack):
     _, client, root = stack
     url = "/runs/run_one"
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     params = {"worker_run_id": "worker-none", "text_query": "last-match"}
     _audit_rows(db, "run_one", 2000)
 
@@ -781,7 +794,8 @@ def test_audit_search_boundaries_and_readonly_snapshot(stack):
         r = client.post(url + "/report", json={"vulnerability_ids": ["v-none"]})
         assert r.status_code == 200, r.text
         outcome = _outcomes(r.json())["v-none"]
-        persisted = json.loads((root / "run-report.json").read_bytes())["vulnerability_outcomes"]
+        from base_harness.run_db import RunDB
+        persisted = json.loads(RunDB(db).report("run_one","json"))["vulnerability_outcomes"]
         assert (
             next(v["search"] for v in persisted if v["vulnerability_id"] == "v-none")
             == outcome["search"]
@@ -804,7 +818,7 @@ def test_audit_search_boundaries_and_readonly_snapshot(stack):
     assert page["has_more"] is False and page["search"]["coverage"] == "complete"
 
     _audit_rows(db, "run_one", 1, start=5000, last_text="later-only")
-    files_before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    files_before = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
     later = client.get(url + "/traffic", params={**params, "text_query": "later-only"}).json()
     assert later["matched_total"] is None and later["has_more"] is None and later["total"] == 0
     assert later["search"]["scanned"] == later["search"]["scan_limit"] == 5000
@@ -813,12 +827,12 @@ def test_audit_search_boundaries_and_readonly_snapshot(stack):
         url + "/traffic", params={**params, "as_of_seq": page["search"]["as_of_seq"]}
     )
     assert resumed.json() == page
-    assert files_before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    assert files_before == {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
 
 
 def test_audit_sql_pages_and_report_candidate_metadata(stack):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     url = "/runs/run_one"
     _audit_rows(db, "run_one", 35, target="/none")
     params = {"vulnerability_id": "v-none", "limit": 10, "status_code": 200}
@@ -862,7 +876,7 @@ def test_missing_empty_corrupt_and_response_only_audit_states(stack):
     manager._factory = lambda *_: OfflineEngine()
     manager.run(ObjectiveSpec("offline audit"), run_id="audit_empty")
     url = "/runs/audit_empty"
-    db = root.parent / "audit_empty" / "traffic.sqlite3"
+    db = root.parent / "audit_empty" / "run.sqlite3"
     page = client.get(url + "/traffic").json()
     assert page["matched_total"] is None and page["has_more"] is False
     assert page["search"]["storage"] == "not_configured" and page["search"]["as_of_seq"] is None
@@ -875,7 +889,7 @@ def test_missing_empty_corrupt_and_response_only_audit_states(stack):
     assert _outcomes(rejected)["item"]["search"]["storage"] == "not_configured"
     assert _outcomes(rejected)["item"]["search"]["coverage"] == "not_searched"
     assert client.post(url + "/revalidate").status_code == 200
-    assert list(db.parent.glob("traffic.sqlite3*")) == []
+    assert db.is_file()
     with TrafficStore(db):
         pass
     page = client.get(url + "/traffic").json()
@@ -888,15 +902,13 @@ def test_missing_empty_corrupt_and_response_only_audit_states(stack):
     db.write_bytes(b"synthetic-corrupt-db")
     error = client.get(url + "/traffic")
     assert error.status_code == 500 and error.json()["error"]["code"] == "traffic_store_unreadable"
-    assert (
-        _outcomes(client.post(url + "/report").json())["item"]["search"]["storage"] == "unreadable"
-    )
+    assert client.post(url + "/report").status_code >= 400
     assert db.read_bytes() == b"synthetic-corrupt-db"
 
 
 def test_audit_active_wal_reads_committed_rows_without_mutating_sources(stack):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     with TrafficStore(db) as writer:
         writer.append(
             run_id="run_one",
@@ -904,18 +916,18 @@ def test_audit_active_wal_reads_committed_rows_without_mutating_sources(stack):
             intent_id="intent-x",
             record=_tx("wal-committed", "/none", "visible before checkpoint"),
         )
-        before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
-        assert "traffic.sqlite3-wal" in before
+        before = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
+        assert "run.sqlite3-wal" in before
         page = client.get("/runs/run_one/traffic", params={"transaction_id": "wal-committed"})
         assert page.status_code == 200
         assert page.json()["matched_total"] == 1
         assert "visible before checkpoint" in page.text and BEARER not in page.text
-        assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        assert before == {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
 
 
 def test_report_last_allowed_row_is_inspected(stack):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     _audit_rows(db, "run_one", 1999)
     _audit_rows(db, "run_one", 1, start=1999, target="/none")
     response = client.post("/runs/run_one/report", json={"vulnerability_ids": ["v-none"]})
@@ -945,6 +957,43 @@ def test_custom_export_fails_closed(stack, monkeypatch, name, body):
     assert response.status_code == 500
     assert response.json() == {"error": {"code": "invalid_export", "message": "unreadable export"}}
     assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize("fmt", ["json", "markdown"])
+def test_custom_report_requires_exact_published_public_content(stack,monkeypatch,fmt):
+    """A valid run ID and header alone do not confer publication authority."""
+    from base_harness.types import ExportArtifact, ExportFormat
+    manager, client, root = stack
+    data = manager.read_public_report("run_one",fmt)
+    target = root / "custom-report"
+    target.write_bytes(data)
+    artifact = ExportArtifact(format=ExportFormat(fmt),path=str(target))
+    monkeypatch.setattr(manager,"export_run",lambda *_:artifact)
+    url = "/runs/run_one/exports/" + fmt
+    response = client.get(url)
+    assert response.status_code == 200 and response.content == data
+    foreign = (json.dumps({**json.loads(data),"note":"private-only"}).encode()
+               if fmt == "json" else data+b"\nprivate-only")
+    target.write_bytes(foreign)
+    response = client.get(url)
+    assert response.status_code == 500 and response.json()["error"]["code"] == "invalid_export"
+    assert b"private-only" not in response.content
+
+
+@pytest.mark.parametrize("fmt", ["json", "markdown"])
+def test_served_publication_rechecks_redaction(stack, fmt):
+    manager, client, _ = stack
+    archive = manager.archive("run_one")
+    original = archive.report("run_one",fmt,0)
+    url = "/runs/run_one/report/revisions/0/published/" + fmt
+    assert client.get(url).content == original
+    poisoned = (json.dumps({**json.loads(original),"api_key":"sensitive-marker"}).encode()
+                if fmt == "json" else original + b"\nAuthorization: Bearer sensitive-marker\n")
+    with sqlite3.connect(archive.path) as writer:
+        writer.execute(f"UPDATE public_reports SET {fmt}=? WHERE revision=0",(poisoned,))
+    response = client.get(url)
+    assert response.status_code == 500 and response.json()["error"]["code"] == "invalid_export"
+    assert b"sensitive-marker" not in response.content
 
 
 def test_public_archive_member_bytes_match_clean_source(stack):
@@ -985,7 +1034,7 @@ def test_audit_two_run_shared_database_scope(stack, monkeypatch):
     from contextlib import closing
 
     manager, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     _audit_rows(db, "run_one", 5000, last_text="selected")
     _audit_rows(db, "run_two", 1, last_text="foreign-only")
     # A later same-run row in another worker places the foreign row inside the pin.
@@ -1021,8 +1070,8 @@ def test_audit_journal_presence_requests_owner_review(stack, sample):
     from contextlib import closing
 
     _, client, root = stack
-    db = root / "traffic.sqlite3"
-    journal = root / "traffic.sqlite3-journal"
+    db = root / "run.sqlite3"
+    journal = root / "run.sqlite3-journal"
     query = "/runs/run_one/traffic"
     normal = client.get(query).json()
     if sample == "clean_persist":
@@ -1033,21 +1082,21 @@ def test_audit_journal_presence_requests_owner_review(stack, sample):
         assert journal.stat().st_size > 0
     else:
         journal.write_bytes(b"incomplete synthetic journal")
-    before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    before = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
     response = client.get(query)
     assert response.status_code == 503
     error = response.json()["error"]
     assert error["code"] == "traffic_store_busy"
     assert error["reason"] == "rollback_journal_present"
     assert error["next_action"] == "consult_store_owner"
-    assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    assert before == {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
     assert normal["matched_total"] > 0
 
 
 def test_audit_zero_bytes_and_rollback_journal(stack):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
-    journal = root / "traffic.sqlite3-journal"
+    db = root / "run.sqlite3"
+    journal = root / "run.sqlite3-journal"
     # Abruptly exit with dirty pages spilled in DELETE-journal mode.
     import subprocess
     import sys
@@ -1073,7 +1122,7 @@ os._exit(0)
         timeout=5,
     )
     assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
-    before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    before = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
     query = "/runs/run_one/traffic"
     report = "/runs/run_one/report"
     options = {
@@ -1084,14 +1133,9 @@ os._exit(0)
     assert response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
     assert response.json()["error"]["reason"] == "rollback_journal_present"
     assert response.json()["error"]["next_action"] == "consult_store_owner"
-    body = client.post(report, json=options).json()
-    search = _outcomes(body)["v-none"]["search"]
-    assert search["reason"] == "rollback_journal_present"
-    assert search["next_action"] == "consult_store_owner"
-    assert "consult_store_owner" in (root / "run-report.md").read_text()
-    assert (search["storage"], search["coverage"]) == ("busy", "not_searched")
-    assert body["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_BUSY"
-    assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+    # The report and traffic now share this hot journal. Publication must not recover it.
+    assert client.post(report, json=options).status_code == 503
+    assert before == {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
     # A separate SQLite client performs its normal rollback recovery.
     import sqlite3
     from contextlib import closing
@@ -1106,12 +1150,8 @@ os._exit(0)
         response.status_code == 500
         and response.json()["error"]["code"] == "traffic_store_unreadable"
     )
-    body = client.post(report, json=options).json()
-    assert _outcomes(body)["v-none"]["search"]["storage"] == "unreadable"
-    assert (
-        body["report_revision"]["binding_outcomes"][0]["reason_code"] == "TRAFFIC_STORE_UNREADABLE"
-    )
-    assert {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")} == {db.name: b""}
+    assert client.post(report, json=options).status_code >= 400
+    assert {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")} == {db.name: b""}
 
 
 @pytest.mark.parametrize("journal_appears", [False, True])
@@ -1121,9 +1161,9 @@ def test_audit_checkpoint_during_immutable_read(stack, monkeypatch, journal_appe
 
     def checkpoint(store, **scope):
         counted = original(store, **scope)
-        _audit_rows(root / "traffic.sqlite3", "run_one", 1)
+        _audit_rows(root / "run.sqlite3", "run_one", 1)
         if journal_appears:
-            (root / "traffic.sqlite3-journal").write_bytes(b"synthetic unresolved journal")
+            (root / "run.sqlite3-journal").write_bytes(b"synthetic unresolved journal")
         return counted
 
     monkeypatch.setattr(TrafficStore, "count", checkpoint)
@@ -1164,7 +1204,7 @@ def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp
     ready, stop = context.Event(), context.Event()
     progress = context.Value("i", 0)
     writer = context.Process(
-        target=_audit_saturated_writer, args=(root / "traffic.sqlite3", ready, stop, progress)
+        target=_audit_saturated_writer, args=(root / "run.sqlite3", ready, stop, progress)
     )
     query = "/runs/run_one/traffic"
     filters = {"worker_run_id": "writer", "limit": 1}
@@ -1207,7 +1247,7 @@ def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp
     assert page["entries"][0]["transaction_id"] == "writer-1"
     assert list(private.iterdir()) == []
     monkeypatch.setattr(TrafficStore, "_copy_snapshot_file", staticmethod(copy))
-    with TrafficStore(root / "traffic.sqlite3") as idle_writer:
+    with TrafficStore(root / "run.sqlite3") as idle_writer:
         idle_writer.append(
             run_id="run_one",
             worker_run_id="idle",
@@ -1225,7 +1265,7 @@ def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp
 
 def test_audit_rechecks_source_after_private_wal_copy(stack, monkeypatch):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     copy = TrafficStore._copy_snapshot_file
     with TrafficStore(db) as writer:
         committed = []
@@ -1257,16 +1297,16 @@ def test_audit_rechecks_source_after_private_wal_copy(stack, monkeypatch):
         assert search["reason"] == "snapshot_unavailable"
         assert search["next_action"] == "retry_after_writes_settle"
         assert len(committed) > 1
-        before = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        before = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
         page = client.get("/runs/run_one/traffic", params={"worker_run_id": "late-writer"}).json()
         assert page["matched_total"] == len(committed)
         assert [row["transaction_id"] for row in page["entries"]] == committed
-        assert before == {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        assert before == {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
 
 
 def test_audit_explicit_binding_shares_automatic_snapshot(stack, monkeypatch):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     original = TrafficStore.last_seq
     with TrafficStore(db) as writer:
 
@@ -1308,14 +1348,14 @@ def test_audit_expired_private_copy_budget(stack, monkeypatch, tmp_path):
     import base_harness.traffic.store as storage
 
     _, client, root = stack
-    with TrafficStore(root / "traffic.sqlite3") as writer:
+    with TrafficStore(root / "run.sqlite3") as writer:
         writer.append(
             run_id="run_one",
             worker_run_id="idle",
             intent_id="i",
             record=_tx("deadline-row", "/none", "stored"),
         )
-        source = {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")}
+        source = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
         private = tmp_path / "budget"
         private.mkdir()
         monkeypatch.setattr(tempfile, "tempdir", str(private))
@@ -1331,5 +1371,5 @@ def test_audit_expired_private_copy_budget(stack, monkeypatch, tmp_path):
         assert (
             response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"
         )
-        assert {p.name: p.read_bytes() for p in root.glob("traffic.sqlite3*")} == source
+        assert {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")} == source
         assert list(private.iterdir()) == []

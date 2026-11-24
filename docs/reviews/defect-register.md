@@ -12,6 +12,7 @@
 | 11월 17일 통합 검토 · PLAN-003 | Basalt 실행이 두 라운드 뒤 `completed`로 끝났지만 최종 종합과 요청한 작업이 빠졌다. 호출자는 생명주기 상태를 목표 달성으로 읽었고 종료 코드와도 맞지 않았다. | 엔진이 생명주기, `objective_outcome`, `incomplete_work`를 분리한다. 오프라인에서 결과·종료 코드의 일치를 확인했다. |
 | 11월 17일 · PLAN-004 | 워커가 새 증거를 남기고도 예산 한도에서 멈추면 엔진이 그 라운드를 `no_progress`로 셌다. 앞선 문제와 달리 **이미 생긴 진전을 잃는 것**이 원인이었다. | 종료 사유와 신규 증거를 따로 평가한다. 미완료 표시는 유지하면서 신규 증거는 진전으로 세는 회귀가 통과했다. 당시 Basalt 재실행은 하지 않았다. |
 | 11월 24일 · `51cfc01`, `7ce692f` | 플래너의 완료 결정만으로는 설정에 선언한 필수 작업이 실제로 끝났다고 보장할 수 없었다. | 엔진이 완료 기록을 대조한 뒤 목표 달성을 판정하고, 플래너도 같은 설정에서 필수 작업 ID를 읽는다. |
+| 11월 24일 · 목표 미달성의 성공 오판 | `bank-file-download-ef2a2bd5`에서 15라운드 플래너 요약은 `Exploration is incomplete`였고 다운로드 검증은 수행되지 않았다. 그러나 `engine.events.jsonl`의 최종 이벤트부터 `completed / planner_completed / achieved`였다. `run-report.json`에는 `worker_stopped` 11건이 남았다. | **미해결.** `experiment.effective.json`에 `required_work`가 없었고 최종 재평가는 `not_attempted`였다. 엔진은 이 조건에서 플래너의 종료 선택을 목표 달성으로 해석한다. 워커 중단 횟수만으로 판정하면 후속 작업이 실제로 만회한 경우까지 오판할 수 있다. [교차 검토가 끝난 수정 계획](objective-settlement-plan.md) |
 
 근거: [엔진 결함 원장 PLAN-001~004](iterative-engine-report.md#known-integration-defects) · [실행 한도와 종료 사유](../runtime/execution-limits.md).
 

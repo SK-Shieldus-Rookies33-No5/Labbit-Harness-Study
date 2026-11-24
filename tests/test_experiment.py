@@ -248,7 +248,7 @@ def test_bank_download_experiment_is_valid_and_time_limited():
     cfg = load_experiment(ROOT / "experiments" / "bank-file-download.json")
     assert cfg.target.base_url == "https://bank.ctype.cloud/"
     assert cfg.constraints.max_rounds == 0
-    assert cfg.constraints.max_run_seconds == 2400
+    assert cfg.constraints.max_run_seconds == 3600
     assert cfg.file_download is not None
     assert cfg.file_download.target_path == "/etc/passwd"
 
@@ -381,7 +381,8 @@ def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeyp
     monkeypatch.setenv("LLM_API_KEY", "super-secret-key-value")
     cfg = load_experiment(write(tmp_path, BASE))
     result = run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "override")
-    assert result.objective_outcome is ObjectiveOutcome.ACHIEVED and result.exit_code == 0
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE and result.exit_code == 2
+    assert result.settlement["reason"] == "criteria_unspecified"
     assert result.run_dir == (tmp_path / "override" / result.run_id).resolve()
     text = result.effective_config_path.read_text(encoding="utf-8")
     assert "super-secret-key-value" not in text and "api_key" not in text
@@ -400,8 +401,8 @@ def test_incomplete_outcome_maps_to_exit_code(tmp_path):
     assert result.exit_code != 0
 
 
-@pytest.mark.parametrize(("assessment", "exit_code"), [("achieved", 0), ("incomplete", 2)])
-def test_run_cli_reports_assessed_outcome_on_step_limit(
+@pytest.mark.parametrize(("assessment", "exit_code"), [("achieved", 2), ("incomplete", 2)])
+def test_run_cli_reports_settled_outcome_on_step_limit(
     tmp_path, monkeypatch, capsys, assessment, exit_code
 ):
     config = write(tmp_path, mutated(budgets={"max_total_steps": 3}))
@@ -413,7 +414,8 @@ def test_run_cli_reports_assessed_outcome_on_step_limit(
     assert exp.main(["run", str(config)]) == exit_code
     output = capsys.readouterr().out
     assert "stop_reason=max_total_steps" in output
-    assert f"objective_outcome={assessment} exit_code={exit_code}" in output
+    assert f"objective_outcome=incomplete exit_code={exit_code}" in output
+    assert "decision_id=" in output
 
 
 def test_check_cli_needs_no_env_and_no_network(tmp_path):
