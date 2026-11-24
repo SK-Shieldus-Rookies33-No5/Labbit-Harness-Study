@@ -119,7 +119,11 @@ def load_result(run_dir: Path) -> EngineRunResult:
         stop_reason=EngineStopReason(doc["stop_reason"]),
         state=ExplorationState(run_id=doc["run_id"]),
         vulnerabilities=tuple(vulns),
-        evidence_snapshots=tuple(EvidenceSnapshot(**s) for s in doc["evidence_snapshots"]),
+        # quote_span is revision metadata, not part of the captured snapshot.
+        evidence_snapshots=tuple(
+            EvidenceSnapshot(**{k: v for k, v in s.items() if k != "quote_span"})
+            for s in doc["evidence_snapshots"]
+        ),
     )
 
 
