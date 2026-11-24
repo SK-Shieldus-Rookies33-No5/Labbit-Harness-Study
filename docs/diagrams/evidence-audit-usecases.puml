@@ -1,0 +1,64 @@
+@startuml evidence-audit-usecases
+' 저장된 증거의 사후 감사 유즈케이스 (evidence-improvement-roadmap.md 부록)
+' 렌더: java -jar plantuml-1.2024.7.jar -tsvg evidence-audit-usecases.puml (Graphviz 불필요: smetana)
+!pragma layout smetana
+left to right direction
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam usecase {
+  BackgroundColor #FFFFFF
+  BorderColor #444444
+}
+skinparam rectangle {
+  BorderColor #444444
+}
+
+actor "검토자\n(Reviewer)" as Reviewer
+actor "운영자\n(Operator)" as Operator
+actor "외부 감사자\n(ZIP 수신자)" as Auditor
+actor "보고서 저장소\n<<system>>\nrun-report.* / revisions/*" as ReportStore
+actor "트래픽 저장소\n<<system>>\ntraffic.sqlite3 (읽기 전용)" as TrafficDB
+
+rectangle "base-harness 로컬 HTTP API (loopback, 사후 감사 범위)" as API {
+  usecase "UC1 실행 결과·결론 조회\nGET /runs/{id}/result" as UC1
+  usecase "UC2 트래픽 검색과 범위 확인\nGET /runs/{id}/traffic" as UC2
+  usecase "UC3 보고서 개정(기존)\nPOST /runs/{id}/report" as UC3
+  usecase "UC4 리비전 목록 조회\nGET .../report/revisions" as UC4
+  usecase "UC5 리비전 본문 조회\nGET .../revisions/{rev}" as UC5
+  usecase "UC6 판정 항목 근거 추적\nGET .../revisions/{rev}/items/{vid}" as UC6
+  usecase "UC7 리비전 지정 내보내기\nGET .../revisions/{rev}/exports/{fmt}" as UC7
+  usecase "UC8 확인 불가 사유 확인" as UC8
+  usecase "UI1 출력 정제\n(공통, 쓰기·반환 시점)" as UI1
+  usecase "UI2 검색 범위 판정\n(storage·coverage·as_of_seq)" as UI2
+  usecase "UI3 리비전 읽기 모델 로드\n(파일 검증·legacy_unknown)" as UI3
+}
+
+rectangle "오프라인 검증 (서버 없음)" as Offline {
+  usecase "UC9 ZIP 단독 검증\n(해시 대조 + 인용 구간 대조)" as UC9
+}
+
+Reviewer --> UC1
+Reviewer --> UC2
+Reviewer --> UC4
+Reviewer --> UC5
+Reviewer --> UC6
+Reviewer --> UC7
+Operator --> UC3
+Auditor --> UC9
+
+UC1 ..> UI1 : <<include>>
+UC2 ..> UI1 : <<include>>
+UC2 ..> UI2 : <<include>>
+UC3 ..> UI2 : <<include>>
+UC3 ..> UI1 : <<include>>
+UC5 ..> UI3 : <<include>>
+UC6 ..> UI3 : <<include>>
+UC7 ..> UI3 : <<include>>
+UI3 ..> UI1 : <<include>>
+UC8 ..> UC6 : <<extend>>\n[근거 미확인]
+UC9 ..> UC7 : 산출물 사용
+
+UI2 --> TrafficDB
+UI3 --> ReportStore
+UC3 --> ReportStore
+@enduml

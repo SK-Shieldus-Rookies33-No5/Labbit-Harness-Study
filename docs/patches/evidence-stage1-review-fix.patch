@@ -1,0 +1,608 @@
+diff --git a/docs/server.md b/docs/server.md
+index 3d7cad4..8cd02b7 100644
+--- a/docs/server.md
++++ b/docs/server.md
+@@ -1,9 +1,13 @@
+ # Local HTTP API, SSE Streaming & Run Exports
+ 
+-수정 일시: 2026-11-23 11:21 KST (UTC+09:00)
++수정 일시: 2026-11-23 11:35 KST (UTC+09:00)
+ 
+ `base_harness.server` provides a bounded, loopback-only stdlib HTTP control plane and Server-Sent Events (SSE) stream over `RunManager`, paired with `base_harness.report.exporter.DefaultRunExporter` for formula-safe CSV and deterministic Evidence ZIP exports.
+ 
++The download boundary also applies to custom exporters. CSV requires the built-in columns and matching run IDs. JSON and ZIP require supported schemas, and Markdown must be the run’s registered report with the matching report header and run ID. Unrecognized formats return a generic `500 invalid_export`; the response omits the artifact bytes. Path and symlink violations retain the separate `403 unsafe_export_path` response.
++
++Public structured output preserves nonnegative integer `token_budget` values. For `auth_context_id`, the public audit spelling is `ctx-` followed by a positive decimal index of up to six digits (no leading zero). Other values are masked. A private scan JSON report retains its local `run.log_path` for offline navigation. The public projection removes this field.
++
+ ## Architecture & Module Boundaries
+ 
+ Both components reuse shared contracts (`base_harness.types`, `base_harness.protocols`, `base_harness.errors`, `base_harness.config`, and `base_harness.redaction`) and the Python standard library:
+diff --git a/src/base_harness/redaction.py b/src/base_harness/redaction.py
+index 1a1bd38..97a7d73 100644
+--- a/src/base_harness/redaction.py
++++ b/src/base_harness/redaction.py
+@@ -24,8 +24,13 @@ _JSON_PAIR_SECRET_RE = re.compile(
+     r"api_key|apikey|password|passwd|secret|token|access_token|refresh_token|"
+     r"client_secret|session_id|sid)\"\s*:\s*)\"([^\"\\]*(?:\\.[^\"\\]*)*)\""
+ )
++_PUBLIC_CONTEXT_HANDLE = re.compile(r"ctx-[1-9][0-9]{0,5}")
++_CONTEXT_VALUE_RE = re.compile(
++    r'(?i)(?P<key>"auth_context_id"\s*:\s*|\bauth_context_id=)'
++    r'(?:"(?P<quoted>(?:[^"\\]|\\.)*)"|(?P<plain>[^\s&;,<>]+))'
++)
+ _HOST_PATH_RE = re.compile(
+-    r"(?<![\w/.-])(?:/(?:Users|home|tmp|var|private|etc|opt|srv|root|mnt|Volumes|usr|workspace)/|[A-Za-z]:\\)"
++    r"(?<![a-zA-Z0-9_/.-])(?:/(?:Users|home|tmp|var|private|etc|opt|srv|root|mnt|Volumes|usr|workspace)/|[A-Za-z]:\\)"
+     r"[^\s'\"`,;)}>\]]+"
+ )
+ 
+@@ -453,11 +458,19 @@ def mask_transaction_record(
+     return redact_traffic_record(record, max_body_bytes=max_body_bytes)
+ 
+ 
++def _mask_context_value(match: re.Match[str]) -> str:
++    quoted = match["quoted"] is not None
++    value = match["quoted"] if quoted else match["plain"]
++    safe = value if _PUBLIC_CONTEXT_HANDLE.fullmatch(value) else MASK
++    return match["key"] + (f'"{safe}"' if quoted else safe)
++
++
+ def sanitize_output_text(text: str, *, redact_paths: bool = True) -> str:
+     """Mask credentials everywhere and local paths in narrative output."""
+     masked = mask_text(text)
+     masked = _KV_SECRET_RE.sub(rf"\1{MASK}", masked)
+     masked = _JSON_PAIR_SECRET_RE.sub(rf'\1"{MASK}"', masked)
++    masked = _CONTEXT_VALUE_RE.sub(_mask_context_value, masked)
+     return _HOST_PATH_RE.sub("[path]", masked) if redact_paths else masked
+ 
+ 
+@@ -526,6 +539,15 @@ def sanitize_output(value: Any, *, redact_paths: bool = True) -> Any:
+             continue
+         if rejected and key == "quote":
+             clean.update(quote="", quote_omitted=True)
++        elif key == "token_budget" and type(item) is int and item >= 0:
++            clean[key] = item
++        elif key == "auth_context_id":
++            # Only bounded, reserved audit handles are public. A free-form name can be a credential.
++            clean[key] = (
++                item
++                if isinstance(item, str) and _PUBLIC_CONTEXT_HANDLE.fullmatch(item)
++                else MASK
++            )
+         elif (is_sensitive_name(key) and item is not None) or (key == "value" and secret_header):
+             clean[key] = MASK
+         elif key in {"json_path", "markdown_path"} and isinstance(item, str):
+diff --git a/src/base_harness/report/exporter.py b/src/base_harness/report/exporter.py
+index 7635ddc..46cf077 100644
+--- a/src/base_harness/report/exporter.py
++++ b/src/base_harness/report/exporter.py
+@@ -30,6 +30,7 @@ from base_harness.redaction import (
+     sanitize_output_text,
+ )
+ from base_harness.types import (
++    CSV_COLUMNS,
+     EngineRunResult,
+     EvidenceSnapshot,
+     ExportArtifact,
+@@ -45,28 +46,6 @@ RUN_REPORT_JSON_NAME = "run-report.json"
+ RUN_REPORT_MARKDOWN_NAME = "run-report.md"
+ _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
+ 
+-CSV_COLUMNS: tuple[str, ...] = (
+-    "run_id",
+-    "vulnerability_id",
+-    "intent_id",
+-    "worker_run_id",
+-    "status",
+-    "revalidation_status",
+-    "check",
+-    "verdict",
+-    "title",
+-    "target",
+-    "reason_code",
+-    "rationale",
+-    "remediation",
+-    "snapshot_ids",
+-    "evidence_call_ids",
+-    "evidence_quotes",
+-    "missing_evidence",
+-    "limitations",
+-    "next_checks",
+-)
+-
+ _FORMULA_START_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+ _FORMULA_CHARS = ("=", "+", "-", "@")
+ _SAFE_ZIP_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+diff --git a/src/base_harness/report/json_reporter.py b/src/base_harness/report/json_reporter.py
+index 0347867..099692b 100644
+--- a/src/base_harness/report/json_reporter.py
++++ b/src/base_harness/report/json_reporter.py
+@@ -7,7 +7,7 @@ quote를 더했다. 버전 1의 키는 그대로다.
+ import json
+ from dataclasses import asdict
+ 
+-from base_harness.redaction import public_log_path, sanitize_output
++from base_harness.redaction import sanitize_output, sanitize_output_text
+ from base_harness.types import RunResult, Verdict
+ 
+ 
+@@ -35,5 +35,5 @@ class JsonReporter:
+             "final_text": final_text,
+         }
+         safe = sanitize_output(payload)
+-        safe["run"]["log_path"] = public_log_path(run["log_path"])
++        safe["run"]["log_path"] = sanitize_output_text(run["log_path"], redact_paths=False)
+         return json.dumps(safe, indent=2, ensure_ascii=False)
+diff --git a/src/base_harness/report/reporter.py b/src/base_harness/report/reporter.py
+index 91f5f7e..e795586 100644
+--- a/src/base_harness/report/reporter.py
++++ b/src/base_harness/report/reporter.py
+@@ -1896,8 +1896,9 @@ class TrafficReporter:
+                     with_existing_id = ""
+                     try:
+                         existing_doc = json.loads(prior_json_path.read_text(encoding="utf-8"))
+-                        if isinstance(existing_doc, Mapping):
+-                            with_existing_id = str(existing_doc.get("run_id", ""))
++                        if not isinstance(existing_doc, Mapping):
++                            raise ValueError("expected a report object")
++                        with_existing_id = str(existing_doc.get("run_id", ""))
+                     except ValueError as exc:
+                         raise EvidenceBindingError("invalid initial report JSON") from exc
+                     if with_existing_id and with_existing_id != result.run_id:
+diff --git a/src/base_harness/server/api.py b/src/base_harness/server/api.py
+index 0b82210..c949671 100644
+--- a/src/base_harness/server/api.py
++++ b/src/base_harness/server/api.py
+@@ -34,6 +34,7 @@ from base_harness.redaction import (
+     sanitize_output_text,
+ )
+ from base_harness.types import (
++    CSV_COLUMNS,
+     EngineEvent,
+     EngineRunResult,
+     EventPage,
+@@ -595,16 +596,16 @@ def _parse_int_range(raw: str, name: str, lo: int, hi: int) -> int:
+     return val
+ 
+ 
+-def _public_csv(data: bytes) -> bytes:
++def _public_csv(data: bytes, run_id: str) -> bytes:
+     reader = csv.reader(StringIO(data.decode("utf-8"), newline=""), strict=True)
+     header = next(reader, None)
+-    if not header or len(set(header)) != len(header):
++    if header != list(CSV_COLUMNS):
+         raise ValueError("invalid CSV header")
+     out = StringIO(newline="")
+     writer = csv.writer(out, lineterminator="\n")
+     writer.writerow([sanitize_output_text(name) for name in header])
+     for row in reader:
+-        if len(row) != len(header):
++        if len(row) != len(header) or row[0] != run_id:
+             raise ValueError("invalid CSV row")
+         writer.writerow(
+             [
+@@ -636,7 +637,10 @@ def _public_zip(data: bytes, run_id: str, max_bytes: int) -> bytes:
+             ):
+                 raise ValueError("unexpected export member")
+         manifest = sanitize_output(json.loads(original.read("manifest.json")))
+-        if manifest.get("schema_version") != "base-harness-export-1":
++        if (
++            not isinstance(manifest, dict)
++            or manifest.get("schema_version") != "base-harness-export-1"
++        ):
+             raise ValueError("unsupported evidence archive")
+         members = manifest["members"]
+         if (
+@@ -652,7 +656,7 @@ def _public_zip(data: bytes, run_id: str, max_bytes: int) -> bytes:
+             ):
+                 raise ValueError("invalid export member digest")
+             if info.filename.endswith(".csv"):
+-                clean = _public_csv(raw)
++                clean = _public_csv(raw, run_id)
+             else:
+                 clean = (
+                     json.dumps(sanitize_output(json.loads(raw)), indent=2, ensure_ascii=False)
+@@ -1542,6 +1546,13 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
+                 raise
+ 
+         raw_bytes = self._read_safe_export_bytes(artifact, snap.out_dir)
++        if fmt is ExportFormat.MARKDOWN and (
++            not result.reports.get("markdown")
++            or Path(artifact.path).resolve() != Path(result.reports["markdown"]).resolve()
++        ):
++            raise _HttpApiError(
++                HTTPStatus.INTERNAL_SERVER_ERROR, "invalid_export", "unreadable export"
++            )
+         safe_bytes, ctype, suffix = self._prepare_served_export(fmt, raw_bytes, result)
+         safe_id = _SAFE_FILENAME_RE.sub("_", run_id).strip("._") or "run"
+         self.send_response(HTTPStatus.OK)
+@@ -1597,9 +1608,21 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
+     ) -> tuple[bytes, str, str]:
+         try:
+             if fmt is ExportFormat.CSV:
+-                return _public_csv(raw_bytes), "text/csv; charset=utf-8", "vulnerabilities.csv"
++                return (
++                    _public_csv(raw_bytes, result.run_id),
++                    "text/csv; charset=utf-8",
++                    "vulnerabilities.csv",
++                )
+             if fmt is ExportFormat.MARKDOWN:
+-                text = sanitize_output_markdown(raw_bytes.decode("utf-8"), result)
++                source = raw_bytes.decode("utf-8")
++                lines = source.splitlines()
++                expected_identity = {
++                    "# 반복 탐색 보고서": f"- **실행 ID:** `{result.run_id}`",
++                    "# 반복 탐색 상세 보안 보고서": f"| 실행 ID | `{result.run_id}` |",
++                }
++                if not lines or expected_identity.get(lines[0]) not in lines[1:8]:
++                    raise ValueError("unknown Markdown report")
++                text = sanitize_output_markdown(source, result)
+                 return text.encode(), "text/markdown; charset=utf-8", "report.md"
+             if fmt is ExportFormat.JSON:
+                 doc = json.loads(raw_bytes)
+diff --git a/src/base_harness/types.py b/src/base_harness/types.py
+index 0233382..a7a6a21 100644
+--- a/src/base_harness/types.py
++++ b/src/base_harness/types.py
+@@ -857,6 +857,29 @@ class RevalidationResult:
+     detail: str = ""
+ 
+ 
++CSV_COLUMNS: tuple[str, ...] = (
++    "run_id",
++    "vulnerability_id",
++    "intent_id",
++    "worker_run_id",
++    "status",
++    "revalidation_status",
++    "check",
++    "verdict",
++    "title",
++    "target",
++    "reason_code",
++    "rationale",
++    "remediation",
++    "snapshot_ids",
++    "evidence_call_ids",
++    "evidence_quotes",
++    "missing_evidence",
++    "limitations",
++    "next_checks",
++)
++
++
+ class ExportFormat(StrEnum):
+     JSON = "json"
+     MARKDOWN = "markdown"
+diff --git a/tests/test_reporter_workflow.py b/tests/test_reporter_workflow.py
+index a84f151..aa57b21 100644
+--- a/tests/test_reporter_workflow.py
++++ b/tests/test_reporter_workflow.py
+@@ -6,6 +6,7 @@ engine, and the HTTP API is exercised over the loopback `LocalRunServer`.
+ 
+ from __future__ import annotations
+ 
++import csv
+ import hashlib
+ import io
+ import json
+@@ -552,6 +553,12 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
+     note = f"Review complete token={secret} at {path}"
+     omitted = "unique rejected candidate"
+     evidence = "/etc/passwd"
++    markers = {
++        "objective": "objective-canary",
++        "synthesis": "synthesis-canary",
++        "event": "event-canary",
++        "rationale": "rationale-canary",
++    }
+     original_run = ScriptedEngine.run
+ 
+     def fixture_run(engine, spec, *, run_id, on_event, **kwargs):
+@@ -564,18 +571,30 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
+                 record=_tx("tx-path", evidence, evidence),
+             )
+         on_event(
+-            EngineEvent(seq=1, ts="fixture", run_id=run_id, event="fixture", data={"detail": note})
++            EngineEvent(
++                seq=1,
++                ts="fixture",
++                run_id=run_id,
++                event="fixture",
++                data={"detail": "Bearer event-canary"},
++            )
+         )
+         first_vuln = base.vulnerabilities[0]
+-        finding = replace(first_vuln.finding, rationale=note, target=HOST + evidence)
++        finding = replace(
++            first_vuln.finding,
++            rationale='Review complete {"password":"rationale-canary"}',
++            target=HOST + evidence,
++        )
+         return replace(
+             base,
+-            state=replace(base.state, final_synthesis=note),
++            state=replace(base.state, final_synthesis=note + r" C:\Users\fixture\synthesis-canary"),
+             vulnerabilities=(replace(first_vuln, finding=finding),),
+         )
+ 
+     monkeypatch.setattr(ScriptedEngine, "run", fixture_run)
+-    manager.run(ObjectiveSpec(note), run_id="audit_fixture")
++    manager.run(
++        ObjectiveSpec("Review https://site.test/?token=objective-canary"), run_id="audit_fixture"
++    )
+     run_dir = first.parent / "audit_fixture"
+     url = "/runs/audit_fixture"
+ 
+@@ -584,7 +603,13 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
+         return response
+ 
+     def assert_clean(data):
+-        assert not any(token in data for token in (secret, path, omitted))
++        for field, token in {
++            **markers,
++            "note": secret,
++            "local path": path,
++            "quote": omitted,
++        }.items():
++            assert token not in data, field
+ 
+     result = public(client.get(url + "/result")).json()
+     assert "Review complete" in result["final_synthesis"]
+@@ -611,6 +636,19 @@ def test_public_outputs_preserve_evidence_and_omit_rejected_quotes(stack, monkey
+         assert_clean(response.text)
+         if suffix.startswith("/exports"):
+             assert evidence in response.text
++        if suffix == "/exports/csv":
++            (row,) = csv.DictReader(io.StringIO(response.text))
++            assert row["target"] == HOST + evidence
++            assert row["evidence_quotes"] == "/response/body/text: " + evidence
++            assert "Review complete" in row["rationale"]
++        if suffix == "/exports/markdown":
++            lines = response.text.splitlines()
++            assert f"- **대상:** `{HOST}{evidence}`" in lines
++            assert any(
++                "근거 필드 /response/body/text" in line and line.endswith(evidence)
++                for line in lines
++            )
++            assert any("판단 근거" in line and "Review complete" in line for line in lines)
+     zip_bytes = public(client.get(url + "/exports/evidence_zip")).content
+     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+         for member in archive.namelist():
+@@ -881,3 +919,59 @@ def test_report_last_allowed_row_is_inspected(stack):
+     outcome = _outcomes(response.json())["v-none"]
+     assert outcome["status"] == "bound" and not outcome["search_truncated"]
+     assert outcome["search"]["coverage"] == "complete" and outcome["search"]["scanned"] == 2000
++
++
++@pytest.mark.parametrize(
++    ("name", "body"),
++    [
++        ("csv", b"private_column\ncanary-custom-csv\n"),
++        ("json", b'{"run_id":"run_one","schema_version":"custom","private":"canary-custom-json"}'),
++        ("markdown", b"# private format\ncanary-custom-markdown"),
++        ("evidence_zip", b"not a zip: canary-custom-archive"),
++    ],
++)
++def test_custom_export_fails_closed(stack, monkeypatch, name, body):
++    from base_harness.types import ExportArtifact, ExportFormat
++
++    manager, client, root = stack
++    target = root / "custom-export"
++    target.write_bytes(body)
++    artifact = ExportArtifact(format=ExportFormat(name), path=str(target))
++    monkeypatch.setattr(manager, "export_run", lambda *_: artifact)
++    response = client.get("/runs/run_one/exports/" + name)
++    assert response.status_code == 500
++    assert response.json() == {"error": {"code": "invalid_export", "message": "unreadable export"}}
++    assert target.read_bytes() == body
++
++
++def test_public_archive_member_bytes_match_clean_source(stack):
++    manager, client, _ = stack
++    from base_harness.types import ExportFormat
++
++    source = manager.export_run("run_one", ExportFormat.EVIDENCE_ZIP)
++    download = client.get("/runs/run_one/exports/evidence_zip")
++    assert download.status_code == 200
++    with (
++        zipfile.ZipFile(source.path) as stored,
++        zipfile.ZipFile(io.BytesIO(download.content)) as served,
++    ):
++        assert served.namelist() == stored.namelist()
++        for name in stored.namelist():
++            assert served.read(name) == stored.read(name), name
++
++
++def test_export_rejects_symlinked_parent_inside_run(stack, monkeypatch):
++    from base_harness.types import ExportArtifact, ExportFormat
++
++    manager, client, root = stack
++    actual = root / "actual"
++    actual.mkdir()
++    original = actual / "data.csv"
++    original.write_text("private field")
++    alias = root / "alias"
++    alias.symlink_to(actual, target_is_directory=True)
++    art = ExportArtifact(format=ExportFormat.CSV, path=str(alias / original.name))
++    monkeypatch.setattr(manager, "export_run", lambda *_: art)
++    response = client.get("/runs/run_one/exports/csv")
++    assert response.status_code == 403 and response.json()["error"]["code"] == "unsafe_export_path"
++    assert original.read_text() == "private field"
+diff --git a/tests/test_evidence_output_boundaries.py b/tests/test_evidence_output_boundaries.py
+new file mode 100644
+index 0000000..04f1120
+--- /dev/null
++++ b/tests/test_evidence_output_boundaries.py
+@@ -0,0 +1,171 @@
++"""Offline output contracts, using independent synthetic markers for each surface."""
++
++import json
++from dataclasses import replace
++
++import pytest
++
++from base_harness.audit import JsonlEventLog
++from base_harness.redaction import sanitize_output
++from base_harness.report import JsonReporter, MarkdownReporter
++from base_harness.report.reporter import EvidenceBindingError, TrafficReporter
++from base_harness.report.revalidation import (
++    RevalidationError,
++    RevalidationHistoryEntry,
++    SafeHttpVulnerabilityRevalidator,
++    load_revalidation_history,
++)
++from base_harness.types import (
++    EventType,
++    RevalidationResult,
++    RevalidationStatus,
++    Verdict,
++    VulnerabilityStatus,
++)
++from tests.test_report import result
++from tests.test_reporter import _sample_engine_result
++
++
++@pytest.mark.parametrize(
++    ("value", "expected"),
++    [
++        ({"note": "GET /etc/passwd 확인"}, {"note": "GET [path] 확인"}),
++        ({"note": r"saved C:\Users\fixture\note.txt"}, {"note": "saved [path]"}),
++        ({"note": "경로/home/fixture/report"}, {"note": "경로[path]"}),
++        ({"note": 'saved {"password":"canary-json"}'}, {"note": 'saved {"password":"[masked]"}'}),
++        ({"note": "Bearer canary-bearer"}, {"note": "Bearer [masked]"}),
++        ({"password": ["canary-array"]}, {"password": "[masked]"}),
++        ({"note": '{"token":"canary-nested"}'}, {"note": '{"token": "[masked]"}'}),
++        (
++            {"url": "https://site.test/etc/passwd?token=canary-query"},
++            {"url": "https://site.test/etc/passwd?token=[masked]"},
++        ),
++        ({"token_budget": 1200}, {"token_budget": 1200}),
++        ({"token_budget": "canary-budget"}, {"token_budget": "[masked]"}),
++        (
++            {"note": 'record {"auth_context_id":"several private words"}'},
++            {"note": 'record {"auth_context_id":"[masked]"}'},
++        ),
++        ({"auth_context_id": "ctx-42"}, {"auth_context_id": "ctx-42"}),
++        ({"auth_context_id": "canary-id"}, {"auth_context_id": "[masked]"}),
++        ({"auth_context_id": ["ctx-1"]}, {"auth_context_id": "[masked]"}),
++        (
++            {"accepted": False, "quote": "canary-rejected", "quote_hash": "bad", "quote_len": 8},
++            {"accepted": False, "quote": "", "quote_omitted": True},
++        ),
++    ],
++)
++def test_public_projection_is_idempotent(value, expected):
++    assert sanitize_output(value) == expected
++    assert sanitize_output(expected) == expected
++
++
++def test_internal_report_log_reference_and_public_markdown(tmp_path):
++    source = replace(
++        result(),
++        log_path=str(tmp_path / "worker.jsonl"),
++        final_text=r"review ok token=canary-md C:\Users\fixture\private.txt",
++    )
++    saved = json.loads(JsonReporter().render(source))
++    assert saved["run"]["log_path"] == source.log_path
++    assert "log_path" not in sanitize_output(saved)["run"]
++    text = MarkdownReporter().render(source)
++    assert "review ok" in text and "canary-md" not in text and "private.txt" not in text
++
++
++def test_worker_log_credentials_are_removed_on_disk(tmp_path):
++    p = tmp_path / "internal.jsonl"
++    with JsonlEventLog(p, "run-1") as log:
++        log.emit(EventType.RUN_START, detail="Bearer canary-worker-log", label="worker-start")
++    assert "canary-worker-log" not in p.read_text() and "worker-start" in p.read_text()
++
++
++def test_revalidation_history_redacts_at_write(tmp_path):
++    info = RevalidationHistoryEntry(
++        entry_id="e",
++        vulnerability_id="v",
++        run_id="r",
++        intent_id="i",
++        original_worker_run_id="w",
++        revalidation_worker_run_id="w2",
++        check="fixture",
++        target="https://site.test/info",
++        initial_verdict=Verdict.REVIEW,
++        initial_status=VulnerabilityStatus.OPEN,
++        previous_revalidation_status=RevalidationStatus.NOT_RUN,
++        status=RevalidationStatus.INCONCLUSIVE,
++        reason_code="fixture",
++        detail="note token=canary-history",
++        result=RevalidationResult(
++            "v", RevalidationStatus.INCONCLUSIVE, "see /home/fixture/private"
++        ),
++    )
++    SafeHttpVulnerabilityRevalidator(None)._record_entry(info, tmp_path)
++    blob = (tmp_path / "revalidation.history.json").read_text()
++    assert "canary-history" not in blob and "/home/fixture" not in blob
++    assert json.loads(blob)["entries"][0]["reason_code"] == "fixture"
++
++
++def test_library_binding_omits_rejected_quote(tmp_path):
++    source = _sample_engine_result(out_dir=tmp_path)
++    revision = TrafficReporter(None).verify_and_bind(
++        source,
++        out_dir=tmp_path,
++        bindings_by_vulnerability={"vuln-1": [{"transaction_id": "missing", "quote": "reject-me"}]},
++    )
++    assert len(revision.binding_outcomes) == 1
++    item = revision.binding_outcomes[0]
++    assert not item.accepted and item.quote == ""
++    history = json.loads((tmp_path / "revisions/report.history.json").read_bytes())
++    item = history["revisions"][-1]["binding_outcomes"][0]
++    assert item["quote"] == "" and item["quote_omitted"] is True
++    assert {key for key in item if key.startswith("quote_")} == {"quote_omitted"}
++
++
++@pytest.mark.parametrize(
++    "bad", ["initial_symlink", "corrupt_json", "non_object", "history_symlink", "dir_symlink"]
++)
++def test_rejected_initial_inputs_never_publish_a_revision(tmp_path, bad):
++    out = tmp_path / "run"
++    out.mkdir()
++    external = tmp_path / "outside"
++    external.mkdir()
++    clean = external / "fixture"
++    clean.write_text('{"note":"old"}')
++    if bad == "initial_symlink":
++        (out / "run-report.json").symlink_to(clean)
++    elif bad == "corrupt_json":
++        (out / "run-report.json").write_text("{broken")
++    elif bad == "non_object":
++        (out / "run-report.json").write_text("[]")
++    elif bad == "history_symlink":
++        (out / "revisions").mkdir()
++        (out / "revisions/report.history.json").symlink_to(clean)
++    else:
++        (out / "revisions").symlink_to(external, target_is_directory=True)
++    with pytest.raises(EvidenceBindingError):
++        TrafficReporter(None)(_sample_engine_result(out_dir=out), out_dir=out)
++    assert not list(out.rglob("run-report-rev-*"))
++    assert not list(external.glob("run-report-rev-*"))
++    assert not (out / "run-report.md").exists()
++    assert clean.read_text() == '{"note":"old"}'
++
++
++def test_revalidation_history_refuses_symlink(tmp_path):
++    path = tmp_path / "raw"
++    path.write_text('{"run_id":"r","entries":[]}')
++    link = tmp_path / "revalidation.history.json"
++    link.symlink_to(path)
++    with pytest.raises(RevalidationError):
++        load_revalidation_history(link)
++    assert path.read_text() == '{"run_id":"r","entries":[]}'
++
++
++def test_baseline_archive_has_clean_copies(tmp_path):
++    doc = {"run_id": "run-1", "note": "baseline token=canary-baseline-json"}
++    (tmp_path / "run-report.json").write_text(json.dumps(doc))
++    (tmp_path / "run-report.md").write_text("review Bearer canary-baseline-md")
++    TrafficReporter(None)(_sample_engine_result(out_dir=tmp_path), out_dir=tmp_path)
++    stem = tmp_path / "revisions/run-report-rev-0000"
++    assert json.loads(stem.with_suffix(".json").read_text())["note"] == "baseline token=[masked]"
++    assert stem.with_suffix(".md").read_text() == "review Bearer [masked]"

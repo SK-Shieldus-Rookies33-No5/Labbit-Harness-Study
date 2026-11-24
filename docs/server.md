@@ -1,6 +1,12 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
+수정 일시: 2026-11-23 15:32 KST (UTC+09:00)
+
 `base_harness.server` provides a bounded, loopback-only stdlib HTTP control plane and Server-Sent Events (SSE) stream over `RunManager`, paired with `base_harness.report.exporter.DefaultRunExporter` for formula-safe CSV and deterministic Evidence ZIP exports.
+
+The download boundary also applies to custom exporters. CSV requires the built-in columns and matching run IDs. JSON and ZIP require supported schemas, and Markdown must be the run’s registered report with the matching report header and run ID. Unrecognized formats return a generic `500 invalid_export`; the response omits the artifact bytes. Path and symlink violations retain the separate `403 unsafe_export_path` response.
+
+Public structured output preserves nonnegative integer `token_budget` values. For `auth_context_id`, the public audit spelling is `ctx-` followed by a positive decimal index of up to six digits (no leading zero). Other values are masked. A private scan JSON report retains its local `run.log_path` for offline navigation. The public projection removes this field.
 
 ## Architecture & Module Boundaries
 
@@ -121,18 +127,62 @@ Server-Sent Events (`text/event-stream`) endpoint:
 
 ### `GET /runs/{run_id}/traffic`
 Searches masked durable traffic strictly scoped to `run_id` via `RunManager.search_traffic(run_id, **filters)`.
-- Allowlisted query params: `intent_id`, `worker_run_id`, `transaction_id`, `target`, `status_code` (`100..599`), `text_query`, `limit` (`1..max_events_limit`), `offset` (`>= 0`), `vulnerability_id`. Unknown query params (including `run_id` or `path`) return `400 Bad Request`.
+- Allowlisted query params: `intent_id`, `worker_run_id`, `transaction_id`, `target`, `status_code` (`100..599`), `text_query`, `limit` (`1..max_events_limit`), `offset` (`>= 0`), `as_of_seq` (`>= 0`), `vulnerability_id`. Unknown query params (including `run_id` or `path`) return `400 Bad Request`.
 - `vulnerability_id` derives the intent/worker/target scope from that vulnerability record; it cannot be combined with `intent_id`, `worker_run_id` or `target` (`400 invalid_query_param`), and an unknown id returns `404 vulnerability_not_found`.
 - `text_query` is applied before `limit`/`offset` pagination.
-- Returns `200 OK` with `{"run_id": "...", "entries": [...], "total": N}` (`404` if unknown `run_id`, `501` if traffic search is not configured, `500` on cross-run entry leak).
+- The built-in reader returns `entries`, `total` and `returned_count` (both page length), `matched_total`, `has_more`, and `search`. Reuse `search.as_of_seq` on subsequent pages to exclude later inserts. SQL filters share the count query's scope. Text matching inspects up to 5,000 scoped records before pagination. In a partial search, `matched_total` is null and `has_more` is null unless a later match was observed.
+- `search` reports `storage`, `coverage`, `scanned`, `scan_limit` and the pinned sequence. For direct SQL pages, `scanned` counts records materialized in the page. Missing DB returns `not_configured` with unknown total and no next page. A valid empty DB returns `available` and an exact count of zero. An existing zero-byte file has no valid schema. A `503 traffic_store_busy` response includes `error.reason` and `error.next_action`. A nonempty rollback journal yields `rollback_journal_present` and `consult_store_owner`. The reader cannot determine whether recovery is needed and leaves the journal untouched. An unstable snapshot or elapsed copy budget yields `snapshot_unavailable` and `retry_after_writes_settle`. An unreadable DB returns `500 traffic_store_unreadable`. Unknown run, unconfigured search and cross-run rows retain their 404, 501 and 500 responses. Legacy custom search callbacks keep their earlier response shape.
 
 ### `POST /runs/{run_id}/report`
 Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
-- Accepts an empty body or JSON object with allowlisted options: `auto_discover` (`bool`), `note` (`str <= 1000`), `strict` (`bool`), `include_persisted_revalidation` (`bool`), `vulnerability_ids` (list of 1..200 unique non-blank strings; unknown ids are a `400`), `max_auto_candidates` (`int` 1..50, not bool), and `bindings` (`{vulnerability_id: [{"transaction_id": "...", "field"?: "/pointer", "quote"?: "...", "note"?: "..."}]}`; at most 50 vulnerabilities and 20 items each, strings `<= 2000` chars, `transaction_id` required and non-blank, `field` empty or starting with `/`, unknown item keys rejected with `400`). The server passes `bindings` to the reporter as `bindings_by_vulnerability`; sending that key directly is rejected with `400`. Rejected bindings (cross-run transaction, quote mismatch, `REFERENCE_PROVENANCE_INVALID`, ...) appear in `binding_outcomes` with reason codes and add no snapshot.
+- Accepts an empty body or JSON object with allowlisted options: `auto_discover` (`bool`), `note` (`str <= 1000`), `strict` (`bool`), `include_persisted_revalidation` (`bool`), `vulnerability_ids` (list of 1..200 unique non-blank strings; unknown ids are a `400`), `max_auto_candidates` (`int` 1..50, not bool), and `bindings` (`{vulnerability_id: [{"transaction_id": "...", "field"?: "/pointer", "quote"?: "...", "quote_start"?: 4, "note"?: "..."}]}`; at most 50 vulnerabilities and 20 items each, strings `<= 2000` chars, `transaction_id` required and non-blank, `field` empty or starting with `/`, unknown item keys rejected with `400`). The server passes `bindings` to the reporter as `bindings_by_vulnerability`; sending that key directly is rejected with `400`. Rejected bindings (cross-run transaction, quote mismatch, `REFERENCE_PROVENANCE_INVALID`, ...) appear in `binding_outcomes` with reason codes and add no snapshot.
 - Returns `200 OK` with sanitized `EngineRunResult` plus `"report_revision_available"`. `"report_revision"` (`{revision, created_at, added_snapshot_ids, vulnerability_outcomes, binding_outcomes, issues}`, no filesystem paths) also carries `note` and is the exact revision produced by this call (taken from `RunManager.update_report_operation` / `revalidate_run_operation`, which return the result and revision atomically), so concurrent calls never receive each other's revision; `report_revision_available` is `false` only when the manager offers no operation methods or the operation produced no revision. (`409` if run has not settled, `404` if unknown, `501` if not configured.) Per-vulnerability outcome statuses are `bound`, `already_bound`, `no_evidence`, `rejected`, `skipped` (see [reporter.md](reporter.md)).
+
+#### Original evidence receipts
+
+A report POST accepts `original_evidence_ids`, up to 64 distinct opaque IDs. The service verifies each Ed25519 receipt against the request run ID and its pinned public key. Invalid, cross-run and unconfigured references return 400 without publishing a revision. With no IDs, `original_unavailable_reason` can be `already_masked`, `not_collected`, `stored_copy`, `empty_submission`, `storage_failed` or `submission_too_large`.
+
+The new JSON revision's `original_evidence` contains `status` and `ids`. `receipt_verified` identifies a verified preservation receipt. `not_submitted` means this revision received no receipt. A declared absence uses `unavailable` with a `reason`. Historical reads present missing metadata as `legacy_unknown`. Reading a stored revision with a receipt requires the trusted public key after restart. An unverifiable reference returns 422 before serving the revision or trace. Original submission and recovery use a separate local reviewer CLI. The report API accepts no original bytes, vault path or reviewer secret. [Usage and verification](evidence-management/verification/original-preservation-results.md) · [Use cases](diagrams/original-preservation-usecases.svg)
 
 ### `GET /runs/{run_id}/report/revisions`
 Returns `200 OK` with `{"run_id": "...", "revisions": [...]}`: sanitized persisted revision metadata (including baseline revision `0` when pre-existing reports were archived) (revision, note, counts, added snapshot ids, binding and vulnerability outcomes, revalidation statuses) without filesystem paths. `404` if unknown run, `501` if report history is not configured.
+
+The list reads the registration manifest and returns registrations in numeric revision order.
+Each row has `registered: true`, `readable: null`, and `unreadable_reason: null`. The two nullable
+fields denote an unchecked archive. Clients can use the revision GET to check a registered
+archive. A missing, replaced or damaged archive remains listed until its registration changes.
+The built-in manager also returns `run_loaded`. After restart a stored report can be available
+while its execution-status endpoint returns 404.
+
+### Stored revision and item GETs
+
+- `GET /runs/{run_id}/report/revisions/{revision}` returns the sanitized archived report, its recorded conclusion, and per-item evidence states.
+- `GET /runs/{run_id}/report/revisions/{revision}/items/{vulnerability_id}` returns the recorded finding and search scope, linked citation spans, excerpts and rejection reasons. Each excerpt includes up to 120 Unicode codepoints on either side of the recorded quote.
+- Both resources accept decimal revisions from 0 to 9999 and an empty query parameter set. The manager reads the run’s manifest and registered JSON through directory file descriptors. DB removal and process restart leave these resources readable if the archive is intact.
+- A missing registration or item returns 404. A missing registered file returns 410, an unsafe path returns 403, an identity mismatch returns 409, and invalid content or unsupported schema returns 422. Embedded evidence from another run returns 500. Error bodies contain public codes. Missing historical data is reported as `legacy_unknown`.
+
+A binding can specify `quote_start`, a nonnegative Unicode codepoint offset in the stored,
+masked string. A mismatched offset yields a rejected binding with `QUOTE_POSITION_MISMATCH`.
+Without an offset, a unique literal match can carry a span. A repeated match with no proven
+selection yields `quote_check: "ambiguous"`, `quote_span: null`, and an empty excerpt. This
+also applies to historical spans that picked the first occurrence without recording an explicit
+selection. Older bindings with no span field retain `legacy_unknown`. An excerpt can contain
+HTTP evidence paths present in the sanitized response body. [Follow-up verification](evidence-management/verification/evidence-stage2b-followup-results.md)
+
+The acceptance record includes the error matrix and citation rules. [Revision read results](evidence-stage2b-revision-read-results.md)
+
+### `GET /runs/{run_id}/report/revisions/{revision}/exports/{format}`
+
+Select `json` or `evidence_zip` with no query parameters. The built-in manager reads the registered revision once and atomically publishes `exports/rev-NNNN/<run_id>.rev-NNNN.{json,evidence.zip}`. The response carries the published bytes and the same attachment filename. An archived run remains exportable after restart and removal of its traffic DB.
+
+The JSON schema is `base-harness-revision-trace-1`. Each item includes its stored finding, search scope, accepted citations and rejection reasons. The runtime-only field `run_loaded` is null in durable exports, so a restart preserves attachment bytes. The ZIP adds `evidence_member` to each citation in `trace.json`. Its `base-harness-revision-export-1` manifest records member names, uncompressed sizes and SHA-256 hashes. To check a verified citation offline, open its named evidence member, resolve the JSON pointer into the masked transaction and compare the indicated Unicode codepoint slice with the quote.
+
+Trace `items[]` entries contain `vulnerability_id`, `verdict`, `snapshot_ids`, `evidence_state`, `finding`, `search`, `snapshots` and `rejected`. An item carries `unverified_reason` when recorded by the read model. `verdict` and `snapshot_ids` come from the revision summary. The per-item GET also returns the envelope fields `run_id`, `revision` and `run_loaded`. In the export these appear only at the top level.
+
+Unsupported formats return 400, a loaded nonterminal run returns 409 and an unconfigured manager returns 501. For this endpoint, `max_export_bytes` applies separately to each opened input file (registration history and revision), the attachment, and the sum of all uncompressed ZIP entries including the manifest. Oversized inputs return 413 before parsing. A bounded read detects growth beyond the limit and returns 413, or 422 when a change in size is observed within the limit. Checking the history can precede revision lookup errors. Input and output budgets are independent comparisons against the same setting. Allowed files can require substantially more Python heap than their byte size and processing has no hard deadline or RSS ceiling.
+
+On a local POSIX filesystem, publishers take an exclusive lock on the opened revision export directory. A later publisher can reclaim the reserved staging file left by a terminated process after acquiring that lock. Legacy UUID temporary files are left for maintenance after writers are stopped. The server synchronizes newly linked directories, staging file contents and the directory after the atomic replacement. A publication I/O error returns a generic 500. A failure synchronizing the directory after replacement can leave the new complete file visible with uncertain durability. Unsafe output paths return 403. [Follow-up verification](evidence-management/verification/evidence-stage3-export-limits-results.md)
+
 
 ### `POST /runs/{run_id}/revalidate`
 Triggers post-run independent safe HTTP revalidation via `RunManager.revalidate_run(run_id, **options)`.
@@ -162,7 +212,7 @@ with LocalRunServer(manager, ServerConfig(host="127.0.0.1", port=0), exporter=ex
 
 Key guarantees:
 - **Structured dataclasses:** Returns `ExportArtifact` from `export()` and `ExportOperationResult` (with SHA-256, byte size, counts, and ZIP members) from `export_detailed()`.
-- **Objective outcome in exports:** JSON and Markdown exports include `objective_outcome`, `exit_code`, `synthesis_status`, `final_synthesis` (masked) and `incomplete_work`; each CSV row carries an `objective_outcome` column. Lifecycle `completed` alone does not mean the objective was achieved.
+- **Objective outcome in exports:** JSON and Markdown exports include `objective_outcome`, `exit_code`, `synthesis_status`, `final_synthesis` (masked) and `incomplete_work`. The default CSV does not include an `objective_outcome` column. Lifecycle `completed` alone does not mean the objective was achieved.
 - **Formula-safe CSV:** `sanitize_csv_cell` neutralizes leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, and leading whitespace followed by `=`, `+`, `-`, `@` with a leading `'`.
 - **Deterministic safe Evidence ZIP:** Fixed `ZipInfo` timestamps (`2026-01-01 00:00:00`), POSIX `0o644` mode, sanitized member filenames (`vulnerabilities.csv`, `vulnerabilities.json`, `vulnerabilities/<idx>_<safe_id>.json`, `evidence/<idx>_<safe_id>.json`, `manifest.json` with per-member SHA-256 digests).
 - **Masked immutable evidence only:** Reads exclusively from `EngineRunResult`, `VulnerabilityRecord`, and `EvidenceSnapshot` (validating `run_id` isolation across every record), never touching raw event or transaction `.jsonl` files.

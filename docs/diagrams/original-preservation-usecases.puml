@@ -1,0 +1,27 @@
+@startuml
+!pragma layout smetana
+left to right direction
+actor "Local reviewer\n(private key FD)" as Reviewer
+actor "Report author" as Author
+actor "Public auditor" as Auditor
+rectangle "Reviewer OS account / private mount" {
+  usecase "Submit explicit original bytes" as Capture
+  usecase "Encrypt and commit immutable object" as Store
+  usecase "Issue run-bound signed opaque ID" as Sign
+  usecase "Retrieve authenticated bytes\nin a private file" as Retrieve
+}
+rectangle "Public reporting service / verification key only" {
+  usecase "Attach verified IDs to\na new masked revision" as Attach
+  usecase "Record absence or storage failure" as Absent
+  usecase "Read masked report / trace ZIP" as Read
+}
+Reviewer --> Capture
+Capture ..> Store : <<include>>
+Capture ..> Sign : <<include>>
+Reviewer --> Retrieve
+Author --> Attach
+Author --> Absent
+Auditor --> Read
+note bottom of Sign : Issued after durable publication
+note bottom of Retrieve : Requires run, receipt and reviewer key
+@enduml

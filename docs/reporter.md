@@ -1,5 +1,7 @@
 # Callable Reporter & Independent Safe Vulnerability Revalidation
 
+수정 일시: 2026-11-23 13:42 KST (UTC+09:00)
+
 This document describes the concrete `TrafficReporter` and `SafeHttpVulnerabilityRevalidator`
 implementations in `src/base_harness/report/reporter.py` and
 `src/base_harness/report/revalidation.py`, and how they are integrated into `RunManager`,
@@ -48,7 +50,7 @@ flowchart TD
     - Requires non-empty `run_id`, enforces `entry.run_id == run_id`, and returns immutable masked `TrafficEntryView` items even after `TransactionStore.discard()`.
   - `verify_and_bind(result, *, bindings_by_vulnerability=None, auto_discover=True, revalidation=None, out_dir=None, note="", strict=False, include_persisted_revalidation=True, vulnerability_ids=None, max_auto_candidates=5) -> ReportRevisionResult`
     - `vulnerability_ids`: `None` selects all; unknown ids raise `ValueError` before any write. Unselected vulnerabilities are copied unchanged (`skipped`, no search, no binding).
-    - `max_auto_candidates` (1..50, default 5): auto-discovery requests at most `max_auto_candidates + 1` usable hits (within the bounded scan), binds at most `max_auto_candidates`, and sets `search_truncated` when more existed.
+    - `max_auto_candidates` (1..50, default 5): auto-discovery requests at most `max_auto_candidates + 1` usable hits (within the bounded scan), binds at most `max_auto_candidates`, and sets `search_truncated` for omitted candidates or incomplete coverage of the scoped input.
     - `bindings_by_vulnerability` items may be `EvidenceBindingSpec`, `EvidenceRef`, or plain mappings with keys from `{transaction_id, worker_run_id, intent_id, field, quote, note}` (all `str`); other keys/types raise `ValueError`.
   - `__call__(...)` delegates directly to `verify_and_bind(...)`.
 - **Scoped Binding Rules (`EvidenceBindingOutcome`):**
@@ -100,6 +102,8 @@ Every vulnerability in a `ReportRevisionResult` has exactly one `VulnerabilityEv
 | `no_evidence` | search ran with zero usable hits, or search is disabled and there were no candidates |
 | `rejected` | candidates existed, all were rejected, and nothing was previously bound |
 | `skipped` | not selected via `vulnerability_ids`; record copied unchanged |
+
+Each new item also records `search.storage` (available, not_configured, busy, unreadable), `coverage` (complete, scan_limited, not_searched), `scanned`, `scan_limit` (2,000), `candidate_limited`, `no_response_count` and `as_of_seq`. Counts describe examined records. The returned candidate cap and scanned input coverage are independent. A matched request lacking a response contributes to `no_response_count`. An explicit binding to a missing store is rejected with `TRAFFIC_STORE_MISSING`. Contention rejects explicit bindings with `TRAFFIC_STORE_BUSY`; a zero-byte, corrupt or incompatible store uses `TRAFFIC_STORE_UNREADABLE`. Both report `coverage=not_searched`. Busy outcomes additionally retain `search.reason` and `search.next_action`. A nonempty rollback journal yields `rollback_journal_present` and `consult_store_owner`. Other snapshot contention or timeout yields `snapshot_unavailable` and `retry_after_writes_settle`. The report Markdown shows the same reason and action. The built-in explicit lookup shares the automatic search read transaction and its committed view. Older outcomes have no recorded search metadata.
 
 Outcome fields: `vulnerability_id`, `status`, `searched`, `search_filters` (run/intent/worker/target masked/limit), `discovered_count`, `search_truncated`, `accepted_count`, `rejected_count`, `added_snapshot_ids`, `bound_snapshot_ids`, `reason_codes` (sorted distinct binding reason codes), `detail` (masked). New snapshot ids never collide with existing ones (`snap-{worker[:8]}-{seq}` increments until unique). Old `report.history.json` files without `vulnerability_outcomes` still load; unknown status values are rejected fail-closed. The reporter never changes `finding.verdict` or `status`.
 
