@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 
 class HarnessError(Exception):
     """모든 하네스 예외의 기반."""
@@ -33,3 +35,37 @@ class PlanningError(ValueError):
 
 class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
+
+
+class TrafficStoreUnreadable(HarnessError):
+    """Stored traffic could not be opened or decoded for audit."""
+
+
+class TrafficReadWait(StrEnum):
+    SNAPSHOT_UNAVAILABLE = "snapshot_unavailable"
+    ROLLBACK_JOURNAL_PRESENT = "rollback_journal_present"
+
+    @property
+    def next_action(self) -> str:
+        if self is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT:
+            return "consult_store_owner"
+        return "retry_after_writes_settle"
+
+
+class TrafficStoreBusy(HarnessError):
+    """A stable read-only traffic snapshot is temporarily unavailable."""
+
+    def __init__(
+        self, *args: object, reason: TrafficReadWait = TrafficReadWait.SNAPSHOT_UNAVAILABLE
+    ) -> None:
+        super().__init__(*args)
+        self.reason = reason
+
+
+class RevisionReadError(HarnessError):
+    """A public, path-free error encountered while reading an archived report."""
+
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(code.replace("_", " "))
+        self.status = status
+        self.code = code

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
+import tempfile
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -12,7 +16,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from base_harness.errors import HarnessError
+from base_harness.errors import HarnessError, TrafficReadWait, TrafficStoreBusy
 from base_harness.redaction import DEFAULT_MAX_BODY_BYTES, MASK, redact_traffic_record
 from base_harness.types import freeze_mapping
 
@@ -24,6 +28,8 @@ TIMING_DEFINITION = (
     "서버 처리 시간이나 네트워크 RTT가 아니다."
 )
 
+_SNAPSHOT_SECONDS = 1.0
+_SNAPSHOT_ATTEMPTS = 5
 _DEFAULT_MAX_SEARCH_LIMIT = 500
 _EXPECTED_COLUMNS = frozenset(
     {
@@ -99,12 +105,16 @@ class TrafficStore:
         *,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         max_search_limit: int = _DEFAULT_MAX_SEARCH_LIMIT,
+        read_only: bool = False,
+        open_on_append: bool = False,
     ) -> None:
         if type(max_body_bytes) is not int or max_body_bytes < 1:
             raise ValueError("max_body_bytes must be a positive integer")
         if type(max_search_limit) is not int or max_search_limit < 1:
             raise ValueError("max_search_limit must be a positive integer")
 
+        if read_only and str(path) == ":memory:":
+            raise ValueError("read_only requires an existing disk database")
         raw_path = str(path)
         if not raw_path.strip():
             raise ValueError("path must not be blank")
@@ -115,22 +125,172 @@ class TrafficStore:
         self._lock = RLock()
         self._closed = False
 
-        if not self._is_memory:
-            assert isinstance(self._path, Path)
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._audit_dir: tempfile.TemporaryDirectory | None = None
+        self._snapshot_stat = None
+        self._pending_write = open_on_append
+        self._read_only = read_only
+        if open_on_append and (read_only or self._is_memory):
+            raise ValueError("open_on_append requires a writable disk destination")
+        try:
+            self._open_connection(read_only=read_only or open_on_append)
+        except BaseException:
+            self._discard_private_snapshot()
+            raise
 
+    def _open_connection(self, *, read_only: bool) -> None:
+        memory = self._is_memory
+        destination = str(self._path)
+        if not memory:
+            path = Path(self._path)
+            if read_only:
+                if path.is_symlink() or path.parent.is_symlink():
+                    raise TrafficSchemaError("unsafe traffic store path")
+                if not path.exists():
+                    if not self._pending_write:
+                        raise FileNotFoundError(path)
+                    # An empty transient view supports duplicate lookups before the first write.
+                    memory, destination = True, ":memory:"
+                else:
+                    wal = Path(f"{path}-wal")
+                    shm = Path(f"{path}-shm")
+                    if wal.is_symlink() or shm.is_symlink():
+                        raise TrafficSchemaError("unsafe traffic journal path")
+                    destination = path.resolve().as_uri() + "?mode=ro"
+                    initial_stat = path.stat()
+                    if not stat.S_ISREG(initial_stat.st_mode):
+                        raise TrafficSchemaError("invalid traffic store file")
+                    self._check_rollback_journal(path)
+                    if initial_stat.st_size == 0:
+                        raise TrafficSchemaError("empty traffic store file")
+                    try:
+                        wal_stat = wal.stat()
+                    except FileNotFoundError:
+                        wal_stat = None
+                    if wal_stat and not stat.S_ISREG(wal_stat.st_mode):
+                        raise TrafficSchemaError("invalid traffic journal file")
+                    if wal_stat is None or wal_stat.st_size == 0:
+                        # Opening a checkpointed WAL database normally creates empty sidecars.
+                        destination += "&immutable=1"
+                        self._snapshot_stat = initial_stat
+                    else:
+                        destination = self._private_wal_snapshot(path, wal)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+        self._connect(destination, read_only=read_only, memory=memory)
+
+    def _connect(self, destination: str, *, read_only: bool, memory: bool) -> None:
         self._conn = sqlite3.connect(
-            ":memory:" if self._is_memory else str(self._path),
-            timeout=30.0,
+            destination,
+            uri=read_only and not memory,
+            timeout=0 if read_only and not memory else 30.0,
             check_same_thread=False,
             isolation_level=None,
         )
         try:
-            self._init_and_verify_schema()
-        except Exception:
+            if read_only and not memory:
+                self._conn.execute("BEGIN")
+                version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                meta = self._conn.execute(
+                    "SELECT value FROM traffic_meta WHERE key='schema_version'"
+                ).fetchone()
+                columns = {
+                    row[1] for row in self._conn.execute("PRAGMA table_info(traffic_entries)")
+                }
+                if (
+                    version != TRAFFIC_DB_USER_VERSION
+                    or meta != (TRAFFIC_DB_SCHEMA_VERSION,)
+                    or not _EXPECTED_COLUMNS.issubset(columns)
+                ):
+                    raise TrafficSchemaError("incompatible traffic store schema")
+            else:
+                self._init_and_verify_schema()
+        except Exception as exc:
             self._conn.close()
-            self._closed = True
+            if read_only and not memory:
+                self._check_snapshot_error(exc)
             raise
+
+    @staticmethod
+    def _check_rollback_journal(path: Path) -> None:
+        # The immutable SQLite reader would skip recovery. Leave it to the writer.
+        journal = Path(f"{path}-journal")
+        try:
+            info = journal.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            raise TrafficSchemaError("unsafe rollback journal")
+        if info.st_size:
+            raise TrafficStoreBusy(
+                "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+            )
+
+    @staticmethod
+    def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
+        # Copy only the original extent even when another process appends continuously.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
+            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                raise TrafficSchemaError("invalid snapshot source")
+            while size:
+                if time.monotonic() >= deadline:
+                    raise TrafficStoreBusy("snapshot copy deadline exceeded")
+                chunk = src.read(min(size, 1024 * 1024))
+                if not chunk:
+                    raise TrafficStoreBusy("snapshot source truncated")
+                dst.write(chunk)
+                size -= len(chunk)
+
+    def _private_wal_snapshot(self, path: Path, wal: Path) -> str:
+        """Read pending committed WAL frames without writing SQLite read marks to the source."""
+
+        def version(file: Path) -> tuple[int, int, int]:
+            stat = file.stat()
+            return stat.st_ino, stat.st_size, stat.st_ctime_ns
+
+        self._audit_dir = tempfile.TemporaryDirectory(prefix="traffic-audit-")
+        copy = Path(self._audit_dir.name) / "traffic.sqlite3"
+        deadline = time.monotonic() + _SNAPSHOT_SECONDS
+        for attempt in range(_SNAPSHOT_ATTEMPTS):
+            stable = False
+            try:
+                before = version(path), version(wal)
+                self._copy_snapshot_file(path, copy, before[0][1], deadline)
+                # A changed pair already disqualifies this attempt. Skip the costly WAL copy.
+                if before == (version(path), version(wal)):
+                    self._copy_snapshot_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
+                    stable = before == (version(path), version(wal))
+            except (FileNotFoundError, TrafficStoreBusy):
+                pass
+            self._check_rollback_journal(path)
+            if stable and time.monotonic() < deadline:
+                return copy.as_uri() + "?mode=ro"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
+                break
+            time.sleep(min(0.01 * (2**attempt), remaining))
+        raise TrafficStoreBusy("stable traffic snapshot unavailable")
+
+    def private_snapshot_info(self) -> tuple[Path, int] | None:
+        """Bound the private DB, WAL and SQLite-created index retained between pages."""
+        if self._audit_dir is None:
+            return None
+        try:
+            directory = Path(self._audit_dir.name)
+            return directory / "traffic.sqlite3", sum(p.stat().st_size for p in directory.iterdir())
+        except OSError:
+            return None
+
+    def private_reader(self) -> TrafficStore:
+        """Open an independent read transaction on this store's verified private WAL pair."""
+        if self._audit_dir is None:
+            raise TrafficError("no private snapshot")
+        return _PrivateTrafficReader(Path(self._audit_dir.name) / "traffic.sqlite3", read_only=True)
+
+    def _discard_private_snapshot(self) -> None:
+        if self._audit_dir is not None:
+            self._audit_dir.cleanup()
+            self._audit_dir = None
 
     @property
     def path(self) -> Path | str:
@@ -144,15 +304,42 @@ class TrafficStore:
     def __enter__(self) -> TrafficStore:
         return self
 
-    def __exit__(self, *_: object) -> None:
-        self.close()
+    def __exit__(self, _type: object, error: object, _traceback: object) -> None:
+        try:
+            if isinstance(error, (sqlite3.Error, TrafficSchemaError)):
+                self._check_snapshot_error(error)
+        finally:
+            self.close()
 
     def close(self) -> None:
         """Close the SQLite connection cleanly (idempotent)."""
         with self._lock:
             if not self._closed:
                 self._conn.close()
+                self._discard_private_snapshot()
                 self._closed = True
+
+    def _check_snapshot_error(self, error: BaseException) -> None:
+        self.verify_snapshot()
+        code = getattr(error, "sqlite_errorcode", 0)
+        if self._read_only and code and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise TrafficStoreBusy("traffic store is busy") from error
+
+    def verify_snapshot(self) -> None:
+        """Detect a concurrent checkpoint/replacement during a sidecar-free audit read."""
+        initial = self._snapshot_stat
+        if initial is not None:
+            self._check_rollback_journal(Path(self._path))
+            try:
+                current = Path(self._path).stat()
+            except FileNotFoundError as exc:
+                raise TrafficStoreBusy("traffic snapshot is no longer available") from exc
+            if (current.st_ino, current.st_size, current.st_ctime_ns) != (
+                initial.st_ino,
+                initial.st_size,
+                initial.st_ctime_ns,
+            ):
+                raise TrafficStoreBusy("traffic snapshot changed during audit")
 
     def _require_open(self) -> None:
         if self._closed:
@@ -322,6 +509,14 @@ class TrafficStore:
 
         with self._lock:
             self._require_open()
+            if self._read_only:
+                raise TrafficError("traffic store is read-only")
+            if self._pending_write:
+                self._conn.close()
+                self._discard_private_snapshot()
+                self._snapshot_stat = None
+                self._open_connection(read_only=False)
+                self._pending_write = False
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 cursor = self._conn.execute(
@@ -380,8 +575,8 @@ class TrafficStore:
             record=masked,
         )
 
-    def search(
-        self,
+    @staticmethod
+    def _where(
         *,
         run_id: str,
         intent_id: str | None = None,
@@ -393,21 +588,10 @@ class TrafficStore:
         url_prefix: str | None = None,
         target: str | None = None,
         status_code: int | None = None,
-        limit: int | None = None,
-        offset: int = 0,
-    ) -> tuple[TrafficEntry, ...]:
-        """Run an indexed, run-scoped, bounded query returning immutable TrafficEntry items."""
+        as_of_seq: int | None = None,
+    ) -> tuple[str, list[Any]]:
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("run_id must be a nonempty string")
-        effective_limit = min(100, self._max_search_limit) if limit is None else limit
-        if (
-            type(effective_limit) is not int
-            or effective_limit < 1
-            or effective_limit > self._max_search_limit
-        ):
-            raise ValueError(f"limit must be an integer between 1 and {self._max_search_limit}")
-        if type(offset) is not int or offset < 0:
-            raise ValueError("offset must be a non-negative integer")
         if transaction_id is not None and call_id is not None and transaction_id != call_id:
             raise ValueError("transaction_id and call_id conflict")
         tx_filter = transaction_id if transaction_id is not None else call_id
@@ -435,9 +619,7 @@ class TrafficStore:
             clauses.append("status_code = ?")
             params.append(status_code)
         if url_prefix is not None:
-            escaped = (
-                url_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            )
+            escaped = url_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             clauses.append("url LIKE ? ESCAPE '\\'")
             params.append(f"{escaped}%")
         if target is not None and target.strip():
@@ -447,10 +629,59 @@ class TrafficStore:
             clauses.append("url LIKE ? ESCAPE '\\'")
             params.append(f"%{escaped_target}%")
 
+        if as_of_seq is not None:
+            if type(as_of_seq) is not int or not 0 <= as_of_seq <= 2**63 - 1:
+                raise ValueError("invalid as_of_seq")
+            clauses.append("seq <= ?")
+            params.append(as_of_seq)
+        return " AND ".join(clauses), params
+
+    def search(
+        self,
+        *,
+        run_id: str,
+        intent_id: str | None = None,
+        worker_run_id: str | None = None,
+        transaction_id: str | None = None,
+        call_id: str | None = None,
+        source: str | None = None,
+        method: str | None = None,
+        url_prefix: str | None = None,
+        target: str | None = None,
+        status_code: int | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+        as_of_seq: int | None = None,
+    ) -> tuple[TrafficEntry, ...]:
+        """Run an indexed, run-scoped, bounded query returning immutable TrafficEntry items."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be a nonempty string")
+        effective_limit = min(100, self._max_search_limit) if limit is None else limit
+        if (
+            type(effective_limit) is not int
+            or effective_limit < 1
+            or effective_limit > self._max_search_limit
+        ):
+            raise ValueError(f"limit must be an integer between 1 and {self._max_search_limit}")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        where, params = self._where(
+            run_id=run_id,
+            intent_id=intent_id,
+            worker_run_id=worker_run_id,
+            transaction_id=transaction_id,
+            call_id=call_id,
+            source=source,
+            method=method,
+            url_prefix=url_prefix,
+            target=target,
+            status_code=status_code,
+            as_of_seq=as_of_seq,
+        )
         sql = (
             "SELECT seq, run_id, intent_id, worker_run_id, transaction_id, "
             "source, created_at, method, url, status_code, record_json "
-            f"FROM traffic_entries WHERE {' AND '.join(clauses)} "
+            f"FROM traffic_entries WHERE {where} "
             "ORDER BY seq ASC LIMIT ? OFFSET ?"
         )
         params.extend([effective_limit, offset])
@@ -514,34 +745,34 @@ class TrafficStore:
             )
         return self._row_to_entry(rows[0])
 
-    def count(
-        self,
-        *,
-        run_id: str,
-        intent_id: str | None = None,
-        worker_run_id: str | None = None,
-        source: str | None = None,
-    ) -> int:
-        """Count stored traffic entries within a required `run_id` scope."""
-        if not isinstance(run_id, str) or not run_id.strip():
-            raise ValueError("run_id must be a nonempty string")
-        clauses = ["run_id = ?"]
-        params: list[Any] = [run_id]
-        if intent_id is not None:
-            clauses.append("intent_id = ?")
-            params.append(intent_id)
-        if worker_run_id is not None:
-            clauses.append("worker_run_id = ?")
-            params.append(worker_run_id)
-        if source is not None:
-            clauses.append("source = ?")
-            params.append(source)
-
-        sql = f"SELECT COUNT(*) FROM traffic_entries WHERE {' AND '.join(clauses)}"
+    def last_seq(self, run_id: str) -> int:
         with self._lock:
             self._require_open()
-            row = self._conn.execute(sql, params).fetchone()
-        return int(row[0]) if row is not None else 0
+            return self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM traffic_entries WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+
+    def has_after(self, *, after_seq: int, **scope: Any) -> bool:
+        """Probe the index without loading or decoding the next record."""
+        where, params = self._where(**scope)
+        with self._lock:
+            self._require_open()
+            return (
+                self._conn.execute(
+                    f"SELECT 1 FROM traffic_entries WHERE {where} AND seq > ? LIMIT 1",
+                    [*params, after_seq],
+                ).fetchone()
+                is not None
+            )
+
+    def count(self, *, run_id: str, **filters: Any) -> int:
+        """Count entries using the same scope and high-water mark as search."""
+        where, params = self._where(run_id=run_id, **filters)
+        with self._lock:
+            self._require_open()
+            return self._conn.execute(
+                f"SELECT COUNT(*) FROM traffic_entries WHERE {where}", params
+            ).fetchone()[0]
 
     @staticmethod
     def _row_to_entry(row: tuple[Any, ...]) -> TrafficEntry:
@@ -558,7 +789,12 @@ class TrafficStore:
             status_code,
             record_json,
         ) = row
-        record = json.loads(record_json)
+        try:
+            record = json.loads(record_json)
+            if not isinstance(record, dict):
+                raise ValueError("expected a traffic record")
+        except (TypeError, ValueError) as exc:
+            raise TrafficSchemaError("invalid stored traffic record") from exc
         return TrafficEntry(
             seq=int(seq),
             run_id=str(run_id),
@@ -572,6 +808,12 @@ class TrafficStore:
             status_code=int(status_code) if status_code is not None else None,
             record=record,
         )
+
+
+class _PrivateTrafficReader(TrafficStore):
+    def _open_connection(self, *, read_only: bool) -> None:
+        # Only the cache owner supplies this path in its mode-0700 temporary directory.
+        self._connect(Path(self.path).as_uri() + "?mode=ro", read_only=True, memory=False)
 
 
 __all__ = [
