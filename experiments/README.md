@@ -108,7 +108,7 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 실험 JSON의 `required_work`는 필수 작업 ID별로 **각각 단독으로 그 작업을 완료할 수 있는**
 intent ID를 나열한다. 예: `"required_work": {"report": ["report", "report_followup"]}`.
 서로 다른 두 단계가 모두 필요하면 별도 필수 작업으로 선언한다. 이름 접미사나 자유문에서
-연결을 추측하지 않는다. 실제 배정에서 사용할 ID는 실험 목표에도 명시한다.
+연결을 추측하지 않는다. 플래너는 이 매핑을 설정에서 직접 받으므로 목표 문구에 ID를 반복하지 않는다.
 정상 종료 시 해당 ID의 정상 완료 기록이 없거나 오류·미완료 기록만 있으면
 `incomplete_work`에 `required_work_unfinished`가 남고 결과는 `incomplete`가 된다.
 이는 실행 기록에 대한 검사이며 증거의 내용 검증이나 재시도 예약이 아니다.

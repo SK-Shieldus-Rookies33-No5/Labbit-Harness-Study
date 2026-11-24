@@ -287,6 +287,7 @@ def build_decision_messages(
 
     user_payload = {
         "objective": spec.objective,
+        **({"required_work": to_jsonable(spec.required_work)} if spec.required_work else {}),
         "scope": to_jsonable(spec.scope),
         "metadata": to_jsonable(spec.metadata),
         "round_index": round_index,
