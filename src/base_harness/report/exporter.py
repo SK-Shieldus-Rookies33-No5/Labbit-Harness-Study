@@ -356,6 +356,10 @@ def render_vulnerabilities_csv(
 
 
 def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any]:
+    finding = to_jsonable(vuln.finding)
+    for key in ("confirmed_impact", "potential_impact"):
+        if not finding[key]:
+            finding.pop(key)
     return mask_export_mapping(
         {
             "vulnerability_id": vuln.vulnerability_id,
@@ -365,7 +369,7 @@ def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any
             "status": vuln.status.value,
             "revalidation_status": vuln.revalidation_status.value,
             "snapshot_ids": list(vuln.snapshot_ids),
-            "finding": to_jsonable(vuln.finding),
+            "finding": finding,
         }
     )
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import csv
+import hashlib
 import ipaddress
 import json
 import math
@@ -17,22 +19,31 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from base_harness.engine import RunManager
-from base_harness.errors import EngineError, HarnessError, PlanningError
+from base_harness.errors import (
+    EngineError,
+    HarnessError,
+    PlanningError,
+    RevisionReadError,
+    TrafficReadWait,
+    TrafficStoreBusy,
+    TrafficStoreUnreadable,
+)
+from base_harness.original_receipts import reference_record
 from base_harness.protocols import RunExporter
 from base_harness.redaction import (
     MASK,
-    is_sensitive_name,
-    mask_text,
-    mask_transaction_record,
-    mask_url,
+    sanitize_output,
+    sanitize_output_markdown,
+    sanitize_output_text,
 )
 from base_harness.types import (
+    CSV_COLUMNS,
     EngineEvent,
     EngineRunResult,
     EventPage,
@@ -52,22 +63,6 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_KV_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])("
-    r"(?:access_token|refresh_token|api_key|apikey|client_secret|"
-    r"password|passwd|secret|session_id|sid|token)="
-    r")([^&\s\"';<>]+)"
-)
-_JSON_PAIR_SECRET_RE = re.compile(
-    r"(?i)(\"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|"
-    r"api_key|apikey|password|passwd|secret|token|access_token|refresh_token|"
-    r"client_secret|session_id|sid)\"\s*:\s*)\"([^\"\\]*(?:\\.[^\"\\]*)*)\""
-)
-_HOST_PATH_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s'\"(=:]))"
-    r"(?:/(?:Users|home|tmp|var|private|etc|opt|srv|root)/[^\s'\",;)}>]+|"
-    r"[A-Za-z]:\\[^\s'\",;)}>]+)"
-)
 _FORBIDDEN_LOG_SUFFIXES = (".events.jsonl", ".transactions.jsonl", ".jsonl", ".log")
 _PATH_KEYS = frozenset({"out_dir", "events_path", "log_path", "transactions_path"})
 _CONSTRAINT_POS_INTS = (
@@ -215,77 +210,8 @@ class ServerConfig:
             raise ValueError("default_events_limit must not exceed max_events_limit")
 
 
-def _mask_text_full(text: str, *, redact_paths: bool = False) -> str:
-    if not text:
-        return text
-    masked = mask_text(text)
-    masked = _KV_SECRET_RE.sub(rf"\1{MASK}", masked)
-    masked = _JSON_PAIR_SECRET_RE.sub(rf'\1"{MASK}"', masked)
-    return _HOST_PATH_RE.sub("[path]", masked) if redact_paths else masked
-
-
 def _sanitize_json(value: Any, *, strip_paths: bool = True) -> Any:
-    return _sanitize_node(to_jsonable(value), strip_paths=strip_paths)
-
-
-def _sanitize_node(node: Any, *, strip_paths: bool) -> Any:
-    if isinstance(node, str):
-        stripped = node.strip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                return json.dumps(
-                    _sanitize_node(parsed, strip_paths=strip_paths), ensure_ascii=False
-                )
-        return _mask_text_full(node, redact_paths=strip_paths)
-    if isinstance(node, list):
-        return [_sanitize_node(item, strip_paths=strip_paths) for item in node]
-    if isinstance(node, dict):
-        if "request" in node or "response" in node:
-            tx_masked = mask_transaction_record(node)
-            return {
-                k: (
-                    _sanitize_node(v, strip_paths=strip_paths)
-                    if k not in {"request", "response", "execution"}
-                    else v
-                )
-                for k, v in tx_masked.items()
-                if not (strip_paths and k in _PATH_KEYS)
-            }
-        out: dict[str, Any] = {}
-        for key, item in node.items():
-            key_str = str(key)
-            if strip_paths and key_str in _PATH_KEYS:
-                continue
-            if strip_paths and key_str == "reports" and isinstance(item, dict):
-                out[key_str] = {
-                    str(k): Path(str(v)).name if isinstance(v, str) and v else v
-                    for k, v in item.items()
-                    if v
-                }
-            elif strip_paths and key_str == "exports" and isinstance(item, list):
-                out[key_str] = [_sanitize_export_entry(e) for e in item]
-            elif is_sensitive_name(key_str) and isinstance(item, (str, int, float, bool)):
-                out[key_str] = MASK
-            elif key_str == "url" and isinstance(item, str):
-                out[key_str] = mask_url(_mask_text_full(item))
-            else:
-                out[key_str] = _sanitize_node(item, strip_paths=strip_paths)
-        return out
-    return node
-
-
-def _sanitize_export_entry(entry: Any) -> Any:
-    if not isinstance(entry, dict):
-        return _sanitize_node(entry, strip_paths=True)
-    cleaned = {k: _sanitize_node(v, strip_paths=True) for k, v in entry.items() if k != "path"}
-    raw_path = entry.get("path")
-    if isinstance(raw_path, str) and raw_path:
-        cleaned["filename"] = Path(raw_path).name
-    return cleaned
+    return sanitize_output(to_jsonable(value), redact_paths=strip_paths)
 
 
 def _serialize_snapshot(snap: RunSnapshot) -> dict[str, Any]:
@@ -301,7 +227,7 @@ def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code
-    payload["final_synthesis"] = result.final_synthesis
+    payload["final_synthesis"] = sanitize_output_text(result.final_synthesis)
     payload["synthesis_status"] = result.synthesis_status.value
     payload["incomplete_work"] = _sanitize_json(result.incomplete_work, strip_paths=True)
     return payload
@@ -311,7 +237,7 @@ _MAX_REPORT_VULNS = 200
 _MAX_BINDING_VULNS = 50
 _MAX_BINDING_ITEMS = 20
 _MAX_BINDING_STR = 2000
-_BINDING_ITEM_KEYS = frozenset({"transaction_id", "field", "quote", "note"})
+_BINDING_ITEM_KEYS = frozenset({"transaction_id", "field", "quote", "note", "quote_start"})
 
 
 def _bad_request(message: str) -> _HttpApiError:
@@ -331,16 +257,16 @@ def _parse_report_vulnerability_ids(raw: Any) -> tuple[str, ...]:
     return ids
 
 
-def _parse_report_bindings(raw: Any) -> dict[str, list[dict[str, str]]]:
+def _parse_report_bindings(raw: Any) -> dict[str, list[dict[str, Any]]]:
     if not isinstance(raw, dict) or len(raw) > _MAX_BINDING_VULNS:
         raise _bad_request(f"bindings must be an object with at most {_MAX_BINDING_VULNS} keys")
-    out: dict[str, list[dict[str, str]]] = {}
+    out: dict[str, list[dict[str, Any]]] = {}
     for vuln_id, items in raw.items():
         if not isinstance(vuln_id, str) or not vuln_id.strip() or len(vuln_id) > 256:
             raise _bad_request("bindings keys must be nonblank vulnerability ids")
         if not isinstance(items, list) or len(items) > _MAX_BINDING_ITEMS:
             raise _bad_request(f"bindings values must be lists of at most {_MAX_BINDING_ITEMS}")
-        parsed: list[dict[str, str]] = []
+        parsed: list[dict[str, Any]] = []
         for item in items:
             if not isinstance(item, dict):
                 raise _bad_request("binding items must be objects")
@@ -348,7 +274,7 @@ def _parse_report_bindings(raw: Any) -> dict[str, list[dict[str, str]]]:
             tx = item.get("transaction_id")
             if not isinstance(tx, str) or not tx.strip():
                 raise _bad_request("binding transaction_id must be a nonblank string")
-            clean: dict[str, str] = {"transaction_id": tx.strip()}
+            clean: dict[str, Any] = {"transaction_id": tx.strip()}
             for key in ("field", "quote", "note"):
                 if key not in item:
                     continue
@@ -358,6 +284,11 @@ def _parse_report_bindings(raw: Any) -> dict[str, list[dict[str, str]]]:
                 if key == "field" and value and not value.startswith("/"):
                     raise _bad_request('binding field must be "" or a JSON pointer starting "/"')
                 clean[key] = value
+            if "quote_start" in item:
+                start = item["quote_start"]
+                if type(start) is not int or start < 0 or not clean.get("quote"):
+                    raise _bad_request("quote_start requires a nonnegative integer and a quote")
+                clean["quote_start"] = start
             if len(tx) > _MAX_BINDING_STR:
                 raise _bad_request("binding transaction_id too long")
             parsed.append(clean)
@@ -471,7 +402,7 @@ def _validate_run_id(raw_seg: str, decoded: str) -> str:
     low = raw_seg.lower()
     if "%2f" in low or "%5c" in low or "%00" in low:
         raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_run_id", "invalid run_id encoding")
-    if not decoded or ".." in decoded or not _RUN_ID_RE.match(decoded):
+    if not decoded or ".." in decoded or not _RUN_ID_RE.fullmatch(decoded):
         raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_run_id", "invalid run_id format")
     return decoded
 
@@ -684,6 +615,89 @@ def _parse_int_range(raw: str, name: str, lo: int, hi: int) -> int:
     return val
 
 
+def _public_csv(data: bytes, run_id: str) -> bytes:
+    reader = csv.reader(StringIO(data.decode("utf-8"), newline=""), strict=True)
+    header = next(reader, None)
+    if header != list(CSV_COLUMNS):
+        raise ValueError("invalid CSV header")
+    out = StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow([sanitize_output_text(name) for name in header])
+    for row in reader:
+        if len(row) != len(header) or row[0] != run_id:
+            raise ValueError("invalid CSV row")
+        writer.writerow(
+            [
+                sanitize_output_text(cell, redact_paths=name not in {"target", "evidence_quotes"})
+                for name, cell in zip(header, row, strict=True)
+            ]
+        )
+    return out.getvalue().encode()
+
+
+def _public_zip(data: bytes, run_id: str, max_bytes: int) -> bytes:
+    """Validate the inventory and rebuild from decoded members, dropping archive metadata."""
+    out = BytesIO()
+    with zipfile.ZipFile(BytesIO(data)) as original, zipfile.ZipFile(out, "w") as public:
+        infos = original.infolist()
+        names = original.namelist()
+        if len(set(names)) != len(names) or sum(i.file_size for i in infos) > max_bytes:
+            raise ValueError("invalid export inventory or expanded size")
+        for info in infos:
+            _validate_zip_member(info.filename)
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise _HttpApiError(
+                    HTTPStatus.FORBIDDEN, "unsafe_export_archive", "symlink ZIP entry"
+                )
+            if not re.fullmatch(
+                r"(?:manifest\.json|vulnerabilities\.(?:csv|json)|"
+                r"(?:evidence|vulnerabilities)/[0-9]+_[A-Za-z0-9._-]+\.json)",
+                info.filename,
+            ):
+                raise ValueError("unexpected export member")
+        manifest = sanitize_output(json.loads(original.read("manifest.json")))
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("schema_version") != "base-harness-export-1"
+        ):
+            raise ValueError("unsupported evidence archive")
+        members = manifest["members"]
+        if (
+            manifest["run_id"] != run_id
+            or [m["arcname"] for m in members] + ["manifest.json"] != names
+        ):
+            raise ValueError("invalid export manifest")
+        for info, member in zip(infos[:-1], members, strict=True):
+            raw = original.read(info)
+            if (
+                hashlib.sha256(raw).hexdigest() != member["sha256"]
+                or len(raw) != member["size_bytes"]
+            ):
+                raise ValueError("invalid export member digest")
+            if info.filename.endswith(".csv"):
+                clean = _public_csv(raw, run_id)
+            else:
+                clean = (
+                    json.dumps(sanitize_output(json.loads(raw)), indent=2, ensure_ascii=False)
+                    + "\n"
+                ).encode()
+            member.update(size_bytes=len(clean), sha256=hashlib.sha256(clean).hexdigest())
+            _write_public_member(public, info.filename, clean)
+        _write_public_member(
+            public,
+            "manifest.json",
+            (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode(),
+        )
+    return out.getvalue()
+
+
+def _write_public_member(archive: zipfile.ZipFile, name: str, data: bytes) -> None:
+    info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = 0o644 << 16
+    archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def _validate_zip_member(arcname: str) -> None:
     if not arcname or any(c in arcname for c in ("\\", "\x00", "\r", "\n")):
         raise _HttpApiError(HTTPStatus.FORBIDDEN, "unsafe_export_archive", "unsafe ZIP member name")
@@ -890,6 +904,47 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                         )
                     handler()
                     return
+                if tail[:2] == ["report", "revisions"] and (
+                    len(tail) == 3 or (len(tail) == 5 and tail[3] in ("items", "exports"))
+                ):
+                    if method != "GET":
+                        raise _HttpApiError(
+                            405, "method_not_allowed", "GET required", headers={"Allow": "GET"}
+                        )
+                    self._require_query(query)
+                    if not re.fullmatch(r"0|[1-9][0-9]{0,3}", tail[2]):
+                        raise _HttpApiError(400, "invalid_revision", "invalid revision number")
+                    if len(tail) == 5 and tail[3] == "exports":
+                        fmt = tail[4]
+                        if fmt not in ("json", "evidence_zip"):
+                            raise _HttpApiError(
+                                400,
+                                "unsupported_revision_export_format",
+                                "unsupported revision format",
+                            )
+                        manager = self.server.manager
+                        if type(manager) is not RunManager:
+                            raise NotImplementedError("stored revision exports are not configured")
+                        self._require_not_shutting_down()
+                        data = manager.export_report_revision(
+                            run_id, int(tail[2]), fmt, self.server.config.max_export_bytes
+                        )
+                        suffix = "json" if fmt == "json" else "evidence.zip"
+                        mime = (
+                            "application/json; charset=utf-8"
+                            if fmt == "json"
+                            else "application/zip"
+                        )
+                        self._send_attachment(
+                            data, mime, f"{run_id}.rev-{int(tail[2]):04d}.{suffix}"
+                        )
+                        return
+                    vid = _validate_run_id(raw_segs[-1], tail[-1]) if len(tail) == 5 else None
+                    read = getattr(self.server.manager, "read_report_revision", None)
+                    if not callable(read):
+                        raise NotImplementedError("stored report revisions are not configured")
+                    self._send_json(200, read(run_id, int(tail[2]), vid))
+                    return
                 if len(tail) == 2 and tail[0] == "exports":
                     if method != "GET":
                         raise _HttpApiError(
@@ -902,6 +957,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     return
 
             raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        except RevisionReadError as exc:
+            self._send_error_json(exc.status, exc.code, str(exc))
         except _HttpApiError as exc:
             self._send_error_json(exc.status, exc.code, exc.message, headers=exc.headers)
         except (PlanningError, ValueError) as exc:
@@ -1087,6 +1144,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 "limit",
                 "offset",
                 "vulnerability_id",
+                "as_of_seq",
             },
         )
         filters: dict[str, Any] = {}
@@ -1122,10 +1180,49 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         if (raw_offset := self._query_one(query, "offset")) is not None:
             filters["offset"] = _parse_non_neg_int(raw_offset, "offset")
 
-        raw = self.server.manager.search_traffic(run_id, **filters)
+        if (value := self._query_one(query, "as_of_seq")) is not None:
+            filters["as_of_seq"] = _parse_non_neg_int(value, "as_of_seq")
+        reader = getattr(self.server.manager, "search_traffic_page", None)
+        if reader is None and "as_of_seq" in filters:
+            raise NotImplementedError("as_of_seq is not configured")
+        try:
+            raw = (reader or self.server.manager.search_traffic)(run_id, **filters)
+        except TrafficStoreBusy as exc:
+            if exc.reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT:
+                reason = TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+                message = "nonempty rollback journal present; consult the store owner"
+            else:
+                reason = TrafficReadWait.SNAPSHOT_UNAVAILABLE
+                message = "stable snapshot unavailable; retry after writes settle"
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "error": {
+                        "code": "traffic_store_busy",
+                        "message": message,
+                        "reason": reason.value,
+                        "next_action": reason.next_action,
+                    }
+                },
+            )
+            return
+        except TrafficStoreUnreadable as exc:
+            raise _HttpApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "traffic_store_unreadable",
+                "traffic store is unreadable",
+            ) from exc
         if isinstance(raw, Mapping):
             sanitized = _sanitize_json(raw, strip_paths=True)
             if isinstance(sanitized, dict) and sanitized.get("run_id") not in (None, "", run_id):
+                raise _HttpApiError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, "cross_run_traffic", "cross-run traffic"
+                )
+            if any(
+                item.get("run_id") not in (None, "", run_id)
+                for item in sanitized.get("entries", ())
+                if isinstance(item, dict)
+            ):
                 raise _HttpApiError(
                     HTTPStatus.INTERNAL_SERVER_ERROR, "cross_run_traffic", "cross-run traffic"
                 )
@@ -1155,6 +1252,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 "vulnerability_ids",
                 "max_auto_candidates",
                 "bindings",
+                "original_evidence_ids",
+                "original_unavailable_reason",
             },
             "report",
         )
@@ -1168,6 +1267,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             if type(mac) is not int or not 1 <= mac <= 50:
                 raise _bad_request("max_auto_candidates must be an int in 1..50")
             options["max_auto_candidates"] = mac
+        if "original_unavailable_reason" in payload:
+            reason = payload["original_unavailable_reason"]
+            if not isinstance(reason, str):
+                raise _bad_request("invalid original evidence absence reason")
+            options["original_unavailable_reason"] = reason
+        if "original_evidence_ids" in payload:
+            ids = payload["original_evidence_ids"]
+            if (
+                not isinstance(ids, list)
+                or len(ids) > 64
+                or not all(
+                    isinstance(v, str) and re.fullmatch(r"orig1_[A-Za-z0-9_-]{107}", v) for v in ids
+                )
+            ):
+                raise _bad_request("invalid original evidence references")
+            options["original_evidence_ids"] = ids
         if "bindings" in payload:
             options["bindings_by_vulnerability"] = _parse_report_bindings(payload["bindings"])
         for key in ("auto_discover", "strict", "include_persisted_revalidation"):
@@ -1205,19 +1320,29 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
     def _handle_report_revisions(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
+        read = getattr(self.server.manager, "read_report_revision", None)
+        if callable(read):
+            try:
+                archive = read(run_id, None)
+            except NotImplementedError:
+                pass  # Preserve the metadata-only callback of older custom managers.
+            else:
+                self._send_json(HTTPStatus.OK, archive)
+                return
         getter = getattr(self.server.manager, "get_report_history", None)
         if not callable(getter):
             raise NotImplementedError("report history is not supported by this manager")
         history = getter(run_id)
+        rows = []
+        for meta in getattr(history, "revisions", ()) or ():
+            row = _serialize_revision_metadata(meta)
+            if row.get("run_id") != run_id:
+                raise RevisionReadError(409, "revision_identity_mismatch")
+            row.update(registered=True, readable=None, unreadable_reason=None)
+            rows.append(row)
         self._send_json(
             HTTPStatus.OK,
-            {
-                "run_id": run_id,
-                "revisions": [
-                    _serialize_revision_metadata(m)
-                    for m in tuple(getattr(history, "revisions", ()) or ())
-                ],
-            },
+            {"run_id": run_id, "revisions": sorted(rows, key=lambda row: row["revision"])},
         )
 
     def _handle_revalidate_run(self, run_id: str, query: dict[str, list[str]]) -> None:
@@ -1530,12 +1655,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 raise
 
         raw_bytes = self._read_safe_export_bytes(artifact, snap.out_dir)
+        if fmt is ExportFormat.MARKDOWN and (
+            not result.reports.get("markdown")
+            or Path(artifact.path).resolve() != Path(result.reports["markdown"]).resolve()
+        ):
+            raise _HttpApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "invalid_export", "unreadable export"
+            )
         safe_bytes, ctype, suffix = self._prepare_served_export(fmt, raw_bytes, result)
         safe_id = _SAFE_FILENAME_RE.sub("_", run_id).strip("._") or "run"
+        self._send_attachment(safe_bytes, ctype, f"{safe_id}.{suffix}")
+
+    def _send_attachment(self, safe_bytes: bytes, ctype: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(safe_bytes)))
-        self.send_header("Content-Disposition", f'attachment; filename="{safe_id}.{suffix}"')
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -1549,6 +1684,14 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             raise _HttpApiError(
                 HTTPStatus.FORBIDDEN, "unsafe_export_path", "symlink export rejected"
             )
+        if (
+            not art_raw.absolute().is_relative_to(root_raw.absolute())
+            or ".." in art_raw.parts
+            or any(
+                parent.is_symlink() for parent in art_raw.parents if parent.is_relative_to(root_raw)
+            )
+        ):
+            raise _HttpApiError(HTTPStatus.FORBIDDEN, "unsafe_export_path", "unsafe export path")
         if not art_raw.exists() or not art_raw.is_file():
             raise _HttpApiError(HTTPStatus.NOT_FOUND, "export_missing", "export file unavailable")
         resolved = art_raw.resolve()
@@ -1564,46 +1707,85 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             raise _HttpApiError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "export_too_large", "export exceeds limit"
             )
-        return resolved.read_bytes()
+        with resolved.open("rb") as stream:
+            data = stream.read(self.server.config.max_export_bytes + 1)
+        if len(data) > self.server.config.max_export_bytes:
+            raise _HttpApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "export_too_large", "export exceeds limit"
+            )
+        return data
+
+    def _saved_original_reference(self, run_id: str, number: int) -> dict:
+        if type(self.server.manager) is not RunManager:
+            raise ValueError("unverified original evidence reference")
+        reader = self.server.manager.read_report_revision
+        if type(number) is not int or not 0 <= number <= 9999:
+            raise ValueError("unverified original evidence reference")
+        return reader(run_id, number)["report"]["original_evidence"]
 
     def _prepare_served_export(
         self, fmt: ExportFormat, raw_bytes: bytes, result: EngineRunResult
     ) -> tuple[bytes, str, str]:
-        if fmt is ExportFormat.CSV:
-            return (
-                _mask_text_full(raw_bytes.decode("utf-8", errors="replace")).encode(),
-                "text/csv; charset=utf-8",
-                "vulnerabilities.csv",
-            )
-        if fmt is ExportFormat.MARKDOWN:
-            return (
-                _mask_text_full(
-                    raw_bytes.decode("utf-8", errors="replace"), redact_paths=True
-                ).encode(),
-                "text/markdown; charset=utf-8",
-                "report.md",
-            )
-        if fmt is ExportFormat.JSON:
-            out = (
-                json.dumps(_serialize_result(result), indent=2, ensure_ascii=False) + "\n"
-            ).encode()
-            return out, "application/json; charset=utf-8", "report.json"
-        if fmt is ExportFormat.EVIDENCE_ZIP:
-            try:
-                with zipfile.ZipFile(BytesIO(raw_bytes), mode="r") as zf:
-                    for info in zf.infolist():
-                        _validate_zip_member(info.filename)
-                        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
-                            raise _HttpApiError(
-                                HTTPStatus.FORBIDDEN, "unsafe_export_archive", "symlink ZIP entry"
-                            )
-            except _HttpApiError:
-                raise
-            except (zipfile.BadZipFile, OSError) as exc:
-                raise _HttpApiError(
-                    HTTPStatus.INTERNAL_SERVER_ERROR, "invalid_export_archive", "corrupt ZIP"
-                ) from exc
-            return raw_bytes, "application/zip", "evidence.zip"
+        try:
+            if fmt is ExportFormat.CSV:
+                return (
+                    _public_csv(raw_bytes, result.run_id),
+                    "text/csv; charset=utf-8",
+                    "vulnerabilities.csv",
+                )
+            if fmt is ExportFormat.MARKDOWN:
+                source = raw_bytes.decode("utf-8")
+                lines = source.splitlines()
+                expected_identity = {
+                    "# 반복 탐색 보고서": f"- **실행 ID:** `{result.run_id}`",
+                    "# 반복 탐색 상세 보안 보고서": f"| 실행 ID | `{result.run_id}` |",
+                }
+                if not lines or expected_identity.get(lines[0]) not in lines[1:8]:
+                    raise ValueError("unknown Markdown report")
+                rows = [line for line in lines if line.startswith("| 별도 보관 원본 참조 |")]
+                if rows and rows != ["| 별도 보관 원본 참조 | 제출 참조 없음 |"]:
+                    number = re.search(r"^\| 개정 번호 \| ([0-9]{1,4}) \|$", source, re.MULTILINE)
+                    if number is None:
+                        raise ValueError("missing revision number for original evidence")
+                    ref = self._saved_original_reference(result.run_id, int(number[1]))
+                    ids = ", ".join(f"`{v}`" for v in ref["ids"]) or ref.get(
+                        "reason", "제출 참조 없음"
+                    )
+                    if rows != [f"| 별도 보관 원본 참조 | {ids} |"]:
+                        raise ValueError("unverified original evidence reference")
+                text = sanitize_output_markdown(source, result)
+                return text.encode(), "text/markdown; charset=utf-8", "report.md"
+            if fmt is ExportFormat.JSON:
+                doc = json.loads(raw_bytes)
+                if not isinstance(doc, dict) or doc.get("run_id") != result.run_id:
+                    raise ValueError("invalid report identity")
+                if doc.get("schema_version") not in {
+                    "base-harness-export-1",
+                    "base-harness-report-rev-1",
+                }:
+                    raise ValueError("unsupported report schema")
+                if "original_evidence" in doc:
+                    ref = doc["original_evidence"]
+                    if not isinstance(ref, dict):
+                        raise ValueError("invalid original evidence reference")
+                    expected = (
+                        self._saved_original_reference(result.run_id, doc.get("revision"))
+                        if ref.get("ids")
+                        else reference_record(result.run_id, [], ref.get("reason"), None)
+                    )
+                    if ref != expected:
+                        raise ValueError("unverified original evidence reference")
+                data = (
+                    json.dumps(sanitize_output(doc), indent=2, ensure_ascii=False) + "\n"
+                ).encode()
+                return data, "application/json; charset=utf-8", "report.json"
+            if fmt is ExportFormat.EVIDENCE_ZIP:
+                data = _public_zip(raw_bytes, result.run_id, self.server.config.max_export_bytes)
+                return data, "application/zip", "evidence.zip"
+        except (ValueError, TypeError, KeyError, csv.Error, zipfile.BadZipFile) as exc:
+            raise _HttpApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "invalid_export", "unreadable export"
+            ) from exc
         raise _HttpApiError(
             HTTPStatus.BAD_REQUEST, "invalid_export_format", f"invalid format: {fmt!r}"
         )
@@ -1630,7 +1812,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
     ) -> None:
         self._send_json(
             status,
-            {"error": {"code": code, "message": _mask_text_full(message, redact_paths=True)}},
+            {"error": {"code": code, "message": sanitize_output_text(message, redact_paths=True)}},
             headers=headers,
         )
 

@@ -8,7 +8,7 @@ import pytest
 SRC = Path(__file__).resolve().parent.parent / "src" / "base_harness"
 SHARED = {
     "types", "protocols", "errors", "config", "redaction", "prompts", "deadline",
-    "worker_profiles",
+    "worker_profiles", "original_receipts",
 }
 MODULES = [
     "model", "tools", "policy", "audit", "report", "loop", "safety",

@@ -14,8 +14,9 @@ from threading import Event, RLock
 from typing import Any
 from uuid import uuid4
 
-from base_harness.errors import EngineError, PlanningError
+from base_harness.errors import EngineError, PlanningError, RevisionReadError
 from base_harness.protocols import RunExporter
+from base_harness.redaction import sanitize_output
 from base_harness.types import (
     EngineEvent,
     EngineEventType,
@@ -173,7 +174,10 @@ class RunManager:
         update_report: Callable[..., Any] | None = None,
         revalidate: Callable[..., Any] | None = None,
         search_traffic: Callable[..., Any] | None = None,
+        search_traffic_page: Callable[..., Any] | None = None,
         report_history: Callable[[str, Path], Any] | None = None,
+        revision_view: Callable[..., dict] | None = None,
+        _revision_export: Callable[..., bytes] | None = None,
         on_run_cleanup: Callable[[Path], None] | None = None,
     ) -> None:
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
@@ -183,12 +187,16 @@ class RunManager:
             if isinstance(engine_or_factory, ExplorationEngine)
             else engine_or_factory
         )
-        self._out_dir = Path(out_dir)
+        # Pin the trusted configuration path before appending untrusted run/archive names.
+        self._out_dir = Path(out_dir).resolve()
         self._exporter = exporter
         self._on_run_complete = on_run_complete
         self._update_report = update_report
         self._revalidate = revalidate
         self._search_traffic = search_traffic
+        self._search_traffic_page = search_traffic_page
+        self._revision_view = revision_view
+        self._revision_export = _revision_export
         self._report_history = report_history
         self._on_run_cleanup = on_run_cleanup
         self._runs: dict[str, _ManagedRun] = {}
@@ -211,7 +219,7 @@ class RunManager:
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", effective_run_id
         ):
             raise ValueError("run_id must be a safe identifier of 1 to 128 characters")
-        base_dir = Path(out_dir) if out_dir is not None else self._out_dir
+        base_dir = Path(out_dir).resolve() if out_dir is not None else self._out_dir
         run_dir = base_dir / effective_run_id
 
         with self._table_lock:
@@ -298,7 +306,8 @@ class RunManager:
                 entry.run_dir.mkdir(parents=True, exist_ok=True)
                 with entry.events_path.open("a", encoding="utf-8") as handle:
                     for ev in (cancel_event, finish_event):
-                        handle.write(json.dumps(to_jsonable(ev), ensure_ascii=False) + "\n")
+                        public_event = sanitize_output(to_jsonable(ev))
+                        handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
                 entry.status = RunLifecycleStatus.CANCELLED
                 entry.stop_reason = EngineStopReason.CANCELLED
                 entry.ended_at = ended
@@ -409,8 +418,25 @@ class RunManager:
         `vulnerability_id` derives intent/worker/target scope from that vulnerability record and
         cannot be combined with explicit intent_id/worker_run_id/target filters.
         """
+        return self._search_scoped(self._search_traffic, run_id, vulnerability_id, filters)
+
+    def search_traffic_page(
+        self, run_id: str, *, vulnerability_id: str | None = None, **filters: Any
+    ) -> Any:
+        callback = self._search_traffic_page or self._search_traffic
+        if "as_of_seq" in filters and self._search_traffic_page is None:
+            raise NotImplementedError("as_of_seq is not configured")
+        return self._search_scoped(callback, run_id, vulnerability_id, filters)
+
+    def _search_scoped(
+        self,
+        callback: Callable[..., Any] | None,
+        run_id: str,
+        vulnerability_id: str | None,
+        filters: dict[str, Any],
+    ) -> Any:
         entry = self._require(run_id)
-        if self._search_traffic is None:
+        if callback is None:
             raise NotImplementedError("traffic search is not configured")
         if vulnerability_id is not None:
             scope_keys = ("intent_id", "worker_run_id", "target")
@@ -430,7 +456,7 @@ class RunManager:
                 "target": record.finding.target or None,
             }
             filters = {k: v for k, v in filters.items() if v is not None}
-        return copy.deepcopy(self._search_traffic(run_id, entry.run_dir, **filters))
+        return copy.deepcopy(callback(run_id, entry.run_dir, **filters))
 
     def get_report_revision(self, run_id: str) -> Any | None:
         """Return the LATEST report revision recorded by this manager (deep copy).
@@ -442,6 +468,34 @@ class RunManager:
         entry = self._require(run_id)
         with entry.lock:
             return copy.deepcopy(entry.last_report_revision)
+
+    def read_report_revision(
+        self, run_id: str, revision: int | None, item_id: str | None = None
+    ) -> dict:
+        """Resolve only the archive root; an unloaded run is never registered or resumed."""
+        if self._revision_view is None:
+            raise NotImplementedError("stored report revisions are not configured")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) or ".." in run_id:
+            raise ValueError("invalid run identifier")
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+            directory = entry.run_dir if entry is not None else self._out_dir / run_id
+        return self._revision_view(directory, run_id, revision, item_id, entry is not None)
+
+    def export_report_revision(self, run_id: str, revision: int, fmt: str, limit: int) -> bytes:
+        """Export a registered archive without fetching or reconstructing a live result."""
+        if self._revision_export is None:
+            raise NotImplementedError("stored revision exports are not configured")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) or ".." in run_id:
+            raise ValueError("invalid run identifier")
+        with self._table_lock:
+            entry = self._runs.get(run_id)
+            directory = entry.run_dir if entry is not None else self._out_dir / run_id
+        if entry is not None:
+            with entry.lock:
+                if not entry.status.is_terminal:
+                    raise RevisionReadError(409, "run_not_finished")
+        return self._revision_export(directory, run_id, revision, fmt, limit, entry is not None)
 
     def get_report_history(self, run_id: str) -> Any:
         """Return the durable report revision history via the injected loader."""
@@ -519,7 +573,8 @@ class RunManager:
                     data=redact_event_data(data),
                 )
                 with entry.events_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(to_jsonable(event), ensure_ascii=False) + "\n")
+                    public_event = sanitize_output(to_jsonable(event))
+                    handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
                 entry.events.append(event)
                 entry.exports.clear()
                 entry.result = replace(updated, exports=())
@@ -582,7 +637,8 @@ class RunManager:
                 with entry.lock:
                     entry.events.append(event)
                     with entry.events_path.open("a", encoding="utf-8") as handle:
-                        handle.write(json.dumps(to_jsonable(event), ensure_ascii=False) + "\n")
+                        public_event = sanitize_output(to_jsonable(event))
+                        handle.write(json.dumps(public_event, ensure_ascii=False) + "\n")
 
             def on_state(
                 state: ExplorationState,
