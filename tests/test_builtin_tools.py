@@ -1,5 +1,6 @@
 """기본 도구를 네트워크 없이 검증한다."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -121,8 +122,32 @@ def test_blind_sqli_plan_url_is_checked_by_policy_guard() -> None:
 def test_read_file(tmp_path: Path) -> None:
     path = tmp_path / "text"
     path.write_bytes(b"hello\xff")
-    assert read_file_tool().handler({"path": str(path)}, CONTEXT) == "hello\ufffd"
-    assert read_file_tool().handler({"path": str(path), "max_bytes": 3}, CONTEXT) == "hel"
+    read = read_file_tool().handler
+    assert json.loads(read({"path": str(path)}, CONTEXT)) == {
+        "text": "hello\ufffd", "truncated": False, "next_offset": None,
+    }
+    args = {"path": str(path), "max_bytes": 3}
+    assert json.loads(read(args, CONTEXT)) == {"text": "hel", "truncated": True, "next_offset": 3}
+    assert json.loads(read({**args, "offset": 3}, CONTEXT)) == {
+        "text": "lo\ufffd", "truncated": False, "next_offset": None,
+    }
+
+
+def test_read_file_pages_fit_output_and_preserve_utf8(tmp_path: Path) -> None:
+    text = '가🙂\x00"' * 5
+    path = tmp_path / "unicode"
+    path.write_text(text, encoding="utf-8")
+    read = read_file_tool(max_output_chars=102).handler
+    parts = []
+    for offset in range(path.stat().st_size):
+        raw = read({"path": str(path), "offset": offset}, CONTEXT)
+        assert len(raw) <= 102
+        page = json.loads(raw)
+        parts.append(page["text"])
+        more = offset + 1 < path.stat().st_size
+        assert page["truncated"] is more
+        assert page["next_offset"] == (offset + 1 if more else None)
+    assert "".join(parts) == text
 
 
 @pytest.mark.parametrize("directory", [False, True])

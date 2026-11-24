@@ -114,7 +114,7 @@ def default_tools(
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
-        read_file_tool(),
+        read_file_tool(max_output_chars=limits.max_output_chars),
         *(
             [prepare_e2e_body_tool(browser_login_policy)]
             if browser_login_policy is not None
