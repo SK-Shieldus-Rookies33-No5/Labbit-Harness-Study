@@ -409,6 +409,17 @@ def test_planner_complete_is_achieved_exit_zero_and_no_finalize_call():
     assert finish.data["objective_outcome"] == "achieved"
 
 
+@pytest.mark.parametrize("attempt,expected", [("other", "incomplete"), ("a2", "achieved")])
+def test_settlement_credits_only_declared_completed_attempts(attempt, expected):
+    spec = ObjectiveSpec("Goal", required_work={"delivery": ("a1", "a2")})
+    planner = _FakePlanner([_continue(1, _task(attempt, 1, 0)), _complete()])
+    result = ExplorationEngine(planner, _FakeWorker()).run(spec)
+    assert result.objective_outcome.value == expected
+    missing = [w.intent_id for w in result.incomplete_work if w.reason == "required_work_unfinished"]
+    assert missing == (["delivery"] if expected == "incomplete" else [])
+    assert planner.finalize_calls == 0
+
+
 @pytest.mark.parametrize("assessment", [ObjectiveOutcome.INCOMPLETE, ObjectiveOutcome.ACHIEVED])
 def test_auth_failure_requires_final_assessment_on_complete(assessment):
     class Assess(_FakePlanner):

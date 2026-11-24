@@ -537,6 +537,25 @@ class RunConstraints:
         object.__setattr__(self, "planner_tools", tools)
 
 
+def normalize_required_work(value: Mapping[str, Sequence[str]]) -> Mapping[str, tuple[str, ...]]:
+    """Operator-defined work IDs and the alternative intent IDs that may finish each one."""
+    if not isinstance(value, Mapping):
+        raise ValueError("required_work must be an object")
+    normalized = {}
+    seen: set[str] = set()
+    for key, attempts in value.items():
+        if not isinstance(attempts, (list, tuple)) or not attempts:
+            raise ValueError("required_work entries must list at least one intent ID")
+        if any(not isinstance(i, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i)
+               for i in (key, *attempts)):
+            raise ValueError("invalid required_work ID")
+        if seen.intersection(attempts) or len(set(attempts)) != len(attempts):
+            raise ValueError("required_work intent IDs must be unique")
+        normalized[key] = tuple(attempts)
+        seen.update(attempts)
+    return freeze_mapping(normalized)
+
+
 @dataclass(frozen=True, slots=True)
 class ObjectiveSpec:
     """엔진 실행의 목표·범위·제약·메타데이터 계약."""
@@ -545,6 +564,7 @@ class ObjectiveSpec:
     scope: ScopeSpec = dc_field(default_factory=ScopeSpec)
     constraints: RunConstraints = dc_field(default_factory=RunConstraints)
     metadata: Mapping[str, str] = dc_field(default_factory=dict)
+    required_work: Mapping[str, tuple[str, ...]] = dc_field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -558,6 +578,7 @@ class ObjectiveSpec:
         ):
             raise ValueError("metadata must be a mapping of string keys and values")
         object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
+        object.__setattr__(self, "required_work", normalize_required_work(self.required_work))
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,6 +1013,8 @@ def derive_objective_outcome(
         return ObjectiveOutcome.CANCELLED
     if status is RunLifecycleStatus.FAILED:
         return ObjectiveOutcome.FAILED
+    if any(w.reason == "required_work_unfinished" for w in incomplete_work):
+        return ObjectiveOutcome.INCOMPLETE
     if stop_reason is EngineStopReason.PLANNER_COMPLETED:
         if assessed_outcome is ObjectiveOutcome.INCOMPLETE or (
             assessed_outcome is None and needs_auth_assessment(incomplete_work)

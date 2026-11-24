@@ -668,6 +668,8 @@ class ExplorationEngine:
 
         if token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
+        if final_status is RunLifecycleStatus.COMPLETED:
+            acc.review_required_work(objective_spec)
         if final_status is RunLifecycleStatus.COMPLETED and (
             final_reason is not EngineStopReason.PLANNER_COMPLETED
             or needs_auth_assessment(acc.incomplete_work)
@@ -1400,6 +1402,29 @@ class _RunAccumulator:
         self.incomplete_work.append(
             IncompleteWork(intent_id, round_index, reason, detail[:300], tool_error_count)
         )
+
+    def review_required_work(self, spec: ObjectiveSpec) -> None:
+        """Record unmet obligations at settlement; never schedule work from this review."""
+        if not spec.required_work:
+            return
+        incomplete_ids = {w.intent_id for w in self.incomplete_work}
+        completed_ids = {
+            intent_id
+            for intent_id, artifact in self.worker_artifacts.items()
+            if (s := artifact.summary) is not None
+            and s.intent_id == intent_id == artifact.intent_id
+            and artifact.result.stop_reason is StopReason.COMPLETED
+            and s.stop_reason is StopReason.COMPLETED
+            and not (artifact.result.error or s.error or s.tool_error_count)
+            and intent_id not in incomplete_ids
+            and all(a.status is ToolStatus.OK for a in s.tool_activities)
+        }
+        for work_id, alternatives in spec.required_work.items():
+            if completed_ids.isdisjoint(alternatives):
+                self.add_incomplete(
+                    work_id, self.round_index, "required_work_unfinished",
+                    "No clean completion recorded for: " + ", ".join(alternatives),
+                )
 
     def record_planner_cost(self, steps: int, tool_calls: int) -> None:
         self.planner_steps_used += steps

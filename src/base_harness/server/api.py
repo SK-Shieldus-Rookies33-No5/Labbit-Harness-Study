@@ -610,20 +610,21 @@ def _parse_constraints(raw: Any) -> RunConstraints:
 
 
 def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None, bool]:
+    spec_keys = {"objective", "scope", "constraints", "metadata", "required_work"}
     _check_keys(
         payload,
-        {"objective", "scope", "constraints", "metadata", "spec", "run_id", "background"},
+        spec_keys | {"spec", "run_id", "background"},
         "request",
     )
     src = payload
     if "spec" in payload:
-        if any(k in payload for k in ("objective", "scope", "constraints", "metadata")):
+        if spec_keys.intersection(payload):
             raise _HttpApiError(
                 HTTPStatus.BAD_REQUEST, "conflicting_fields", "cannot mix spec and top-level fields"
             )
         if not isinstance(payload["spec"], dict):
             raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "spec must be an object")
-        _check_keys(payload["spec"], {"objective", "scope", "constraints", "metadata"}, "spec")
+        _check_keys(payload["spec"], spec_keys, "spec")
         src = payload["spec"]
     obj = src.get("objective")
     if not isinstance(obj, str) or not obj.strip():
@@ -653,12 +654,16 @@ def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None
             "sync_run_not_supported",
             "synchronous runs (background=false) are not supported over HTTP; use background=true",
         )
-    spec = ObjectiveSpec(
-        objective=obj.strip(),
-        scope=_parse_scope_spec(src.get("scope")),
-        constraints=_parse_constraints(src.get("constraints")),
-        metadata=meta,
-    )
+    try:
+        spec = ObjectiveSpec(
+            objective=obj.strip(),
+            scope=_parse_scope_spec(src.get("scope")),
+            constraints=_parse_constraints(src.get("constraints")),
+            metadata=meta,
+            required_work=src.get("required_work", {}),
+        )
+    except ValueError as exc:
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", str(exc)) from None
     return spec, run_id, bg
 
 

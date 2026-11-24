@@ -42,6 +42,7 @@ from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
+    normalize_required_work,
     RunConstraints,
     RunSnapshot,
     ScopeSpec,
@@ -78,6 +79,7 @@ class ExperimentConfig:
     provider_file: Path | None
     source: Path  # 읽어 들인 JSON 파일(절대 경로)
     file_download: TraversalProfile | None = None
+    required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -99,6 +101,7 @@ class ExperimentConfig:
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
+            **({"required_work": dict(self.required_work)} if self.required_work else {}),
             "target": target,
             "budgets": c,
             "loop": lp,
@@ -271,7 +274,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         data,
         "$",
         required=("schema_version", "name", "objective", "target"),
-        optional=("budgets", "loop", "timeouts", "provider_file", "output", "file_download"),
+        optional=("budgets", "loop", "timeouts", "provider_file", "output", "file_download", "required_work"),
     )
     if top["schema_version"] != SCHEMA_VERSION:
         raise r.fail(
@@ -376,6 +379,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         else Path("runs/experiments").resolve() / name
     )
     try:
+        required_work = normalize_required_work(top.get("required_work", {}))
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -393,6 +397,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     return ExperimentConfig(
         name=name,
         objective=objective,
+        required_work=required_work,
         target=target,
         constraints=constraints,
         loop=loop,
@@ -553,6 +558,7 @@ def run_experiment(
         scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
         constraints=cfg.constraints,
         metadata={"experiment": cfg.name},
+        required_work=cfg.required_work,
     )
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
     manager = harness.create_manager(out_dir=base_dir, permission_reviewer=reviewer)
