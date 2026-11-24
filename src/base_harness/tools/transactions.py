@@ -165,12 +165,15 @@ class TransactionStore:
             self.unbind_worker(worker_run_id)
 
     def add(self, run_id: str, record: Record) -> None:
-        if REFERENCE_KEY in record:
-            raise ValueError("'reference' provenance is written by code only, not by captures")
         with self._lock:
-            records = self._runs.setdefault(run_id, {})
+            if REFERENCE_KEY in record:
+                raise ValueError("'reference' provenance is written by code only, not by captures")
+            if not isinstance(run_id, str) or not run_id.strip():
+                raise ValueError("run_id must be a nonempty string")
             transaction_id = record["transaction_id"]
-            if transaction_id in records:
+            if not isinstance(transaction_id, str) or not transaction_id.strip():
+                raise ValueError("transaction_id must be a nonempty string")
+            if transaction_id in self._runs.get(run_id, {}):
                 raise ValueError(f"duplicate transaction_id in run {run_id!r}: {transaction_id!r}")
             sink = self._durable_sink
             if sink is not None:
@@ -201,9 +204,9 @@ class TransactionStore:
                         worker_run_id=durable_worker_run_id,
                         record=record,
                         source="tool",
-                        **({"context_scope": run_id} if durable_worker_run_id != run_id else {}),
+                        context_scope=run_id,
                     )
-            records[transaction_id] = record
+            self._runs.setdefault(run_id, {})[transaction_id] = record
 
     def get(self, run_id: str, transaction_id: str) -> Record | None:
         with self._lock:
@@ -366,6 +369,7 @@ class TransactionStore:
                 worker_run_id=worker_run_id,
                 record=reference,
                 source=REFERENCE_SOURCE,
+                context_scope=worker_run_id,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             return f"could not persist reference: {mask_text(str(exc))}"

@@ -13,7 +13,7 @@ import pytest
 
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
-from base_harness.redaction import mask_record
+from base_harness.redaction import public_transaction, resolve_context_scope
 from base_harness.report.reporter import (
     EvidenceBindingError,
     EvidenceBindingSpec,
@@ -90,8 +90,10 @@ class _LocalDurableTrafficStore:
         worker_run_id: str,
         record: dict[str, Any],
         source: str = "tool",
+        context_scope: str | None = None,
     ) -> _ContractTrafficEntry:
-        masked = mask_record(record)
+        scope = resolve_context_scope(run_id, worker_run_id, context_scope)
+        masked = public_transaction(record, scope, reference_copy=source == "reference")
         tx_id = str(masked["transaction_id"])
         self._conn.execute(
             """

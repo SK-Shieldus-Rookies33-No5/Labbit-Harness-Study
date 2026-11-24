@@ -97,6 +97,46 @@ class Env:
 URL = "http://127.0.0.1:18080/api/users"
 
 
+@pytest.mark.parametrize("kind", ["issued", "anonymous", "raw", "malformed"])
+def test_reference_copy_preserves_only_issued_context_and_retries(kind, monkeypatch):
+    env = Env()
+    request = {"url": URL}
+    if kind != "anonymous":
+        request["auth_context_id"] = "source-context"
+    with env.worker("wA", "intent-a"):
+        env.store.add("wA", {"transaction_id": "tx", "request": request})
+    with env.worker("wB", "intent-b"):
+        ref, error = env.store.resolve_reference("wB", "tx")
+        assert ref and not error
+        if kind == "raw":
+            ref["request"]["auth_context_id"] = "raw"
+            ref["request"]["context_ref"] = "cr1-" + "0" * 32
+        elif kind == "malformed":
+            ref["request"]["context_ref"] = "malformed"
+        scopes = []
+
+        def fail(**kwargs):
+            scopes.append(kwargs["context_scope"])
+            raise RuntimeError("write failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(env.traffic, "append", fail)
+            assert "write failed" in env.store.persist_reference("wB", "tx")
+        assert scopes == ["wB"] and env.traffic.get(RUN, "wB", "tx") is None
+        assert env.store.persist_reference("wB", "tx") == ""
+        assert env.store.persist_reference("wB", "tx") == ""
+    [copy] = env.traffic.search(run_id=RUN, worker_run_id="wB")
+    saved = copy.record["request"]
+    if kind == "issued":
+        assert saved == env.traffic.get(RUN, "wA", "tx").record["request"]
+        assert saved["auth_context_id"] == "[masked]" and saved["context_ref"].startswith("cr1-")
+        assert not TrafficReporter(env.traffic)._reference_provenance_error(copy, _result("wB"))
+    elif kind == "anonymous":
+        assert "auth_context_id" not in saved and "context_ref" not in saved
+    else:
+        assert saved["auth_context_id"] == "[masked]" and "context_ref" not in saved
+
+
 def test_cross_worker_read_after_source_store_discard() -> None:
     env = Env()
     env.capture("wA", "intent-a", "call-1", URL)

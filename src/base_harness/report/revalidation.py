@@ -189,6 +189,7 @@ class TrafficAppender(Protocol):
         worker_run_id: str,
         record: Mapping[str, Any],
         source: str = "tool",
+        context_scope: str | None = None,
     ) -> Any: ...
 
 

@@ -1,12 +1,52 @@
 # 인증 컨텍스트 마스킹 불일치로 인한 보고서 증거 연결 실패
 작성 일시: 2026-11-24 11:29 KST (UTC+09:00)
-수정 일시: 2026-11-24 13:01 KST (UTC+09:00)
+수정 일시: 2026-11-24 13:27 KST (UTC+09:00)
 
 **상태: 2차 수정 후보에서 최초 회귀 9건 및 의존성 회귀 5건 복구. 미커밋·미병합.** 기준 커밋 `53eace5`와 검토 브랜치 `review/evidence-report-batches`의 `84e4d97`을 비교했다. 두 기록에서 인증 컨텍스트의 표현이 처음 달라진 커밋은 `cbeca5a`다. 아래 원인 표의 줄 번호는 이 커밋 기준이다.
 
+## 사전 알파 범위 결정 (2026-11-24 사용자 결정)
+
+이 프로젝트는 사전 알파 단계다. 사용자는 **이전 형식으로 저장된 자료를 읽거나 현재 형식으로 마이그레이션하는 작업을 범위 밖**으로 결정했다. 따라서 이전 형식 거래·이벤트·보고서의 호환 조회, 참조값 소급 발급, 재분류는 계획된 작업이 아니다. 이전 형식 자료는 현재 형식의 증거로 인정되지 않으며, 대조할 수 없으면 기존처럼 연결 불가 사유와 `REVIEW`로 남는다.
+
+이 결정은 아래 각 절의 당시 관찰과 검증 기록을 고쳐 쓰지 않는다. ‘레거시 사례 확인’, ‘과거 기록은 소급 확정하지 않는다’ 같은 문장은 기록 당시의 관찰로 그대로 둔다. 범위가 바뀐 계획 항목은 마지막 절 [후속 과제](#후속-과제)에서 표시했다. 이 결정에 따라 아래 `context_scope` 구현과 검증도 이전 형식 자료는 다루지 않는다.
+
+## 현재 형식 증거의 생성·저장·조회·검증 주체
+
+기준은 `fix/report-evidence-context`의 `b224d6a`에 **커밋하지 않은 `context_scope` 구현 변경**을 더한 작업 트리 `/tmp/opencode/context-report-fix`의 코드다. ‘현재 형식’은 인증 컨텍스트 필드가 `auth_context_id: "[masked]"`와 `context_ref: "cr1-<32자리 16진수>"`로 기록된 레코드를 뜻한다. 키와 HMAC 입력, 참조 형식은 `b224d6a`와 같다.
+
+| 정보 | 생성 주체 | 저장 위치와 기록 주체 | 조회 주체와 목적 | 검증 주체와 방법 |
+|---|---|---|---|---|
+| 참조 범위 | 기록 경로의 호출자가 정한다. `TransactionStore.add()`는 항상 `context_scope=run_id`, `persist_reference()`는 `context_scope=worker_run_id`를 넘긴다. 생략하거나 `None`이면 `worker_run_id`, 그것이 공백이면 `run_id`를 쓴다. | 범위 자체는 저장하지 않는다. 범위로 계산한 참조값만 남는다. | 없음. 범위는 쓰기 시점의 HMAC 입력이다. | 쓰기 시점에 `redaction.resolve_context_scope()`가 검사한다. 명시한 값이 빈 문자열·공백·문자열이 아니면 `ValueError`로 쓰기를 거부하고 값을 오류 메시지에 싣지 않는다. 유효한 ID는 공백을 다듬지 않고 그대로 쓴다. |
+| 참조값 `context_ref` | 쓰기 프로세스의 `redaction.projected_arguments()`가 `(범위 ID, 원래 auth_context_id)`에 프로세스 임시 키 `_CONTEXT_KEY`로 HMAC을 계산한다. 원래 필드는 `[masked]`로 바꾸고, 호출자가 넣은 `context_ref`는 버린다. 범위가 공백이거나 문자열이 아닐 때, 원래 ID가 비었거나 마스킹 표지를 포함할 때는 참조를 발급하지 않는다. | 키는 쓰기 프로세스 메모리에만 있고 디스크에 저장되지 않는다. 참조값만 아래 세 기록에 남는다. | 조회자는 키 없이 저장된 참조값끼리 비교한다. 참조가 없는 기록에 대해 참조를 다시 계산할 수 없다. | `redaction.same_recorded_context()`: 양쪽 모두 `[masked]`이고 형식이 맞는 같은 참조여야 일치다. 양쪽 모두 컨텍스트 필드가 없으면 일치로 본다. |
+| 도구 호출 이벤트 | 워커 실행 루프가 호출 인자를 전달한다. | `JsonlEventLog.emit()`이 실행 ID로 `projected_arguments()`를 적용해 이벤트 JSONL에 쓴다. | 스캔 보고서 작성기(`report/scan.py`의 `evidence_links`)가 호출 인자와 거래를 짝짓기 위해 읽는다. | 같은 함수의 `context_link()`가 `same_recorded_context()`로 대조하고, 실패하면 보고서 `issues`에 ‘인증 컨텍스트 참조 누락 또는 불일치’를 기록한다. |
+| 최초 거래 공개 레코드 | HTTP 도구가 요청·응답 레코드를 만든다. | `TransactionStore.export()`와 `records()`가 `public_transaction(record, run_id)`로 거래 JSONL·조회 사본을 만든다. 영구 저장 시 `TrafficStore.append()`가 먼저 범위를 검사한 뒤 같은 함수로 SQLite `traffic` DB에 쓴다. `add()`는 하나의 차단형 잠금 안에서 ID 검사 → 중복 확인 → 프록시 행 확인 → 영구 저장 → 로컬 등록 순으로 처리한다. 영구 저장이 실패하면 로컬 레코드를 등록하지 않는다. | 스캔 보고서 작성기, `TrafficReporter`, 다른 워커의 `resolve_reference()`가 읽는다. | 보고서 작성기는 저장된 레코드를 다시 마스킹하지 않고 `public_record_digest()`로 해시를 계산해 관찰 결과의 해시와 비교한다. |
+| 프록시 거래 | 프록시 기록기가 쓴다(이번 변경 없음). | SQLite `traffic` DB. 같은 거래의 프록시 행이 있으면 `add()`는 영구 저장을 건너뛴다. | 보고서 작성기 | 시험에서 프록시 행이 바이트 단위로 그대로 남고 로컬 이벤트·내보내기 참조가 일치함을 확인했다. |
+| 다른 워커의 참조 사본 | 워커 B의 요청에 `TransactionStore.resolve_reference()`가 같은 실행의 저장 거래를 읽어 출처 정보를 붙인다. | `persist_reference()`가 `source="reference"`, `context_scope=worker_run_id`로 `TrafficStore.append()`를 호출한다. 범위는 검사만 하고, 형식이 맞는 원본 참조값을 보존하며 새 참조를 발급하지 않는다. 저장에 성공한 뒤에만 저장 완료로 표시해 실패 후 재시도할 수 있다. | `TrafficReporter`가 증거로 묶기 전에 읽는다. | `TrafficReporter._reference_provenance_error()`가 출처의 실행·범위·원본 여부와 요청·응답 동일성을 원본 기록과 대조한다. 참조값 형식만으로 승인하지 않는다. |
+| 재검증 트래픽 계약 | — | `report/revalidation.py`의 `TrafficAppender.append()` 프로토콜이 키워드 전용 `context_scope: str \| None = None`을 선언한다. 시험용 `_LocalDurableTrafficStore`도 같은 `resolve_context_scope()`를 쓴다. | 재검증 기록기 | 독립 검토 프로브가 `TrafficStore`가 이 프로토콜을 만족하고 두 서명이 키워드 전용·기본값 `None`임을 확인했다. |
+| 판정과 연결 실패 사유 | 보고서 작성기 | 스캔 보고서의 판정과 `issues` | 운영자·검토자(사람)가 확인된 판정과 근거 부족을 구별하기 위해 읽는다. | 사람이 원래 인증 ID를 입력해 대조·복구하는 절차는 없다. |
+
+## `context_scope`: 구현 상태와 남은 검증
+
+**`b224d6a` 당시 동작(기록 유지):** `TrafficStore.append()`의 `context_scope`는 빈 문자열도 그대로 범위로 썼고, `TransactionStore`는 워커 ID가 실행 ID와 다를 때만 `context_scope=run_id`를 넘겼다. `persist_reference()`는 범위를 넘기지 않았고 `TrafficAppender` 프로토콜에는 `context_scope`가 없었다. 2026-11-24 13:12 KST에 `tests/test_context_reference.py`, `tests/test_cross_worker_traffic.py`를 실행해 23개 통과했다.
+
+**구현 (미커밋):** OpenCode Astra(`openai/gpt-6.2-astra`)가 `redaction.py`, `report/revalidation.py`, `tools/transactions.py`, `traffic/store.py`와 시험 5개 파일을 바꿨다. 동작은 위 표와 같다. 이 문서 작성자는 코드 diff를 읽어 해당 동작을 대조했다.
+
+| 검증 | 수행 주체 | 결과 |
+|---|---|---|
+| 필수 7개 모듈 (`test_context_reference`, `test_traffic`, `test_cross_worker_traffic`, `test_reporter`, `test_revalidation`, `test_architecture`, `test_reporter_workflow`) | Astra | **163개 통과** |
+| 같은 7개 모듈 독립 재실행 (`-o addopts= -p no:cacheprovider`) | Claude Code 사후 검토 | **163개 통과**(6.16초). 실행 전후 작업 트리 변화 없음 |
+| 추가 오프라인 14개 모듈 (감사·인증·보고서·내보내기·스냅샷 등) | Astra | **139개 통과**. 독립 재실행은 하지 않았다 |
+| 같은 거래를 8개 스레드가 느린 저장소로 동시에 추가하는 중복 프로브 (스위트 밖) | Claude Code 사후 검토 | 영구 행 **1개**, 중복 `ValueError` **7개**. 잠금이 직렬화하며 회전 대기(spin)나 재시도 루프가 없음을 코드로도 확인 |
+| 변경 경로 Ruff, `git diff --check` | Astra | 통과 |
+| 정적 검토 | Claude Code 사후 검토 | **승인, 정확성 차단 사항 없음** |
+
+**남은 관문:** 필터 없는 **전체 `pytest`는 실행하지 않았다.** 로컬 fixture를 대상으로 실제 HTTP 취약점 재현을 수행하는 시험(예: `tests/test_scan_integration.py`, `tests/test_sqli_example.py`)이 포함되어 있어, 승인된 환경에서 실행해야 한다. 실제 대상 스캔도 하지 않았다. 따라서 이 구현의 전체 스위트 통과는 **미확인**이며, 커밋과 병합도 하지 않았다.
+
+**알려진 한계(비차단):** 원자성은 레코드 단위이며 여러 파일이나 배치에 걸치지 않는다. 동시 `persist_reference()` 호출 사이의 경쟁, 이벤트 전달기의 알려진 비밀 이름 마스킹 순서는 이번 변경 전과 같다. 위 8스레드 중복 프로브와 `inspect.signature` 서명 일치 검사는 아직 스위트에 들어 있지 않다.
+
 ## 누가 증거를 만들고 누가 사용하는가
 
-아래는 **2차 수정 후보**의 정보 흐름이다. 여기서 ‘원본 거래’는 워커 A의 최초 거래를 뜻한다. SQLite에 보관하는 최초 거래 레코드는 이미 마스킹된 자료이며, 별도 보관한 원문과 같다는 뜻이 아니다.
+아래는 **2차 수정 후보** 당시 기록한 정보 흐름이다. 현재 커밋 기준의 상세 표는 위 절에 있다. 여기서 ‘원본 거래’는 워커 A의 최초 거래를 뜻한다. SQLite에 보관하는 최초 거래 레코드는 이미 마스킹된 자료이며, 별도 보관한 원문과 같다는 뜻이 아니다.
 
 | 정보 | 생성·기록 주체와 위치 | 조회·검증 주체와 목적 |
 |---|---|---|
@@ -81,4 +121,14 @@ Claude Code는 수정 전 정상 사본 거부를 재현했고, 수정 후에는
 
 후보 작업 트리의 `src`를 `PYTHONPATH`로 지정한 전체 테스트: **1,922개 통과**. Claude Code는 별도의 인메모리 검토로 정상·변조·레거시·프록시 사례를 확인했다. 아직 커밋·배포하지 않았다.
 
-후속 과제: 이전 형식으로 저장된 거래를 `resolve_reference()`로 조회하면 워커가 원래 인증 ID를 볼 수 있다. 보고서 작성기가 이 사본을 승인하지 않는 것과 조회 단계에서 식별자를 보호하는 것은 별개다. 또한 `TrafficAppender` 프로토콜에 `context_scope`를 명시하고 빈 값 처리 및 관련 테스트를 보완할 필요가 있다.
+## 후속 과제
+
+당시 관찰(원문 유지): 이전 형식으로 저장된 거래를 `resolve_reference()`로 조회하면 워커가 원래 인증 ID를 볼 수 있다. 보고서 작성기가 이 사본을 승인하지 않는 것과 조회 단계에서 식별자를 보호하는 것은 별개다.
+
+| 항목 | 상태 |
+|---|---|
+| 이전 형식 거래의 조회 단계 식별자 보호, 이전 형식 자료의 읽기·마이그레이션 | **계획에서 제외.** [사전 알파 범위 결정](#사전-알파-범위-결정-2026-11-24-사용자-결정)에 따른다. 위 관찰은 기록으로 남기며, 해결되었다는 뜻이 아니다. |
+| `TrafficAppender` 프로토콜의 `context_scope` 명시, 빈 값 처리, 관련 테스트 | **구현·선택 시험 통과, 미커밋.** 필수 7개 모듈 163개(독립 재실행 163개), 추가 오프라인 139개 통과. 필터 없는 전체 스위트는 미실행. [구현 상태와 남은 검증](#context_scope-구현-상태와-남은-검증) 참고. |
+| 필터 없는 전체 `pytest`, 이후 커밋·병합 판단 | **미실행.** 승인된 환경에서 실행해야 한다. |
+| 동시 중복 추가 시험과 서명 일치 시험의 스위트 편입 | 계획, 미구현. 중복 안전성은 스위트 밖 독립 프로브로만 확인했다. |
+| `finding.missing_evidence`에서 컨텍스트 대조 불가와 다른 증거 부족 구별 | 계획, 미확인. 스캔 보고서 `issues`에는 별도 사유가 기록된다(2차 수정). |

@@ -298,6 +298,7 @@ def test_cross_run_mismatch_and_server_error_return_inconclusive_plus_secret_red
             worker_run_id: str,
             record,
             source: str = "tool",
+            context_scope: str | None = None,
         ) -> None:
             captured_traffic.append(
                 {
@@ -306,6 +307,7 @@ def test_cross_run_mismatch_and_server_error_return_inconclusive_plus_secret_red
                     "worker_run_id": worker_run_id,
                     "record": record,
                     "source": source,
+                    "context_scope": context_scope,
                 }
             )
 

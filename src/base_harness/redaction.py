@@ -45,14 +45,29 @@ _CONTEXT_KEY = secrets.token_bytes(32)
 _CONTEXT_REF = re.compile(r"cr1-[0-9a-f]{32}")
 
 
+def resolve_context_scope(run_id: str, worker_run_id: str, context_scope: str | None) -> str:
+    """Choose a writer scope without normalizing any identifier used in the HMAC."""
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("run_id must be a nonempty string")
+    if not isinstance(worker_run_id, str):
+        raise ValueError("worker_run_id must be a string")
+    if context_scope is None:
+        return worker_run_id if worker_run_id.strip() else run_id
+    if not isinstance(context_scope, str) or not context_scope.strip():
+        raise ValueError("context_scope must be a nonempty string or None")
+    return context_scope
+
+
 def projected_arguments(arguments: dict, run_id: str) -> dict:
     projected = dict(arguments)
     projected.pop("context_ref", None)  # Ignore any caller-supplied reference.
     if "auth_context_id" in projected:
         raw = projected["auth_context_id"]
         projected["auth_context_id"] = MASK
-        if run_id and isinstance(raw, str) and raw.strip() and not any(
-            marker in raw.lower() for marker in ("[masked]", "[redacted]", "[path]")
+        if (
+            isinstance(run_id, str) and run_id.strip()
+            and isinstance(raw, str) and raw.strip()
+            and not any(marker in raw.lower() for marker in ("[masked]", "[redacted]", "[path]"))
         ):
             message = json.dumps([run_id, raw], ensure_ascii=True).encode()
             digest = hmac.digest(_CONTEXT_KEY, message, "sha256")
