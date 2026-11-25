@@ -20,6 +20,7 @@ SHARED = {
     "settlement",
     "run_db",
     "sqlite_snapshot",
+    "capture_generation",
     "documents",
 }
 MODULES = [
