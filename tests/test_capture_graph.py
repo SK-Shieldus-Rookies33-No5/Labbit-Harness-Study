@@ -176,3 +176,46 @@ def test_planner_graph_empty_first_page_is_a_success(tmp_path):
         "status": "ok", "is_error": False, "edges": [], "next_after": 0,
         "script_elements_omitted": 0,
     }
+
+
+def test_exhausted_graph_skips_db_until_new_proxy_capture(tmp_path, monkeypatch):
+    archive = RunDB(tmp_path / "run.sqlite3")
+    archive.initialize("run")
+    reads = []
+    original = RunDB.capture_graph
+
+    def counted_read(db, *args, **kwargs):
+        reads.append(kwargs.get("after", 0))
+        return original(db, *args, **kwargs)
+
+    monkeypatch.setattr(RunDB, "capture_graph", counted_read)
+    graph = run_archive_tools(archive.path, "run")[2]
+    first = json.loads(graph.handler({"after": 0, "limit": 1}, None).content)
+    duplicate_result = graph.handler({"after": 7, "limit": 5}, None)
+    duplicate = json.loads(duplicate_result.content)
+    assert first["status"] == "ok" and first["edges"] == []
+    assert duplicate["status"] == "already_exhausted"
+    assert duplicate["reason"] == "no_new_capture_data"
+    assert duplicate["is_error"] is False
+    assert duplicate_result.synthetic
+    assert reads == [0]
+
+    with TrafficStore(archive.path) as traffic:
+        traffic.append(
+            run_id="run", worker_run_id="worker", source="tool",
+            record={"transaction_id": "not-a-capture", "response": {"status": 200}},
+        )
+        unchanged = json.loads(graph.handler({"after": 0, "limit": 2}, None).content)
+        assert unchanged["status"] == "already_exhausted"
+        assert reads == [0]
+        traffic.append(
+            run_id="run", worker_run_id="worker", source="proxy",
+            record={"transaction_id": "new", "response": {
+                "status": 200, "headers": [], "body": {"state": "captured", "text": "ok"},
+            }},
+        )
+    refreshed = json.loads(graph.handler({"after": 0, "limit": 1}, None).content)
+    assert refreshed["status"] == "ok"
+    assert [edge["to"]["transaction_id"] for edge in refreshed["edges"]
+            if edge["relation"] == "observed_response"] == ["new"]
+    assert reads == [0, 0]

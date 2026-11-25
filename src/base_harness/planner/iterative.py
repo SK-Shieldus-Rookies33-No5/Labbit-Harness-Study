@@ -479,13 +479,20 @@ def run_planner_conversation(
     boundary = uuid4().hex[:16]
     evidence_ids: set[str] = set()
     tool_calls_used = 0
+    graph_exhausted = False
+    tool_free_decision_attempts = 0
 
     for step in range(1, max_steps + 1):
+        if graph_exhausted and tool_free_decision_attempts >= 2:
+            raise error_cls("planner did not return a decision with no tools available")
         deadline = current_deadline()
         if deadline is not None and deadline.expired():
             raise DeadlineExceeded(f"{deadline.label} deadline exceeded before planner step {step}")
         try:
-            response = model.complete(messages, tool_schemas)
+            available_tools = [] if graph_exhausted else tool_schemas
+            response = model.complete(messages, available_tools)
+            if graph_exhausted:
+                tool_free_decision_attempts += 1
         except DeadlineExceeded:
             raise
         except ModelError as exc:
@@ -503,8 +510,16 @@ def run_planner_conversation(
         if step == max_steps:
             raise PlannerRoundBudgetExhausted(max_steps)
         messages.append(response.message)
+        exhausted_now = False
+        duplicate_graph = False
         for call in response.message.tool_calls:
-            if tool_calls_used >= max_calls:
+            if call.name == "capture_graph" and graph_exhausted:
+                duplicate_graph = True
+                result = _execute_planner_tool(
+                    restricted_executor, call, planner_run_id, evidence_ids, event_sink, step,
+                    skip_reason="already exhausted: no new capture data",
+                )
+            elif tool_calls_used >= max_calls:
                 result = ToolResult(
                     call.id, call.name, ToolStatus.SKIPPED, "planner tool call budget exhausted"
                 )
@@ -513,7 +528,19 @@ def run_planner_conversation(
                 result = _execute_planner_tool(
                     restricted_executor, call, planner_run_id, evidence_ids, event_sink, step
                 )
+                if call.name == "capture_graph" and _graph_page_exhausted(call, result):
+                    graph_exhausted = True
+                    exhausted_now = True
             messages.append(_format_tool_message(call, result, boundary))
+        if exhausted_now or duplicate_graph:
+            messages.append(Message(
+                "user",
+                "The capture graph read is complete for the current data. Its empty page "
+                "was a successful read, not an objective verdict. No more capture_graph "
+                "calls are available in this round. Return a JSON decision assigning a "
+                "different in-scope investigation task consistent with the objective; "
+                "for SQLi, continue with source and configuration review when appropriate.",
+            ))
     raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
 
 
@@ -524,6 +551,7 @@ def _execute_planner_tool(
     evidence_ids: set[str],
     event_sink: EventSink | None,
     step: int,
+    skip_reason: str | None = None,
 ) -> ToolResult:
     if event_sink is not None:
         event_sink.emit(
@@ -534,10 +562,13 @@ def _execute_planner_tool(
             arguments=call.arguments,
         )
     context = ToolContext(run_id=run_id, call_id=call.id, evidence_ids=frozenset(evidence_ids))
-    try:
-        result = executor.execute(call, context)
-    except Exception as exc:
-        result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
+    if skip_reason is not None:
+        result = ToolResult(call.id, call.name, ToolStatus.SKIPPED, skip_reason)
+    else:
+        try:
+            result = executor.execute(call, context)
+        except Exception as exc:
+            result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
     if result.ok and not result.findings and not result.synthetic:
         evidence_ids.add(call.id)
     if event_sink is not None:
@@ -561,6 +592,27 @@ def _execute_planner_tool(
                 reason=result.content,
             )
     return result
+
+
+def _graph_page_exhausted(call: ToolCall, result: ToolResult) -> bool:
+    if result.status is not ToolStatus.OK or not isinstance(call.arguments, dict):
+        return False
+    try:
+        page = json.loads(result.content)
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(page, dict)
+        and page.get("is_error") is False
+        and (
+            page.get("status") == "already_exhausted"
+            or (
+                page.get("status") == "ok"
+                and page.get("edges") == []
+                and page.get("next_after") == call.arguments.get("after", 0)
+            )
+        )
+    )
 
 
 def _format_tool_message(call: ToolCall, result: ToolResult, boundary: str) -> Message:
