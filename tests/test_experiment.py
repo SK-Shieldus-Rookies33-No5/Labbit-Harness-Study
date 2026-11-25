@@ -6,8 +6,9 @@ import copy
 import json
 import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
@@ -15,7 +16,7 @@ import base_harness.run_plan as exp
 from base_harness.errors import ConfigError
 from base_harness.run_db import RunDB
 from base_harness.run_plan import ExperimentError, load_experiment, run_experiment
-from base_harness.types import FinishReason, Message, ModelResponse, ObjectiveOutcome
+from base_harness.types import FinishReason, Message, ModelResponse, ObjectiveOutcome, ToolCall
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = {
@@ -618,6 +619,112 @@ def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeyp
     assert data["run_id"] == result.run_id and data["output"]["dir"].endswith("override")
     assert data["provider_selection"]["source"] == "config"
     assert not (tmp_path / "out").exists()  # out_dir 인자가 output.dir 을 덮어쓴다
+
+
+def test_auth_header_is_declarative_across_rounds(tmp_path, monkeypatch):
+    declaration = {"name": "Authorization", "value_env": "LAB_AUTH_HEADER"}
+    cfg = load_experiment(write(tmp_path, mutated(auth_header=declaration)))
+    monkeypatch.setenv("LAB_AUTH_HEADER", "canary-value-never-transmitted")
+    rounds = []
+
+    class Observer(Scripted):
+        def complete(self, messages, tools):
+            for message in messages:
+                assert "LAB_AUTH_HEADER" not in message.content
+                assert "canary-value-never-transmitted" not in message.content
+            try:
+                payload = json.loads(messages[-1].content)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and "remaining_budgets" in payload:
+                rounds.append((payload["round_index"], payload["metadata"]))
+            return super().complete(messages, tools)
+
+    result = run_experiment(cfg, model=Observer(), out_dir=tmp_path / "o")
+    text = result.effective_config_path.read_text()
+    assert json.loads(text)["auth_header"] == declaration
+    assert "canary-value-never-transmitted" not in text
+    assert [(i, m["declared_auth_header"], m["auth_header_status"]) for i, m in rounds] == [
+        (1, "Authorization", "declared_only"), (2, "Authorization", "declared_only")
+    ]
+
+
+def test_auth_header_rejects_inline_secret(tmp_path):
+    declaration = {"name": "Authorization", "value": "Bearer private-canary"}
+    with pytest.raises(exp.ExperimentError, match="auth_header") as err:
+        load_experiment(write(tmp_path, mutated(auth_header=declaration)))
+    assert "private-canary" not in str(err.value)
+
+
+def test_auth_header_requires_a_masked_credential_name(tmp_path):
+    with pytest.raises(ExperimentError, match="auth_header.name"):
+        load_experiment(write(tmp_path, mutated(auth_header={
+            "name": "X-Ordinary-Header", "value_env": "LAB_AUTH_HEADER"
+        })))
+
+
+def test_worker_uses_declared_auth_header_without_exposing_value(tmp_path, monkeypatch):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        cfg = load_experiment(write(tmp_path, mutated(
+            target={"base_url": base + "/", "allowed_hosts": [f"127.0.0.1:{server.server_port}"]},
+            auth_header={"name": "Authorization", "value_env": "LAB_AUTH_HEADER"},
+        )))
+        secret = "Bearer private-worker-secret"
+        monkeypatch.setenv("LAB_AUTH_HEADER", secret)
+
+        class AuthWorker(Scripted):
+            def __init__(self):
+                super().__init__(base)
+                self.sent = False
+
+            def complete(self, messages, tools):
+                assert all(secret not in message.content for message in messages)
+                if tools and any("experiment_auth" in message.content for message in messages):
+                    if not self.sent:
+                        self.sent = True
+                        return ModelResponse(Message("assistant", tool_calls=(
+                            ToolCall("auth-get", "http_request", {
+                                "url": base + "/", "auth_context_id": "experiment_auth"
+                            }),
+                        )), FinishReason.TOOL_CALLS)
+                    return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
+                return super().complete(messages, tools)
+
+        result = run_experiment(cfg, model=AuthWorker(), out_dir=tmp_path / "out")
+        assert seen == [secret]
+        assert secret not in result.effective_config_path.read_text()
+        assert secret.encode() not in Path(result.events_path).read_bytes()
+        assert all(secret not in path.read_text() for path in result.run_dir.rglob("*.jsonl"))
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_auth_header_requires_environment_value_before_run(tmp_path, monkeypatch):
+    cfg = load_experiment(write(tmp_path, mutated(
+        auth_header={"name": "Authorization", "value_env": "LAB_AUTH_HEADER"}
+    )))
+    monkeypatch.delenv("LAB_AUTH_HEADER", raising=False)
+    with pytest.raises(ExperimentError, match="auth_header.value_env"):
+        run_experiment(cfg, model=Scripted())
+    assert not (tmp_path / "out").exists()
 
 
 def test_incomplete_outcome_maps_to_exit_code(tmp_path):

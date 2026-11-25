@@ -10,7 +10,8 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
-from base_harness.errors import ModelError, PlanningError
+from base_harness.errors import ModelError
+from base_harness.errors import PlannerError as PlannerError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
@@ -35,10 +36,6 @@ from .iterative import (
     run_planner_conversation,
     validate_decision_payload,
 )
-
-
-class PlannerError(PlanningError):
-    """The planner failed or proposed an invalid plan; no tasks have started."""
 
 
 @dataclass(frozen=True, slots=True)

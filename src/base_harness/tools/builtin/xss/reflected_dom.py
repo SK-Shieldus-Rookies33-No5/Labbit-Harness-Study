@@ -31,10 +31,15 @@ from .browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
     BrowserObserver,
+    NetworkRequestBudgetExceeded,
     _result_valid,
     playwright_browser_observer,
 )
-from .evidence_criteria import classify_browser_proof, is_verified_script_string_probe
+from .evidence_criteria import (
+    classify_browser_proof,
+    is_verified_script_numeric_probe,
+    is_verified_script_string_probe,
+)
 from .http_chain import _origin, _sent_at
 from .verdict import XssObservationStore, bind_xss_scan_finding
 
@@ -166,15 +171,48 @@ def _verified_script_string_probe(
     )
 
 
-def _fields(query: str) -> dict[str, str]:
-    if ";" in query or re.search(r"%(?![a-fA-F0-9]{2})", query):
+def _verified_script_numeric_probe(
+    baseline: Record, probe: Record, parameter: str, marker: str, value: str | None
+) -> bool:
+    """Bind a vetted numeric-function breakout to same-run raw script evidence."""
+    if value is None:
+        return False
+    try:
+        original = _fields(urlsplit(baseline["request"]["url"]).query)[parameter]
+    except (KeyError, TypeError, ValueError):
+        return False
+    baseline_html, probe_html = _html(baseline), _html(probe)
+    return (
+        baseline_html is not None
+        and probe_html is not None
+        and is_verified_script_numeric_probe(
+            original_value=original,
+            probe_value=value,
+            probe_id=marker,
+            baseline_html=baseline_html,
+            probe_html=probe_html,
+        )
+    )
+
+
+def _fields(query: str, *, probe_parameter: str | None = None) -> dict[str, str]:
+    if (
+        ";" in query
+        or re.search(r"%(?![a-fA-F0-9]{2})", query)
+        or any(ord(char) < 32 or ord(char) == 127 for char in query)
+    ):
         raise ValueError
     pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict")
     fields = dict(pairs)
     if len(fields) != len(pairs) or any(not k.strip() or is_sensitive_name(k) for k in fields):
         raise ValueError
     for key, value in pairs:
-        if any(ord(c) < 32 or ord(c) == 127 for c in key + value) or mask_text(value) != value:
+        controls = {c for c in value if ord(c) < 32 or ord(c) == 127}
+        if (
+            any(ord(c) < 32 or ord(c) == 127 for c in key)
+            or (controls and (key != probe_parameter or not controls <= {"\t", "\n", "\r", "\f"}))
+            or mask_text(value) != value
+        ):
             raise ValueError
     return fields
 
@@ -228,7 +266,7 @@ def _linked(
         return None, ["지원되는 관찰 유형"]
     location = _input_location(mode, {"input_location": input_location})
     parts = [base_parts, probe_parts]
-    for url, page in zip((baseline_url, probe_url), parts, strict=True):
+    for index, (url, page) in enumerate(zip((baseline_url, probe_url), parts, strict=True)):
         path = unquote(page.path, errors="strict")
         if (
             mask_url(url) != url
@@ -239,7 +277,10 @@ def _linked(
         ):
             raise ValueError
         if mode == "dom":
-            _fields(page.query)
+            _fields(
+                page.query,
+                probe_parameter=parameter if index == 1 and location == "query" else None,
+            )
     if mode == "dom" and location == "fragment_query":
         if (
             baseline_url.partition("#")[0] != probe_url.partition("#")[0]
@@ -265,7 +306,8 @@ def _linked(
             missing.append("동일한 기준·프로브 서버 HTML")
     elif base_parts.fragment or probe_parts.fragment:
         raise ValueError
-    left, right = (_fields(p.query) for p in parts)
+    left = _fields(parts[0].query)
+    right = _fields(parts[1].query, probe_parameter=parameter)
     if (
         list(left) != list(right)
         or parameter not in left
@@ -442,6 +484,17 @@ def xss_browser_probe_tool(
             result = observe(probe_url)
             if result.blocked_requests:
                 return _blocked_browser_result(result, probe_id)
+        except NetworkRequestBudgetExceeded as exc:
+            return ToolOutput(
+                json.dumps({
+                    "error": "browser network request budget exhausted",
+                    "reason_code": exc.reason_code,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                    "denied": exc.denied,
+                }),
+                is_error=True,
+            )
         except Exception as exc:
             kind = type(exc).__name__
             return ToolOutput(
@@ -654,6 +707,7 @@ def _xss_verify_tool(
             *((EvidenceRef(observation_id, "브라우저 기준·프로브 관찰"),) if observation else ()),
         )
         script_string_probe = False
+        script_numeric_probe = False
         if missing:
             verdict, code = Verdict.REVIEW, "XSS_EVIDENCE_INCOMPLETE"
             rationale = "입력, HTML 응답, 브라우저 관찰의 연결이 불충분합니다."
@@ -661,22 +715,32 @@ def _xss_verify_tool(
             script_string_probe = mode == "reflected" and _verified_script_string_probe(
                 baseline, probe, arguments["parameter"], marker, value
             )
+            script_numeric_probe = mode == "reflected" and _verified_script_numeric_probe(
+                baseline, probe, arguments["parameter"], marker, value
+            )
             proof = classify_browser_proof(
                 observation,
                 baseline_required=True,
                 verified_script_string_probe=script_string_probe,
+                verified_script_numeric_probe=script_numeric_probe,
             )
             verdict, code = proof.verdict, proof.reason_code
             if verdict is Verdict.FAIL:
-                rationale = (
-                    "검토된 JavaScript 문자열 탈출 프로브가 인라인 스크립트에서 실행됐고 "
-                    "재방문 후에도 재현됐습니다."
-                    if script_string_probe and observation.get("dom_element_created") is False
-                    else (
+                if script_string_probe and observation.get("dom_element_created") is False:
+                    rationale = (
+                        "검토된 JavaScript 문자열 탈출 프로브가 인라인 스크립트에서 "
+                        "실행됐고 재방문 후에도 재현됐습니다."
+                    )
+                elif script_numeric_probe and observation.get("dom_element_created") is False:
+                    rationale = (
+                        "검토된 JavaScript 숫자 표현식 탈출 프로브가 인라인 스크립트에서 "
+                        "실행됐고 재방문 후에도 재현됐습니다."
+                    )
+                else:
+                    rationale = (
                         "기준 화면에서는 실행되지 않았고 "
                         "프로브 화면의 실행이 재방문 후 재현됐습니다."
                     )
-                )
             elif verdict is Verdict.PASS:
                 rationale = "프로브 값이 문자 그대로 표시됐고 관찰과 재방문 동안 실행이 없었습니다."
             elif code == "XSS_BROWSER_INCOMPLETE":
@@ -698,9 +762,11 @@ def _xss_verify_tool(
             missing_evidence=tuple(missing),
             limitations=("한 GET 입력과 한 브라우저 표시 경로에 한정한다.",),
             remediation=(
-                "JavaScript 문자열에 사용자 입력을 직접 연결하지 말고 문맥에 맞게 "
+                "JavaScript 코드에 사용자 입력을 직접 연결하지 말고 문맥에 맞게 "
                 "직렬화한다. 숫자 식별자는 숫자로 검증한다."
-                if verdict is Verdict.FAIL and mode == "reflected" and script_string_probe
+                if verdict is Verdict.FAIL and mode == "reflected" and (
+                    script_string_probe or script_numeric_probe
+                )
                 else "사용자 입력을 HTML로 해석하지 말고 텍스트로 삽입한다. "
                 "HTML이 필요하면 문맥별 인코딩과 허용 목록을 적용한다."
             ),

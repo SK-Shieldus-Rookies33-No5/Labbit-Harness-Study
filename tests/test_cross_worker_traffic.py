@@ -11,6 +11,7 @@ import pytest
 
 from base_harness.config import ToolLimits
 from base_harness.report.reporter import EvidenceBindingSpec, TrafficReporter, url_in_scope
+from base_harness.run_db import NAME, RunDB
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import TrafficStore
@@ -470,6 +471,7 @@ def test_markdown_labels_reference_snapshot(tmp_path: Path) -> None:
         auto_discover=False,
         out_dir=tmp_path,
     )
-    markdown = Path(revision.revision_markdown_path).read_text(encoding="utf-8")
+    assert revision.revision_markdown_path == ""
+    markdown = RunDB(tmp_path / NAME).report(RUN, "markdown", revision.revision).decode("utf-8")
     assert "기존 수집 기록 참조 (새 요청 아님)" in markdown
     assert "wA" in markdown

@@ -49,7 +49,7 @@ from .revalidation import (
     _mask_target_or_text,
     _utc_now_iso,
 )
-from .summary import impact_lines, impact_scope, summarize_findings
+from .summary import impact_lines, impact_scope, planner_diagnostic_rows, summarize_findings
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -767,6 +767,7 @@ def _render_revision_markdown(
            f"{_cell(str(result.settlement['reason']))} |"] if result.settlement else []),
         f"| 목표 | {_cell(result.objective.objective)} |",
         f"| 탐색 라운드 | {result.state.round_index} |",
+        *(f"| {label} | {value} |" for label, value in planner_diagnostic_rows(result)),
         f"| 실행한 작업 | {result.state.intents_executed} |",
         (
             f"| 총 단계 수 (계획기) | {result.state.steps_used} "

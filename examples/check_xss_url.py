@@ -15,7 +15,9 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,13 +26,15 @@ from uuid import uuid4
 
 from base_harness.app import Harness
 from base_harness.audit import read_events
-from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.protocols import PolicyGuard
 from base_harness.proxy_cookie_auth import (
     ProxyCookieCaptureError,
     capture_phpsessid_via_proxy,
 )
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.xss.browser_runtime import (
     REFLECTED_BROWSER_MAX_REQUESTS,
     STATIC_ASSET_SUFFIXES,
@@ -40,9 +44,39 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     playwright_browser_observer,
 )
 from base_harness.tools.builtin.xss.canary_tool import xss_canary_transfer_tool
+from base_harness.tools.builtin.xss.filter_profile import make_calibration
+from base_harness.tools.builtin.xss.goal_navigation import (
+    valid_goal_path,
+    xss_goal_navigation_tool,
+)
 from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
+from base_harness.tools.builtin.xss.probe_plan import _replace_fragment_marker, _replace_marker
 from base_harness.tools.transactions import TransactionStore
+from base_harness.traffic.proxy import HttpForwardProxy, ProxyConfig
+from base_harness.traffic.store import TrafficStore
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
+
+
+@contextmanager
+def _goal_proxy_context(
+    allowed_hosts: tuple[str, ...],
+    guard: PolicyGuard,
+    budget: NetworkRequestBudget,
+    max_requests: int,
+) -> Iterator[str]:
+    """Compose the traffic proxy outside the XSS Tool implementation layer."""
+    with (
+        TrafficStore(":memory:", max_body_bytes=1) as traffic,
+        HttpForwardProxy(
+            traffic,
+            allowed_hosts=allowed_hosts,
+            guard=guard,
+            run_id="xss-goal-browser",
+            config=ProxyConfig(max_total_requests=max_requests),
+            network_budget=budget,
+        ) as proxy,
+    ):
+        yield proxy.proxy_url
 
 
 def _call(call_id: str, name: str, arguments: dict[str, Any]) -> ModelResponse:
@@ -456,12 +490,25 @@ class XssFlow:
         max_probes: int = 1,
         payload_portfolio: str = "core",
         canary_cookie_transfer: bool = False,
+        deadline_monotonic: float | None = None,
+        skip_template_ids: tuple[str, ...] = (),
+        goal_url: str = "",
     ) -> None:
         if payload_portfolio not in {"core", "expanded"}:
             raise ValueError("payload_portfolio must be core or expanded")
         max_allowed = 3 if payload_portfolio == "core" else MAX_EXPANDED_PROBES
         if type(max_probes) is not int or not 1 <= max_probes <= max_allowed:
             raise ValueError(f"max_probes must be between 1 and {max_allowed}")
+        if (
+            not isinstance(skip_template_ids, tuple)
+            or len(skip_template_ids) > max_allowed
+            or any(
+                not isinstance(item, str)
+                or re.fullmatch(r"[a-z0-9_]{1,100}", item) is None
+                for item in skip_template_ids
+            )
+        ):
+            raise ValueError("skip_template_ids must contain bounded template IDs")
         self.url = url
         self.parameter = parameter
         self.mode = mode
@@ -470,8 +517,15 @@ class XssFlow:
         self.impact_max_cases = impact_max_cases
         self.marker_prefix = marker_prefix
         self.max_probes = max_probes
+        self.skip_template_ids = frozenset(skip_template_ids)
+        self.planner_max_probes = min(max_allowed, max_probes + len(self.skip_template_ids))
         self.payload_portfolio = payload_portfolio
         self.canary_cookie_transfer = canary_cookie_transfer
+        self.goal_url = goal_url
+        self.goal_stage = ""
+        self.goal_result: dict[str, Any] = {}
+        self.deadline_monotonic = deadline_monotonic
+        self.budget_stop_reason: str | None = None
         self.probe_id: str | None = None
         self.marker = "xssMarker" + uuid4().hex[:12]
         self.baseline_url = (
@@ -485,11 +539,20 @@ class XssFlow:
         self.marker_url = _replace_query(
             url, parameter, marker_prefix + self.marker, mode, self.input_location
         )
+        self.calibration_url = _replace_query(
+            url,
+            parameter,
+            marker_prefix + make_calibration(self.marker),
+            mode,
+            self.input_location,
+        )
+        self.calibrate = payload_portfolio == "expanded" and mode == "reflected"
         self.step = 0
         self.payload_attempted = False
         self.probe_entries: list[dict[str, str]] = []
         self.probe_history: list[dict[str, Any]] = []
         self.probe_index = 0
+        self.remaining_probe_indices: list[int] = []
         self.probe_stage = ""
         self.confirmed_probe_ids: tuple[str, str] | None = None
         self.confirmed_probe_template = ""
@@ -523,7 +586,9 @@ class XssFlow:
             return _call(
                 "marker", "http_request", self._http_args(self.marker_url)
             )
-        if step == 2:
+        if step == 2 and self.calibrate:
+            return _call("calibration", "http_request", self._http_args(self.calibration_url))
+        if step == (3 if self.calibrate else 2):
             arguments = {
                 "mode": self.mode,
                 "marker_call_id": "marker",
@@ -534,25 +599,30 @@ class XssFlow:
                 arguments["input_location"] = self.input_location
             if self.marker_prefix:
                 arguments["marker_prefix"] = self.marker_prefix
-            if self.max_probes > 1:
-                arguments["max_probes"] = self.max_probes
+            if self.planner_max_probes > 1:
+                arguments["max_probes"] = self.planner_max_probes
             if self.payload_portfolio != "core":
                 arguments["payload_portfolio"] = self.payload_portfolio
+            if self.calibrate and _tool_succeeded(messages, "calibration"):
+                arguments["calibration_call_id"] = "calibration"
             return _call(
                 "plan",
                 "xss_probe_plan",
                 arguments,
             )
-        if step == 3:
+        if step == (4 if self.calibrate else 3):
             ok, self.plan = _tool_result(messages, "plan")
             probes = self.plan.get("probes")
+            compact_plan = (
+                self.plan.get("request_encoding") == "source_call_marker_replacement_v1"
+            )
             plan_ready = (
                 ok
                 and self.plan.get("plan_status") == "ready"
                 and self.plan.get("source_call_id") == "marker"
                 and self.plan.get("mode") == self.mode
                 and type(self.plan.get("max_probe_requests")) is int
-                and 1 <= self.plan["max_probe_requests"] <= self.max_probes
+                and 1 <= self.plan["max_probe_requests"] <= self.planner_max_probes
                 and self.plan.get("target")
                 == _planned_target(self.url, self.parameter, self.mode, self.input_location)
                 and (
@@ -562,6 +632,18 @@ class XssFlow:
                 and isinstance(probes, list)
                 and len(probes) == self.plan["max_probe_requests"]
                 and all(isinstance(probe, dict) for probe in probes)
+                and self.plan.get("request_encoding") in {
+                    None, "source_call_marker_replacement_v1"
+                }
+                and (
+                    not compact_plan
+                    or (
+                        self.payload_portfolio == "expanded"
+                        and self.plan.get("replacement_marker") == self.marker
+                        and self.plan.get("marker_prefix") == self.marker_prefix
+                        and self.plan.get("auth_context_id") == self.auth_context_id
+                    )
+                )
             )
             if not plan_ready:
                 # A marker alone can document missing browser/payload evidence; no execution claim.
@@ -570,16 +652,33 @@ class XssFlow:
             seen_probe_ids: set[str] = set()
             for index, probe in enumerate(probes, 1):
                 probe_id = probe.get("probe_id")
-                request_args = probe.get("request_arguments")
+                if compact_plan:
+                    value = probe.get("value")
+                    if not isinstance(value, str) or len(value) > 1024:
+                        break
+                    planned_url = (
+                        _replace_fragment_marker(
+                            self.marker_url, self.parameter, self.marker, value
+                        )
+                        if self.input_location == "fragment_query"
+                        else _replace_marker(
+                            self.marker_url, self.parameter, self.marker, value,
+                            marker_prefix=self.marker_prefix,
+                        )
+                    )
+                else:
+                    request_args = probe.get("request_arguments")
+                    planned_url = (
+                        request_args.get("url") if isinstance(request_args, dict) else None
+                    )
                 if (
                     probe.get("request_tool") != "http_request"
                     or not isinstance(probe_id, str)
                     or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id)
                     or probe_id in seen_probe_ids
-                    or not isinstance(request_args, dict)
-                    or not isinstance(request_args.get("url"), str)
+                    or not isinstance(planned_url, str)
                     or not _planned_request_matches(
-                        self.url, request_args["url"], self.parameter,
+                        self.url, planned_url, self.parameter,
                         probe_id, self.mode, self.input_location,
                     )
                 ):
@@ -589,24 +688,46 @@ class XssFlow:
                 parsed.append({
                     "probe_id": probe_id,
                     "template_id": str(probe.get("template_id", "")),
-                    "url": request_args["url"],
+                    "family": str(
+                        probe.get(
+                            "family",
+                            probe.get("expected_browser_signal", {}).get("dom_tag", ""),
+                        )
+                    ),
+                    "variant_kind": str(probe.get("variant_kind", "core")),
+                    "url": planned_url,
                     "http_id": "probe" + suffix,
                     "browser_id": "browser" + suffix,
                     "verify_id": "verify" + suffix,
+                    "feedback_id": "feedback" + suffix,
                 })
             if len(parsed) != len(probes):
                 return _call("verify", f"xss_verify_{self.mode}", self._verify_args("marker"))
-            self.probe_entries = parsed
-            self.probe_id = parsed[0]["probe_id"]
-            self.payload_attempted = True
+            self.probe_entries = [
+                item for item in parsed
+                if item["template_id"] not in self.skip_template_ids
+            ][: self.max_probes]
+            if not self.probe_entries:
+                return _call("verify", f"xss_verify_{self.mode}", self._verify_args("marker"))
+            self.remaining_probe_indices = list(range(1, len(self.probe_entries)))
+            self.probe_id = self.probe_entries[0]["probe_id"]
             self.probe_stage = "await_http"
+            if self._time_exhausted():
+                self.budget_stop_reason = "time_budget"
+                self.probe_stage = "done"
+                return _call("verify", f"xss_verify_{self.mode}", self._verify_args("marker"))
+            self.payload_attempted = True
             return _call(
-                parsed[0]["http_id"],
+                self.probe_entries[0]["http_id"],
                 "http_request",
-                self._http_args(parsed[0]["url"]),
+                self._http_args(self.probe_entries[0]["url"]),
             )
         if self.probe_stage and self.probe_stage != "done":
             return self._next_probe_call(messages)
+        if self.goal_stage == "await_result":
+            _, self.goal_result = _tool_result(messages, "goal_navigation")
+            self.goal_stage = "done"
+            return self._after_confirmed_execution("Goal navigation check finished.")
         if self.canary_stage == "await_result":
             _, self.canary_result = _tool_result(messages, "canary_transfer")
             self.canary_stage = "done"
@@ -664,33 +785,91 @@ class XssFlow:
                 self.confirmed_probe_template = current["template_id"]
                 self.probe_id = current["probe_id"]
                 self.probe_stage = "done"
-                if self.impact_max_cases:
-                    self.capability_stage = "await_plan"
-                    args = {
-                        "baseline_call_id": "baseline",
-                        "probe_call_id": current["http_id"],
-                        "observation_call_id": current["browser_id"],
-                        "mode": self.mode,
-                        "parameter": self.parameter,
-                        "template_id": current["template_id"],
-                        "probe_id": current["probe_id"],
-                        "max_cases": self.impact_max_cases,
-                    }
-                    if self.mode == "dom":
-                        args["input_location"] = self.input_location
-                    return _call("cap_plan", "xss_capability_plan", args)
-                return self._finish_or_canary("Confirmed XSS execution.")
-            if not browser_ok or self.probe_index + 1 >= len(self.probe_entries):
+                return self._after_confirmed_execution("Confirmed XSS execution.")
+            if not browser_ok or not self.remaining_probe_indices:
                 self.probe_stage = "done"
                 return ModelResponse(
                     Message("assistant", "Bounded XSS probes finished."), FinishReason.STOP
                 )
-            self.probe_index += 1
+            if self.payload_portfolio == "core":
+                if self._time_exhausted():
+                    self.budget_stop_reason = "time_budget"
+                    self.probe_stage = "done"
+                    return ModelResponse(
+                        Message("assistant", "XSS check stopped at the time budget."),
+                        FinishReason.STOP,
+                    )
+                self.probe_index = self.remaining_probe_indices.pop(0)
+                next_probe = self.probe_entries[self.probe_index]
+                self.probe_id = next_probe["probe_id"]
+                self.probe_stage = "await_http"
+                return _call(
+                    next_probe["http_id"], "http_request", self._http_args(next_probe["url"])
+                )
+            self.probe_stage = "await_feedback"
+            return _call(
+                current["feedback_id"],
+                "xss_probe_feedback",
+                {
+                    "probe_call_id": current["http_id"],
+                    "probe_id": current["probe_id"],
+                    "parameter": self.parameter,
+                },
+            )
+        if self.probe_stage == "await_feedback":
+            ok, feedback = _tool_result(messages, current["feedback_id"])
+            if ok and feedback.get("status") in {"OBSERVED", "UNKNOWN"}:
+                self.probe_history[-1]["filter_feedback"] = {
+                    key: feedback[key]
+                    for key in (
+                        "status", "reason_code", "exact_reflection",
+                        "html_escaped_reflection", "tag_stripped_possible", "fingerprint",
+                    )
+                    if key in feedback
+                }
+            if self._time_exhausted():
+                self.budget_stop_reason = "time_budget"
+                self.probe_stage = "done"
+                return ModelResponse(
+                    Message("assistant", "XSS check stopped at the time budget."),
+                    FinishReason.STOP,
+                )
+            self.probe_index = self._choose_next_probe(feedback if ok else {})
             next_probe = self.probe_entries[self.probe_index]
             self.probe_id = next_probe["probe_id"]
             self.probe_stage = "await_http"
             return _call(next_probe["http_id"], "http_request", self._http_args(next_probe["url"]))
         raise RuntimeError("invalid XSS probe stage")
+
+    def _time_exhausted(self) -> bool:
+        return self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic
+
+    def _choose_next_probe(self, feedback: dict[str, Any]) -> int:
+        """Prioritize a different family after filtering; never discard a candidate."""
+        current = self.probe_entries[self.probe_index]
+        attempted_ids = {item["probe_id"] for item in self.probe_history}
+        attempted_families = [
+            item["family"]
+            for item in self.probe_entries
+            if item["probe_id"] in attempted_ids
+        ]
+        escaped = feedback.get("html_escaped_reflection") is True
+        stripped = feedback.get("tag_stripped_possible") is True
+        preferred_kinds = {
+            "tag_case", "tag_space", "tag_slash", "attr_quote", "attr_space",
+            "entity_handler",
+        }
+        def score(index: int) -> tuple[int, int, int, int]:
+            item = self.probe_entries[index]
+            return (
+                int(item["family"] == current["family"] and (escaped or stripped)),
+                attempted_families.count(item["family"]),
+                int(escaped and item["variant_kind"] not in preferred_kinds),
+                index,
+            )
+        chosen = min(self.remaining_probe_indices, key=score)
+        self.remaining_probe_indices.remove(chosen)
+        return chosen
 
     def _finish_or_canary(self, text: str) -> ModelResponse:
         if self.canary_cookie_transfer and self.confirmed_probe_ids:
@@ -713,6 +892,42 @@ class XssFlow:
                 arguments,
             )
         return ModelResponse(Message("assistant", text), FinishReason.STOP)
+
+    def _after_confirmed_execution(self, text: str) -> ModelResponse:
+        if self.goal_url and not self.goal_stage and self.confirmed_probe_ids:
+            probe_call_id, browser_call_id = self.confirmed_probe_ids
+            self.goal_stage = "await_result"
+            arguments = {
+                "baseline_call_id": "baseline",
+                "probe_call_id": probe_call_id,
+                "browser_call_id": browser_call_id,
+                "mode": self.mode,
+                "parameter": self.parameter,
+                "template_id": self.confirmed_probe_template,
+                "probe_id": self.probe_id,
+                "method": "GET",
+                "goal_url": self.goal_url,
+            }
+            if self.mode == "dom":
+                arguments["input_location"] = self.input_location
+            return _call("goal_navigation", "xss_goal_navigation", arguments)
+        if self.impact_max_cases and not self.capability_stage and self.confirmed_probe_ids:
+            probe_call_id, browser_call_id = self.confirmed_probe_ids
+            self.capability_stage = "await_plan"
+            arguments = {
+                "baseline_call_id": "baseline",
+                "probe_call_id": probe_call_id,
+                "observation_call_id": browser_call_id,
+                "mode": self.mode,
+                "parameter": self.parameter,
+                "template_id": self.confirmed_probe_template,
+                "probe_id": self.probe_id,
+                "max_cases": self.impact_max_cases,
+            }
+            if self.mode == "dom":
+                arguments["input_location"] = self.input_location
+            return _call("cap_plan", "xss_capability_plan", arguments)
+        return self._finish_or_canary(text)
 
     def _verify_args(self, probe_call_id: str, probe_id: str | None = None) -> dict[str, Any]:
         arguments = {
@@ -838,9 +1053,19 @@ def _run_attempt(
     marker_prefix: str,
     auth_store: AuthContextStore | None,
     auth_context_id: str,
+    network_budget: NetworkRequestBudget | None = None,
 ) -> dict[str, Any]:
     """Run one evidence-linked XSS check with fresh per-attempt IDs and policy."""
     canary_enabled = getattr(args, "canary_cookie_transfer", False)
+    goal_path = getattr(args, "goal_path", "") or ""
+    if goal_path and not valid_goal_path(goal_path):
+        raise ValueError("goal_path must be one exact queryless absolute path")
+    clean_parts = urlsplit(clean_target)
+    goal_url = (
+        urlunsplit((clean_parts.scheme, clean_parts.netloc, goal_path, "", ""))
+        if goal_path else ""
+    )
+    network_before = network_budget.snapshot() if network_budget is not None else None
     flow = XssFlow(
         args.url,
         args.parameter,
@@ -852,10 +1077,20 @@ def _run_attempt(
         max_probes=args.max_probes,
         payload_portfolio=getattr(args, "payload_portfolio", "core"),
         canary_cookie_transfer=canary_enabled,
+        deadline_monotonic=getattr(args, "deadline_monotonic", None),
+        skip_template_ids=tuple(getattr(args, "skip_template_ids", ())),
+        goal_url=goal_url,
     )
-    max_probe_calls = 3 + 3 * args.max_probes
+    adaptive = getattr(args, "payload_portfolio", "core") == "expanded"
+    max_probe_calls = (
+        3 + 3 * args.max_probes
+        + int(adaptive and args.mode == "reflected")
+        + (args.max_probes - 1 if adaptive else 0)
+    )
     max_capability_calls = 2 + 2 * args.impact_max_cases if args.characterize_impact else 0
-    max_tool_calls = max_probe_calls + max_capability_calls + int(canary_enabled)
+    max_tool_calls = (
+        max_probe_calls + max_capability_calls + int(canary_enabled) + int(bool(goal_url))
+    )
     config = HarnessConfig(
         loop=LoopLimits(
             max_steps=max_tool_calls + 1,
@@ -863,11 +1098,28 @@ def _run_attempt(
             repeat_call_limit=2,
             stop_after_findings=0,
         ),
-        tools=ToolLimits(timeout_s=45, max_response_bytes=262_144),
+        tools=ToolLimits(
+            timeout_s=45,
+            # The expanded planner returns the bounded catalog of probe values
+            # so later attempts can be ranked from observed responses. Keep
+            # room for catalog growth; source URLs are not repeated in the plan.
+            max_output_chars=65_536 if adaptive else ToolLimits().max_output_chars,
+            max_response_bytes=262_144,
+        ),
         policy=PolicyConfig(
             allowed_hosts=(allowed_host,),
-            allowed_url_paths=(target_path,),
+            allowed_url_paths=(target_path, goal_path) if goal_path else (target_path,),
             repeat_safe_get_targets=(clean_target,),
+            approvals=(
+                Approval(
+                    approval_ref="xss-goal-" + uuid4().hex[:12],
+                    tool="xss_goal_navigation",
+                    method="GET",
+                    url=goal_url,
+                    max_calls=1,
+                    note="Operator-selected exact same-origin goal path",
+                ),
+            ) if goal_url else (),
         ),
         log_dir=run_dir,
     )
@@ -882,6 +1134,7 @@ def _run_attempt(
                 repeat_safe_query_paths=browser_query_paths,
                 exact_display_or_queryless_get=True,
                 versioned_font_paths=versioned_font_paths,
+                network_budget=network_budget,
             )
         )
 
@@ -895,6 +1148,7 @@ def _run_attempt(
         xss_live_browser=True,
         xss_browser_policy=browser_policy,
         xss_browser_observer=browser_observer,
+        xss_network_budget=network_budget,
     )
     if canary_enabled:
         tools.append(
@@ -905,6 +1159,26 @@ def _run_attempt(
                 auth_store=auth_store,
                 external_static_origins=external_static_origins,
                 versioned_font_paths=versioned_font_paths,
+                network_budget=network_budget,
+            )
+        )
+    if goal_url:
+        goal_policy = replace(
+            config.policy,
+            allowed_url_paths=(target_path, goal_path, *browser_asset_paths),
+        )
+        tools.append(
+            xss_goal_navigation_tool(
+                store,
+                observations,
+                policy=goal_policy,
+                goal_url=goal_url,
+                auth_store=auth_store,
+                static_asset_paths=browser_asset_paths,
+                versioned_font_paths=versioned_font_paths,
+                external_static_origins=external_static_origins,
+                network_budget=network_budget,
+                proxy_context_factory=_goal_proxy_context,
             )
         )
     output = Harness(
@@ -922,8 +1196,9 @@ def _run_attempt(
         if event["event"] == "tool_result"
     }
     browser_error = None
-    for index in range(1, args.max_probes + 1):
-        browser_id = "browser" if index == 1 else f"browser_{index}"
+    for browser_id in results:
+        if re.fullmatch(r"browser(?:_[0-9]+)?", browser_id) is None:
+            continue
         browser_result = results.get(browser_id, {})
         if browser_result.get("status") != "error":
             continue
@@ -935,6 +1210,7 @@ def _run_attempt(
             "XSS_BROWSER_BLOCKED_REQUESTS",
             "XSS_BROWSER_TIMEOUT",
             "XSS_BROWSER_RUNTIME_ERROR",
+            "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED",
         }:
             browser_error = {
                 key: detail[key]
@@ -947,6 +1223,9 @@ def _run_attempt(
                     "blocked_other_origins",
                     "requests_seen",
                     "exception_type",
+                    "limit",
+                    "used",
+                    "denied",
                 )
                 if key in detail
             }
@@ -957,6 +1236,44 @@ def _run_attempt(
         key=lambda item: {"PASS": 1, "REVIEW": 2, "FAIL": 3}[item.verdict.value],
         default=None,
     )
+    attempted_probe_requests = sum(
+        bool(re.fullmatch(r"probe(?:_[0-9]+)?", call_id))
+        for call_id in results
+    )
+    requested_max_probes = getattr(args, "requested_max_probes", args.max_probes)
+    skipped_applicable = {
+        item.get("template_id")
+        for item in flow.plan.get("probes", [])
+        if isinstance(item, dict)
+        and item.get("template_id") in flow.skip_template_ids
+    }
+    attempted_or_skipped = attempted_probe_requests + len(skipped_applicable)
+    network_after = network_budget.snapshot() if network_budget is not None else None
+    network_denied_in_run = bool(
+        network_before is not None
+        and network_after is not None
+        and network_after["denied"] > network_before["denied"]
+    )
+    budget_stop_reason = (
+        "network_request_budget" if network_denied_in_run else flow.budget_stop_reason
+    )
+    if (
+        budget_stop_reason is None
+        and args.max_probes < requested_max_probes
+        and attempted_probe_requests >= args.max_probes
+        and type(flow.plan.get("available_template_count")) is int
+        and flow.plan["available_template_count"] > attempted_or_skipped
+        and not (finding and finding.verdict.value == "FAIL")
+    ):
+        budget_stop_reason = "probe_request_budget"
+    budget_exhausted = budget_stop_reason is not None
+    verdict = finding.verdict.value if finding else "REVIEW"
+    reason_code = finding.reason_code if finding else "NO_VERIFIER_FINDING"
+    missing_evidence = list(finding.missing_evidence) if finding else ["verifier finding"]
+    if budget_exhausted and verdict != "FAIL":
+        verdict = "REVIEW"
+        reason_code = "XSS_PROBE_BUDGET_EXHAUSTED"
+        missing_evidence.append("예산 때문에 시도하지 못한 실행 확인 구문")
     summary = {
         "target": clean_target,
         "mode": args.mode,
@@ -982,10 +1299,29 @@ def _run_attempt(
         "probe_id": flow.probe_id if flow.payload_attempted else None,
         "payload_attempted": flow.payload_attempted,
         "probe_attempts": flow.probe_history,
+        "probe_request_count": attempted_probe_requests,
+        "network_request_budget": network_after,
+        "network_requests_used": (
+            network_after["used"] - network_before["used"]
+            if network_after is not None and network_before is not None else None
+        ),
+        "budget_exhausted": budget_exhausted,
+        "budget_stop_reason": budget_stop_reason,
         "probe_plan": {
             "plan_status": flow.plan.get("plan_status"),
             "reason_code": flow.plan.get("reason_code"),
             "original_context": flow.plan.get("original_context"),
+            "filter_profile": flow.plan.get("filter_profile", {"status": "NOT_RUN"}),
+            "selection_strategy": flow.plan.get("selection_strategy"),
+            "available_template_count": flow.plan.get("available_template_count"),
+            "planned_template_count": flow.plan.get("max_probe_requests", 0),
+            "planned_new_template_count": len(flow.probe_entries),
+            "skipped_template_ids": sorted(flow.skip_template_ids),
+            "coverage_complete": (
+                type(flow.plan.get("available_template_count")) is int
+                and len(flow.probe_history) + len(skipped_applicable)
+                >= flow.plan["available_template_count"]
+            ),
             "template_ids": [
                 item.get("template_id")
                 for item in flow.plan.get("probes", [])
@@ -998,9 +1334,9 @@ def _run_attempt(
         },
         "tool_statuses": {key: value.get("status") for key, value in results.items()},
         "browser_error": browser_error,
-        "verdict": finding.verdict.value if finding else "REVIEW",
-        "reason_code": finding.reason_code if finding else "NO_VERIFIER_FINDING",
-        "missing_evidence": list(finding.missing_evidence) if finding else ["verifier finding"],
+        "verdict": verdict,
+        "reason_code": reason_code,
+        "missing_evidence": missing_evidence,
         "evidence_call_ids": [item.call_id for item in finding.evidence] if finding else [],
         "stop_reason": output.result.stop_reason.value,
         "artifacts": {
@@ -1053,6 +1389,38 @@ def _run_attempt(
                 "collector_network_sent": False,
                 "evidence_call_ids": [],
             }
+    if goal_url:
+        result = flow.goal_result
+        confirmed = finding is not None and finding.verdict.value == "FAIL"
+        if result.get("assessment") == "goal_navigation" and result.get("status") in {
+            "OBSERVED", "NOT_OBSERVED", "INCONCLUSIVE", "REVIEW",
+        }:
+            summary["goal_navigation"] = {
+                key: result[key]
+                for key in (
+                    "assessment", "status", "reason_code", "goal_path",
+                    "observation_complete", "baseline_stayed_source",
+                    "probe_reached_goal", "goal_response_status", "requests_seen",
+                    "blocked_requests", "request_limit_reached",
+                    "blocked_nonstatic_request", "blocked_before_goal",
+                    "blocked_after_goal", "blocked_post_goal_xhr",
+                    "blocked_disqualifying_request",
+                    "blocked_request_details",
+                    "source_probe_html_observed",
+                    "source_script_preserved",
+                    "browser_error_phase", "browser_error_type",
+                    "evidence_call_ids", "limitations",
+                )
+                if key in result
+            }
+        else:
+            summary["goal_navigation"] = {
+                "assessment": "goal_navigation",
+                "status": "INCONCLUSIVE" if confirmed else "NOT_RUN",
+                "reason_code": "XSS_GOAL_NOT_COMPLETED" if confirmed else "XSS_NOT_CONFIRMED",
+                "goal_path": goal_path,
+                "evidence_call_ids": [],
+            }
     return summary
 
 
@@ -1075,6 +1443,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--origin", help="HTTP(S) origin for a raw request, including its port")
     parser.add_argument("--parameter", help="Single selected parameter to replace")
     parser.add_argument("--mode", choices=("reflected", "dom", "stored"), default="reflected")
+    parser.add_argument(
+        "--goal-path",
+        metavar="/EXACT/PATH",
+        help="After verified XSS, separately observe navigation to one exact same-origin GET path",
+    )
     parser.add_argument(
         "--dom-input",
         choices=("fragment-query", "query"),
@@ -1176,13 +1549,27 @@ def main(argv: list[str] | None = None) -> int:
         help="After a verified XSS FAIL, run a bounded same-path syntax/capability profile",
     )
     parser.add_argument(
-        "--max-probes", type=int, choices=range(1, MAX_EXPANDED_PROBES + 1), default=1,
-        metavar=f"1..{MAX_EXPANDED_PROBES}",
-        help="Maximum vetted execution payloads to try per input (default: 1; core max: 3)",
+        "--max-probes", default="1", metavar="N|all",
+        help="Vetted payloads per input; all selects the full applicable catalog (default: 1)",
     )
     parser.add_argument(
         "--payload-portfolio", choices=("core", "expanded"), default="core",
         help="Core templates or a bounded expanded portfolio inspired by the reference corpus",
+    )
+    parser.add_argument(
+        "--probe-request-budget", type=int, default=64, metavar="N",
+        help="Maximum active payload GETs for this run, across static retries (default: 64)",
+    )
+    parser.add_argument(
+        "--network-request-budget", type=int, default=256, metavar="N",
+        help=(
+            "Maximum admitted HTTP Tool and routed browser requests, including "
+            "navigation, reloads, and assets (default: 256)"
+        ),
+    )
+    parser.add_argument(
+        "--time-budget-seconds", type=float, default=600, metavar="SECONDS",
+        help="Wall-clock cutoff for starting further payload probes (default: 600)",
     )
     parser.add_argument(
         "--canary-cookie-transfer", action="store_true",
@@ -1206,8 +1593,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", type=Path, default=Path("work/xss-url-checks"))
     args = parser.parse_args(argv)
-    if args.payload_portfolio == "core" and args.max_probes > 3:
-        parser.error("--max-probes above 3 requires --payload-portfolio expanded")
+    catalog_limit = 3 if args.payload_portfolio == "core" else MAX_EXPANDED_PROBES
+    if args.max_probes == "all":
+        args.max_probes = catalog_limit
+    elif str(args.max_probes).isdigit() and 1 <= int(args.max_probes) <= catalog_limit:
+        args.max_probes = int(args.max_probes)
+    else:
+        parser.error(f"--max-probes must be 1..{catalog_limit} or all")
+    if (
+        args.probe_request_budget < 1
+        or not 1 <= args.network_request_budget <= 4096
+        or not 0 < args.time_budget_seconds <= 86_400
+    ):
+        parser.error(
+            "probe and network budgets must be positive; time budget must be within one day"
+        )
+    args.requested_max_probes = args.max_probes
+    args.max_probes = min(args.max_probes, args.probe_request_budget)
     if args.capture_phpsessid_proxy != bool(args.capture_auth_marker):
         parser.error("--capture-phpsessid-proxy requires --capture-auth-marker, and vice versa")
 
@@ -1262,6 +1664,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--dom-input query requires --mode dom")
     if args.preserve_original_value and args.mode != "reflected":
         parser.error("--preserve-original-value requires --mode reflected")
+    if args.goal_path and (args.mode != "reflected" or not valid_goal_path(args.goal_path)):
+        parser.error("--goal-path needs reflected mode and one exact queryless path")
     input_location = args.dom_input.replace("-", "_") if args.mode == "dom" else "query"
     try:
         clean_target, allowed_host = _target(args.url, args.parameter, args.mode, input_location)
@@ -1351,9 +1755,20 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
+    args.deadline_monotonic = time.monotonic() + args.time_budget_seconds
+    network_budget = NetworkRequestBudget(args.network_request_budget)
+    remaining_probe_budget = args.probe_request_budget
     history: list[dict[str, Any]] = []
+    summary: dict[str, Any] | None = None
     active_assets = browser_asset_paths
     for attempt in range(1, _MAX_REVIEW_ATTEMPTS + 1):
+        if (
+            remaining_probe_budget <= 0
+            or network_budget.remaining <= 0
+            or time.monotonic() >= args.deadline_monotonic
+        ):
+            break
+        args.max_probes = min(args.requested_max_probes, remaining_probe_budget)
         run_dir = args.out_dir / ("xssRun" + uuid4().hex[:12])
         summary = _run_attempt(
             args,
@@ -1370,7 +1785,9 @@ def main(argv: list[str] | None = None) -> int:
             marker_prefix=marker_prefix,
             auth_store=auth_store,
             auth_context_id=auth_context_id,
+            network_budget=network_budget,
         )
+        remaining_probe_budget -= summary["probe_request_count"]
         completed = summary["stop_reason"] == "completed"
         added_assets = (
             _recoverable_browser_assets(summary["browser_error"], active_assets, target_path)
@@ -1379,6 +1796,9 @@ def main(argv: list[str] | None = None) -> int:
                 and completed
                 and summary["verdict"] == "REVIEW"
                 and attempt < _MAX_REVIEW_ATTEMPTS
+                and remaining_probe_budget > 0
+                and network_budget.remaining > 0
+                and time.monotonic() < args.deadline_monotonic
             )
             else ()
         )
@@ -1423,6 +1843,36 @@ def main(argv: list[str] | None = None) -> int:
             break
         active_assets = _browser_asset_paths([*active_assets, *added_assets], target_path)
 
+    if summary is None:
+        budget_reason = (
+            "network_request_budget" if network_budget.remaining <= 0
+            else "probe_request_budget" if remaining_probe_budget <= 0
+            else "time_budget"
+        )
+        print(json.dumps({
+            "target": clean_target,
+            "mode": args.mode,
+            "parameter": args.parameter,
+            "payload_attempted": False,
+            "probe_request_count": 0,
+            "network_request_budget": network_budget.snapshot(),
+            "network_requests_used": 0,
+            "budget_exhausted": True,
+            "budget_stop_reason": budget_reason,
+            "verdict": "REVIEW",
+            "reason_code": "XSS_PROBE_BUDGET_EXHAUSTED",
+            "missing_evidence": ["예산 때문에 시작하지 못한 실행"],
+            "stop_reason": "budget_exhausted",
+            "artifacts": {},
+            "recovery": {
+                "auto_static_recovery_enabled": args.auto_static_recovery,
+                "attempt_count": 0,
+                "max_attempts": _MAX_REVIEW_ATTEMPTS,
+                "action": budget_reason,
+                "history": [],
+            },
+        }, ensure_ascii=False, indent=2))
+        return 1
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if completed else 1
 

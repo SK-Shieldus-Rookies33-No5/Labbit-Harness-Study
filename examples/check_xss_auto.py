@@ -17,8 +17,8 @@ from base_harness.browser_proxy_session import capture_phpsessid_with_browser
 from base_harness.proxy_cookie_auth import ProxyCookieCaptureError
 from base_harness.redaction import is_sensitive_name, mask_text
 from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.xss.goal_navigation import valid_goal_path
 from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
-from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
 
 if __package__:
     from .check_xss_url import (
@@ -29,6 +29,7 @@ if __package__:
         _browser_versioned_font_paths,
         _target,
     )
+    from .explore_xss_url import _probe_limit
     from .explore_xss_url import main as explore_main
 else:
     from check_xss_url import (
@@ -39,6 +40,7 @@ else:
         _browser_versioned_font_paths,
         _target,
     )
+    from explore_xss_url import _probe_limit
     from explore_xss_url import main as explore_main
 
 _PARAMETER = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-\[\]]{0,79}\Z")
@@ -79,6 +81,14 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-linked-path", action="append", default=[], metavar="/EXACT/PATH",
         help="Optional approved, repeat-safe linked GET path",
     )
+    parser.add_argument(
+        "--goal-path", metavar="/EXACT/PATH",
+        help="After confirmed XSS, separately observe one exact same-origin navigation goal",
+    )
+    parser.add_argument(
+        "--preserve-seed-parameter", metavar="NAME",
+        help="Keep this record-key value while probing a repeat-safe detail URL",
+    )
     parser.add_argument("--browser-asset-path", action="append", default=[])
     parser.add_argument("--browser-asset-paths-file", type=Path)
     parser.add_argument("--browser-repeat-safe-read-path", action="append", default=[])
@@ -89,12 +99,24 @@ def main(argv: list[str] | None = None) -> int:
         help="After confirmed XSS, run bounded syntax and capability probes",
     )
     parser.add_argument(
-        "--max-probes", type=int, choices=range(1, MAX_EXPANDED_PROBES + 1), default=1,
-        help="Maximum vetted execution payloads per candidate (default: 1; core max: 3)",
+        "--max-probes", default="1", metavar="N|all",
+        help="Maximum vetted execution payloads per candidate, or all applicable (default: 1)",
     )
     parser.add_argument(
         "--payload-portfolio", choices=("core", "expanded"), default="core",
         help="Core templates or bounded expanded automatic execution templates",
+    )
+    parser.add_argument(
+        "--probe-request-budget", type=int, default=64, metavar="N",
+        help="Campaign budget for active execution-payload GETs (default: 64)",
+    )
+    parser.add_argument(
+        "--network-request-budget", type=int, default=256, metavar="N",
+        help="Shared HTTP Tool and routed browser request budget (default: 256)",
+    )
+    parser.add_argument(
+        "--time-budget-seconds", type=int, default=600, metavar="SECONDS",
+        help="Campaign wall-clock cutoff after login capture (default: 600)",
     )
     parser.add_argument(
         "--canary-cookie-transfer", action="store_true",
@@ -106,12 +128,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", type=Path, default=Path("work/xss-explorations"))
     args = parser.parse_args(argv)
-    if args.payload_portfolio == "core" and args.max_probes > 3:
-        parser.error("--max-probes above 3 requires --payload-portfolio expanded")
-    if args.payload_portfolio == "expanded" and args.max_candidates * args.max_probes > 64:
-        parser.error("expanded portfolio allows at most 64 candidate-probe attempts per run")
+    try:
+        args.max_probes = _probe_limit(args.max_probes, args.payload_portfolio)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if (
+        args.probe_request_budget < 1
+        or not 1 <= args.network_request_budget <= 4096
+        or args.time_budget_seconds < 1
+    ):
+        parser.error("probe, network, and time budgets must be within their allowed ranges")
     try:
         names = _validate_seed_url(args.url)
+        if args.preserve_seed_parameter and args.preserve_seed_parameter not in names:
+            raise ValueError("--preserve-seed-parameter must name a seed query input")
+        if args.goal_path and not valid_goal_path(args.goal_path):
+            raise ValueError("--goal-path must be one exact queryless absolute path")
         if len(args.allow_linked_path) > 8:
             raise ValueError("at most 8 exact linked GET paths are allowed")
         if args.allow_linked_path:
@@ -167,11 +199,18 @@ def main(argv: list[str] | None = None) -> int:
         "--max-candidates", str(args.max_candidates),
         "--max-probes", str(args.max_probes),
         "--payload-portfolio", args.payload_portfolio,
+        "--probe-request-budget", str(args.probe_request_budget),
+        "--network-request-budget", str(args.network_request_budget),
+        "--time-budget-seconds", str(args.time_budget_seconds),
         "--auto-static-recovery",
         "--out-dir", str(args.out_dir),
     ]
     for path in args.allow_linked_path:
         explore_args.extend(("--allow-linked-path", path))
+    if args.goal_path:
+        explore_args.extend(("--goal-path", args.goal_path))
+    if args.preserve_seed_parameter:
+        explore_args.extend(("--preserve-seed-parameter", args.preserve_seed_parameter))
     for path in args.browser_asset_path:
         explore_args.extend(("--browser-asset-path", path))
     if args.browser_asset_paths_file:

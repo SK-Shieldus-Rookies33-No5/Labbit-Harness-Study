@@ -40,7 +40,7 @@ from base_harness.types import (
     to_jsonable,
 )
 
-from .summary import impact_lines, impact_scope, summarize_findings
+from .summary import impact_lines, impact_scope, planner_diagnostic_rows, summarize_findings
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 RUN_REPORT_JSON_NAME = "run-report.json"
@@ -429,6 +429,7 @@ def render_report_json(
         "run_id": result.run_id,
         "status": result.status.value,
         "stop_reason": result.stop_reason.value,
+        **mask_export_mapping(result.planner_diagnostics()),
         "completed": result.completed,
         "objective_outcome": result.objective_outcome.value,
         "settlement": mask_export_mapping(result.settlement),
@@ -502,6 +503,7 @@ def render_report_markdown(
            f"{cell(str(result.settlement['reason']))}"] if result.settlement else []),
         f"- **목표:** {cell(result.objective.objective)}",
         f"- **탐색 라운드:** {result.state.round_index}",
+        *(f"- **{label}:** {value}" for label, value in planner_diagnostic_rows(result)),
         f"- **실행한 작업:** {result.state.intents_executed}",
         f"- **총 단계 수 (계획기 + 워커):** {result.state.steps_used} "
         f"(계획기={result.state.planner_steps_used})",

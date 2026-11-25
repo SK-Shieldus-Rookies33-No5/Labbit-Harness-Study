@@ -1,5 +1,7 @@
 # experiments/ — 실험 설정(입력 전용)
 
+수정 일시: 2026-11-25 17:21 KST (UTC+09:00)
+
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
 
@@ -21,6 +23,7 @@
 | `schema_version` | O | 반드시 `"experiment-1"` |
 | `name` | O | `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`; run_id 접두사 |
 | `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환. `{{ENV:VARIABLE_NAME}}`은 실행 시 환경 변수로 치환하며 유효 설정에는 원래 자리표시자만 기록 |
+| `auth_header` | 선택 | 예: `{"name":"Authorization","value_env":"LAB_AUTH_HEADER"}`. 마스킹 대상인 인증 헤더 이름과 환경 변수 **이름**만 선언한다. `check`와 유효 설정에는 선언이 남고, 매 라운드 플래너에는 헤더 이름과 `declared_only` 상태만 전달된다. `run`은 환경 변수 값이 없거나 잘못되면 실행 전에 오류를 낸다. 워커는 `auth_context_id: "experiment_auth"`로 대상 origin에 보내는 HTTP 요청에 인증 헤더를 사용할 수 있다. 인증값은 모델 입력·도구 인자에 넣지 않는다. |
 | `target` | O | `{"base_url": "http://host:port/", "allowed_hosts": ["host:port"]}` — 사용자가 직접 선언한 대상만. `allowed_hosts`에 대상 호스트가 있어야 함 |
 | `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `min_intent_steps`(0–200) `min_intent_tool_calls`(0–1000) `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 두 `min_intent_*` 값은 각각 `loop.max_steps`·`loop.max_tool_calls` 이하. 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/runtime/execution-limits.md](../docs/runtime/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/runtime/execution-limits.md)) |

@@ -1,5 +1,7 @@
 # XSS 반복 점검과 목표 분리
 
+수정 일시: 2026-11-25 14:26 KST (UTC+09:00)
+
 이 문서는 `examples/check_xss_url.py`와 `examples/explore_xss_url.py`의 현재 실행 규칙을 설명한다. 이 CLI들은 프로그램이 정한 순서로 Tool을 호출한다. 공통 `Harness.run_iterative()`의 LLM Planner·Worker 엔진에 연결된 실행은 아니다.
 
 공통 엔진에서는 별도의 연결 단계로 `xss_surface_map`의 구조화 후보를 다음 Planner 라운드에 전달한다. 선택한 `candidate_id`의 결과는 새 Worker의 XSS Finding과 새 HTTP 증거에 연결해 기록한다. 이 기능은 `check_xss_url.py` CLI의 자동 실행 순서나 아래 정적 복구 규칙을 바꾸지 않는다. 공통 엔진의 `completed`는 목표 실행 종료를 뜻하며 XSS `PASS`나 서비스 전체 안전 판정이 아니다.
@@ -9,18 +11,19 @@
 | 목표 | 시작 조건 | 완료 근거 | 현재 구현 |
 | --- | --- | --- | --- |
 | XSS 판정 | 운영자가 지정한 한 입력 파라미터·표시 경로 | 같은 실행의 HTTP·브라우저 증거로 `PASS`/`FAIL`/`REVIEW` | 반사형·DOM형 GET에 구현 |
-| 단계별 실행 구문 시험 | `--max-probes 2` 또는 `3` 지정 | 입력 문맥에 맞는 검토된 구문을 순서대로 시험하고, 각 구문의 판정과 증거 호출 ID를 기록 | 반사형·DOM형 GET에 구현, 기본값 1개 |
+| 단계별 실행 구문 시험 | `--max-probes all --payload-portfolio expanded` 지정 | 입력 문맥과 필터 변환 결과에 따라 검토된 구문의 순서를 조정하고, 각 구문의 판정과 증거 호출 ID를 기록 | 반사형·DOM형 GET에 구현, 기본값 1개 |
 | 영향 특성 확인 | 같은 실행에서 XSS `FAIL` 확인, `--characterize-impact` 지정 | 사례별 `OBSERVED`/`NOT_OBSERVED`/`INCONCLUSIVE`와 증거 호출 ID | 반사형·DOM형 GET에 구현 |
 | 검증용 쿠키 전송 확인 | 같은 실행에서 XSS `FAIL` 확인, `--canary-cookie-transfer` 지정 | 브라우저에서 합성 쿠키 전송 요청이 발생했는지 로컬 차단 지점에서 관찰 | 반사형·DOM형 GET에 선택적으로 구현 |
+| 정확한 경로 이동 확인 | 같은 실행에서 XSS `FAIL` 확인, `--goal-path /EXACT/PATH` 지정 | 기준 화면은 원래 경로에 머물고 프로브 화면만 지정 경로에 도착했는지 별도로 기록 | 반사형 GET에 선택적으로 구현 |
 | CTF 플래그 획득 | 별도 CTF 목표·범위와 취약점 근거 | 실제 플래그 획득·검증 증거 | 미구현 |
 
 XSS `FAIL`은 해당 표시 경로에서 스크립트 실행이 확인됐다는 뜻이다. `document.cookie`가 비어 있지 않다는 관찰은 **스크립트에서 읽을 수 있는 쿠키가 존재한다**는 뜻에만 한정한다. 세션 쿠키 탈취, 세션 재사용, 다른 사용자 권한 또는 플래그 획득을 뜻하지 않는다. 쿠키 값과 응답 본문은 영향 결과에 기록하지 않는다.
 
 ## 단계별 실행 구문 시험
 
-`--max-probes`는 입력 후보 하나에서 시도할 최대 구문 수다. 기본값은 1, 상한은 3이다. `xss_probe_plan`이 고유 마커의 반사 위치와 입력 문맥을 확인한 뒤, 그 문맥에 맞는 검토된 HTML 요소·이벤트·JavaScript 문자열 구문을 계획한다. CLI는 각 구문에 대해 `http_request` → `xss_browser_probe` → `xss_verify_reflected` 또는 `xss_verify_dom` 순서로 실행한다. 브라우저 관찰과 검증 결과가 모두 연결된 첫 `FAIL`에서 실행 구문 시험을 멈춘다. 앞선 구문의 `PASS`는 **그 구문·표시 경로의 관찰 결과**이지, 다른 구문이나 서비스 전체의 안전성 판정이 아니다.
+`--max-probes`는 입력 후보 하나에서 시도할 최대 구문 수다. 기본값은 1이고 `core`의 상한은 3이다. `--payload-portfolio expanded --max-probes all`은 문맥에 적용 가능한 검토된 카탈로그 전체를 요청한다. 반사형에서는 실행되지 않는 보정 문자열의 문자 변환과 각 프로브 HTTP 응답의 필터 힌트를 다음 구문의 우선순위에 사용한다. CLI는 각 구문에 대해 `http_request` → `xss_browser_probe` → `xss_verify_reflected` 또는 `xss_verify_dom` 순서로 실행한다. 브라우저 관찰과 검증 결과가 모두 연결된 첫 `FAIL`에서 실행 구문 시험을 멈춘다. 앞선 구문의 `PASS`는 **그 구문·표시 경로의 관찰 결과**이지, 다른 구문이나 서비스 전체의 안전성 판정이 아니다.
 
-결과의 `probe_attempts`와 `probe_plan.attempted_template_ids`에 실제 시도 순서가 남는다. HTTP·브라우저·검증 증거가 부족한 `REVIEW`는 `FAIL`로 승격하지 않는다. 브라우저 자체가 오류를 반환하면 뒤 구문을 무작정 실행하지 않고 중단한다. 원래 마커가 지원되는 문맥에 없으면 구문을 만들지 않는다. 공개 payload 목록을 그대로 대량 재생하는 기능은 없으며, 저장형 XSS의 반복 쓰기도 이 두 CLI에서 지원하지 않는다.
+결과의 `probe_attempts`와 `probe_plan.attempted_template_ids`에 실제 시도 순서가 남는다. `probe_plan.filter_profile`은 입력 변환의 관찰 결과이고 판정 근거가 아니다. `probe_plan.coverage_complete`로 적용 가능한 구문을 모두 시도했는지 확인한다. HTTP·브라우저·검증 증거가 부족한 `REVIEW`는 `FAIL`로 승격하지 않는다. 브라우저 자체가 오류를 반환하면 뒤 구문을 무작정 실행하지 않고 중단한다. 원래 마커가 지원되는 문맥에 없으면 구문을 만들지 않는다. 공개 payload 목록을 그대로 대량 재생하는 기능은 없으며, 저장형 XSS의 반복 쓰기도 이 두 CLI에서 지원하지 않는다. 구문 목록과 별도 요청·시간 예산은 [포트폴리오 문서](xss-payload-portfolio.md)를 본다.
 
 ## `REVIEW` 복구
 
@@ -45,6 +48,10 @@ XSS `FAIL`은 해당 표시 경로에서 스크립트 실행이 확인됐다는 
 `--canary-cookie-transfer`는 검증된 `FAIL` 뒤에만 실행한다. 도구는 전용 브라우저에 읽기 가능한 합성 쿠키를 넣고, 성공한 구문의 입력 문맥을 유지한 채 **그 합성 쿠키만** 전송하려는 고정 JavaScript를 시험한다. 수신 주소는 예약된 `.invalid` 도메인이며 브라우저의 요청 가로채기 지점에서 즉시 차단한다. 따라서 `OBSERVED`는 합성 쿠키를 담은 전송 **시도**를 브라우저에서 관찰했다는 뜻이다. 수신 서버로 실제 전송됐거나 로그인 세션 쿠키를 탈취했다는 뜻이 아니다. 결과에는 상태, 관찰 여부, 증거 호출 ID, 제한 사항을 남기고 쿠키 값이나 요청 URL은 남기지 않는다.
 
 `NOT_OBSERVED`는 이 구문에서 합성 쿠키 전송 시도가 관찰되지 않았다는 뜻이며 XSS `PASS`가 아니다. 페이지 리소스 차단, 실행 오류, 연결 증거 부족 등으로 시험을 끝내지 못하면 `INCONCLUSIVE` 또는 `REVIEW`로 기록한다. 이 시험은 XSS 판정 자체를 바꾸지 않는다. 실제 세션 쿠키 추출·외부 전송·플래그 회수 기능은 구현 범위 밖이다. 인증 쿠키가 `HttpOnly`인지도 이 시험만으로 알 수 없다.
+
+## 정확한 경로 이동 확인
+
+`--goal-path /exam18/location.php`는 같은 실행에서 XSS `FAIL`이 확인된 뒤에만 동작한다. 성공한 입력 문맥을 유지하며 고정된 같은 출처 경로로 한 번 이동을 시도한다. 별도 `goal_navigation.status`는 `OBSERVED`(기준 화면은 원래 경로에 머물고 프로브 화면은 지정 경로의 HTML 문서에 도착), `NOT_OBSERVED`(관찰은 완료됐지만 도착하지 않음), `REVIEW` 또는 `INCONCLUSIVE`(증거 부족)로 기록한다. 이 결과는 XSS 판정과 별개다. 목표 페이지 본문, 플래그, 쿠키 값은 수집하지 않는다. 경로는 query와 fragment 없는 정확한 절대 경로 하나만 허용한다.
 
 ## 로컬 실행 예시
 

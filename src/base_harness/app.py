@@ -675,6 +675,7 @@ class Harness:
         proxy_config: ProxyConfig | None = None,
         original_receipt_public_key: bytes | None = None,
         private_sqlmap: tuple[Path, int, float] | None = None,
+        worker_auth_header: tuple[str, str, str] | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -694,6 +695,7 @@ class Harness:
         self._private_sqlmap = private_sqlmap
         self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
+        self._worker_auth_header = worker_auth_header
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
@@ -1261,6 +1263,9 @@ class Harness:
             ).verify_and_bind(result, out_dir=run_dir, **options)
 
         try:
+            if db_path.exists():
+                # Prepare restored DELETE-mode archives before pinning the traffic snapshot.
+                RunDB(db_path).initialize(result.run_id)
             store = TrafficStore(db_path, read_only=True)
         except FileNotFoundError:
             revision = render(None, "not_configured")
@@ -1523,6 +1528,9 @@ class Harness:
 
         run_store = TransactionStore()
         run_auth_store = AuthContextStore()
+        if self._worker_auth_header is not None:
+            name, value, origin = self._worker_auth_header
+            run_auth_store.register("experiment_auth", origin=origin, headers={name: value})
         active_proxy_url: HttpForwardProxy | None = None
 
         def proxy_url_source() -> HttpForwardProxy | None:
@@ -1569,6 +1577,9 @@ class Harness:
                 timeout_s=self._private_sqlmap[2], auth_store=run_auth_store,
             ) if self._private_sqlmap else None),
             document_hashes=spec.document_hashes,
+            experiment_auth_name=(
+                self._worker_auth_header[0] if self._worker_auth_header is not None else None
+            ),
         )
 
         def open_resources() -> Callable[[], None]:
@@ -2013,6 +2024,7 @@ class _LoopIntentWorker:
         candidate_policy: PolicyConfig | None = None,
         private_sqlmap_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
+        experiment_auth_name: str | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -2027,6 +2039,7 @@ class _LoopIntentWorker:
         self._output_guard = output_guard
         self._run_dir = run_dir
         self._document_hashes = dict(document_hashes or {})
+        self._experiment_auth_name = experiment_auth_name
 
     def execute_intent(
         self,
@@ -2073,6 +2086,14 @@ class _LoopIntentWorker:
         ]
         if intent.target:
             prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
+        if self._experiment_auth_name is not None:
+            prompt_parts.append(
+                "This experiment has an operator-provided authentication header named "
+                f"{self._experiment_auth_name}. For authenticated HTTP tool calls, set "
+                "auth_context_id to experiment_auth. The credential is held by the HTTP "
+                "tool; do not supply its value or combine this context with session_id. "
+                "Omit auth_context_id for anonymous requests."
+            )
         if intent.candidate_id:
             prompt_parts.append(
                 f"Selected XSS input candidate: {intent.candidate_id}. "
