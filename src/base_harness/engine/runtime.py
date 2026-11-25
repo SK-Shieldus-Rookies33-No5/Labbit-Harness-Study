@@ -177,8 +177,10 @@ class ExplorationEngine:
         permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
+        capability_digest: str | None = None,
     ) -> None:
         self._monotonic = monotonic
+        self._capability_digest = capability_digest
         self._planner = planner
         self._worker = worker
         self._planner_executor = planner_executor
@@ -321,6 +323,7 @@ class ExplorationEngine:
 
         emit(
             EngineEventType.ENGINE_RUN_STARTED,
+            **({"capability_digest": self._capability_digest} if self._capability_digest else {}),
             objective=objective_spec.objective,
             constraints=objective_spec.constraints,
             scope=objective_spec.scope,

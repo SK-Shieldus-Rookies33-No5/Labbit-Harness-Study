@@ -18,6 +18,8 @@ class ToolRegistry:
         self._allow_run_archive = allow_run_archive
 
     def register(self, spec: ToolSpec) -> None:
+        if spec.name.startswith("text_"):
+            raise ToolRegistrationError("text_ namespace reserved for private supplied-text tools")
         if spec.name in REVIEW_TOOL_NAMES and not self._allow_run_archive:
             raise ToolRegistrationError("tool name reserved for run archive adapters")
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,63}", spec.name):

@@ -34,6 +34,11 @@ getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/a
 }
 ```
 
-`allowed_tools`가 `null`이면 계획 작업이 허용한 도구를 그대로 쓴다. 빈 배열이면 도구를 사용하지 않는다. 목록은 작업의 도구 목록과 교집합을 취하므로 프로필이 권한을 늘릴 수 없다. `skill_paths`는 저장소의 명시적 `skills/` 루트에 대한 상대 경로다. 빈 배열이면 추가 지시가 없다. 파일의 지시문은 나열된 순서대로 기존 작업 지시 뒤에 들어간다.
+`allowed_tools`가 `null`이면 계획 작업이 허용한 공용 도구를 그대로 쓴다. 빈 배열이면 공용 도구를 사용하지 않는다. 목록은 작업의 공용 도구 목록과 교집합을 취한다. `skill_paths`는 저장소의 명시적 `skills/` 루트에 대한 상대 경로다. 빈 배열이면 추가 지시가 없다. 파일의 지시문은 나열된 순서대로 기존 작업 지시 뒤에 들어간다.
+
+문서 비교 도구 추가 절차:
+
+1. **새 이름 또는 설정**: `text_tools/`에 manifest JSON을 추가하고 `eligible_profiles`와 문서 프로필의 `private_tools`를 모두 지정한다. `allowed_tools: []`와 선택 카드가 필요하다. [JSON 예시와 실행별 스냅샷 규칙](../../README.md#private-supplied-text-tools)을 참고한다.
+2. **새 알고리즘**: `base_harness/text_tools.py`에 순수 함수를 추가하고 코드 검토와 옵션·입출력 한도 테스트를 거친다. JSON에서 코드를 실행할 수 없다.
 
 프로필 파일을 추가하거나 삭제한 결과는 다음 실행에 반영된다. 알 수 없는 ID, 중복 ID, 알 수 없는 필드, 잘못된 형식, 누락된 스킬, 중복된 정규화 경로, `skills/` 밖으로 나가는 심볼릭 링크는 오류가 된다. 누락된 스킬 오류에는 프로필 파일과 `skill_paths` 인덱스 및 경로가 포함된다.

@@ -29,7 +29,7 @@ from base_harness.types import (
     ToolStatus,
     to_jsonable,
 )
-from base_harness.worker_profiles import planner_profile_field
+from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
 
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
@@ -70,6 +70,7 @@ def decision_schema(
     catalog: ToolCatalog,
     loop_limits: LoopLimits,
     max_intents: int | None,
+    snapshot: CapabilitySnapshot | None = None,
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision."""
     tool_names = catalog.names()
@@ -119,7 +120,7 @@ def decision_schema(
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
-                        "profile_id": planner_profile_field(),
+                        "profile_id": planner_profile_field(snapshot or load_snapshot()),
                         "intent": _NONBLANK_TEXT,
                         "task": _NONBLANK_TEXT,
                         "instructions": _NONBLANK_TEXT,
@@ -186,10 +187,11 @@ def build_decision_messages(
     loop_limits: LoopLimits,
     round_index: int,
     budgets: tuple[int, int, int, int],
+    snapshot: CapabilitySnapshot | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
-    schema = decision_schema(catalog, loop_limits, max_round_intents)
+    schema = decision_schema(catalog, loop_limits, max_round_intents, snapshot)
     planner_tool_names = spec.constraints.planner_tools
     advertised_catalog = (
         RestrictedCatalog(catalog, planner_tool_names) if planner_tool_names else catalog
@@ -282,7 +284,7 @@ def build_decision_messages(
     ]
     prior_summaries = []
     for summary in state.summaries:
-        summary_data = to_jsonable(summary)
+        summary_data = _planner_summary(summary)
         summary_data.pop("discovered_input_candidates", None)
         prior_summaries.append(summary_data)
 
@@ -352,6 +354,14 @@ def build_decision_messages(
     ]
 
 
+def _planner_summary(summary):
+    data = to_jsonable(summary)
+    data["tool_activities"] = [
+        a for a in data["tool_activities"] if not a["tool_name"].startswith("text_")
+    ]
+    return data
+
+
 def build_finalize_messages(
     spec: ObjectiveSpec,
     state: ExplorationState,
@@ -366,7 +376,7 @@ def build_finalize_messages(
         "metadata": to_jsonable(spec.metadata),
         "mode": "finalize",
         "remaining_steps": None if remaining_steps is None else max(0, remaining_steps),
-        "prior_summaries": to_jsonable(state.summaries),
+        "prior_summaries": [_planner_summary(s) for s in state.summaries],
         "discovered_assets": to_jsonable(state.assets),
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
@@ -551,6 +561,7 @@ def validate_decision_payload(
     planner_steps: int,
     planner_tool_calls: int,
     error_cls: type[ValueError],
+    snapshot: CapabilitySnapshot,
 ) -> PlannerDecision:
     """Validate serialized decision JSON against schema, tools, and IDs.
 
@@ -562,7 +573,7 @@ def validate_decision_payload(
     # Intent COUNT (per-round cap or remaining intents) and aggregate steps/tool-calls are NOT
     # fatal here: the engine fits intents to what remains (types.fit_intents_to_budget). Only
     # schema and per-intent caps stay hard. The prompt still advertises max_intents_this_round.
-    schema = decision_schema(catalog, loop_limits, None)
+    schema = decision_schema(catalog, loop_limits, None, snapshot)
     error = next(Draft202012Validator(schema).iter_errors(data), None)
     if error is not None:
         path = ".".join(map(str, error.absolute_path)) or "$"
@@ -627,6 +638,10 @@ def validate_decision_payload(
         raise error_cls(f"intent IDs already used in prior rounds: {', '.join(reused)}")
 
     for item in intents:
+        if item.profile_id not in snapshot.profiles:
+            raise error_cls("unknown worker profile")
+        if item.tools and snapshot.profiles[item.profile_id].allowed_tools == ():
+            raise error_cls("profile requires tools=[]")
         if any(type(v) is not int for v in (item.max_steps, item.max_tool_calls)):
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):

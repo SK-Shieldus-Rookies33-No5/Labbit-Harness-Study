@@ -11,6 +11,7 @@ from jsonschema import Draft202012Validator
 from base_harness.config import ToolLimits
 from base_harness.deadline import DeadlineExceeded, effective_timeout
 from base_harness.protocols import PolicyGuard, ToolCatalog
+from base_harness.text_tools import PrivateTextCatalog
 from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolStatus
 
 
@@ -22,6 +23,9 @@ class DefaultToolExecutor:
         self.guard = guard
         self.limits = limits
 
+    def with_catalog(self, catalog: ToolCatalog) -> "DefaultToolExecutor":
+        return DefaultToolExecutor(catalog, self.guard, self.limits)
+
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         started = monotonic()
         try:
@@ -30,13 +34,15 @@ class DefaultToolExecutor:
             result = ToolResult(
                 call.id, call.name, ToolStatus.ERROR, f"{type(exc).__name__}: {exc}"
             )
+        if isinstance(self.catalog, PrivateTextCatalog) and result.ok:
+            result = self.catalog.limit_output(result, self.limits.max_output_chars)
+            return replace(result, duration_ms=int((monotonic() - started) * 1000))
         content = result.content
-        truncated = len(content) > self.limits.max_output_chars
+        cap = self.limits.public_output_chars
+        truncated = len(content) > cap
         if truncated:
-            dropped = len(content) - self.limits.max_output_chars
-            content = (
-                content[: self.limits.max_output_chars] + f"\n[truncated: {dropped} chars dropped]"
-            )
+            dropped = len(content) - cap
+            content = content[:cap] + f"\n[truncated: {dropped} chars dropped]"
         return replace(
             result,
             content=content,

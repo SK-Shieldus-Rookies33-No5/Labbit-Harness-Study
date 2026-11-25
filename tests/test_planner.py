@@ -199,8 +199,7 @@ def test_plan_profile_narrows_tools_and_appends_skill(tmp_path, monkeypatch):
         }),
         encoding="utf-8",
     )
-    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", profile_dir)
-    monkeypatch.setattr(worker_profiles, "SKILL_ROOT", skill_dir)
+    monkeypatch.setattr(worker_profiles, "ROOT", tmp_path)
     executed = []
     model = ScriptedClient([text("done")])
     harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))

@@ -100,6 +100,7 @@ from base_harness.run_db import (
 )
 from base_harness.safety import PatternOutputGuard
 from base_harness.settlement import SettlementStore
+from base_harness.text_tools import PrivateTextCatalog
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.adapters.skill import SkillDefinition
 from base_harness.tools.auth import AuthContextStore
@@ -136,7 +137,7 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
-from base_harness.worker_profiles import WorkerProfileDefinition, select_profile
+from base_harness.worker_profiles import CapabilitySnapshot, WorkerProfileDefinition
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -522,7 +523,7 @@ class ReportReviewCoordinator:
 
 
 def _profile_instructions(profile: WorkerProfileDefinition) -> tuple[str, ...]:
-    root = worker_profiles.SKILL_ROOT.resolve()
+    root = (profile.source.parents[2] / "skills").resolve()
     instructions = []
     for index, raw in enumerate(profile.skill_paths):
         try:
@@ -531,6 +532,23 @@ def _profile_instructions(profile: WorkerProfileDefinition) -> tuple[str, ...]:
             raise ValueError(f"{profile.source}: skill_paths[{index}] {raw!r}: {exc}") from exc
         instructions.append(skill.instructions)
     return tuple(instructions)
+
+
+def _task_tooling(
+    snapshot: CapabilitySnapshot, profile: WorkerProfileDefinition, names: tuple[str, ...],
+    budget: int, public: ToolCatalog, executor: DefaultToolExecutor,
+) -> tuple[ToolCatalog, ToolExecutor]:
+    if budget > 0 and profile.private_tools:
+        if names or not isinstance(executor, DefaultToolExecutor):
+            raise ValueError("private tools require empty public tools and the scoped executor")
+        tools = tuple(snapshot.tools[name] for name in profile.private_tools)
+        if (profile.allowed_tools != () or profile.selection is None
+                or any(profile.id not in tool.eligible_profiles for tool in tools)):
+            raise ValueError("private tool is not eligible for this profile")
+        catalog = PrivateTextCatalog(tools)
+        return catalog, executor.with_catalog(catalog)
+    restricted = RestrictedCatalog(public, profile.tools_for(names))
+    return restricted, RestrictedExecutor(executor, restricted)
 
 
 def _with_traffic_db(revision: ReportRevisionResult, db_path: Path) -> ReportRevisionResult:
@@ -723,6 +741,7 @@ class Harness:
         system_prompt: str,
         store: TransactionStore | None = None,
         observations: XssObservationStore | None = None,
+        capability_digest: str | None = None,
         run_id: str | None = None,
         scan_check: str = "",
         scan_target: str = "",
@@ -748,6 +767,7 @@ class Harness:
                 result = loop.run(
                     task,
                     run_id=effective_run_id,
+                    capability_digest=capability_digest,
                     scan_check=scan_check,
                     scan_target=scan_target,
                 )
@@ -788,22 +808,27 @@ class Harness:
         out_dir: Path | None = None,
     ) -> PlanOutput:
         """Validate every task first, then stop on the first incomplete task loop."""
+        snapshot = worker_profiles.load_snapshot()
         plan = Planner(
             self._model,
             self._registry,
             limits=limits,
             loop_limits=self._config.loop,
+            snapshot=snapshot,
         ).validate(plan)
         outputs: dict[str, RunOutput] = {}
         directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
         for task in plan.tasks:
-            profile = select_profile(task.profile_id)
-            catalog = RestrictedCatalog(self._registry, profile.tools_for(task.tools))
+            profile = snapshot.profiles[task.profile_id]
+            catalog, executor = _task_tooling(
+                snapshot, profile, task.tools, task.max_tool_calls, self._registry, self._executor
+            )
             output = self._run(
                 task.task,
                 out_dir=directory,
                 catalog=catalog,
-                executor=RestrictedExecutor(self._executor, catalog),
+                executor=executor,
+                capability_digest=snapshot.digest,
                 limits=replace(
                     self._config.loop, max_steps=task.max_steps, max_tool_calls=task.max_tool_calls
                 ),
@@ -909,6 +934,7 @@ class Harness:
         proxy_config: ProxyConfig | None = None,
     ) -> EngineRunResult:
         """Run iterative Planner -> Intent Workers -> State Feedback -> Planner exploration."""
+        snapshot = worker_profiles.load_snapshot()
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         _scoped_policy(self._config.policy, objective_spec.scope)
         run_id = uuid4().hex
@@ -925,6 +951,7 @@ class Harness:
         engine = self._build_engine(
             objective_spec,
             run_dir,
+            snapshot=snapshot,
             planner_model=planner_model,
             revalidator=revalidator,
             exporter=exporter,
@@ -1279,7 +1306,9 @@ class Harness:
         permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
         register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
         pop_cleanup: Callable[[Path], None] | None = None,
+        snapshot: CapabilitySnapshot | None = None,
     ) -> ExplorationEngine:
+        snapshot = snapshot or worker_profiles.load_snapshot()
         effective_proxy = (
             self._use_http_proxy
             if use_http_proxy is None
@@ -1357,9 +1386,11 @@ class Harness:
             planner = Planner(
                 planner_model if planner_model is not None else self._model,
                 run_registry,
+                snapshot=snapshot,
                 loop_limits=self._config.loop,
             )
             worker = _LoopIntentWorker(
+                snapshot=snapshot,
                 model=self._model,
                 registry=run_registry,
                 executor=run_executor,
@@ -1408,9 +1439,11 @@ class Harness:
         planner = Planner(
             planner_model if planner_model is not None else self._model,
             run_registry,
+            snapshot=snapshot,
             loop_limits=self._config.loop,
         )
         worker = _LoopIntentWorker(
+            snapshot=snapshot,
             model=self._model,
             registry=run_registry,
             executor=run_executor,
@@ -1515,6 +1548,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         super().__init__(
             planner,
             worker,
+            capability_digest=planner.snapshot.digest,
             planner_executor=planner_executor,
             revalidator=revalidator,
             exporter=exporter,
@@ -1809,7 +1843,8 @@ class _LoopIntentWorker:
         *,
         model: ModelClient,
         registry: ToolCatalog,
-        executor: ToolExecutor,
+        snapshot: CapabilitySnapshot,
+        executor: DefaultToolExecutor,
         store: TransactionStore,
         config: HarnessConfig,
         system_prompt: str,
@@ -1818,6 +1853,7 @@ class _LoopIntentWorker:
         scope: ScopeSpec | None = None,
         candidate_policy: PolicyConfig | None = None,
     ) -> None:
+        self._snapshot = snapshot
         self._scope = scope
         self._candidate_policy = candidate_policy
         self._model = model
@@ -1843,14 +1879,14 @@ class _LoopIntentWorker:
         worker_dir.mkdir(parents=True, exist_ok=True)
         log_path = worker_dir / f"{worker_run_id}.events.jsonl"
 
-        definition = select_profile(intent.profile_id)
+        definition = self._snapshot.profiles[intent.profile_id]
         profile = WorkerProfile.general(
             model=self._model, intent=intent, limits=self._config.loop
         )
-        catalog = RestrictedCatalog(
-            self._registry, definition.tools_for(profile.allowed_tool_names)
+        catalog, executor = _task_tooling(
+            self._snapshot, definition, profile.allowed_tool_names, intent.max_tool_calls,
+            self._registry, self._executor,
         )
-        executor = RestrictedExecutor(self._executor, catalog)
         prompt_parts = [
             self._system_prompt,
             load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
@@ -1893,7 +1929,8 @@ class _LoopIntentWorker:
                     output_guard=self._output_guard,
                 )
                 result = _mask_worker_result(
-                    loop.run(intent.task, run_id=worker_run_id), known_secrets()
+                    loop.run(intent.task, run_id=worker_run_id,
+                             capability_digest=self._snapshot.digest), known_secrets()
                 )
             masked_transactions = self._store.records(worker_run_id)
         finally:

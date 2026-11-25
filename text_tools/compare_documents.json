@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "id": "text_compare_documents",
+  "description": "Compare the lines of two supplied revisions and return a bounded unified diff.",
+  "operation": "line_diff",
+  "options": {"context_lines": 3},
+  "input_max_chars": 8192,
+  "eligible_profiles": ["document_comparison"]
+}

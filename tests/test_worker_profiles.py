@@ -20,8 +20,7 @@ def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     skills = tmp_path / "skills"
     profiles.mkdir(parents=True)
     skills.mkdir()
-    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", profiles)
-    monkeypatch.setattr(worker_profiles, "SKILL_ROOT", skills)
+    monkeypatch.setattr(worker_profiles, "ROOT", tmp_path)
     return profiles, skills
 
 

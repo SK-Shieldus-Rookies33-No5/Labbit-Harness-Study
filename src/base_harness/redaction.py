@@ -544,6 +544,14 @@ def sanitize_output_text(text: str, *, redact_paths: bool = True) -> str:
     return _HOST_PATH_RE.sub("[path]", masked) if redact_paths else masked
 
 
+def private_metadata_is_sensitive(text: str) -> bool:
+    """Reject even already-masked credentials in trusted model-facing metadata."""
+    return any(pattern.search(text) for pattern in (
+        _BEARER_RE, _HEADER_LINE_RE, _SET_COOKIE_LINE_RE, _KV_SECRET_RE, _JSON_PAIR_SECRET_RE,
+        _PATH_SESSION_RE, _CONTEXT_VALUE_RE, _HOST_PATH_RE, _INLINE_URL_RE,
+    ))
+
+
 def public_log_path(path: str) -> str:
     """Keep safe relative log references in the worker report schema."""
     parsed = PureWindowsPath(path)

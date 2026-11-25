@@ -34,6 +34,7 @@ def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
 
 def test_defaults_when_env_empty(tmp_path):
     config = HarnessConfig.from_env(_env(tmp_path))
+    assert config.tools.max_output_chars is None and config.tools.public_output_chars == 20_000
     assert config.loop.max_steps == 12
     assert config.policy.allowed_hosts == ("127.0.0.1", "localhost")
     assert config.policy.approvals == ()
@@ -44,11 +45,13 @@ def test_env_overrides(tmp_path):
         _env(
             tmp_path,
             HARNESS_MAX_STEPS="3",
+            HARNESS_MAX_TOOL_OUTPUT_CHARS="20000",
             HARNESS_STOP_AFTER_FINDINGS="1",
             HARNESS_ALLOWED_HOSTS="a.test, b.test:8080 ,",
         )
     )
     assert config.model.model == "open-model"
+    assert config.tools.max_output_chars == 20_000
     assert config.loop.max_steps == 3
     assert config.loop.stop_after_findings == 1
     assert config.policy.allowed_hosts == ("a.test", "b.test:8080")

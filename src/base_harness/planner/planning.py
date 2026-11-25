@@ -22,7 +22,7 @@ from base_harness.types import (
     PlannerDecision,
     PlannerFinalization,
 )
-from base_harness.worker_profiles import planner_profile_field
+from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
 
 from .iterative import (
     build_decision_messages,
@@ -68,6 +68,7 @@ class PlannedTask:
 class Plan:
     objective: str
     tasks: tuple[PlannedTask, ...]
+    capability_digest: str | None = None
 
 
 class Planner:
@@ -80,8 +81,10 @@ class Planner:
         *,
         limits: PlannerLimits | None = None,
         loop_limits: LoopLimits | None = None,
+        snapshot: CapabilitySnapshot | None = None,
     ) -> None:
         self._model = model
+        self.snapshot = snapshot if snapshot is not None else load_snapshot()
         self._catalog = catalog
         self._limits = limits if limits is not None else PlannerLimits()
         loop_limits = loop_limits if loop_limits is not None else LoopLimits()
@@ -114,7 +117,7 @@ class Planner:
                             "max_tool_calls",
                         ],
                         "properties": {
-                            "profile_id": planner_profile_field(),
+                            "profile_id": planner_profile_field(self.snapshot),
                             "id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"},
                             "task": text,
                             "instructions": text,
@@ -178,6 +181,10 @@ class Planner:
         if len({t.id for t in tasks}) != len(tasks):
             raise PlannerError("duplicate task IDs")
         for task in tasks:
+            if task.profile_id not in self.snapshot.profiles:
+                raise PlannerError("unknown worker profile")
+            if task.tools and self.snapshot.profiles[task.profile_id].allowed_tools == ():
+                raise PlannerError("profile requires tools=[]")
             if any(type(v) is not int for v in (task.max_steps, task.max_tool_calls)):
                 raise PlannerError("task budgets must be integers")
             if any(self._catalog.get(name) is None for name in task.tools):
@@ -186,10 +193,12 @@ class Planner:
             raise PlannerError("plan exceeds total step budget")
         if sum(t.max_tool_calls for t in tasks) > self._limits.max_total_tool_calls:
             raise PlannerError("plan exceeds total tool-call budget")
-        return Plan(objective, tasks)
+        return Plan(objective, tasks, self.snapshot.digest)
 
     def validate(self, plan: Plan) -> Plan:
         """Revalidate even caller-constructed plans before execution."""
+        if plan.capability_digest is not None and plan.capability_digest != self.snapshot.digest:
+            raise PlannerError("capability snapshot changed since planning")
         return self.parse(plan.objective, json.dumps({"tasks": [asdict(t) for t in plan.tasks]}))
 
     def decide(
@@ -206,6 +215,8 @@ class Planner:
     ) -> PlannerDecision:
         """Plan one iterative round from objective, state, and remaining budgets."""
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
+        if any(n.startswith("text_") for n in normalized_spec.constraints.planner_tools):
+            raise PlannerError("planner_tools cannot select private supplied-text tools")
         round_index = normalized_state.round_index + 1
         budgets = compute_budgets(
             normalized_spec,
@@ -221,6 +232,7 @@ class Planner:
             self._loop_limits,
             round_index,
             budgets,
+            snapshot=self.snapshot,
         )
         planner_steps = 0
         planner_tool_calls = 0
@@ -367,6 +379,7 @@ class Planner:
             planner_steps=planner_steps,
             planner_tool_calls=planner_tool_calls,
             error_cls=PlannerError,
+            snapshot=self.snapshot,
         )
 
     def validate_decision(

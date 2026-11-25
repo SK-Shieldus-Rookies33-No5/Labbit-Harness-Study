@@ -94,6 +94,7 @@ class AgentLoop:
         task: str,
         *,
         run_id: str | None = None,
+        capability_digest: str | None = None,
         scan_check: str = "",
         scan_target: str = "",
     ) -> RunResult:
@@ -110,6 +111,7 @@ class AgentLoop:
         )
         self._sink.emit(
             EventType.RUN_START,
+            **({"capability_digest": capability_digest} if capability_digest else {}),
             task=task,
             tools=self._catalog.names(),
             limits=asdict(self._limits),

@@ -241,14 +241,64 @@ tests/            모듈별 test_<module>.py
 
 ## 의존 규칙
 
-1. `types`, `protocols`, `errors`, `config`는 서로와 표준 라이브러리만 import한다.
-2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 위 네 파일만 import한다. **서로를 import하지 않는다.**
+1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
+2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 공유 모듈만 import한다. **서로를 import하지 않는다.**
    예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
 3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.
 4. 환경 변수는 `config.py`만 읽는다. 다른 모듈은 설정 객체를 생성자로 받는다.
 
 이 규칙 덕분에 각 모듈은 가짜 객체로 단독 테스트되고, 한 모듈의 변경이 다른 모듈로 번지지 않는다.
 규칙 1, 2, 4는 `tests/test_architecture.py`가 검사한다. 위반하면 테스트가 실패한다.
+
+### Private supplied-text tools
+
+To add a **tool**, put a UTF-8 JSON manifest (at most 16 KiB) in the packaged
+`text_tools/` directory, then select its ID in the worker profile's ordered
+`private_tools` list. For example, to add a context-free diff:
+
+```json
+{
+  "schema_version": 1,
+  "id": "text_compare_tight",
+  "description": "Show only changed lines in two supplied texts.",
+  "operation": "line_diff",
+  "options": {"context_lines": 0},
+  "input_max_chars": 2000,
+  "eligible_profiles": ["document_comparison"]
+}
+```
+
+Add `"text_compare_tight"` to `profiles/workers/document_comparison.json`'s
+`private_tools`. Both declarations are necessary. IDs match
+`^text_[a-z0-9_]{1,40}$`; the prefix is reserved even for injected public tools.
+Eligibility requires an explicit empty public allowlist and a selection card.
+Omitting `private_tools` retains the profile's previous behavior.
+The planner requests the profile and `tools: []`, assigning any tool-call
+budget explicitly. Only that worker gets the private schemas; zero budget
+exposes none. The existing guard and executor limits still apply.
+
+To add an **algorithm**, review and test a new pure Python primitive in
+`base_harness/text_tools.py`, including invalid configurations and input/output
+bounds. JSON cannot define code, commands, paths, remote resources, or chains.
+`line_diff` takes only the literal `before` and `after` strings; `context_lines`
+is an integer from 0 to 10. It accepts at most 8192 characters per string.
+By default the complete diff is passed as **input** to the next model request.
+The adapter has no authoritative remaining input budget or tokenizer; the provider
+enforces the context limit for the whole request. If it rejects the request,
+the worker reports the provider's model error. `max_output_tokens` limits the
+model's reply, not the diff. No character-to-token conversion is used.
+
+To limit diff size explicitly, set `HARNESS_MAX_TOOL_OUTPUT_CHARS` or pass
+`ToolLimits(max_output_chars=N)`. An exact fit is complete. An overflow carries
+an incomplete-output notice inside the limit, or returns an error without a diff
+if even the notice cannot fit. Public tools retain their default 20,000-character
+limit; explicitly setting 20,000 applies that limit to the private diff too.
+
+Each run validates and freezes the profiles and manifests together. The
+SHA-256 capability digest appears in planner profile metadata and run-start
+events. Edits apply to subsequent runs. A plan generated before an edit must
+be regenerated; caller-built plans without a digest are checked against the
+current snapshot before the first task starts.
 
 ## 한 번의 실행 흐름
 

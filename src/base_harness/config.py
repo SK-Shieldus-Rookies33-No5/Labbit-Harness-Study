@@ -85,8 +85,13 @@ class ToolLimits:
     """Tool Executor 실행 제한."""
 
     timeout_s: float = 30.0
-    max_output_chars: int = 20_000  # 모델에 전달하는 도구 출력 상한
+    # None means use the tool's default; an explicit 20_000 is still an override.
+    max_output_chars: int | None = None
     max_response_bytes: int = 1_000_000  # HTTP 응답 본문 수신 상한(초과분은 버리고 잘림 표시)
+
+    @property
+    def public_output_chars(self) -> int:
+        return 20_000 if self.max_output_chars is None else self.max_output_chars
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,8 +207,8 @@ class HarnessConfig:
             tools=ToolLimits(
                 timeout_s=_float(env, "HARNESS_TOOL_TIMEOUT", d_tools.timeout_s),
                 max_output_chars=_int(
-                    env, "HARNESS_MAX_TOOL_OUTPUT_CHARS", d_tools.max_output_chars
-                ),
+                    env, "HARNESS_MAX_TOOL_OUTPUT_CHARS", d_tools.public_output_chars
+                ) if env.get("HARNESS_MAX_TOOL_OUTPUT_CHARS") else None,
                 max_response_bytes=_int(
                     env, "HARNESS_MAX_RESPONSE_BYTES", d_tools.max_response_bytes
                 ),

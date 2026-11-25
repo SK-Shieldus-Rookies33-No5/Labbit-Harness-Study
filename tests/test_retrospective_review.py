@@ -679,8 +679,10 @@ def test_summary_allowlist_and_missing_decision_reference(live):
 
 
 def test_private_review_profile_remains_reserved(tmp_path, monkeypatch):
-    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", tmp_path)
-    (tmp_path / "custom.json").write_text(json.dumps(dict(
+    monkeypatch.setattr(worker_profiles, "ROOT", tmp_path)
+    profiles = tmp_path / "profiles/workers"
+    profiles.mkdir(parents=True)
+    (profiles / "custom.json").write_text(json.dumps(dict(
         schema_version=1, id="reporting_audit", allowed_tools=None, skill_paths=[],
     )))
     with pytest.raises(ValueError, match="reserved"):
@@ -689,8 +691,10 @@ def test_private_review_profile_remains_reserved(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", ["run_db_read", "capture_explorer"])
 def test_general_profile_can_allow_run_archive_tool(tmp_path, monkeypatch, name):
-    monkeypatch.setattr(worker_profiles, "PROFILE_ROOT", tmp_path)
-    (tmp_path / "custom.json").write_text(json.dumps(dict(
+    monkeypatch.setattr(worker_profiles, "ROOT", tmp_path)
+    profiles = tmp_path / "profiles/workers"
+    profiles.mkdir(parents=True)
+    (profiles / "custom.json").write_text(json.dumps(dict(
         schema_version=1, id="custom", allowed_tools=[name], skill_paths=[],
     )))
     assert worker_profiles.select_profile("custom").tools_for((name,)) == (name,)
