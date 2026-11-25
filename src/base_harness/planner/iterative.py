@@ -237,6 +237,8 @@ def build_decision_messages(
             "planner/iterative_planner_tools.md",
             planner_tool_schemas=json.dumps(advertised_catalog.schemas()),
         )
+    if "capture_graph" in planner_tool_names:
+        system_prompt += "\n" + load_prompt("planner/capture_graph.md")
 
     summaries_by_id = {summary.intent_id: summary for summary in state.summaries}
     failed_candidates = []
