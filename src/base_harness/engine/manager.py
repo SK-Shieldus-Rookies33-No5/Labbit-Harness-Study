@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +43,7 @@ from base_harness.types import (
 from .runtime import (
     CancellationToken,
     ExplorationEngine,
+    PermissionWindow,
     unconfirmed_required_work,
 )
 
@@ -119,6 +120,7 @@ class _ManagedRun:
     objective: ObjectiveSpec
     run_dir: Path
     cancel_token: CancellationToken
+    permission_window: PermissionWindow = field(init=False)
     done_event: Event = field(default_factory=Event)
     lock: RLock = field(default_factory=RLock)
     operation_lock: RLock = field(default_factory=RLock)
@@ -142,6 +144,7 @@ class _ManagedRun:
     def __post_init__(self) -> None:
         self.state = ExplorationState(run_id=self.run_id)
         self.events_path = self.run_dir / NAME
+        self.permission_window = PermissionWindow(self.run_dir / ".permission-review.jsonl")
 
     def snapshot(self) -> RunSnapshot:
         with self.lock:
@@ -255,6 +258,7 @@ class RunManager:
         run_id: str | None = None,
         out_dir: Path | None = None,
         background: bool = False,
+        documents: Mapping[str, bytes] | None = None,
     ) -> RunSnapshot:
         """Register and execute an isolated iterative run synchronously or in the background."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
@@ -265,6 +269,21 @@ class RunManager:
             raise ValueError("run_id must be a safe identifier of 1 to 128 characters")
         base_dir = Path(out_dir).resolve() if out_dir is not None else self._out_dir
         run_dir = base_dir / effective_run_id
+        if documents:
+            import hashlib
+
+            from base_harness.documents import pin_document
+
+            if objective_spec.document_hashes:
+                raise ValueError("document inputs must be pinned once")
+            hashes = {
+                identifier: hashlib.sha256(data).hexdigest()
+                for identifier, data in documents.items()
+                if type(data) is bytes
+            }
+            if len(hashes) != len(documents):
+                raise ValueError("document input must be immutable bytes")
+            objective_spec = replace(objective_spec, document_hashes=hashes)
 
         with self._table_lock:
             if self._closed:
@@ -278,16 +297,33 @@ class RunManager:
                 cancel_token=CancellationToken(),
             )
             run_dir.mkdir(parents=True, exist_ok=True)
-            if run_dir.is_symlink() or entry.events_path.exists():
+            if (
+                run_dir.is_symlink()
+                or entry.events_path.exists()
+                or (run_dir / ".permission-review.jsonl").exists()
+                or (run_dir / ".permission-review.jsonl").is_symlink()
+            ):
                 raise EngineError(f"unsafe or previously recorded run: {effective_run_id}")
+            pinned: list[str] = []
             try:
+                if documents:
+                    for identifier, data in documents.items():
+                        pin_document(run_dir, identifier, data)
+                        pinned.append(identifier)
                 # Reserve across manager processes. A restart reads the archived ledger;
                 # it does not schedule another job under an existing run identity.
                 entry.ledger.path.touch(mode=0o600, exist_ok=False)
-            except FileExistsError as exc:
-                raise EngineError(f"run ledger already exists: {effective_run_id}") from exc
-            entry.ledger.start(effective_run_id, objective_spec.criteria)
-            RunDB(entry.events_path).initialize(effective_run_id)
+                entry.ledger.start(effective_run_id, objective_spec.criteria)
+                RunDB(entry.events_path).initialize(effective_run_id)
+            except BaseException as exc:
+                for identifier in pinned:
+                    (run_dir / ".documents" / identifier).unlink(missing_ok=True)
+                if documents:
+                    with suppress(OSError):
+                        (run_dir / ".documents").rmdir()
+                if isinstance(exc, FileExistsError):
+                    raise EngineError(f"run ledger already exists: {effective_run_id}") from exc
+                raise
             self._runs[effective_run_id] = entry
 
         if background:
@@ -303,9 +339,12 @@ class RunManager:
         *,
         run_id: str | None = None,
         out_dir: Path | None = None,
+        documents: Mapping[str, bytes] | None = None,
     ) -> EngineRunResult:
         """Start a synchronous run and return its final EngineRunResult."""
-        snapshot = self.start_run(spec, run_id=run_id, out_dir=out_dir, background=False)
+        snapshot = self.start_run(
+            spec, run_id=run_id, out_dir=out_dir, background=False, documents=documents
+        )
         result = self.get_result(snapshot.run_id)
         if result is None:
             raise EngineError(snapshot.error or "terminal result unavailable")
@@ -373,7 +412,9 @@ class RunManager:
             if entry.status.is_terminal:
                 return copy.deepcopy(entry.snapshot())
             entry.cancel_token.cancel(reason)
+            entry.permission_window.close()
             entry.status = RunLifecycleStatus.CANCEL_REQUESTED
+
             def publish_queued_cancel():
                 ended = _utc_now_iso()
                 decision = entry.ledger.settle(
@@ -417,6 +458,7 @@ class RunManager:
                     error=reason,
                 )
                 RunDB(entry.events_path).publish_summary(entry.result)
+
             if entry.future is not None and entry.future.cancel():
                 with publication(entry.events_path):
                     publish_queued_cancel()
@@ -436,9 +478,12 @@ class RunManager:
             raise ValueError("after_seq must be a non-negative integer")
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("limit must be a positive integer")
-        filtered = [EngineEvent(**row) for row in self.archive(run_id).events(
-            run_id, after_seq, limit + 1 if limit is not None else None, intent_id
-        )]
+        filtered = [
+            EngineEvent(**row)
+            for row in self.archive(run_id).events(
+                run_id, after_seq, limit + 1 if limit is not None else None, intent_id
+            )
+        ]
         page = filtered[:limit] if limit is not None else filtered
         has_more = len(filtered) > len(page)
         next_cursor = page[-1].seq if page else after_seq
@@ -467,12 +512,22 @@ class RunManager:
         """Return JSON-serializable, defensively frozen paths and artifacts for UI inspection."""
         if run_id not in self._runs:
             result = self.archive(run_id).result(run_id)
-            return freeze_mapping(to_jsonable({
-                "run_id":run_id,"status":result.status,"stop_reason":result.stop_reason,
-                "objective_outcome":result.objective_outcome,"settlement":result.settlement,
-                "reports":result.reports, "vulnerabilities":result.vulnerabilities,
-                "evidence_snapshots":result.evidence_snapshots,"exports":[],"worker_artifacts":{},
-            }))
+            return freeze_mapping(
+                to_jsonable(
+                    {
+                        "run_id": run_id,
+                        "status": result.status,
+                        "stop_reason": result.stop_reason,
+                        "objective_outcome": result.objective_outcome,
+                        "settlement": result.settlement,
+                        "reports": result.reports,
+                        "vulnerabilities": result.vulnerabilities,
+                        "evidence_snapshots": result.evidence_snapshots,
+                        "exports": [],
+                        "worker_artifacts": {},
+                    }
+                )
+            )
         entry = self._require(run_id)
         with entry.lock:
             result = entry.current_result()
@@ -735,11 +790,15 @@ class RunManager:
             else:
                 # An explicitly requested file export is a disposable copy, never a read input.
                 import tempfile
+
                 suffix = ".json" if fmt is ExportFormat.JSON else ".md"
-                with tempfile.NamedTemporaryFile(dir=archive.path.parent, suffix=suffix,
-                                                 prefix="export-", delete=False) as handle:
+                with tempfile.NamedTemporaryFile(
+                    dir=archive.path.parent, suffix=suffix, prefix="export-", delete=False
+                ) as handle:
                     handle.write(data)
-                return ExportArtifact(format=fmt,path=handle.name,description="Public report copy")
+                return ExportArtifact(
+                    format=fmt, path=handle.name, description="Public report copy"
+                )
         entry = self._require(run_id)
         with entry.operation_lock, entry.lock:
             result = entry.current_result()
@@ -808,6 +867,7 @@ class RunManager:
                 entry.started_at = _utc_now_iso()
 
             deferred_finish = None
+
             def on_event(event: EngineEvent) -> None:
                 nonlocal deferred_finish
                 with entry.lock:
@@ -873,6 +933,7 @@ class RunManager:
                 publish_result=publish_result,
                 on_event=on_event,
                 on_state=on_state,
+                permission_window=entry.permission_window,
             )
             # A custom engine can return a legacy result without emitting the terminal event.
             if not published or deferred_finish is not None:
@@ -927,6 +988,7 @@ class RunManager:
                 entry.error = final_result.error
                 entry.result = final_result
         except Exception as exc:
+            entry.permission_window.close()
             ended = _utc_now_iso()
             stop_reason = (
                 EngineStopReason.PLANNER_ERROR

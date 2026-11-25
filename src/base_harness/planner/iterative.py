@@ -103,6 +103,19 @@ def decision_schema(
                     },
                 },
             },
+            "permission_intents": {
+                "type": "object",
+                "maxProperties": 20,
+                "patternProperties": {
+                    r"^(0|[1-9][0-9]*)$": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": True,
+                        "items": {"type": "string", "pattern": _ID_PATTERN},
+                    }
+                },
+                "additionalProperties": False,
+            },
             "intents": {
                 "type": "array",
                 **({} if max_intents is None else {"maxItems": max_intents}),
@@ -142,6 +155,17 @@ def decision_schema(
                         "target": {"type": "string"},
                         "rationale": {"type": "string"},
                         "candidate_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{0,64}$"},
+                        "inputs": {
+                            "type": "array",
+                            "maxItems": 2,
+                            "uniqueItems": True,
+                            "items": {"type": "string", "pattern": _ID_PATTERN},
+                        },
+                        "depends_on": {
+                            "type": "array",
+                            "uniqueItems": True,
+                            "items": {"type": "string", "pattern": _ID_PATTERN},
+                        },
                     },
                 },
             },
@@ -293,6 +317,7 @@ def build_decision_messages(
         **({"required_work": to_jsonable(spec.required_work)} if spec.required_work else {}),
         "scope": to_jsonable(spec.scope),
         "metadata": to_jsonable(spec.metadata),
+        "document_inputs": dict(spec.document_hashes),
         "round_index": round_index,
         "remaining_budgets": {
             "rounds": (
@@ -594,6 +619,40 @@ def validate_decision_payload(
     selected_tools = {name for item in raw_intents for name in item["tools"]}
     if any(request["tool"] not in selected_tools for request in requests):
         raise error_cls("permission request tool must be selected by an intent")
+    permission_intents = {
+        int(index): tuple(ids) for index, ids in data.get("permission_intents", {}).items()
+    }
+    if set(permission_intents) != set(range(len(requests))):
+        raise error_cls("every permission request needs an explicit intent mapping")
+    ids_by_name = {item["id"]: item for item in raw_intents}
+    for index, ids in permission_intents.items():
+        if any(
+            identifier not in ids_by_name
+            or requests[index]["tool"] not in ids_by_name[identifier]["tools"]
+            for identifier in ids
+        ):
+            raise error_cls("permission mapping must name intents selecting its tool")
+    for item in raw_intents:
+        dependencies = item.get("depends_on", [])
+        if item["id"] in dependencies or any(
+            identifier not in ids_by_name for identifier in dependencies
+        ):
+            raise error_cls("intent dependencies must name distinct intents in this round")
+
+    def visit(identifier: str, visiting: set[str], visited: set[str]) -> None:
+        if identifier in visiting:
+            raise error_cls("intent dependencies must be acyclic")
+        if identifier in visited:
+            return
+        visiting.add(identifier)
+        for dependency in ids_by_name[identifier].get("depends_on", []):
+            visit(dependency, visiting, visited)
+        visiting.remove(identifier)
+        visited.add(identifier)
+
+    visited: set[str] = set()
+    for identifier in ids_by_name:
+        visit(identifier, set(), visited)
 
     intents = tuple(
         IntentTask(
@@ -608,6 +667,8 @@ def validate_decision_payload(
             rationale=item.get("rationale", ""),
             candidate_id=item.get("candidate_id", ""),
             profile_id=item.get("profile_id", "general"),
+            inputs=tuple(item.get("inputs", ())),
+            depends_on=tuple(item.get("depends_on", ())),
         )
         for item in raw_intents
     )
@@ -638,6 +699,11 @@ def validate_decision_payload(
         raise error_cls(f"intent IDs already used in prior rounds: {', '.join(reused)}")
 
     for item in intents:
+        expected = {"document_summary": 1, "document_comparison": 2}.get(item.profile_id)
+        if item.inputs and expected is None:
+            raise error_cls("only document intents may declare pinned inputs")
+        if expected is not None and item.inputs and len(item.inputs) != expected:
+            raise error_cls("document intent input count does not match profile")
         if item.profile_id not in snapshot.profiles:
             raise error_cls("unknown worker profile")
         if item.tools and snapshot.profiles[item.profile_id].allowed_tools == ():
@@ -660,6 +726,7 @@ def validate_decision_payload(
         planner_steps=planner_steps,
         planner_tool_calls=planner_tool_calls,
         permission_requests=requests,
+        permission_intents=permission_intents,
         proposed_outcome=data.get("proposed_outcome"),
     )
 
@@ -673,5 +740,6 @@ def decision_to_json(decision: PlannerDecision) -> str:
             "stop_reason": decision.stop_reason,
             "intents": [asdict(item) for item in decision.intents],
             "permission_requests": list(decision.permission_requests),
+            "permission_intents": {str(k): list(v) for k, v in decision.permission_intents.items()},
         }
     )

@@ -58,6 +58,11 @@ in the examples cleanup). It needs a real provider; there is no offline or scrip
 Select a provider-1 JSON file (`--provider-file` > `LLM_PROVIDER_FILE`; model settings live only in
 that JSON) and export the key named by its `api_key_env`:
 
+For a `run-plan run` that uses pinned document profiles, pass each input as
+`--document ID=PATH` (at most 20 UTF-8 files, 1 MiB each). The runner pins the
+bytes before work starts. A document worker's raw model output stays in its
+private worker log; public summaries record a fixed completion marker.
+
 ```sh
 uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:8080/ \
   --provider-file providers/<name>.json --out-dir runs/examples/planner
@@ -69,10 +74,24 @@ see [experiments/README.md](../../experiments/README.md)). The earlier standalon
 example uses registered default tools and its task plan does not grant permissions.
 For iterative experiment runs, the planner may include `permission_requests` in a
 `continue` decision. Each request identifies an HTTP tool, method, URL pattern, and
-call budget. The runner asks for `y` before scheduling workers; `--auto-approve-in-scope`
+call budget. It also maps every request index to its intended task IDs through
+`permission_intents`; task prerequisites use `depends_on`. Document tasks name pinned
+input IDs in `inputs`, with bytes supplied when the run starts. After a policy denial,
+an independent document task with verified pinned inputs can run while one bounded
+revised application is reviewed. Approval of that revised batch allows the original
+pending tasks and their dependents to resume in the same run. The runner asks for `y`
+or `r` to request a revision; `--auto-approve-in-scope`
 accepts valid requests automatically. Both paths reject requests outside
 `target.allowed_hosts`. Live model/provider paths were not verified in the
 2026-11-17 maintenance.
+
+The private `.permission-review.jsonl` in a managed run records the original
+denial and any candidate. After the run ends, a caller can explicitly use
+`prepare_revision` to draft a separate candidate and
+`python -m base_harness.review_approvals <draft.json> --revision
+--private-record <run/.permission-review.jsonl> --archive <run/run.sqlite3>`
+to obtain a URL-masked review receipt. The receipt is not an approval file and
+does not restart or change the settled run.
 
 ## Public API
 
@@ -154,6 +173,18 @@ provider output-token/time limits as well when bounding request cost.
 into a bounded iterative loop:
 
 `Engine -> Planner -> Intent Workers -> ExplorationState / VulnerabilityRecords / EvidenceSnapshots -> Planner`
+
+In Harness iterative and manager runs, the planner can read the current run's capture graph
+by default through `capture_graph`. Workers write captured responses to the run archive;
+the graph tool reads only that host-bound archive and returns observed response provenance,
+response kind, and bounded script-element structure. It omits response bodies, URLs, headers,
+and script attribute values. The planner may use these observations as leads for a later
+ordinary intent, but they are neither authorization nor a vulnerability verdict. The tool
+accepts only a numeric cursor and a page limit of 1–5; at most eight script elements per
+response appear in a page, and omitted elements are counted. Pages over 12,000 characters
+return unavailable. Planner calls consume the
+existing per-round and total budgets. Any follow-up intent still passes through the normal
+scheduler, scope guard, permission review, cancellation, and deadline checks.
 
 while preserving existing `Harness.run`, `Harness.plan`, `Harness.run_plan`,
 `Harness.run_planned`, and `Harness.run_scan` compatibility.

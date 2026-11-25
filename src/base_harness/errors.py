@@ -37,6 +37,29 @@ class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 
 
+class PermissionRequestDenied(HarnessError):
+    """A gate rejection with a public reason code and optional zero-based batch index."""
+
+    def __init__(self, code: str, request_index: int | None = None) -> None:
+        super().__init__(code)
+        self.code = code
+        self.request_index = request_index
+
+
+class PermissionDenialCode(StrEnum):
+    UNSUPPORTED_TOOL = "unsupported_tool"
+    METHOD_NOT_ALLOWED = "method_not_allowed"
+    UNSUPPORTED_URL_PARAMETERS = "unsupported_url_parameters"
+    INVALID_URL = "invalid_url"
+    URL_SCOPE_REJECTED = "url_scope_rejected"
+    REVIEWER_DECLINED = "reviewer_declined"
+    GATE_DENIED = "gate_denied"
+    REVIEWER_UNAVAILABLE = "reviewer_unavailable"
+    GATE_UNAVAILABLE = "gate_unavailable"
+    GATE_ERROR = "gate_error"
+    REQUEST_REVISION = "request_revision"
+
+
 class TrafficStoreUnreadable(HarnessError):
     """Stored traffic could not be opened or decoded for audit."""
 

@@ -21,7 +21,7 @@ from base_harness.settlement import Criteria
 
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
-REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read")
+REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read", "capture_graph")
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,10 +32,16 @@ class CitedObservation:
     origin: tuple[str, str, str, int] = dc_field(repr=False)  # run, producer, transaction, seq
 
     def __post_init__(self):
-        if (type(self.origin) is not tuple or len(self.origin) != 4
-                or type(self.origin[3]) is not int or self.origin[3] <= 0
-                or any(type(value) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
-                       for value in (*self.origin[:3], self.cited_by))):
+        if (
+            type(self.origin) is not tuple
+            or len(self.origin) != 4
+            or type(self.origin[3]) is not int
+            or self.origin[3] <= 0
+            or any(
+                type(value) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+                for value in (*self.origin[:3], self.cited_by)
+            )
+        ):
             raise ValueError("invalid citation identity")
 
 
@@ -502,6 +508,7 @@ class RunConstraints:
     planner_round_timeout_s: float | None = 300.0
     request_timeout_s: float | None = None
     finalize_reserve_s: float = 120.0
+    max_permission_revisions: int = 1
 
     def __post_init__(self) -> None:
         positive_ints = (
@@ -547,6 +554,11 @@ class RunConstraints:
             raise ValueError("max_rounds=0 requires max_run_seconds")
         if type(self.stop_on_worker_failure) is not bool:
             raise ValueError("stop_on_worker_failure must be a boolean")
+        if type(self.max_permission_revisions) is not int or self.max_permission_revisions not in (
+            0,
+            1,
+        ):
+            raise ValueError("max_permission_revisions must be 0 or 1")
         raw_tools = self.planner_tools
         if not isinstance(raw_tools, (tuple, list)) or any(
             not isinstance(name, str) or not name.strip() for name in raw_tools
@@ -567,8 +579,10 @@ def normalize_required_work(value: Mapping[str, Sequence[str]]) -> Mapping[str, 
     for key, attempts in value.items():
         if not isinstance(attempts, (list, tuple)) or not attempts:
             raise ValueError("required_work entries must list at least one intent ID")
-        if any(not isinstance(i, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i)
-               for i in (key, *attempts)):
+        if any(
+            not isinstance(i, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", i)
+            for i in (key, *attempts)
+        ):
             raise ValueError("invalid required_work ID")
         if seen.intersection(attempts) or len(set(attempts)) != len(attempts):
             raise ValueError("required_work intent IDs must be unique")
@@ -587,6 +601,7 @@ class ObjectiveSpec:
     metadata: Mapping[str, str] = dc_field(default_factory=dict)
     required_work: Mapping[str, tuple[str, ...]] = dc_field(default_factory=dict)
     criteria: Criteria = dc_field(default_factory=Criteria)
+    document_hashes: Mapping[str, str] = dc_field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.objective, str) or not self.objective.strip():
@@ -602,6 +617,15 @@ class ObjectiveSpec:
         object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(self, "required_work", normalize_required_work(self.required_work))
         object.__setattr__(self, "criteria", Criteria.parse(self.criteria))
+        if not isinstance(self.document_hashes, Mapping) or any(
+            not isinstance(k, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k)
+            or not isinstance(v, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", v)
+            for k, v in self.document_hashes.items()
+        ):
+            raise ValueError("document_hashes must map document IDs to SHA-256 digests")
+        object.__setattr__(self, "document_hashes", freeze_mapping(self.document_hashes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +643,8 @@ class IntentTask:
     rationale: str = ""
     candidate_id: str = ""  # 선택한 XSS 입력 후보. 빈 값은 기존 일반 작업을 뜻한다.
     profile_id: str = "general"
+    inputs: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] = ()
 
 
 class PlannerAction(StrEnum):
@@ -639,6 +665,7 @@ class PlannerDecision:
     planner_steps: int = 1
     planner_tool_calls: int = 0
     permission_requests: tuple[dict[str, Any], ...] = ()
+    permission_intents: Mapping[int, tuple[str, ...]] = dc_field(default_factory=dict)
     proposed_outcome: str | None = None
 
 
@@ -1038,6 +1065,8 @@ class EngineStopReason(StrEnum):
     PLANNER_ERROR = "planner_error"
     CANCELLED = "cancelled"
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
+    PERMISSION_DENIED = "permission_denied"
+    PERMISSION_RECOVERY_COMPLETED = "permission_recovery_completed"
 
 
 def needs_auth_assessment(work: Sequence[IncompleteWork]) -> bool:
