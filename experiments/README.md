@@ -20,12 +20,13 @@
 |---|---|---|
 | `schema_version` | O | 반드시 `"experiment-1"` |
 | `name` | O | `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`; run_id 접두사 |
-| `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환 |
+| `objective` | O | 목표 문장. `{base_url}`은 실행 시 대상 주소로 치환. `{{ENV:VARIABLE_NAME}}`은 실행 시 환경 변수로 치환하며 유효 설정에는 원래 자리표시자만 기록 |
 | `target` | O | `{"base_url": "http://host:port/", "allowed_hosts": ["host:port"]}` — 사용자가 직접 선언한 대상만. `allowed_hosts`에 대상 호스트가 있어야 함 |
 | `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `min_intent_steps`(0–200) `min_intent_tool_calls`(0–1000) `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 두 `min_intent_*` 값은 각각 `loop.max_steps`·`loop.max_tool_calls` 이하. 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/runtime/execution-limits.md](../docs/runtime/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/runtime/execution-limits.md)) |
 | `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/runtime/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
 | `provider_file` | | provider JSON 경로(아래 경로 규칙) |
+| `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 
 **대상**: 하네스는 대상을 **띄우지 않는다**(데모 서버·가짜 모드 없음). `local-baseline.json`의 `http://127.0.0.1:8080/`는
@@ -64,6 +65,9 @@
 - `check`는 모델·네트워크·API 키·`.env`를 읽지 않는다.
 
 ## 실행
+
+SQLi private tool을 사용하는 실험은 저장소 루트에서 `./setup.sh`를 먼저 실행해
+의존성과 공식 sqlmap 소스를 준비한다.
 
 ```sh
 # 검증 + 유효 설정 출력 (모델·네트워크·서버 없음, 키를 읽지 않음)
