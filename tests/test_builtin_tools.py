@@ -32,6 +32,7 @@ def test_default_tools_register() -> None:
         "file_download_find_candidates",
         "file_download_plan",
         "file_download_verify",
+        "api_inventory",
         "bola_find_candidates",
         "bola_scan_plan",
         "xss_reflection_context",
