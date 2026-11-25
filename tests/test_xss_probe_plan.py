@@ -162,6 +162,42 @@ def test_opt_in_html_text_portfolio_is_distinct_and_bounded() -> None:
         }
 
 
+def test_expanded_portfolio_plans_distinct_evidence_linked_probes() -> None:
+    store = TransactionStore()
+    store.add("run", _record())
+    ids = iter(f"{number:012x}" for number in range(1, 17))
+    tool = xss_probe_plan_tool(
+        store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
+    )
+    result = tool.handler(
+        {
+            "mode": "reflected",
+            "marker_call_id": "marker_http",
+            "marker": MARKER,
+            "parameter": "q",
+            "max_probes": 16,
+            "payload_portfolio": "expanded",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http"})),
+    )
+    assert not result.is_error
+    plan = json.loads(result.content)
+    assert plan["plan_status"] == "ready"
+    assert len(plan["probes"]) == plan["max_probe_requests"] == 16
+    assert len({probe["template_id"] for probe in plan["probes"]}) == 16
+    assert len({probe["probe_id"] for probe in plan["probes"]}) == 16
+    assert {"audio", "video", "iframe"} <= {
+        probe["expected_browser_signal"]["dom_tag"] for probe in plan["probes"]
+    }
+    for probe in plan["probes"]:
+        assert f"window.{probe['probe_id']}=1" in probe["value"]
+        assert "alert(" not in probe["value"]
+        assert "document.cookie" not in probe["value"]
+        assert parse_qs(urlsplit(probe["request_arguments"]["url"]).query)["q"] == [
+            probe["value"]
+        ]
+
+
 def test_opt_in_script_string_portfolio_preserves_record_prefix() -> None:
     url = TARGET + "?q=17" + MARKER
     body = (
@@ -352,8 +388,11 @@ def test_arbitrary_fragment_query_dom_plan_keeps_network_url_unchanged() -> None
     }
     assert result["next_tools"][-1] == "xss_verify_dom"
     probe = result["probes"][0]
-    assert probe["value"] == "<svg onload=window.__xss_probe_abcdef012345=1>"
-    assert probe["expected_browser_signal"]["dom_tag"] == "svg"
+    assert probe["value"] == (
+        '<img src="data:image/png;base64,AA" '
+        'onerror="window.__xss_probe_abcdef012345=1">'
+    )
+    assert probe["expected_browser_signal"]["dom_tag"] == "img"
     planned = probe["request_arguments"]["url"]
     assert planned.split("#", 1)[0] == url.split("#", 1)[0]
     fragment_query = urlsplit(planned).fragment.split("?", 1)[1]

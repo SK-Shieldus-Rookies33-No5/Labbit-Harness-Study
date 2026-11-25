@@ -26,6 +26,7 @@ from base_harness.types import ToolContext, ToolOutput, ToolSpec, Verdict
 
 from .evidence_criteria import classify_browser_proof, is_verified_script_string_probe
 from .http_chain import _sent_at
+from .payload_portfolio import _SIGNAL, VettedTemplate, candidate_templates
 from .probe_plan import _replace_fragment_marker, _replace_marker, _target
 from .reflected_dom import _linked
 from .verdict import XssObservationStore
@@ -150,7 +151,18 @@ _CATALOG = (
 )
 
 
-def _context(template_id: str, mode: str, location: str) -> tuple[str, str, str]:
+def _portfolio_template(template_id: str, context_kind: str) -> VettedTemplate | None:
+    if context_kind not in {"html_text", "quoted_attr", "dom_query", "dom_fragment"}:
+        return None
+    return next(
+        (item for item in candidate_templates(context_kind) if item.template_id == template_id),
+        None,
+    )
+
+
+def _context(
+    template_id: str, mode: str, location: str, observed_value: str | None = None
+) -> tuple[str, str, str]:
     """Return (context, original delivery, breakout quote) for a vetted template."""
     if mode == "reflected" and location == "query":
         if template_id in _HTML_TEXT_TEMPLATES:
@@ -165,16 +177,28 @@ def _context(template_id: str, mode: str, location: str) -> tuple[str, str, str]
                 ],
                 "'" if match["quote"] == "single" else '"',
             )
+        # Expanded IDs are shared between HTML text and quoted attributes.
+        # The exact sent value supplies the quote; never guess a breakout.
+        if isinstance(observed_value, str):
+            if observed_value.startswith(("'>", '\">')):
+                if template := _portfolio_template(template_id, "quoted_attr"):
+                    return "quoted_attr", template.tag, observed_value[0]
+            elif template := _portfolio_template(template_id, "html_text"):
+                return "html_text", template.tag, ""
     if mode == "dom" and location == "query":
         if template_id == "query_img_onerror_variable_v1":
             return "dom_query", "img", ""
         if template_id == "query_svg_onload_variable_v1":
             return "dom_query", "svg", ""
+        if template := _portfolio_template(template_id, "dom_query"):
+            return "dom_query", template.tag, ""
     if mode == "dom" and location == "fragment_query":
         if template_id == "fragment_svg_variable_v1":
             return "dom_fragment", "svg", ""
         if template_id == "fragment_img_onerror_variable_v1":
             return "dom_fragment", "img", ""
+        if template := _portfolio_template(template_id, "dom_fragment"):
+            return "dom_fragment", template.tag, ""
     raise ValueError("template does not match XSS mode")
 
 
@@ -187,6 +211,20 @@ def _wrap(delivery: str, quote: str, script: str) -> str:
     if delivery == "svg":
         return prefix + '<svg onload="' + script + '">'
     raise ValueError("unsupported delivery")
+
+
+def _wrap_portfolio(
+    template_id: str, context_kind: str, quote: str, script: str
+) -> str:
+    """Reuse the exact confirmed markup spelling for a follow-up case."""
+    template = _portfolio_template(template_id, context_kind)
+    if template is None:
+        raise ValueError("unsupported portfolio delivery")
+    if quote not in {"", "'", '"'} or (quote and context_kind != "quoted_attr"):
+        raise ValueError("unsupported portfolio breakout")
+    if template.markup.count(_SIGNAL) != 1:
+        raise ValueError("portfolio signal is ambiguous")
+    return (quote + ">" if quote else "") + template.markup.replace(_SIGNAL, script)
 
 
 def _script_string_value(
@@ -235,9 +273,16 @@ def _script(case_id: str, probe_id: str) -> str:
 
 
 def _original_value(
-    template_id: str, probe_id: str, mode: str, location: str, prefix: str = ""
+    template_id: str,
+    probe_id: str,
+    mode: str,
+    location: str,
+    prefix: str = "",
+    observed_value: str | None = None,
 ) -> str:
-    _, delivery, quote = _context(template_id, mode, location)
+    context_kind, delivery, quote = _context(template_id, mode, location, observed_value)
+    if template := _portfolio_template(template_id, context_kind):
+        return template.render(probe_id, quote=quote)
     if template_id in _SCRIPT_TEMPLATES:
         return _script_string_value(prefix, probe_id, f"window.{probe_id}=1", template_id)
     # The original planner uses an unquoted SVG handler in these three
@@ -294,7 +339,6 @@ def _validated_original(
         or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id)
     ):
         raise ValueError("same-run verified evidence is required")
-    context_kind, _, _ = _context(template_id, mode, location)
     baseline, probe = (
         store.get(context.run_id, baseline_id),
         store.get(context.run_id, probe_call_id),
@@ -327,6 +371,7 @@ def _validated_original(
         value, missing = _linked(baseline, probe, mode, probe_id, parameter, location)
     except (ValueError, TypeError, AttributeError) as exc:
         raise ValueError("linked XSS HTTP evidence is required") from exc
+    context_kind, _, _ = _context(template_id, mode, location, value)
     prefix = ""
     if template_id in _SCRIPT_TEMPLATES and isinstance(value, str):
         suffix = _original_value(template_id, probe_id, mode, location)
@@ -334,7 +379,9 @@ def _validated_original(
             prefix = value[: -len(suffix)]
         if _SCRIPT_PREFIX.fullmatch(prefix) is None:
             raise ValueError("vetted script prefix does not match HTTP evidence")
-    if missing or value != _original_value(template_id, probe_id, mode, location, prefix):
+    if missing or value != _original_value(
+        template_id, probe_id, mode, location, prefix, value
+    ):
         raise ValueError("vetted original probe does not match HTTP evidence")
     script_string_probe = False
     if template_id in _SCRIPT_TEMPLATES:
@@ -390,8 +437,8 @@ def build_xss_capability_plan(
         store, observations, context, arguments, safe_targets
     )
     template_id = arguments["template_id"]
-    original_delivery = _context(template_id, mode, location)[1]
-    quote = _context(template_id, mode, location)[2]
+    original_delivery, quote = _context(template_id, mode, location, original_payload)[1:]
+    expanded_original = _portfolio_template(template_id, kind) is not None
     auth_id = store.get(context.run_id, arguments["probe_call_id"])["request"].get(
         "auth_context_id", ""
     )
@@ -414,11 +461,12 @@ def build_xss_capability_plan(
         new_probe_id = "__xss_cap_" + token
         delivery = original_delivery if definition.delivery == "same" else definition.delivery
         script = _script(definition.case_id, new_probe_id)
-        payload = (
-            _script_string_value(prefix, new_probe_id, script, template_id)
-            if delivery == "script_string"
-            else _wrap(delivery, quote, script)
-        )
+        if delivery == "script_string":
+            payload = _script_string_value(prefix, new_probe_id, script, template_id)
+        elif definition.delivery == "same" and expanded_original:
+            payload = _wrap_portfolio(template_id, kind, quote, script)
+        else:
+            payload = _wrap(delivery, quote, script)
         url = replace(original_url, arguments["parameter"], original_payload, payload)
         if url is None or _target(url) not in safe_targets or mask_url(url) != url:
             raise ValueError("capability URL changed outside confirmed input")
