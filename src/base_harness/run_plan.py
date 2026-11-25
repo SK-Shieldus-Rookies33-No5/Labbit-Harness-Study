@@ -24,7 +24,6 @@ import argparse
 import dataclasses
 import json
 import math
-import os
 import re
 import sqlite3
 import sys
@@ -36,7 +35,14 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from base_harness.app import Harness
-from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.config import (
+    Approval,
+    HarnessConfig,
+    LoopLimits,
+    PolicyConfig,
+    ToolLimits,
+    read_experiment_env,
+)
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
@@ -527,7 +533,7 @@ def _runtime_objective(cfg: ExperimentConfig, base_url: str) -> str:
     """Resolve named secrets only for the model input, never for the effective config."""
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
-        value = os.environ.get(name)
+        value = read_experiment_env(name)
         if not value:
             raise ExperimentError(f"{cfg.source}: objective environment variable {name} is missing")
         return value
@@ -675,7 +681,7 @@ def run_experiment(
 
     worker_auth: tuple[str, str, str] | None = None
     if cfg.auth_header is not None:
-        value = os.environ.get(cfg.auth_header.value_env)
+        value = read_experiment_env(cfg.auth_header.value_env)
         if not value or any(ord(char) < 32 or ord(char) > 126 for char in value):
             raise ExperimentError(
                 f"{cfg.source}: $.auth_header.value_env: environment value is missing or invalid"

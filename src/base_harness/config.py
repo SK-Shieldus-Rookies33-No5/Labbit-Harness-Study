@@ -22,6 +22,11 @@ from dotenv import load_dotenv
 from base_harness.errors import ConfigError
 
 
+def read_experiment_env(name: str) -> str | None:
+    """Resolve a named environment value when materializing an experiment."""
+    return os.environ.get(name)
+
+
 def read_e2e_secret(name: str) -> str | None:
     """Read a validated E2E field secret at the configuration boundary."""
     return os.environ.get(name)
