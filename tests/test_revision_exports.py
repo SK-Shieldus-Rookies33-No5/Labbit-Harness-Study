@@ -4,7 +4,6 @@ import csv
 import hashlib
 import io
 import json
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 from zipfile import ZipFile

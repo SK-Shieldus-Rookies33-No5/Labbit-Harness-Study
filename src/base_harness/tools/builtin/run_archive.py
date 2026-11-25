@@ -71,7 +71,7 @@ def _summary(db, run_id: str) -> dict:
             "objective_outcome": outcome}
 
 
-def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ToolSpec]:
+def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
     """Bind fixed read projections to the host-selected run, never to model input."""
     archive = RunDB(path, live=True)
 
@@ -83,6 +83,40 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ToolSpec]:
                           _page(db, run_id, operation, arguments.get("limit", 25),
                                 arguments.get("cursor")))
             return ToolOutput(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+        except Exception:
+            return ToolOutput('{"status":"unavailable"}', is_error=True)
+
+    def graph(arguments: dict, context) -> ToolOutput:
+        del context
+        try:
+            if type(arguments) is not dict or set(arguments) - {"after", "limit"}:
+                raise ValueError("unsupported graph arguments")
+            after = arguments.get("after", 0)
+            limit = arguments.get("limit", 5)
+            if type(after) is not int or not 0 <= after < 2**63:
+                raise ValueError("invalid cursor")
+            if type(limit) is not int or not 1 <= limit <= 5:
+                raise ValueError("invalid limit")
+            page = archive.capture_graph(run_id, after=after, limit=limit)
+            # A single HTML response can contain 64 indexed script elements.
+            # Keep the planner result bounded while preserving each response's provenance.
+            counts: dict[int, int] = {}
+            edges = []
+            omitted = 0
+            for edge in page["edges"]:
+                if edge["relation"] == "contains_script_element":
+                    seq = edge["seq"]
+                    counts[seq] = counts.get(seq, 0) + 1
+                    if counts[seq] > 8:
+                        omitted += 1
+                        continue
+                edges.append(edge)
+            output = json.dumps({"edges": edges, "next_after": page["next_after"],
+                                 "script_elements_omitted": omitted},
+                                ensure_ascii=True, separators=(",", ":"))
+            if len(output) > 12_000:
+                raise ValueError("graph page too large")
+            return ToolOutput(output)
         except Exception:
             return ToolOutput('{"status":"unavailable"}', is_error=True)
 
@@ -100,4 +134,12 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ToolSpec]:
         ToolSpec("run_db_read", "Read allowlisted current-run summary, event kinds or report "
                  "revision numbers. Evidence and free-text fields are excluded.", query,
                  lambda args, context: read(args["query"], args)),
+        ToolSpec("capture_graph", "Read bounded current-run observed response provenance and "
+                 "structural script leads. This is evidence, not permission or a vulnerability "
+                 "verdict. "
+                 "Bodies, URLs, headers and secret values are excluded.",
+                 {"type": "object", "properties": {
+                     "after": {"type": "integer", "minimum": 0, "maximum": 2**63 - 1},
+                     "limit": {"type": "integer", "minimum": 1, "maximum": 5},
+                 }, "additionalProperties": False}, graph),
     )

@@ -230,11 +230,14 @@ def main(argv=None):
         ("summary", "show stop reason, objective outcome and missing criteria"),
         ("events", "show a page of public events in sequence order"),
         ("capture-graph", "list observed public response edges since a capture cursor"),
+        ("capture-graph-review", "delegate model-assisted reporting over a settled DB snapshot"),
         ("revisions", "list published revisions and identify the current revision"),
         ("export", "write a published report to standard output"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("database", type=Path, help="standalone public run database")
+        if name == "capture-graph-review":
+            command.add_argument("--provider-file", type=Path, required=True)
         if name in {"events", "capture-graph"}:
             command.add_argument("--after", type=_integer(0, 2**63 - 1), default=0)
             command.add_argument("--limit", type=_integer(1, 100), default=50)
@@ -267,6 +270,17 @@ def main(argv=None):
             )
         elif args.command == "capture-graph":
             result = archive.capture_graph(run, after=args.after, limit=args.limit)
+        elif args.command == "capture-graph-review":
+            from base_harness.capture_graph_review import review_capture_graph
+            from base_harness.config import HarnessConfig
+            from base_harness.errors import HarnessError
+            from base_harness.model import OpenAICompatClient
+
+            try:
+                config = HarnessConfig.from_env(provider_file=args.provider_file)
+                result = review_capture_graph(archive, OpenAICompatClient(config.model))
+            except HarnessError:
+                parser.exit(1, "run-db: model-assisted review unavailable\n")
         elif args.command == "events":
             rows = archive.events(
                 run, after=args.after, limit=args.limit, round_index=args.round_index

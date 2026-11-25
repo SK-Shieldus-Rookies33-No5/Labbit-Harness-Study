@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import http.client
 import io
 import json
@@ -1211,6 +1212,7 @@ def test_http_constraints_accept_time_fields_and_planner_caps_strictly():
     assert ok.max_planner_steps_per_round == 6 and ok.max_planner_tool_calls_per_round == 0
     assert (ok.min_intent_steps, ok.min_intent_tool_calls) == (40, 60)
     assert _parse_constraints({"max_run_seconds": None}).max_run_seconds is None
+    assert _parse_constraints({"max_permission_revisions": 0}).max_permission_revisions == 0
 
     for bad in (
         {"max_run_seconds": True},
@@ -1230,7 +1232,57 @@ def test_http_constraints_accept_time_fields_and_planner_caps_strictly():
         {"max_run_seconds": 1e9},
         {"min_intent_steps": -1},
         {"min_intent_tool_calls": True},
+        {"max_permission_revisions": 2},
     ):
         with pytest.raises(_HttpApiError) as info:
             _parse_constraints(bad)
         assert info.value.status == 400, bad
+
+
+def test_http_start_pins_private_documents_without_public_body(tmp_path: Path):
+    from base_harness.documents import read_document
+    from base_harness.run_db import NAME
+
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path),
+        model=_CallableModel(lambda *_args: _decision_json("complete", "done")),
+        tools=[],
+    )
+    manager = harness.create_manager(out_dir=tmp_path)
+    try:
+        with (
+            LocalRunServer(manager) as server,
+            httpx.Client(base_url=server.url, trust_env=False, timeout=10.0) as client,
+        ):
+            response = client.post(
+                "/runs",
+                json={
+                    "run_id": "private_docs",
+                    "objective": "compare later",
+                    "documents": {"before": "PRIVATE_MARKER", "after": "other"},
+                },
+            )
+            assert response.status_code == 201
+            manager.wait("private_docs", timeout_s=3)
+            result = manager.get_result("private_docs")
+            assert (
+                result.objective.document_hashes["before"]
+                == hashlib.sha256(b"PRIVATE_MARKER").hexdigest()
+            )
+            assert (
+                read_document(
+                    tmp_path / "private_docs", "before", result.objective.document_hashes["before"]
+                )
+                == "PRIVATE_MARKER"
+            )
+            assert b"PRIVATE_MARKER" not in (tmp_path / "private_docs" / NAME).read_bytes()
+            rejected = client.post(
+                "/runs",
+                json={
+                    "objective": "bad docs",
+                    "documents": {"../bad": "secret"},
+                },
+            )
+            assert rejected.status_code == 400
+    finally:
+        manager.shutdown()

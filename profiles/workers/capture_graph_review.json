@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "capture_graph_review",
+  "allowed_tools": [],
+  "skill_paths": ["documents/capture-graph.md"],
+  "selection": {
+    "purpose": "Interpret a supplied run.sqlite3 capture-graph export (웹 지도).",
+    "deliverable": "A capture summary distinguishing observed responses, HTML elements and referrer correlations, with evidence references and coverage limits.",
+    "prerequisites": "Include the capture-graph JSON pages in the assignment; include the run ID and cursor range when known.",
+    "not_for": "Opening database files, fetching URLs, planning probes or certifying site coverage."
+  }
+}

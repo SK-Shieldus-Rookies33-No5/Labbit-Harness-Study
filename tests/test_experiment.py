@@ -7,11 +7,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 import pytest
 
 import base_harness.run_plan as exp
 from base_harness.errors import ConfigError
+from base_harness.run_db import RunDB
 from base_harness.run_plan import ExperimentError, load_experiment, run_experiment
 from base_harness.types import FinishReason, Message, ModelResponse, ObjectiveOutcome
 
@@ -71,21 +73,27 @@ def mutated(**changes):
 
 
 def test_file_download_profile_is_strict_and_round_trips(tmp_path):
-    data = mutated(file_download={
-        "target_path": "/etc/passwd", "max_depth": 3,
-        "expected_markers": ["root:", ":0:0:"],
-    })
+    data = mutated(
+        file_download={
+            "target_path": "/etc/passwd",
+            "max_depth": 3,
+            "expected_markers": ["root:", ":0:0:"],
+        }
+    )
     cfg = load_experiment(write(tmp_path, data))
     assert cfg.file_download is not None
     assert cfg.file_download.probes()[0] == "/etc/passwd"
     assert cfg.to_dict()["file_download"] == data["file_download"]
-    assert load_experiment(write(tmp_path, mutated(file_download={
-        "target_path": "/etc/passwd"
-    }))).file_download.expected_markers == ()
+    assert (
+        load_experiment(
+            write(tmp_path, mutated(file_download={"target_path": "/etc/passwd"}))
+        ).file_download.expected_markers
+        == ()
+    )
     with pytest.raises(ExperimentError, match="file_download"):
-        load_experiment(write(tmp_path, mutated(file_download={
-            "target_path": "/etc/passwd", "unknown": True
-        })))
+        load_experiment(
+            write(tmp_path, mutated(file_download={"target_path": "/etc/passwd", "unknown": True}))
+        )
 
 
 class Scripted:
@@ -98,6 +106,20 @@ class Scripted:
         self.assessment = assessment
 
     def complete(self, messages, tools):
+        if messages[0].content.startswith("Revise one permission application"):
+            return ModelResponse(
+                Message(
+                    "assistant",
+                    json.dumps(
+                        {
+                            "request_index": 0,
+                            "operation": "remove_query",
+                            "max_calls": 1,
+                        }
+                    ),
+                ),
+                FinishReason.STOP,
+            )
         try:
             state = json.loads(messages[-1].content)
         except ValueError:
@@ -146,10 +168,15 @@ class PermissionScripted(Scripted):
         if isinstance(state, dict) and state.get("round_index") == 1:
             response = super().complete(messages, tools)
             decision = json.loads(response.message.content)
-            decision["permission_requests"] = [{
-                "tool": "http_request", "method": "GET",
-                "url": self.request_url, "max_calls": 2,
-            }]
+            decision["permission_requests"] = [
+                {
+                    "tool": "http_request",
+                    "method": "GET",
+                    "url": self.request_url,
+                    "max_calls": 2,
+                }
+            ]
+            decision["permission_intents"] = {"0": ["probe"]}
             return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
         if state is None:
             self.worker_calls += 1
@@ -177,7 +204,7 @@ def test_planner_permission_cannot_expand_allowed_hosts(tmp_path):
     )
     assert not requests
     assert model.worker_calls == 0
-    assert result.status == "failed"
+    assert result.status == "completed"
 
 
 def test_denied_planner_permission_does_not_start_worker(tmp_path):
@@ -185,7 +212,107 @@ def test_denied_planner_permission_does_not_start_worker(tmp_path):
     model = PermissionScripted("http://127.0.0.1:9/*")
     result = run_experiment(cfg, model=model, permission_reviewer=lambda items: False)
     assert model.worker_calls == 0
-    assert result.status == "failed"
+    assert result.status == "completed"
+
+
+def test_invalid_query_permission_is_revised_reviewed_and_resumed(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*?token=PRIVATE_MARKER")
+    reviewed = []
+    result = run_experiment(
+        cfg, model=model, permission_reviewer=lambda items: reviewed.extend(items) or True
+    )
+    assert model.worker_calls == 1
+    assert [item.url for item in reviewed] == ["http://127.0.0.1:9/*"]
+    assert result.stop_reason == "permission_recovery_completed"
+    archive = RunDB(Path(result.events_path))
+    decisions = [
+        event["data"]
+        for event in archive.events(result.run_id)
+        if event["event"] == "permission_decision"
+    ]
+    assert [item["approved"] for item in decisions] == [False, True]
+    assert b"PRIVATE_MARKER" not in Path(result.events_path).read_bytes()
+
+
+def test_reviewer_requests_one_revision_then_approves_same_task(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*")
+    seen = []
+
+    def reviewer(items, details=None):
+        seen.append((items, details))
+        return "request_revision" if len(seen) == 1 else True
+
+    result = run_experiment(cfg, model=model, permission_reviewer=reviewer)
+    assert result.stop_reason == "permission_recovery_completed"
+    assert model.worker_calls == 1
+    assert len(seen) == 2
+    assert seen[0][1] is None
+    assert seen[1][1]["comparison"] == "narrower"
+    assert seen[1][1]["candidate"]["url"] == "http://127.0.0.1:9/*"
+
+
+def test_shipped_run_path_resumes_A_B_C_with_pinned_documents(tmp_path):
+    cfg = load_experiment(write(tmp_path, mutated(
+        budgets={"max_rounds": 1, "max_intents_per_round": 3, "max_concurrency": 1}
+    )))
+    b_done = Event()
+
+    class ABCModel(PermissionScripted):
+        def complete(self, messages, tools):
+            try:
+                state = json.loads(messages[-1].content)
+            except ValueError:
+                state = None
+            if isinstance(state, dict) and state.get("round_index") == 1:
+                response = super().complete(messages, tools)
+                decision = json.loads(response.message.content)
+                decision["intents"].extend([
+                    {"id": "B", "intent": "compare", "task": "compare pinned inputs",
+                     "instructions": "compare", "tools": [], "max_steps": 2,
+                     "max_tool_calls": 0, "profile_id": "document_comparison",
+                     "inputs": ["before", "after"]},
+                    {"id": "C", "intent": "summarize A", "task": "summarize A",
+                     "instructions": "summarize", "tools": [], "max_steps": 2,
+                     "max_tool_calls": 0, "depends_on": ["probe"]},
+                ])
+                return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
+            response = super().complete(messages, tools)
+            if any("Pinned document inputs" in message.content for message in messages):
+                b_done.set()
+            return response
+
+    model = ABCModel("http://127.0.0.1:9/*?token=PRIVATE_MARKER")
+
+    def reviewer(items, details=None):
+        assert details is not None and b_done.wait(2)
+        assert [item.url for item in items] == ["http://127.0.0.1:9/*"]
+        return True
+
+    result = run_experiment(
+        cfg, model=model, permission_reviewer=reviewer,
+        documents={"before": b"private-before", "after": b"private-after"},
+    )
+    assert result.stop_reason == "permission_recovery_completed"
+    events = RunDB(Path(result.events_path)).events(result.run_id)
+    assert [event["intent_id"] for event in events
+            if event["event"] == "intent_completed"] == ["B", "probe", "C"]
+    assert [event["data"]["approval_mode"] for event in events
+            if event["event"] == "permission_decision" and "approval_mode" in event["data"]] == [
+                "interactive"
+            ]
+    assert b"private-before" not in Path(result.events_path).read_bytes()
+
+
+def test_auto_mode_records_revised_approval_mode(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE))
+    model = PermissionScripted("http://127.0.0.1:9/*?token=PRIVATE_MARKER")
+    result = run_experiment(cfg, model=model, auto_approve_in_scope=True)
+    assert result.stop_reason == "permission_recovery_completed"
+    approvals = [event["data"] for event in RunDB(Path(result.events_path)).events(result.run_id)
+                 if event["event"] == "permission_decision" and event["data"].get("approved")]
+    assert len(approvals) == 1 and approvals[0]["approval_mode"] == "auto_in_scope"
 
 
 @pytest.mark.parametrize(
@@ -202,6 +329,15 @@ def test_auto_approve_flag_respects_allowed_hosts(tmp_path, request_url, starts_
     assert (model.worker_calls == 1) is starts_worker
     record = json.loads(result.effective_config_path.read_text("utf-8"))
     assert record["permission_approval"] == "auto_in_scope"
+    decision = [
+        event["data"]
+        for event in RunDB(Path(result.events_path)).events(result.run_id)
+        if event["event"] == "permission_decision"
+    ][0]
+    assert decision["approved"] is starts_worker
+    if not starts_worker:
+        assert decision["reason_code"] == "url_scope_rejected"
+        assert decision["request_index"] == 0
 
 
 def test_run_parser_accepts_auto_approve_flag_only_for_run():
@@ -214,6 +350,21 @@ def test_run_parser_accepts_auto_approve_flag_only_for_run():
         parser.parse_args(
             ["check", "experiments/bank-file-download.json", "--auto-approve-in-scope"]
         )
+
+
+def test_run_cli_pins_document_argument(tmp_path, monkeypatch):
+    config = write(tmp_path, BASE)
+    document = tmp_path / "before.txt"
+    document.write_text("private CLI input", encoding="utf-8")
+    received = []
+
+    def run_with_model(cfg, **kwargs):
+        received.append(kwargs.get("documents"))
+        return run_experiment(cfg, model=Scripted(), **kwargs)
+
+    monkeypatch.setattr(exp, "run_experiment", run_with_model)
+    exp.main(["run", str(config), "--document", f"before={document}"])
+    assert received == [{"before": b"private CLI input"}]
 
 
 def test_valid_load_and_path_resolution_from_other_cwd(tmp_path, monkeypatch):

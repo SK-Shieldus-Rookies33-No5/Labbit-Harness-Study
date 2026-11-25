@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-24 17:28 KST (UTC+09:00)
+수정 일시: 2026-11-25 13:13 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -15,6 +15,31 @@
 | 11월 24일 · 목표 미달성의 성공 오판 | `bank-file-download-ef2a2bd5`에서 15라운드 플래너 요약은 `Exploration is incomplete`였고 다운로드 검증은 수행되지 않았다. 그러나 `engine.events.jsonl`의 최종 이벤트부터 `completed / planner_completed / achieved`였다. `run-report.json`에는 `worker_stopped` 11건이 남았다. | **미해결.** `experiment.effective.json`에 `required_work`가 없었고 최종 재평가는 `not_attempted`였다. 엔진은 이 조건에서 플래너의 종료 선택을 목표 달성으로 해석한다. 워커 중단 횟수만으로 판정하면 후속 작업이 실제로 만회한 경우까지 오판할 수 있다. [교차 검토가 끝난 수정 계획](objective-settlement-plan.md) |
 
 근거: [엔진 결함 원장 PLAN-001~004](iterative-engine-report.md#known-integration-defects) · [실행 한도와 종료 사유](../runtime/execution-limits.md).
+
+### 11월 25일 — 권한 요청 하나의 거부로 독립 작업까지 중단된다
+
+`dev/integration`(`1774f1f`)의 반복 엔진을 검토했다. `--auto-approve-in-scope`에서 플래너가 제출한 권한 요청 하나라도 거부되면 엔진은 해당 라운드의 작업을 모두 `permission_denied`로 건너뛰고 `failed / planner_aborted`로 종료한다. 플래너가 중단을 선택한 것이 아니다. 권한과 무관한 문서 작업도 실행되지 않으며, 플래너가 과도했던 요청을 좁혀 다시 제출할 기회도 없다. 앞선 PLAN-005가 **어떤 입력이 거부되는지**에 관한 결함이라면, 이번 사안은 **거부가 다른 작업과 실행 전체에 미치는 영향**이다.
+
+- **진단 보완:** 기준 커밋의 `permission_decision`에는 거부 여부만으로 원인을 구별할 수 없었다. 로컬 변경에서는 엔진이 실행별 `run.sqlite3`에 거부 사유 `reason_code`와 해당하는 경우 `request_index`를 남긴다. 범위 밖 합성 요청에서 워커가 시작되지 않고 운영자가 DB에서 사유를 조회할 수 있음을 검증했다. 이 변경은 종료 동작을 고치지 않는다.
+- **실행 동작은 미해결:** [후속 설계](../engineering/permission-denial-followup-design.md)는 거부된 작업 A, 입력이 이미 있는 독립 문서 작업 B, A의 결과가 필요한 C를 구분한다. 인수 기준은 B만 한 번 수행하고 C는 입력 부족으로 기록하는 것이다. 권한 수정안은 실행 종료 후 운영자가 요청해 검토하는 초안으로 한정한다. Claude가 설계를 검토·승인했으나 구현·동작 검증은 아직 없으며, 같은 실행에서 모델이 자동 재신청하는 경로도 없다.
+
+**후속 구현 대조(사용자 검토, `1774f1f` + 미커밋 변경분):** 설계 승인은 아래 계약의 구현 승인이 아니다.
+
+| 계약 | 현재 변경분에서 확인된 공백 | 결함을 닫기 위한 관찰 |
+|---|---|---|
+| 거부 후 정산 | 엔진은 여전히 `failed / planner_aborted`로 종료해 필수 작업 검토를 건너뛴다. 기존 거부 테스트도 `failed`를 기대한다. | 정책 거부와 승인기 장애를 구별하고, 필수 A가 남은 정책 거부 사례의 DB에서 `completed / permission_denied`, 목표 `incomplete`, 미완료 필수 작업 ID를 함께 확인한다. |
+| 독립 문서 작업 | `ObjectiveSpec`과 `IntentTask`에는 고정 문서 ID·해시와 작업별 입력 참조가 없다. 엔진은 B도 건너뛴다. | 두 입력이 모두 검증되면 B만 1회 실행하고, 하나가 없거나 해시가 다르면 B도 0회여야 한다. |
+| 공개 진단 | 정상적인 범위 거부 사유는 기록되지만, 엔진은 예외가 전달한 임의의 `code`와 `request_index`도 이벤트에 복사한다. | 미등록 코드는 `gate_error`로 치환하고, 음수·범위 밖·불리언 인덱스는 기록하지 않는다. 공개 DB에서 비밀 표식 부재와 정상 코드 보존을 함께 검사한다. |
+| 취소 우선순위 | 동기 승인 콜백 반환 직후, 예약·배정 전에 취소 토큰을 확인하지 않는다. 워커 내부 검사는 이 경계를 보장하지 않는다. | 콜백 중 취소를 주입해 승인 결정은 기록되더라도 작업 예약·배정·시작 없이 `cancelled`로 끝나는지 확인한다. |
+| 수정 신청 검토 | `review_approvals.py`는 승인 항목 원문을 표시하고 출력에도 포함한다. 거부 결정과 연결된 수정 초안이나 마스킹된 별도 검토 영수증은 없다. | 운영자가 DB 밖에서 원본 참조와 축소 판정을 대조할 수 있고, 검토 출력에 민감 원문이 없으며 영수증이 실행 권한 파일로 수락되지 않아야 한다. |
+
+**11월 25일 구현 후속(현재 미커밋 작업 트리):** 요청 번호→작업 ID, 고정 문서 해시·비공개 바이트, 독립 B 실행, 한 번의 모델 수정 신청, 기존 승인기를 거친 A·C 재개, 종료 전 접수 창 닫기와 공개 해시 진단을 추가했다. 종료 뒤의 별도 모델 초안·마스킹 검토 영수증도 공개 DB 밖에 두며 영수증은 승인 파일로 읽히지 않는다. 합성 A/B/C와 실제 SQLite 사본 재개방 시험은 승인 시 B→A→C 각 1회와 작업별 수신 해시·게시 바이트, 무효 후보·누락 입력·수정 한도 0의 미실행, 콜백 뒤 취소 130, 늦은 응답 폐기, 실행 예산 독립성 및 비교 도구의 실제 입력 해시를 확인한다. 전체 저장소 테스트의 다른 영역 실패는 별도로 구분해야 하며, 이 기록은 실환경 모델·운영자 UI의 검증을 주장하지 않는다.
+
+**독립 검토 후 보정:** 최초 승인기의 `gate_error`·`gate_unavailable`·`reviewer_unavailable`에서는 문서 B를 포함해 워커를 시작하지 않는다. 수정 승인 전 대기 중인 권한 불필요 작업도 승인 후 원래 라운드에서 수행한다. 수정 응답이 기한 종료와 교차하면 공개 승인 결정 없이 A를 배정하지 않는다. 대화형 검토는 비공개 터미널에 원본·후보 URL을 표시하고 새 운영자 결정을 받는다. 명시적 `--auto-approve-in-scope`는 원래 작업 연결·같은 호스트와 경로·비확장 호출 한도·배치 전체 범위를 재검증한 뒤 자동 승인할 수 있으며 공개 결정에 승인 모드를 기록한다. CLI `--document ID=PATH`로 고정 문서를 전달할 수 있다.
+
+검증 환경은 현재 작업 트리의 `uv run --no-sync` Python과 `pytest`다. `tests/test_permission_recovery.py`, `tests/test_experiment.py`, `tests/test_engine.py`, `tests/test_manager_operations.py`, `tests/test_objective_settlement.py`, `tests/test_private_text_tools.py`, `tests/test_planner.py`, `tests/test_planner_defects.py`, `tests/test_time_budgets.py`, `tests/test_review_approvals.py`, `tests/test_server.py` 및 `tests/test_architecture.py`의 변경 관련 경우를 함께 실행해 종료 코드 0을 확인했다. 전체 `pytest -q`는 종료 코드 1이었다. `run_db`의 기존 `traffic` 의존 위반, 보고서/원본 보존/트래픽/재검증의 별도 11개 실패가 있으며 해당 파일들은 이번 구현에서 수정하지 않았다. 외부 공급자와 실제 운영자 단말의 상호 작용은 아직 검증하지 않았다.
+
+사용자 보고 명령: `uv run --no-sync pytest -q tests/test_experiment.py -k 'planner_permission or auto_approve_flag' tests/test_review_approvals.py` **6건 통과**. `-k`는 두 파일 모두에 적용된다. 이 결과는 선택된 기존 사례에 대한 것이며, 위 다섯 인수 기준을 통과했다는 근거가 아니다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
