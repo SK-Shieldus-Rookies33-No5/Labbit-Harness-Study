@@ -328,7 +328,10 @@ def _view(
 ) -> dict:
     revision, run_id = meta["revision"], meta["run_id"]
     raw = _decode_json(data)
-    expected = EXPORT_SCHEMA_VERSION if revision == 0 else REPORT_REVISION_SCHEMA_VERSION
+    expected = EXPORT_SCHEMA_VERSION if revision == 0 or (
+        raw.get("settlement", {}) and raw["settlement"].get("parent")
+        and raw.get("schema_version") == EXPORT_SCHEMA_VERSION
+    ) else REPORT_REVISION_SCHEMA_VERSION
     if raw.get("schema_version") != expected:
         raise RevisionReadError(422, "revision_schema_unsupported")
     if raw.get("run_id") != run_id or (
@@ -479,12 +482,32 @@ def load_revision_view(
     expand_items: bool = False,
     input_limit: int | None = None,
     receipt_public_key: bytes | None = None,
+    archive_path: Path | None = None,
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
-        path = Path("revisions") if run_fd is not None else run_dir / "revisions"
-        with open_directory(path, parent_fd=run_fd) as directory:
-            history = _decode_json(_read_bytes(directory, "report.history.json", input_limit))
+        from base_harness.run_db import MAX_REPORT, NAME, RunDB
+
+        path = Path(".") if run_fd is not None else run_dir
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            parent = stack.enter_context(open_directory(path, parent_fd=run_fd))
+            archive = RunDB(archive_path or run_dir / NAME)
+            legacy_dir = None
+            if archive.path.exists():
+                history = {
+                    "run_id": archive.run_id(),
+                    "schema_version": REPORT_HISTORY_SCHEMA_VERSION,
+                    "revisions": archive.history(run_id),
+                }
+            else:
+                # Read-only compatibility for previously registered historical files. These
+                # bytes are never consumed by publishing or SQLite backup.
+                legacy_dir = stack.enter_context(
+                    open_directory(Path("revisions"), parent_fd=parent)
+                )
+                history = _decode_json(_read_bytes(legacy_dir, "report.history.json", input_limit))
             if history.get("run_id") != run_id:
                 raise RevisionReadError(409, "revision_identity_mismatch")
             if (
@@ -506,7 +529,9 @@ def load_revision_view(
                     raise RevisionReadError(404, "revision_not_found")
                 meta = metas[revision]
                 return _view(
-                    _archive_bytes(directory, run_dir, meta, input_limit),
+                    archive.report(run_id, "json", revision, limit=input_limit or MAX_REPORT)
+                    if legacy_dir is None
+                    else _archive_bytes(legacy_dir, run_dir, meta, input_limit),
                     meta,
                     loaded,
                     item_id,

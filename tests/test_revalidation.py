@@ -214,7 +214,7 @@ def test_positive_and_refuted_security_headers_without_replacing_original_eviden
     assert report2.result.evidence_snapshots == (orig_snap, report2.outcomes[0].fresh_snapshot)
     assert report2.result.vulnerabilities[0].snapshot_ids == ("snap-orig-1",)
 
-    loaded_history = load_revalidation_history(run_dir / "revalidation.history.json")
+    loaded_history = load_revalidation_history(run_dir / "run.sqlite3")
     assert [e.status for e in loaded_history.for_vulnerability("vuln-1")] == [
         RevalidationStatus.CONFIRMED,
         RevalidationStatus.REFUTED,
@@ -361,7 +361,7 @@ def test_cross_run_mismatch_and_server_error_return_inconclusive_plus_secret_red
     serialized = json.dumps(
         {
             "snap": to_jsonable(ok_entry.fresh_snapshot),
-            "history": (run_dir / "revalidation.history.json").read_text(encoding="utf-8"),
+            "history": to_jsonable(load_revalidation_history(run_dir / "run.sqlite3")),
             "traffic": captured_traffic,
         }
     )
@@ -569,7 +569,7 @@ def test_query_credentials_refused_masked_and_fresh_snapshot_quote_valid(
     assert "raw-query-secret-999" not in entry_secret.detail
     assert "raw-query-secret-999" not in entry_secret.result.detail
     assert "[masked]" in entry_secret.target
-    history_text = (run_dir / "revalidation.history.json").read_text(encoding="utf-8")
+    history_text = json.dumps(to_jsonable(load_revalidation_history(run_dir / "run.sqlite3")))
     assert "raw-query-secret-999" not in history_text
 
     # Clean target produces a fresh_snapshot whose quote passes pointer + quote verification.
@@ -605,14 +605,14 @@ def test_revalidation_history_run_id_validation_and_concurrent_writes(
         entry_ids = list(pool.map(run_one, range(8)))
 
     loaded = load_revalidation_history(
-        run_dir / "revalidation.history.json", expected_run_id="run-1"
+        run_dir / "run.sqlite3", expected_run_id="run-1"
     )
     assert len(loaded.entries) == 8
     assert {e.entry_id for e in loaded.entries} == set(entry_ids)
 
     with pytest.raises(RevalidationError, match="run_id"):
         load_revalidation_history(
-            run_dir / "revalidation.history.json", expected_run_id="run-other"
+            run_dir / "run.sqlite3", expected_run_id="run-other"
         )
     with pytest.raises(RevalidationError, match="run_id"):
         revalidator.revalidate_record(_vuln(run_id="run-other"), out_dir=run_dir)

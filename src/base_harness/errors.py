@@ -41,6 +41,10 @@ class TrafficStoreUnreadable(HarnessError):
     """Stored traffic could not be opened or decoded for audit."""
 
 
+class RunStoreUnreadable(HarnessError):
+    """The settled run's publication archive could not be read."""
+
+
 class TrafficReadWait(StrEnum):
     SNAPSHOT_UNAVAILABLE = "snapshot_unavailable"
     ROLLBACK_JOURNAL_PRESENT = "rollback_journal_present"

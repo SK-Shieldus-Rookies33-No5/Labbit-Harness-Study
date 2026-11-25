@@ -124,12 +124,18 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     guidance = load_prompt("planner/sqli_guidance.md") + "\n"
     prompt = model.calls[0][0][0].content
     assert prompt.count(guidance) == 1
-    profile_property = '"profile_id": {"enum": ["general"]}, '
-    prefix, schema = prompt.replace(guidance, "").replace(profile_property, "").split("\nSchema: ")
+    prefix, schema = prompt.replace(guidance, "").split("\nSchema: ")
     baseline_prefix, baseline_schema = BASELINE["plan"].split("\nSchema: ")
     assert prefix.startswith(baseline_prefix + "\nFor standards reporting,")
     assert "If no baseline was supplied, standards coverage is not assessed." in prefix
-    assert schema == baseline_schema
+    schema_data, schema_end = json.JSONDecoder().raw_decode(schema)
+    baseline_data, baseline_end = json.JSONDecoder().raw_decode(baseline_schema)
+    task_properties = schema_data["properties"]["tasks"]["items"]["properties"]
+    assert set(task_properties.pop("profile_id")["enum"]) == {
+        "general", "sqli_proof", "sqli_exposure", "document_summary", "document_comparison"
+    }
+    assert schema_data == baseline_data
+    assert schema[schema_end:] == baseline_schema[baseline_end:]
 
 
 def test_worker_intent_assembly_matches_baseline_expressions():

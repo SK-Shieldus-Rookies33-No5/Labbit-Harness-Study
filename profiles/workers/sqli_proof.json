@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "sqli_proof",
+  "allowed_tools": [
+    "read_file",
+    "sqli_review_captures",
+    "sqli_plan",
+    "sqli_verify",
+    "blind_sqli_plan",
+    "blind_sqli_verify",
+    "sqlmap_sqli_scan",
+    "http_request",
+    "http_send",
+    "http_extract",
+    "http_compare"
+  ],
+  "skill_paths": ["sqli-prove/SKILL.md"]
+}

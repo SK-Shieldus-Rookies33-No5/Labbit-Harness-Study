@@ -1,0 +1,530 @@
+"""Offline settlement of declared CSV/summary deliverables. No worker or planner callbacks."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+VERSION = "csv-summary-v2"
+
+
+def canonical(value):
+    return json.dumps(
+        value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def identity(value):
+    return digest(canonical(value).encode())
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate summary field")
+    return result
+
+
+@dataclass(frozen=True)
+class Rule:
+    artifact: str
+    kind: str
+    required: bool = True
+    allow_empty: bool = False
+    columns: tuple[str, ...] = ()
+    source: str = ""
+    attempts: tuple[str, ...] = ()
+    producer: str = "receipt"
+
+    def __post_init__(self):
+        if not isinstance(self.artifact, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,80}", self.artifact
+        ):
+            raise ValueError("invalid artifact id")
+        if type(self.required) is not bool or type(self.allow_empty) is not bool:
+            raise ValueError("required and allow_empty must be booleans")
+        if not isinstance(self.columns, (list, tuple)) or not all(
+            isinstance(c, str) and c for c in self.columns
+        ):
+            raise ValueError("invalid CSV columns")
+        object.__setattr__(self, "columns", tuple(self.columns))
+        if not isinstance(self.attempts, (tuple, list)) or not all(
+            isinstance(a, str) and a.strip() for a in self.attempts
+        ):
+            raise ValueError("attempts must be an array of nonblank identifiers")
+        object.__setattr__(self, "attempts", tuple(sorted(set(self.attempts))))
+        if self.producer not in ("receipt", "worker_output", "evidence_inventory"):
+            raise ValueError("unknown public artifact producer")
+        if self.producer == "worker_output" and not self.attempts:
+            raise ValueError("worker_output requires declared attempts")
+        if self.producer == "evidence_inventory" and (
+            self.kind != "csv" or self.columns != ("snapshot_id",) or self.allow_empty
+        ):
+            raise ValueError("evidence_inventory requires nonempty snapshot_id CSV")
+        if (
+            self.kind == "csv"
+            and self.columns
+            and self.source == ""
+            and len(set(self.columns)) == len(self.columns)
+        ):
+            return
+        if (
+            self.kind == "summary"
+            and isinstance(self.source, str)
+            and self.source
+            and not self.columns
+        ):
+            return
+        raise ValueError("CSV needs distinct columns; a JSON summary needs a CSV source")
+
+
+@dataclass(frozen=True)
+class Criteria:
+    rules: tuple[Rule, ...] = ()
+    selection: str = "unique"
+
+    def __post_init__(self):
+        if not isinstance(self.rules, (tuple, list)):
+            raise ValueError("rules must be an array")
+        try:
+            rules = tuple(r if isinstance(r, Rule) else Rule(**r) for r in self.rules)
+        except TypeError as exc:
+            raise ValueError("invalid artifact rule") from exc
+        object.__setattr__(self, "rules", tuple(sorted(rules, key=lambda r: r.artifact)))
+        by_id = {r.artifact: r for r in rules}
+        if len(by_id) != len(rules) or self.selection not in ("unique", "lowest_hash"):
+            raise ValueError("duplicate artifact or unknown selection")
+        for r in rules:
+            if r.kind == "summary":
+                parent = by_id.get(r.source)
+                if not parent or parent.kind != "csv" or (r.required and not parent.required):
+                    raise ValueError(
+                        "summary requires a declared CSV source of compatible priority"
+                    )
+
+    @classmethod
+    def parse(cls, value):
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(**value)
+        except TypeError as exc:
+            raise ValueError("invalid settlement criteria") from exc
+
+
+def evaluate(criteria, receipts):
+    """Select coherent CSV/summary sets; optional receipts never break a required set."""
+    by_id = {r.artifact: r for r in criteria.rules}
+    candidates = {key: {} for key in by_id}
+    checks = []
+    for seq, artifact, origin, run, attempt, claimed, completed, data in receipts:
+        check = dict(
+            seq=seq,
+            artifact=artifact,
+            attempt=attempt,
+            origin=origin,
+            performed=bool(completed),
+            sha256=claimed,
+            validation="invalid",
+        )
+        checks.append(check)
+        rule = by_id.get(artifact)
+        if (
+            not rule
+            or origin != run
+            or not attempt.strip()
+            or (rule.attempts and attempt not in rule.attempts)
+            or not completed
+            or digest(data) != claimed
+        ):
+            continue
+        try:
+            if rule.kind == "csv":
+                reader = csv.reader(io.StringIO(data.decode(), newline=""), strict=True)
+                if tuple(next(reader, ())) != rule.columns:
+                    continue
+                count = 0
+                for count, row in enumerate((r for r in reader if r), start=1):
+                    if len(row) != len(rule.columns):
+                        raise ValueError(f"wrong width in data row {count}")
+                source = ""
+            else:
+                obj = json.loads(data.decode(), object_pairs_hook=_unique_fields)
+                if not isinstance(obj, dict) or set(obj) != {"source_sha256", "rows"}:
+                    continue
+                source, count = obj["source_sha256"], obj["rows"]
+                if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{64}", source):
+                    continue
+                if type(count) is not int or count < 0:
+                    continue
+            if not count and not rule.allow_empty:
+                continue
+        except (ValueError, csv.Error, RecursionError):
+            continue
+        check["validation"] = "valid" if count else "valid_empty"
+        candidates[artifact][claimed] = (source, count)
+
+    for r in criteria.rules:
+        if r.kind != "summary":
+            continue
+        for h, (src, count) in list(candidates[r.artifact].items()):
+            parent = candidates[r.source].get(src)
+            if parent is not None and count != parent[1]:
+                del candidates[r.artifact][h]
+                for c in checks:
+                    if c["artifact"] == r.artifact and c["sha256"] == h:
+                        c["validation"] = "invalid"
+
+    validations = {}
+    for key, values in candidates.items():
+        validations[key] = (
+            ("valid" if any(n for _, n in values.values()) else "valid_empty")
+            if values
+            else ("invalid" if any(c["artifact"] == key for c in checks) else "missing")
+        )
+    selected = {}
+    required = [r for r in criteria.rules if r.required]
+    reason = (
+        "" if required else ("no_required_artifacts" if criteria.rules else "criteria_unspecified")
+    )
+    if any(not candidates[r.artifact] for r in required):
+        reason = "required_evidence_unverified"
+    for root in (r for r in criteria.rules if r.kind == "csv"):
+        children = [r for r in criteria.rules if r.source == root.artifact]
+        options = []
+        for h in sorted(candidates[root.artifact]):
+            matches = {
+                # Summaries with the same parsed source + row count are equivalent.
+                r.artifact: sorted(k for k, (src, _) in candidates[r.artifact].items() if src == h)[
+                    :1
+                ]
+                for r in children
+            }
+            if all(matches[r.artifact] for r in children if r.required):
+                options.append((h, matches))
+        if not options:
+            if root.required and not reason:
+                reason = "inconsistent_set"
+            continue
+        h, matches = options[0]
+        if criteria.selection == "unique" and len(options) > 1:
+            if root.required and not reason:
+                reason = "conflicting_results"
+            continue
+        selected[root.artifact] = h
+        for r in children:
+            hashes = matches[r.artifact]
+            if len(hashes) == 1 or (hashes and criteria.selection == "lowest_hash"):
+                selected[r.artifact] = hashes[0]
+            elif hashes and r.required and not reason:
+                reason = "conflicting_results"
+    for artifact, h in selected.items():
+        validations[artifact] = "valid" if candidates[artifact][h][1] else "valid_empty"
+    return dict(
+        reason=reason or "verified",
+        assessment="incomplete" if reason else "complete",
+        validations=validations,
+        selected=selected,
+        receipts=checks,
+    )
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs(run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT
+ NOT NULL, version TEXT NOT NULL, cutoff INTEGER, current TEXT);
+CREATE TABLE IF NOT EXISTS receipts(seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
+ origin TEXT, attempt TEXT, claimed TEXT, completed INTEGER, data BLOB, disposition TEXT,
+ PRIMARY KEY(run,seq));
+CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
+ body TEXT NOT NULL, UNIQUE(run,parent));
+CREATE TABLE IF NOT EXISTS alerts(run TEXT, decision TEXT, detail TEXT);
+"""
+
+
+class IntegrityError(ValueError):
+    pass
+
+
+class SettlementStore:
+    """One SQLite transaction serializes receipt, cutoff, publication and pointer changes."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    @contextmanager
+    def _tx(self):
+        from base_harness.run_db import active_connection
+
+        active = active_connection(self.path)
+        if active is not None:
+            yield active
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def start(self, run, criteria: Criteria):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript(_SCHEMA)
+        with self._tx() as db:
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
+                from base_harness.run_db import RunDB
+
+                RunDB.identity(db, run)
+            frozen = canonical(asdict(criteria))
+            if len(frozen.encode()) > 65536 or len(criteria.rules) > 128:
+                raise ValueError("settlement criteria exceed public storage limit")
+            db.execute(
+                "INSERT OR IGNORE INTO runs(run,criteria,criteria_hash,version) VALUES(?,?,?,?)",
+                (run, frozen, digest(frozen.encode()), VERSION),
+            )
+            if db.execute("SELECT criteria,version FROM runs WHERE run=?", (run,)).fetchone() != (
+                frozen,
+                VERSION,
+            ):
+                raise IntegrityError("run criteria or evaluator differs")
+
+    def receive(self, run, artifact, *, origin, attempt, sha256, completed, data: bytes):
+        if type(data) is not bytes or type(completed) is not bool:
+            raise ValueError("receipt needs immutable bytes and explicit completion")
+        if not all(isinstance(s, str) for s in (artifact, origin, attempt, sha256)):
+            raise ValueError("invalid receipt identifiers")
+        if any(len(s.encode()) > 256 for s in (artifact, origin, attempt, sha256)):
+            raise ValueError("receipt identifier exceeds limit")
+        with self._tx() as db:
+            row = db.execute("SELECT cutoff,criteria FROM runs WHERE run=?", (run,)).fetchone()
+            if row is None:
+                raise KeyError(run)
+            disposition = "accepted" if row[0] is None else "late_receipt"
+            # The shared file is public. Keep audit metadata but never archive arbitrary
+            # rejected bytes, wrong-run inputs, transcripts or a credential-bearing CSV.
+            from base_harness.redaction import is_sensitive_name, sanitize_output_text
+
+            criteria = Criteria.parse(json.loads(row[1]))
+            rule = next((r for r in criteria.rules if r.artifact == artifact), None)
+            if (
+                not rule
+                or not completed
+                or origin != run
+                or len(data) > 1 << 20
+                or digest(data) != sha256
+                or (rule.attempts and attempt not in rule.attempts)
+                or disposition == "late_receipt"
+            ):
+                data = b""
+            else:
+                try:
+                    text = data.decode()
+                    if sanitize_output_text(text) != text:
+                        raise ValueError("non-public input")
+                    if rule.kind == "csv":
+                        rows = csv.reader(io.StringIO(text, newline=""), strict=True)
+                        if (
+                            tuple(next(rows, ())) != rule.columns
+                            or any(is_sensitive_name(c) for c in rule.columns)
+                            or any(len(r) != len(rule.columns) for r in rows if r)
+                        ):
+                            raise ValueError("not a declared public CSV")
+                    else:
+                        value = json.loads(text, object_pairs_hook=_unique_fields)
+                        if (
+                            not isinstance(value, dict)
+                            or set(value) != {"source_sha256", "rows"}
+                            or (
+                                type(value["rows"]) is not int
+                                or not isinstance(value["source_sha256"], str)
+                                or not re.fullmatch("[0-9a-f]{64}", value["source_sha256"])
+                            )
+                        ):
+                            raise ValueError("not a public summary")
+                except (ValueError, csv.Error, RecursionError):
+                    data = b""
+            (seq,) = db.execute(
+                "SELECT coalesce(max(seq),0)+1 FROM receipts WHERE run=?", (run,)
+            ).fetchone()
+            if seq > 4096:
+                raise ValueError("run receipt limit reached")
+            db.execute(
+                "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
+                (seq, run, artifact, origin, attempt, sha256, completed, data, disposition),
+            )
+            return seq, disposition
+
+    def collect_outputs(self, run, criteria, workers, snapshots):
+        """Only explicitly declared public producers; never read a worker path or model log."""
+        for rule in criteria.rules:
+            if rule.producer == "worker_output":
+                for attempt in rule.attempts:
+                    art = workers.get(attempt)
+                    if art is None or art.result.stop_reason.value != "completed":
+                        continue
+                    data = art.result.final_text.encode()
+                    self.receive(
+                        run,
+                        rule.artifact,
+                        origin=run,
+                        attempt=attempt,
+                        sha256=digest(data),
+                        completed=True,
+                        data=data,
+                    )
+            elif rule.producer == "evidence_inventory":
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(rule.columns)
+                for sid in sorted({s.snapshot_id for s in snapshots if s.run_id == run}):
+                    writer.writerow([sid])
+                data = out.getvalue().encode()
+                self.receive(
+                    run,
+                    rule.artifact,
+                    origin=run,
+                    attempt="inventory",
+                    sha256=digest(data),
+                    completed=True,
+                    data=data,
+                )
+
+    def settle(self, run, status, stop_reason, *, unfinished=()):
+        if status not in ("completed", "cancelled", "failed"):
+            raise ValueError("terminal status required")
+        with self._tx() as db:
+            frozen, criteria_hash, version, cutoff = db.execute(
+                "SELECT criteria,criteria_hash,version,cutoff FROM runs WHERE run=?", (run,)
+            ).fetchone()
+            if version != VERSION:
+                raise IntegrityError("unsupported pinned evaluator")
+            if cutoff is None:
+                cutoff = db.execute(
+                    "SELECT coalesce(max(seq),0) FROM receipts WHERE run=?", (run,)
+                ).fetchone()[0]
+            if digest(frozen.encode()) != criteria_hash:
+                raise IntegrityError("pinned criteria hash mismatch")
+            key = identity([run, criteria_hash, cutoff, version])
+            rows = db.execute(
+                "SELECT seq,artifact,origin,run,attempt,claimed,completed,data FROM receipts "
+                "WHERE run=? AND seq<=? ORDER BY seq",
+                (run, cutoff),
+            )
+            body = evaluate(Criteria.parse(json.loads(frozen)), rows)
+            if unfinished:
+                body.update(
+                    assessment="incomplete",
+                    reason="required_work_unfinished",
+                    unfinished=sorted(set(unfinished)),
+                )
+            outcome = (
+                status
+                if status != "completed"
+                else ("achieved" if body["assessment"] == "complete" else "incomplete")
+            )
+            body.update(
+                id=key,
+                run=run,
+                criteria_hash=criteria_hash,
+                cutoff=cutoff,
+                version=version,
+                status=status,
+                stop_reason=stop_reason,
+                objective_outcome=outcome,
+            )
+            encoded = canonical(body)
+            old = db.execute("SELECT body FROM decisions WHERE id=?", (key,)).fetchone()
+            if old is None:
+                db.execute("INSERT INTO decisions VALUES(?,?,?,?)", (key, run, "", encoded))
+                db.execute("UPDATE runs SET cutoff=?,current=? WHERE run=?", (cutoff, key, run))
+            elif old[0] != encoded:
+                db.execute("INSERT INTO alerts VALUES(?,?,?)", (run, key, "divergent settlement"))
+            else:
+                current = db.execute(
+                    "SELECT body FROM decisions WHERE id=(SELECT current FROM runs WHERE run=?)",
+                    (run,),
+                ).fetchone()
+                return json.loads(current[0])
+        if old:
+            raise IntegrityError("divergent settlement; original preserved")
+        return body
+
+    def _reader(self):
+        return closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True))
+
+    def read(self, run, decision=None):
+        from base_harness.run_db import RunDB
+
+        with RunDB(self.path).connect() as db:
+            row = db.execute(
+                "SELECT body FROM decisions WHERE run=? AND id=coalesce(?,"
+                "(SELECT current FROM runs WHERE run=?))",
+                (run, decision, run),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def open_receipt(self, run, seq):
+        with self._reader() as db:
+            row = db.execute(
+                "SELECT data,claimed FROM receipts WHERE run=? AND seq=?", (run, seq)
+            ).fetchone()
+            if row is None:
+                raise KeyError(seq)
+            if digest(row[0]) != row[1]:
+                raise IntegrityError("receipt digest mismatch")
+            return row[0]
+
+    def receipt_history(self, run):
+        """Metadata only; includes submissions after cutoff without reopening their bytes."""
+        with self._reader() as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT seq,artifact,origin,attempt,claimed AS sha256,completed,disposition "
+                "FROM receipts WHERE run=? ORDER BY seq",
+                (run,),
+            )
+            return [dict(row) for row in rows]
+
+    def correct(self, run, parent, *, reason, assessment):
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or assessment not in ("complete", "incomplete")
+        ):
+            raise ValueError("correction requires a reason and assessment")
+        from base_harness.redaction import sanitize_output_text
+
+        reason = sanitize_output_text(reason.strip())
+        if len(reason.encode()) > 4096:
+            raise ValueError("correction reason exceeds limit")
+        key = identity([run, parent, VERSION, reason, assessment])
+        with self._tx() as db:
+            (current,) = db.execute("SELECT current FROM runs WHERE run=?", (run,)).fetchone()
+            prior = db.execute(
+                "SELECT body FROM decisions WHERE run=? AND id=?", (run, key)
+            ).fetchone()
+            if prior:
+                return {"decision": json.loads(prior[0]), "current": current, "conflict": False}
+            if current != parent or not parent:
+                return {"decision": None, "current": current, "conflict": True}
+            body = json.loads(
+                db.execute("SELECT body FROM decisions WHERE id=?", (parent,)).fetchone()[0]
+            )
+            if assessment == "complete" and body.get("unfinished"):
+                raise ValueError("cannot mark unfinished mandatory work complete")
+            body.update(id=key, parent=parent, reason=reason, assessment=assessment)
+            if body["status"] == "completed":
+                body["objective_outcome"] = "achieved" if assessment == "complete" else "incomplete"
+            db.execute("INSERT INTO decisions VALUES(?,?,?,?)", (key, run, parent, canonical(body)))
+            db.execute("UPDATE runs SET current=? WHERE run=? AND current=?", (key, run, parent))
+            from base_harness.run_db import publish_correction
+
+            publish_correction(db, run, body)
+            return {"decision": body, "current": key, "conflict": False}

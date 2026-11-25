@@ -204,6 +204,7 @@ def export_report_revision(
     loaded: bool,
     *,
     receipt_public_key: bytes | None = None,
+    archive_path: Path | None = None,
 ) -> bytes:
     if fmt not in ("json", "evidence_zip"):
         raise RevisionReadError(400, "unsupported_revision_export_format")
@@ -223,6 +224,7 @@ def export_report_revision(
                 expand_items=True,
                 input_limit=limit,
                 receipt_public_key=receipt_public_key,
+                archive_path=archive_path,
             )
             trace["run_loaded"] = None  # Process residency does not belong to a durable artifact.
             trace["schema_version"] = TRACE_SCHEMA
@@ -230,7 +232,8 @@ def export_report_revision(
             _check_limit(len(data), limit)
             suffix = "json" if fmt == "json" else "evidence.zip"
             try:
-                _publish(parent, revision, f"{run_id}.rev-{revision:04d}.{suffix}", data)
+                if archive_path is None:  # Explicit export copy; mounted archives remain read-only.
+                    _publish(parent, revision, f"{run_id}.rev-{revision:04d}.{suffix}", data)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
                     raise RevisionReadError(403, "unsafe_export_path") from exc

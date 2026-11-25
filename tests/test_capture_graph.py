@@ -1,0 +1,126 @@
+import json
+
+from base_harness.run_db import RunDB
+from base_harness.traffic.store import TrafficStore
+
+
+def test_capture_graph_pages_observations_not_references(tmp_path):
+    archive = RunDB(tmp_path / "run.sqlite3")
+    archive.initialize("a")
+    assert archive.capture_graph("a") == {"edges": [], "next_after": 0}
+    with archive.connect(write=True) as db:
+        db.execute(
+            "CREATE TABLE traffic_entries(seq INTEGER PRIMARY KEY, run_id, worker_run_id,"
+            "transaction_id, source, record_json)"
+        )
+        for n, run, source, mime in (
+            (1, "a", "proxy", "text/html; charset=utf-8"),
+            (2, "a", "reference", "text/html"),
+            (3, "b", "proxy", "text/javascript"),
+            (4, "a", "proxy", "application/javascript"),
+        ):
+            record = {
+                "response": {
+                    "status": 200,
+                    "headers": [{"name": "Content-Type", "value": mime}],
+                    "body": {"truncated": False, "text": "never exported"},
+                }
+            }
+            db.execute(
+                "INSERT INTO traffic_entries VALUES(?,?,?,?,?,?)",
+                (n, run, "worker", str(n), source, json.dumps(record)),
+            )
+    first = archive.capture_graph("a", limit=1)
+    second = archive.capture_graph("a", after=first["next_after"])
+    assert [e["to"] for e in first["edges"] + second["edges"]] == [
+        {"transaction_id": "1", "kind": "document"},
+        {"transaction_id": "4", "kind": "script"},
+    ]
+    assert "never exported" not in json.dumps(second)
+    assert archive.capture_graph("a", after=second["next_after"]) == {"edges": [], "next_after": 4}
+
+
+def test_append_indexes_html_without_recording_attribute_values(tmp_path):
+    archive = RunDB(tmp_path / "run.sqlite3")
+    archive.initialize("a")
+    with TrafficStore(archive.path) as traffic:
+        traffic.append(
+            run_id="a",
+            worker_run_id="w",
+            source="proxy",
+            record={
+                "transaction_id": "p",
+                "request": {"url": "http://localhost/", "method": "GET"},
+                "response": {
+                    "status": 200,
+                    "headers": [{"name": "Content-Type", "value": "text/html"}],
+                    "body": {
+                        "state": "captured",
+                        "truncated": False,
+                        "text": "<!-- <script> -->\n<script src='example.js'></script>",
+                    },
+                },
+            },
+        )
+    page = archive.capture_graph("a")
+    assert [e["relation"] for e in page["edges"]] == [
+        "observed_response",
+        "contains_script_element",
+    ]
+    assert page["edges"][1]["to"] == {"kind": "external", "line": 2, "column": 0}
+    assert "example.js" not in json.dumps(page)
+    assert all(
+        e["provenance"] == {"run_id": "a", "worker_run_id": "w", "transaction_id": "p"}
+        for e in page["edges"]
+    )
+
+
+def test_shared_run_keeps_writers_distinct_even_with_identical_transaction_ids(tmp_path):
+    archive = RunDB(tmp_path / "run.sqlite3")
+    archive.initialize("shared")
+    with TrafficStore(archive.path) as traffic:
+        for worker in ("worker-a", "worker-b"):
+            traffic.append(
+                run_id="shared",
+                worker_run_id=worker,
+                source="proxy",
+                record={"transaction_id": "call-1", "response": {"status": 200}},
+            )
+    edges = archive.capture_graph("shared")["edges"]
+    assert [e["provenance"] for e in edges] == [
+        {"run_id": "shared", "worker_run_id": w, "transaction_id": "call-1"}
+        for w in ("worker-a", "worker-b")
+    ]
+
+
+def test_referrer_correlates_only_captured_resources(tmp_path):
+    archive = RunDB(tmp_path / "run.sqlite3")
+    archive.initialize("a")
+    origin = "https://example.test"
+    with TrafficStore(archive.path) as traffic:
+        for tx, mime, parent in [
+            ("home", "text/html", None),
+            ("about", "text/html", "/home"),
+            ("widget.js", "text/javascript", "/about"),
+            ("unrelated.js", "text/javascript", None),
+        ]:
+            headers = [{"name": "Referer", "value": origin + parent}] if parent else []
+            traffic.append(
+                run_id="a",
+                worker_run_id="w",
+                source="proxy",
+                record={
+                    "transaction_id": tx,
+                    "request": {"method": "GET", "url": origin + "/" + tx, "headers": headers},
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "content-type", "value": mime}],
+                    },
+                },
+            )
+    links = [
+        (e["from"]["transaction_id"], e["to"]["transaction_id"])
+        for e in archive.capture_graph("a", after=1)["edges"]
+        if e["relation"] == "referrer_of"
+    ]
+    assert links == [("home", "about"), ("about", "widget.js")]

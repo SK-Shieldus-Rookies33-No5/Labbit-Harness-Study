@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "sqli_exposure",
+  "allowed_tools": [
+    "read_file",
+    "sqli_review_captures",
+    "http_request",
+    "http_send",
+    "http_extract",
+    "http_compare"
+  ],
+  "skill_paths": ["sqli-exposure/SKILL.md"]
+}

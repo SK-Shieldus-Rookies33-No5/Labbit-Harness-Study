@@ -25,6 +25,7 @@ import dataclasses
 import json
 import math
 import re
+import sqlite3
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,14 +39,16 @@ from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfi
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
+from base_harness.run_db import NAME, RunDB
+from base_harness.settlement import Criteria
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
-    normalize_required_work,
     RunConstraints,
     RunSnapshot,
     ScopeSpec,
+    normalize_required_work,
     objective_exit_code,
 )
 
@@ -80,6 +83,7 @@ class ExperimentConfig:
     source: Path  # 읽어 들인 JSON 파일(절대 경로)
     file_download: TraversalProfile | None = None
     required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
+    criteria: Criteria = dataclasses.field(default_factory=Criteria)
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -102,6 +106,7 @@ class ExperimentConfig:
             "name": self.name,
             "objective": self.objective,
             **({"required_work": dict(self.required_work)} if self.required_work else {}),
+            **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
             "target": target,
             "budgets": c,
             "loop": lp,
@@ -137,6 +142,7 @@ class ExperimentResult:
     events_path: str
     reports: Mapping[str, str]
     target_base_url: str
+    settlement: Mapping[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------- 검증 도우미
@@ -274,7 +280,10 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         data,
         "$",
         required=("schema_version", "name", "objective", "target"),
-        optional=("budgets", "loop", "timeouts", "provider_file", "output", "file_download", "required_work"),
+        optional=(
+            "budgets", "loop", "timeouts", "provider_file", "output",
+            "file_download", "required_work", "criteria",
+        ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
         raise r.fail(
@@ -380,6 +389,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     )
     try:
         required_work = normalize_required_work(top.get("required_work", {}))
+        criteria = Criteria.parse(top.get("criteria", {}))
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -398,6 +408,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         name=name,
         objective=objective,
         required_work=required_work,
+        criteria=criteria,
         target=target,
         constraints=constraints,
         loop=loop,
@@ -559,6 +570,7 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={"experiment": cfg.name},
         required_work=cfg.required_work,
+        criteria=cfg.criteria,
     )
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
     manager = harness.create_manager(out_dir=base_dir, permission_reviewer=reviewer)
@@ -578,6 +590,7 @@ def run_experiment(
             events_path=str(artifacts.get("events_path", "")),
             reports=dict(artifacts.get("reports", {}) or {}),
             target_base_url=base_url,
+            settlement=result.settlement if result else None,
         )
     finally:
         manager.shutdown()
@@ -589,6 +602,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="run-plan", description="experiment-1 JSON 설정 검증/실행"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    status = sub.add_parser("status", help="Read a settled run without starting any work")
+    status.add_argument("run_dir", type=Path)
     for name, help_ in (
         ("check", "검증하고 유효 설정만 출력(모델·네트워크·서버 없음)"),
         ("run", "live 실험을 실행(provider 필요)"),
@@ -608,6 +623,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "status":
+        try:
+            directory = args.run_dir.resolve()
+            database = directory / NAME if directory.is_dir() else directory
+            archive = RunDB(database)
+            decision = archive.outcome(archive.run_id())
+            if decision is None:
+                raise ValueError("no published decision")
+            print(json.dumps(decision, ensure_ascii=True))
+            return objective_exit_code(ObjectiveOutcome(decision["objective_outcome"]))
+        except (sqlite3.Error, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return CONFIG_ERROR_EXIT
     try:
         cfg = load_experiment(args.config)
         if args.command == "check":
@@ -632,6 +660,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     outcome = result.objective_outcome.value if result.objective_outcome else "none"
     print(f"run_id={result.run_id} status={result.status} stop_reason={result.stop_reason}")
     print(f"objective_outcome={outcome} exit_code={result.exit_code}")
+    if result.settlement:
+        print(f"decision_id={result.settlement['id']} assessment={result.settlement['assessment']}")
     print(f"run_dir={result.run_dir}")
     print(f"effective_config={result.effective_config_path}")
     print(f"events={result.events_path}")

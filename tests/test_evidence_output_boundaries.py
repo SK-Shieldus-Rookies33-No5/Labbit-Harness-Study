@@ -101,7 +101,8 @@ def test_revalidation_history_redacts_at_write(tmp_path):
         ),
     )
     SafeHttpVulnerabilityRevalidator(None)._record_entry(info, tmp_path)
-    blob = (tmp_path / "revalidation.history.json").read_text()
+    from base_harness.run_db import NAME, RunDB
+    blob = json.dumps({"entries":RunDB(tmp_path / NAME).revalidation("r")})
     assert "canary-history" not in blob and "/home/fixture" not in blob
     assert json.loads(blob)["entries"][0]["reason_code"] == "fixture"
 
@@ -116,8 +117,8 @@ def test_library_binding_omits_rejected_quote(tmp_path):
     assert len(revision.binding_outcomes) == 1
     item = revision.binding_outcomes[0]
     assert not item.accepted and item.quote == ""
-    history = json.loads((tmp_path / "revisions/report.history.json").read_bytes())
-    item = history["revisions"][-1]["binding_outcomes"][0]
+    from base_harness.run_db import NAME, RunDB
+    item = RunDB(tmp_path / NAME).history(source.run_id)[-1]["binding_outcomes"][0]
     assert item["quote"] == "" and item["quote_omitted"] is True
     assert {key for key in item if key.startswith("quote_")} == {"quote_omitted"}
 
@@ -125,7 +126,7 @@ def test_library_binding_omits_rejected_quote(tmp_path):
 @pytest.mark.parametrize(
     "bad", ["initial_symlink", "corrupt_json", "non_object", "history_symlink", "dir_symlink"]
 )
-def test_rejected_initial_inputs_never_publish_a_revision(tmp_path, bad):
+def test_legacy_sidecars_never_used_as_input(tmp_path, bad):
     out = tmp_path / "run"
     out.mkdir()
     external = tmp_path / "outside"
@@ -143,8 +144,9 @@ def test_rejected_initial_inputs_never_publish_a_revision(tmp_path, bad):
         (out / "revisions/report.history.json").symlink_to(clean)
     else:
         (out / "revisions").symlink_to(external, target_is_directory=True)
-    with pytest.raises(EvidenceBindingError):
-        TrafficReporter(None)(_sample_engine_result(out_dir=out), out_dir=out)
+    revision = TrafficReporter(None)(_sample_engine_result(out_dir=out), out_dir=out)
+    assert revision.revision == 1
+    assert b'{"note":"old"}' not in (out / "run.sqlite3").read_bytes()
     assert not list(out.rglob("run-report-rev-*"))
     assert not list(external.glob("run-report-rev-*"))
     assert not (out / "run-report.md").exists()
@@ -166,6 +168,7 @@ def test_baseline_archive_has_clean_copies(tmp_path):
     (tmp_path / "run-report.json").write_text(json.dumps(doc))
     (tmp_path / "run-report.md").write_text("review Bearer canary-baseline-md")
     TrafficReporter(None)(_sample_engine_result(out_dir=tmp_path), out_dir=tmp_path)
-    stem = tmp_path / "revisions/run-report-rev-0000"
-    assert json.loads(stem.with_suffix(".json").read_text())["note"] == "baseline token=[masked]"
-    assert stem.with_suffix(".md").read_text() == "review Bearer [masked]"
+    from base_harness.run_db import NAME, RunDB
+    db = RunDB(tmp_path / NAME)
+    assert [m["revision"] for m in db.history("run-1")] == [1]
+    assert b"canary-baseline" not in db.path.read_bytes()

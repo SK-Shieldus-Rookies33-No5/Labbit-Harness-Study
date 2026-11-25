@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import MappingProxyType
+
+from base_harness.redaction import private_metadata_is_sensitive
+from base_harness.text_tools import TextTool
+from base_harness.types import REVIEW_PROFILE_ID
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = (
@@ -13,44 +20,92 @@ ROOT = (
     if (_SOURCE_ROOT / "profiles" / "workers").is_dir()
     else Path(__file__).resolve().parent / "_assets"
 )
-PROFILE_ROOT = ROOT / "profiles" / "workers"
-SKILL_ROOT = ROOT / "skills"
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class SelectionCard:
+    purpose: str
+    deliverable: str
+    prerequisites: str
+    not_for: str
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerProfileDefinition:
     id: str
     allowed_tools: tuple[str, ...] | None
     skill_paths: tuple[str, ...]
     source: Path
+    selection: SelectionCard | None = None
+    private_tools: tuple[str, ...] = ()
 
     def tools_for(self, task_tools: tuple[str, ...]) -> tuple[str, ...]:
         if self.allowed_tools is None:
             return task_tools
         return tuple(name for name in task_tools if name in self.allowed_tools)
 
-def load_profiles() -> dict[str, WorkerProfileDefinition]:
-    """Rescan files for every run so additions and removals take effect immediately."""
-    profiles: dict[str, WorkerProfileDefinition] = {}
-    for path in sorted(PROFILE_ROOT.glob("*.json")):
+
+@dataclass(frozen=True, slots=True)
+class CapabilitySnapshot:
+    profiles: Mapping[str, WorkerProfileDefinition]
+    tools: Mapping[str, TextTool]
+    digest: str
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _reject_constant(_):
+    raise ValueError("non-finite JSON constant")
+
+
+def _files(directory, digest, *, bounded=False):
+    base = ROOT / directory
+    if base.resolve() != ROOT.resolve() / directory:
+        raise ValueError(f"{base}: outside fixed capability directory")
+    for path in sorted(base.glob("*.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"invalid worker profile {path}: {exc}") from exc
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(base.resolve()) or not resolved.is_file():
+                raise ValueError("not a file inside capability directory")
+            with resolved.open("rb") as stream:
+                raw = stream.read(16385) if bounded else stream.read()
+            if bounded and len(raw) > 16384:
+                raise ValueError("manifest exceeds 16 KiB")
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
+                              parse_constant=_reject_constant)
+        except (OSError, ValueError, RecursionError, RuntimeError) as exc:
+            raise ValueError(f"{path}: invalid capability file: {exc}") from exc
+        digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+        digest.update(len(raw).to_bytes(8, "big") + raw)
+        yield path, data
+
+
+def load_snapshot() -> CapabilitySnapshot:
+    digest = hashlib.sha256()
+    skill_root = ROOT / "skills"
+    profiles: dict[str, WorkerProfileDefinition] = {}
+    for path, data in _files("profiles/workers", digest):
         if not isinstance(data, dict):
             raise ValueError(f"{path}: profile must be an object")
         required = {"schema_version", "id", "allowed_tools", "skill_paths"}
-        if set(data) != required:
+        unknown = set(data) - required - {"selection", "private_tools"}
+        if required - set(data) or unknown:
             raise ValueError(
-                f"{path}: missing {sorted(required - set(data))}, "
-                f"unknown {sorted(set(data) - required)}"
+                f"{path}: missing {sorted(required - set(data))}, unknown {sorted(unknown)}"
             )
         profile_id = data["id"]
         if type(data["schema_version"]) is not int or data["schema_version"] != 1:
             raise ValueError(f"{path}: schema_version must be 1")
         if not isinstance(profile_id, str) or not _ID.fullmatch(profile_id):
             raise ValueError(f"{path}: invalid id {profile_id!r}")
+        if profile_id == REVIEW_PROFILE_ID:
+            raise ValueError(f"{path}: profile id reserved for private retrospective review")
         if profile_id in profiles:
             raise ValueError(
                 f"{path}: duplicate id {profile_id!r} (also {profiles[profile_id].source})"
@@ -71,18 +126,83 @@ def load_profiles() -> dict[str, WorkerProfileDefinition]:
         for index, raw in enumerate(paths):
             if not isinstance(raw, str) or not raw or Path(raw).is_absolute():
                 raise ValueError(f"{path}: skill_paths[{index}] {raw!r}: expected relative path")
-            normalized = (SKILL_ROOT / raw).resolve()
+            normalized = (skill_root / raw).resolve()
             if normalized in seen:
                 raise ValueError(f"{path}: duplicate skill_paths[{index}] {raw!r}")
             seen.add(normalized)
-            if not normalized.is_relative_to(SKILL_ROOT.resolve()) or not normalized.is_file():
+            if not normalized.is_relative_to(skill_root.resolve()) or not normalized.is_file():
                 raise ValueError(
                     f"{path}: skill_paths[{index}] {raw!r}: missing or outside skills root"
                 )
+        card = None
+        if "selection" in data:
+            item = data["selection"]
+            if (
+                tools != []
+                or not isinstance(item, dict)
+                or set(item) != {"purpose", "deliverable", "prerequisites", "not_for"}
+                or any(
+                    not isinstance(v, str) or not v.strip() or len(v) > 320 for v in item.values()
+                )
+            ):
+                raise ValueError(
+                    f"{path}: selection requires a tool-free profile and four short texts"
+                )
+            card = SelectionCard(**item)
+        private = data.get("private_tools", [])
+        if (not isinstance(private, list) or any(not isinstance(i, str) for i in private)
+                or len(set(private)) != len(private)):
+            raise ValueError(f"{path}: invalid private_tools")
         profiles[profile_id] = WorkerProfileDefinition(
-            profile_id, None if tools is None else tuple(tools), tuple(paths), path
+            profile_id, None if tools is None else tuple(tools), tuple(paths), path, card,
+            tuple(private),
         )
-    return profiles
+    manifests = {}
+    for path, data in _files("text_tools", digest, bounded=True):
+        try:
+            tool = TextTool.parse(data)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        if private_metadata_is_sensitive(tool.description):
+            raise ValueError(f"{path}: invalid text tool description")
+        if tool.id in manifests:
+            raise ValueError(f"{path}: duplicate tool id")
+        for name in tool.eligible_profiles:
+            p = profiles.get(name)
+            if (p is None or name in ("general", REVIEW_PROFILE_ID)
+                    or p.allowed_tools != () or p.selection is None):
+                raise ValueError(f"{path}: invalid eligible profile {name!r}")
+        manifests[tool.id] = tool
+    for p in profiles.values():
+        for name in p.private_tools:
+            if name not in manifests or p.id not in manifests[name].eligible_profiles:
+                raise ValueError(f"{p.source}: ineligible or unknown private_tools id {name!r}")
+    return CapabilitySnapshot(
+        MappingProxyType(profiles), MappingProxyType(manifests), digest.hexdigest()
+    )
+
+
+def load_profiles() -> dict[str, WorkerProfileDefinition]:
+    return dict(load_snapshot().profiles)
+
+
+def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
+    profiles = snapshot.profiles
+    return {
+        "x-capability-digest": snapshot.digest,
+        "enum": sorted(profiles),
+        "description": (
+            "For work on supplied material, compare available_profiles by the requested "
+            "deliverable. Choose a matching profile explicitly only if its prerequisites "
+            "are supplied to the worker; explain the choice in the task instructions. "
+            "Request no public tools (tools=[]) for document profiles; selected workers may "
+            "use internal tools within their assigned budget. If required material is missing, "
+            "report that limitation. Choose general explicitly for general work."
+        ),
+        "x-available_profiles": [
+            {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection
+        ],
+    }
 
 
 def select_profile(profile_id: str) -> WorkerProfileDefinition:

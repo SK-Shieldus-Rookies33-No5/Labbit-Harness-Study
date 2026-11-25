@@ -25,6 +25,7 @@ from base_harness.redaction import (
     resolve_context_scope,
 )
 from base_harness.types import freeze_mapping
+from base_harness.traffic.document_structure import script_elements
 
 TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
 TRAFFIC_DB_USER_VERSION = 1
@@ -60,6 +61,10 @@ class TrafficError(HarnessError):
 
 class TrafficSchemaError(TrafficError, ValueError):
     """Raised when the traffic SQLite database schema or version is incompatible."""
+
+
+class TrafficNotConfigured(FileNotFoundError):
+    """A valid public run archive has no traffic component."""
 
 
 class TrafficStoreClosedError(TrafficError, RuntimeError):
@@ -100,6 +105,50 @@ class TrafficEntry:
     @property
     def status(self) -> int | None:
         return self.status_code
+
+
+def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
+    # Copy only the original extent even when another process appends continuously.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
+        if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+            raise TrafficSchemaError("invalid snapshot source")
+        while size:
+            if time.monotonic() >= deadline:
+                raise TrafficStoreBusy("snapshot copy deadline exceeded")
+            chunk = src.read(min(size, 1024 * 1024))
+            if not chunk:
+                raise TrafficStoreBusy("snapshot source truncated")
+            dst.write(chunk)
+            size -= len(chunk)
+
+
+def copy_wal_snapshot(path: Path, wal: Path, copy: Path, *, copy_file=_copy_snapshot_file) -> str:
+    """Copy a stable database/WAL pair to a caller-owned private destination."""
+    def version(file: Path) -> tuple[int, int, int]:
+        stat = file.stat()
+        return stat.st_ino, stat.st_size, stat.st_ctime_ns
+
+    deadline = time.monotonic() + _SNAPSHOT_SECONDS
+    for attempt in range(_SNAPSHOT_ATTEMPTS):
+        stable = False
+        try:
+            before = version(path), version(wal)
+            copy_file(path, copy, before[0][1], deadline)
+            # A changed pair already disqualifies this attempt. Skip the costly WAL copy.
+            if before == (version(path), version(wal)):
+                copy_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
+                stable = before == (version(path), version(wal))
+        except (FileNotFoundError, TrafficStoreBusy):
+            pass
+        TrafficStore._check_rollback_journal(path)
+        if stable and time.monotonic() < deadline:
+            return copy.as_uri() + "?mode=ro"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
+            break
+        time.sleep(min(0.01 * (2**attempt), remaining))
+    raise TrafficStoreBusy("stable traffic snapshot unavailable")
 
 
 class TrafficStore:
@@ -196,6 +245,20 @@ class TrafficStore:
             if read_only and not memory:
                 self._conn.execute("BEGIN")
                 version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0 and self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='archive'"
+                ).fetchone() and not self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name IN ('traffic_meta','traffic_entries')"
+                ).fetchone():
+                    if not self._pending_write:
+                        raise TrafficNotConfigured("no public traffic component")
+                    # A report-only run database has no traffic yet. Reads stay empty until
+                    # the first append initializes traffic in the shared file.
+                    self._conn.close()
+                    self._discard_private_snapshot()
+                    self._snapshot_stat = None
+                    self._connect(":memory:",read_only=False,memory=True)
+                    return
                 meta = self._conn.execute(
                     "SELECT value FROM traffic_meta WHERE key='schema_version'"
                 ).fetchone()
@@ -231,51 +294,13 @@ class TrafficStore:
                 "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
             )
 
-    @staticmethod
-    def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
-        # Copy only the original extent even when another process appends continuously.
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
-            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
-                raise TrafficSchemaError("invalid snapshot source")
-            while size:
-                if time.monotonic() >= deadline:
-                    raise TrafficStoreBusy("snapshot copy deadline exceeded")
-                chunk = src.read(min(size, 1024 * 1024))
-                if not chunk:
-                    raise TrafficStoreBusy("snapshot source truncated")
-                dst.write(chunk)
-                size -= len(chunk)
+    _copy_snapshot_file = staticmethod(_copy_snapshot_file)
 
     def _private_wal_snapshot(self, path: Path, wal: Path) -> str:
         """Read pending committed WAL frames without writing SQLite read marks to the source."""
-
-        def version(file: Path) -> tuple[int, int, int]:
-            stat = file.stat()
-            return stat.st_ino, stat.st_size, stat.st_ctime_ns
-
         self._audit_dir = tempfile.TemporaryDirectory(prefix="traffic-audit-")
         copy = Path(self._audit_dir.name) / "traffic.sqlite3"
-        deadline = time.monotonic() + _SNAPSHOT_SECONDS
-        for attempt in range(_SNAPSHOT_ATTEMPTS):
-            stable = False
-            try:
-                before = version(path), version(wal)
-                self._copy_snapshot_file(path, copy, before[0][1], deadline)
-                # A changed pair already disqualifies this attempt. Skip the costly WAL copy.
-                if before == (version(path), version(wal)):
-                    self._copy_snapshot_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
-                    stable = before == (version(path), version(wal))
-            except (FileNotFoundError, TrafficStoreBusy):
-                pass
-            self._check_rollback_journal(path)
-            if stable and time.monotonic() < deadline:
-                return copy.as_uri() + "?mode=ro"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
-                break
-            time.sleep(min(0.01 * (2**attempt), remaining))
-        raise TrafficStoreBusy("stable traffic snapshot unavailable")
+        return copy_wal_snapshot(path, wal, copy, copy_file=self._copy_snapshot_file)
 
     def private_snapshot_info(self) -> tuple[Path, int] | None:
         """Bound the private DB, WAL and SQLite-created index retained between pages."""
@@ -432,6 +457,10 @@ class TrafficStore:
                         f"traffic_entries table is missing required columns: {missing}"
                     )
                 self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS capture_script_elements "
+                    "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
+                )
+                self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
                     "ON traffic_entries (run_id, seq)"
                 )
@@ -513,6 +542,7 @@ class TrafficStore:
             else datetime.now(UTC).isoformat()
         )
         record_json = json.dumps(masked, ensure_ascii=False, separators=(",", ":"))
+        elements = script_elements(resp) if source == "proxy" else []
 
         with self._lock:
             self._require_open()
@@ -526,6 +556,12 @@ class TrafficStore:
                 self._pending_write = False
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if self._conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
+                ).fetchone() and self._conn.execute(
+                    "SELECT run FROM archive WHERE singleton=1"
+                ).fetchone() != (run_id,):
+                    raise TrafficSchemaError("traffic record belongs to another archive")
                 cursor = self._conn.execute(
                     """
                     INSERT INTO traffic_entries (
@@ -555,6 +591,11 @@ class TrafficStore:
                     ),
                 )
                 seq = int(cursor.lastrowid or 0)
+                if elements:
+                    self._conn.execute(
+                        "INSERT INTO capture_script_elements VALUES (?,?)",
+                        (seq, json.dumps(elements)),
+                    )
                 self._conn.execute("COMMIT")
             except sqlite3.IntegrityError as exc:
                 with suppress(sqlite3.Error):

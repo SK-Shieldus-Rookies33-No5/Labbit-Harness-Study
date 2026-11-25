@@ -1,0 +1,138 @@
+"""Offline subprocess tests using synthetic publications and the real archive writer/reader."""
+
+import json
+import subprocess
+import sys
+
+import pytest
+
+from base_harness.run_db import RunDB
+from base_harness.settlement import Criteria, Rule, SettlementStore
+
+
+def cli(command, path, *args):
+    return subprocess.run(
+        [sys.executable, "-m", "base_harness.run_db_cli", command, str(path), *args],
+        cwd=path.parent,
+        capture_output=True,
+    )
+
+
+@pytest.fixture
+def archive(tmp_path):
+    path = tmp_path / "portable #1.db"
+    writer = RunDB(path)
+    writer.initialize("sample")
+    writer.append_events(
+        [
+            {"seq": seq, "event": "step", "round_index": rnd, "run_id": "sample"}
+            for seq, rnd in ((9, 1), (2, 0), (5, 1), (6, 2))
+        ]
+    )
+    for n in range(2):
+        writer.publish(
+            "sample",
+            n,
+            {"run_id": "sample", "revision": n},
+            f'{{ "run_id":"sample", "revision":{n} }}\r\n'.encode(),
+            f"# Résumé {n}\r\nno trailing newline".encode(),
+            previous=None if n == 0 else 0,
+        )
+    return path
+
+
+def snapshot(directory):
+    return {
+        p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in directory.iterdir() if p.is_file()
+    }
+
+
+def test_revisions_and_exact_export(archive):
+    before = snapshot(archive.parent)
+    proc = cli("revisions", archive)
+    assert proc.returncode == 0, proc.stderr
+    history = json.loads(proc.stdout)
+    assert history["current_revision"] == 1
+    assert [row["revision"] for row in history["revisions"]] == [0, 1]
+    for fmt, content in (
+        ("md", "# Résumé 0\r\nno trailing newline".encode()),
+        ("json", b'{ "run_id":"sample", "revision":0 }\r\n'),
+    ):
+        proc = cli("export", archive, "--revision", "0", "--format", fmt)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == content
+    assert cli("export", archive).stdout == b'{ "run_id":"sample", "revision":1 }\r\n'
+    assert snapshot(archive.parent) == before
+
+
+def test_event_pagination(archive):
+    before = snapshot(archive.parent)
+    cursor = 0
+    for expected in (5, 9, None):
+        proc = cli("events", archive, "--round", "1", "--limit", "1", "--after", str(cursor))
+        assert proc.returncode == 0, proc.stderr
+        page = json.loads(proc.stdout)
+        assert [r["seq"] for r in page["events"]] == ([] if expected is None else [expected])
+        cursor = page["next_after"]
+        assert cursor == expected
+    assert snapshot(archive.parent) == before
+
+
+def test_summary_reads_real_settlement(tmp_path):
+    path = tmp_path / "summary.db"
+    RunDB(path).initialize("sample")
+    ledger = SettlementStore(path)
+    ledger.start("sample", Criteria((Rule("observations", "csv", columns=("value",)),)))
+    assert json.loads(cli("summary", path).stdout)["missing_criteria"] is None
+    ledger.settle("sample", "completed", "max_rounds")
+    before = snapshot(tmp_path)
+    proc = cli("summary", path)
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["stop_reason"] == "max_rounds"
+    assert summary["objective_outcome"] == "incomplete"
+    assert summary["missing_criteria"] == ["observations"]
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "command,args,code",
+    [
+        ("export", ["--revision", "2"], 1),
+        ("export", ["--revision", "-1"], 2),
+        ("export", ["--revision", "other"], 2),
+        ("events", ["--limit", "101"], 2),
+        ("events", ["--limit", "0"], 2),
+    ],
+)
+def test_invalid_request(archive, command, args, code):
+    (archive.parent / "run-report-rev-0002.json").write_bytes(b"never read")
+    before = snapshot(archive.parent)
+    proc = cli(command, archive, *args)
+    assert proc.returncode == code and not proc.stdout
+    assert b"Traceback" not in proc.stderr
+    assert snapshot(archive.parent) == before
+
+
+def test_missing_database(tmp_path):
+    (tmp_path / "run-report.json").write_bytes(b"not an archive")
+    before = snapshot(tmp_path)
+    proc = cli("summary", tmp_path / "missing.db")
+    assert proc.returncode == 1 and not proc.stdout
+    assert snapshot(tmp_path) == before
+
+
+def test_archive_under_directory_alias(archive):
+    alias = archive.parent / "alias"
+    alias.symlink_to(archive.parent, target_is_directory=True)
+    assert cli("export", alias / archive.name).stdout == cli("export", archive).stdout
+    assert cli("revisions", alias / archive.name).returncode == 0
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_sidecar_refused_without_writes(archive, suffix):
+    archive.with_name(archive.name + suffix).write_bytes(b"leave intact")
+    before = snapshot(archive.parent)
+    proc = cli("export", archive)
+    assert proc.returncode == 1 and not proc.stdout and b"sidecars" in proc.stderr
+    assert snapshot(archive.parent) == before

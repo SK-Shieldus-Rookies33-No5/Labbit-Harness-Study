@@ -374,7 +374,7 @@ def test_provider_inspection_masks_secrets_and_blocks_external_tool_targets(
                 ),
             )
         )
-        assert res.completed is True
+        assert res.status.value == "completed" and not res.completed
         activities = res.state.summaries[0].tool_activities
         assert activities[0].status.value == "blocked"
         assert "url_scope" in activities[0].preview
@@ -1064,6 +1064,11 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
     # Nothing written for the run (reports, revisions, CSV, events, worker logs, traffic DB)
     # holds the value, while the model-authored sentences survive with the value masked.
     run_dir = out_dir / "live_cookie_echo"
+    from base_harness.run_db import NAME, RunDB
+    archive = RunDB(run_dir / NAME)
+    # Include the two exact public export documents in the same byte-level inspection.
+    for fmt, name in (("json","reviewed.json"),("markdown","reviewed.md")):
+        (run_dir / name).write_bytes(archive.report(archive.run_id(),fmt))
     files = [path for path in run_dir.rglob("*") if path.is_file()]
     assert len(files) > 5
     for path in files:
@@ -1072,7 +1077,7 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
             with zipfile.ZipFile(path) as zf:
                 for name in zf.namelist():
                     assert secret.encode() not in zf.read(name), f"{path.name}:{name}"
-    report = json.loads((run_dir / "run-report.json").read_text(encoding="utf-8"))
+    report = json.loads(archive.report(archive.run_id(), "json"))
     finding = report["vulnerabilities"][0]["finding"]
     assert finding["rationale"].endswith("sid=[masked] is set with HttpOnly and Path=/.")
     assert finding["limitations"][1].startswith("Session cookie value '[masked]' is exposed")

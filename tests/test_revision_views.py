@@ -61,26 +61,24 @@ def test_archive_survives_revision_and_restart_without_traffic(workflow_stack, m
         assert response.status_code == 200, response.text
 
     add("v-a")
-    archive = root / "revisions/run-report-rev-0001.json"
-    original = archive.read_bytes()
+    from base_harness.run_db import NAME, RunDB
+    archive = RunDB(root / NAME)
+    original = archive.report("run_one","json",1)
     first = client.get(BASE + "/1").json()
     assert first["run_loaded"] is True
     add("v-b")
-    assert archive.read_bytes() == original
+    assert archive.report("run_one","json",1) == original
     assert client.get(BASE + "/1").json() == first
     # Both writers have closed. Remove only the synthetic run's traffic data.
-    assert (root / "traffic.sqlite3").is_file()
-    for path in root.glob("traffic.sqlite3*"):
-        path.unlink()
+    assert archive.path.is_file()
     before = tree(root.parent)
     with restarted(root.parent) as (manager, fresh):
-        assert fresh.get("/runs/run_one").status_code == 404
+        assert fresh.get("/runs/run_one").status_code == 200
         guards = []
         for owner, name in [
             (TrafficStore, "__init__"),
             (TrafficStore, "_private_wal_snapshot"),
             (TrafficStore, "_copy_snapshot_file"),
-            (sqlite3, "connect"),
             (manager, "get_result"),
             (manager, "get_snapshot"),
         ]:
@@ -447,7 +445,7 @@ def test_list_reads_only_registration_and_never_probes_archives(disk, monkeypatc
 
 def test_position_selected_rejected_or_left_ambiguous(workflow_stack):  # noqa: F811
     _, client, root = workflow_stack
-    with TrafficStore(root / "traffic.sqlite3") as store:
+    with TrafficStore(root / "run.sqlite3") as store:
         store.append(
             run_id="run_one",
             intent_id="intent-x",

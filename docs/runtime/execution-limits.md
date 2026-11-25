@@ -69,7 +69,7 @@
 | 필드 | 기본값 | 의미 |
 |---|---|---|
 | `timeout_s` | 30 | 도구 호출 1회의 타임아웃 (단, 도구 스펙이 자체 `timeout_s`를 가지면 그 값) |
-| `max_output_chars` | 20,000 | 모델에 전달하는 도구 출력 상한 (초과분은 잘림 표시) |
+| `max_output_chars` | 미지정 (`None`) | 공용 도구 기본값은 20,000자. 전용 문서 비교는 기본적으로 전체 diff를 다음 모델 요청에 전달한다. 명시 값은 두 경로 모두에 적용한다. [문서 비교의 모델 입력 한도](../../README.md#private-supplied-text-tools) |
 | `max_response_bytes` | 1,000,000 | HTTP 응답 본문 수신 상한 |
 
 **ModelConfig** (`config.py`, provider JSON)

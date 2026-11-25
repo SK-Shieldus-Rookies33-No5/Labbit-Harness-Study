@@ -36,6 +36,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from itertools import count
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -56,6 +58,8 @@ from base_harness.protocols import (
     ToolExecutor,
     VulnerabilityRevalidator,
 )
+from base_harness.run_db import publication
+from base_harness.settlement import SettlementStore
 from base_harness.types import (
     ActivityRecord,
     DiscoveredAsset,
@@ -87,7 +91,6 @@ from base_harness.types import (
     WorkerExecutionArtifact,
     XssCandidateAssessment,
     XssInputCandidate,
-    derive_objective_outcome,
     fit_intents_to_budget,
     needs_auth_assessment,
     redact_event_data,
@@ -174,8 +177,10 @@ class ExplorationEngine:
         permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
+        capability_digest: str | None = None,
     ) -> None:
         self._monotonic = monotonic
+        self._capability_digest = capability_digest
         self._planner = planner
         self._worker = worker
         self._planner_executor = planner_executor
@@ -232,6 +237,8 @@ class ExplorationEngine:
         spec: ObjectiveSpec | str,
         *,
         run_id: str | None = None,
+        settlement_store: SettlementStore | None = None,
+        publish_result: Callable[[EngineRunResult], None] | None = None,
         cancel_token: CancellationToken | None = None,
         on_event: Callable[[EngineEvent], None] | None = None,
         on_state: Callable[
@@ -247,7 +254,17 @@ class ExplorationEngine:
     ) -> EngineRunResult:
         """Run bounded iterative planning and execution until completion, limit, or cancel."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
+        if settlement_store is None:
+            # Low-level callers without an output directory receive an immutable result snapshot.
+            with TemporaryDirectory() as directory:
+                return ExplorationEngine.run(
+                    self, spec, run_id=run_id, cancel_token=cancel_token, on_event=on_event,
+                    publish_result=publish_result,
+                    on_state=on_state,
+                    settlement_store=SettlementStore(Path(directory) / "settlement.sqlite3"),
+                )
         effective_run_id = run_id if run_id is not None else uuid4().hex
+        settlement_store.start(effective_run_id, objective_spec.criteria)
         token = cancel_token if cancel_token is not None else CancellationToken()
         started_at = self._timestamp()
 
@@ -306,6 +323,7 @@ class ExplorationEngine:
 
         emit(
             EngineEventType.ENGINE_RUN_STARTED,
+            **({"capability_digest": self._capability_digest} if self._capability_digest else {}),
             objective=objective_spec.objective,
             constraints=objective_spec.constraints,
             scope=objective_spec.scope,
@@ -468,6 +486,7 @@ class ExplorationEngine:
                 EngineEventType.PLANNER_DECISION,
                 round_index=round_index,
                 action=decision.action,
+                proposed_outcome=decision.proposed_outcome,
                 summary=decision.summary,
                 intent_ids=[item.id for item in decision.intents],
                 stop_reason=decision.stop_reason,
@@ -698,29 +717,10 @@ class ExplorationEngine:
             handle_cancel()  # cancellation during synthesis still settles as CANCELLED
         final_state = acc.build_state()
         ended_at = self._timestamp()
-        emit(
-            EngineEventType.ENGINE_RUN_FINISHED,
-            status=final_status,
-            stop_reason=final_reason,
-            objective_outcome=derive_objective_outcome(
-                final_status,
-                final_reason,
-                final_state.assessed_outcome,
-                final_state.incomplete_work,
-            ),
-            incomplete_work=len(final_state.incomplete_work),
-            synthesis_status=final_state.synthesis_status,
-            rounds=final_state.round_index,
-            intents_executed=final_state.intents_executed,
-            steps_used=final_state.steps_used,
-            tool_calls_used=final_state.tool_calls_used,
-            vulnerabilities=len(acc.vulnerabilities),
-            abandoned_intents=acc.abandoned_intents,
-            error=final_error,
+        settlement_store.collect_outputs(
+            effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots
         )
-        settled.set()
-        notify_state()
-        return EngineRunResult(
+        result = EngineRunResult(
             run_id=effective_run_id,
             objective=objective_spec,
             status=final_status,
@@ -734,6 +734,39 @@ class ExplorationEngine:
             ended_at=ended_at,
             error=final_error,
         )
+        with publication(settlement_store.path):
+            decision = settlement_store.settle(
+                effective_run_id,
+                final_status.value,
+                final_reason.value,
+                unfinished=[
+                    w.intent_id
+                    for w in final_state.incomplete_work
+                    if w.reason == "required_work_unfinished"
+                ],
+            )
+            result = replace(result, settlement=decision)
+            if publish_result is not None:
+                publish_result(result)
+            emit(
+                EngineEventType.ENGINE_RUN_FINISHED,
+                status=final_status,
+                stop_reason=final_reason,
+                objective_outcome=decision["objective_outcome"],
+                settlement=decision,
+                incomplete_work=len(final_state.incomplete_work),
+                synthesis_status=final_state.synthesis_status,
+                rounds=final_state.round_index,
+                intents_executed=final_state.intents_executed,
+                steps_used=final_state.steps_used,
+                tool_calls_used=final_state.tool_calls_used,
+                vulnerabilities=len(acc.vulnerabilities),
+                abandoned_intents=acc.abandoned_intents,
+                error=final_error,
+            )
+        settled.set()
+        notify_state()
+        return result
 
     def _finalize_synthesis(
         self,

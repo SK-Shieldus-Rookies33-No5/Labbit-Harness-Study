@@ -31,6 +31,7 @@ from base_harness.redaction import (
 )
 from base_harness.types import (
     CSV_COLUMNS,
+    CitedObservation,
     EngineRunResult,
     EvidenceSnapshot,
     ExportArtifact,
@@ -393,10 +394,36 @@ def _sanitized_snapshot_payload(snap: EvidenceSnapshot) -> dict[str, Any]:
     )
 
 
-def render_report_json(result: EngineRunResult) -> str:
+def _citation_payloads(result, citations):
+    if type(citations) is not tuple or len(citations) > 256:
+        raise ExportError("invalid report citations")
+    rows = []
+    for citation in citations:
+        if type(citation) is not CitedObservation:
+            raise ExportError("invalid report citation")
+        run, producer, transaction, _ = citation.origin
+        if run != result.run_id or any(
+            sanitize_output_text(value) != value
+            for value in (run, producer, transaction, citation.cited_by)
+        ):
+            raise ExportError("invalid report citation")
+        rows.append({
+            "relation": "cited_observation",
+            "cited_by": citation.cited_by,
+            "origin": {"run": run, "producer_worker": producer, "transaction": transaction},
+        })
+    return rows
+
+
+def render_report_json(
+    result: EngineRunResult, *, citations: tuple[CitedObservation, ...] = ()
+) -> str:
     """Render secret-masked, host-path-free EngineRunResult JSON."""
     _validate_run_isolation(result)
     summary = summarize_findings(result)
+    public_state = mask_export_mapping(result.state)
+    for item in public_state["summaries"]:
+        item.pop("final_text", None)
     payload = {
         "schema_version": EXPORT_SCHEMA_VERSION,
         "run_id": result.run_id,
@@ -404,6 +431,7 @@ def render_report_json(result: EngineRunResult) -> str:
         "stop_reason": result.stop_reason.value,
         "completed": result.completed,
         "objective_outcome": result.objective_outcome.value,
+        "settlement": mask_export_mapping(result.settlement),
         "exit_code": result.exit_code,
         "final_synthesis": sanitize_output_text(result.final_synthesis),
         "impact_scope": mask_export_mapping(impact_scope(result)),
@@ -421,7 +449,7 @@ def render_report_json(result: EngineRunResult) -> str:
         "ended_at": result.ended_at,
         "error": sanitize_output_text(result.error),
         "skipped_intent_ids": list(result.skipped_intent_ids),
-        "state": mask_export_mapping(result.state),
+        "state": public_state,
         "vulnerabilities": [_sanitized_vulnerability_payload(v) for v in result.vulnerabilities],
         "evidence_snapshots": [_sanitized_snapshot_payload(s) for s in result.evidence_snapshots],
         "worker_summaries": {
@@ -431,7 +459,8 @@ def render_report_json(result: EngineRunResult) -> str:
                 "stop_reason": art.result.stop_reason.value,
                 "steps": art.result.steps,
                 "tool_calls": art.result.tool_calls,
-                "summary": mask_export_mapping(art.summary) if art.summary is not None else None,
+                "summary": next((row for row in public_state["summaries"]
+                                 if row["intent_id"] == intent_id), None),
             }
             for intent_id, art in sorted(result.worker_artifacts.items())
         },
@@ -440,10 +469,14 @@ def render_report_json(result: EngineRunResult) -> str:
             for exp in result.exports
         ],
     }
+    if projected := _citation_payloads(result, citations):
+        payload["citations"] = projected
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
-def render_report_markdown(result: EngineRunResult) -> str:
+def render_report_markdown(
+    result: EngineRunResult, *, citations: tuple[CitedObservation, ...] = ()
+) -> str:
     """Render a masked Korean Markdown summary from an EngineRunResult."""
     _validate_run_isolation(result)
     summary = summarize_findings(result)
@@ -465,6 +498,8 @@ def render_report_markdown(result: EngineRunResult) -> str:
         f"- **실행 상태:** `{result.status.value}`",
         f"- **종료 사유:** `{result.stop_reason.value}`",
         f"- **목표 결과:** `{result.objective_outcome.value}`",
+        *([f"- **판정:** `{result.settlement['id']}` · `{result.settlement['assessment']}` · "
+           f"{cell(str(result.settlement['reason']))}"] if result.settlement else []),
         f"- **목표:** {cell(result.objective.objective)}",
         f"- **탐색 라운드:** {result.state.round_index}",
         f"- **실행한 작업:** {result.state.intents_executed}",
@@ -521,11 +556,19 @@ def render_report_markdown(result: EngineRunResult) -> str:
                         indent="    ",
                     )
                 )
+    if projected := _citation_payloads(result, citations):
+        lines.extend(["", "## Cited observations", ""])
+        for row in projected:
+            origin = row["origin"]
+            lines.append(
+                f"- `{row['cited_by']}` cites `{origin['producer_worker']}`’s recorded response "
+                f"(source run `{origin['run']}`, transaction `{origin['transaction']}`)."
+            )
     lines.extend(["", "## 작업별 요약", ""])
     for summary in result.state.summaries:
         lines.append(
             f"- 라운드 {summary.round_index} `{cell(summary.intent_id)}` "
-            f"({summary.stop_reason.value}): {cell(summary.final_text[:200])}"
+            f"({summary.stop_reason.value})"
         )
     return escape_markdown_controls("\n".join(lines) + "\n")
 
@@ -758,6 +801,10 @@ class DefaultRunExporter:
         elif target_fmt is ExportFormat.EVIDENCE_ZIP:
             payload_bytes, manifest = build_evidence_zip_bytes(resolved)
             members = tuple(m.arcname for m in manifest.members) + ("manifest.json",)
+        elif resolved.reports.get("run_db"):
+            from base_harness.run_db import RunDB
+            archive = RunDB(resolved.reports["run_db"])
+            payload_bytes = archive.report(resolved.run_id,target_fmt.value)
         elif target_fmt is ExportFormat.JSON:
             payload_bytes = render_report_json(resolved).encode("utf-8")
         else:

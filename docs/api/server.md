@@ -1,6 +1,8 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-23 15:32 KST (UTC+09:00)
+수정 일시: 2026-11-24 17:27 KST (UTC+09:00)
+
+현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
 `base_harness.server` provides a bounded, loopback-only stdlib HTTP control plane and Server-Sent Events (SSE) stream over `RunManager`, paired with `base_harness.report.exporter.DefaultRunExporter` for formula-safe CSV and deterministic Evidence ZIP exports.
 
@@ -137,6 +139,8 @@ Searches masked durable traffic strictly scoped to `run_id` via `RunManager.sear
 Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
 - Accepts an empty body or JSON object with allowlisted options: `auto_discover` (`bool`), `note` (`str <= 1000`), `strict` (`bool`), `include_persisted_revalidation` (`bool`), `vulnerability_ids` (list of 1..200 unique non-blank strings; unknown ids are a `400`), `max_auto_candidates` (`int` 1..50, not bool), and `bindings` (`{vulnerability_id: [{"transaction_id": "...", "field"?: "/pointer", "quote"?: "...", "quote_start"?: 4, "note"?: "..."}]}`; at most 50 vulnerabilities and 20 items each, strings `<= 2000` chars, `transaction_id` required and non-blank, `field` empty or starting with `/`, unknown item keys rejected with `400`). The server passes `bindings` to the reporter as `bindings_by_vulnerability`; sending that key directly is rejected with `400`. Rejected bindings (cross-run transaction, quote mismatch, `REFERENCE_PROVENANCE_INVALID`, ...) appear in `binding_outcomes` with reason codes and add no snapshot.
 - Returns `200 OK` with sanitized `EngineRunResult` plus `"report_revision_available"`. `"report_revision"` (`{revision, created_at, added_snapshot_ids, vulnerability_outcomes, binding_outcomes, issues}`, no filesystem paths) also carries `note` and is the exact revision produced by this call (taken from `RunManager.update_report_operation` / `revalidate_run_operation`, which return the result and revision atomically), so concurrent calls never receive each other's revision; `report_revision_available` is `false` only when the manager offers no operation methods or the operation produced no revision. (`409` if run has not settled, `404` if unknown, `501` if not configured.) Per-vulnerability outcome statuses are `bound`, `already_bound`, `no_evidence`, `rejected`, `skipped` (see [reporter.md](reporter.md)).
+
+- If the existing publication archive is zero-byte, corrupt or unreadable, a valid request returns `500 run_store_unreadable` without a new revision or changes to the database or its sidecars. The error contains no path or SQLite details. Contention, including a nonempty rollback journal, returns `503 traffic_store_busy`.
 
 #### Original evidence receipts
 

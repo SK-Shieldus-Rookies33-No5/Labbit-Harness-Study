@@ -44,9 +44,12 @@ def test_updates_serialized_and_reflected_in_snapshots_events(tmp_path):
             list(pool.map(lambda _: manager.update_report("one"), range(2)))
         assert manager.get_snapshot("one").evidence_snapshots_count == 2
         assert manager.get_snapshot("two").evidence_snapshots_count == 0
-        assert [e.seq for e in manager.get_events("one").events] == [1, 2]
-        assert all(e.event == "report_updated" for e in manager.get_events("one").events)
-        assert (tmp_path / "one" / "engine.events.jsonl").read_text().count("report_updated") == 2
+        events = manager.get_events("one").events
+        assert [e.seq for e in events] == [1, 2, 3]
+        assert [e.event for e in events] == [
+            "engine_run_finished", "report_updated", "report_updated"
+        ]
+        assert [e["event"] for e in manager.archive("one").events("one")].count("report_updated") == 2
     finally:
         manager.shutdown()
 

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "document_comparison",
+  "allowed_tools": [],
+  "private_tools": ["text_compare_documents"],
+  "skill_paths": ["documents/comparison.md"],
+  "selection": {
+    "purpose": "Compare two supplied document revisions.",
+    "deliverable": "A before/after table of substantive changes.",
+    "prerequisites": "Both texts are supplied and identified as before and after.",
+    "not_for": "Summarizing a single document or retrieving missing revisions."
+  }
+}

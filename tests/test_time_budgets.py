@@ -10,7 +10,7 @@ import copy
 import json
 import time
 from dataclasses import replace
-from threading import Event, Lock, Thread, Timer
+from threading import Event, Lock, Timer
 from typing import Any
 
 import pytest
@@ -618,8 +618,3 @@ def test_experiment_time_validation(tmp_path, timeouts, needle):
 def test_experiment_planner_cap_validation(tmp_path, budgets):
     with pytest.raises(ExperimentError):
         _load(tmp_path, budgets=budgets)
-
-
-def test_unused_imports_guard():
-    # keep helper imports referenced (Thread/replace) without side effects
-    assert Thread is not None and replace is not None

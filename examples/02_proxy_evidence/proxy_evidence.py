@@ -80,7 +80,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     with (
-        TrafficStore(args.out_dir / "traffic.sqlite3") as store,
+        TrafficStore(args.out_dir / "report" / run_id / "run.sqlite3") as store,
         HttpForwardProxy(
             store,
             allowed_hosts=args.allowed_host or [authority],
@@ -142,7 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"binding: accepted={b.accepted} {b.reason_code} snapshot={b.snapshot_id}")
         snap = revision.result.evidence_snapshots[0]
         print(f"snapshot {snap.snapshot_id}: frozen dataclass, read-only masked_transaction")
-        print(f"report revision {revision.revision}: {revision.json_path}")
+        print(f"report revision {revision.revision}: {revision.result.reports['run_db']}")
 
         # 범위 밖 HTTPS CONNECT 확인: 허용 호스트 검사에서 거절되어 외부로 나가지 않는다.
         with socket.create_connection(proxy.address, timeout=args.timeout) as sock:
@@ -150,7 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 b"CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n"
             )
             print("CONNECT ->", sock.recv(4096).decode("latin-1").splitlines()[0])
-    print(f"traffic db: {args.out_dir / 'traffic.sqlite3'}")
+    print(f"traffic db: {args.out_dir / 'report' / run_id / 'run.sqlite3'}")
     return 0
 
 

@@ -17,7 +17,6 @@ from base_harness.original_receipts import reference_record
 from base_harness.redaction import (
     mask_record,
     mask_text,
-    public_log_path,
     sanitize_output,
     sanitize_output_markdown,
     sanitize_output_text,
@@ -33,13 +32,10 @@ from base_harness.types import (
     VulnerabilityRecord,
     VulnerabilityStatus,
     freeze_mapping,
-    redact_event_data,
     to_jsonable,
 )
 
 from .exporter import (
-    RUN_REPORT_JSON_NAME,
-    RUN_REPORT_MARKDOWN_NAME,
     _evidence_text,
     escape_markdown_controls,
     mask_export_text,
@@ -49,11 +45,9 @@ from .revalidation import (
     RevalidationHistory,
     RevalidationHistoryEntry,
     RunRevalidationReport,
-    _atomic_write_text,
     _get_path_lock,
     _mask_target_or_text,
     _utc_now_iso,
-    load_revalidation_history,
 )
 from .summary import impact_lines, impact_scope, summarize_findings
 
@@ -489,19 +483,9 @@ def _matches_search_filters(
     return True
 
 
-def _deserialize_report_history(
-    path: Path, *, expected_run_id: str | None = None
-) -> ReportHistory:
-    if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
-        raise EvidenceBindingError("unsafe report history path")
-    if not path.exists():
-        return ReportHistory(run_id=expected_run_id or "")
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise EvidenceBindingError(f"failed to load report history from {path}: {exc}") from exc
+def _deserialize_report_history(payload, *, expected_run_id: str | None = None) -> ReportHistory:
     if not isinstance(payload, Mapping):
-        raise EvidenceBindingError(f"invalid report history payload in {path}")
+        raise EvidenceBindingError("invalid report history payload")
     manifest_run_id = str(payload.get("run_id", ""))
     if expected_run_id is not None and manifest_run_id and manifest_run_id != expected_run_id:
         raise EvidenceBindingError(
@@ -606,10 +590,14 @@ def load_report_history(
     out_dir: Path, *, expected_run_id: str | None = None
 ) -> ReportHistory:
     """Load persisted report history and enforce run_id integrity checks."""
-    return _deserialize_report_history(
-        Path(out_dir) / "revisions" / "report.history.json",
-        expected_run_id=expected_run_id,
-    )
+    from base_harness.run_db import NAME, RunDB
+    location = Path(out_dir)
+    archive = RunDB(location if location.is_file() else location / NAME)
+    if not archive.path.exists():
+        return ReportHistory(run_id=expected_run_id or "")
+    run = expected_run_id or archive.run_id()
+    return _deserialize_report_history({"run_id":run, "revisions":archive.history(run)},
+                                       expected_run_id=run)
 
 
 def _cell(value: object) -> str:
@@ -637,6 +625,10 @@ def _render_revision_json(
     original_evidence: dict,
 ) -> str:
     base_payload = to_jsonable(result)
+    for key in ("worker_artifacts", "reports", "exports", "events_path"):
+        base_payload.pop(key, None)
+    for summary in base_payload["state"]["summaries"]:
+        summary.pop("final_text", None)
     recorded_spans = {
         sid: span for meta in history.revisions for sid, span in meta.quote_spans.items()
     }
@@ -771,6 +763,8 @@ def _render_revision_markdown(
         f"| 실행 상태 | `{_cell(result.status.value)}` |",
         f"| 종료 사유 | `{_cell(result.stop_reason.value)}` |",
         f"| 목표 결과 | `{result.objective_outcome.value}` |",
+        *([f"| 판정 | `{result.settlement['id']}` · `{result.settlement['assessment']}` · "
+           f"{_cell(str(result.settlement['reason']))} |"] if result.settlement else []),
         f"| 목표 | {_cell(result.objective.objective)} |",
         f"| 탐색 라운드 | {result.state.round_index} |",
         f"| 실행한 작업 | {result.state.intents_executed} |",
@@ -962,10 +956,9 @@ def _render_revision_markdown(
         lines.append("기록된 작업 요약이 없습니다.")
     else:
         for summary in result.state.summaries:
-            preview = redact_event_data(summary.final_text, max_str_chars=200)
             lines.append(
                 f"- 라운드 {summary.round_index} `{summary.intent_id}` "
-                f"(`{summary.worker_run_id}`, {summary.stop_reason.value}): {_cell(preview)}"
+                f"(`{summary.worker_run_id}`, {summary.stop_reason.value})"
             )
 
     if history.revisions:
@@ -1231,6 +1224,10 @@ class TrafficReporter:
         bindings_by_vulnerability = normalized_bindings
 
         effective_out_dir = self._resolve_out_dir(result, out_dir)
+        if effective_out_dir is not None:
+            from base_harness.run_db import NAME, RunDB
+            effective_out_dir.mkdir(parents=True, exist_ok=True)
+            RunDB(effective_out_dir / NAME).initialize(result.run_id)
         revalidation_entries = self._collect_revalidation_entries(
             result.run_id,
             revalidation=revalidation,
@@ -1913,6 +1910,8 @@ class TrafficReporter:
     ) -> Path | None:
         if out_dir is not None:
             return Path(out_dir)
+        if result.reports.get("run_db"):
+            return Path(result.reports["run_db"]).parent
         json_report = result.reports.get("json", "")
         if json_report:
             return Path(json_report).parent
@@ -1933,12 +1932,12 @@ class TrafficReporter:
     ) -> tuple[RevalidationHistoryEntry, ...]:
         by_id: dict[str, RevalidationHistoryEntry] = {}
         if include_persisted and out_dir is not None:
-            persisted_path = out_dir / "revalidation.history.json"
-            if persisted_path.exists():
-                for entry in load_revalidation_history(
-                    persisted_path, expected_run_id=run_id
-                ).entries:
-                    by_id[entry.entry_id] = entry
+            from base_harness.run_db import NAME, RunDB
+
+            from .revalidation import _deserialize_entry
+            for raw in RunDB(out_dir / NAME).revalidation(run_id):
+                entry = _deserialize_entry(raw)
+                by_id[entry.entry_id] = entry
 
         if isinstance(revalidation, RunRevalidationReport):
             items: Sequence[RevalidationHistoryEntry] = (
@@ -1980,93 +1979,21 @@ class TrafficReporter:
         str,
         ReportHistory,
     ]:
-        """Persist per-file crash-safe revisions under an in-process directory lock.
-
-        Each individual file write uses temporary file + fsync + os.replace; multi-file writes
-        are ordered (rev-NNNN.{json,md} -> run-report.{json,md} -> report.history.json) and are
-        not a multi-file atomic transaction.
-        """
+        """Publish both public renderings and metadata in one revision/head transaction."""
+        from base_harness.run_db import NAME, RunDB
         if out_dir.is_symlink():
             raise EvidenceBindingError("unsafe report directory")
         out_dir.mkdir(parents=True, exist_ok=True)
         with _get_path_lock(out_dir):
-            revisions_dir = out_dir / "revisions"
-            if revisions_dir.is_symlink():
-                raise EvidenceBindingError("unsafe revisions directory")
-            revisions_dir.mkdir(parents=True, exist_ok=True)
-            history_path = revisions_dir / "report.history.json"
-            latest_json_path = out_dir / RUN_REPORT_JSON_NAME
-            latest_md_path = out_dir / RUN_REPORT_MARKDOWN_NAME
-            prior_json_path = (
-                latest_json_path if latest_json_path.exists() else out_dir / "run.report.json"
-            )
-            prior_md_path = (
-                latest_md_path if latest_md_path.exists() else out_dir / "run.report.md"
-            )
-
-            if prior_json_path.is_symlink() or prior_md_path.is_symlink():
-                raise EvidenceBindingError("unsafe initial report path")
-            prior_history = _deserialize_report_history(
-                history_path, expected_run_id=result.run_id
-            )
+            archive = RunDB(out_dir / NAME)
+            archive.initialize(result.run_id)
+            prior_history = load_report_history(out_dir, expected_run_id=result.run_id)
             revisions_list = list(prior_history.revisions)
-
-            # Archive an existing initial report, including legacy run.report.* files.
-            if not revisions_list and (prior_json_path.exists() or prior_md_path.exists()):
-                if prior_json_path.exists():
-                    with_existing_id = ""
-                    try:
-                        existing_doc = json.loads(prior_json_path.read_text(encoding="utf-8"))
-                        if not isinstance(existing_doc, Mapping):
-                            raise ValueError("expected a report object")
-                        with_existing_id = str(existing_doc.get("run_id", ""))
-                    except ValueError as exc:
-                        raise EvidenceBindingError("invalid initial report JSON") from exc
-                    if with_existing_id and with_existing_id != result.run_id:
-                        raise EvidenceBindingError(
-                            f"existing report {prior_json_path} belongs to run_id "
-                            f"{with_existing_id!r}, expected {result.run_id!r}"
-                        )
-                rev0_json = revisions_dir / "run-report-rev-0000.json"
-                rev0_md = revisions_dir / "run-report-rev-0000.md"
-                if prior_json_path.exists():
-                    _atomic_write_text(
-                        rev0_json,
-                        json.dumps(sanitize_output(existing_doc), ensure_ascii=False) + "\n",
-                    )
-                if prior_md_path.exists():
-                    archived_md = sanitize_output_markdown(
-                        prior_md_path.read_text(encoding="utf-8"), result
-                    )
-                    _atomic_write_text(rev0_md, archived_md)
-                revisions_list.append(
-                    ReportRevisionMetadata(
-                        revision=0,
-                        run_id=result.run_id,
-                        created_at=created_at,
-                        note="Archived initial engine report before reporter revision",
-                        json_path=str(rev0_json) if prior_json_path.exists() else "",
-                        markdown_path=str(rev0_md) if prior_md_path.exists() else "",
-                        vulnerabilities_count=len(result.vulnerabilities),
-                        evidence_snapshots_count=max(
-                            0, len(result.evidence_snapshots) - len(added_snapshot_ids)
-                        ),
-                    )
-                )
 
             next_revision = (
                 max(item.revision for item in revisions_list) + 1 if revisions_list else 1
             )
-            rev_json_path = revisions_dir / f"run-report-rev-{next_revision:04d}.json"
-            rev_md_path = revisions_dir / f"run-report-rev-{next_revision:04d}.md"
-
-            reports_map = dict(result.reports)
-            reports_map["json"] = str(latest_json_path)
-            reports_map["markdown"] = str(latest_md_path)
-            reports_map["history"] = str(history_path)
-            reports_map["revision_json"] = str(rev_json_path)
-            reports_map["revision_markdown"] = str(rev_md_path)
-            enriched_result = replace(result, reports=reports_map)
+            enriched_result = replace(result, reports={"run_db": str(archive.path)})
 
             # Save offsets in the exact public string that the immutable archive will contain.
             # Older accepted snapshots keep their original recorded span (or its absence).
@@ -2101,8 +2028,8 @@ class TrafficReporter:
                 run_id=result.run_id,
                 created_at=created_at,
                 note=note,
-                json_path=str(rev_json_path),
-                markdown_path=str(rev_md_path),
+                json_path="",
+                markdown_path="",
                 vulnerabilities_count=len(enriched_result.vulnerabilities),
                 evidence_snapshots_count=len(enriched_result.evidence_snapshots),
                 added_snapshot_ids=added_snapshot_ids,
@@ -2143,38 +2070,14 @@ class TrafficReporter:
                 history=updated_history,
                 issues=issues,
             )
-            public_history = sanitize_output(to_jsonable(updated_history))
-            for revision_meta, public in zip(
-                updated_history.revisions, public_history["revisions"], strict=True
-            ):
-                for key in ("json_path", "markdown_path"):
-                    stored = getattr(revision_meta, key)
-                    if stored:
-                        path = Path(stored)
-                        if path.is_relative_to(out_dir):
-                            path = path.relative_to(out_dir)
-                        public[key] = (
-                            public_log_path(path.as_posix())
-                            if not path.is_absolute() and ".." not in path.parts
-                            else ""
-                        )
-            history_text = json.dumps(public_history, indent=2, ensure_ascii=False) + "\n"
-
-            # Ordered per-file atomic writes: immutable revision files, canonical reports, history.
-            _atomic_write_text(rev_json_path, json_text)
-            _atomic_write_text(rev_md_path, md_text)
-            _atomic_write_text(latest_json_path, json_text)
-            _atomic_write_text(latest_md_path, md_text)
-            _atomic_write_text(history_path, history_text)
+            archive.publish(result.run_id, next_revision, sanitize_output(to_jsonable(meta)),
+                            json_text.encode(), sanitize_output_markdown(md_text, result).encode(),
+                            previous=revisions_list[-1].revision if revisions_list else None)
 
             return (
                 enriched_result,
                 next_revision,
-                str(latest_json_path),
-                str(latest_md_path),
-                str(rev_json_path),
-                str(rev_md_path),
-                str(history_path),
+                "", "", "", "", "",
                 updated_history,
             )
 

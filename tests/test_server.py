@@ -517,10 +517,17 @@ def test_cancel_via_http_and_concurrent_run_isolation(tmp_path: Path):
             assert snap_cancel.status is RunLifecycleStatus.CANCELLED
             assert snap_other.status is RunLifecycleStatus.COMPLETED
 
-            ev_cancel = client.get("/runs/iso_cancel/events").json()["events"]
-            ev_other = client.get("/runs/iso_other/events").json()["events"]
-            assert all(e["run_id"] == "iso_cancel" for e in ev_cancel)
-            assert all(e["run_id"] == "iso_other" for e in ev_other)
+            # The second run settles normally, but has no objective evidence criteria.
+            for run_id, outcome in (("iso_cancel", "cancelled"), ("iso_other", "incomplete")):
+                response = client.get(f"/runs/{run_id}/events")
+                assert response.status_code == 200
+                events = response.json()["events"]
+                assert (run_id, outcome) in {
+                    (e["run_id"], e["data"]["objective_outcome"])
+                    for e in events
+                    if e["event"] == "engine_run_finished"
+                }
+                assert all(e["run_id"] == run_id for e in events)
     finally:
         release_tool.set()
         manager.shutdown()
@@ -941,6 +948,11 @@ def test_traffic_report_and_revalidation_endpoints(tmp_path: Path):
     )
     try:
         mgr.run("settled", run_id="done_run")
+        # Capture the boundary before any post-run operation; prior lifecycle
+        # events are not part of the four notifications under test.
+        settled_events = mgr.get_events("done_run")
+        assert settled_events.events[-1].event == "engine_run_finished"
+        settled_cursor = settled_events.next_cursor
         mgr.start_run("active", run_id="active_run", background=True)
         assert block_entered.wait(timeout=3.0)
 
@@ -1015,8 +1027,11 @@ def test_traffic_report_and_revalidation_endpoints(tmp_path: Path):
             )
 
             # Verify RunManager appended report_updated & revalidation_completed events.
-            events = client.get("/runs/done_run/events").json()["events"]
-            assert [e["event"] for e in events] == [
+            page = client.get("/runs/done_run/events", params={"after_seq": settled_cursor})
+            assert page.status_code == 200
+            payload = page.json()
+            assert not payload["has_more"]
+            assert [e["event"] for e in payload["events"]] == [
                 "report_updated",
                 "report_updated",
                 "revalidation_completed",
