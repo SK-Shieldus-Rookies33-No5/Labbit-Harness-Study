@@ -1522,7 +1522,6 @@ class Harness:
                 permission_approval_mode=permission_approval_mode,
                 revalidator=revalidator,
                 exporter=exporter,
-                default_planner_tools=("capture_graph",),
                 on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
             )
 
@@ -1648,7 +1647,6 @@ class Harness:
             permission_approval_mode=permission_approval_mode,
             revalidator=revalidator,
             exporter=exporter,
-            default_planner_tools=("capture_graph",),
             on_open_resources=open_resources,
         )
 
