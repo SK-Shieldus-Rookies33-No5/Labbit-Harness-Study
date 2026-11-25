@@ -43,16 +43,17 @@ def _safe_endpoint(raw: str, base: str, origin: str, secrets: set[str]) -> str |
     if not resolved or urlsplit(resolved)[:2] != urlsplit(origin)[:2]:
         return None
     parts = urlsplit(resolved)
+    path_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
     decoded = unquote(parts.path)
     if (
-        mask_url(resolved) != resolved
+        mask_url(path_url) != path_url
         or re.search(r"[\x00-\x1f\x7f]", decoded)
         or re.search(r"%(?:2f|25|3f|23|(?![0-9a-f]{2}))", parts.path, re.I)
         or any(segment in {".", ".."} for segment in decoded.split("/"))
         or any(secret and secret in decoded for secret in secrets)
     ):
         return None
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return path_url
 
 
 def _js_candidates(body: str) -> list[tuple[str, str, str]]:
@@ -96,7 +97,15 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             try:
                 # Search is ordered and bounded. Read-only references enforce the bound scope.
                 entries = sink.search(run_id=binding[0], limit=max_transactions)
-                prior_count = sink.count(run_id=binding[0])
+                total_count = sink.count(run_id=binding[0])
+                current_count = sink.count(run_id=binding[0], worker_run_id=context.run_id)
+                reference_count = sink.count(run_id=binding[0], source="reference")
+                current_reference_count = sink.count(
+                    run_id=binding[0], worker_run_id=context.run_id, source="reference"
+                )
+                prior_count = (
+                    total_count - current_count - reference_count + current_reference_count
+                )
                 seen = {item[0] for item in records}
                 for entry in entries:
                     if len(records) >= max_transactions:
@@ -121,18 +130,16 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         source_counts: dict[str, int] = {}
         observed_urls: set[str] = set()
         script_urls: set[str] = set()
+        try:
+            secrets = set(harvest_record_secrets((record for _, record in records), min_length=4))
+        except (ValueError, TypeError, RecursionError):
+            return ToolOutput("capture could not be redacted", is_error=True)
         for transaction_id, record in records:
             request = record.get("request") or {}
             response = record.get("response") or {}
             document_url = resolve_http_url(request.get("url", ""))
             if not document_url or urlsplit(document_url)[:2] != urlsplit(origin)[:2]:
                 continue
-            try:
-                secrets = harvest_record_secrets([record], min_length=4)
-            except (ValueError, TypeError, RecursionError):
-                issues.append("capture could not be redacted")
-                continue
-
             def add(
                 method: str,
                 raw: str,
@@ -170,10 +177,10 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
 
             body = response.get("body") or {}
             execution = record.get("execution") or {}
+            if not isinstance(status, int) or not 200 <= status < 300 or status in {204, 205}:
+                continue
             if (
-                not isinstance(status, int)
-                or not 200 <= status < 300
-                or status in {204, 205, 206}
+                status == 206
                 or execution.get("error")
                 or execution.get("timeout")
                 or execution.get("redirects")
@@ -182,6 +189,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 or not isinstance(body.get("text"), str)
                 or len(body["text"]) > _MAX_BODY_CHARS
             ):
+                issues.append("successful response unavailable or incomplete")
                 continue
             types = [
                 str(h.get("value", "")).split(";", 1)[0].strip().lower()
@@ -189,6 +197,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 if isinstance(h, dict) and str(h.get("name", "")).lower() == "content-type"
             ]
             if len(types) != 1 or types[0] not in _CONTENT_TYPES:
+                issues.append("successful response has unsupported or ambiguous media type")
                 continue
             try:
                 if types[0] == "text/html":

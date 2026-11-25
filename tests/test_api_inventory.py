@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from base_harness.config import ToolLimits
 from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin import default_tools
@@ -131,3 +133,74 @@ def test_inventory_keeps_openapi_declarations_distinct_from_observed_requests():
     assert {e["method"] for e in declared} == {"GET", "POST"}
     assert all(e["sources"][0]["kind"] == "openapi" for e in declared)
     assert all(e["observed_statuses"] == [] for e in declared)
+
+
+def test_inventory_redacts_credentials_across_captured_records():
+    store = TransactionStore()
+    first = record("auth", "https://bank.example/api/me", "{}")
+    first["request"]["headers"] = [{"name": "Authorization", "value": "Bearer private-token-123"}]
+    store.add("worker", first)
+    store.add("worker", record(
+        "page", "https://bank.example/",
+        '<a href="/api/private-token-123">Account</a><a href="/api/safe">Safe</a>',
+        "text/html",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"auth", "page"})),
+    ).content)
+    assert "private-token-123" not in json.dumps(data)
+    assert "https://bank.example/api/safe" in [item["url"] for item in data["endpoints"]]
+
+
+def test_inventory_keeps_safe_path_when_discarded_query_contains_secret():
+    store = TransactionStore()
+    store.add("worker", record(
+        "query", "https://bank.example/api/accounts?token=private-token-123", "{}",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"query"})),
+    ).content)
+    assert [item["url"] for item in data["endpoints"]] == [
+        "https://bank.example/api/accounts"
+    ]
+    assert "private-token-123" not in json.dumps(data)
+
+
+@pytest.mark.parametrize("failure", ["truncated", "unsupported_type"])
+def test_inventory_reports_partial_when_successful_body_cannot_be_inspected(failure):
+    store = TransactionStore()
+    captured = record("capture", "https://bank.example/api/accounts", "{}")
+    if failure == "truncated":
+        captured["response"]["body"]["truncated"] = True
+    else:
+        captured["response"]["headers"][0]["value"] = "application/octet-stream"
+    store.add("worker", captured)
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"capture"})),
+    ).content)
+    assert data["analysis_status"] == "partial"
+    assert data["issues"]
+    assert data["truncated"] is False
+
+
+def test_inventory_does_not_count_current_worker_twice_for_truncation(tmp_path):
+    sink = TrafficStore(tmp_path / "traffic.sqlite3")
+    try:
+        store = TransactionStore(durable_sink=sink)
+        store.bind_worker("worker", "main", "inventory", lambda url: (True, ""))
+        for index in range(2):
+            store.add("worker", record(
+                f"capture-{index}", f"https://bank.example/api/accounts/{index}", "{}",
+            ))
+        data = json.loads(api_inventory_tool(store).handler(
+            {"origin": "https://bank.example", "max_transactions": 3},
+            ToolContext("worker", "inventory", frozenset({"capture-0", "capture-1"})),
+        ).content)
+        assert data["transactions_examined"] == 2
+        assert data["truncated"] is False
+        assert data["analysis_status"] == "completed"
+    finally:
+        sink.close()
