@@ -1,4 +1,4 @@
-"""Build a bounded, provenance-aware API inventory from captured run traffic."""
+"""Build a bounded, provenance-aware API inventory from current-worker captures."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def _js_candidates(body: str) -> list[tuple[str, str, str]]:
 
 
 def api_inventory_tool(store: TransactionStore) -> ToolSpec:
-    """Inspect local captures and bounded earlier-worker captures without sending requests."""
+    """Inspect raw current-worker captures without sending requests."""
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         origin = _origin(args["origin"])
@@ -80,69 +80,25 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         max_transactions = args.get("max_transactions", 200)
         max_results = args.get("max_results", 300)
         records: list[tuple[str, dict[str, Any]]] = []
+        secret_records: list[dict[str, Any]] = []
         issues: list[str] = []
-        local_count = 0
-        for transaction_id in store.ids(context.run_id):
-            if transaction_id in context.evidence_ids:
-                local_count += 1
-                if len(records) < max_transactions:
-                    record = store.get(context.run_id, transaction_id)
-                    if record is not None:
-                        records.append((transaction_id, record))
-
-        binding = store.get_worker_binding(context.run_id)
-        sink = store.durable_sink
-        prior_count = 0
+        local_ids = store.ids(context.run_id)
+        local_count = len(local_ids)
         capture_incomplete = local_count > max_transactions
-        if binding is not None and sink is not None:
-            try:
-                total_count = sink.count(run_id=binding[0])
-                current_count = sink.count(run_id=binding[0], worker_run_id=context.run_id)
-                reference_count = sink.count(run_id=binding[0], source="reference")
-                current_reference_count = sink.count(
-                    run_id=binding[0], worker_run_id=context.run_id, source="reference"
-                )
-                prior_count = (
-                    total_count - current_count - reference_count + current_reference_count
-                )
-                # Search is ordered and bounded. Read-only references enforce the bound scope.
-                entries = (
-                    sink.search(run_id=binding[0], limit=max_transactions)
-                    if len(records) < max_transactions else ()
-                )
-                prior_seen_count = 0
-                seen = {item[0] for item in records}
-                for entry in entries:
-                    if len(records) >= max_transactions:
-                        break
-                    if entry.worker_run_id == context.run_id or entry.source == "reference":
-                        continue
-                    prior_seen_count += 1
-                    if entry.transaction_id in seen:
-                        issues.append("duplicate transaction ID in prior workers")
-                        capture_incomplete = True
-                        continue
-                    record, error = store.resolve_reference(
-                        context.run_id, entry.transaction_id, entry.worker_run_id
-                    )
-                    if record is None:
-                        issues.append("earlier capture unavailable in current scope")
-                        capture_incomplete = True
-                        continue
-                    seen.add(entry.transaction_id)
-                    records.append((entry.transaction_id, record))
-                if prior_seen_count < prior_count:
+        if not capture_incomplete:
+            for transaction_id in local_ids:
+                record = store.get(context.run_id, transaction_id)
+                if record is None:
                     capture_incomplete = True
-            except (OSError, RuntimeError, ValueError):
-                issues.append("earlier-run traffic lookup failed")
-                capture_incomplete = True
-
-        if local_count + prior_count > max_transactions:
-            capture_incomplete = True
+                    break
+                secret_records.append(record)
+                if transaction_id in context.evidence_ids:
+                    records.append((transaction_id, record))
         if capture_incomplete:
             # An omitted capture may contain a credential used in an earlier candidate path.
             # Keep count/status metadata, but do not release any endpoint or fetch URL.
             records = []
+            secret_records = []
             issues.append("endpoint candidates withheld because capture coverage is incomplete")
 
         endpoints: dict[tuple[str, str], dict[str, Any]] = {}
@@ -150,7 +106,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         observed_urls: set[str] = set()
         script_urls: set[str] = set()
         try:
-            secrets = set(harvest_record_secrets((record for _, record in records), min_length=4))
+            secrets = set(harvest_record_secrets(secret_records, min_length=4))
         except (ValueError, TypeError, RecursionError):
             return ToolOutput("capture could not be redacted", is_error=True)
         for transaction_id, record in records:
@@ -238,10 +194,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 add(candidate_method, raw, source)
 
         ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))
-        truncated = (
-            len(ordered) > max_results
-            or capture_incomplete
-        )
+        truncated = len(ordered) > max_results or capture_incomplete
         output = {
             "origin": origin,
             "endpoints": ordered[:max_results],
@@ -258,7 +211,9 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "issues": sorted(set(issues)),
             "completeness": "not_guaranteed",
             "limitations": [
-                "Only HTTP traffic and documents captured in this run were examined.",
+                "Only raw HTTP traffic and documents captured by this worker were examined.",
+                "Earlier-worker durable captures are excluded because their credentials "
+                "were redacted before storage.",
                 "Unvisited authenticated flows, undisclosed server routes, and unprovided "
                 "API specifications may be missing.",
                 "JavaScript strings and declared paths are candidates until requested "

@@ -75,29 +75,35 @@ def test_inventory_combines_observed_and_declared_routes_and_suggests_bundle_fet
     assert data["analysis_status"] == "partial"
 
 
-def test_inventory_reads_scoped_earlier_worker_and_parses_javascript(tmp_path):
+def test_inventory_excludes_redacted_earlier_worker_captures(tmp_path):
     sink = TrafficStore(tmp_path / "traffic.sqlite3")
     try:
         store = TransactionStore(durable_sink=sink)
         store.bind_worker("first", "main", "inspect", lambda url: (True, ""))
         store.add("first", record(
-            "bundle", "https://bank.example/assets/app.js",
-            'const x="GET /api/accounts";const y="/users/me";',
-            "application/javascript",
+            "page", "https://bank.example/",
+            '<a href="/api/private-token-123">Private</a>'
+            '<script src="/assets/private-token-123.js"></script>',
+            "text/html",
         ))
+        credential = record("credential", "https://bank.example/api/me", "{}")
+        credential["request"]["headers"] = [
+            {"name": "Authorization", "value": "Bearer private-token-123"}
+        ]
+        store.add("first", credential)
         store.discard("first")
         store.bind_worker("second", "main", "inventory", lambda url: (True, ""))
         output = api_inventory_tool(store).handler(
-            {"origin": "https://bank.example"}, ToolContext("second", "call"),
+            {"origin": "https://bank.example", "max_transactions": 2},
+            ToolContext("second", "call"),
         )
         assert not output.is_error
         data = json.loads(output.content)
-        assert data["transactions_examined"] == 1
-        assert {(e["method"], e["url"]) for e in data["endpoints"]} == {
-            ("GET", "https://bank.example/api/accounts"),
-            ("UNKNOWN", "https://bank.example/users/me"),
-        }
-        assert all(e["sources"][0]["transaction_id"] == "bundle" for e in data["endpoints"])
+        assert data["transactions_examined"] == 0
+        assert data["endpoints"] == []
+        assert data["next_fetches"] == []
+        assert data["truncated"] is False
+        assert "private-token-123" not in output.content
     finally:
         sink.close()
 
@@ -151,6 +157,26 @@ def test_inventory_redacts_credentials_across_captured_records():
     ).content)
     assert "private-token-123" not in json.dumps(data)
     assert "https://bank.example/api/safe" in [item["url"] for item in data["endpoints"]]
+
+
+def test_inventory_uses_unselected_current_capture_for_secret_filtering():
+    store = TransactionStore()
+    store.add("worker", record(
+        "page", "https://bank.example/",
+        '<a href="/api/private-token-123">Private</a><a href="/api/safe">Safe</a>',
+        "text/html",
+    ))
+    credential = record("auth", "https://bank.example/api/me", "{}")
+    credential["request"]["headers"] = [
+        {"name": "Authorization", "value": "Bearer private-token-123"}
+    ]
+    store.add("worker", credential)
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"page"})),
+    ).content)
+    assert [item["url"] for item in data["endpoints"]] == ["https://bank.example/api/safe"]
+    assert "private-token-123" not in json.dumps(data)
 
 
 def test_inventory_keeps_safe_path_when_discarded_query_contains_secret():
@@ -240,7 +266,7 @@ def test_inventory_withholds_paths_when_record_201_may_hold_a_secret():
     assert "private-token-123" not in json.dumps(complete)
 
 
-def test_inventory_withholds_paths_when_prior_capture_exceeds_bound(tmp_path):
+def test_inventory_preserves_current_worker_paths_with_prior_captures(tmp_path):
     sink = TrafficStore(tmp_path / "traffic.sqlite3")
     try:
         store = TransactionStore(durable_sink=sink)
@@ -256,13 +282,20 @@ def test_inventory_withholds_paths_when_prior_capture_exceeds_bound(tmp_path):
         store.add("first", credential)
         store.discard("first")
         store.bind_worker("second", "main", "inventory", lambda url: (True, ""))
+        store.add("second", record(
+            "current", "https://bank.example/",
+            '<a href="/api/safe">Safe</a>', "text/html",
+        ))
         data = json.loads(api_inventory_tool(store).handler(
             {"origin": "https://bank.example", "max_transactions": 1},
-            ToolContext("second", "inventory"),
+            ToolContext("second", "inventory", frozenset({"current"})),
         ).content)
-        assert data["endpoints"] == []
-        assert data["analysis_status"] == "partial"
-        assert data["truncated"] is True
+        assert [item["url"] for item in data["endpoints"]] == [
+            "https://bank.example/api/safe"
+        ]
+        assert data["transactions_examined"] == 1
+        assert data["analysis_status"] == "completed"
+        assert data["truncated"] is False
         assert "private-token-123" not in json.dumps(data)
     finally:
         sink.close()
