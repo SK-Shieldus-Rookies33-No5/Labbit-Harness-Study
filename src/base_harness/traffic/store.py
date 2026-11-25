@@ -107,6 +107,50 @@ class TrafficEntry:
         return self.status_code
 
 
+def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
+    # Copy only the original extent even when another process appends continuously.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
+        if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+            raise TrafficSchemaError("invalid snapshot source")
+        while size:
+            if time.monotonic() >= deadline:
+                raise TrafficStoreBusy("snapshot copy deadline exceeded")
+            chunk = src.read(min(size, 1024 * 1024))
+            if not chunk:
+                raise TrafficStoreBusy("snapshot source truncated")
+            dst.write(chunk)
+            size -= len(chunk)
+
+
+def copy_wal_snapshot(path: Path, wal: Path, copy: Path, *, copy_file=_copy_snapshot_file) -> str:
+    """Copy a stable database/WAL pair to a caller-owned private destination."""
+    def version(file: Path) -> tuple[int, int, int]:
+        stat = file.stat()
+        return stat.st_ino, stat.st_size, stat.st_ctime_ns
+
+    deadline = time.monotonic() + _SNAPSHOT_SECONDS
+    for attempt in range(_SNAPSHOT_ATTEMPTS):
+        stable = False
+        try:
+            before = version(path), version(wal)
+            copy_file(path, copy, before[0][1], deadline)
+            # A changed pair already disqualifies this attempt. Skip the costly WAL copy.
+            if before == (version(path), version(wal)):
+                copy_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
+                stable = before == (version(path), version(wal))
+        except (FileNotFoundError, TrafficStoreBusy):
+            pass
+        TrafficStore._check_rollback_journal(path)
+        if stable and time.monotonic() < deadline:
+            return copy.as_uri() + "?mode=ro"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
+            break
+        time.sleep(min(0.01 * (2**attempt), remaining))
+    raise TrafficStoreBusy("stable traffic snapshot unavailable")
+
+
 class TrafficStore:
     """Thread-safe SQLite durable store for masked, correlated, bounded HTTP traffic."""
 
@@ -250,51 +294,13 @@ class TrafficStore:
                 "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
             )
 
-    @staticmethod
-    def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
-        # Copy only the original extent even when another process appends continuously.
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
-            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
-                raise TrafficSchemaError("invalid snapshot source")
-            while size:
-                if time.monotonic() >= deadline:
-                    raise TrafficStoreBusy("snapshot copy deadline exceeded")
-                chunk = src.read(min(size, 1024 * 1024))
-                if not chunk:
-                    raise TrafficStoreBusy("snapshot source truncated")
-                dst.write(chunk)
-                size -= len(chunk)
+    _copy_snapshot_file = staticmethod(_copy_snapshot_file)
 
     def _private_wal_snapshot(self, path: Path, wal: Path) -> str:
         """Read pending committed WAL frames without writing SQLite read marks to the source."""
-
-        def version(file: Path) -> tuple[int, int, int]:
-            stat = file.stat()
-            return stat.st_ino, stat.st_size, stat.st_ctime_ns
-
         self._audit_dir = tempfile.TemporaryDirectory(prefix="traffic-audit-")
         copy = Path(self._audit_dir.name) / "traffic.sqlite3"
-        deadline = time.monotonic() + _SNAPSHOT_SECONDS
-        for attempt in range(_SNAPSHOT_ATTEMPTS):
-            stable = False
-            try:
-                before = version(path), version(wal)
-                self._copy_snapshot_file(path, copy, before[0][1], deadline)
-                # A changed pair already disqualifies this attempt. Skip the costly WAL copy.
-                if before == (version(path), version(wal)):
-                    self._copy_snapshot_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
-                    stable = before == (version(path), version(wal))
-            except (FileNotFoundError, TrafficStoreBusy):
-                pass
-            self._check_rollback_journal(path)
-            if stable and time.monotonic() < deadline:
-                return copy.as_uri() + "?mode=ro"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
-                break
-            time.sleep(min(0.01 * (2**attempt), remaining))
-        raise TrafficStoreBusy("stable traffic snapshot unavailable")
+        return copy_wal_snapshot(path, wal, copy, copy_file=self._copy_snapshot_file)
 
     def private_snapshot_info(self) -> tuple[Path, int] | None:
         """Bound the private DB, WAL and SQLite-created index retained between pages."""

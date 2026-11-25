@@ -900,9 +900,16 @@ def test_missing_empty_corrupt_and_response_only_audit_states(stack):
     assert observed["status"] == "no_evidence" and observed["search"]["no_response_count"] == 3
     assert observed["search"]["coverage"] == "complete"
     db.write_bytes(b"synthetic-corrupt-db")
+    # SQLite's ordinary mode=ro can create a -shm on the source even on failure.
+    db.with_name(db.name + "-wal").write_bytes(b"synthetic orphaned WAL")
     error = client.get(url + "/traffic")
     assert error.status_code == 500 and error.json()["error"]["code"] == "traffic_store_unreadable"
-    assert client.post(url + "/report").status_code >= 400
+    before = {p.name: p.read_bytes() for p in db.parent.glob("run.sqlite3*")}
+    latest = manager.get_report_revision("audit_empty")
+    assert client.post(url + "/report", json={"strict": "bad"}).status_code == 400
+    _assert_publication_store_unreadable(client.post(url + "/report"))
+    assert manager.get_report_revision("audit_empty") == latest
+    assert {p.name: p.read_bytes() for p in db.parent.glob("run.sqlite3*")} == before
     assert db.read_bytes() == b"synthetic-corrupt-db"
 
 
@@ -1093,8 +1100,56 @@ def test_audit_journal_presence_requests_owner_review(stack, sample):
     assert normal["matched_total"] > 0
 
 
+def _assert_publication_store_unreadable(response):
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": {"code": "run_store_unreadable", "message": "run store is unreadable"}
+    }
+
+
+def test_report_store_code_is_limited_to_archive_reads(stack, monkeypatch):
+    manager, client, root = stack
+    report = "/runs/run_one/report"
+
+    def unrelated_failure(*args, **kwargs):
+        raise sqlite3.OperationalError(f"private SQL detail {root}")
+
+    monkeypatch.setattr(manager, "_update_report", unrelated_failure)
+    failed = client.post(report)
+    assert failed.status_code == 500
+    assert failed.json() == {
+        "error": {"code": "internal_error", "message": "internal server error"}
+    }
+
+    monkeypatch.setattr(manager, "_update_report", None)
+    (root / "run.sqlite3").write_bytes(b"")
+    unavailable = client.post(report)
+    assert unavailable.status_code == 501
+    assert unavailable.json()["error"]["code"] == "not_implemented"
+
+
+def test_report_store_permission_denied(stack):
+    manager, client, root = stack
+    db = root / "run.sqlite3"
+    before = {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
+    latest = manager.get_report_revision("run_one")
+    mode = db.stat().st_mode
+    try:
+        db.chmod(0)
+        try:
+            db.read_bytes()
+        except PermissionError:
+            _assert_publication_store_unreadable(client.post("/runs/run_one/report"))
+        else:
+            pytest.skip("filesystem allows the test user to bypass mode 000")
+    finally:
+        db.chmod(mode)
+    assert manager.get_report_revision("run_one") == latest
+    assert {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")} == before
+
+
 def test_audit_zero_bytes_and_rollback_journal(stack):
-    _, client, root = stack
+    manager, client, root = stack
     db = root / "run.sqlite3"
     journal = root / "run.sqlite3-journal"
     # Abruptly exit with dirty pages spilled in DELETE-journal mode.
@@ -1134,7 +1189,10 @@ os._exit(0)
     assert response.json()["error"]["reason"] == "rollback_journal_present"
     assert response.json()["error"]["next_action"] == "consult_store_owner"
     # The report and traffic now share this hot journal. Publication must not recover it.
-    assert client.post(report, json=options).status_code == 503
+    latest = manager.get_report_revision("run_one")
+    denied = client.post(report, json=options)
+    assert denied.status_code == 503 and denied.json()["error"] == response.json()["error"]
+    assert manager.get_report_revision("run_one") == latest
     assert before == {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")}
     # A separate SQLite client performs its normal rollback recovery.
     import sqlite3
@@ -1150,7 +1208,8 @@ os._exit(0)
         response.status_code == 500
         and response.json()["error"]["code"] == "traffic_store_unreadable"
     )
-    assert client.post(report, json=options).status_code >= 400
+    _assert_publication_store_unreadable(client.post(report, json=options))
+    assert manager.get_report_revision("run_one") == latest
     assert {p.name: p.read_bytes() for p in root.glob("run.sqlite3*")} == {db.name: b""}
 
 

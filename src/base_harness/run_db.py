@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from base_harness.errors import RunStoreUnreadable
+
 NAME = "run.sqlite3"
 VERSION = 1
 MAX_REPORT = 32 << 20
@@ -700,7 +702,7 @@ class RunDB:
         self.live = live
 
     @contextmanager
-    def connect(self, *, write=False, live=False):
+    def connect(self, *, write=False, live=False, private_read=False):
         active = active_connection(self.path)
         if active is not None:
             yield active
@@ -721,7 +723,20 @@ class RunDB:
         before = None
         if not (write or live or self.live):
             baseline = self.path.stat()
-            if not any(Path(str(self.path) + s).exists() for s in ("-wal", "-journal")):
+            if private_read:
+                from base_harness.traffic.store import copy_wal_snapshot
+
+                wal = Path(f"{self.path}-wal")
+                if wal.exists() and wal.stat().st_size:
+                    with tempfile.TemporaryDirectory(prefix="run-archive-") as directory:
+                        copy = Path(directory) / NAME
+                        copy_wal_snapshot(self.path, wal, copy)
+                        with RunDB(copy).connect() as db:
+                            yield db
+                    return
+            if private_read or not any(
+                Path(str(self.path) + s).exists() for s in ("-wal", "-journal")
+            ):
                 before = baseline
                 uri += "&immutable=1"
         try:
@@ -753,6 +768,33 @@ class RunDB:
                     after.st_ctime_ns,
                 ):
                     raise TrafficStoreBusy("archive changed during snapshot read")
+
+    def check_report_store(self):
+        """Check the existing archive before report generation opens it for writing."""
+        try:
+            with self.connect(private_read=True) as db:
+                # SQLite accepts a zero-byte file as a new, empty database.
+                archive = db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
+                ).fetchone()
+                if not archive or db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                    raise RunStoreUnreadable()
+        except sqlite3.DatabaseError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (
+                sqlite3.SQLITE_NOTADB,
+                sqlite3.SQLITE_CORRUPT,
+                sqlite3.SQLITE_CANTOPEN,
+                sqlite3.SQLITE_IOERR,
+                sqlite3.SQLITE_PERM,
+            ):
+                raise
+            raise RunStoreUnreadable() from exc
+        except PermissionError as exc:
+            if exc.filename not in {
+                str(self.path) + suffix for suffix in ("", "-journal", "-wal", "-shm")
+            }:
+                raise
+            raise RunStoreUnreadable() from exc
 
     def initialize(self, run):
         active = active_connection(self.path)

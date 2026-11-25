@@ -30,6 +30,7 @@ from base_harness.errors import (
     HarnessError,
     PlanningError,
     RevisionReadError,
+    RunStoreUnreadable,
     TrafficReadWait,
     TrafficStoreBusy,
     TrafficStoreUnreadable,
@@ -1287,7 +1288,13 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 )
             options["note"] = payload["note"]
         self._require_not_shutting_down()
-        self._send_json(HTTPStatus.OK, self._run_operation("update_report", run_id, options))
+        try:
+            result = self._run_operation("update_report", run_id, options)
+        except RunStoreUnreadable as exc:
+            raise _HttpApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "run_store_unreadable", "run store is unreadable"
+            ) from exc
+        self._send_json(HTTPStatus.OK, result)
 
     def _run_operation(self, name: str, run_id: str, options: dict[str, Any]) -> dict[str, Any]:
         """Run a post-run operation; the revision comes only from that same call."""

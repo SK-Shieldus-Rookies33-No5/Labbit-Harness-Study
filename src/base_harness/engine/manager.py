@@ -656,6 +656,8 @@ class RunManager:
             with entry.lock:
                 if not entry.done_event.is_set() or entry.result is None:
                     raise EngineError(f"run {run_id!r} has not settled")
+                if event_name == EngineEventType.REPORT_UPDATED.value:
+                    RunDB(entry.events_path).check_report_store()
                 original = copy.deepcopy(entry.current_result())
             returned = callback(original, entry.run_dir, **options)
             revision: Any | None = None
