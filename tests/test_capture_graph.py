@@ -149,6 +149,8 @@ def test_planner_graph_tool_is_run_bound_and_bounded(tmp_path):
     graph = run_archive_tools(archive.path, "current")[2]
     first = json.loads(graph.handler({"limit": 1}, None).content)
     second = json.loads(graph.handler({"after": first["next_after"], "limit": 1}, None).content)
+    assert all(page["status"] == "ok" and page["is_error"] is False
+               for page in (first, second))
     assert [edge["provenance"]["transaction_id"] for page in (first, second)
             for edge in page["edges"] if edge["relation"] == "observed_response"] == [
                 "tx-1", "tx-3"
@@ -157,4 +159,20 @@ def test_planner_graph_tool_is_run_bound_and_bounded(tmp_path):
     for arguments in ({"run_id": "foreign"}, {"path": "foreign.sqlite3"},
                       {"after": -1}, {"after": 2**63}, {"limit": 6},
                       {"limit": True}):
-        assert graph.handler(arguments, None).is_error
+        failed = graph.handler(arguments, None)
+        assert failed.is_error
+        assert json.loads(failed.content) == {"status": "unavailable", "is_error": True}
+
+
+def test_planner_graph_empty_first_page_is_a_success(tmp_path):
+    archive = RunDB(tmp_path / "empty.sqlite3")
+    archive.initialize("empty")
+    graph = run_archive_tools(archive.path, "empty")[2]
+
+    result = graph.handler({"after": 0, "limit": 5}, None)
+
+    assert not result.is_error
+    assert json.loads(result.content) == {
+        "status": "ok", "is_error": False, "edges": [], "next_after": 0,
+        "script_elements_omitted": 0,
+    }

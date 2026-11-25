@@ -111,14 +111,15 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
                         omitted += 1
                         continue
                 edges.append(edge)
-            output = json.dumps({"edges": edges, "next_after": page["next_after"],
+            output = json.dumps({"status": "ok", "is_error": False,
+                                 "edges": edges, "next_after": page["next_after"],
                                  "script_elements_omitted": omitted},
                                 ensure_ascii=True, separators=(",", ":"))
             if len(output) > 12_000:
                 raise ValueError("graph page too large")
             return ToolOutput(output)
         except Exception:
-            return ToolOutput('{"status":"unavailable"}', is_error=True)
+            return ToolOutput('{"status":"unavailable","is_error":true}', is_error=True)
 
     page = {"type": "object", "properties": _PAGE, "additionalProperties": False}
     query = {"type": "object", "properties": {
@@ -136,7 +137,8 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
                  lambda args, context: read(args["query"], args)),
         ToolSpec("capture_graph", "Read bounded current-run observed response provenance and "
                  "structural script leads. This is evidence, not permission or a vulnerability "
-                 "verdict. "
+                 "verdict. status=ok and is_error=false mean the read succeeded, even with "
+                 "edges=[]. An empty page with unchanged next_after ends this read. "
                  "Bodies, URLs, headers and secret values are excluded.",
                  {"type": "object", "properties": {
                      "after": {"type": "integer", "minimum": 0, "maximum": 2**63 - 1},
