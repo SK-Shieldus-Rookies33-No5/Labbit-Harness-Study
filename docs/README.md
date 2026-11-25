@@ -1,6 +1,6 @@
 # 문서 안내
 작성 일시: 2026-11-23 14:22 KST (UTC+09:00)
-수정 일시: 2026-11-24 14:15 KST (UTC+09:00)
+수정 일시: 2026-11-25 11:42 KST (UTC+09:00)
 
 ## 현재 동작과 API
 
@@ -9,7 +9,10 @@
 | 실행을 시작하고 결과를 조회하는 방법 | [서버 API](api/server.md) · [백엔드 예제](api/backend-example.md) |
 | 플래너가 작업을 배정하고 실행을 멈추는 조건 | [플래너](runtime/planner.md) · [실행 한도](runtime/execution-limits.md) · [워커 프로필](runtime/general-worker-profile.md) |
 | 거래를 기록하고 보고서에서 검증하는 주체 | [트래픽 저장소](api/traffic.md) · [보고서](api/reporter.md) |
+| 플래너가 문서 요약·비교를 위임하는 방법, JSON으로 워커 전용 도구 추가 | [프로필 선택과 실행 권한](runtime/general-worker-profile.md#플래너의-선택과-워커의-실행-권한) |
+| `run.sqlite3`를 다른 위치로 복사해 게시된 보고서·이벤트 조회 | [보관·백업 계약](engineering/portable-run-storage.md) · [읽기 전용 CLI](api/run-db-cli.md) |
 | 외부 구성요소 연결과 테스트 | [어댑터](runtime/adapters.md) · [후처리](runtime/postprocess.md) · [테스트 전략](engineering/test-strategy.md) |
+| 어떤 테스트가 실제 계약 위반을 잡는지, 우선 개선 결과는 무엇인지 | [전수 조사](engineering/test-contract-audit.md) · [개선 계획과 검증 결과](engineering/test-improvement-plan.md) |
 
 ## XSS 문서
 
