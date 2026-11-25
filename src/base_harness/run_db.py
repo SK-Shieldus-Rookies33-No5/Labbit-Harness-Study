@@ -950,6 +950,7 @@ class RunDB:
                 "run_id": run,
                 "status": result.status.value,
                 "stop_reason": result.stop_reason.value,
+                **result.planner_diagnostics(),
                 "objective_outcome": result.objective_outcome.value,
                 "objective": to_jsonable(result.objective),
                 "settlement": to_jsonable(result.settlement),
@@ -963,6 +964,22 @@ class RunDB:
                 "error": result.error,
             }
         )
+        diagnostics = []
+        for key in ("rounds_started", "rounds_decided"):
+            if key in doc:
+                diagnostics.append(f"- **{key}:** {doc[key]}\n")
+        if failure := doc.get("planner_failure"):
+            diagnostics.append(f"- **planner_failure:** `{failure['code']}`\n")
+            diagnostics.extend(
+                f"  - **{key}:** `{failure[key]}`\n"
+                for key in (
+                    "round_index",
+                    "configured_limit",
+                    "effective_limit",
+                    "attempt_limit",
+                    "limited_by",
+                )
+            )
         self.publish(
             run,
             0,
@@ -979,6 +996,7 @@ class RunDB:
                 f"# 반복 탐색 보고서\n\n- **실행 ID:** `{run}`\n"
                 f"- **실행 상태:** `{doc['status']}`\n"
                 f"- **목표 결과:** `{doc['objective_outcome']}`\n"
+                + "".join(diagnostics)
             ).encode(),
             previous=None,
         )

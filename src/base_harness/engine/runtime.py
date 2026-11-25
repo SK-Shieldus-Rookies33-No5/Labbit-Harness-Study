@@ -52,7 +52,12 @@ from base_harness.deadline import (
     DeadlineExceeded,
     deadline_scope,
 )
-from base_harness.errors import PermissionDenialCode, PermissionRequestDenied
+from base_harness.errors import (
+    PermissionDenialCode,
+    PermissionRequestDenied,
+    PlannerError,
+    PlannerRoundBudgetExhausted,
+)
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -84,6 +89,8 @@ from base_harness.types import (
     PlannerAction,
     PlannerDecision,
     PlannerFinalization,
+    PlannerRoundFailure,
+    PlannerRoundLimitSource,
     RunLifecycleStatus,
     StopReason,
     SynthesisStatus,
@@ -464,6 +471,8 @@ class ExplorationEngine:
         final_status = RunLifecycleStatus.COMPLETED
         final_reason = EngineStopReason.MAX_ROUNDS
         final_error = ""
+        rounds_started = 0
+        planner_failure: PlannerRoundFailure | None = None
         cancel_emitted = False
         permission_round_handled = False
 
@@ -506,6 +515,7 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
                 break
 
+            rounds_started += 1
             emit(
                 EngineEventType.PLANNER_ROUND_STARTED,
                 round_index=round_index,
@@ -595,6 +605,25 @@ class ExplorationEngine:
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ERROR
                 final_error = str(payload) or type(payload).__name__
+                exhaustion = (
+                    payload.__cause__
+                    if type(payload) is PlannerError  # existing validation-retry wrapper
+                    else payload
+                )
+                if isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                    configured_limit = constraints.max_planner_steps_per_round
+                    effective_limit = round_spec.constraints.max_planner_steps_per_round
+                    planner_failure = PlannerRoundFailure(
+                        round_index=round_index,
+                        configured_limit=configured_limit,
+                        effective_limit=effective_limit,
+                        attempt_limit=exhaustion.attempt_limit,
+                        limited_by=(
+                            PlannerRoundLimitSource.ROUND
+                            if effective_limit == configured_limit
+                            else PlannerRoundLimitSource.REMAINING_RUN_STEPS
+                        ),
+                    )
                 break
             decision = payload
 
@@ -905,6 +934,11 @@ class ExplorationEngine:
             started_at=started_at,
             ended_at=ended_at,
             error=final_error,
+            rounds_started=rounds_started,
+            rounds_decided=len(acc.decisions),
+            planner_failure=(
+                planner_failure if final_reason is EngineStopReason.PLANNER_ERROR else None
+            ),
         )
         with publication(settlement_store.path):
             decision = settlement_store.settle(
@@ -935,6 +969,7 @@ class ExplorationEngine:
                 vulnerabilities=len(acc.vulnerabilities),
                 abandoned_intents=acc.abandoned_intents,
                 error=final_error,
+                **result.planner_diagnostics(),
             )
         settled.set()
         notify_state()

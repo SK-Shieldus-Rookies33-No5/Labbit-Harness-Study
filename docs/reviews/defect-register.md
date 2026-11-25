@@ -41,6 +41,13 @@
 
 사용자 보고 명령: `uv run --no-sync pytest -q tests/test_experiment.py -k 'planner_permission or auto_approve_flag' tests/test_review_approvals.py` **6건 통과**. `-k`는 두 파일 모두에 적용된다. 이 결과는 선택된 기존 사례에 대한 것이며, 위 다섯 인수 기준을 통과했다는 근거가 아니다.
 
+### 11월 25일 — 결정 없이 끝난 플래너 라운드의 공개 진단
+
+기준 `054fb7e`에서 합성 실행은 두 번째 라운드가 결정 없이 끝나도 시작 수와 결정 수를 결과에서 구별할 수 없었다. [승인된 보고 계약](../engineering/planner-round-diagnostics.md)에 따라 플래너가 마지막 모델 단계의 도구 호출을 전용 오류로 알리고, 엔진이 시작 이벤트와 실제 기록된 결정을 집계한다. 게시자는 같은 종료 결과에서 공개 종료 이벤트와 rev-0/rev-N JSON·Markdown을 기록한다. 기존 종료 사유, 사용량 정산, 스키마 버전은 유지한다.
+
+- Python 3.12.14: `.venv/bin/python -m pytest tests/test_planner_round_diagnostics.py tests/test_planner.py tests/test_time_budgets.py tests/test_exports.py tests/test_portable_run.py tests/test_objective_settlement.py tests/test_report.py tests/test_permission_recovery.py tests/test_run_db_cli.py` — 209건 통과. 합성 SQLite의 닫힌 사본에서 시작 2·결정 1, 한도 구분, `failed / planner_error`, 종료 코드 1, 게시 바이트를 확인했다. 마지막 단계의 정상 결정, 소진이 아닌 오류, 기존 재시도에서의 소진, 과거 리비전 보존 및 미관측 값 생략도 대조했다.
+- `.venv/bin/python -m pytest tests/test_architecture.py` — 24건 통과, `run_db`의 기존 `traffic` 의존 1건 실패. `054fb7e`의 소스·아키텍처 테스트만 분리해 같은 실패를 재현했다. 전체 스위트와 실제 공급자는 검증하지 않았다. 운영 DB·대상에는 접근하지 않았고, 독립 구현 검토는 코디네이터가 별도로 수행한다.
+
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
 | 확인 시점 | 증상과 원인 | 수정 및 확인 범위 |
