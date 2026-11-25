@@ -296,6 +296,7 @@ def _check_candidate(
             input_location="query",
             browser_asset_paths=assets,
             browser_read_paths=read_paths,
+            browser_query_paths=(),
             versioned_font_paths=versioned_fonts,
             external_static_origins=external_origins,
             marker_prefix=prefix,
