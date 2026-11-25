@@ -37,6 +37,16 @@ class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 
 
+class PlannerBudgetReached(Exception):
+    """A round stopped before dispatch; retain its actual cost without a decision."""
+
+    def __init__(self, limit: str, steps: int, calls: int) -> None:
+        super().__init__(limit)
+        self.limit = limit
+        self.steps = steps
+        self.calls = calls
+
+
 class PermissionRequestDenied(HarnessError):
     """A gate rejection with a public reason code and optional zero-based batch index."""
 

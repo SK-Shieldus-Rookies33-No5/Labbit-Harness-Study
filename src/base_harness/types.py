@@ -1063,6 +1063,7 @@ class EngineStopReason(StrEnum):
     NO_PROGRESS = "no_progress"
     WORKER_FAILED = "worker_failed"
     PLANNER_ERROR = "planner_error"
+    PLANNER_ROUND_BUDGET = "planner_round_budget"
     CANCELLED = "cancelled"
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
     PERMISSION_DENIED = "permission_denied"

@@ -52,7 +52,7 @@ from base_harness.deadline import (
     DeadlineExceeded,
     deadline_scope,
 )
-from base_harness.errors import PermissionDenialCode, PermissionRequestDenied
+from base_harness.errors import PermissionDenialCode, PermissionRequestDenied, PlannerBudgetReached
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -591,6 +591,16 @@ class ExplorationEngine:
                         reason="run_deadline" if whole_run else "round_timeout",
                         abandoned=outcome == "timeout",
                     )
+                    break
+                if isinstance(payload, PlannerBudgetReached):
+                    acc.round_index = round_index
+                    acc.record_planner_cost(payload.steps, payload.calls)
+                    final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
+                    acc.add_incomplete(
+                        f"planner-round-{round_index}", round_index, "budget",
+                        f"{payload.limit} reached ({payload.steps} steps, {payload.calls} tool calls)",
+                    )
+                    notify_state()
                     break
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ERROR

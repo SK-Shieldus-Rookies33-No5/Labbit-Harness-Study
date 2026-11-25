@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
-from base_harness.errors import ModelError, PlanningError
+from base_harness.errors import ModelError, PlannerBudgetReached, PlanningError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
@@ -264,6 +264,10 @@ class Planner:
                     run_id=normalized_state.run_id,
                     error_cls=PlannerError,
                 )
+            except PlannerBudgetReached as exc:
+                raise PlannerBudgetReached(
+                    exc.limit, planner_steps + exc.steps, planner_tool_calls + exc.calls
+                ) from exc
             except PlannerError as exc:
                 if previous_error is None:
                     raise

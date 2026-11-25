@@ -1276,6 +1276,34 @@ def test_concurrent_runs_isolate_approval_ledger_and_builtin_exports(tmp_path: P
         manager.shutdown()
 
 
+@pytest.mark.parametrize("steps,calls", [(2, 5), (5, 1)])
+def test_planner_budget_retains_unfinished_round(tmp_path: Path, steps: int, calls: int):
+    from base_harness.run_db import RunDB
+
+    executed = []
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path),
+        model=ScriptedClient([
+            _calls(("first", "read", {})), _calls(("over", "read", {})), _text("partial"),
+        ]),
+        tools=_basic_tools(executed),
+    )
+    result = harness.run_iterative(ObjectiveSpec("Summarize", constraints=RunConstraints(
+        planner_tools=("read",), max_planner_steps_per_round=steps,
+        max_planner_tool_calls_per_round=calls,
+    )))
+    assert result.status is RunLifecycleStatus.COMPLETED
+    assert result.stop_reason is EngineStopReason.PLANNER_ROUND_BUDGET
+    assert not result.completed
+    assert result.state.round_index == 1
+    assert result.state.planner_tool_calls_used == len(executed) == 1
+    assert any(w.reason == "budget" and "2 steps, 1 tool calls" in w.detail
+               for w in result.state.incomplete_work)
+    events = RunDB(result.events_path).events(result.run_id, round_index=1)
+    retained = [e["data"] for e in events if e["event"] == "planner_tool_result"]
+    assert [(e["call_id"], e["content"]) for e in retained] == [("first", "observed:root")]
+
+
 def test_contract_validation_planner_guards_and_manager_error_paths(tmp_path: Path):
     with pytest.raises(ValueError, match="objective"):
         ObjectiveSpec("   ")
@@ -1311,7 +1339,9 @@ def test_contract_validation_planner_guards_and_manager_error_paths(tmp_path: Pa
     executor = DefaultToolExecutor(
         registry, DefaultPolicyGuard(PolicyConfig()), HarnessConfig().tools
     )
-    with pytest.raises(PlannerError, match="max_planner_steps_per_round"):
+    from base_harness.errors import PlannerBudgetReached
+
+    with pytest.raises(PlannerBudgetReached, match="max_planner_steps_per_round"):
         looping_planner.decide(spec_with_tools, executor=executor)
 
     # validate_decision rejects invalid constructed decisions.
