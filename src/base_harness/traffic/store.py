@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import stat
 import tempfile
-import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -16,7 +14,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from base_harness.errors import HarnessError, TrafficReadWait, TrafficStoreBusy
+from base_harness.errors import TrafficError, TrafficSchemaError, TrafficStoreBusy
 from base_harness.redaction import (
     DEFAULT_MAX_BODY_BYTES,
     MASK,
@@ -24,8 +22,13 @@ from base_harness.redaction import (
     redact_traffic_record,
     resolve_context_scope,
 )
-from base_harness.types import freeze_mapping
+from base_harness.sqlite_snapshot import (
+    check_rollback_journal,
+    copy_snapshot_file,
+    copy_wal_snapshot,
+)
 from base_harness.traffic.document_structure import script_elements
+from base_harness.types import freeze_mapping
 
 TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
 TRAFFIC_DB_USER_VERSION = 1
@@ -35,8 +38,6 @@ TIMING_DEFINITION = (
     "서버 처리 시간이나 네트워크 RTT가 아니다."
 )
 
-_SNAPSHOT_SECONDS = 1.0
-_SNAPSHOT_ATTEMPTS = 5
 _DEFAULT_MAX_SEARCH_LIMIT = 500
 _EXPECTED_COLUMNS = frozenset(
     {
@@ -53,14 +54,6 @@ _EXPECTED_COLUMNS = frozenset(
         "record_json",
     }
 )
-
-
-class TrafficError(HarnessError):
-    """Base error for durable traffic storage and proxy capture."""
-
-
-class TrafficSchemaError(TrafficError, ValueError):
-    """Raised when the traffic SQLite database schema or version is incompatible."""
 
 
 class TrafficNotConfigured(FileNotFoundError):
@@ -105,50 +98,6 @@ class TrafficEntry:
     @property
     def status(self) -> int | None:
         return self.status_code
-
-
-def _copy_snapshot_file(source: Path, target: Path, size: int, deadline: float) -> None:
-    # Copy only the original extent even when another process appends continuously.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(source, flags), "rb") as src, target.open("wb") as dst:
-        if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
-            raise TrafficSchemaError("invalid snapshot source")
-        while size:
-            if time.monotonic() >= deadline:
-                raise TrafficStoreBusy("snapshot copy deadline exceeded")
-            chunk = src.read(min(size, 1024 * 1024))
-            if not chunk:
-                raise TrafficStoreBusy("snapshot source truncated")
-            dst.write(chunk)
-            size -= len(chunk)
-
-
-def copy_wal_snapshot(path: Path, wal: Path, copy: Path, *, copy_file=_copy_snapshot_file) -> str:
-    """Copy a stable database/WAL pair to a caller-owned private destination."""
-    def version(file: Path) -> tuple[int, int, int]:
-        stat = file.stat()
-        return stat.st_ino, stat.st_size, stat.st_ctime_ns
-
-    deadline = time.monotonic() + _SNAPSHOT_SECONDS
-    for attempt in range(_SNAPSHOT_ATTEMPTS):
-        stable = False
-        try:
-            before = version(path), version(wal)
-            copy_file(path, copy, before[0][1], deadline)
-            # A changed pair already disqualifies this attempt. Skip the costly WAL copy.
-            if before == (version(path), version(wal)):
-                copy_file(wal, Path(f"{copy}-wal"), before[1][1], deadline)
-                stable = before == (version(path), version(wal))
-        except (FileNotFoundError, TrafficStoreBusy):
-            pass
-        TrafficStore._check_rollback_journal(path)
-        if stable and time.monotonic() < deadline:
-            return copy.as_uri() + "?mode=ro"
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or attempt + 1 == _SNAPSHOT_ATTEMPTS:
-            break
-        time.sleep(min(0.01 * (2**attempt), remaining))
-    raise TrafficStoreBusy("stable traffic snapshot unavailable")
 
 
 class TrafficStore:
@@ -279,28 +228,20 @@ class TrafficStore:
                 self._check_snapshot_error(exc)
             raise
 
-    @staticmethod
-    def _check_rollback_journal(path: Path) -> None:
-        # The immutable SQLite reader would skip recovery. Leave it to the writer.
-        journal = Path(f"{path}-journal")
-        try:
-            info = journal.lstat()
-        except FileNotFoundError:
-            return
-        if not stat.S_ISREG(info.st_mode):
-            raise TrafficSchemaError("unsafe rollback journal")
-        if info.st_size:
-            raise TrafficStoreBusy(
-                "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
-            )
-
-    _copy_snapshot_file = staticmethod(_copy_snapshot_file)
+    _check_rollback_journal = staticmethod(check_rollback_journal)
+    _copy_snapshot_file = staticmethod(copy_snapshot_file)
 
     def _private_wal_snapshot(self, path: Path, wal: Path) -> str:
         """Read pending committed WAL frames without writing SQLite read marks to the source."""
         self._audit_dir = tempfile.TemporaryDirectory(prefix="traffic-audit-")
         copy = Path(self._audit_dir.name) / "traffic.sqlite3"
-        return copy_wal_snapshot(path, wal, copy, copy_file=self._copy_snapshot_file)
+        return copy_wal_snapshot(
+            path,
+            wal,
+            copy,
+            copy_file=self._copy_snapshot_file,
+            check_journal=TrafficStore._check_rollback_journal,
+        )
 
     def private_snapshot_info(self) -> tuple[Path, int] | None:
         """Bound the private DB, WAL and SQLite-created index retained between pages."""

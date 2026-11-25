@@ -45,6 +45,8 @@ from base_harness.tools.transactions import (
 )
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .request_budget import NetworkRequestBudget
+
 READ_METHODS = ("GET", "HEAD", "OPTIONS")  # day2 6.3: 자동 전송 기본 허용 메서드
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 PREVIEW_CHARS = 4000
@@ -77,6 +79,12 @@ _ID_SCHEMA = {
         "same run (read-only reference; no request is sent)"
     ),
 }
+
+
+class _NetworkRequestBudgetExceeded(Exception):
+    """A scoped request was stopped before HTTPX could dispatch it."""
+
+
 _SOURCE_SCHEMA = {
     "type": "string",
     "description": (
@@ -104,11 +112,18 @@ def http_tools(
     auth_store: AuthContextStore | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
+    network_budget: NetworkRequestBudget | None = None,
 ) -> list[ToolSpec]:
     """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
     return [
-        _request_tool(store, limits, transport, proxy, auth_store=auth_store),
-        _send_tool(store, limits, transport, proxy, auth_store=auth_store),
+        _request_tool(
+            store, limits, transport, proxy,
+            auth_store=auth_store, network_budget=network_budget,
+        ),
+        _send_tool(
+            store, limits, transport, proxy,
+            auth_store=auth_store, network_budget=network_budget,
+        ),
         _extract_tool(store),
         _compare_tool(store),
     ]
@@ -124,9 +139,13 @@ def _request_tool(
     proxy: ProxySource | None = None,
     *,
     auth_store: AuthContextStore | None = None,
+    network_budget: NetworkRequestBudget | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        return _capture(arguments, None, context, store, limits, transport, proxy, auth_store)
+        return _capture(
+            arguments, None, context, store, limits, transport, proxy, auth_store,
+            network_budget,
+        )
 
     return ToolSpec(
         name="http_request",
@@ -162,6 +181,7 @@ def _send_tool(
     proxy: ProxySource | None = None,
     *,
     auth_store: AuthContextStore | None = None,
+    network_budget: NetworkRequestBudget | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
@@ -173,6 +193,7 @@ def _send_tool(
             transport,
             proxy,
             auth_store,
+            network_budget,
         )
 
     return ToolSpec(
@@ -217,6 +238,7 @@ def _capture(
     transport: httpx.BaseTransport | None,
     proxy: ProxySource | None,
     auth_store: AuthContextStore | None,
+    network_budget: NetworkRequestBudget | None = None,
 ) -> ToolOutput:
     conflict = _session_header_conflict(arguments)
     if conflict is not None:
@@ -248,6 +270,7 @@ def _capture(
             store=store,
             proxy=proxy,
             auth_store=auth_store,
+            network_budget=network_budget,
         )
         store.add(context.run_id, record)
     finally:
@@ -301,6 +324,7 @@ def _exchange(
     store: TransactionStore | None = None,
     proxy: ProxySource | None = None,
     auth_store: AuthContextStore | None = None,
+    network_budget: NetworkRequestBudget | None = None,
 ) -> Record:
     """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
     method = arguments.get("method", "GET")
@@ -393,6 +417,8 @@ def _exchange(
             if session is not None:
                 session_jar = _cookies_for_url(session.cookies, url)
                 client_kwargs["cookies"] = session_jar
+            if network_budget is not None and not network_budget.reserve("http_tool"):
+                raise _NetworkRequestBudgetExceeded()
             with (
                 httpx.Client(**client_kwargs) as client,
                 client.stream(method, url, headers=wire_headers, content=body) as response,
@@ -421,6 +447,8 @@ def _exchange(
                     _update_session_cookies(session.cookies, session_jar, response)
                 if auth_context_id is not None:
                     auth_store.update_cookies(auth_context_id, url, response)
+    except _NetworkRequestBudgetExceeded:
+        record["execution"]["error"] = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
     except (httpx.HTTPError, AuthContextError) as exc:
         # A transport error may quote a rejected credential-bearing header.
         detail = (

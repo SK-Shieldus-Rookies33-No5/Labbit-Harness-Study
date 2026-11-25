@@ -1,4 +1,4 @@
-"""Shared verdict counts and authentication-completeness summary for an engine run."""
+"""Shared public summary fields for an engine run."""
 
 from __future__ import annotations
 
@@ -8,6 +8,25 @@ from dataclasses import dataclass
 from base_harness.types import EngineRunResult, RevalidationStatus, Verdict, freeze_mapping
 
 
+def planner_diagnostic_rows(result: EngineRunResult) -> list[tuple[str, str | int]]:
+    rows: list[tuple[str, str | int]] = []
+    if result.rounds_started is not None:
+        rows.append(("시작한 플래너 라운드", result.rounds_started))
+    if result.rounds_decided is not None:
+        rows.append(("결정을 기록한 플래너 라운드", result.rounds_decided))
+    if failure := result.planner_failure:
+        rows.append(
+            (
+                "플래너 세부 종료 사유",
+                f"`{failure.code}` · 라운드 {failure.round_index} "
+                f"· 설정 {failure.configured_limit} · 유효 {failure.effective_limit} "
+                f"· 시도 {failure.attempt_limit} "
+                f"· `{failure.limited_by}`",
+            )
+        )
+    return rows
+
+
 def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
     groups: dict[str, list[dict[str, str]]] = {"confirmed": [], "potential": []}
     for vuln in result.vulnerabilities:
@@ -15,7 +34,9 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
         entry = {"vulnerability_id": vuln.vulnerability_id, "target": f.target}
         if (
             f.confirmed_impact and f.verdict is Verdict.FAIL and f.evidence
-            and vuln.revalidation_status not in (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
+            and vuln.revalidation_status not in (
+                RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE
+            )
         ):
             groups["confirmed"].append({
                 **entry, "impact": f.confirmed_impact,
@@ -33,7 +54,10 @@ def impact_lines(result: EngineRunResult, cell: Callable[[str], str]) -> list[st
         lines.extend(["", f"## {label}", ""])
         for item in groups[key]:
             refs = f" (근거: {cell(item['evidence_refs'])})" if "evidence_refs" in item else ""
-            lines.append(f"- {cell(item['vulnerability_id'])} · {cell(item['target'])}: {cell(item['impact'])}{refs}")
+            lines.append(
+                f"- {cell(item['vulnerability_id'])} · {cell(item['target'])}: "
+                f"{cell(item['impact'])}{refs}"
+            )
         if not groups[key]:
             lines.append("별도로 기록된 내용 없음.")
     return lines

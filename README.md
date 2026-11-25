@@ -104,7 +104,9 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 확대하지 않는다. 실행 예시와 한계는
 [`docs/xss/xss-linked-exploration.md`](docs/xss/xss-linked-exploration.md)에 정리했다.
 
-문맥별 실행 확인 구문을 최대 3개 순서대로 시험하려면 `--max-probes 3`을 지정한다.
+문맥별 실행 확인 구문을 3개까지 시험하려면 `--max-probes 3`을 지정한다.
+검토된 확장 구문 전체를 요청하려면 `--payload-portfolio expanded --max-probes all`을
+사용한다. 이때 `--probe-request-budget`과 `--time-budget-seconds`를 별도로 설정한다.
 확인된 `FAIL` 뒤에는 `--characterize-impact --canary-cookie-transfer`로 제한된
 영향 시험과 합성 쿠키 전송 시도 관찰을 이어갈 수 있다. 실제 세션 쿠키 값이나
 플래그는 수집하지 않는다. 실행 순서와 결과 해석은

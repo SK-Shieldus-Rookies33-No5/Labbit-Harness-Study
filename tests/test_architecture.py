@@ -19,6 +19,7 @@ SHARED = {
     "original_receipts",
     "settlement",
     "run_db",
+    "sqlite_snapshot",
     "documents",
 }
 MODULES = [
@@ -63,6 +64,12 @@ def test_module_depends_only_on_shared_contracts(module):
 @pytest.mark.parametrize("name", sorted(SHARED))
 def test_shared_contracts_do_not_depend_on_modules(name):
     assert _internal_imports(SRC / f"{name}.py") <= SHARED
+
+
+def test_sqlite_snapshot_dependency_points_to_shared_helper():
+    for path in (SRC / "run_db.py", SRC / "traffic" / "store.py"):
+        assert "sqlite_snapshot" in _internal_imports(path)
+    assert _internal_imports(SRC / "sqlite_snapshot.py") <= {"errors"}
 
 
 def test_only_config_reads_environment():

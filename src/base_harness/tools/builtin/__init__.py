@@ -19,6 +19,7 @@ from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
+from .common.request_budget import NetworkRequestBudget
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
 from .file_download.observed import TraversalProfile
@@ -32,6 +33,7 @@ from .sqli.sqlmap import sqlmap_scan_tool
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.capability import xss_capability_tools
 from .xss.discovery import xss_discover_inputs_tool
+from .xss.filter_profile import xss_probe_feedback_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
 from .xss.probe_plan import xss_probe_plan_tool
 from .xss.reflected_dom import (
@@ -72,6 +74,7 @@ __all__ = [
     "xss_js_discover_inputs_tool",
     "xss_surface_map_tool",
     "xss_probe_plan_tool",
+    "xss_probe_feedback_tool",
     "XssObservationStore",
     "BrowserObserver",
     "xss_browser_observe_tool",
@@ -99,6 +102,7 @@ def default_tools(
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
+    xss_network_budget: NetworkRequestBudget | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -108,7 +112,10 @@ def default_tools(
         raise ValueError("xss_live_browser requires a network-confined operator observer")
     download_plans = DownloadPlans()
     return [
-        *http_tools(store, limits, auth_store=auth_store, transport=transport, proxy=proxy),
+        *http_tools(
+            store, limits, auth_store=auth_store, transport=transport, proxy=proxy,
+            network_budget=xss_network_budget,
+        ),
         *(
             [browser_login_tool(auth_store, browser_login_policy)]
             if auth_store is not None and browser_login_policy is not None
@@ -150,6 +157,7 @@ def default_tools(
                 else ()
             ),
         ),
+        xss_probe_feedback_tool(store),
         xss_verify_stored_tool(store, observations),
         xss_verify_stored_generic_tool(store, observations),
         xss_verify_reflected_tool(store, observations),

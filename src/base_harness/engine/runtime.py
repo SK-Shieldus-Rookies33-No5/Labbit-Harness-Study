@@ -52,7 +52,11 @@ from base_harness.deadline import (
     DeadlineExceeded,
     deadline_scope,
 )
-from base_harness.errors import PermissionDenialCode, PermissionRequestDenied, PlannerBudgetReached
+from base_harness.errors import (
+    PermissionDenialCode,
+    PermissionRequestDenied,
+    PlannerRoundBudgetExhausted,
+)
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -84,6 +88,8 @@ from base_harness.types import (
     PlannerAction,
     PlannerDecision,
     PlannerFinalization,
+    PlannerRoundFailure,
+    PlannerRoundLimitSource,
     RunLifecycleStatus,
     StopReason,
     SynthesisStatus,
@@ -464,6 +470,8 @@ class ExplorationEngine:
         final_status = RunLifecycleStatus.COMPLETED
         final_reason = EngineStopReason.MAX_ROUNDS
         final_error = ""
+        rounds_started = 0
+        planner_failure: PlannerRoundFailure | None = None
         cancel_emitted = False
         permission_round_handled = False
 
@@ -506,6 +514,7 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
                 break
 
+            rounds_started += 1
             emit(
                 EngineEventType.PLANNER_ROUND_STARTED,
                 round_index=round_index,
@@ -592,8 +601,7 @@ class ExplorationEngine:
                         abandoned=outcome == "timeout",
                     )
                     break
-                if isinstance(payload, PlannerBudgetReached):
-                    acc.round_index = round_index
+                if isinstance(payload, PlannerRoundBudgetExhausted):
                     acc.record_planner_cost(payload.steps, payload.calls)
                     final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
                     acc.add_incomplete(
@@ -601,10 +609,27 @@ class ExplorationEngine:
                         f"{payload.limit} reached ({payload.steps} steps, {payload.calls} tool calls)",
                     )
                     notify_state()
-                    break
-                final_status = RunLifecycleStatus.FAILED
-                final_reason = EngineStopReason.PLANNER_ERROR
-                final_error = str(payload) or type(payload).__name__
+                else:
+                    final_status = RunLifecycleStatus.FAILED
+                    final_reason = EngineStopReason.PLANNER_ERROR
+                    final_error = str(payload) or type(payload).__name__
+                if (
+                    isinstance(payload, PlannerRoundBudgetExhausted)
+                    and payload.limit == "max_planner_steps_per_round"
+                ):
+                    configured_limit = constraints.max_planner_steps_per_round
+                    effective_limit = round_spec.constraints.max_planner_steps_per_round
+                    planner_failure = PlannerRoundFailure(
+                        round_index=round_index,
+                        configured_limit=configured_limit,
+                        effective_limit=effective_limit,
+                        attempt_limit=payload.attempt_steps,
+                        limited_by=(
+                            PlannerRoundLimitSource.ROUND
+                            if effective_limit == configured_limit
+                            else PlannerRoundLimitSource.REMAINING_RUN_STEPS
+                        ),
+                    )
                 break
             decision = payload
 
@@ -915,6 +940,11 @@ class ExplorationEngine:
             started_at=started_at,
             ended_at=ended_at,
             error=final_error,
+            rounds_started=rounds_started,
+            rounds_decided=len(acc.decisions),
+            planner_failure=(
+                planner_failure if final_reason is EngineStopReason.PLANNER_ROUND_BUDGET else None
+            ),
         )
         with publication(settlement_store.path):
             decision = settlement_store.settle(
@@ -945,6 +975,7 @@ class ExplorationEngine:
                 vulnerabilities=len(acc.vulnerabilities),
                 abandoned_intents=acc.abandoned_intents,
                 error=final_error,
+                **result.planner_diagnostics(),
             )
         settled.set()
         notify_state()

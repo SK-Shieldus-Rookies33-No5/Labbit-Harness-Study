@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
-from base_harness.errors import ModelError, PlannerBudgetReached
+from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
@@ -499,11 +499,11 @@ def run_planner_conversation(
                 )
             return response.message.content, step, tool_calls_used
         if step == max_steps:
-            raise PlannerBudgetReached("max_planner_steps_per_round", step, tool_calls_used)
+            raise PlannerRoundBudgetExhausted("max_planner_steps_per_round", step, tool_calls_used)
         messages.append(response.message)
         for call in response.message.tool_calls:
             if tool_calls_used >= max_calls:
-                raise PlannerBudgetReached(
+                raise PlannerRoundBudgetExhausted(
                     "max_planner_tool_calls_per_round", step, tool_calls_used
                 )
             else:

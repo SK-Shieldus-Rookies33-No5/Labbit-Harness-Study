@@ -690,7 +690,7 @@ def _deserialize_entry(raw: Mapping[str, Any]) -> RevalidationHistoryEntry:
 def load_revalidation_history(
     history_path: Path, *, expected_run_id: str | None = None
 ) -> RevalidationHistory:
-    """Load persisted revalidation history JSON and enforce run_id integrity checks."""
+    """Load persisted revalidation history and enforce run_id integrity checks."""
     from base_harness.run_db import RunDB
     if history_path.is_symlink() or history_path.parent.is_symlink():
         raise RevalidationError("unsafe revalidation history path")
@@ -698,39 +698,25 @@ def load_revalidation_history(
         return RevalidationHistory(run_id=expected_run_id or "")
     try:
         db = RunDB(history_path)
-        run = expected_run_id or db.run_id()
-        payload = {"run_id":run, "entries":db.revalidation(run)}
+        run = db.run_id()
+        if expected_run_id is not None and run != expected_run_id:
+            raise RevalidationError(
+                f"revalidation history run_id {run!r} does not match "
+                f"expected {expected_run_id!r}"
+            )
+        raw_entries = db.revalidation(run)
     except (OSError, ValueError) as exc:
         raise RevalidationError(
             f"failed to load revalidation history from {history_path}: {exc}"
         ) from exc
-    if not isinstance(payload, Mapping):
-        raise RevalidationError(f"invalid revalidation history structure in {history_path}")
-    manifest_run_id = str(payload.get("run_id", ""))
-    if expected_run_id is not None and manifest_run_id and manifest_run_id != expected_run_id:
-        raise RevalidationError(
-            f"revalidation history run_id {manifest_run_id!r} does not match "
-            f"expected {expected_run_id!r}"
-        )
-    raw_entries = payload.get("entries") or ()
     entries = tuple(_deserialize_entry(item) for item in raw_entries if isinstance(item, Mapping))
-    effective_run_id = expected_run_id or manifest_run_id
     for entry in entries:
-        if manifest_run_id and entry.run_id != manifest_run_id:
+        if entry.run_id != run:
             raise RevalidationError(
                 f"revalidation entry {entry.entry_id!r} run_id {entry.run_id!r} "
-                f"mismatches manifest run_id {manifest_run_id!r}"
+                f"mismatches archive run_id {run!r}"
             )
-        if expected_run_id is not None and entry.run_id != expected_run_id:
-            raise RevalidationError(
-                f"revalidation entry {entry.entry_id!r} run_id {entry.run_id!r} "
-                f"does not match expected {expected_run_id!r}"
-            )
-    return RevalidationHistory(
-        schema_version=int(payload.get("schema_version", REVALIDATION_HISTORY_SCHEMA_VERSION)),
-        run_id=effective_run_id,
-        entries=entries,
-    )
+    return RevalidationHistory(run_id=run, entries=entries)
 
 
 class SafeHttpVulnerabilityRevalidator:
@@ -1331,16 +1317,21 @@ class SafeHttpVulnerabilityRevalidator:
     def _record_entry(
         self, entry: RevalidationHistoryEntry, out_dir: Path | None
     ) -> None:
+        if out_dir is not None:
+            with _get_path_lock(out_dir):
+                from base_harness.run_db import NAME, RunDB
+
+                out_dir.mkdir(parents=True, exist_ok=True)
+                db = RunDB(out_dir / NAME)
+                try:
+                    db.initialize(entry.run_id)
+                    db.append_revalidation(entry.run_id, sanitize_output(to_jsonable(entry)))
+                except ValueError as exc:
+                    raise RevalidationError(
+                        f"failed to record revalidation for run_id {entry.run_id!r}: {exc}"
+                    ) from exc
         with self._lock:
             self._history.append(entry)
-        if out_dir is None:
-            return
-        with _get_path_lock(out_dir):
-            from base_harness.run_db import NAME, RunDB
-            out_dir.mkdir(parents=True, exist_ok=True)
-            db = RunDB(out_dir / NAME)
-            db.initialize(entry.run_id)
-            db.append_revalidation(entry.run_id,sanitize_output(to_jsonable(entry)))
 
 
 IndependentRevalidator = SafeHttpVulnerabilityRevalidator

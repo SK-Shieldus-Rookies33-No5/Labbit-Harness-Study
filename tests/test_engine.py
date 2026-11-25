@@ -1295,7 +1295,7 @@ def test_planner_budget_retains_unfinished_round(tmp_path: Path, steps: int, cal
     assert result.status is RunLifecycleStatus.COMPLETED
     assert result.stop_reason is EngineStopReason.PLANNER_ROUND_BUDGET
     assert not result.completed
-    assert result.state.round_index == 1
+    assert (result.rounds_started, result.rounds_decided) == (1, 0)
     assert result.state.planner_tool_calls_used == len(executed) == 1
     assert any(w.reason == "budget" and "2 steps, 1 tool calls" in w.detail
                for w in result.state.incomplete_work)
@@ -1339,9 +1339,9 @@ def test_contract_validation_planner_guards_and_manager_error_paths(tmp_path: Pa
     executor = DefaultToolExecutor(
         registry, DefaultPolicyGuard(PolicyConfig()), HarnessConfig().tools
     )
-    from base_harness.errors import PlannerBudgetReached
+    from base_harness.errors import PlannerRoundBudgetExhausted
 
-    with pytest.raises(PlannerBudgetReached, match="max_planner_steps_per_round"):
+    with pytest.raises(PlannerRoundBudgetExhausted, match="max_planner_steps_per_round"):
         looping_planner.decide(spec_with_tools, executor=executor)
 
     # validate_decision rejects invalid constructed decisions.

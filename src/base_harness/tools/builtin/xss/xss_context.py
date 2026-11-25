@@ -102,15 +102,19 @@ class _ReflectionParser(HTMLParser):
                     break
 
     def handle_data(self, data: str) -> None:
+        raw_tag = ""
         if "script" in self.open_counts:
             kind = "script_text"
         elif "style" in self.open_counts:
             kind = "style_text"
         elif "textarea" in self.open_counts or "title" in self.open_counts:
             kind = "raw_text"
+            raw_tag = next(
+                (tag for tag in reversed(self.stack) if tag in {"textarea", "title"}), ""
+            )
         else:
             kind = "html_text"
-        self._record(data, kind)
+        self._record(data, kind, raw_tag)
 
     def handle_comment(self, data: str) -> None:
         self._record(data, "comment")

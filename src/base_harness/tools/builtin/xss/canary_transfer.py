@@ -24,6 +24,7 @@ from uuid import uuid4
 from base_harness.config import PolicyConfig
 from base_harness.redaction import mask_url
 
+from ..common.request_budget import NetworkRequestBudget
 from .browser_runtime import (
     BrowserObservationRequest,
     _browser_block_reason,
@@ -67,6 +68,7 @@ class CanaryTransferRequest:
     external_static_origins: tuple[str, ...] = ()
     repeat_safe_read_paths: tuple[str, ...] = ()
     versioned_font_paths: tuple[str, ...] = ()
+    network_budget: NetworkRequestBudget | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +86,10 @@ class CanaryTransferResult:
 class _CanaryRouteGate:
     """Policy gate and local collector interceptor; exposes no request URL."""
 
-    def __init__(self, nonce: str, max_requests: int) -> None:
+    def __init__(
+        self, nonce: str, max_requests: int,
+        network_budget: NetworkRequestBudget | None = None,
+    ) -> None:
         if _CANARY_TOKEN.fullmatch(nonce) is None:
             raise ValueError("invalid canary token")
         self._nonce = nonce
@@ -93,6 +98,7 @@ class _CanaryRouteGate:
         self.seen: dict[str, bool] = {"baseline": False, "probe": False, "reload": False}
         self.requests_seen = 0
         self.blocked_requests = 0
+        self.network_budget = network_budget
 
     def handle(self, route: Any, request: BrowserObservationRequest) -> None:
         self.requests_seen += 1
@@ -129,6 +135,10 @@ class _CanaryRouteGate:
             )
         )
         if reason is not None:
+            self.blocked_requests += 1
+            route.abort()
+            return
+        if self.network_budget is not None and not self.network_budget.reserve("browser"):
             self.blocked_requests += 1
             route.abort()
             return
@@ -255,7 +265,7 @@ def observe_canary_transfer(
     """
     _validate(request)
     nonce = token_factory()
-    gate = _CanaryRouteGate(nonce, request.max_requests)
+    gate = _CanaryRouteGate(nonce, request.max_requests, request.network_budget)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:

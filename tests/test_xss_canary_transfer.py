@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from base_harness.config import PolicyConfig
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.xss.browser_runtime import BrowserObservationRequest
 from base_harness.tools.builtin.xss.canary_transfer import (
     CANARY_COLLECTOR_ORIGIN,
@@ -112,6 +113,24 @@ def test_other_requests_remain_under_browser_policy() -> None:
     gate.handle(outside, _request())
     assert outside.aborted and not outside.continued
     assert gate.blocked_requests == 1
+
+
+def test_canary_observer_spends_shared_budget_only_on_sent_requests() -> None:
+    budget = NetworkRequestBudget(1)
+    gate = _CanaryRouteGate(NONCE, 10, budget)
+    collector = FakeRoute(f"{CANARY_COLLECTOR_ORIGIN}/collect?proof={NONCE}")
+    gate.handle(collector, _request())
+    first = FakeRoute("https://site.test/static/app.js", resource_type="script")
+    gate.handle(first, _request())
+    denied = FakeRoute("https://site.test/static/app.js", resource_type="script")
+    gate.handle(denied, _request())
+    assert collector.aborted and not collector.continued
+    assert first.continued and not first.aborted
+    assert denied.aborted and not denied.continued
+    assert budget.snapshot() == {
+        "limit": 1, "used": 1, "remaining": 0, "exhausted": True,
+        "denied": 1, "by_source": {"browser": 1},
+    }
 
 
 def test_exact_versioned_font_and_external_static_scope_strip_auth() -> None:

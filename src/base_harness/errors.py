@@ -33,16 +33,21 @@ class PlanningError(ValueError):
     """계획 또는 결정 생성·검증 실패. `PlannerError`의 공유 기반 예외."""
 
 
+class PlannerError(PlanningError):
+    """The planner failed or proposed an invalid plan."""
+
+
 class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 
 
-class PlannerBudgetReached(Exception):
+class PlannerRoundBudgetExhausted(PlannerError):
     """A round stopped before dispatch; retain its actual cost without a decision."""
 
     def __init__(self, limit: str, steps: int, calls: int) -> None:
         super().__init__(limit)
         self.limit = limit
+        self.attempt_steps = steps
         self.steps = steps
         self.calls = calls
 
@@ -76,6 +81,14 @@ class TrafficStoreUnreadable(HarnessError):
 
 class RunStoreUnreadable(HarnessError):
     """The settled run's publication archive could not be read."""
+
+
+class TrafficError(HarnessError):
+    """Base error for durable traffic storage and proxy capture."""
+
+
+class TrafficSchemaError(TrafficError, ValueError):
+    """Raised when the traffic SQLite database schema or version is incompatible."""
 
 
 class TrafficReadWait(StrEnum):
