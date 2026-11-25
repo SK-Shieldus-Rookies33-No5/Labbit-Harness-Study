@@ -7,6 +7,11 @@ import pytest
 
 from base_harness import worker_profiles
 from base_harness.app import _profile_instructions
+from base_harness.config import LoopLimits
+from base_harness.model import ScriptedClient
+from base_harness.planner import Planner
+from base_harness.planner.iterative import decision_schema
+from base_harness.tools import ToolRegistry
 
 
 @pytest.fixture
@@ -38,6 +43,20 @@ def test_profiles_rescan_and_narrow_tools(roots: tuple[Path, Path]) -> None:
         worker_profiles.select_profile("limited")
 
 
+def test_planners_share_tool_free_selection_cards():
+    registry = ToolRegistry()
+    task = Planner(ScriptedClient([]), registry)._schema()["properties"]["tasks"]["items"]
+    intent = decision_schema(registry, LoopLimits(), 1)["properties"]["intents"]["items"]
+    field = task["properties"]["profile_id"]
+    assert field == intent["properties"]["profile_id"]
+    cards = {c["id"]: c for c in field["x-available_profiles"]}
+    assert "reporting_audit" not in field["enum"]
+    assert {"document_summary", "document_comparison"} <= cards.keys()
+    assert cards["document_summary"]["deliverable"] != cards["document_comparison"]["deliverable"]
+    for name in cards:
+        assert worker_profiles.select_profile(name).tools_for(("read_file",)) == ()
+
+
 def test_ordered_skills_are_cwd_independent(
     roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -47,7 +66,8 @@ def test_ordered_skills_are_cwd_independent(
     write_profile(profiles, "ordered", skill_paths=["one.md", "two.md"])
     monkeypatch.chdir(profiles)
     assert _profile_instructions(worker_profiles.select_profile("ordered")) == (
-        "first instruction", "second instruction"
+        "first instruction",
+        "second instruction",
     )
 
 
@@ -58,6 +78,16 @@ def test_ordered_skills_are_cwd_independent(
         ({"allowed_tools": "read"}, "allowed_tools"),
         ({"skill_paths": ["missing.md"]}, "skill_paths\\[0\\].*missing.md"),
         ({"extra": 1}, "unknown.*extra"),
+        ({"selection": {}}, "selection"),
+        (
+            {
+                "allowed_tools": ["read"],
+                "selection": dict.fromkeys(
+                    ("purpose", "deliverable", "prerequisites", "not_for"), "text"
+                ),
+            },
+            "selection",
+        ),
     ],
 )
 def test_invalid_profile_fails(roots: tuple[Path, Path], change: dict, message: str) -> None:

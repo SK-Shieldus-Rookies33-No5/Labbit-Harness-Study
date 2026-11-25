@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from base_harness.types import REVIEW_PROFILE_ID
@@ -21,16 +21,26 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
 
 @dataclass(frozen=True)
+class SelectionCard:
+    purpose: str
+    deliverable: str
+    prerequisites: str
+    not_for: str
+
+
+@dataclass(frozen=True)
 class WorkerProfileDefinition:
     id: str
     allowed_tools: tuple[str, ...] | None
     skill_paths: tuple[str, ...]
     source: Path
+    selection: SelectionCard | None = None
 
     def tools_for(self, task_tools: tuple[str, ...]) -> tuple[str, ...]:
         if self.allowed_tools is None:
             return task_tools
         return tuple(name for name in task_tools if name in self.allowed_tools)
+
 
 def load_profiles() -> dict[str, WorkerProfileDefinition]:
     """Rescan files for every run so additions and removals take effect immediately."""
@@ -43,10 +53,10 @@ def load_profiles() -> dict[str, WorkerProfileDefinition]:
         if not isinstance(data, dict):
             raise ValueError(f"{path}: profile must be an object")
         required = {"schema_version", "id", "allowed_tools", "skill_paths"}
-        if set(data) != required:
+        unknown = set(data) - required - {"selection"}
+        if required - set(data) or unknown:
             raise ValueError(
-                f"{path}: missing {sorted(required - set(data))}, "
-                f"unknown {sorted(set(data) - required)}"
+                f"{path}: missing {sorted(required - set(data))}, unknown {sorted(unknown)}"
             )
         profile_id = data["id"]
         if type(data["schema_version"]) is not int or data["schema_version"] != 1:
@@ -83,10 +93,42 @@ def load_profiles() -> dict[str, WorkerProfileDefinition]:
                 raise ValueError(
                     f"{path}: skill_paths[{index}] {raw!r}: missing or outside skills root"
                 )
+        card = None
+        if "selection" in data:
+            item = data["selection"]
+            if (
+                tools != []
+                or not isinstance(item, dict)
+                or set(item) != {"purpose", "deliverable", "prerequisites", "not_for"}
+                or any(
+                    not isinstance(v, str) or not v.strip() or len(v) > 320 for v in item.values()
+                )
+            ):
+                raise ValueError(
+                    f"{path}: selection requires a tool-free profile and four short texts"
+                )
+            card = SelectionCard(**item)
         profiles[profile_id] = WorkerProfileDefinition(
-            profile_id, None if tools is None else tuple(tools), tuple(paths), path
+            profile_id, None if tools is None else tuple(tools), tuple(paths), path, card
         )
     return profiles
+
+
+def planner_profile_field() -> dict:
+    profiles = load_profiles()
+    return {
+        "enum": sorted(profiles),
+        "description": (
+            "For work on supplied material, compare available_profiles by the requested "
+            "deliverable. Choose a matching profile explicitly only if its prerequisites "
+            "are supplied to the worker; explain the choice in the task instructions. "
+            "Use tools=[] for the listed document profiles. If required material is missing, "
+            "report that limitation. Choose general explicitly for general work."
+        ),
+        "x-available_profiles": [
+            {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection
+        ],
+    }
 
 
 def select_profile(profile_id: str) -> WorkerProfileDefinition:

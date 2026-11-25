@@ -1,0 +1,1 @@
+Use only the two texts supplied in the assignment. Identify substantive additions, removals and changes in a before/after table. If either version is missing, report which one rather than inferring its contents.

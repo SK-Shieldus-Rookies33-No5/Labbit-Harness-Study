@@ -22,7 +22,7 @@ from base_harness.types import (
     PlannerDecision,
     PlannerFinalization,
 )
-from base_harness.worker_profiles import load_profiles
+from base_harness.worker_profiles import planner_profile_field
 
 from .iterative import (
     build_decision_messages,
@@ -114,7 +114,7 @@ class Planner:
                             "max_tool_calls",
                         ],
                         "properties": {
-                            "profile_id": {"enum": sorted(load_profiles())},
+                            "profile_id": planner_profile_field(),
                             "id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,64}$"},
                             "task": text,
                             "instructions": text,
