@@ -81,22 +81,21 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         max_results = args.get("max_results", 300)
         records: list[tuple[str, dict[str, Any]]] = []
         issues: list[str] = []
+        local_count = 0
         for transaction_id in store.ids(context.run_id):
             if transaction_id in context.evidence_ids:
-                record = store.get(context.run_id, transaction_id)
-                if record is not None:
-                    records.append((transaction_id, record))
-        local_count = len(records)
-        if local_count > max_transactions:
-            records = records[:max_transactions]
+                local_count += 1
+                if len(records) < max_transactions:
+                    record = store.get(context.run_id, transaction_id)
+                    if record is not None:
+                        records.append((transaction_id, record))
 
         binding = store.get_worker_binding(context.run_id)
         sink = store.durable_sink
         prior_count = 0
-        if binding is not None and sink is not None and len(records) < max_transactions:
+        capture_incomplete = local_count > max_transactions
+        if binding is not None and sink is not None:
             try:
-                # Search is ordered and bounded. Read-only references enforce the bound scope.
-                entries = sink.search(run_id=binding[0], limit=max_transactions)
                 total_count = sink.count(run_id=binding[0])
                 current_count = sink.count(run_id=binding[0], worker_run_id=context.run_id)
                 reference_count = sink.count(run_id=binding[0], source="reference")
@@ -106,25 +105,45 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 prior_count = (
                     total_count - current_count - reference_count + current_reference_count
                 )
+                # Search is ordered and bounded. Read-only references enforce the bound scope.
+                entries = (
+                    sink.search(run_id=binding[0], limit=max_transactions)
+                    if len(records) < max_transactions else ()
+                )
+                prior_seen_count = 0
                 seen = {item[0] for item in records}
                 for entry in entries:
                     if len(records) >= max_transactions:
                         break
                     if entry.worker_run_id == context.run_id or entry.source == "reference":
                         continue
+                    prior_seen_count += 1
                     if entry.transaction_id in seen:
                         issues.append("duplicate transaction ID in prior workers")
+                        capture_incomplete = True
                         continue
                     record, error = store.resolve_reference(
                         context.run_id, entry.transaction_id, entry.worker_run_id
                     )
                     if record is None:
                         issues.append("earlier capture unavailable in current scope")
+                        capture_incomplete = True
                         continue
                     seen.add(entry.transaction_id)
                     records.append((entry.transaction_id, record))
+                if prior_seen_count < prior_count:
+                    capture_incomplete = True
             except (OSError, RuntimeError, ValueError):
                 issues.append("earlier-run traffic lookup failed")
+                capture_incomplete = True
+
+        if local_count + prior_count > max_transactions:
+            capture_incomplete = True
+        if capture_incomplete:
+            # An omitted capture may contain a credential used in an earlier candidate path.
+            # Keep count/status metadata, but do not release any endpoint or fetch URL.
+            records = []
+            issues.append("endpoint candidates withheld because capture coverage is incomplete")
 
         endpoints: dict[tuple[str, str], dict[str, Any]] = {}
         source_counts: dict[str, int] = {}
@@ -221,8 +240,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))
         truncated = (
             len(ordered) > max_results
-            or local_count > max_transactions
-            or prior_count + local_count > max_transactions
+            or capture_incomplete
         )
         output = {
             "origin": origin,
