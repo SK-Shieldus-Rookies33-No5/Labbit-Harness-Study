@@ -15,7 +15,9 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
         entry = {"vulnerability_id": vuln.vulnerability_id, "target": f.target}
         if (
             f.confirmed_impact and f.verdict is Verdict.FAIL and f.evidence
-            and vuln.revalidation_status not in (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
+            and vuln.revalidation_status not in (
+                RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE
+            )
         ):
             groups["confirmed"].append({
                 **entry, "impact": f.confirmed_impact,
@@ -33,7 +35,10 @@ def impact_lines(result: EngineRunResult, cell: Callable[[str], str]) -> list[st
         lines.extend(["", f"## {label}", ""])
         for item in groups[key]:
             refs = f" (근거: {cell(item['evidence_refs'])})" if "evidence_refs" in item else ""
-            lines.append(f"- {cell(item['vulnerability_id'])} · {cell(item['target'])}: {cell(item['impact'])}{refs}")
+            lines.append(
+                f"- {cell(item['vulnerability_id'])} · {cell(item['target'])}: "
+                f"{cell(item['impact'])}{refs}"
+            )
         if not groups[key]:
             lines.append("별도로 기록된 내용 없음.")
     return lines

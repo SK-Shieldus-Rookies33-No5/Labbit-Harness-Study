@@ -68,6 +68,14 @@ class RunStoreUnreadable(HarnessError):
     """The settled run's publication archive could not be read."""
 
 
+class TrafficError(HarnessError):
+    """Base error for durable traffic storage and proxy capture."""
+
+
+class TrafficSchemaError(TrafficError, ValueError):
+    """Raised when the traffic SQLite database schema or version is incompatible."""
+
+
 class TrafficReadWait(StrEnum):
     SNAPSHOT_UNAVAILABLE = "snapshot_unavailable"
     ROLLBACK_JOURNAL_PRESENT = "rollback_journal_present"
