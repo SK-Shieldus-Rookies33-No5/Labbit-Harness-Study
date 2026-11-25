@@ -18,6 +18,7 @@ from uuid import uuid4
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .payload_portfolio import MAX_EXPANDED_PROBES, candidate_templates
 from .xss_context import xss_reflection_context_tool
 
 _MARKER = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
@@ -435,9 +436,16 @@ def xss_probe_plan_tool(
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         mode = arguments["mode"]
         max_probes = arguments.get("max_probes", 1)
-        if type(max_probes) is not int or not 1 <= max_probes <= 3:
-            return review("XSS_PROBE_BUDGET_INVALID", "1~3개의 검토된 읽기 전용 프로브 예산")
-        if mode == "stored" and max_probes != 1:
+        payload_portfolio = arguments.get("payload_portfolio", "core")
+        if payload_portfolio not in {"core", "expanded"}:
+            return review("XSS_PROBE_PORTFOLIO_INVALID", "core 또는 expanded 프로브 목록")
+        max_allowed = 3 if payload_portfolio == "core" else MAX_EXPANDED_PROBES
+        if type(max_probes) is not int or not 1 <= max_probes <= max_allowed:
+            return review(
+                "XSS_PROBE_BUDGET_INVALID",
+                f"1~{max_allowed}개의 검토된 읽기 전용 프로브 예산",
+            )
+        if mode == "stored" and (max_probes != 1 or payload_portfolio != "core"):
             return review(
                 "XSS_STORED_MULTI_WRITE_UNSUPPORTED",
                 "저장형 입력별 별도 쓰기 승인과 복구 계획",
@@ -622,13 +630,19 @@ def xss_probe_plan_tool(
             tag = "img"
             template_id = "query_img_onerror_variable_v1"
         else:
-            value = f"<svg onload=window.{probe_id}=1>"
-            tag = "svg"
-            template_id = "fragment_svg_variable_v1"
+            # The malformed local data image reliably fires after innerHTML
+            # insertion; SVG onload can remain inert in this DOM insertion mode.
+            value = (
+                '<img src="data:image/png;base64,AA" '
+                f'onerror="window.{probe_id}=1">'
+            )
+            tag = "img"
+            template_id = "fragment_img_onerror_variable_v1"
         variants = [(template_id, value, tag, probe_id)]
         # The two DOM templates are deliberately distinct; do not repeat one
         # syntax merely to fill the caller's budget.
-        available = min(max_probes, 2) if mode == "dom" else max_probes
+        core_limit = 2 if mode == "dom" else 3
+        available = min(max_probes, core_limit)
         for variant in range(1, available):
             new_probe_id = "__xss_probe_" + id_factory()[:12]
             if (
@@ -687,15 +701,49 @@ def xss_probe_plan_tool(
                 new_tag = "svg"
                 new_template = "query_svg_onload_variable_v1"
             else:
-                new_value = (
-                    '<img src="data:image/png;base64,AA" '
-                    f'onerror="window.{new_probe_id}=1">'
-                )
-                new_tag = "img"
-                new_template = "fragment_img_onerror_variable_v1"
+                new_value = f"<svg onload=window.{new_probe_id}=1>"
+                new_tag = "svg"
+                new_template = "fragment_svg_variable_v1"
             if any(existing_value == new_value for _, existing_value, _, _ in variants):
                 return review("XSS_PROBE_DUPLICATE", "서로 다른 검토된 프로브 구문")
             variants.append((new_template, new_value, new_tag, new_probe_id))
+
+        if payload_portfolio == "expanded" and len(variants) < max_probes and not script_supported:
+            if mode == "reflected":
+                portfolio_context = (
+                    "html_text" if original_context["context"] == "html_text"
+                    else "quoted_attr"
+                )
+            else:
+                portfolio_context = (
+                    "dom_query" if input_location == "query" else "dom_fragment"
+                )
+            # The core planner already covers these delivery families. Do not
+            # spend an expanded request on the same syntax with a fresh ID.
+            core_family_ids = {
+                "script_plain_v1", "img_data_onerror_v1", "svg_onload_v1"
+            }
+            for template in candidate_templates(portfolio_context):
+                if len(variants) >= max_probes:
+                    break
+                if template.template_id in core_family_ids:
+                    continue
+                new_probe_id = "__xss_probe_" + id_factory()[:12]
+                if (
+                    re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", new_probe_id) is None
+                    or any(existing_id == new_probe_id for _, _, _, existing_id in variants)
+                ):
+                    return review("XSS_PROBE_ID_INVALID", "서로 다른 고유 브라우저 프로브 식별자")
+                new_value = template.render(
+                    new_probe_id,
+                    quote=attribute_quote if portfolio_context == "quoted_attr" else "",
+                )
+                if (
+                    len(new_value) > 1024
+                    or any(existing_value == new_value for _, existing_value, _, _ in variants)
+                ):
+                    return review("XSS_PROBE_DUPLICATE", "서로 다른 검토된 프로브 구문")
+                variants.append((template.template_id, new_value, template.tag, new_probe_id))
 
         auth_context_id = request.get("auth_context_id")
         if auth_context_id and not isinstance(auth_context_id, str):
@@ -760,7 +808,7 @@ def xss_probe_plan_tool(
     return ToolSpec(
         name="xss_probe_plan",
         description=(
-            "Read-only XSS probe planner. Derives up to three fixed reflected GET query or DOM "
+            "Read-only XSS probe planner. Derives bounded vetted reflected GET query or DOM "
             "query/fragment-query probe from a same-run benign-marker record on an "
             "operator-confirmed repeat-safe target. Stored GET planning additionally "
             "requires an operator-declared write target, baseline read and exact approval."
@@ -778,7 +826,8 @@ def xss_probe_plan_tool(
                 "marker_prefix": {"type": "string", "pattern": "^[A-Za-z0-9_-]{0,32}$"},
                 "parameter": {"type": "string", "minLength": 1},
                 "stored_write_url": {"type": "string", "minLength": 1},
-                "max_probes": {"type": "integer", "minimum": 1, "maximum": 3},
+                "max_probes": {"type": "integer", "minimum": 1, "maximum": MAX_EXPANDED_PROBES},
+                "payload_portfolio": {"type": "string", "enum": ["core", "expanded"]},
             },
             "required": ["mode", "marker_call_id", "marker", "parameter"],
             "additionalProperties": False,

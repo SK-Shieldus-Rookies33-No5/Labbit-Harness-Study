@@ -24,7 +24,7 @@ from .canary_transfer import (
     canary_transfer_script,
     observe_canary_transfer,
 )
-from .capability import _context, _validated_original, _wrap
+from .capability import _context, _portfolio_template, _validated_original, _wrap, _wrap_portfolio
 from .probe_plan import _replace_fragment_marker, _replace_marker, _target
 from .verdict import XssObservationStore
 
@@ -103,8 +103,15 @@ def xss_canary_transfer_tool(
                     + "(){var _='"
                 )
             else:
-                _, delivery, quote = _context(arguments["template_id"], mode, location)
-                payload = _wrap(delivery, quote, script)
+                _, delivery, quote = _context(
+                    arguments["template_id"], mode, location, original_value
+                )
+                if _portfolio_template(arguments["template_id"], kind):
+                    payload = _wrap_portfolio(
+                        arguments["template_id"], kind, quote, script
+                    )
+                else:
+                    payload = _wrap(delivery, quote, script)
             replace = _replace_fragment_marker if location == "fragment_query" else _replace_marker
             canary_url = replace(original_url, arguments["parameter"], original_value, payload)
             if (

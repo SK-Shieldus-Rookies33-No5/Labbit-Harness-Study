@@ -173,6 +173,25 @@ def test_ready_plan_sends_single_payload() -> None:
     assert response.message.tool_calls[0].id == "probe"
 
 
+def test_expanded_flow_passes_bounded_portfolio_to_planner() -> None:
+    flow = XssFlow(
+        "https://example.invalid/search?q=hello",
+        "q",
+        "reflected",
+        max_probes=16,
+        payload_portfolio="expanded",
+    )
+    flow.complete([], [])
+    flow.complete([], [])
+    plan_call = flow.complete([], []).message.tool_calls[0]
+    assert plan_call.name == "xss_probe_plan"
+    assert plan_call.arguments["max_probes"] == 16
+    assert plan_call.arguments["payload_portfolio"] == "expanded"
+
+    with pytest.raises(ValueError, match="between 1 and 3"):
+        XssFlow("https://example.invalid/search?q=hello", "q", "reflected", max_probes=4)
+
+
 def test_bounded_probe_portfolio_continues_after_pass_then_stops_on_fail() -> None:
     flow = XssFlow(
         "https://example.invalid/search?q=hello", "q", "reflected",
