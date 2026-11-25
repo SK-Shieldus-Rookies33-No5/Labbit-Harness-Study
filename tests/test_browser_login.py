@@ -59,6 +59,8 @@ def _install_fake_playwright(
     multiple_selectors: set[str] | tuple[str, ...] = (),
     disabled_selectors: set[str] | tuple[str, ...] = (),
     unrelated_form_selectors: set[str] | tuple[str, ...] = (),
+    post_during_fill: bool = False,
+    routes: list | None = None,
 ):
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
@@ -69,6 +71,8 @@ def _install_fake_playwright(
         def __init__(self, method: str, url: str) -> None:
             self.request = FakeRequest(method, url)
             self.aborted = False
+            if routes is not None:
+                routes.append(self)
 
         def abort(self) -> None:
             self.aborted = True
@@ -86,6 +90,9 @@ def _install_fake_playwright(
 
         def count(self) -> int:
             return self._count_fn()
+
+        def element_handles(self) -> list["FakeLocator"]:
+            return [self] * self.count()
 
         def nth(self, index: int) -> "FakeLocator":
             return self
@@ -153,6 +160,8 @@ def _install_fake_playwright(
                     raise TimeoutError("login form is hidden")
                 if actions is not None:
                     actions.append(f"fill:{selector}")
+                if post_during_fill and selector == "#password":
+                    self._route_holder["route"](FakeRoute("POST", post_url))
 
             return FakeLocator(
                 selector,
@@ -326,7 +335,7 @@ def test_browser_login_separates_form_stages_and_element_visibility(
     ("state", "reason"),
     [
         ("disabled_selectors", "element is disabled"),
-        ("unrelated_form_selectors", "button is not the submit for both login fields"),
+        ("unrelated_form_selectors", "control is not the submit for both login fields"),
     ],
 )
 def test_browser_login_rejects_unusable_form_submit(monkeypatch, state, reason) -> None:
@@ -336,6 +345,20 @@ def test_browser_login_rejects_unusable_form_submit(monkeypatch, state, reason) 
     )
     assert output.is_error
     assert f"login_submit: {reason}" in output.content
+
+
+def test_browser_login_blocks_post_triggered_by_password_fill(monkeypatch) -> None:
+    routes: list = []
+    _install_fake_playwright(monkeypatch, post_during_fill=True, routes=routes)
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert "session_verification" in output.content
+    assert len(routes) == 2
+    assert routes[0].aborted
+    assert routes[1].aborted
+    assert "super-secret-password" not in output.content
 
 
 def test_browser_login_reports_failure_stage_without_leaking_exception_text(monkeypatch) -> None:
@@ -475,7 +498,7 @@ class _LocalServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def _start_local_login_app():
+def _start_local_login_app(*, submit_variant="button", nesting_depth=0):
     expected_user = "test1"
     expected_password = "xptmxm1!@"
     issued_token = "live-test-bearer-token-991"
@@ -520,6 +543,23 @@ def _start_local_login_app():
   </body>
 </html>
 """
+    submit_html = '<button id="login-submit" type="submit">로그인</button>'
+    if submit_variant == "input":
+        login_html = login_html.replace(
+            submit_html, '<input id="login-submit" type="submit" value="로그인" />'
+        )
+    elif submit_variant == "external":
+        login_html = login_html.replace(submit_html, "")
+        login_html = login_html.replace(
+            "</form>",
+            '</form><button id="login-submit" type="submit" '
+            'form="password-form">로그인</button>',
+        )
+    if nesting_depth:
+        login_html = login_html.replace(
+            '<form id="password-form" hidden>',
+            "<div>" * nesting_depth + '<form id="password-form" hidden>',
+        ).replace("</form>", "</form>" + "</div>" * nesting_depth)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -583,6 +623,65 @@ def _start_local_login_app():
     return server, thread, expected_user, expected_password, issued_token
 
 
+@pytest.mark.parametrize(
+    ("submit_variant", "nesting_depth"),
+    [("input", 30), ("external", 0)],
+)
+def test_live_inspect_and_login_support_form_submit_variants(
+    monkeypatch, submit_variant, nesting_depth
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server, thread, user_id, password, _ = _start_local_login_app(
+        submit_variant=submit_variant, nesting_depth=nesting_depth
+    )
+    try:
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{port}",))
+        inspected = prepare_e2e_body_tool(policy).handler(
+            {
+                "mode": "inspect", "page_url": f"{base_url}/login",
+                "form_activation_selector": "#open-password-tab",
+            },
+            ToolContext("run", "inspect", timeout_s=25),
+        )
+        assert not inspected.is_error, inspected.content
+        submit = next(
+            item for item in json.loads(inspected.content)["controls"]
+            if item["id"] == "login-submit"
+        )
+        assert submit["form_selector"]
+        assert 0 < len(submit["submit_selector"]) <= 200
+        assert submit["submit_match_count"] == 1
+        assert server.post_count == 0
+        assert password not in inspected.content
+
+        result = module.browser_login_tool(AuthContextStore(), policy).handler(
+            {
+                "url": f"{base_url}/auth/login/password",
+                "page_url": f"{base_url}/login",
+                "user_id": user_id,
+                "password": password,
+                "user_selector": "css=#login-user-id",
+                "password_selector": 'xpath=//input[@id="login-password"]',
+                "submit_selector": submit["submit_selector"],
+                "form_activation_selector": "#open-password-tab",
+                "storage_key": "labbit.tokens",
+                "token_field": "accessToken",
+                "context_id": "variant",
+                "method": "POST",
+            },
+            ToolContext("run", "login", timeout_s=25),
+        )
+        assert not result.is_error, result.content
+        assert server.post_count == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_live_inspect_scopes_duplicate_login_buttons_and_login_rejects_ambiguity(
     monkeypatch,
 ) -> None:
@@ -607,7 +706,7 @@ def test_live_inspect_scopes_duplicate_login_buttons_and_login_rejects_ambiguity
         assert len(login_buttons) == 2
         submit = next(item for item in login_buttons if item["id"] == "login-submit")
         assert submit["form_selector"]
-        assert submit["submit_selector"].startswith(submit["form_selector"] + " > ")
+        assert submit["submit_selector"].startswith(submit["form_selector"] + " >> ")
         assert submit["submit_match_count"] == 1
         assert next(item for item in login_buttons if item["id"] == "global-login")[
             "submit_selector"

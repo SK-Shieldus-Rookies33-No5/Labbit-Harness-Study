@@ -149,32 +149,41 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                     raise E2EPreparationError("form_activation", type(exc).__name__) from exc
 
             if args["mode"] == "inspect":
-                # Build a CSS path from the form to its submit button. Positional
-                # segments avoid relying on app-specific IDs or translated text.
+                # Playwright's nth selector keeps the path within the tool's
+                # 200-character schema even when the form is deeply nested.
                 form_script = """els => {
-                    const path = e => {
-                        const parts = [];
-                        for (let node = e; node && node.nodeType === 1; node = node.parentElement) {
-                            const siblings = node.parentElement?.children || [];
-                            const index = node.parentElement ?
-                                Array.prototype.indexOf.call(siblings, node) + 1 : 1;
-                            parts.unshift(`${node.tagName.toLowerCase()}:nth-child(${index})`);
-                        }
-                        return parts.join(' > ');
-                    };
                     return els.map(e => {
                         const form = e.form || null;
-                        const formSelector = form ? path(form) : '';
-                        const submitSelector = form && e.tagName === 'BUTTON' &&
-                            e.type === 'submit' && form.contains(e) ? path(e) : '';
+                        const formIndex = form ?
+                            Array.prototype.indexOf.call(document.forms, form) : -1;
+                        const formSelector = formIndex < 0 ? '' : `css=form >> nth=${formIndex}`;
+                        const isSubmit = form && e.type === 'submit' &&
+                            (e.tagName === 'BUTTON' || e.tagName === 'INPUT');
+                        let submitSelector = '';
+                        if (isSubmit && form.contains(e)) {
+                            const candidates = form.querySelectorAll('button,input[type=submit]');
+                            const index = Array.prototype.indexOf.call(candidates, e);
+                            submitSelector = `${formSelector} >> ` +
+                                `css=button,input[type=submit] >> nth=${index}`;
+                        } else if (isSubmit && form.id && /^[A-Za-z0-9_-]{1,80}$/.test(form.id)) {
+                            const candidates = document.querySelectorAll(
+                                `:is(button,input[type=submit])[form="${form.id}"]`);
+                            const index = Array.prototype.indexOf.call(candidates, e);
+                            submitSelector =
+                                `css=:is(button,input[type=submit])[form="${form.id}"]` +
+                                ` >> nth=${index}`;
+                        } else if (isSubmit) {
+                            const candidates = document.querySelectorAll(
+                                'button,input[type=submit]');
+                            const index = Array.prototype.indexOf.call(candidates, e);
+                            submitSelector = `css=button,input[type=submit] >> nth=${index}`;
+                        }
                         return {
                             tag: e.tagName.toLowerCase(), id: e.id || '',
                             type: e.type || '', role: e.getAttribute('role') || '',
                             text: (e.innerText || '').trim().slice(0, 80),
                             form_selector: formSelector,
                             submit_selector: submitSelector,
-                            submit_match_count: submitSelector ?
-                                document.querySelectorAll(submitSelector).length : 0,
                         };
                     }).slice(0, 50);
                 }"""
@@ -183,7 +192,14 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                     "id: e.id || '', name: e.name || '', placeholder: e.placeholder || '', "
                     "required: !!e.required, form_id: e.form?.id || ''})).slice(0, 50)"
                 )
-                controls = page.locator("button,[role=tab]").evaluate_all(form_script)
+                controls = page.locator(
+                    "button,input[type=submit],[role=tab]"
+                ).evaluate_all(form_script)
+                for control in controls:
+                    selector = control.get("submit_selector", "")
+                    control["submit_match_count"] = (
+                        page.locator(selector).count() if selector else 0
+                    )
                 notices = page.locator("h1,h2,[role=status]").evaluate_all(
                     "els => els.map(e => (e.innerText || '').trim().slice(0, 160))"
                     ".filter(Boolean).slice(0, 20)"

@@ -62,6 +62,47 @@ def _form_stage(
         raise BrowserLoginError(stage, reason) from exc
 
 
+def _validated_submit(page: Any, args: dict[str, Any]) -> Any:
+    """Resolve one control and both fields with Playwright's full selector syntax."""
+    submit_handles = _at_stage(
+        "login_submit", lambda: page.locator(args["submit_selector"]).element_handles()
+    )
+    if len(submit_handles) != 1:
+        reason = (
+            "element not found" if not submit_handles
+            else f"multiple matches ({len(submit_handles)})"
+        )
+        raise BrowserLoginError("login_submit", reason)
+    submit = submit_handles[0]
+    fields = []
+    for selector in (args["user_selector"], args["password_selector"]):
+        matches = _at_stage(
+            "login_submit", lambda selector=selector: page.locator(selector).element_handles()
+        )
+        if len(matches) != 1:
+            raise BrowserLoginError("login_submit", "login field selector is not unique")
+        fields.append(matches[0])
+    is_form_submit = _at_stage(
+        "login_submit",
+        lambda: submit.evaluate(
+            "(control, fields) => (control.tagName === 'BUTTON' || "
+            "control.tagName === 'INPUT') && control.type === 'submit' && "
+            "!!control.form && fields[0].form === control.form && "
+            "fields[1].form === control.form",
+            fields,
+        ),
+    )
+    if not is_form_submit:
+        raise BrowserLoginError(
+            "login_submit", "control is not the submit for both login fields"
+        )
+    if not _at_stage("login_submit", submit.is_visible):
+        raise BrowserLoginError("login_submit", "element present but not visible")
+    if not _at_stage("login_submit", submit.is_enabled):
+        raise BrowserLoginError("login_submit", "element is disabled")
+    return submit
+
+
 def _origin(url: str) -> str:
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
@@ -128,7 +169,7 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                 "browser_permissions",
                 lambda: grant_scoped_loopback_access(context, policy, origin),
             )
-            counts = {"requests": 0, "writes": 0}
+            counts = {"requests": 0, "writes": 0, "submit_started": False}
 
             def route_request(route: Any) -> None:
                 request = route.request
@@ -141,7 +182,10 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                     )
                 except ValueError:
                     allowed = False
-                if counts["requests"] > 60 or counts["writes"] > 1 or not allowed:
+                if (
+                    counts["requests"] > 60 or counts["writes"] > 1 or not allowed
+                    or (request.method == "POST" and not counts["submit_started"])
+                ):
                     route.abort()
                 else:
                     route.continue_()
@@ -184,37 +228,9 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                 args["password_selector"],
                 lambda locator: locator.fill(args["password"], timeout=remaining_ms()),
             )
-            submit = _at_stage("login_submit", lambda: page.locator(args["submit_selector"]))
-            count = _at_stage("login_submit", submit.count)
-            if count != 1:
-                reason = "element not found" if count == 0 else f"multiple matches ({count})"
-                raise BrowserLoginError("login_submit", reason)
-            if not _at_stage("login_submit", submit.is_visible):
-                raise BrowserLoginError("login_submit", "element present but not visible")
-            if not _at_stage("login_submit", submit.is_enabled):
-                raise BrowserLoginError("login_submit", "element is disabled")
-            is_form_submit = _at_stage(
-                "login_submit",
-                lambda: submit.evaluate(
-                    "(button, selectors) => { "
-                    "const users = document.querySelectorAll(selectors[0]); "
-                    "const passwords = document.querySelectorAll(selectors[1]); "
-                    "return button.tagName === 'BUTTON' && button.type === 'submit' && "
-                    "!!button.form && users.length === 1 && passwords.length === 1 && "
-                    "users[0].form === button.form && passwords[0].form === button.form; }",
-                    [args["user_selector"], args["password_selector"]],
-                ),
-            )
-            if not is_form_submit:
-                raise BrowserLoginError(
-                    "login_submit", "button is not the submit for both login fields"
-                )
-            _form_stage(
-                page,
-                "login_submit",
-                args["submit_selector"],
-                lambda locator: locator.click(timeout=remaining_ms()),
-            )
+            submit = _validated_submit(page, args)
+            counts["submit_started"] = True
+            _at_stage("login_submit", lambda: submit.click(timeout=remaining_ms()))
             storage_key = args["storage_key"]
             token_field = args["token_field"]
             _at_stage("session_token", lambda: page.wait_for_function(
@@ -283,7 +299,7 @@ def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> To
             "workers and WebSockets are blocked. If the observed login form is hidden behind "
             "a tab or button, supply its form_activation_selector to click it before filling. "
             "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
-            "the button must be visible, enabled, and submit the form containing both fields. "
+            "the control must be visible, enabled, and submit the form containing both fields. "
             "Stores the resulting sessionStorage bearer token "
             "in a run-local auth context and returns only its ID for later http_request/http_send "
             "calls. Requires an explicit browser_login POST permission."
