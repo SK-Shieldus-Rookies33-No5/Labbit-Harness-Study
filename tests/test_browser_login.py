@@ -14,6 +14,7 @@ from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin import default_tools, http_tools
 from base_harness.tools.builtin.common import browser_login as module
+from base_harness.tools.builtin.common.e2e_body import prepare_e2e_body_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
 
@@ -56,6 +57,8 @@ def _install_fake_playwright(
     missing_selectors: set[str] | tuple[str, ...] = (),
     hidden_selectors: set[str] | tuple[str, ...] = (),
     multiple_selectors: set[str] | tuple[str, ...] = (),
+    disabled_selectors: set[str] | tuple[str, ...] = (),
+    unrelated_form_selectors: set[str] | tuple[str, ...] = (),
 ):
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
@@ -74,7 +77,8 @@ def _install_fake_playwright(
             pass
 
     class FakeLocator:
-        def __init__(self, click_fn, fill_fn, count_fn, visible_fn) -> None:
+        def __init__(self, selector, click_fn, fill_fn, count_fn, visible_fn) -> None:
+            self.selector = selector
             self._click_fn = click_fn
             self._fill_fn = fill_fn
             self._count_fn = count_fn
@@ -88,6 +92,12 @@ def _install_fake_playwright(
 
         def is_visible(self) -> bool:
             return self._visible_fn()
+
+        def is_enabled(self) -> bool:
+            return self.selector not in disabled_selectors
+
+        def evaluate(self, script: str, arg=None) -> bool:
+            return self.selector not in unrelated_form_selectors
 
         def fill(self, value: str, *, timeout: int = 0) -> None:
             self._fill_fn()
@@ -145,6 +155,7 @@ def _install_fake_playwright(
                     actions.append(f"fill:{selector}")
 
             return FakeLocator(
+                selector,
                 do_click,
                 do_fill,
                 lambda: 0 if is_missing() else (2 if is_multiple() else 1),
@@ -300,9 +311,31 @@ def test_browser_login_separates_form_stages_and_element_visibility(
     tool = module.browser_login_tool(AuthContextStore(), POLICY)
     output = tool.handler(args, ToolContext("run", "call"))
     assert output.is_error
+    if selector_key == "submit_selector":
+        expected_reason = {
+            "missing_selectors": "element not found",
+            "hidden_selectors": "element present but not visible",
+            "multiple_selectors": "multiple matches (2)",
+        }[state_kwarg]
     assert f"Browser login failed at {expected_stage}: {expected_reason}" in output.content
     assert "super-secret-password" not in output.content
     assert "test1" not in output.content
+
+
+@pytest.mark.parametrize(
+    ("state", "reason"),
+    [
+        ("disabled_selectors", "element is disabled"),
+        ("unrelated_form_selectors", "button is not the submit for both login fields"),
+    ],
+)
+def test_browser_login_rejects_unusable_form_submit(monkeypatch, state, reason) -> None:
+    _install_fake_playwright(monkeypatch, **{state: ("button[type=submit]",)})
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert f"login_submit: {reason}" in output.content
 
 
 def test_browser_login_reports_failure_stage_without_leaking_exception_text(monkeypatch) -> None:
@@ -452,6 +485,7 @@ def _start_local_login_app():
 <html lang="ko">
   <head><meta charset="utf-8"><title>Local Login</title></head>
   <body>
+    <button type="button" id="global-login">로그인</button>
     <div role="tablist">
       <button type="button" role="tab" id="open-password-tab">아이디·비밀번호</button>
     </div>
@@ -523,6 +557,7 @@ def _start_local_login_app():
             self._send_bytes(404, "application/json", b'{"error":"not_found"}')
 
         def do_POST(self) -> None:  # noqa: N802
+            server.post_count += 1
             if self.path != "/auth/login/password":
                 self._send_bytes(404, "application/json", b'{"error":"not_found"}')
                 return
@@ -542,9 +577,75 @@ def _start_local_login_app():
             )
 
     server = _LocalServer(("127.0.0.1", 0), Handler)
+    server.post_count = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, expected_user, expected_password, issued_token
+
+
+def test_live_inspect_scopes_duplicate_login_buttons_and_login_rejects_ambiguity(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server, thread, user_id, password, _ = _start_local_login_app()
+    try:
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{port}",))
+        inspected = prepare_e2e_body_tool(policy).handler(
+            {
+                "mode": "inspect",
+                "page_url": f"{base_url}/login",
+                "form_activation_selector": "#open-password-tab",
+            },
+            ToolContext("run", "inspect", timeout_s=25),
+        )
+        assert not inspected.is_error, inspected.content
+        controls = json.loads(inspected.content)["controls"]
+        login_buttons = [item for item in controls if item["text"] == "로그인"]
+        assert len(login_buttons) == 2
+        submit = next(item for item in login_buttons if item["id"] == "login-submit")
+        assert submit["form_selector"]
+        assert submit["submit_selector"].startswith(submit["form_selector"] + " > ")
+        assert submit["submit_match_count"] == 1
+        assert next(item for item in login_buttons if item["id"] == "global-login")[
+            "submit_selector"
+        ] == ""
+        assert server.post_count == 0
+        assert password not in inspected.content
+
+        args = {
+            "url": f"{base_url}/auth/login/password",
+            "page_url": f"{base_url}/login",
+            "user_id": user_id,
+            "password": password,
+            "user_selector": "#login-user-id",
+            "password_selector": "#login-password",
+            "submit_selector": "button:has-text('로그인')",
+            "form_activation_selector": "#open-password-tab",
+            "storage_key": "labbit.tokens",
+            "token_field": "accessToken",
+            "context_id": "ambiguous",
+            "method": "POST",
+        }
+        result = module.browser_login_tool(AuthContextStore(), policy).handler(
+            args, ToolContext("run", "ambiguous", timeout_s=25)
+        )
+        assert result.is_error
+        assert "login_submit: multiple matches (2)" in result.content
+        assert server.post_count == 0
+
+        scoped = module.browser_login_tool(AuthContextStore(), policy).handler(
+            {**args, "submit_selector": submit["submit_selector"], "context_id": "scoped"},
+            ToolContext("run", "scoped", timeout_s=25),
+        )
+        assert not scoped.is_error, scoped.content
+        assert server.post_count == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:

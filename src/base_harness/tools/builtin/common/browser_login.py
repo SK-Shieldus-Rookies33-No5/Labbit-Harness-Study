@@ -184,6 +184,31 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
                 args["password_selector"],
                 lambda locator: locator.fill(args["password"], timeout=remaining_ms()),
             )
+            submit = _at_stage("login_submit", lambda: page.locator(args["submit_selector"]))
+            count = _at_stage("login_submit", submit.count)
+            if count != 1:
+                reason = "element not found" if count == 0 else f"multiple matches ({count})"
+                raise BrowserLoginError("login_submit", reason)
+            if not _at_stage("login_submit", submit.is_visible):
+                raise BrowserLoginError("login_submit", "element present but not visible")
+            if not _at_stage("login_submit", submit.is_enabled):
+                raise BrowserLoginError("login_submit", "element is disabled")
+            is_form_submit = _at_stage(
+                "login_submit",
+                lambda: submit.evaluate(
+                    "(button, selectors) => { "
+                    "const users = document.querySelectorAll(selectors[0]); "
+                    "const passwords = document.querySelectorAll(selectors[1]); "
+                    "return button.tagName === 'BUTTON' && button.type === 'submit' && "
+                    "!!button.form && users.length === 1 && passwords.length === 1 && "
+                    "users[0].form === button.form && passwords[0].form === button.form; }",
+                    [args["user_selector"], args["password_selector"]],
+                ),
+            )
+            if not is_form_submit:
+                raise BrowserLoginError(
+                    "login_submit", "button is not the submit for both login fields"
+                )
             _form_stage(
                 page,
                 "login_submit",
@@ -257,6 +282,8 @@ def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> To
             "approved login API URL is allowed; other writes, cross-origin requests, service "
             "workers and WebSockets are blocked. If the observed login form is hidden behind "
             "a tab or button, supply its form_activation_selector to click it before filling. "
+            "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
+            "the button must be visible, enabled, and submit the form containing both fields. "
             "Stores the resulting sessionStorage bearer token "
             "in a run-local auth context and returns only its ID for later http_request/http_send "
             "calls. Requires an explicit browser_login POST permission."

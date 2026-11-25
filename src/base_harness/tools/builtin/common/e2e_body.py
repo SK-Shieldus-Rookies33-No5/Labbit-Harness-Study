@@ -149,16 +149,41 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                     raise E2EPreparationError("form_activation", type(exc).__name__) from exc
 
             if args["mode"] == "inspect":
+                # Build a CSS path from the form to its submit button. Positional
+                # segments avoid relying on app-specific IDs or translated text.
+                form_script = """els => {
+                    const path = e => {
+                        const parts = [];
+                        for (let node = e; node && node.nodeType === 1; node = node.parentElement) {
+                            const siblings = node.parentElement?.children || [];
+                            const index = node.parentElement ?
+                                Array.prototype.indexOf.call(siblings, node) + 1 : 1;
+                            parts.unshift(`${node.tagName.toLowerCase()}:nth-child(${index})`);
+                        }
+                        return parts.join(' > ');
+                    };
+                    return els.map(e => {
+                        const form = e.form || null;
+                        const formSelector = form ? path(form) : '';
+                        const submitSelector = form && e.tagName === 'BUTTON' &&
+                            e.type === 'submit' && form.contains(e) ? path(e) : '';
+                        return {
+                            tag: e.tagName.toLowerCase(), id: e.id || '',
+                            type: e.type || '', role: e.getAttribute('role') || '',
+                            text: (e.innerText || '').trim().slice(0, 80),
+                            form_selector: formSelector,
+                            submit_selector: submitSelector,
+                            submit_match_count: submitSelector ?
+                                document.querySelectorAll(submitSelector).length : 0,
+                        };
+                    }).slice(0, 50);
+                }"""
                 inputs = page.locator("input,textarea,select").evaluate_all(
                     "els => els.map(e => ({tag: e.tagName.toLowerCase(), type: e.type || '', "
                     "id: e.id || '', name: e.name || '', placeholder: e.placeholder || '', "
-                    "required: !!e.required})).slice(0, 50)"
+                    "required: !!e.required, form_id: e.form?.id || ''})).slice(0, 50)"
                 )
-                controls = page.locator("button,[role=tab]").evaluate_all(
-                    "els => els.map(e => ({tag: e.tagName.toLowerCase(), id: e.id || '', "
-                    "type: e.type || '', role: e.getAttribute('role') || '', "
-                    "text: (e.innerText || '').trim().slice(0, 80)})).slice(0, 50)"
-                )
+                controls = page.locator("button,[role=tab]").evaluate_all(form_script)
                 notices = page.locator("h1,h2,[role=status]").evaluate_all(
                     "els => els.map(e => (e.innerText || '').trim().slice(0, 160))"
                     ".filter(Boolean).slice(0, 20)"
@@ -242,8 +267,9 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
             "Inspect a scoped app page for input fields, or fill its observed form and capture the "
             "request body produced by the app's own JavaScript. The target POST is aborted before "
             "transmission; all other writes and out-of-scope requests are blocked. "
-            "Use mode=inspect "
-            "to discover rendered inputs, then mode=prepare with observed selectors and the exact "
+            "Use mode=inspect after form activation to discover inputs and a form-associated "
+            "submit_selector with submit_match_count=1, then mode=prepare with observed "
+            "selectors and the exact "
             "observed POST URL. Supply secrets through a HARNESS_E2E_* environment "
             "variable named by value_env so they do not enter "
             "tool arguments. "
