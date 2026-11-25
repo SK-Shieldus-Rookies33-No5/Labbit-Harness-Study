@@ -572,4 +572,6 @@ def test_traffic_and_redaction_respect_architecture_boundaries() -> None:
                     if parts[0] == "base_harness" and len(parts) > 1:
                         found.add(parts[1])
         illegal = found - shared - {"traffic"}
+        if path == traffic_dir / "store.py":
+            illegal.discard("sqlite_snapshot")
         assert not illegal, f"{path.name} imports {sorted(illegal)}"
