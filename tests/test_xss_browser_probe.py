@@ -8,9 +8,11 @@ import pytest
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
+    NetworkRequestBudgetExceeded,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -43,6 +45,10 @@ def _case(
 
     def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
         observed.append(request)
+        if observer_error == "budget":
+            budget = NetworkRequestBudget(0)
+            assert budget.reserve("browser") is False
+            raise NetworkRequestBudgetExceeded(budget)
         if observer_error:
             raise RuntimeError("private browser diagnostic value")
         active = len(observed) == 2
@@ -136,6 +142,19 @@ def test_browser_probe_rejects_credential_drift():
         arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
     )
     assert output.is_error and not observed
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_reports_network_budget_exhaustion_without_url() -> None:
+    tools, observations, _, arguments = _case("reflected", observer_error="budget")
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert output.is_error
+    assert json.loads(output.content)["reason_code"] == (
+        "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
+    )
+    assert BASE not in output.content
     assert observations.get("run", "browser") is None
 
 

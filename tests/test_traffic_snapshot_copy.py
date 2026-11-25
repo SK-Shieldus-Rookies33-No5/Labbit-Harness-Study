@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from base_harness import sqlite_snapshot
 from base_harness.errors import TrafficStoreBusy
 from base_harness.traffic import store
 
@@ -33,8 +34,8 @@ def observe_reads(monkeypatch, clock, after_first_read):
 
             yield SimpleNamespace(fileno=stream.fileno, read=read)
 
-    monkeypatch.setattr(store.os, "fdopen", open_observed)
-    monkeypatch.setattr(store, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(sqlite_snapshot.os, "fdopen", open_observed)
+    monkeypatch.setattr(sqlite_snapshot, "time", SimpleNamespace(monotonic=clock))
     return reads
 
 

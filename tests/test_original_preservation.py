@@ -16,6 +16,7 @@ from test_reporter_workflow import ScriptedEngine
 
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig
+from base_harness.run_db import NAME, RunDB
 from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.types import ObjectiveSpec
 
@@ -96,12 +97,15 @@ def test_original_to_public_revision_restart_and_separate_recovery(setup):
     snapshot = sealed.read_bytes()
     first = "/runs/run_one/report"
     opts = {"auto_discover": False, "original_evidence_ids": [eid]}
+    archive_db = RunDB(runs / "run_one" / NAME)
     with server(runs, public, True) as c:
         assert c.post(first, json={"raw_bytes": CANARY.decode()}).status_code == 400
         assert c.post("/runs/run_two/report", json=opts).status_code == 400
+        assert [m["revision"] for m in archive_db.history("run_one")] == [0]
+        assert [m["revision"] for m in RunDB(runs / "run_two" / NAME).history("run_two")] == [0]
         assert not (runs / "run_two/revisions").exists()
         assert c.post(first, json={"auto_discover": False}).status_code == 200
-        unchanged = (runs / "run_one/revisions/run-report-rev-0001.json").read_bytes()
+        unchanged = archive_db.report("run_one", "json", 1)
         r = c.post(first, json=opts)
         assert r.status_code == 200, r.text
         assert CANARY not in r.content
@@ -113,6 +117,9 @@ def test_original_to_public_revision_restart_and_separate_recovery(setup):
                     assert all(CANARY not in z.read(n) for n in z.namelist())
             else:
                 assert CANARY not in response.content
+        published = {
+            fmt: archive_db.report("run_one", fmt, 2) for fmt in ("json", "markdown")
+        }
     # Each CLI invocation and each server instance starts afresh.
     with server(runs, public) as c:
         base = first + "/revisions/"
@@ -134,8 +141,21 @@ def test_original_to_public_revision_restart_and_separate_recovery(setup):
         with ZipFile(io.BytesIO(response.content)) as z:
             assert all(CANARY not in z.read(n) and snapshot not in z.read(n) for n in z.namelist())
             assert json.loads(z.read("trace.json"))["report"]["original_evidence"]["ids"] == [eid]
-    assert (runs / "run_one/revisions/run-report-rev-0001.json").read_bytes() == unchanged
-    assert eid.encode() in (runs / "run_one/run-report.md").read_bytes()
+    assert archive_db.report("run_one", "json", 1) == unchanged
+    restored_db = RunDB(runs.parent / "restored.sqlite3")
+    archive_db.backup(restored_db.path)
+    for fmt, expected in published.items():
+        assert restored_db.report("run_one", fmt, 2) == expected
+    assert json.loads(published["json"])["original_evidence"]["ids"] == [eid]
+    assert eid.encode() in published["markdown"]
+    with archive_db.connect() as db:
+        rows = db.execute(
+            "SELECT revision, meta, json, markdown FROM public_reports ORDER BY revision"
+        ).fetchall()
+    assert [row[0] for row in rows] == [0, 1, 2]
+    for _, meta, json_bytes, markdown in rows:
+        for content in (meta.encode(), json_bytes, markdown):
+            assert CANARY not in content and snapshot not in content
     for path in runs.rglob("*"):
         if path.is_file():
             assert CANARY not in path.read_bytes() and snapshot not in path.read_bytes()
@@ -184,11 +204,17 @@ def test_missing_tampered_and_false_references(setup):
             ).status_code
             == 200
         )
-        path = runs / "run_one/revisions/run-report-rev-0001.json"
-        doc = json.loads(path.read_bytes())
+        archive = RunDB(runs / "run_one" / NAME)
+        suffixes = ("", "/exports/json", "/exports/evidence_zip")
+        for suffix in suffixes:
+            assert c.get(report + "/revisions/1" + suffix).status_code == 200
+        doc = json.loads(archive.report("run_one", "json", 1))
         doc["original_evidence"]["ids"] = [damaged]
-        path.write_text(json.dumps(doc))
-        for suffix in ["", "/exports/json", "/exports/evidence_zip"]:
+        with archive.connect(write=True) as db:
+            db.execute(
+                "UPDATE public_reports SET json=? WHERE revision=1", (json.dumps(doc).encode(),)
+            )
+        for suffix in suffixes:
             resp = c.get(report + "/revisions/1" + suffix)
             assert (resp.status_code, resp.json()["error"]["code"]) == (
                 422,
@@ -302,12 +328,12 @@ def test_legacy_archive_unknown_and_refuses_oversized_original(setup):
     assert not list(vault.glob("*.sealed"))
     with server(runs, public, True) as c:
         assert c.post("/runs/run_one/report", json={"auto_discover": False}).status_code == 200
-        path = runs / "run_one/revisions/run-report-rev-0000.json"
-        before = path.read_bytes()
+        archive = RunDB(runs / "run_one" / NAME)
+        before = archive.report("run_one", "json", 0)
         assert "original_evidence" not in json.loads(before)
         view = c.get("/runs/run_one/report/revisions/0").json()
         assert view["report"]["original_evidence"] == {"status": "legacy_unknown", "ids": []}
-        assert path.read_bytes() == before
+        assert archive.report("run_one", "json", 0) == before
 
 
 def test_no_overwrite_on_collision_and_wrong_key_location(setup, monkeypatch):

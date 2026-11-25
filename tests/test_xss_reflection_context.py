@@ -63,7 +63,7 @@ def test_classifies_multiple_html_contexts_without_claiming_execution() -> None:
         ("attribute_value", "a", "href"),
         ("script_text", "", ""),
         ("style_text", "", ""),
-        ("raw_text", "", ""),
+        ("raw_text", "textarea", ""),
         ("comment", "", ""),
     }
     assert analysis["xss_verdict"] == "REVIEW"
@@ -159,7 +159,23 @@ def test_deep_stack_with_void_elements_and_unmatched_closes() -> None:
     parser.feed(f"<textarea>{MARKER}</textarea>{MARKER}")
     parser.close()
     assert parser.stack == []
-    assert parser.groups == {("raw_text", "", ""): 1, ("html_text", "", ""): 1}
+    assert parser.groups == {("raw_text", "textarea", ""): 1, ("html_text", "", ""): 1}
+
+
+def test_raw_text_context_retains_exact_enclosing_tag() -> None:
+    html = (
+        f"<title>{MARKER}</title>"
+        f"<textarea>{MARKER}</textarea>"
+        f"<p>{MARKER}</p>"
+    )
+    _, analysis = _analyze(_record(html))
+    assert analysis["analysis_status"] == "analyzed"
+    assert analysis["raw_occurrences"] == analysis["classified_occurrences"] == 3
+    assert analysis["contexts"] == [
+        {"context": "raw_text", "tag": "title", "attribute": "", "count": 1},
+        {"context": "raw_text", "tag": "textarea", "attribute": "", "count": 1},
+        {"context": "html_text", "tag": "", "attribute": "", "count": 1},
+    ]
 
 
 @pytest.mark.parametrize(

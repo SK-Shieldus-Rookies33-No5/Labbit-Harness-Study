@@ -39,6 +39,7 @@ def test_default_tools_register() -> None:
         "xss_js_discover_inputs",
         "xss_surface_map",
         "xss_probe_plan",
+        "xss_probe_feedback",
         "xss_verify_stored",
         "xss_verify_stored_generic",
         "xss_verify_reflected",

@@ -12,14 +12,16 @@ import json
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import quote, quote_plus, unquote_plus, urlsplit, urlunsplit
 from uuid import uuid4
 
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .filter_profile import make_calibration, profile_filter_response
 from .payload_portfolio import MAX_EXPANDED_PROBES, candidate_templates
 from .xss_context import xss_reflection_context_tool
+from .xss_raw_text import candidate_raw_text_templates
 
 _MARKER = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
 _MARKER_PREFIX = re.compile(r"[A-Za-z0-9_-]{0,32}\Z")
@@ -51,12 +53,14 @@ def _target(url: str) -> str | None:
 
 
 def _replace_marker(
-    url: str, parameter: str, marker: str, payload: str, *, marker_prefix: str = ""
+    url: str, parameter: str, marker: str, payload: str, *,
+    marker_prefix: str = "", plus_space: bool = False,
 ) -> str | None:
     """Replace the one marked query value while preserving other raw fields."""
     parts = urlsplit(url)
     query = _replace_query_value(
-        parts.query, parameter, marker, payload, marker_prefix=marker_prefix
+        parts.query, parameter, marker, payload,
+        marker_prefix=marker_prefix, plus_space=plus_space,
     )
     if query is None:
         return None
@@ -64,7 +68,8 @@ def _replace_marker(
 
 
 def _replace_query_value(
-    query: str, parameter: str, marker: str, payload: str, *, marker_prefix: str = ""
+    query: str, parameter: str, marker: str, payload: str, *,
+    marker_prefix: str = "", plus_space: bool = False,
 ) -> str | None:
     fields = query.split("&") if query else []
     matches: list[int] = []
@@ -79,7 +84,9 @@ def _replace_query_value(
     if len(matches) != 1:
         return None
     raw_name, _, _ = fields[matches[0]].partition("=")
-    fields[matches[0]] = raw_name + "=" + quote(payload, safe="")
+    fields[matches[0]] = raw_name + "=" + (
+        quote_plus(payload, safe="") if plus_space else quote(payload, safe="")
+    )
     return "&".join(fields)
 
 
@@ -236,6 +243,79 @@ def _simple_script_function_string(
     return simple_assignment.fullmatch(body) is not None
 
 
+def _simple_script_function_numeric(
+    html: str,
+    marker: str,
+    marker_prefix: str,
+    reflection: dict[str, Any],
+    analysis: dict[str, Any],
+) -> bool:
+    """Recognize one numeric expression at the end of a flat top-level function.
+
+    A probe can close that function, run a local variable signal, and open an
+    inert block that consumes the original semicolon and brace. Ambiguous JS
+    syntax, multiple reflections, and nonnumeric record keys stay in REVIEW.
+    """
+    if (
+        re.fullmatch(r"(?:0|[1-9][0-9]{0,11})", marker_prefix) is None
+        or reflection.get("context") != "script_text"
+        or reflection.get("tag") != ""
+        or reflection.get("attribute") != ""
+        or reflection.get("count") != 1
+        or analysis.get("raw_occurrences") != 1
+        or analysis.get("classified_occurrences") != 1
+    ):
+        return False
+    scripts = re.findall(
+        r"<script\b(?P<attributes>[^<>]*)>(?P<code>.*?)</script\s*>",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    containing = [(attributes, code) for attributes, code in scripts if marker in code]
+    if len(containing) != 1:
+        return False
+    attributes, code = containing[0]
+    if not re.fullmatch(
+        r"\s*(?:type\s*=\s*['\"](?:text|application)/javascript['\"])?\s*",
+        attributes,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if code.count(marker) != 1 or any(
+        token in code for token in ("//", "/*", "*/", "`", "\\", "<", ">")
+    ):
+        return False
+    function = re.compile(
+        r"\bfunction\s+[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"(?:,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*)*)?\)\s*"
+        r"\{(?P<body>[^{}]*)\}",
+        flags=re.DOTALL,
+    )
+    matches = [match for match in function.finditer(code) if marker in match.group("body")]
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    quote: str | None = None
+    for char in code[: match.start()]:
+        if char in {"'", '"'}:
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+    if quote is not None or (
+        code[: match.start()].count("{") != code[: match.start()].count("}")
+    ):
+        return False
+    assignment = re.compile(
+        r"\s*(?:(?:const|let|var)\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*=\s*"
+        r"(?:'[^'\\]*'\s*\+\s*)?"
+        rf"{re.escape(marker_prefix + marker)}\s*;\s*\Z",
+        flags=re.DOTALL,
+    )
+    return assignment.fullmatch(match.group("body")) is not None
+
+
 def _unambiguous_stored_path(url: str) -> bool:
     """Use only plain absolute paths for a possible state-changing GET."""
     try:
@@ -254,6 +334,109 @@ def _unambiguous_stored_path(url: str) -> bool:
         return False
 
 
+def _filter_profile(
+    store: TransactionStore,
+    context: ToolContext,
+    arguments: dict[str, Any],
+    *,
+    marker_url: str,
+    marker: str,
+    marker_prefix: str,
+    parameter: str,
+    input_location: str,
+    auth_context_id: str,
+) -> dict[str, Any]:
+    """Read one same-run inert calibration response without exposing its body."""
+    call_id = arguments.get("calibration_call_id")
+    if not isinstance(call_id, str):
+        return {"status": "NOT_RUN"}
+    if call_id not in context.evidence_ids:
+        return {"status": "INCOMPLETE"}
+    record = store.get(context.run_id, call_id)
+    if not isinstance(record, dict):
+        return {"status": "INCOMPLETE"}
+    calibration = make_calibration(marker)
+    replacement = marker_prefix + calibration
+    expected_url = (
+        _replace_fragment_marker(marker_url, parameter, marker, replacement)
+        if input_location == "fragment_query"
+        else _replace_marker(
+            marker_url, parameter, marker, replacement, marker_prefix=marker_prefix
+        )
+    )
+    expected_url_plus = (
+        _replace_marker(
+            marker_url, parameter, marker, replacement,
+            marker_prefix=marker_prefix, plus_space=True,
+        )
+        if input_location == "query" else None
+    )
+    request = record.get("request") or {}
+    if (
+        expected_url is None
+        or request.get("method") != "GET"
+        or request.get("url") not in {expected_url, expected_url_plus}
+        or request.get("auth_context_id", "") != auth_context_id
+    ):
+        return {"status": "INCOMPLETE"}
+    response = record.get("response") or {}
+    body = response.get("body") or {}
+    headers = response.get("headers") or []
+    html_media = any(
+        isinstance(item, dict)
+        and str(item.get("name", "")).lower() == "content-type"
+        and str(item.get("value", "")).split(";", 1)[0].strip().lower() == "text/html"
+        for item in headers
+    )
+    complete = (
+        isinstance(response.get("status"), int)
+        and 200 <= response["status"] < 300
+        and body.get("state") == "captured"
+        and body.get("truncated") is False
+        and isinstance(body.get("text"), str)
+        and html_media
+        and not (record.get("execution") or {}).get("error")
+        and not (record.get("execution") or {}).get("timeout")
+    )
+    return profile_filter_response(
+        marker=marker,
+        calibration=calibration,
+        response_html=body.get("text") if complete else None,
+        response_complete=complete,
+    )
+
+
+def _rank_portfolio_templates(
+    context_kind: str, profile: dict[str, Any]
+) -> tuple[Any, ...]:
+    """Cover distinct families early, then favor variants related to measured encoding."""
+    templates = candidate_templates(context_kind)
+    transforms = profile.get("transformations") if profile.get("status") == "OBSERVED" else {}
+    if not isinstance(transforms, dict):
+        transforms = {}
+    quote_changed = any(
+        transforms.get(key, "preserved") != "preserved"
+        for key in ("single_quote", "double_quote")
+    )
+    angle_changed = transforms.get("lt", "preserved") != "preserved"
+    preferred_kinds = (
+        {"tag_space", "tag_case", "tag_slash", "entity_handler"}
+        if angle_changed else {"attr_quote", "attr_space", "event_alt"}
+        if quote_changed else set()
+    )
+    # Keep one representative of each delivery family ahead of a long series
+    # of minor spellings of the same element.
+    family_seen: set[str] = set()
+    ranked = []
+    for template in templates:
+        family = getattr(template, "family", template.tag)
+        diversity = family in family_seen
+        family_seen.add(family)
+        rank = (diversity, getattr(template, "variant_kind", "") not in preferred_kinds)
+        ranked.append((rank, template))
+    return tuple(item for _, item in sorted(ranked, key=lambda pair: pair[0]))
+
+
 def xss_probe_plan_tool(
     store: TransactionStore,
     *,
@@ -261,7 +444,7 @@ def xss_probe_plan_tool(
     stored_write_targets: tuple[str, ...] = (),
     id_factory: Callable[[], str] = lambda: uuid4().hex,
 ) -> ToolSpec:
-    """Plan up to three fixed probes from trusted HTTP evidence, without sending them.
+    """Plan bounded context-specific probes from trusted HTTP evidence, without sending them.
 
     Stored GET planning requires separate operator-declared write and
     repeat-safe read paths. An exact-URL Policy Guard approval is still needed
@@ -514,6 +697,24 @@ def xss_probe_plan_tool(
         if context_output.is_error:
             return review("XSS_MARKER_CONTEXT_MISSING", "완전한 마커 HTML 응답")
         analysis = json.loads(context_output.content)
+        filter_profile = (
+            _filter_profile(
+                store,
+                context,
+                arguments,
+                marker_url=url,
+                marker=marker,
+                marker_prefix=marker_prefix,
+                parameter=parameter,
+                input_location=input_location,
+                auth_context_id=request.get("auth_context_id", ""),
+            )
+            if payload_portfolio == "expanded" and mode == "reflected"
+            else {"status": "NOT_RUN"}
+        )
+        script_supported = False
+        script_numeric_supported = False
+        raw_text_templates = ()
         if mode == "reflected":
             if analysis["analysis_status"] != "analyzed":
                 return review(
@@ -543,7 +744,6 @@ def xss_probe_plan_tool(
                 else original_context if original_context["context"] == "attribute_value" else None
             )
             attribute_quote = None
-            script_supported = False
             if attribute_reflection is not None:
                 html = ((record.get("response") or {}).get("body") or {}).get("text")
                 if isinstance(html, str):
@@ -560,10 +760,20 @@ def xss_probe_plan_tool(
                     script_supported = _simple_script_function_string(
                         html, marker, marker_prefix, original_context, analysis
                     )
+                    script_numeric_supported = _simple_script_function_numeric(
+                        html, marker, marker_prefix, original_context, analysis
+                    )
+            if (
+                original_context["context"] == "raw_text"
+                and original_context.get("tag") in {"textarea", "title"}
+                and not marker_prefix
+            ):
+                raw_text_templates = candidate_raw_text_templates(original_context["tag"])
             if (
                 (original_context["context"] != "html_text" and attribute_quote is None
-                 and not script_supported)
-                or (marker_prefix and not script_supported)
+                 and not script_supported and not script_numeric_supported
+                 and not raw_text_templates)
+                or (marker_prefix and not script_supported and not script_numeric_supported)
             ):
                 return review(
                     "XSS_CONTEXT_TEMPLATE_UNAVAILABLE",
@@ -590,6 +800,10 @@ def xss_probe_plan_tool(
                 value = f"<script>window.{probe_id}=1</script>"
                 tag = "script"
                 template_id = "html_text_script_variable_v1"
+            elif raw_text_templates:
+                template = raw_text_templates[0]
+                value = template.render(probe_id)
+                tag, template_id = template.tag, template.template_id
             elif script_supported:
                 # Close the original function and resume its trailing quote and
                 # brace in a new inert function. No alert or data leaves the page.
@@ -603,6 +817,10 @@ def xss_probe_plan_tool(
                 )
                 tag = ""
                 template_id = "script_single_quote_function_breakout_variable_v1"
+            elif script_numeric_supported:
+                value = marker_prefix + ";}window." + probe_id + "=1;{"
+                tag = ""
+                template_id = "script_numeric_function_breakout_variable_v1"
             else:
                 # A malformed data image fires onerror without another HTTP
                 # request. The leading quote exits the inspected attribute value.
@@ -641,7 +859,14 @@ def xss_probe_plan_tool(
         variants = [(template_id, value, tag, probe_id)]
         # The two DOM templates are deliberately distinct; do not repeat one
         # syntax merely to fill the caller's budget.
-        core_limit = 2 if mode == "dom" else 3
+        # The expanded DOM catalog excludes SVG markup that did not execute
+        # in our innerHTML replay; keep the legacy core plan unchanged.
+        core_limit = (
+            min(len(raw_text_templates), 3 if payload_portfolio == "core" else MAX_EXPANDED_PROBES)
+            if raw_text_templates
+            else 1 if mode == "dom" and payload_portfolio == "expanded"
+            else 2 if mode == "dom" else 3
+        )
         available = min(max_probes, core_limit)
         for variant in range(1, available):
             new_probe_id = "__xss_probe_" + id_factory()[:12]
@@ -662,6 +887,10 @@ def xss_probe_plan_tool(
                     new_value = f"<svg onload=window.{new_probe_id}=1>"
                     new_tag = "svg"
                     new_template = "html_text_svg_onload_variable_v1"
+            elif mode == "reflected" and raw_text_templates:
+                template = raw_text_templates[variant]
+                new_value = template.render(new_probe_id)
+                new_tag, new_template = template.tag, template.template_id
             elif mode == "reflected" and script_supported:
                 expression = (
                     f"window['{new_probe_id}']=1"
@@ -675,6 +904,17 @@ def xss_probe_plan_tool(
                 new_template = (
                     "script_single_quote_function_breakout_bracket_v1"
                     if variant == 1 else "script_single_quote_function_breakout_global_v1"
+                )
+            elif mode == "reflected" and script_numeric_supported:
+                expression = (
+                    f"window['{new_probe_id}']=1"
+                    if variant == 1 else f"globalThis['{new_probe_id}']=1"
+                )
+                new_value = marker_prefix + ";}" + expression + ";{"
+                new_tag = ""
+                new_template = (
+                    "script_numeric_function_breakout_bracket_v1"
+                    if variant == 1 else "script_numeric_function_breakout_global_v1"
                 )
             elif mode == "reflected":
                 assert attribute_quote in {"'", '"'}
@@ -708,7 +948,68 @@ def xss_probe_plan_tool(
                 return review("XSS_PROBE_DUPLICATE", "서로 다른 검토된 프로브 구문")
             variants.append((new_template, new_value, new_tag, new_probe_id))
 
-        if payload_portfolio == "expanded" and len(variants) < max_probes and not script_supported:
+        script_expanded = (
+            payload_portfolio == "expanded" and (script_supported or script_numeric_supported)
+        )
+        if script_expanded:
+            # Keep the three core spellings first. Calibration only orders the
+            # two additional receiver/quote spellings; it does not remove one.
+            extra_receivers = ["self_single", "this_double"]
+            transforms = (
+                filter_profile.get("transformations")
+                if filter_profile.get("status") == "OBSERVED" else None
+            )
+            if (
+                isinstance(transforms, dict)
+                and transforms.get("single_quote", "preserved") != "preserved"
+                and transforms.get("double_quote", "preserved") == "preserved"
+            ):
+                extra_receivers.reverse()
+            for receiver in extra_receivers:
+                if len(variants) >= max_probes:
+                    break
+                new_probe_id = "__xss_probe_" + id_factory()[:12]
+                if (
+                    re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", new_probe_id) is None
+                    or any(existing_id == new_probe_id for _, _, _, existing_id in variants)
+                ):
+                    return review("XSS_PROBE_ID_INVALID", "서로 다른 고유 브라우저 프로브 식별자")
+                expression = (
+                    f"self['{new_probe_id}']=1"
+                    if receiver == "self_single" else f'this["{new_probe_id}"]=1'
+                )
+                if script_supported:
+                    new_value = (
+                        marker_prefix + "';}" + expression
+                        + ";function __harness_resume_" + new_probe_id + "(){var _='"
+                    )
+                    new_template = (
+                        "script_single_quote_function_breakout_self_v1"
+                        if receiver == "self_single"
+                        else "script_single_quote_function_breakout_this_v1"
+                    )
+                else:
+                    new_value = marker_prefix + ";}" + expression + ";{"
+                    new_template = (
+                        "script_numeric_function_breakout_self_v1"
+                        if receiver == "self_single"
+                        else "script_numeric_function_breakout_this_v1"
+                    )
+                if (
+                    len(new_value) > 1024
+                    or any(existing_value == new_value for _, existing_value, _, _ in variants)
+                ):
+                    return review("XSS_PROBE_DUPLICATE", "서로 다른 검토된 프로브 구문")
+                variants.append((new_template, new_value, "", new_probe_id))
+
+        portfolio_context = ""
+        available_template_count = core_limit + (2 if script_expanded else 0)
+        if (
+            payload_portfolio == "expanded"
+            and not script_supported
+            and not script_numeric_supported
+            and not raw_text_templates
+        ):
             if mode == "reflected":
                 portfolio_context = (
                     "html_text" if original_context["context"] == "html_text"
@@ -723,7 +1024,11 @@ def xss_probe_plan_tool(
             core_family_ids = {
                 "script_plain_v1", "img_data_onerror_v1", "svg_onload_v1"
             }
-            for template in candidate_templates(portfolio_context):
+            available_template_count += sum(
+                template.template_id not in core_family_ids
+                for template in candidate_templates(portfolio_context)
+            )
+            for template in _rank_portfolio_templates(portfolio_context, filter_profile):
                 if len(variants) >= max_probes:
                     break
                 if template.template_id in core_family_ids:
@@ -749,6 +1054,10 @@ def xss_probe_plan_tool(
         if auth_context_id and not isinstance(auth_context_id, str):
             return review("XSS_AUTH_CONTEXT_INVALID", "등록된 인증 맥락 식별자")
         probes = []
+        catalog_by_id = (
+            {item.template_id: item for item in candidate_templates(portfolio_context)}
+            if portfolio_context else {}
+        )
         for planned_template, planned_value, planned_tag, planned_id in variants:
             if input_location == "query":
                 probe_url = _replace_marker(
@@ -759,24 +1068,47 @@ def xss_probe_plan_tool(
                     url, parameter, marker, planned_value
                 )
             assert probe_url is not None
-            request_arguments = {"url": probe_url}
-            if auth_context_id:
-                request_arguments["auth_context_id"] = auth_context_id
-            probes.append(
-                {
-                    "template_id": planned_template,
-                    "source": _SOURCE,
-                    "probe_id": planned_id,
-                    "value": planned_value,
-                    "request_tool": "http_request",
-                    "request_arguments": request_arguments,
-                    "expected_browser_signal": {
-                        "dom_tag": planned_tag,
-                        "window_property": planned_id,
-                        "value": 1,
-                    },
-                }
-            )
+            entry = {
+                "template_id": planned_template,
+                "family": getattr(catalog_by_id.get(planned_template), "family", planned_tag),
+                "variant_kind": getattr(
+                    catalog_by_id.get(planned_template), "variant_kind", "core"
+                ),
+                "source": _SOURCE,
+                "probe_id": planned_id,
+                "value": planned_value,
+                "request_tool": "http_request",
+                "expected_browser_signal": {
+                    "dom_tag": planned_tag,
+                    "window_property": planned_id,
+                    "value": 1,
+                },
+            }
+            if script_supported or script_numeric_supported:
+                entry["family"] = "inline_script"
+                if planned_template.endswith(("_self_v1", "_this_v1")):
+                    entry["variant_kind"] = "js_receiver"
+            elif raw_text_templates:
+                entry["variant_kind"] = "raw_text_close"
+            if payload_portfolio == "core":
+                request_arguments = {"url": probe_url}
+                if auth_context_id:
+                    request_arguments["auth_context_id"] = auth_context_id
+                entry["request_arguments"] = request_arguments
+            probes.append(entry)
+        # Expanded plans refer to the same-run marker HTTP record instead of
+        # repeating its URL. The caller replaces only its marked parameter
+        # with each vetted value. Even a long normal query cannot inflate the
+        # plan output; core retains executable per-probe URLs for compatibility.
+        compact_request = (
+            {
+                "request_encoding": "source_call_marker_replacement_v1",
+                "replacement_marker": marker,
+                "marker_prefix": marker_prefix,
+                "auth_context_id": auth_context_id or "",
+            }
+            if payload_portfolio == "expanded" else {}
+        )
         return ToolOutput(
             json.dumps(
                 {
@@ -791,6 +1123,10 @@ def xss_probe_plan_tool(
                         "parameter": parameter,
                     },
                     "original_context": original_context,
+                    "filter_profile": filter_profile,
+                    "selection_strategy": "context_filter_feedback_v1",
+                    "available_template_count": available_template_count,
+                    **compact_request,
                     "probes": probes,
                     "max_probe_requests": len(probes),
                     "next_tools": [
@@ -810,7 +1146,9 @@ def xss_probe_plan_tool(
         description=(
             "Read-only XSS probe planner. Derives bounded vetted reflected GET query or DOM "
             "query/fragment-query probe from a same-run benign-marker record on an "
-            "operator-confirmed repeat-safe target. Stored GET planning additionally "
+            "operator-confirmed repeat-safe target. Expanded plans reference that source "
+            "record URL for exact marked-value replacement rather than repeating long URLs. "
+            "Stored GET planning additionally "
             "requires an operator-declared write target, baseline read and exact approval."
         ),
         parameters={
@@ -824,6 +1162,7 @@ def xss_probe_plan_tool(
                 "marker_call_id": {"type": "string", "minLength": 1},
                 "marker": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$"},
                 "marker_prefix": {"type": "string", "pattern": "^[A-Za-z0-9_-]{0,32}$"},
+                "calibration_call_id": {"type": "string", "minLength": 1},
                 "parameter": {"type": "string", "minLength": 1},
                 "stored_write_url": {"type": "string", "minLength": 1},
                 "max_probes": {"type": "integer", "minimum": 1, "maximum": MAX_EXPANDED_PROBES},

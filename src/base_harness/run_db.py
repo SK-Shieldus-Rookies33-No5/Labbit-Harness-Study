@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from base_harness.errors import RunStoreUnreadable
+from base_harness.sqlite_snapshot import copy_wal_snapshot
 
 NAME = "run.sqlite3"
 VERSION = 1
@@ -607,7 +608,10 @@ def publish_correction(db, run, decision):
         raise ValueError("report head does not match correction parent")
     if public["assessment"] == "complete" and any(
         item.get("reason") == "required_work_unfinished"
-        for work in (doc.get("incomplete_work", ()), doc.get("state", {}).get("incomplete_work", ()))
+        for work in (
+            doc.get("incomplete_work", ()),
+            doc.get("state", {}).get("incomplete_work", ()),
+        )
         for item in work
     ):
         raise ValueError("cannot mark unfinished mandatory work complete")
@@ -724,8 +728,6 @@ class RunDB:
         if not (write or live or self.live):
             baseline = self.path.stat()
             if private_read:
-                from base_harness.traffic.store import copy_wal_snapshot
-
                 wal = Path(f"{self.path}-wal")
                 if wal.exists() and wal.stat().st_size:
                     with tempfile.TemporaryDirectory(prefix="run-archive-") as directory:
@@ -948,6 +950,7 @@ class RunDB:
                 "run_id": run,
                 "status": result.status.value,
                 "stop_reason": result.stop_reason.value,
+                **result.planner_diagnostics(),
                 "objective_outcome": result.objective_outcome.value,
                 "objective": to_jsonable(result.objective),
                 "settlement": to_jsonable(result.settlement),
@@ -961,6 +964,22 @@ class RunDB:
                 "error": result.error,
             }
         )
+        diagnostics = []
+        for key in ("rounds_started", "rounds_decided"):
+            if key in doc:
+                diagnostics.append(f"- **{key}:** {doc[key]}\n")
+        if failure := doc.get("planner_failure"):
+            diagnostics.append(f"- **planner_failure:** `{failure['code']}`\n")
+            diagnostics.extend(
+                f"  - **{key}:** `{failure[key]}`\n"
+                for key in (
+                    "round_index",
+                    "configured_limit",
+                    "effective_limit",
+                    "attempt_limit",
+                    "limited_by",
+                )
+            )
         self.publish(
             run,
             0,
@@ -977,6 +996,7 @@ class RunDB:
                 f"# 반복 탐색 보고서\n\n- **실행 ID:** `{run}`\n"
                 f"- **실행 상태:** `{doc['status']}`\n"
                 f"- **목표 결과:** `{doc['objective_outcome']}`\n"
+                + "".join(diagnostics)
             ).encode(),
             previous=None,
         )
@@ -1046,12 +1066,19 @@ class RunDB:
 
     def capture_graph(self, run, *, after=0, limit=50):
         """Page observed public response provenance without copying response bodies."""
-        if type(after) is not int or not 0 <= after < 2**63 or type(limit) is not int or not 1 <= limit <= 100:
+        if (
+            type(after) is not int
+            or not 0 <= after < 2**63
+            or type(limit) is not int
+            or not 1 <= limit <= 100
+        ):
             raise ValueError("invalid capture graph cursor or limit")
         with self.connect() as db:
             self.identity(db, run)
             rows = []
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='traffic_entries'").fetchone():
+            if db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='traffic_entries'"
+            ).fetchone():
                 rows = db.execute(
                     """SELECT seq, worker_run_id, transaction_id,
                        (SELECT CASE WHEN count(*)=1 THEN max(json_extract(h.value,'$.value')) END
@@ -1067,7 +1094,7 @@ class RunDB:
             if rows and "url" in {r[1] for r in db.execute("PRAGMA table_info(traffic_entries)")}:
                 # Match only already observed same-worker responses. A Referer
                 # identifies a referring URL, not a JS import or navigation proof.
-                for seq, worker, tx, _, _ in rows:
+                for seq, worker, _tx, _, _ in rows:
                     referers = db.execute(
                         """SELECT json_extract(h.value,'$.value') FROM traffic_entries t,
                            json_each(t.record_json,'$.request.headers') h
@@ -1107,7 +1134,8 @@ class RunDB:
             edges.append({"from": {"run_id": run, "worker_run_id": worker},
                           "relation": "observed_response", "provenance": provenance,
                           "to": {"transaction_id": tx, "kind": kind},
-                          "seq": seq, "body_truncated": None if truncated is None else bool(truncated)})
+                          "seq": seq,
+                          "body_truncated": None if truncated is None else bool(truncated)})
             if seq in parents and kind in {"document", "script"}:
                 edges.append({"from": {"transaction_id": parents[seq], "worker_run_id": worker},
                               "relation": "referrer_of", "provenance": provenance,

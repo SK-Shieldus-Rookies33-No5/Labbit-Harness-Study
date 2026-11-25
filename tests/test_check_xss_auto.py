@@ -70,18 +70,19 @@ def test_url_only_cli_rejects_invalid_query_before_browser(
     assert error.value.code == 2
 
 
-def test_expanded_portfolio_budget_is_checked_before_browser(
+def test_nonpositive_campaign_budget_is_checked_before_browser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         auto, "capture_phpsessid_with_browser",
-        lambda *_args: pytest.fail("oversized portfolio must not launch browser"),
+        lambda *_args: pytest.fail("invalid budget must not launch browser"),
     )
     with pytest.raises(SystemExit) as error:
         auto.main([
             "https://site.test/search?keyword=test",
             "--payload-portfolio", "expanded",
-            "--max-probes", "16",
+            "--max-probes", "all",
+            "--probe-request-budget", "0",
         ])
     assert error.value.code == 2
 
@@ -115,6 +116,8 @@ def test_url_only_cli_forwards_reviewed_browser_scope(
         assert argv[argv.index("--max-candidates") + 1] == "4"
         assert argv[argv.index("--max-probes") + 1] == "16"
         assert argv[argv.index("--payload-portfolio") + 1] == "expanded"
+        assert argv[argv.index("--probe-request-budget") + 1] == "23"
+        assert argv[argv.index("--time-budget-seconds") + 1] == "120"
         assert "--canary-cookie-transfer" in argv
         return 0
 
@@ -131,6 +134,7 @@ def test_url_only_cli_forwards_reviewed_browser_scope(
         "--browser-external-static-origin", "https://fonts.test",
         "--characterize-impact", "--impact-max-cases", "5",
         "--max-probes", "16", "--payload-portfolio", "expanded",
+        "--probe-request-budget", "23", "--time-budget-seconds", "120",
         "--canary-cookie-transfer",
     ]) == 0
 
@@ -149,3 +153,55 @@ def test_url_only_cli_rejects_invalid_browser_scope_before_capture(
             "--browser-asset-path", "/logout",
         ])
     assert error.value.code == 2
+
+
+def test_goal_path_is_validated_before_browser_and_forwarded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = "https://site.test/search?keyword=test"
+    monkeypatch.setattr(auto.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+    def capture(_url, store, context_id):
+        store.register(
+            context_id, origin="https://site.test", headers={"Cookie": "PHPSESSID=opaque"}
+        )
+
+    def explore(argv, **_kwargs):
+        assert argv[argv.index("--goal-path") + 1] == "/exam18/location.php"
+        return 0
+
+    monkeypatch.setattr(auto, "capture_phpsessid_with_browser", capture)
+    monkeypatch.setattr(auto, "explore_main", explore)
+    assert auto.main([target, "--goal-path", "/exam18/location.php"]) == 0
+
+    monkeypatch.setattr(
+        auto, "capture_phpsessid_with_browser",
+        lambda *_args: pytest.fail("invalid goal path must not start capture"),
+    )
+    with pytest.raises(SystemExit) as error:
+        auto.main([target, "--goal-path", "https://other.test/collect"])
+    assert error.value.code == 2
+
+
+def test_detail_record_key_is_preserved_and_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = "https://site.test/noticeview.php?board_id=21"
+    monkeypatch.setattr(auto.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+    def capture(_url, store, context_id):
+        store.register(
+            context_id, origin="https://site.test", headers={"Cookie": "PHPSESSID=opaque"}
+        )
+
+    def explore(argv, **_kwargs):
+        assert argv[argv.index("--preserve-seed-parameter") + 1] == "board_id"
+        assert argv[argv.index("--goal-path") + 1] == "/exam18/location.php"
+        return 0
+
+    monkeypatch.setattr(auto, "capture_phpsessid_with_browser", capture)
+    monkeypatch.setattr(auto, "explore_main", explore)
+    assert auto.main([
+        target, "--preserve-seed-parameter", "board_id",
+        "--goal-path", "/exam18/location.php", "--max-candidates", "1",
+    ]) == 0

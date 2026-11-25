@@ -12,9 +12,11 @@ from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfi
 from base_harness.model import ScriptedClient
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
+    NetworkRequestBudgetExceeded,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse, ScanRequest, ToolCall
@@ -43,6 +45,7 @@ def _run_scan(
     browser_auth="owner",
     blocked_requests=0,
     rotate_after_read=False,
+    budget_error=False,
 ):
     state = {"nickname": "old"}
     sent = []
@@ -64,6 +67,11 @@ def _run_scan(
 
     def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
         observed.append(request)
+        if budget_error:
+            budget = NetworkRequestBudget(1)
+            assert budget.reserve("browser")
+            assert not budget.reserve("browser")
+            raise NetworkRequestBudgetExceeded(budget)
         if fail_browser:
             raise RuntimeError("private browser detail")
         return BrowserObservationResult(
@@ -190,6 +198,27 @@ def test_browser_failure_stays_review_and_does_not_export_observation(tmp_path):
     assert report["summary"]["verdict"] == "REVIEW"
     assert "browser" not in {item["call_id"] for item in report["runs"][0]["evidence_links"]}
     assert "private browser detail" not in json.dumps(report)
+
+
+def test_browser_budget_error_is_structured_without_exported_observation(tmp_path):
+    _, report, _, _ = _run_scan(tmp_path, verdict="FAIL", budget_error=True)
+    assert report["summary"]["verdict"] == "REVIEW"
+    result = next(
+        json.loads(line)["data"]
+        for path in tmp_path.rglob("*.events.jsonl")
+        for line in path.read_text().splitlines()
+        if json.loads(line).get("event") == "tool_result"
+        and json.loads(line)["data"].get("call_id") == "browser"
+    )
+    assert result["status"] == "error"
+    assert json.loads(result["content"]) == {
+        "reason_code": "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED",
+        "limit": 1,
+        "used": 1,
+        "denied": 1,
+    }
+    observation_path = next(tmp_path.rglob("*.browser-observations.jsonl"))
+    assert observation_path.read_text() == ""
 
 
 def test_browser_registration_requires_explicit_policy():

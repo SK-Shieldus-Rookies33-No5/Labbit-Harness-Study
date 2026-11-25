@@ -1,11 +1,21 @@
 """A generic planner selects only evidence-linked, repeat-safe XSS probes."""
 
 import json
-from urllib.parse import parse_qs, urlsplit
+import re
+import shutil
+import subprocess
+from html import escape
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
-from base_harness.tools.builtin.xss.probe_plan import _target, xss_probe_plan_tool
+from base_harness.tools.builtin.xss.filter_profile import make_calibration
+from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
+from base_harness.tools.builtin.xss.probe_plan import (
+    _replace_marker,
+    _target,
+    xss_probe_plan_tool,
+)
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
 
@@ -87,6 +97,37 @@ def test_arbitrary_get_path_generates_one_benign_probe_without_sending() -> None
     assert store.get("run", "plan") is None
 
 
+def test_expanded_plan_uses_same_run_calibration_without_claiming_safety() -> None:
+    store = TransactionStore()
+    store.add("run", _record())
+    calibration = make_calibration(MARKER)
+    calibration_record = _record(
+        url=URL.replace(MARKER, quote(calibration, safe="")),
+        body="<p>" + escape(calibration) + "</p>",
+    )
+    calibration_record["transaction_id"] = "calibration_http"
+    store.add("run", calibration_record)
+    ids = iter(f"{number:012x}" for number in range(1, 40))
+    tool = xss_probe_plan_tool(
+        store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
+    )
+    output = tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http",
+            "calibration_call_id": "calibration_http", "marker": MARKER,
+            "parameter": "q", "max_probes": 8, "payload_portfolio": "expanded",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http", "calibration_http"})),
+    )
+    plan = json.loads(output.content)
+    assert plan["plan_status"] == "ready"
+    assert plan["filter_profile"]["status"] == "OBSERVED"
+    assert plan["filter_profile"]["transformations"]["lt"] == "html_entity"
+    assert plan["selection_strategy"] == "context_filter_feedback_v1"
+    assert plan["available_template_count"] > plan["max_probe_requests"] == 8
+    assert all("family" in probe and "variant_kind" in probe for probe in plan["probes"])
+
+
 def test_simple_single_quoted_function_string_generates_one_bounded_probe() -> None:
     url = TARGET + "?view=list&q=17" + MARKER + "&lang=ko"
     body = (
@@ -121,19 +162,246 @@ def test_simple_single_quoted_function_string_generates_one_bounded_probe() -> N
     assert store.ids("run") == ["marker_http"]
 
 
+@pytest.mark.parametrize("enclosing_tag", ["textarea", "title"])
+def test_raw_text_context_plans_only_matching_close_tag(enclosing_tag: str) -> None:
+    body = f"<{enclosing_tag}>{MARKER}</{enclosing_tag}>"
+    result = _portfolio(_record(body=body))
+    assert result["plan_status"] == "ready"
+    assert result["original_context"]["tag"] == enclosing_tag
+    assert result["available_template_count"] == 3
+    assert result["max_probe_requests"] == 3
+    assert [probe["expected_browser_signal"]["dom_tag"] for probe in result["probes"]] == [
+        "script", "img", "svg"
+    ]
+    assert all(
+        probe["value"].startswith(f"</{enclosing_tag}>")
+        and probe["variant_kind"] == "raw_text_close"
+        and f"window.{probe['probe_id']}=1" in probe["value"]
+        for probe in result["probes"]
+    )
+    expanded = _portfolio(
+        _record(body=body), budget=4, payload_portfolio="expanded"
+    )
+    assert expanded["plan_status"] == "ready"
+    assert expanded["available_template_count"] == len(expanded["probes"]) == 4
+    assert expanded["probes"][3]["template_id"] == (
+        f"raw_text_{enclosing_tag}_img_mixed_close_variable_v1"
+    )
+    assert expanded["probes"][3]["value"].startswith(
+        "</TeXtArEa>" if enclosing_tag == "textarea" else "</TiTlE>"
+    )
+
+
+def test_raw_text_marker_prefix_is_not_guessed_as_a_close_tag() -> None:
+    result, _ = _plan(
+        _record(url=TARGET + "?q=17" + MARKER, body=f"<textarea>17{MARKER}</textarea>"),
+        marker_prefix="17",
+    )
+    assert result["plan_status"] == "REVIEW"
+    assert result["reason_code"] == "XSS_CONTEXT_TEMPLATE_UNAVAILABLE"
+
+
+def test_flat_numeric_function_tail_generates_balanced_top_level_probe() -> None:
+    url = TARGET + "?view=list&q=21" + MARKER + "&lang=ko"
+    body = (
+        "<script>function fnEdit(_board_id){ "
+        "document.location.href = 'noticeedit.php?board_id=' + 21"
+        + MARKER
+        + "; } function fnDelete(id){ if(id){ return 1; } }</script>"
+    )
+    result, store = _plan(_record(url=url, body=body), marker_prefix="21")
+    assert result["plan_status"] == "ready"
+    assert result["original_context"]["context"] == "script_text"
+    probe = result["probes"][0]
+    assert probe["template_id"] == "script_numeric_function_breakout_variable_v1"
+    assert probe["value"] == "21;}window.__xss_probe_abcdef012345=1;{"
+    assert probe["expected_browser_signal"] == {
+        "dom_tag": "", "window_property": "__xss_probe_abcdef012345", "value": 1,
+    }
+    assert parse_qs(urlsplit(probe["request_arguments"]["url"]).query)["q"] == [
+        probe["value"]
+    ]
+    after = body.replace("21" + MARKER, probe["value"])
+    assert after.count(probe["value"]) == 1
+    assert "window.__xss_probe_abcdef012345=1;{; }" in after
+    if (node := shutil.which("node")) is not None:
+        script = re.search(r"<script>(.*?)</script>", after, re.DOTALL)
+        assert script is not None
+        syntax = subprocess.run(
+            [node, "--check"], input=script.group(1), text=True,
+            capture_output=True, check=False, timeout=5,
+        )
+        assert syntax.returncode == 0, syntax.stderr
+    assert store.ids("run") == ["marker_http"]
+
+
+def test_numeric_function_probe_variants_preserve_original_record_key() -> None:
+    url = TARGET + "?q=21" + MARKER
+    body = (
+        "<script>function fnEdit(x){ "
+        "document.location.href = 'noticeedit.php?board_id=' + 21"
+        + MARKER + "; }</script>"
+    )
+    result = _portfolio(_record(url=url, body=body), prefix="21")
+    assert result["plan_status"] == "ready"
+    assert [probe["template_id"] for probe in result["probes"]] == [
+        "script_numeric_function_breakout_variable_v1",
+        "script_numeric_function_breakout_bracket_v1",
+        "script_numeric_function_breakout_global_v1",
+    ]
+    assert all(
+        probe["value"].startswith("21;}") and probe["value"].endswith(";{")
+        for probe in result["probes"]
+    )
+
+
+def test_expanded_portfolio_still_plans_numeric_function_probes() -> None:
+    url = TARGET + "?q=21" + MARKER
+    body = (
+        "<script>function fnEdit(x){ "
+        "document.location.href = 'noticeedit.php?board_id=' + 21"
+        + MARKER + "; }</script>"
+    )
+    store = TransactionStore()
+    store.add("run", _record(url=url, body=body))
+    ids = iter(f"{number:012x}" for number in range(1, 6))
+    tool = xss_probe_plan_tool(
+        store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
+    )
+    output = tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http", "marker": MARKER,
+            "parameter": "q", "marker_prefix": "21", "max_probes": 16,
+            "payload_portfolio": "expanded",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http"})),
+    )
+    assert not output.is_error
+    plan = json.loads(output.content)
+    assert plan["plan_status"] == "ready"
+    assert [probe["template_id"] for probe in plan["probes"]] == [
+        "script_numeric_function_breakout_variable_v1",
+        "script_numeric_function_breakout_bracket_v1",
+        "script_numeric_function_breakout_global_v1",
+        "script_numeric_function_breakout_self_v1",
+        "script_numeric_function_breakout_this_v1",
+    ]
+    assert plan["max_probe_requests"] == plan["available_template_count"] == 5
+    assert [probe["variant_kind"] for probe in plan["probes"]] == [
+        "core", "core", "core", "js_receiver", "js_receiver",
+    ]
+    assert all(probe["family"] == "inline_script" for probe in plan["probes"])
+    assert plan["probes"][3]["value"].startswith("21;}self['")
+    assert plan["probes"][4]["value"].startswith('21;}this["')
+
+
+def test_expanded_string_script_variants_preserve_record_key() -> None:
+    url = TARGET + "?q=17" + MARKER
+    body = (
+        "<script>function fnEdit(x){ "
+        "document.location.href = 'noticeedit.php?board_id=' + '17"
+        + MARKER + "'; }</script>"
+    )
+    store = TransactionStore()
+    store.add("run", _record(url=url, body=body))
+    ids = iter(f"{number:012x}" for number in range(1, 6))
+    tool = xss_probe_plan_tool(
+        store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
+    )
+    output = tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http", "marker": MARKER,
+            "parameter": "q", "marker_prefix": "17", "max_probes": 5,
+            "payload_portfolio": "expanded",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http"})),
+    )
+    plan = json.loads(output.content)
+    assert plan["plan_status"] == "ready"
+    assert [probe["template_id"] for probe in plan["probes"]] == [
+        "script_single_quote_function_breakout_variable_v1",
+        "script_single_quote_function_breakout_bracket_v1",
+        "script_single_quote_function_breakout_global_v1",
+        "script_single_quote_function_breakout_self_v1",
+        "script_single_quote_function_breakout_this_v1",
+    ]
+    assert plan["available_template_count"] == len(plan["probes"]) == 5
+    assert all(probe["value"].startswith("17';}") for probe in plan["probes"])
+    assert plan["probes"][3]["value"].find("self['") > 0
+    assert plan["probes"][4]["value"].find('this["') > 0
+
+
+def test_expanded_numeric_script_orders_extra_quotes_from_calibration() -> None:
+    url = TARGET + "?q=21" + MARKER
+    body = "<script>function f(x){value=21" + MARKER + ";}</script>"
+    store = TransactionStore()
+    store.add("run", _record(url=url, body=body))
+    calibration = make_calibration(MARKER)
+    transformed = calibration.replace(f"{MARKER}Q03Q'", f"{MARKER}Q03Q&#39;")
+    calibration_record = _record(
+        url=url.replace(MARKER, quote(calibration, safe="")),
+        body="<p>" + transformed + "</p>",
+    )
+    calibration_record["transaction_id"] = "calibration_http"
+    store.add("run", calibration_record)
+    ids = iter(f"{number:012x}" for number in range(1, 6))
+    tool = xss_probe_plan_tool(
+        store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
+    )
+    output = tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http",
+            "calibration_call_id": "calibration_http", "marker": MARKER,
+            "parameter": "q", "marker_prefix": "21", "max_probes": 5,
+            "payload_portfolio": "expanded",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http", "calibration_http"})),
+    )
+    plan = json.loads(output.content)
+    assert plan["plan_status"] == "ready"
+    assert plan["filter_profile"]["transformations"]["single_quote"] == "html_entity"
+    assert [probe["template_id"] for probe in plan["probes"][3:]] == [
+        "script_numeric_function_breakout_this_v1",
+        "script_numeric_function_breakout_self_v1",
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<script>function f(x){ if(x){ value = 21" + MARKER + "; } }</script>",
+        "<script>function f(x){ value = 21" + MARKER + "; other(); }</script>",
+        '<script>function f(x){ value = "21' + MARKER + '"; }</script>',
+        "<script>function f(x){ // comment\nvalue = 21" + MARKER + "; }</script>",
+        "<script src='/app.js'>function f(x){ value = 21" + MARKER + "; }</script>",
+        "<script>function f(x){ value = 21" + MARKER + "; }</script><p>" + MARKER + "</p>",
+    ],
+)
+def test_numeric_function_ambiguous_context_stays_review(body: str) -> None:
+    result, _ = _plan(
+        _record(url=TARGET + "?q=21" + MARKER, body=body), marker_prefix="21"
+    )
+    assert result["plan_status"] == "REVIEW"
+    assert result["probes"] == []
+
+
 def _portfolio(
     record: dict, *, mode: str = "reflected", location: str | None = None,
-    prefix: str = "", budget: int = 3,
+    prefix: str = "", budget: int = 3, payload_portfolio: str = "core",
 ) -> dict:
     store = TransactionStore()
     store.add("run", record)
-    ids = iter(("abcdef0123456789", "bcdef0123456789a", "cdef0123456789ab"))
+    ids = iter((
+        "abcdef0123456789", "bcdef0123456789a", "cdef0123456789ab",
+        "def0123456789abc",
+    ))
     tool = xss_probe_plan_tool(
         store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
     )
     args = {
         "mode": mode, "marker_call_id": "marker_http", "marker": MARKER,
         "parameter": "q", "max_probes": budget,
+        "payload_portfolio": payload_portfolio,
     }
     if location is not None:
         args["input_location"] = location
@@ -183,6 +451,10 @@ def test_expanded_portfolio_plans_distinct_evidence_linked_probes() -> None:
     assert not result.is_error
     plan = json.loads(result.content)
     assert plan["plan_status"] == "ready"
+    assert plan["request_encoding"] == "source_call_marker_replacement_v1"
+    assert "request_url_template" not in plan
+    assert plan["replacement_marker"] == MARKER
+    assert all("request_arguments" not in probe for probe in plan["probes"])
     assert len(plan["probes"]) == plan["max_probe_requests"] == 16
     assert len({probe["template_id"] for probe in plan["probes"]}) == 16
     assert len({probe["probe_id"] for probe in plan["probes"]}) == 16
@@ -193,9 +465,38 @@ def test_expanded_portfolio_plans_distinct_evidence_linked_probes() -> None:
         assert f"window.{probe['probe_id']}=1" in probe["value"]
         assert "alert(" not in probe["value"]
         assert "document.cookie" not in probe["value"]
-        assert parse_qs(urlsplit(probe["request_arguments"]["url"]).query)["q"] == [
+        materialized = _replace_marker(
+            URL, "q", plan["replacement_marker"],
+            probe["value"], marker_prefix=plan["marker_prefix"],
+        )
+        assert materialized is not None
+        assert parse_qs(urlsplit(materialized).query)["q"] == [
             probe["value"]
         ]
+
+
+def test_expanded_plan_does_not_repeat_a_long_normal_query() -> None:
+    ordinary_value = "k" * 3000
+    long_url = TARGET + "?q=" + MARKER + "&ordinary=" + ordinary_value
+    store = TransactionStore()
+    store.add("run", _record(url=long_url))
+    ids = iter(f"{number:012x}" for number in range(1, MAX_EXPANDED_PROBES + 1))
+    tool = xss_probe_plan_tool(
+        store, repeat_safe_targets=(TARGET,), id_factory=lambda: next(ids)
+    )
+    output = tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http", "marker": MARKER,
+            "parameter": "q", "max_probes": MAX_EXPANDED_PROBES,
+            "payload_portfolio": "expanded",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http"})),
+    )
+    plan = json.loads(output.content)
+    assert plan["plan_status"] == "ready"
+    assert len(plan["probes"]) == MAX_EXPANDED_PROBES
+    assert ordinary_value not in output.content
+    assert len(output.content) < 20_000
 
 
 def test_opt_in_script_string_portfolio_preserves_record_prefix() -> None:

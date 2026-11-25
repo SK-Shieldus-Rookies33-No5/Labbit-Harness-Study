@@ -12,6 +12,7 @@ import io
 import json
 import sqlite3
 import zipfile
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
@@ -24,7 +25,9 @@ import pytest
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig
 from base_harness.engine import RunManager
-from base_harness.errors import EngineError
+from base_harness.errors import EngineError, TrafficStoreBusy
+from base_harness.report.reporter import EvidenceBindingSpec, TrafficReporter
+from base_harness.run_db import NAME, RunDB
 from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.traffic import TrafficStore
 from base_harness.types import (
@@ -163,6 +166,72 @@ def stack(tmp_path: Path):
 
 def _outcomes(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {o["vulnerability_id"]: o for o in body["report_revision"]["vulnerability_outcomes"]}
+
+
+def test_first_report_after_restoring_backup_binds_stored_evidence(stack, tmp_path):
+    _, client, root = stack
+    db = root / NAME
+    original_report = RunDB(db).report("run_one", "json", 0)
+    backup = tmp_path / "restored.sqlite3"
+    RunDB(db).backup(backup)
+    with closing(sqlite3.connect(backup)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    backup.replace(db)
+
+    response = client.post(
+        "/runs/run_one/report",
+        json={
+            "auto_discover": False,
+            "vulnerability_ids": ["v-a"],
+            "bindings": {
+                "v-a": [{"transaction_id": "tx-a", "field": "/response/status", "quote": "200"}]
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert _outcomes(body)["v-a"]["search"]["storage"] == "available"
+    (binding,) = body["report_revision"]["binding_outcomes"]
+    assert binding["accepted"] and binding["transaction_id"] == "tx-a"
+    archive = RunDB(db)
+    assert archive.report("run_one", "json", 0) == original_report
+    published = json.loads(archive.report("run_one", "json", 1))
+    item = next(v for v in published["vulnerabilities"] if v["vulnerability_id"] == "v-a")
+    (snapshot,) = [
+        s for s in published["evidence_snapshots"] if s["snapshot_id"] in item["snapshot_ids"]
+    ]
+    assert (snapshot["transaction_id"], snapshot["field"], snapshot["quote"]) == (
+        "tx-a",
+        "/response/status",
+        "200",
+    )
+
+
+def test_pinned_reader_rejects_intervening_committed_write(stack):
+    manager, _, root = stack
+    db = root / NAME
+    archive = RunDB(db)
+    prior = archive.report("run_one", "json", 0)
+    with TrafficStore(db, read_only=True) as reader:
+        with TrafficStore(db) as writer:
+            writer.append(
+                run_id="run_one",
+                intent_id="intent-x",
+                worker_run_id="worker-a",
+                record=_tx("committed-later", "/a", "new row"),
+            )
+        with pytest.raises(TrafficStoreBusy) as caught:
+            TrafficReporter(reader).verify_and_bind(
+                manager.get_result("run_one"),
+                out_dir=root,
+                bindings_by_vulnerability={"v-a": [EvidenceBindingSpec("tx-a")]},
+                auto_discover=False,
+            )
+        assert caught.value.reason.value == "snapshot_unavailable"
+    assert [revision["revision"] for revision in archive.history("run_one")] == [0]
+    assert archive.report("run_one", "json", 0) == prior
+    with TrafficStore(db, read_only=True) as reader:
+        assert reader.get(run_id="run_one", transaction_id="committed-later") is not None
 
 
 def _all_run_text(run_dir: Path) -> str:
@@ -1404,7 +1473,7 @@ def test_audit_explicit_binding_shares_automatic_snapshot(stack, monkeypatch):
 def test_audit_expired_private_copy_budget(stack, monkeypatch, tmp_path):
     import tempfile
 
-    import base_harness.traffic.store as storage
+    from base_harness import sqlite_snapshot
 
     _, client, root = stack
     with TrafficStore(root / "run.sqlite3") as writer:
@@ -1425,7 +1494,7 @@ def test_audit_expired_private_copy_budget(stack, monkeypatch, tmp_path):
             pytest.fail("slept beyond the copy deadline")
 
         clock = SimpleNamespace(monotonic=lambda: next(ticks, 2.0), sleep=no_backoff)
-        monkeypatch.setattr(storage, "time", clock)
+        monkeypatch.setattr(sqlite_snapshot, "time", clock)
         response = client.get("/runs/run_one/traffic")
         assert (
             response.status_code == 503 and response.json()["error"]["code"] == "traffic_store_busy"

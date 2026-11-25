@@ -14,6 +14,7 @@ from base_harness.model import ScriptedClient
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.xss.browser_runtime import BrowserObservationResult
+from base_harness.tools.builtin.xss.reflected_dom import _fields
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse, ScanRequest, ToolCall
 
@@ -22,6 +23,23 @@ MARKER = "__xss_probe"
 VALUE = f"offline-marker-{MARKER}"
 PROBE_URL = BASE + "#/?" + str(httpx.QueryParams({"q": VALUE}))
 SCHEMA = Path(__file__).resolve().parents[1] / "schemas/scan-v1.schema.json"
+
+
+@pytest.mark.parametrize("encoded,decoded", [
+    ("%09", "\t"), ("%0A", "\n"), ("%0D", "\r"), ("%0C", "\f"),
+])
+def test_only_selected_probe_accepts_encoded_filter_whitespace(
+    encoded: str, decoded: str
+) -> None:
+    assert _fields(f"q=a{encoded}b", probe_parameter="q") == {"q": f"a{decoded}b"}
+    with pytest.raises(ValueError):
+        _fields(f"q=a{encoded}b")
+    with pytest.raises(ValueError):
+        _fields(f"other=a{encoded}b", probe_parameter="q")
+    with pytest.raises(ValueError):
+        _fields(f"q=a{decoded}b", probe_parameter="q")
+    with pytest.raises(ValueError):
+        _fields("q=a%00b", probe_parameter="q")
 
 
 def _call(call_id, name, args):

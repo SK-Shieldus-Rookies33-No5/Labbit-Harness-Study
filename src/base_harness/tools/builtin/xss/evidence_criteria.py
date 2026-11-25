@@ -135,6 +135,8 @@ def is_verified_script_string_probe(
         "script_single_quote_function_breakout_variable_v1": f"window.{probe_id}=1",
         "script_single_quote_function_breakout_bracket_v1": f"window['{probe_id}']=1",
         "script_single_quote_function_breakout_global_v1": f"globalThis['{probe_id}']=1",
+        "script_single_quote_function_breakout_self_v1": f"self['{probe_id}']=1",
+        "script_single_quote_function_breakout_this_v1": f'this["{probe_id}"]=1',
     }
     if template_id is not None and template_id not in expressions:
         return False
@@ -161,11 +163,105 @@ def is_verified_script_string_probe(
     )
 
 
+def _simple_function_numeric_sink(script: str, original_value: str) -> tuple[int, int] | None:
+    """Locate one final numeric assignment in a flat top-level function."""
+    if any(token in script for token in ("//", "/*", "*/", "`", "\\", "<", ">")):
+        return None
+    function = re.compile(
+        r"\bfunction\s+[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"(?:,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*)*)?\)\s*"
+        r"\{(?P<body>[^{}]*)\}",
+        flags=re.DOTALL,
+    )
+    assignment = re.compile(
+        r"\s*(?:(?:const|let|var)\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*=\s*"
+        r"(?:'[^'\\]*'\s*\+\s*)?"
+        rf"(?P<number>{re.escape(original_value)})\s*;\s*\Z",
+        flags=re.DOTALL,
+    )
+    matches: list[tuple[int, int]] = []
+    for match in function.finditer(script):
+        body = match.group("body")
+        if original_value not in body:
+            continue
+        quote: str | None = None
+        for char in script[: match.start()]:
+            if char in {"'", '"'}:
+                if quote is None:
+                    quote = char
+                elif quote == char:
+                    quote = None
+        if quote is not None or (
+            script[: match.start()].count("{") != script[: match.start()].count("}")
+        ):
+            return None
+        assigned = assignment.fullmatch(body)
+        if assigned is None:
+            return None
+        matches.append((
+            match.start("body") + assigned.start("number"),
+            match.start("body") + assigned.end("number"),
+        ))
+    return matches[0] if len(matches) == 1 else None
+
+
+def is_verified_script_numeric_probe(
+    *,
+    original_value: str,
+    probe_value: str,
+    probe_id: str,
+    baseline_html: str,
+    probe_html: str,
+    template_id: str | None = None,
+) -> bool:
+    """Independently verify an exact numeric-function breakout in raw inline JS."""
+    if (
+        not isinstance(original_value, str)
+        or re.fullmatch(r"(?:0|[1-9][0-9]{0,11})", original_value) is None
+        or not isinstance(probe_value, str)
+        or not isinstance(probe_id, str)
+        or re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id) is None
+        or not isinstance(baseline_html, str)
+        or not isinstance(probe_html, str)
+    ):
+        return False
+    expressions = {
+        "script_numeric_function_breakout_variable_v1": f"window.{probe_id}=1",
+        "script_numeric_function_breakout_bracket_v1": f"window['{probe_id}']=1",
+        "script_numeric_function_breakout_global_v1": f"globalThis['{probe_id}']=1",
+        "script_numeric_function_breakout_self_v1": f"self['{probe_id}']=1",
+        "script_numeric_function_breakout_this_v1": f'this["{probe_id}"]=1',
+    }
+    if template_id is not None and template_id not in expressions:
+        return False
+    allowed = (expressions[template_id],) if template_id is not None else expressions.values()
+    if (
+        not any(probe_value == original_value + ";}" + expression + ";{" for expression in allowed)
+        or probe_html.count(probe_value) != 1
+    ):
+        return False
+    baseline_scripts, probe_scripts = _InlineScriptText(), _InlineScriptText()
+    baseline_scripts.feed(baseline_html)
+    probe_scripts.feed(probe_html)
+    candidates = [
+        (script, span)
+        for script in baseline_scripts.scripts
+        if (span := _simple_function_numeric_sink(script, original_value)) is not None
+    ]
+    if len(candidates) != 1:
+        return False
+    script, (start, end) = candidates[0]
+    expected = script[:start] + probe_value + script[end:]
+    return sum(item == expected for item in probe_scripts.scripts) == 1
+
+
 def classify_browser_proof(
     observation: Mapping[str, Any] | None,
     *,
     baseline_required: bool = False,
     verified_script_string_probe: bool = False,
+    verified_script_numeric_probe: bool = False,
 ) -> BrowserProof:
     """Return PASS/FAIL only for complete and mutually consistent browser facts.
 
@@ -219,7 +315,7 @@ def classify_browser_proof(
     # A vetted inline-script breakout has no injected HTML element. The verifier
     # must first establish its exact payload and raw script-text reflection.
     if (
-        verified_script_string_probe
+        (verified_script_string_probe or verified_script_numeric_probe)
         and baseline_required
         and observation.get("render_mode") == "undetermined"
         and observation["literal_value_visible"] is False
