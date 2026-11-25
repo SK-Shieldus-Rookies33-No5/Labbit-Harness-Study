@@ -631,9 +631,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             decision = archive.outcome(archive.run_id())
             if decision is None:
                 raise ValueError("no published decision")
+            code = objective_exit_code(ObjectiveOutcome(decision["objective_outcome"]))
             print(json.dumps(decision, ensure_ascii=True))
-            return objective_exit_code(ObjectiveOutcome(decision["objective_outcome"]))
-        except (sqlite3.Error, ValueError) as exc:
+            return code
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return CONFIG_ERROR_EXIT
     try:

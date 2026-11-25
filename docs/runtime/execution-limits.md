@@ -1,4 +1,5 @@
 # 실행 한도 (Execution limits)
+수정 일시: 2026-11-25 14:02 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -150,14 +151,14 @@
 
 | 중단 사유 (`stop_reason`) | 목표 결과 (`objective_outcome`) | 종료 코드 |
 |---|---|---|
-| `planner_completed` | `achieved` | 0 |
+| `planner_completed` | 정산에서 필수 기준 충족을 확인하면 `achieved`, 미확인이면 `incomplete` | 0 또는 2 |
 | `planner_aborted`, `planner_error`, `worker_failed` | `failed` | 1 |
 | 실행 상태 `FAILED` | `failed` | 1 |
 | `max_rounds`, `max_total_intents`, `max_total_steps`, `max_total_tool_calls`, `no_progress`, `deadline_exceeded` | 종료 평가가 기존 결과로 달성을 확인하면 `achieved`, 그 외 `incomplete` | 0 또는 2 |
 | `cancelled` (또는 실행 상태 `CANCELLED`) | `cancelled` | 130 |
 
-- 플래너가 `COMPLETE`를 선언했다면 중간에 intent가 버려졌어도 `achieved`다.
-- 목표 결과가 없거나 종료되지 않았으면 `failed`(1)로 본다.
+- 플래너의 `COMPLETE`는 추가 배정을 멈춘다는 뜻이다. 정상 종료한 메모리 결과에 정산이 없으면 합성 모델이 달성을 주장하더라도 `incomplete`(2)다. 게시된 실행은 정본 판정을 조회하며 읽기 오류를 미완료로 바꾸지 않는다.
+- 진행 중에는 목표 결과가 없다. 실패 정산마저 저장하지 못한 경우 매니저는 메모리 상태를 `failed`로 닫고 목표 결과를 비워 둔다. 결과 없음의 종료 코드는 1이다.
 - **합성 상태** (`synthesis_status`): `not_attempted`(합성 조건 아님: 플래너 완료, 실패, 취소 등), `completed`, `unavailable`(플래너에 합성 기능이 없거나 단계 예산이 없음), `failed`(호출 실패, 시간 초과, 빈 텍스트).
 
 **IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `permission_denied`(권한 요청 거부), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
