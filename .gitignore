@@ -7,4 +7,5 @@ work/
 .pytest_cache/
 .ruff_cache/
 .codegraph/
+.local-tools/
 /resources/xss/reference_payloads.txt

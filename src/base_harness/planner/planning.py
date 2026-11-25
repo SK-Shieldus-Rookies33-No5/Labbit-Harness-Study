@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, replace
+from urllib.parse import urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator
 
@@ -319,6 +320,72 @@ class Planner:
                     )
                 )
         raise PlannerError("planner step budget exhausted before a valid decision")
+
+    def revise_permission(
+        self,
+        request: dict,
+        *,
+        request_index: int,
+        reason_code: str,
+        purpose: str,
+    ) -> dict:
+        """One tool-free, bounded revision of one request; host/tool/method are pinned."""
+        original = urlsplit(request["url"])
+        if original.scheme not in {"http", "https"} or not original.hostname or original.username:
+            raise PlannerError("permission request has no safe origin to revise")
+        safe_request = {
+            "tool": request["tool"],
+            "method": request["method"],
+            "scheme": original.scheme,
+            "url": "[masked]",
+            "has_query": bool(original.query),
+            "has_fragment": bool(original.fragment),
+            "max_calls": request["max_calls"],
+        }
+        messages = [
+            Message(
+                "system",
+                "Revise one permission application after policy denial. "
+                "Return only JSON with request_index, operation, max_calls. Operation is "
+                "remove_query or reduce_calls. Preserve the tool, method, host, scheme "
+                "and path. Do not add a task. Lower the call limit if useful. URL is masked.",
+            ),
+            Message(
+                "user",
+                json.dumps(
+                    {
+                        "reason_code": reason_code,
+                        "request_index": request_index,
+                        "request": safe_request,
+                        "purpose": purpose[:200],
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        ]
+        response = self._model.complete(messages, [])
+        if (
+            response.finish_reason is not FinishReason.STOP
+            or response.message.role != "assistant"
+            or response.message.tool_calls
+        ):
+            raise PlannerError("permission revision must be tool-free JSON")
+        data = parse_strict_json(response.message.content, 4096, PlannerError)
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"request_index", "operation", "max_calls"}
+            or type(data["request_index"]) is not int
+            or data["request_index"] != request_index
+            or data["operation"] not in {"remove_query", "reduce_calls"}
+            or type(data["max_calls"]) is not int
+            or not 1 <= data["max_calls"] <= request["max_calls"]
+        ):
+            raise PlannerError("permission revision changed a protected field")
+        revised = dict(request)
+        if data["operation"] == "remove_query":
+            revised["url"] = urlunsplit((original.scheme, original.netloc, original.path, "", ""))
+        revised["max_calls"] = data["max_calls"]
+        return revised
 
     def finalize(
         self,

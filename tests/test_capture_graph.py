@@ -1,6 +1,9 @@
 import json
 
+import pytest
+
 from base_harness.run_db import RunDB
+from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.traffic.store import TrafficStore
 
 
@@ -124,3 +127,34 @@ def test_referrer_correlates_only_captured_resources(tmp_path):
         if e["relation"] == "referrer_of"
     ]
     assert links == [("home", "about"), ("about", "widget.js")]
+
+
+def test_planner_graph_tool_is_run_bound_and_bounded(tmp_path):
+    from base_harness.traffic.store import TrafficSchemaError, TrafficStore
+
+    archive = RunDB(tmp_path / "current.sqlite3")
+    archive.initialize("current")
+    with TrafficStore(archive.path) as traffic:
+        for number in (1, 3):
+            traffic.append(
+                run_id="current", worker_run_id="worker", source="proxy",
+                record={"transaction_id": f"tx-{number}", "response": {
+                    "status": 200, "headers": [{"name": "Content-Type", "value": "text/html"}],
+                    "body": {"state": "captured", "text": "secret-body"},
+                }},
+            )
+        with pytest.raises(TrafficSchemaError, match="another archive"):
+            traffic.append(run_id="foreign", worker_run_id="worker", source="proxy",
+                           record={"transaction_id": "foreign", "response": {"status": 200}})
+    graph = run_archive_tools(archive.path, "current")[2]
+    first = json.loads(graph.handler({"limit": 1}, None).content)
+    second = json.loads(graph.handler({"after": first["next_after"], "limit": 1}, None).content)
+    assert [edge["provenance"]["transaction_id"] for page in (first, second)
+            for edge in page["edges"] if edge["relation"] == "observed_response"] == [
+                "tx-1", "tx-3"
+            ]
+    assert "secret-body" not in json.dumps((first, second))
+    for arguments in ({"run_id": "foreign"}, {"path": "foreign.sqlite3"},
+                      {"after": -1}, {"after": 2**63}, {"limit": 6},
+                      {"limit": True}):
+        assert graph.handler(arguments, None).is_error
