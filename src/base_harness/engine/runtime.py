@@ -1327,6 +1327,23 @@ def _assess_xss_candidate(
     )
 
 
+def unconfirmed_required_work(spec, artifacts, incomplete_work):
+    """Required work with no independently identifiable clean worker completion."""
+    incomplete_ids = {w.intent_id for w in incomplete_work}
+    completed_ids = {
+        intent_id
+        for intent_id, artifact in artifacts.items()
+        if (s := artifact.summary) is not None
+        and s.intent_id == intent_id == artifact.intent_id
+        and artifact.result.stop_reason is StopReason.COMPLETED
+        and s.stop_reason is StopReason.COMPLETED
+        and not (artifact.result.error or s.error or s.tool_error_count)
+        and intent_id not in incomplete_ids
+        and all(a.status is ToolStatus.OK for a in s.tool_activities)
+    }
+    return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
+
+
 class _RunAccumulator:
     """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
 
@@ -1440,24 +1457,13 @@ class _RunAccumulator:
         """Record unmet obligations at settlement; never schedule work from this review."""
         if not spec.required_work:
             return
-        incomplete_ids = {w.intent_id for w in self.incomplete_work}
-        completed_ids = {
-            intent_id
-            for intent_id, artifact in self.worker_artifacts.items()
-            if (s := artifact.summary) is not None
-            and s.intent_id == intent_id == artifact.intent_id
-            and artifact.result.stop_reason is StopReason.COMPLETED
-            and s.stop_reason is StopReason.COMPLETED
-            and not (artifact.result.error or s.error or s.tool_error_count)
-            and intent_id not in incomplete_ids
-            and all(a.status is ToolStatus.OK for a in s.tool_activities)
-        }
-        for work_id, alternatives in spec.required_work.items():
-            if completed_ids.isdisjoint(alternatives):
-                self.add_incomplete(
-                    work_id, self.round_index, "required_work_unfinished",
-                    "No clean completion recorded for: " + ", ".join(alternatives),
-                )
+        for work_id in unconfirmed_required_work(spec, self.worker_artifacts, self.incomplete_work):
+            self.add_incomplete(
+                work_id,
+                self.round_index,
+                "required_work_unfinished",
+                "No clean completion recorded for: " + ", ".join(spec.required_work[work_id]),
+            )
 
     def record_planner_cost(self, steps: int, tool_calls: int) -> None:
         self.planner_steps_used += steps

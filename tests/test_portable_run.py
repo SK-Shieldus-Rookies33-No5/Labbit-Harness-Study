@@ -196,6 +196,25 @@ def test_portable_standalone_and_live_backup(tmp_path):
         fresh.shutdown()
 
 
+def test_archive_uses_decision_even_when_report_omits_it(tmp_path):
+    _, manager = scripted(tmp_path)
+    try:
+        assert manager.run(spec(), run_id="job").exit_code == 0
+        archive = manager.archive("job")
+        doc = json.loads(archive.report("job", "json"))
+        del doc["settlement"]
+        with closing(sqlite3.connect(archive.path)) as db, db:
+            db.execute("UPDATE public_reports SET json=?", (json.dumps(doc).encode(),))
+        assert archive.result("job").settlement["reason"] == "verified"
+        assert archive.result("job").exit_code == 0
+        with closing(sqlite3.connect(archive.path)) as db, db:
+            db.execute("DELETE FROM decisions")
+        with pytest.raises(ValueError, match="decision"):
+            archive.result("job")
+    finally:
+        manager.shutdown()
+
+
 def test_failed_publication_rolls_back_terminal_group(tmp_path):
     _, manager = scripted(tmp_path)
     publish = manager._on_run_complete

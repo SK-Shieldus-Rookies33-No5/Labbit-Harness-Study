@@ -374,7 +374,7 @@ def test_planner_validator_accepts_more_intents_than_per_round_cap():
 def test_objective_outcome_mapping_and_exit_codes_are_centralised():
     S, R = RunLifecycleStatus, EngineStopReason
     table = [
-        (S.COMPLETED, R.PLANNER_COMPLETED, ObjectiveOutcome.ACHIEVED, 0),
+        (S.COMPLETED, R.PLANNER_COMPLETED, ObjectiveOutcome.INCOMPLETE, 2),
         (S.COMPLETED, R.NO_PROGRESS, ObjectiveOutcome.INCOMPLETE, 2),
         (S.COMPLETED, R.MAX_ROUNDS, ObjectiveOutcome.INCOMPLETE, 2),
         (S.COMPLETED, R.MAX_TOTAL_STEPS, ObjectiveOutcome.INCOMPLETE, 2),
@@ -388,8 +388,7 @@ def test_objective_outcome_mapping_and_exit_codes_are_centralised():
     for status, reason, outcome, code in table:
         assert derive_objective_outcome(status, reason) is outcome
         assert objective_exit_code(outcome) == code
-        if outcome in (ObjectiveOutcome.CANCELLED, ObjectiveOutcome.FAILED):
-            assert derive_objective_outcome(status, reason, ObjectiveOutcome.ACHIEVED) is outcome
+        assert derive_objective_outcome(status, reason, ObjectiveOutcome.ACHIEVED) is outcome
     assert (
         derive_objective_outcome(S.COMPLETED, R.PLANNER_COMPLETED, ObjectiveOutcome.INCOMPLETE)
         is ObjectiveOutcome.INCOMPLETE

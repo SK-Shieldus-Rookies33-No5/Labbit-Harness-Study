@@ -1014,8 +1014,8 @@ class RunLifecycleStatus(StrEnum):
 class ObjectiveOutcome(StrEnum):
     """Whether the objective was met, independent of the lifecycle status.
 
-    achieved: planner declared COMPLETE or terminal assessment established completion from
-    existing results. incomplete: engine settled normally but lacked an achieved assessment.
+    achieved: a settlement confirms completion. Without a settlement a normal stop
+    is incomplete, regardless of a planner or model assessment.
     failed: planner error/abort or worker failure.
     cancelled: cooperative cancellation.
     """
@@ -1050,32 +1050,19 @@ def derive_objective_outcome(
     assessed_outcome: ObjectiveOutcome | None = None,
     incomplete_work: Sequence[IncompleteWork] = (),
 ) -> ObjectiveOutcome | None:
-    """Derive objective outcome from run status, stop reason, and optional assessment.
-
-    A planner COMPLETE with authentication failures requires an explicit final assessment.
-    """
+    """Conservative fallback for an unsettled result; model opinions are not proof."""
     if not status.is_terminal or stop_reason is None:
         return None
     if status is RunLifecycleStatus.CANCELLED or stop_reason is EngineStopReason.CANCELLED:
         return ObjectiveOutcome.CANCELLED
     if status is RunLifecycleStatus.FAILED:
         return ObjectiveOutcome.FAILED
-    if any(w.reason == "required_work_unfinished" for w in incomplete_work):
-        return ObjectiveOutcome.INCOMPLETE
-    if stop_reason is EngineStopReason.PLANNER_COMPLETED:
-        if assessed_outcome is ObjectiveOutcome.INCOMPLETE or (
-            assessed_outcome is None and needs_auth_assessment(incomplete_work)
-        ):
-            return ObjectiveOutcome.INCOMPLETE
-        return ObjectiveOutcome.ACHIEVED
     if stop_reason in {
         EngineStopReason.PLANNER_ABORTED,
         EngineStopReason.PLANNER_ERROR,
         EngineStopReason.WORKER_FAILED,
     }:
         return ObjectiveOutcome.FAILED
-    if assessed_outcome is ObjectiveOutcome.ACHIEVED:
-        return ObjectiveOutcome.ACHIEVED
     return ObjectiveOutcome.INCOMPLETE
 
 

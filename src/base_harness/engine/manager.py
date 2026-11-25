@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +40,11 @@ from base_harness.types import (
     to_jsonable,
 )
 
-from .runtime import CancellationToken, ExplorationEngine
+from .runtime import (
+    CancellationToken,
+    ExplorationEngine,
+    unconfirmed_required_work,
+)
 
 EngineFactory = Callable[[ObjectiveSpec, Path], ExplorationEngine]
 CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]]
@@ -47,6 +52,22 @@ CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+@contextmanager
+def _failure_publication(entry):
+    """If failure reporting itself rolls back, leave a terminal in-memory failure."""
+    with entry.lock:
+        try:
+            with publication(entry.events_path):
+                yield
+        except Exception as exc:
+            entry.status = RunLifecycleStatus.FAILED
+            entry.result = None
+            entry.stop_reason = None
+            entry.active_intent_ids = ()
+            entry.ended_at = _utc_now_iso()
+            entry.error = f"failure publication unavailable: {type(exc).__name__}"
 
 
 _EVENT_ADDED_SNAPSHOTS_CAP = 50
@@ -286,7 +307,8 @@ class RunManager:
         """Start a synchronous run and return its final EngineRunResult."""
         snapshot = self.start_run(spec, run_id=run_id, out_dir=out_dir, background=False)
         result = self.get_result(snapshot.run_id)
-        assert result is not None
+        if result is None:
+            raise EngineError(snapshot.error or "terminal result unavailable")
         return result
 
     def wait(self, run_id: str, *, timeout_s: float | None = None) -> RunSnapshot:
@@ -302,11 +324,9 @@ class RunManager:
         if entry:
             return copy.deepcopy(entry.snapshot())
         archive = self.archive(run_id)
-        decision = archive.outcome(run_id)
         metadata = archive.summary(run_id)
-        if decision is None:
-            raise EngineError("archived run has no terminal decision")
         result = archive.result(run_id)
+        decision = result.settlement
         state = result.state
         return RunSnapshot(
             run_id=run_id,
@@ -798,14 +818,24 @@ class RunManager:
                         ref = event.data.get("settlement") or {}
                         decision = entry.ledger.read(entry.run_id, ref.get("id"))
                         if decision is None:
-                            decision = entry.ledger.settle(
-                                entry.run_id, event.data["status"], event.data["stop_reason"]
-                            )
-                        event = replace(event, data=redact_event_data({
-                            **event.data, "settlement": decision,
-                            "objective_outcome": decision["objective_outcome"],
-                            "status": decision["status"], "stop_reason": decision["stop_reason"],
-                        }))
+                            if ref or entry.finished_event:
+                                raise EngineError("published settlement is missing")
+                            # Wait for the returned result: a finish event alone
+                            # cannot establish which required work is unfinished.
+                            deferred_finish = event
+                            return
+                        event = replace(
+                            event,
+                            data=redact_event_data(
+                                {
+                                    **event.data,
+                                    "settlement": decision,
+                                    "objective_outcome": decision["objective_outcome"],
+                                    "status": decision["status"],
+                                    "stop_reason": decision["stop_reason"],
+                                }
+                            ),
+                        )
                     entry.record_events(event)
 
             def on_state(
@@ -845,20 +875,39 @@ class RunManager:
                 on_state=on_state,
             )
             # A custom engine can return a legacy result without emitting the terminal event.
-            if not published:
+            if not published or deferred_finish is not None:
                 with publication(entry.events_path):
-                    decision = entry.ledger.read(entry.run_id) or entry.ledger.settle(
-                        entry.run_id, result.status.value, result.stop_reason.value,
-                        unfinished=[w.intent_id for w in result.incomplete_work
-                                    if w.reason == "required_work_unfinished"],
-                    )
+                    decision = entry.ledger.read(entry.run_id)
+                    if decision is None:
+                        if published or result.settlement is not None:
+                            raise EngineError("published settlement is missing")
+                        unfinished = {
+                            w.intent_id for w in result.incomplete_work
+                            if w.reason == "required_work_unfinished"
+                        }
+                        unfinished.update(unconfirmed_required_work(
+                            entry.objective, result.worker_artifacts, result.incomplete_work
+                        ))
+                        decision = entry.ledger.settle(
+                            entry.run_id, result.status.value, result.stop_reason.value,
+                            unfinished=sorted(unfinished),
+                        )
                     result = replace(result, settlement=decision)
-                    publish_result(result)
-                    on_event(deferred_finish or EngineEvent(
-                        run_id=entry.run_id,seq=entry.last_seq + 1,
-                        ts=_utc_now_iso(),event=EngineEventType.ENGINE_RUN_FINISHED.value,
-                        data={"status":result.status.value,"stop_reason":result.stop_reason.value},
-                    ))
+                    if not published:
+                        publish_result(result)
+                    on_event(
+                        deferred_finish
+                        or EngineEvent(
+                            run_id=entry.run_id,
+                            seq=entry.last_seq + 1,
+                            ts=_utc_now_iso(),
+                            event=EngineEventType.ENGINE_RUN_FINISHED.value,
+                            data={
+                                "status": result.status.value,
+                                "stop_reason": result.stop_reason.value,
+                            },
+                        )
+                    )
 
             final_result = replace(
                 result,
@@ -884,7 +933,7 @@ class RunManager:
                 if isinstance(exc, PlanningError)
                 else EngineStopReason.PLANNER_ABORTED
             )
-            with entry.lock, publication(entry.events_path):
+            with _failure_publication(entry):
                 conn = active_connection(entry.events_path)
                 entry.last_seq, entry.finished_event = conn.execute(
                     "SELECT coalesce(max(seq),0),coalesce(max(event='engine_run_finished'),0) "
@@ -892,6 +941,8 @@ class RunManager:
                 ).fetchone()
                 decision = entry.ledger.read(entry.run_id)
                 if decision is None:
+                    if entry.finished_event or RunDB(entry.events_path).history(entry.run_id):
+                        raise EngineError("published settlement is missing") from exc
                     decision = entry.ledger.settle(entry.run_id, "failed", stop_reason.value)
                 status = RunLifecycleStatus(decision["status"])
                 stop_reason = EngineStopReason(decision["stop_reason"])
