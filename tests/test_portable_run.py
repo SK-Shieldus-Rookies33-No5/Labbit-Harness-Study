@@ -74,9 +74,10 @@ def test_actual_worker_production(tmp_path, required, output, reason):
 
 def test_portable_standalone_and_live_backup(tmp_path):
     root = tmp_path / "author"
+    run_id = "job"
     _, manager = scripted(root)
     try:
-        result = manager.run(spec(), run_id="job")
+        result = manager.run(spec(), run_id=run_id)
         archive = manager.archive("job")
         original = archive.report("job", "json", 0)
         (archive.path.parent / "run-report.json").write_text("DO-NOT-IMPORT")
@@ -149,6 +150,11 @@ def test_portable_standalone_and_live_backup(tmp_path):
     for (number, fmt), expected in before.items():
         assert restarted_report(copied, fmt, number) == expected
     db = RunDB(copied)
+    finished = [e for e in db.events(run_id) if e["event"] == "engine_run_finished"]
+    assert len(finished) == 1
+    assert finished[0]["run_id"] == run_id
+    assert finished[0]["data"]["objective_outcome"] == "achieved"
+    assert finished[0]["data"]["stop_reason"] == "planner_completed"
     assert RunDB(after_close).report("job", "json") == db.report("job", "json") == before[2, "json"]
     assert (
         next(s for s in db.result("job").evidence_snapshots if s.snapshot_id == sid).quote
@@ -165,11 +171,19 @@ def test_portable_standalone_and_live_backup(tmp_path):
         handler.server = SimpleNamespace(
             manager=fresh, config=SimpleNamespace(max_export_bytes=2 << 20)
         )
-        responses = []
-        handler._send_json = lambda status, data: responses.append(data)
-        handler._handle_get_result("job", {})
-        handler._handle_get_snapshot("job", {})
-        assert all(r["objective_outcome"] == "achieved" for r in responses)
+
+        def assert_restored_response(get):
+            responses = []
+            handler._send_json = lambda status, data: responses.append((status, data))
+            get(run_id, {})
+            assert len(responses) == 1
+            status, payload = responses[0]
+            assert status == 200
+            assert payload["run_id"] == run_id
+            assert payload["objective_outcome"] == "achieved"
+
+        assert_restored_response(handler._handle_get_result)
+        assert_restored_response(handler._handle_get_snapshot)
         assert fresh.read_report_revision("job", 2)["revision"] == 2
         assert len(fresh.get_report_history("job").revisions) == 3
         assert fresh.search_traffic("job", transaction_id="receipt")[0].worker_run_id == "writer"
