@@ -16,6 +16,7 @@ from base_harness.tools.builtin.xss.canary_transfer import (
     _validate,
     canary_transfer_script,
 )
+from base_harness.tools.builtin.xss.payload_portfolio import candidate_templates
 from base_harness.tools.builtin.xss.verdict import XssObservationStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -267,6 +268,27 @@ def test_contradictory_browser_result_cannot_claim_observed_transfer() -> None:
             "dom_fragment",
             f"<svg onload=window.{PROBE_ID}=1>",
         ),
+        (
+            "script_type_v1",
+            "reflected",
+            "query",
+            "html_text",
+            f'<script type="text/javascript">window.{PROBE_ID}=1</script>',
+        ),
+        (
+            "audio_data_onerror_v1",
+            "reflected",
+            "query",
+            "quoted_attr",
+            f'\"><audio src="data:audio/wav;base64,AA" onerror="window.{PROBE_ID}=1"></audio>',
+        ),
+        (
+            "img_single_quote_v1",
+            "dom",
+            "fragment_query",
+            "dom_fragment",
+            f"<img src='data:image/png;base64,AA' onerror='window.{PROBE_ID}=1'>",
+        ),
     ],
 )
 def test_canary_wrapper_reuses_confirmed_context_family(
@@ -308,6 +330,14 @@ def test_canary_wrapper_reuses_confirmed_context_family(
             else parse_qs(outer.query)["q"][0]
         )
         assert canary_transfer_script() in value
+        if template_id in {"script_type_v1", "audio_data_onerror_v1", "img_single_quote_v1"}:
+            template = next(
+                item for item in candidate_templates(kind) if item.template_id == template_id
+            )
+            prefix = ('\">' if kind == "quoted_attr" else "") + template.markup.split(
+                "__HARNESS_SIGNAL__"
+            )[0]
+            assert value.startswith(prefix)
         return CanaryTransferResult(
             status="NOT_OBSERVED",
             observation_complete=True,

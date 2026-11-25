@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 
 from base_harness.tools.builtin.xss.capability import xss_capability_tools
+from base_harness.tools.builtin.xss.payload_portfolio import candidate_templates
 from base_harness.tools.builtin.xss.reflected_dom import (
     xss_verify_dom_tool,
     xss_verify_reflected_tool,
@@ -474,6 +475,10 @@ def _portfolio_case(
             f"<html><p>baseline</p><input value={quote_char}baseline{quote_char}></html>"
         )
         probe_html = f"<html><p>{payload}</p><input value={quote_char}{payload}{quote_char}></html>"
+    elif payload.startswith(("'>", '\">')):
+        quote_char = payload[0]
+        baseline_html = f"<html><input value={quote_char}baseline{quote_char}></html>"
+        probe_html = f"<html><input value={quote_char}{payload}{quote_char}></html>"
     elif template_id.startswith("input_value_") or template_id.startswith("data_attr_"):
         quote_char = "'" if "_single_" in template_id else '"'
         tag = "input value" if template_id.startswith("input_value_") else "div data-q"
@@ -618,5 +623,42 @@ def test_portfolio_capability_rejects_template_mismatch() -> None:
 def test_portfolio_capability_rejects_wrong_mode() -> None:
     payload = f"<svg onload=window.{ORIGINAL_ID}=1>"
     plan, _ = _portfolio_case("query_svg_onload_variable_v1", payload, mode="reflected")
+    assert plan["plan_status"] == "REVIEW"
+    assert plan["cases"] == []
+
+
+@pytest.mark.parametrize(
+    ("template_id", "context_kind", "mode", "location", "quote_char"),
+    [
+        ("script_type_v1", "html_text", "reflected", "query", ""),
+        ("audio_data_onerror_v1", "quoted_attr", "reflected", "query", '"'),
+        ("img_single_quote_v1", "dom_fragment", "dom", "fragment_query", ""),
+    ],
+)
+def test_expanded_probe_starts_impact_check_with_exact_confirmed_spelling(
+    template_id: str, context_kind: str, mode: str, location: str, quote_char: str
+) -> None:
+    template = next(
+        item for item in candidate_templates(context_kind) if item.template_id == template_id
+    )
+    payload = template.render(ORIGINAL_ID, quote=quote_char)
+    plan, _ = _portfolio_case(
+        template_id, payload, mode=mode, input_location=location
+    )
+    assert plan["plan_status"] == "ready"
+    assert len(plan["cases"]) == 3
+    same_family = next(case for case in plan["cases"] if case["case_id"] == "dom_read")
+    url_parts = urlsplit(same_family["http_request"]["url"])
+    query = url_parts.query if location == "query" else url_parts.fragment.partition("?")[2]
+    value = parse_qs(query)["q"][0]
+    expected_prefix = (quote_char + ">" if quote_char else "") + template.markup.split(
+        "__HARNESS_SIGNAL__"
+    )[0]
+    assert value.startswith(expected_prefix)
+
+
+def test_expanded_probe_rejects_mismatched_original_markup() -> None:
+    payload = f"<script>window.{ORIGINAL_ID}=1</script>"
+    plan, _ = _portfolio_case("script_type_v1", payload)
     assert plan["plan_status"] == "REVIEW"
     assert plan["cases"] == []

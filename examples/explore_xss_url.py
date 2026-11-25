@@ -29,6 +29,7 @@ from base_harness.redaction import is_sensitive_name, mask_text
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
+from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse
 
@@ -296,6 +297,7 @@ def _check_candidate(
             input_location="query",
             browser_asset_paths=assets,
             browser_read_paths=read_paths,
+            browser_query_paths=(),
             versioned_font_paths=versioned_fonts,
             external_static_origins=external_origins,
             marker_prefix=prefix,
@@ -394,8 +396,12 @@ def main(
     parser.add_argument("--browser-external-static-origin", action="append", default=[])
     parser.add_argument("--auto-static-recovery", action="store_true")
     parser.add_argument(
-        "--max-probes", type=int, choices=range(1, 4), default=1,
-        help="Maximum vetted execution payloads per candidate (default: 1)",
+        "--max-probes", type=int, choices=range(1, MAX_EXPANDED_PROBES + 1), default=1,
+        help="Maximum vetted execution payloads per candidate (default: 1; core max: 3)",
+    )
+    parser.add_argument(
+        "--payload-portfolio", choices=("core", "expanded"), default="core",
+        help="Core templates or bounded expanded automatic execution templates",
     )
     parser.add_argument(
         "--canary-cookie-transfer", action="store_true",
@@ -411,6 +417,10 @@ def main(
     )
     parser.add_argument("--out-dir", type=Path, default=Path("work/xss-explorations"))
     args = parser.parse_args(argv)
+    if args.payload_portfolio == "core" and args.max_probes > 3:
+        parser.error("--max-probes above 3 requires --payload-portfolio expanded")
+    if args.payload_portfolio == "expanded" and args.max_candidates * args.max_probes > 64:
+        parser.error("expanded portfolio allows at most 64 candidate-probe attempts per run")
     if preloaded_auth_store is not None:
         if args.auth_cookie_prompt or args.capture_phpsessid_proxy:
             parser.error("preloaded authentication cannot be combined with CLI cookie capture")

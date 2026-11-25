@@ -70,6 +70,22 @@ def test_url_only_cli_rejects_invalid_query_before_browser(
     assert error.value.code == 2
 
 
+def test_expanded_portfolio_budget_is_checked_before_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        auto, "capture_phpsessid_with_browser",
+        lambda *_args: pytest.fail("oversized portfolio must not launch browser"),
+    )
+    with pytest.raises(SystemExit) as error:
+        auto.main([
+            "https://site.test/search?keyword=test",
+            "--payload-portfolio", "expanded",
+            "--max-probes", "16",
+        ])
+    assert error.value.code == 2
+
+
 def test_url_only_cli_forwards_reviewed_browser_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -96,7 +112,9 @@ def test_url_only_cli_forwards_reviewed_browser_scope(
         assert argv[argv.index("--browser-external-static-origin") + 1] == "https://fonts.test"
         assert argv[argv.index("--impact-max-cases") + 1] == "5"
         assert "--characterize-impact" in argv
-        assert argv[argv.index("--max-probes") + 1] == "3"
+        assert argv[argv.index("--max-candidates") + 1] == "4"
+        assert argv[argv.index("--max-probes") + 1] == "16"
+        assert argv[argv.index("--payload-portfolio") + 1] == "expanded"
         assert "--canary-cookie-transfer" in argv
         return 0
 
@@ -104,6 +122,7 @@ def test_url_only_cli_forwards_reviewed_browser_scope(
     monkeypatch.setattr(auto, "explore_main", explore)
     assert auto.main([
         target,
+        "--max-candidates", "4",
         "--allow-linked-path", "/details",
         "--browser-asset-paths-file", manifest,
         "--browser-asset-path", "/static/font.woff2",
@@ -111,7 +130,7 @@ def test_url_only_cli_forwards_reviewed_browser_scope(
         "--browser-versioned-font-path", "/static/font.woff2?v=4.7.0",
         "--browser-external-static-origin", "https://fonts.test",
         "--characterize-impact", "--impact-max-cases", "5",
-        "--max-probes", "3",
+        "--max-probes", "16", "--payload-portfolio", "expanded",
         "--canary-cookie-transfer",
     ]) == 0
 
