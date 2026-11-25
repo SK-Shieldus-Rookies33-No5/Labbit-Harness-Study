@@ -6,6 +6,7 @@ import pytest
 
 from base_harness.tools.builtin.xss.evidence_criteria import (
     classify_browser_proof,
+    is_verified_script_numeric_probe,
     is_verified_script_string_probe,
 )
 from base_harness.types import Verdict
@@ -126,6 +127,61 @@ def test_domless_script_execution_requires_verified_source_and_baseline() -> Non
     assert (decision.verdict, decision.reason_code) == (Verdict.FAIL, "XSS_BROWSER_EXECUTION")
 
 
+def test_domless_numeric_script_execution_requires_verified_source_and_baseline() -> None:
+    observation = _script_observation()
+    assert classify_browser_proof(observation, baseline_required=True).verdict is Verdict.REVIEW
+    assert (
+        classify_browser_proof(observation, verified_script_numeric_probe=True).verdict
+        is Verdict.REVIEW
+    )
+    decision = classify_browser_proof(
+        observation, baseline_required=True, verified_script_numeric_probe=True
+    )
+    assert (decision.verdict, decision.reason_code) == (Verdict.FAIL, "XSS_BROWSER_EXECUTION")
+
+
+@pytest.mark.parametrize(
+    ("template_id", "expression"),
+    [
+        ("script_numeric_function_breakout_variable_v1", "window.{id}=1"),
+        ("script_numeric_function_breakout_bracket_v1", "window['{id}']=1"),
+        ("script_numeric_function_breakout_global_v1", "globalThis['{id}']=1"),
+        ("script_numeric_function_breakout_self_v1", "self['{id}']=1"),
+        ("script_numeric_function_breakout_this_v1", 'this["{id}"]=1'),
+    ],
+)
+def test_numeric_script_source_gate_accepts_only_exact_function_breakout(
+    template_id: str, expression: str
+) -> None:
+    probe_id = "__xss_probe_abcdef012345"
+    value = "21;}" + expression.format(id=probe_id) + ";{"
+    baseline = (
+        "<script>function fnEdit(_board_id){"
+        "document.location.href='noticeedit.php?board_id='+21;}"
+        "function fnDelete(){if (true) {return 1;}}</script>"
+    )
+    probe = baseline.replace("+21;}", "+" + value + ";}")
+    args = dict(
+        original_value="21",
+        probe_value=value,
+        probe_id=probe_id,
+        baseline_html=baseline,
+        probe_html=probe,
+        template_id=template_id,
+    )
+    assert is_verified_script_numeric_probe(**args)
+    assert not is_verified_script_numeric_probe(
+        **{**args, "template_id": "script_numeric_function_breakout_unknown_v1"}
+    )
+    assert not is_verified_script_numeric_probe(**{**args, "probe_html": probe + probe})
+    assert not is_verified_script_numeric_probe(
+        **{**args, "probe_html": probe.replace(value, value.replace("=1", "=2"))}
+    )
+    assert not is_verified_script_numeric_probe(
+        **{**args, "baseline_html": baseline.replace("+21;", "+'21';")}
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -178,6 +234,8 @@ def test_script_probe_requires_exact_payload_and_inline_script_context() -> None
         ("script_single_quote_function_breakout_variable_v1", "window.{id}=1"),
         ("script_single_quote_function_breakout_bracket_v1", "window['{id}']=1"),
         ("script_single_quote_function_breakout_global_v1", "globalThis['{id}']=1"),
+        ("script_single_quote_function_breakout_self_v1", "self['{id}']=1"),
+        ("script_single_quote_function_breakout_this_v1", 'this["{id}"]=1'),
     ],
 )
 def test_script_probe_accepts_only_the_selected_vetted_variant(

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from threading import Lock, Thread, current_thread
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
@@ -50,6 +50,10 @@ _INTERNAL_CORRELATION_HEADERS = frozenset(
     }
 )
 _INTERNAL_HEADER_PREFIX = "x-base-harness-"
+
+
+class _NetworkRequestBudget(Protocol):
+    def reserve(self, source: str) -> bool: ...
 _HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -395,6 +399,7 @@ class _ProxyState:
         default_intent_id: str,
         default_worker_run_id: str,
         cookie_handoff: CookieHandoff | None,
+        network_budget: _NetworkRequestBudget | None,
     ) -> None:
         self.tls = ProxyTLS()
         self.store = store
@@ -403,6 +408,7 @@ class _ProxyState:
         self.has_host_allowlist = has_host_allowlist
         self.guard = guard
         self.cookie_handoff = cookie_handoff
+        self.network_budget = network_budget
         self._lock = Lock()
         self._pinned_run_id = pinned_run_id
         self._default_intent_id = default_intent_id
@@ -468,6 +474,10 @@ class _ProxyState:
         with self._lock:
             limit = self.config.max_total_requests
             if limit is not None and self._total_requests >= limit:
+                return False
+            if self.network_budget is not None and not self.network_budget.reserve(
+                "browser_proxy"
+            ):
                 return False
             self._total_requests += 1
             return True
@@ -1114,6 +1124,7 @@ class HttpForwardProxy:
         worker_run_id: str = "",
         config: ProxyConfig | None = None,
         cookie_handoff: CookieHandoff | None = None,
+        network_budget: _NetworkRequestBudget | None = None,
     ) -> None:
         if not isinstance(store, TrafficStore):
             raise TypeError("store must be a TrafficStore")
@@ -1150,6 +1161,7 @@ class HttpForwardProxy:
             default_intent_id=intent_id,
             default_worker_run_id=worker_run_id,
             cookie_handoff=cookie_handoff,
+            network_budget=network_budget,
         )
         self._lifecycle_lock = Lock()
         self._server: _ProxyHTTPServer | None = None

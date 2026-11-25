@@ -24,7 +24,11 @@ from base_harness.redaction import mask_url
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec, Verdict
 
-from .evidence_criteria import classify_browser_proof, is_verified_script_string_probe
+from .evidence_criteria import (
+    classify_browser_proof,
+    is_verified_script_numeric_probe,
+    is_verified_script_string_probe,
+)
 from .http_chain import _sent_at
 from .payload_portfolio import _SIGNAL, VettedTemplate, candidate_templates
 from .probe_plan import _replace_fragment_marker, _replace_marker, _target
@@ -40,7 +44,15 @@ _SCRIPT_TEMPLATES = frozenset(
         "script_single_quote_function_breakout_global_v1",
     }
 )
+_NUMERIC_SCRIPT_TEMPLATES = frozenset(
+    {
+        "script_numeric_function_breakout_variable_v1",
+        "script_numeric_function_breakout_bracket_v1",
+        "script_numeric_function_breakout_global_v1",
+    }
+)
 _SCRIPT_PREFIX = re.compile(r"[A-Za-z0-9_-]{0,32}\Z")
+_NUMERIC_PREFIX = re.compile(r"(?:0|[1-9][0-9]{0,11})\Z")
 _HTML_TEXT_TEMPLATES = {
     "html_text_script_variable_v1": "script",
     "html_text_img_onerror_variable_v1": "img",
@@ -124,9 +136,7 @@ _CATALOG = (
     _CaseDefinition(
         "syntax_img_onerror", "syntax", frozenset({"html_text", "dom_fragment"}), "img"
     ),
-    _CaseDefinition(
-        "syntax_script_string", "syntax", frozenset({"script_text"}), "same"
-    ),
+    _CaseDefinition("syntax_script_string", "syntax", frozenset({"script_text"}), "same"),
     _CaseDefinition(
         "dom_read",
         "capability",
@@ -169,18 +179,18 @@ def _context(
             return "html_text", _HTML_TEXT_TEMPLATES[template_id], ""
         if template_id in _SCRIPT_TEMPLATES:
             return "script_text", "script_string", ""
+        if template_id in _NUMERIC_SCRIPT_TEMPLATES:
+            return "script_numeric", "script_numeric", ""
         if match := _ATTRIBUTE_TEMPLATE.fullmatch(template_id):
             return (
                 "quoted_attr",
-                {"img_onerror": "img", "svg_onload": "svg", "script": "script"}[
-                    match["delivery"]
-                ],
+                {"img_onerror": "img", "svg_onload": "svg", "script": "script"}[match["delivery"]],
                 "'" if match["quote"] == "single" else '"',
             )
         # Expanded IDs are shared between HTML text and quoted attributes.
         # The exact sent value supplies the quote; never guess a breakout.
         if isinstance(observed_value, str):
-            if observed_value.startswith(("'>", '\">')):
+            if observed_value.startswith(("'>", '">')):
                 if template := _portfolio_template(template_id, "quoted_attr"):
                     return "quoted_attr", template.tag, observed_value[0]
             elif template := _portfolio_template(template_id, "html_text"):
@@ -213,9 +223,7 @@ def _wrap(delivery: str, quote: str, script: str) -> str:
     raise ValueError("unsupported delivery")
 
 
-def _wrap_portfolio(
-    template_id: str, context_kind: str, quote: str, script: str
-) -> str:
+def _wrap_portfolio(template_id: str, context_kind: str, quote: str, script: str) -> str:
     """Reuse the exact confirmed markup spelling for a follow-up case."""
     template = _portfolio_template(template_id, context_kind)
     if template is None:
@@ -227,9 +235,7 @@ def _wrap_portfolio(
     return (quote + ">" if quote else "") + template.markup.replace(_SIGNAL, script)
 
 
-def _script_string_value(
-    prefix: str, probe_id: str, script: str, template_id: str
-) -> str:
+def _script_string_value(prefix: str, probe_id: str, script: str, template_id: str) -> str:
     """Resume the validated top-level function without adding a script tag."""
     property_name = {
         "script_single_quote_function_breakout_variable_v1": f"window.{probe_id}",
@@ -239,10 +245,7 @@ def _script_string_value(
     if property_name is None or f"window.{probe_id}" not in script:
         raise ValueError("unsupported script-string capability template")
     script = script.replace(f"window.{probe_id}", property_name)
-    return (
-        prefix + "';}" + script + ";function __harness_resume_"
-        + probe_id + "(){var _='"
-    )
+    return prefix + "';}" + script + ";function __harness_resume_" + probe_id + "(){var _='"
 
 
 def _script(case_id: str, probe_id: str) -> str:
@@ -251,8 +254,7 @@ def _script(case_id: str, probe_id: str) -> str:
         return variable + "=1"
     if case_id == "dom_read":
         return (
-            variable
-            + "=!!document.documentElement&&"
+            variable + "=!!document.documentElement&&"
             "typeof document.documentElement.textContent==='string'"
         )
     if case_id == "script_visible_cookie_present":
@@ -285,6 +287,13 @@ def _original_value(
         return template.render(probe_id, quote=quote)
     if template_id in _SCRIPT_TEMPLATES:
         return _script_string_value(prefix, probe_id, f"window.{probe_id}=1", template_id)
+    if template_id in _NUMERIC_SCRIPT_TEMPLATES:
+        expression = {
+            "script_numeric_function_breakout_variable_v1": f"window.{probe_id}=1",
+            "script_numeric_function_breakout_bracket_v1": f"window['{probe_id}']=1",
+            "script_numeric_function_breakout_global_v1": f"globalThis['{probe_id}']=1",
+        }[template_id]
+        return prefix + ";}" + expression + ";{"
     # The original planner uses an unquoted SVG handler in these three
     # contexts. Keep that exact form when checking the verified HTTP record.
     if template_id in _UNQUOTED_SVG_TEMPLATES:
@@ -373,17 +382,21 @@ def _validated_original(
         raise ValueError("linked XSS HTTP evidence is required") from exc
     context_kind, _, _ = _context(template_id, mode, location, value)
     prefix = ""
-    if template_id in _SCRIPT_TEMPLATES and isinstance(value, str):
+    if template_id in _SCRIPT_TEMPLATES | _NUMERIC_SCRIPT_TEMPLATES and isinstance(value, str):
         suffix = _original_value(template_id, probe_id, mode, location)
         if value.endswith(suffix):
             prefix = value[: -len(suffix)]
-        if _SCRIPT_PREFIX.fullmatch(prefix) is None:
+        valid_prefix = (
+            _SCRIPT_PREFIX.fullmatch(prefix)
+            if template_id in _SCRIPT_TEMPLATES
+            else _NUMERIC_PREFIX.fullmatch(prefix)
+        )
+        if valid_prefix is None:
             raise ValueError("vetted script prefix does not match HTTP evidence")
-    if missing or value != _original_value(
-        template_id, probe_id, mode, location, prefix, value
-    ):
+    if missing or value != _original_value(template_id, probe_id, mode, location, prefix, value):
         raise ValueError("vetted original probe does not match HTTP evidence")
     script_string_probe = False
+    script_numeric_probe = False
     if template_id in _SCRIPT_TEMPLATES:
         baseline_html = baseline.get("response", {}).get("body", {}).get("text")
         probe_html = probe.get("response", {}).get("body", {}).get("text")
@@ -397,6 +410,19 @@ def _validated_original(
         )
         if not script_string_probe:
             raise ValueError("vetted script-text reflection is required")
+    if template_id in _NUMERIC_SCRIPT_TEMPLATES:
+        baseline_html = baseline.get("response", {}).get("body", {}).get("text")
+        probe_html = probe.get("response", {}).get("body", {}).get("text")
+        script_numeric_probe = is_verified_script_numeric_probe(
+            original_value=prefix,
+            probe_value=value,
+            probe_id=probe_id,
+            baseline_html=baseline_html,
+            probe_html=probe_html,
+            template_id=template_id,
+        )
+        if not script_numeric_probe:
+            raise ValueError("vetted numeric script reflection is required")
     if (
         observation.get("source_kind") != "browser_runtime"
         or observation.get("observation_kind") != mode
@@ -412,7 +438,9 @@ def _validated_original(
             observation,
             baseline_required=True,
             verified_script_string_probe=script_string_probe,
-        ).verdict is not Verdict.FAIL
+            verified_script_numeric_probe=script_numeric_probe,
+        ).verdict
+        is not Verdict.FAIL
     ):
         raise ValueError("verified browser XSS execution is required")
     assert value is not None
