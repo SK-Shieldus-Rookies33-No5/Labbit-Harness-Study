@@ -259,6 +259,7 @@ _BUDGET_RANGES: dict[str, tuple[int, int]] = {
     "max_no_progress_rounds": (1, 100),
     "max_planner_steps_per_round": (1, 100),
     "max_planner_tool_calls_per_round": (0, 100),
+    "max_permission_revisions": (0, 1),
 }
 _TIME_FIELDS: dict[str, str] = {  # timeouts JSON 키 -> RunConstraints 필드 (모두 초)
     "run_s": "max_run_seconds",
@@ -301,8 +302,15 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         "$",
         required=("schema_version", "name", "objective", "target"),
         optional=(
-            "budgets", "loop", "timeouts", "provider_file", "output",
-            "file_download", "required_work", "criteria", "private_tools",
+            "budgets",
+            "loop",
+            "timeouts",
+            "provider_file",
+            "output",
+            "file_download",
+            "required_work",
+            "criteria",
+            "private_tools",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -551,25 +559,59 @@ def effective_config(
 
 
 # --------------------------------------------------------------------------- 러너
-def _review_permissions(requests: tuple[Approval, ...]) -> bool:
+def _review_permissions(
+    requests: tuple[Approval, ...],
+    review_details: Mapping[str, Any] | None = None,
+) -> bool | str:
     """Require an explicit terminal confirmation for each planner proposal batch."""
     if not sys.stdin.isatty():
         print("권한 승인에는 대화형 터미널이 필요합니다.", file=sys.stderr)
         return False
-    for request in requests:
-        print(json.dumps(dataclasses.asdict(request), ensure_ascii=True, indent=2), file=sys.stderr)
-    print("위 권한 요청을 승인합니까? [y/N] ", end="", file=sys.stderr, flush=True)
+    if review_details is not None:
+        print(json.dumps(review_details, ensure_ascii=True, indent=2), file=sys.stderr)
+        for request in requests:
+            print(
+                json.dumps(
+                    {
+                        "tool": request.tool,
+                        "method": request.method,
+                        "url": request.url,
+                        "max_calls": request.max_calls,
+                    },
+                    ensure_ascii=True,
+                ),
+                file=sys.stderr,
+            )
+    else:
+        for request in requests:
+            print(
+                json.dumps(dataclasses.asdict(request), ensure_ascii=True, indent=2),
+                file=sys.stderr,
+            )
+    print(
+        "위 권한 요청을 승인합니까? [y/N] "
+        if review_details is not None
+        else "위 권한 요청을 승인합니까? (수정 신청: r) [y/r/N] ",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
-        return sys.stdin.readline().strip().lower() == "y"
+        answer = sys.stdin.readline().strip().lower()
+        return "request_revision" if answer == "r" and review_details is None else answer == "y"
     except KeyboardInterrupt:
         return False
 
 
 def _run_lifecycle(
-    manager: RunManager, spec: ObjectiveSpec, run_id: str, wait_timeout_s: float
+    manager: RunManager, spec: ObjectiveSpec, run_id: str, wait_timeout_s: float,
+    documents: Mapping[str, bytes] | None = None,
 ) -> RunSnapshot:
     """Start the run and select the latest snapshot after a bounded cancellation wait."""
-    manager.start_run(spec, run_id=run_id, background=True)
+    manager.start_run(
+        spec, run_id=run_id, background=True,
+        **({"documents": documents} if documents is not None else {}),
+    )
     try:
         return manager.wait(run_id, timeout_s=wait_timeout_s)
     except (TimeoutError, KeyboardInterrupt) as exc:
@@ -589,6 +631,7 @@ def run_experiment(
     provider_file: str | Path | None = None,
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     auto_approve_in_scope: bool = False,
+    documents: Mapping[str, bytes] | None = None,
 ) -> ExperimentResult:
     """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
 
@@ -660,9 +703,13 @@ def run_experiment(
         criteria=cfg.criteria,
     )
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
-    manager = harness.create_manager(out_dir=base_dir, permission_reviewer=reviewer)
+    manager = harness.create_manager(
+        out_dir=base_dir,
+        permission_reviewer=reviewer,
+        permission_approval_mode="auto_in_scope" if auto_approve_in_scope else "interactive",
+    )
     try:
-        snapshot = _run_lifecycle(manager, spec, run_id, cfg.wait_timeout_s)
+        snapshot = _run_lifecycle(manager, spec, run_id, cfg.wait_timeout_s, documents)
         result = manager.get_result(run_id)
         outcome = result.objective_outcome if result is not None else None
         artifacts = manager.get_artifacts(run_id)
@@ -701,6 +748,10 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
         if name == "run":
             p.add_argument(
+                "--document", action="append", default=[], metavar="ID=PATH",
+                help="pin UTF-8 input for document intents (max 20, 1 MiB each)",
+            )
+            p.add_argument(
                 "--auto-approve-in-scope",
                 action="store_true",
                 help="allowed_hosts 안의 유효한 HTTP 권한 요청을 자동 승인",
@@ -718,9 +769,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             decision = archive.outcome(archive.run_id())
             if decision is None:
                 raise ValueError("no published decision")
+            code = objective_exit_code(ObjectiveOutcome(decision["objective_outcome"]))
             print(json.dumps(decision, ensure_ascii=True))
-            return objective_exit_code(ObjectiveOutcome(decision["objective_outcome"]))
-        except (sqlite3.Error, ValueError) as exc:
+            return code
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return CONFIG_ERROR_EXIT
     try:
@@ -734,12 +786,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
+        documents: dict[str, bytes] = {}
+        for entry in args.document:
+            identifier, separator, raw_path = entry.partition("=")
+            if (not separator or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", identifier)
+                    or not raw_path or identifier in documents or len(documents) >= 20):
+                raise ConfigError("--document must use unique ID=PATH (max 20)")
+            try:
+                path = Path(raw_path).expanduser()
+                if path.stat().st_size > 1 << 20:
+                    raise ConfigError("--document exceeds 1 MiB")
+                data = path.read_bytes()
+                data.decode("utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ConfigError(f"invalid --document {identifier}: {exc}") from exc
+            if len(data) > 1 << 20:
+                raise ConfigError("--document exceeds 1 MiB")
+            documents[identifier] = data
         result = run_experiment(
             cfg,
             out_dir=args.out_dir,
             provider_file=args.provider_file,
             permission_reviewer=_review_permissions,
             auto_approve_in_scope=args.auto_approve_in_scope,
+            documents=documents or None,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -7,11 +7,12 @@ import하지 않는다(README "의존 규칙").
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import sqlite3
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -27,9 +28,11 @@ from uuid import uuid4
 from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
+from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.errors import (
     ModelError,
+    PermissionRequestDenied,
     ToolRegistrationError,
     TrafficReadWait,
     TrafficStoreBusy,
@@ -129,6 +132,8 @@ from base_harness.types import (
     ScopeSpec,
     StopReason,
     ToolActivitySummary,
+    ToolCall,
+    ToolContext,
     ToolResult,
     ToolSpec,
     ToolStatus,
@@ -193,10 +198,12 @@ class _ReviewGuard:
     def check(self, operation):
         with self.store.lock:
             grant = self.store.grants.get(self.key)
-            if (grant is None or grant.invocation is not self.invocation
-                    or self.store.clock() >= grant.expires
-                    or (operation is not None and operation not in
-                        grant.binding.selection.operations)):
+            if (
+                grant is None
+                or grant.invocation is not self.invocation
+                or self.store.clock() >= grant.expires
+                or (operation is not None and operation not in grant.binding.selection.operations)
+            ):
                 raise ReviewFailure("denied")
             return grant
 
@@ -248,10 +255,12 @@ class ReviewEventSink:
         self._entries = deque(maxlen=128)
 
     def record(self, operation, outcome):
-        self._entries.append((
-            operation if operation in REVIEW_OPERATIONS else "unknown",
-            outcome if outcome in _REVIEW_STATUS else "unavailable",
-        ))
+        self._entries.append(
+            (
+                operation if operation in REVIEW_OPERATIONS else "unknown",
+                outcome if outcome in _REVIEW_STATUS else "unavailable",
+            )
+        )
 
     @property
     def entries(self):
@@ -299,9 +308,11 @@ class ReviewExecutor:
             content = reader.read(operation, deadline=deadline, cap=self._cap, **args)
             status = "missing" if content == review_error("missing") else "ok"
         except ReviewFailure as error:
-            status = error.status if (
-                type(error.status) is str and error.status in _REVIEW_STATUS
-            ) else "unavailable"
+            status = (
+                error.status
+                if (type(error.status) is str and error.status in _REVIEW_STATUS)
+                else "unavailable"
+            )
             content = review_error(status)
         except Exception:
             status = "unavailable"
@@ -323,15 +334,29 @@ def _review_specs():
         raise ReviewFailure("denied")
 
     return (
-        ToolSpec(REVIEW_TOOL_NAMES[0], "Check previously selected recorded responses.",
-                 schema(page), not_a_general_handler),
-        ToolSpec(REVIEW_TOOL_NAMES[1], "Read authorized retrospective archive references.",
-                 schema({"query": {"enum": ["summary", "events", "revisions"]}, **page},
-                        required=["query"],
-                        allOf=[{"if": {"properties": {"query": {"const": "summary"}}},
-                                "then": {"not": {"anyOf": [{"required": ["limit"]},
-                                                           {"required": ["cursor"]}]}}}]),
-                 not_a_general_handler),
+        ToolSpec(
+            REVIEW_TOOL_NAMES[0],
+            "Check previously selected recorded responses.",
+            schema(page),
+            not_a_general_handler,
+        ),
+        ToolSpec(
+            REVIEW_TOOL_NAMES[1],
+            "Read authorized retrospective archive references.",
+            schema(
+                {"query": {"enum": ["summary", "events", "revisions"]}, **page},
+                required=["query"],
+                allOf=[
+                    {
+                        "if": {"properties": {"query": {"const": "summary"}}},
+                        "then": {
+                            "not": {"anyOf": [{"required": ["limit"]}, {"required": ["cursor"]}]}
+                        },
+                    }
+                ],
+            ),
+            not_a_general_handler,
+        ),
     )
 
 
@@ -364,9 +389,14 @@ class _ReviewSession:
     def run(self):
         # The adapter is trusted to avoid tracing/logging and enforce its own
         # deadline. This private transcript is never returned to the composer.
-        messages = [Message("system", "Review preselected evidence only. To select citations, "
-                            'finish with {"citations":["<observation transaction alias>"]}. '
-                            "Use an empty list for no citations.")]
+        messages = [
+            Message(
+                "system",
+                "Review preselected evidence only. To select citations, "
+                'finish with {"citations":["<observation transaction alias>"]}. '
+                "Use an empty list for no citations.",
+            )
+        ]
         offered = set()
         remaining = 32
         try:
@@ -384,13 +414,17 @@ class _ReviewSession:
                     self.executor._coordinator.verify(self.executor._key, self._invocation)
                     answer = review_object(response.content, max_bytes=8192, max_depth=2)
                     aliases = answer.get("citations")
-                    if (answer.keys() != {"citations"} or type(aliases) is not list
-                            or len(aliases) > 256
-                            or any(type(alias) is not str or alias not in offered
-                                   for alias in aliases)):
+                    if (
+                        answer.keys() != {"citations"}
+                        or type(aliases) is not list
+                        or len(aliases) > 256
+                        or any(type(alias) is not str or alias not in offered for alias in aliases)
+                    ):
                         return ()
-                    return tuple(_ReviewCitationHandle(self.executor._key, alias)
-                                 for alias in dict.fromkeys(aliases))
+                    return tuple(
+                        _ReviewCitationHandle(self.executor._key, alias)
+                        for alias in dict.fromkeys(aliases)
+                    )
                 if len(calls) > remaining:
                     return ()
                 remaining -= len(calls)
@@ -398,8 +432,9 @@ class _ReviewSession:
                 for call in calls:
                     result = self.executor.execute(call, self._invocation)
                     if result.ok and result.name == REVIEW_TOOL_NAMES[0]:
-                        offered.update(row["transaction"] for row in
-                                       json.loads(result.content)["observations"])
+                        offered.update(
+                            row["transaction"] for row in json.loads(result.content)["observations"]
+                        )
                     messages.append(Message("tool", result.content, tool_call_id=call.id))
                     if result.status is ToolStatus.BLOCKED:
                         # An operation denial need not end the session; invalid
@@ -423,12 +458,18 @@ class ReportReviewCoordinator:
         self._store = ReviewGrantStore(clock)
 
     def issue(self, archive, invocation, selection, *, ttl=300):
-        if (type(archive) is not ReviewArchive or type(invocation) is not ReviewInvocation
-                or type(selection) is not ReviewSelection or invocation.run != archive.run
-                or invocation.profile != REVIEW_PROFILE_ID or invocation.phase != "retrospective"
-                or not review_identifier(invocation.worker)
-                or type(ttl) not in (int, float) or not 0 < ttl <= 300
-                or self._authorize(archive, invocation, selection) is not True):
+        if (
+            type(archive) is not ReviewArchive
+            or type(invocation) is not ReviewInvocation
+            or type(selection) is not ReviewSelection
+            or invocation.run != archive.run
+            or invocation.profile != REVIEW_PROFILE_ID
+            or invocation.phase != "retrospective"
+            or not review_identifier(invocation.worker)
+            or type(ttl) not in (int, float)
+            or not 0 < ttl <= 300
+            or self._authorize(archive, invocation, selection) is not True
+        ):
             raise ReviewFailure("denied")
         store = self._store
         with store.lock:
@@ -445,8 +486,9 @@ class ReportReviewCoordinator:
                 raise ReviewFailure("unavailable")
             store.generation += 1
             key = token_bytes(16)
-            binding = ReviewBinding(archive, selection, key, store.generation,
-                                    store.cursor_key, token_bytes(32))
+            binding = ReviewBinding(
+                archive, selection, key, store.generation, store.cursor_key, token_bytes(32)
+            )
             grant = _ReviewGrant(binding, invocation, store.clock() + ttl)
             store.grants[key] = grant
         try:
@@ -473,7 +515,8 @@ class ReportReviewCoordinator:
             raise ValueError("retrospective review requires a private model adapter")
         return _ReviewSession(
             ReviewExecutor(self, handle, max_output_chars=max_output_chars, timeout_s=timeout_s),
-            model, invocation,
+            model,
+            invocation,
         )
 
     def retire(self, handle):
@@ -481,8 +524,9 @@ class ReportReviewCoordinator:
 
     def end_run(self, run):
         with self._store.lock:
-            handles = tuple(key for key, grant in self._store.grants.items()
-                            if grant.invocation.run == run)
+            handles = tuple(
+                key for key, grant in self._store.grants.items() if grant.invocation.run == run
+            )
         for handle in handles:
             self.retire(handle)
 
@@ -499,13 +543,18 @@ class ReportReviewCoordinator:
             try:
                 if type(citations) is not tuple or len(citations) > 256:
                     raise ReviewFailure("denied")
-                origins = {binding.alias("transaction", worker, tx): (seq, worker, tx)
-                           for seq, worker, tx in binding.selection.captures}
+                origins = {
+                    binding.alias("transaction", worker, tx): (seq, worker, tx)
+                    for seq, worker, tx in binding.selection.captures
+                }
                 resolved = {}
                 for citation in citations:
-                    if (type(citation) is not _ReviewCitationHandle or citation.grant_id != handle
-                            or type(citation.transaction) is not str
-                            or citation.transaction not in origins):
+                    if (
+                        type(citation) is not _ReviewCitationHandle
+                        or citation.grant_id != handle
+                        or type(citation.transaction) is not str
+                        or citation.transaction not in origins
+                    ):
                         raise ReviewFailure("denied")
                     seq, worker, tx = origins[citation.transaction]
                     ids = (binding.archive.run, worker, tx, invocation.worker)
@@ -535,16 +584,23 @@ def _profile_instructions(profile: WorkerProfileDefinition) -> tuple[str, ...]:
 
 
 def _task_tooling(
-    snapshot: CapabilitySnapshot, profile: WorkerProfileDefinition, names: tuple[str, ...],
-    budget: int, public: ToolCatalog, executor: DefaultToolExecutor,
+    snapshot: CapabilitySnapshot,
+    profile: WorkerProfileDefinition,
+    names: tuple[str, ...],
+    budget: int,
+    public: ToolCatalog,
+    executor: DefaultToolExecutor,
     private_sqlmap_tool: ToolSpec | None = None,
 ) -> tuple[ToolCatalog, ToolExecutor]:
     if budget > 0 and profile.private_tools:
         if names or not isinstance(executor, DefaultToolExecutor):
             raise ValueError("private tools require empty public tools and the scoped executor")
         tools = tuple(snapshot.tools[name] for name in profile.private_tools)
-        if (profile.allowed_tools != () or profile.selection is None
-                or any(profile.id not in tool.eligible_profiles for tool in tools)):
+        if (
+            profile.allowed_tools != ()
+            or profile.selection is None
+            or any(profile.id not in tool.eligible_profiles for tool in tools)
+        ):
             raise ValueError("private tool is not eligible for this profile")
         catalog = PrivateTextCatalog(tools)
         return catalog, executor.with_catalog(catalog)
@@ -561,9 +617,7 @@ def _with_traffic_db(revision: ReportRevisionResult, db_path: Path) -> ReportRev
     """Augment the revision's result reports with the durable traffic DB path."""
     updated = revision.result
     if db_path.exists() and "traffic_db" not in updated.reports:
-        updated = replace(
-            updated, reports={**dict(updated.reports), "traffic_db": str(db_path)}
-        )
+        updated = replace(updated, reports={**dict(updated.reports), "traffic_db": str(db_path)})
         return replace(revision, result=updated)
     return revision
 
@@ -653,7 +707,9 @@ class Harness:
             tools
             if tools is not None
             else default_tools(
-                self._store, config.tools, xss_observations=self._xss_observations,
+                self._store,
+                config.tools,
+                xss_observations=self._xss_observations,
                 file_download_profile=config.file_download_profile,
             )
         )
@@ -665,9 +721,7 @@ class Harness:
 
     def open_traffic_store(self, path: Path | str) -> TrafficStore:
         """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
-        return TrafficStore(
-            path, max_body_bytes=max(1, self._config.tools.max_response_bytes)
-        )
+        return TrafficStore(path, max_body_bytes=max(1, self._config.tools.max_response_bytes))
 
     def run(
         self,
@@ -854,8 +908,7 @@ class Harness:
                         instructions=task.instructions,
                     )
                     + "".join(
-                        "\n\n" + instructions
-                        for instructions in _profile_instructions(profile)
+                        "\n\n" + instructions for instructions in _profile_instructions(profile)
                     )
                 ),
             )
@@ -993,6 +1046,7 @@ class Harness:
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
         permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
+        permission_approval_mode: str = "interactive",
     ) -> RunManager:
         """Create a framework-independent RunManager for concurrent UI/service lifecycle control."""
         base_dir = out_dir if out_dir is not None else self._config.log_dir
@@ -1019,6 +1073,7 @@ class Harness:
                 use_http_proxy=use_http_proxy,
                 proxy_config=proxy_config,
                 permission_reviewer=permission_reviewer,
+                permission_approval_mode=permission_approval_mode,
                 register_cleanup=register_cleanup,
                 pop_cleanup=run_cleanup,
             )
@@ -1317,6 +1372,7 @@ class Harness:
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
         permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
+        permission_approval_mode: str = "interactive",
         register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
         pop_cleanup: Callable[[Path], None] | None = None,
         snapshot: CapabilitySnapshot | None = None,
@@ -1339,36 +1395,46 @@ class Harness:
             requests: tuple[dict[str, Any], ...],
             guard: DefaultPolicyGuard,
             proxy_guard: DefaultPolicyGuard | None = None,
+            commit_grant: Callable[[Callable[[], None]], bool] | None = None,
+            review_details: Mapping[str, Any] | None = None,
         ) -> bool:
             if permission_reviewer is None:
-                return False
+                raise PermissionRequestDenied("reviewer_unavailable")
             proposals: list[Approval] = []
-            for request in requests:
+            for index, request in enumerate(requests):
                 tool = run_registry.get(request["tool"])
                 raw_url = request["url"]
-                parsed = urlsplit(raw_url)
+                if tool is None or request["tool"] not in {
+                    "http_request",
+                    "http_send",
+                    "browser_login",
+                }:
+                    raise PermissionRequestDenied("unsupported_tool", index)
+                methods = (
+                    {"POST", "PUT", "PATCH", "DELETE"}
+                    if tool.mutating
+                    else {"GET", "HEAD", "OPTIONS"}
+                )
+                if request["method"] not in methods:
+                    raise PermissionRequestDenied("method_not_allowed", index)
+                if tool.url_params != ("url",):
+                    raise PermissionRequestDenied("unsupported_url_parameters", index)
+                try:
+                    parsed = urlsplit(raw_url)
+                except ValueError:
+                    raise PermissionRequestDenied("invalid_url", index) from None
                 if (
-                    tool is None
-                    or request["tool"] not in {"http_request", "http_send", "browser_login"}
-                    or (
-                        tool.mutating
-                        and request["method"] not in {"POST", "PUT", "PATCH", "DELETE"}
-                    )
-                    or (
-                        not tool.mutating
-                        and request["method"] not in {"GET", "HEAD", "OPTIONS"}
-                    )
-                    or tool.url_params != ("url",)
-                    or parsed.scheme not in {"http", "https"}
+                    parsed.scheme not in {"http", "https"}
                     or not parsed.hostname
                     or "*" in parsed.netloc
                     or parsed.username is not None
                     or parsed.password is not None
                     or parsed.query
                     or parsed.fragment
-                    or scoped_policy.url_scope_error("url", raw_url) is not None
                 ):
-                    return False
+                    raise PermissionRequestDenied("invalid_url", index)
+                if scoped_policy.url_scope_error("url", raw_url) is not None:
+                    raise PermissionRequestDenied("url_scope_rejected", index)
                 proposals.append(
                     Approval(
                         approval_ref=f"RUN-{uuid4().hex[:12]}",
@@ -1378,20 +1444,41 @@ class Harness:
                         max_calls=request["max_calls"],
                     )
                 )
-            if not permission_reviewer(tuple(proposals)):
-                return False
-            for approval in proposals:
-                if approval.tool in {"http_send", "browser_login"}:
-                    guard.grant_approval(approval)
-                else:
-                    guard.grant_http_permission(approval)
-                if proxy_guard is not None and approval.tool == "http_send":
-                    proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+            try:
+                accepts_details = len(inspect.signature(permission_reviewer).parameters) >= 2
+            except (TypeError, ValueError):
+                accepts_details = False
+            reviewer_result = (
+                permission_reviewer(tuple(proposals), review_details)
+                if review_details is not None and accepts_details
+                else permission_reviewer(tuple(proposals))
+            )
+            if reviewer_result == "request_revision":
+                raise PermissionRequestDenied("request_revision")
+            if reviewer_result is not True:
+                raise PermissionRequestDenied("reviewer_declined")
+
+            def grant_all() -> None:
+                for approval in proposals:
+                    if approval.tool in {"http_send", "browser_login"}:
+                        guard.grant_approval(approval)
+                    else:
+                        guard.grant_http_permission(approval)
+                    if proxy_guard is not None and approval.tool == "http_send":
+                        proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+
+            if commit_grant is not None:
+                if not commit_grant(grant_all):
+                    raise PermissionRequestDenied("gate_unavailable")
+            else:
+                grant_all()
             return True
 
         if self._custom_tools is not None:
             run_store = self._store
-            run_registry = self._registry
+            run_registry = ToolRegistry(allow_run_archive=True)
+            run_registry.register_all(self._custom_tools)
+            run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
             run_guard = DefaultPolicyGuard(
                 scoped_policy, require_http_permissions=permission_reviewer is not None
             )
@@ -1414,14 +1501,23 @@ class Harness:
                 run_dir=run_dir,
                 scope=spec.scope,
                 candidate_policy=scoped_policy,
+                document_hashes=spec.document_hashes,
             )
             return _ResourceScopedEngine(
                 planner=planner,
                 worker=worker,
                 planner_executor=run_executor,
                 permission_gate=lambda requests: permission_gate(requests, run_guard),
+                permission_recovery_gate=lambda requests, commit, details: permission_gate(
+                    requests, run_guard, commit_grant=commit, review_details=details
+                ),
+                document_reader=lambda identifier, digest: read_document(
+                    run_dir, identifier, digest
+                ),
+                permission_approval_mode=permission_approval_mode,
                 revalidator=revalidator,
                 exporter=exporter,
+                default_planner_tools=("capture_graph",),
                 on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
             )
 
@@ -1472,6 +1568,7 @@ class Harness:
                 artifact_root=run_dir / "sqlmap", max_request_cap=self._private_sqlmap[1],
                 timeout_s=self._private_sqlmap[2], auth_store=run_auth_store,
             ) if self._private_sqlmap else None),
+            document_hashes=spec.document_hashes,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -1533,8 +1630,14 @@ class Harness:
             worker=worker,
             planner_executor=run_executor,
             permission_gate=lambda requests: permission_gate(requests, run_guard, proxy_guard),
+            permission_recovery_gate=lambda requests, commit, details: permission_gate(
+                requests, run_guard, proxy_guard, commit, details
+            ),
+            document_reader=lambda identifier, digest: read_document(run_dir, identifier, digest),
+            permission_approval_mode=permission_approval_mode,
             revalidator=revalidator,
             exporter=exporter,
+            default_planner_tools=("capture_graph",),
             on_open_resources=open_resources,
         )
 
@@ -1560,8 +1663,16 @@ class _ResourceScopedEngine(ExplorationEngine):
         planner_executor: ToolExecutor | None,
         revalidator: VulnerabilityRevalidator | None,
         exporter: RunExporter | None,
+        default_planner_tools: tuple[str, ...] = (),
         permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None,
+        permission_recovery_gate: Callable[
+            [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
+            bool,
+        ]
+        | None = None,
         on_open_resources: Callable[[], Callable[[], None]],
+        document_reader: Callable[[str, str], str] | None = None,
+        permission_approval_mode: str = "interactive",
     ) -> None:
         super().__init__(
             planner,
@@ -1571,13 +1682,24 @@ class _ResourceScopedEngine(ExplorationEngine):
             revalidator=revalidator,
             exporter=exporter,
             permission_gate=permission_gate,
+            permission_recovery_gate=permission_recovery_gate,
+            document_reader=document_reader,
+            permission_approval_mode=permission_approval_mode,
         )
         self._on_open_resources = on_open_resources
+        self._default_planner_tools = default_planner_tools
 
     def run(self, spec: ObjectiveSpec | str, **kwargs: Any) -> EngineRunResult:
+        objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
+        if not objective_spec.constraints.planner_tools and self._default_planner_tools:
+            objective_spec = replace(
+                objective_spec,
+                constraints=replace(objective_spec.constraints,
+                                    planner_tools=self._default_planner_tools),
+            )
         close_resources = self._on_open_resources()
         try:
-            return super().run(spec, **kwargs)
+            return super().run(objective_spec, **kwargs)
         finally:
             close_resources()
 
@@ -1653,8 +1775,10 @@ def _scoped_policy(base: PolicyConfig, scope: ScopeSpec) -> PolicyConfig:
                 or parsed.password is not None
             ):
                 raise PlannerError(f"invalid scope target_url: {raw_url!r}")
-            port = parsed.port if parsed.port is not None else (
-                443 if parsed.scheme == "https" else 80
+            port = (
+                parsed.port
+                if parsed.port is not None
+                else (443 if parsed.scheme == "https" else 80)
             )
             host_lower = parsed.hostname.lower()
             if not _host_covered_by(host_lower, port, allowed_hosts):
@@ -1740,8 +1864,7 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
             potential_impact=text(finding.potential_impact),
             remediation=text(finding.remediation),
             evidence=tuple(
-                replace(ref, note=text(ref.note), quote=text(ref.quote))
-                for ref in finding.evidence
+                replace(ref, note=text(ref.note), quote=text(ref.quote)) for ref in finding.evidence
             ),
             missing_evidence=texts(finding.missing_evidence),
             limitations=texts(finding.limitations),
@@ -1853,6 +1976,24 @@ class WorkerProfile:
         )
 
 
+class _PinnedComparisonExecutor:
+    """Bind both comparison operands to verified run-local bytes at execution time."""
+
+    def __init__(self, delegate: ToolExecutor, texts: tuple[str, str]) -> None:
+        self._delegate = delegate
+        self._texts = texts
+
+    def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
+        if call.name == "text_compare_documents":
+            call = replace(
+                call,
+                arguments={"before": self._texts[0], "after": self._texts[1]},
+                raw_arguments="",
+                parse_error=None,
+            )
+        return self._delegate.execute(call, context)
+
+
 class _LoopIntentWorker:
     """Executes one IntentTask inside a fresh, tool-restricted, policy-guarded AgentLoop."""
 
@@ -1871,6 +2012,7 @@ class _LoopIntentWorker:
         scope: ScopeSpec | None = None,
         candidate_policy: PolicyConfig | None = None,
         private_sqlmap_tool: ToolSpec | None = None,
+        document_hashes: Mapping[str, str] | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -1884,6 +2026,7 @@ class _LoopIntentWorker:
         self._system_prompt = system_prompt
         self._output_guard = output_guard
         self._run_dir = run_dir
+        self._document_hashes = dict(document_hashes or {})
 
     def execute_intent(
         self,
@@ -1896,17 +2039,34 @@ class _LoopIntentWorker:
     ) -> WorkerExecutionArtifact:
         worker_run_id = uuid4().hex
         worker_dir = self._run_dir / "workers" / intent.id
-        worker_dir.mkdir(parents=True, exist_ok=True)
+        worker_dir.mkdir(parents=True, exist_ok=True, mode=0o700 if intent.inputs else 0o777)
+        if intent.inputs:
+            worker_dir.chmod(0o700)
         log_path = worker_dir / f"{worker_run_id}.events.jsonl"
 
         definition = self._snapshot.profiles[intent.profile_id]
-        profile = WorkerProfile.general(
-            model=self._model, intent=intent, limits=self._config.loop
-        )
+        profile = WorkerProfile.general(model=self._model, intent=intent, limits=self._config.loop)
         catalog, executor = _task_tooling(
-            self._snapshot, definition, profile.allowed_tool_names, intent.max_tool_calls,
-            self._registry, self._executor, self._private_sqlmap_tool,
+            self._snapshot,
+            definition,
+            profile.allowed_tool_names,
+            intent.max_tool_calls,
+            self._registry,
+            self._executor,
+            self._private_sqlmap_tool,
         )
+        pinned_texts: tuple[str, ...] = ()
+        if intent.inputs:
+            from base_harness.documents import read_document
+
+            pinned_texts = tuple(
+                read_document(self._run_dir, identifier, self._document_hashes[identifier])
+                for identifier in intent.inputs
+            )
+            if intent.profile_id == "document_comparison":
+                if len(pinned_texts) != 2 or any(len(text) > 8192 for text in pinned_texts):
+                    raise ValueError("input_unavailable")
+                executor = _PinnedComparisonExecutor(executor, pinned_texts)
         prompt_parts = [
             self._system_prompt,
             load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
@@ -1921,6 +2081,14 @@ class _LoopIntentWorker:
                 "from a candidate URL, response text, or another parameter's test."
             )
         prompt_parts.append(intent.instructions)
+        if pinned_texts:
+            prompt_parts.append(
+                "Pinned document inputs in declared order:\n"
+                + "\n".join(
+                    f"[{identifier}]\n{text}"
+                    for identifier, text in zip(intent.inputs, pinned_texts, strict=True)
+                )
+            )
         prompt_parts.extend(_profile_instructions(definition))
         system_prompt = "\n\n".join(prompt_parts)
 
@@ -1937,7 +2105,10 @@ class _LoopIntentWorker:
             ):
                 known_secrets = _WorkerSecrets(self._store, worker_run_id)
                 sink = _ForwardingEventSink(
-                    raw_sink, worker_run_id, event_callback, known_secrets
+                    raw_sink,
+                    worker_run_id,
+                    None if intent.inputs else event_callback,
+                    known_secrets,
                 )
                 loop = AgentLoop(
                     _CancellableModelClient(profile.model, cancel_check),
@@ -1949,13 +2120,28 @@ class _LoopIntentWorker:
                     output_guard=self._output_guard,
                 )
                 result = _mask_worker_result(
-                    loop.run(intent.task, run_id=worker_run_id,
-                             capability_digest=self._snapshot.digest), known_secrets()
+                    loop.run(
+                        intent.task, run_id=worker_run_id, capability_digest=self._snapshot.digest
+                    ),
+                    known_secrets(),
                 )
             masked_transactions = self._store.records(worker_run_id)
         finally:
             self._store.discard(worker_run_id)
 
+        if intent.inputs:
+            # The model may quote either document or a comparison excerpt. Keep the
+            # detailed worker log private; publish only a fixed completion marker.
+            result = replace(
+                result,
+                final_text=(
+                    "Private document work completed."
+                    if result.stop_reason is StopReason.COMPLETED else ""
+                ),
+                findings=(),
+                error="document_worker_failed" if result.error else "",
+            )
+            sink.records.clear()
         result = replace(result, log_path=str(log_path))
         summary = _summarize_worker(
             intent=intent,
@@ -2052,8 +2238,7 @@ def _extract_xss_input_candidates(
             or not isinstance(input_ids, list)
             or not 1 <= len(input_ids) <= 10
             or any(
-                not isinstance(item, str) or item not in masked_transactions
-                for item in input_ids
+                not isinstance(item, str) or item not in masked_transactions for item in input_ids
             )
             or len(set(input_ids)) != len(input_ids)
             or not isinstance(rows, list)
@@ -2100,9 +2285,12 @@ def _extract_xss_input_candidates(
                 or len(set(evidence_ids)) != len(evidence_ids)
             ):
                 continue
-            expected_id = "input_" + hashlib.sha256(
-                "\x00".join((method, url, location, parameter)).encode("utf-8")
-            ).hexdigest()[:16]
+            expected_id = (
+                "input_"
+                + hashlib.sha256(
+                    "\x00".join((method, url, location, parameter)).encode("utf-8")
+                ).hexdigest()[:16]
+            )
             if candidate_id != expected_id:
                 continue
             origin = _xss_candidate_origin(url)
@@ -2110,7 +2298,8 @@ def _extract_xss_input_candidates(
                 not _xss_source_record_usable(masked_transactions[call_id])
                 or _xss_source_origin(
                     str((masked_transactions[call_id].get("request") or {}).get("url", ""))
-                ) != origin
+                )
+                != origin
                 for call_id in evidence_ids
             ):
                 continue
@@ -2121,9 +2310,8 @@ def _extract_xss_input_candidates(
                 or len(observed) > 10
                 or any(
                     not isinstance(item, str)
-                    or item not in {
-                        "request", "html_form", "html_link", "inline_script", "script_response"
-                    }
+                    or item
+                    not in {"request", "html_form", "html_link", "inline_script", "script_response"}
                     for item in observed
                 )
                 or not isinstance(discovered, list)
@@ -2229,9 +2417,7 @@ def _summarize_worker(
         if finding.target.strip():
             add_asset(finding.target.strip())
 
-    candidates = _extract_xss_input_candidates(
-        surface_maps, masked_transactions, candidate_policy
-    )
+    candidates = _extract_xss_input_candidates(surface_maps, masked_transactions, candidate_policy)
     candidates = tuple(
         replace(
             item,
@@ -2272,9 +2458,7 @@ def _summarize_worker(
     )
 
 
-def _merge_revalidation_snapshots(
-    result: EngineRunResult, reval_report: Any
-) -> EngineRunResult:
+def _merge_revalidation_snapshots(result: EngineRunResult, reval_report: Any) -> EngineRunResult:
     """Append any fresh revalidation snapshots onto `result` without altering originals."""
     merged = list(result.evidence_snapshots)
     seen = {snap.snapshot_id for snap in merged}

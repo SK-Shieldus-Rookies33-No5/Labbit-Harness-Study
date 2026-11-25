@@ -207,7 +207,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
 
     def model_fn(idx: int, messages: Sequence[Message], tools: Sequence[dict[str, Any]]):
         if "iterative exploration planner" in messages[0].content:
-            assert tools == []
+            assert [tool["function"]["name"] for tool in tools] == ["capture_graph"]
             state = json.loads(messages[-1].content)
             seen_planner_states.append(state)
             if state["round_index"] == 1:
@@ -264,6 +264,139 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     from base_harness.run_db import RunDB
     assert RunDB(result.events_path).report(result.run_id, "json")
     assert RunDB(result.events_path).report(result.run_id, "markdown")
+
+
+@pytest.mark.parametrize("failure", (None, "budget", "cancel"))
+def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure: str | None):
+    from base_harness.run_db import NAME, RunDB
+    from base_harness.traffic.store import TrafficStore
+
+    executed: list[str] = []
+    graph_pages: list[dict[str, Any]] = []
+    token = CancellationToken()
+
+    def capture(_args, context):
+        run_dir = next(path for path in tmp_path.iterdir() if path.is_dir())
+        with TrafficStore(run_dir / NAME) as traffic:
+            traffic.append(
+                run_id=run_dir.name,
+                worker_run_id=context.run_id,
+                source="proxy",
+                record={
+                    "transaction_id": "observed-page",
+                    "request": {"method": "GET", "url": "http://127.0.0.1/start"},
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "text/html"}],
+                        "body": {"state": "captured", "truncated": False,
+                                 "text": "<script src='secret-token.js'></script> raw-secret"},
+                    },
+                },
+            )
+        return "Captured initial page"
+
+    def follow(args, _context):
+        executed.append(args["url"])
+        return "Checked observed lead"
+
+    def model_fn(_idx, messages, schemas):
+        if "iterative exploration planner" in messages[0].content:
+            assert [schema["function"]["name"] for schema in schemas] == ["capture_graph"]
+            state = json.loads(next(m.content for m in messages if m.role == "user"))
+            if state["round_index"] == 1:
+                return _decision_json("continue", "Capture page", [
+                    _intent_dict("first", tools=["capture"], max_steps=2, max_tool_calls=1)
+                ])
+            if state["round_index"] == 2 and not any(m.role == "tool" for m in messages):
+                return _calls(("graph", "capture_graph", {"after": 0, "limit": 1}))
+            if state["round_index"] == 2:
+                graph = json.loads(next(m.content.splitlines()[2]
+                                        for m in messages if m.role == "tool"))
+                graph_pages.append(graph)
+                assert any(edge["relation"] == "contains_script_element"
+                           and edge["to"]["kind"] == "external" for edge in graph["edges"])
+                if failure == "cancel":
+                    token.cancel("stop after graph")
+                return _decision_json("continue", "Check observed script lead", [
+                    _intent_dict("second", tools=["follow"], max_steps=2, max_tool_calls=2)
+                ])
+            return _decision_json("complete", "Done")
+        if messages[-1].role == "user":
+            if "second" in messages[-1].content:
+                return _calls(("outside", "follow", {"url": "http://evil.invalid/out"}),
+                              ("inside", "follow", {"url": "http://127.0.0.1/lead"}))
+            return _calls(("capture-call", "capture", {}))
+        return _text("worker done")
+
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",))),
+        model=_CallableClient(model_fn),
+        tools=[
+            ToolSpec("capture", "Synthetic capture", {"type": "object"}, capture),
+            ToolSpec("follow", "Follow observed lead", {"type": "object", "properties": {
+                "url": {"type": "string"}}}, follow, url_params=("url",)),
+        ],
+    )
+    result = harness.run_iterative(ObjectiveSpec(
+        "Explore current run", scope=ScopeSpec(allowed_hosts=("127.0.0.1",)),
+        constraints=RunConstraints(max_rounds=3,
+                                   max_total_intents=1 if failure == "budget" else 8),
+    ), cancel_token=token)
+    if failure:
+        assert [item.intent_id for item in result.state.summaries] == ["first"]
+        assert executed == []
+        assert result.state.planner_tool_calls_used == (0 if failure == "budget" else 1)
+        return
+    assert result.status is RunLifecycleStatus.COMPLETED, result.error
+    assert [item.intent_id for item in result.state.summaries] == ["first", "second"]
+    assert executed == ["http://127.0.0.1/lead"]
+    assert result.state.planner_tool_calls_used == 1
+    assert len(graph_pages) == 1
+    graph = graph_pages[0]
+    assert graph["next_after"] == 1
+    assert all(edge["provenance"]["run_id"] == result.run_id for edge in graph["edges"])
+    assert all(edge["provenance"]["worker_run_id"] for edge in graph["edges"])
+    assert "raw-secret" not in json.dumps(graph)
+    assert "secret-token" not in json.dumps(graph)
+    assert RunDB(Path(result.events_path)).capture_graph(result.run_id)["edges"]
+
+
+def test_default_graph_cannot_authorize_denied_followup(tmp_path: Path):
+    worker_started = False
+
+    def model_fn(_idx, messages, schemas):
+        nonlocal worker_started
+        if "iterative exploration planner" in messages[0].content:
+            assert [schema["function"]["name"] for schema in schemas] == ["capture_graph"]
+            state = json.loads(next(m.content for m in messages if m.role == "user"))
+            if state["round_index"] == 1:
+                decision = json.loads(_decision_json("continue", "Request follow-up", [
+                    _intent_dict("followup", tools=["http_request"])
+                ]).message.content)
+                decision["permission_requests"] = [{
+                    "tool": "http_request", "method": "GET",
+                    "url": "http://127.0.0.1/lead", "max_calls": 1,
+                }]
+                decision["permission_intents"] = {"0": ["followup"]}
+                return _text(json.dumps(decision))
+            return _decision_json("complete", "Approval denied")
+        worker_started = True
+        return _text("worker should not run")
+
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",))),
+        model=_CallableClient(model_fn),
+    )
+    manager = harness.create_manager(permission_reviewer=lambda _items: False)
+    try:
+        result = manager.run(ObjectiveSpec(
+            "Check lead", scope=ScopeSpec(allowed_hosts=("127.0.0.1",)),
+            constraints=RunConstraints(max_rounds=2),
+        ))
+    finally:
+        manager.shutdown()
+    assert not worker_started
+    assert result.state.intents_executed == 0
 
 
 # ----------------------------------------------------------------------- Budgets & no-progress

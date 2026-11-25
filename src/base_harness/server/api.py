@@ -77,7 +77,7 @@ _CONSTRAINT_POS_INTS = (
     "max_planner_steps_per_round",
     "max_plan_chars",
 )
-_CONSTRAINT_NONNEG_INTS = ("min_intent_steps", "min_intent_tool_calls")
+_CONSTRAINT_NONNEG_INTS = ("min_intent_steps", "min_intent_tool_calls", "max_permission_revisions")
 # 시간 예산(초). None 허용 여부는 RunConstraints와 같다.
 _CONSTRAINT_TIMES = {
     "max_run_seconds": True,
@@ -506,6 +506,10 @@ def _parse_constraints(raw: Any) -> RunConstraints:
                     f"{k} must be int >= 0",
                 )
             kwargs[k] = raw[k]
+    if kwargs.get("max_permission_revisions", 0) > 1:
+        raise _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_constraints", "max_permission_revisions must be 0 or 1"
+        )
     if "max_planner_tool_calls_per_round" in raw:
         v = raw["max_planner_tool_calls_per_round"]
         if type(v) is not int or v < 0:
@@ -1074,9 +1078,35 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
     def _handle_start_run(self, query: dict[str, list[str]]) -> None:
         self._require_query(query)
-        spec, run_id, background = _parse_start_run(self._require_json_object())
+        payload = self._require_json_object()
+        raw_documents = payload.pop("documents", None)
+        documents = None
+        if raw_documents is not None:
+            if (
+                not isinstance(raw_documents, dict)
+                or len(raw_documents) > 20
+                or any(
+                    not isinstance(key, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key)
+                    or not isinstance(value, str)
+                    or len(value.encode("utf-8")) > 1 << 20
+                    for key, value in raw_documents.items()
+                )
+            ):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_documents",
+                    "documents must map up to 20 IDs to UTF-8 text of at most 1 MiB",
+                )
+            documents = {key: value.encode("utf-8") for key, value in raw_documents.items()}
+        spec, run_id, background = _parse_start_run(payload)
         self._require_not_shutting_down()
-        snap = self.server.manager.start_run(spec, run_id=run_id, background=background)
+        snap = self.server.manager.start_run(
+            spec,
+            run_id=run_id,
+            background=background,
+            **({"documents": documents} if documents is not None else {}),
+        )
         self._send_json(HTTPStatus.CREATED, _serialize_snapshot(snap))
 
     def _handle_list_runs(self, query: dict[str, list[str]]) -> None:
@@ -1633,7 +1663,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         # An extension's actual output must cross the file and format checks below.
         native = getattr(self.server.manager.export_run, "__func__", None) is RunManager.export_run
         if native and reader and fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN}:
-            self._send_published(run_id,fmt.value)
+            self._send_published(run_id, fmt.value)
             return
         snap = self.server.manager.get_snapshot(run_id)
         result = self.server.manager.get_result(run_id)
@@ -1844,11 +1874,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
     def _send_store_busy(self, exc: TrafficStoreBusy) -> None:
         reason = exc.reason
-        message = ("nonempty rollback journal present; consult the store owner"
-                   if reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
-                   else "stable snapshot unavailable; retry after writes settle")
-        self._send_json(503, {"error": {"code": "traffic_store_busy", "message": message,
-                                        "reason": reason.value, "next_action": reason.next_action}})
+        message = (
+            "nonempty rollback journal present; consult the store owner"
+            if reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+            else "stable snapshot unavailable; retry after writes settle"
+        )
+        self._send_json(
+            503,
+            {
+                "error": {
+                    "code": "traffic_store_busy",
+                    "message": message,
+                    "reason": reason.value,
+                    "next_action": reason.next_action,
+                }
+            },
+        )
 
     def _send_engine_error(self, exc: EngineError) -> None:
         msg, low = str(exc), str(exc).lower()

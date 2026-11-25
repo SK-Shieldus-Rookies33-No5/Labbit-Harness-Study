@@ -18,6 +18,7 @@ from base_harness.proxy_cookie_auth import ProxyCookieCaptureError
 from base_harness.redaction import is_sensitive_name, mask_text
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
+from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
 
 if __package__:
     from .check_xss_url import (
@@ -88,8 +89,12 @@ def main(argv: list[str] | None = None) -> int:
         help="After confirmed XSS, run bounded syntax and capability probes",
     )
     parser.add_argument(
-        "--max-probes", type=int, choices=range(1, 4), default=1,
-        help="Maximum vetted execution payloads per candidate (default: 1)",
+        "--max-probes", type=int, choices=range(1, MAX_EXPANDED_PROBES + 1), default=1,
+        help="Maximum vetted execution payloads per candidate (default: 1; core max: 3)",
+    )
+    parser.add_argument(
+        "--payload-portfolio", choices=("core", "expanded"), default="core",
+        help="Core templates or bounded expanded automatic execution templates",
     )
     parser.add_argument(
         "--canary-cookie-transfer", action="store_true",
@@ -101,6 +106,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", type=Path, default=Path("work/xss-explorations"))
     args = parser.parse_args(argv)
+    if args.payload_portfolio == "core" and args.max_probes > 3:
+        parser.error("--max-probes above 3 requires --payload-portfolio expanded")
+    if args.payload_portfolio == "expanded" and args.max_candidates * args.max_probes > 64:
+        parser.error("expanded portfolio allows at most 64 candidate-probe attempts per run")
     try:
         names = _validate_seed_url(args.url)
         if len(args.allow_linked_path) > 8:
@@ -157,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         "--repeat-safe",
         "--max-candidates", str(args.max_candidates),
         "--max-probes", str(args.max_probes),
+        "--payload-portfolio", args.payload_portfolio,
         "--auto-static-recovery",
         "--out-dir", str(args.out_dir),
     ]

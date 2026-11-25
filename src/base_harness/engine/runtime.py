@@ -29,6 +29,8 @@ finalize gets a fresh finalize_reserve_s after work stops (see RunConstraints).
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -50,6 +52,7 @@ from base_harness.deadline import (
     DeadlineExceeded,
     deadline_scope,
 )
+from base_harness.errors import PermissionDenialCode, PermissionRequestDenied
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -128,6 +131,51 @@ class CancellationToken:
             return self._reason
 
 
+class PermissionWindow:
+    """Run-local approval commit barrier and private, append-only revision record."""
+
+    def __init__(self, private_path: Path) -> None:
+        self._lock = Lock()
+        self._open = False
+        self._closed = False
+        self._path = private_path
+
+    def open(self) -> bool:
+        with self._lock:
+            if self._closed or self._open:
+                return False
+            self._open = True
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._open = False
+            self._closed = True
+
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._open and not self._closed
+
+    def commit(
+        self, token: CancellationToken, deadline: Deadline, grant: Callable[[], None]
+    ) -> bool:
+        with self._lock:
+            if not self._open or self._closed or token.is_cancelled() or deadline.insufficient():
+                return False
+            grant()
+            return True
+
+    def record(self, item: Mapping[str, Any]) -> None:
+        # This path is outside the public SQLite archive and never included in reports.
+        from os import O_APPEND, O_CREAT, O_NOFOLLOW, O_WRONLY, fdopen
+        from os import open as os_open
+
+        payload = json.dumps(dict(item), sort_keys=True, ensure_ascii=False).encode() + b"\n"
+        descriptor = os_open(self._path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
+        with fdopen(descriptor, "ab") as output:
+            output.write(payload)
+
+
 _POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
 
 
@@ -163,6 +211,59 @@ def _intent_budget(item: IntentTask) -> dict[str, Any]:
     return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
 
 
+def _permission_digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _denial_code(raw: Any) -> str:
+    try:
+        return PermissionDenialCode(raw).value
+    except ValueError:
+        return PermissionDenialCode.GATE_ERROR.value
+
+
+def _valid_revision(original: Mapping[str, Any], candidate: Any) -> bool:
+    if not isinstance(candidate, dict) or set(candidate) != set(original):
+        return False
+    if candidate.get("tool") != original.get("tool") or candidate.get("method") != original.get(
+        "method"
+    ):
+        return False
+    if (
+        type(candidate.get("max_calls")) is not int
+        or not 1 <= candidate["max_calls"] <= original["max_calls"]
+    ):
+        return False
+    try:
+        before, after = urlsplit(original["url"]), urlsplit(candidate["url"])
+    except (TypeError, ValueError):
+        return False
+    return (
+        before.scheme == after.scheme
+        and before.netloc == after.netloc
+        and before.path == after.path
+        and before.hostname is not None
+        and not after.query
+        and not after.fragment
+        and after.username is None
+        and after.password is None
+    )
+
+
+def _revision_comparison(original: Mapping[str, Any], candidate: Mapping[str, Any]) -> str:
+    if original == candidate:
+        return "unchanged"
+    if (original["tool"], original["method"], original["url"]) == (
+        candidate["tool"],
+        candidate["method"],
+        candidate["url"],
+    ) and candidate["max_calls"] < original["max_calls"]:
+        return "narrower"
+    return "changed_or_unverified"
+
+
 class ExplorationEngine:
     """Executes iterative Planner -> Intent Workers -> State Feedback -> Planner rounds."""
 
@@ -175,6 +276,13 @@ class ExplorationEngine:
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
         permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
+        permission_recovery_gate: Callable[
+            [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
+            bool,
+        ]
+        | None = None,
+        document_reader: Callable[[str, str], str] | None = None,
+        permission_approval_mode: str = "interactive",
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
         capability_digest: str | None = None,
@@ -187,6 +295,9 @@ class ExplorationEngine:
         self._revalidator = revalidator
         self._exporter = exporter
         self._permission_gate = permission_gate
+        self._permission_recovery_gate = permission_recovery_gate
+        self._document_reader = document_reader
+        self._permission_approval_mode = permission_approval_mode
         self._clock = clock
 
     def _timestamp(self) -> str:
@@ -240,6 +351,7 @@ class ExplorationEngine:
         settlement_store: SettlementStore | None = None,
         publish_result: Callable[[EngineRunResult], None] | None = None,
         cancel_token: CancellationToken | None = None,
+        permission_window: PermissionWindow | None = None,
         on_event: Callable[[EngineEvent], None] | None = None,
         on_state: Callable[
             [
@@ -258,9 +370,14 @@ class ExplorationEngine:
             # Low-level callers without an output directory receive an immutable result snapshot.
             with TemporaryDirectory() as directory:
                 return ExplorationEngine.run(
-                    self, spec, run_id=run_id, cancel_token=cancel_token, on_event=on_event,
+                    self,
+                    spec,
+                    run_id=run_id,
+                    cancel_token=cancel_token,
+                    on_event=on_event,
                     publish_result=publish_result,
                     on_state=on_state,
+                    permission_window=permission_window,
                     settlement_store=SettlementStore(Path(directory) / "settlement.sqlite3"),
                 )
         effective_run_id = run_id if run_id is not None else uuid4().hex
@@ -348,6 +465,7 @@ class ExplorationEngine:
         final_reason = EngineStopReason.MAX_ROUNDS
         final_error = ""
         cancel_emitted = False
+        permission_round_handled = False
 
         def handle_cancel() -> None:
             nonlocal final_status, final_reason, final_error, cancel_emitted
@@ -523,31 +641,67 @@ class ExplorationEngine:
 
             if decision.permission_requests:
                 permitted = False
+                diagnostic = {}
                 if self._permission_gate is not None:
                     try:
                         permitted = self._permission_gate(decision.permission_requests)
+                        if not permitted:
+                            diagnostic["reason_code"] = "gate_denied"
+                    except PermissionRequestDenied as exc:
+                        diagnostic["reason_code"] = _denial_code(exc.code)
+                        if type(exc.request_index) is int and 0 <= exc.request_index < len(
+                            decision.permission_requests
+                        ):
+                            diagnostic["request_index"] = exc.request_index
                     except Exception:
-                        permitted = False
-                emit(
+                        diagnostic["reason_code"] = "gate_error"
+                else:
+                    diagnostic["reason_code"] = "gate_unavailable"
+                if (
+                    not permitted
+                    and "request_index" not in diagnostic
+                    and len(decision.permission_requests) == 1
+                    and diagnostic.get("reason_code") in {"gate_denied", "request_revision"}
+                ):
+                    diagnostic["request_index"] = 0
+                denial_event = emit(
                     EngineEventType.PERMISSION_DECISION,
                     round_index=round_index,
-                    requests=decision.permission_requests,
+                    request_hash=_permission_digest(decision.permission_requests),
                     approved=permitted,
+                    **diagnostic,
                 )
-                if not permitted:
+                if token.is_cancelled():
                     acc.record_decision(replace(decision, intents=()))
                     for pending in decision.intents:
                         acc.skipped_intent_ids.append(pending.id)
-                        acc.add_incomplete(pending.id, round_index, "permission_denied")
+                        acc.add_incomplete(pending.id, round_index, "cancelled")
                         emit(
                             EngineEventType.INTENT_SKIPPED,
                             round_index=round_index,
                             intent_id=pending.id,
-                            reason="permission_denied",
+                            reason="cancelled",
                         )
-                    final_status = RunLifecycleStatus.FAILED
-                    final_reason = EngineStopReason.PLANNER_ABORTED
-                    final_error = "permission request denied"
+                    handle_cancel()
+                    break
+                if not permitted:
+                    permission_round_handled = True
+                    final_status, final_reason, final_error = self._handle_permission_denial(
+                        decision=decision,
+                        spec=objective_spec,
+                        acc=acc,
+                        run_id=effective_run_id,
+                        round_index=round_index,
+                        denial_seq=denial_event.seq,
+                        diagnostic=diagnostic,
+                        work_deadline=work_deadline,
+                        work_step_limit=work_step_limit,
+                        token=token,
+                        emit=emit,
+                        state_lock=state_lock,
+                        notify_state=notify_state,
+                        permission_window=permission_window,
+                    )
                     break
 
             if decision.intents and work_deadline.insufficient():
@@ -632,7 +786,11 @@ class ExplorationEngine:
             planned_steps = sum(item.max_steps for item in fit.kept)
             planned_tools = sum(item.max_tool_calls for item in fit.kept)
             acc.reserve(planned_intents, planned_steps, planned_tools)
-            round_outcome = self._execute_round_intents(
+            ordered = any(item.depends_on or item.inputs for item in fit.kept)
+            execute_round = (
+                self._execute_ordered_round_intents if ordered else self._execute_round_intents
+            )
+            round_kwargs = dict(
                 acc=acc,
                 intents=fit.kept,
                 run_id=effective_run_id,
@@ -645,6 +803,9 @@ class ExplorationEngine:
                 notify_state=notify_state,
                 deadline=work_deadline,
             )
+            if ordered:
+                round_kwargs["spec"] = objective_spec
+            round_outcome = execute_round(**round_kwargs)
 
             if token.is_cancelled():
                 handle_cancel()
@@ -689,9 +850,18 @@ class ExplorationEngine:
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
-        if final_status is RunLifecycleStatus.COMPLETED and (
-            final_reason is not EngineStopReason.PLANNER_COMPLETED
-            or needs_auth_assessment(acc.incomplete_work)
+        if (
+            final_status is RunLifecycleStatus.COMPLETED
+            and not permission_round_handled
+            and final_reason
+            not in {
+                EngineStopReason.PERMISSION_DENIED,
+                EngineStopReason.PERMISSION_RECOVERY_COMPLETED,
+            }
+            and (
+                final_reason is not EngineStopReason.PLANNER_COMPLETED
+                or needs_auth_assessment(acc.incomplete_work)
+            )
         ):
             # The synthesis gets the full reserve carved out of the overall deadline, even when
             # workers used all of the remaining work time (total run <= max_run + abandon grace).
@@ -717,6 +887,8 @@ class ExplorationEngine:
             handle_cancel()  # cancellation during synthesis still settles as CANCELLED
         final_state = acc.build_state()
         ended_at = self._timestamp()
+        if permission_window is not None:
+            permission_window.close()
         settlement_store.collect_outputs(
             effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots
         )
@@ -767,6 +939,448 @@ class ExplorationEngine:
         settled.set()
         notify_state()
         return result
+
+    def _handle_permission_denial(
+        self,
+        *,
+        decision: PlannerDecision,
+        spec: ObjectiveSpec,
+        acc: _RunAccumulator,
+        run_id: str,
+        round_index: int,
+        denial_seq: int,
+        diagnostic: Mapping[str, Any],
+        work_deadline: Deadline,
+        work_step_limit: int,
+        token: CancellationToken,
+        emit: Callable[..., EngineEvent],
+        state_lock: Lock,
+        notify_state: Callable[[], None],
+        permission_window: PermissionWindow | None,
+    ) -> tuple[RunLifecycleStatus, EngineStopReason, str]:
+        """One original round: independent pinned work, one revision, then original dependents."""
+        acc.record_decision(decision)
+        by_id = {item.id: item for item in decision.intents}
+        mapping = decision.permission_intents
+        valid_mapping = set(mapping) == set(range(len(decision.permission_requests))) and all(
+            ids
+            and all(
+                identifier in by_id
+                and decision.permission_requests[index]["tool"] in by_id[identifier].tools
+                for identifier in ids
+            )
+            for index, ids in mapping.items()
+        )
+        blocked = (
+            {identifier for ids in mapping.values() for identifier in ids}
+            if valid_mapping
+            else {item.id for item in decision.intents if item.tools}
+        )
+        changed = True
+        while changed:
+            previous = len(blocked)
+            blocked.update(
+                item.id
+                for item in decision.intents
+                if any(dep in blocked for dep in item.depends_on)
+            )
+            changed = len(blocked) != previous
+        skipped: set[str] = set()
+        scheduled: set[str] = set()
+
+        def skip(item: IntentTask, reason: str) -> None:
+            if item.id in skipped or item.id in scheduled:
+                return
+            skipped.add(item.id)
+            acc.skipped_intent_ids.append(item.id)
+            acc.add_incomplete(item.id, round_index, reason)
+            emit(
+                EngineEventType.INTENT_SKIPPED,
+                round_index=round_index,
+                intent_id=item.id,
+                reason=reason,
+            )
+
+        def completed(identifier: str) -> bool:
+            artifact = acc.worker_artifacts.get(identifier)
+            return bool(
+                artifact
+                and artifact.result.stop_reason is StopReason.COMPLETED
+                and artifact.result.final_text.strip()
+                and not artifact.result.error
+                and artifact.summary is not None
+                and artifact.summary.stop_reason is StopReason.COMPLETED
+                and not artifact.summary.error
+                and not artifact.summary.tool_error_count
+            )
+
+        def inputs_ready(item: IntentTask) -> bool:
+            expected = {"document_summary": 1, "document_comparison": 2}.get(item.profile_id)
+            if expected is None:
+                return not item.inputs
+            if len(item.inputs) != expected or item.tools or self._document_reader is None:
+                return False
+            snapshot = getattr(self._planner, "snapshot", None)
+            profile = snapshot.profiles.get(item.profile_id) if snapshot else None
+            if profile is None or profile.allowed_tools != ():
+                return False
+            try:
+                texts = [
+                    self._document_reader(identifier, spec.document_hashes[identifier])
+                    for identifier in item.inputs
+                ]
+            except (KeyError, OSError, ValueError):
+                return False
+            return all(len(text) <= 8192 for text in texts) if expected == 2 else True
+
+        def schedule(items: tuple[IntentTask, ...]) -> _RoundOutcome | None:
+            if not items:
+                return None
+            if token.is_cancelled():
+                for item in items:
+                    skip(item, "cancelled")
+                return None
+            if work_deadline.insufficient():
+                for item in items:
+                    skip(item, "timeout")
+                return None
+            remaining_intents = min(
+                spec.constraints.max_total_intents - acc.intents_executed - acc.reserved_intents,
+                spec.constraints.max_intents_per_round - len(scheduled),
+            )
+            fit = fit_intents_to_budget(
+                items,
+                remaining_intents=max(0, remaining_intents),
+                remaining_steps=max(0, work_step_limit - acc.steps_used - acc.reserved_steps),
+                remaining_tool_calls=max(
+                    0,
+                    spec.constraints.max_total_tool_calls
+                    - acc.tool_calls_used
+                    - acc.reserved_tool_calls,
+                ),
+            )
+            for item in fit.dropped:
+                skip(item, "budget")
+            if not fit.kept:
+                return None
+            acc.reserve(
+                len(fit.kept),
+                sum(i.max_steps for i in fit.kept),
+                sum(i.max_tool_calls for i in fit.kept),
+            )
+            scheduled.update(item.id for item in fit.kept)
+            return self._execute_round_intents(
+                acc=acc,
+                intents=fit.kept,
+                run_id=run_id,
+                round_index=round_index,
+                max_concurrency=spec.constraints.max_concurrency,
+                stop_on_worker_failure=spec.constraints.stop_on_worker_failure,
+                token=token,
+                emit=emit,
+                state_lock=state_lock,
+                notify_state=notify_state,
+                deadline=work_deadline,
+                instruction_overrides={
+                    item.id: item.instructions
+                    + "\n\nVerified prerequisite outputs:\n"
+                    + "\n".join(
+                        f"[{dep}] {acc.worker_artifacts[dep].result.final_text}"
+                        for dep in item.depends_on
+                    )
+                    for item in fit.kept
+                    if item.depends_on
+                },
+            )
+
+        independent = []
+        held = []
+        for item in decision.intents:
+            if item.id in blocked:
+                continue
+            if (
+                item.profile_id in {"document_summary", "document_comparison"}
+                and not item.depends_on
+            ):
+                if inputs_ready(item):
+                    independent.append(item)
+                else:
+                    skip(item, "input_unavailable")
+            else:
+                held.append(item)
+
+        code = diagnostic.get("reason_code", "gate_error")
+        request_index = diagnostic.get("request_index")
+        if permission_window is not None:
+            permission_window.record(
+                {
+                    "status": "original_denial",
+                    "run_id": run_id,
+                    "round": round_index,
+                    "denial_seq": denial_seq,
+                    "request_index": request_index,
+                    "reason_code": code,
+                    "original_batch": list(decision.permission_requests),
+                    "original_hash": _permission_digest(decision.permission_requests),
+                    "permission_intents": {str(index): list(ids) for index, ids in mapping.items()},
+                }
+            )
+        if code in {"gate_error", "gate_unavailable", "reviewer_unavailable"}:
+            for item in decision.intents:
+                skip(item, "permission_denied")
+            return RunLifecycleStatus.FAILED, EngineStopReason.PERMISSION_DENIED, code
+        eligible = (
+            permission_window is not None
+            and spec.constraints.max_permission_revisions == 1
+            and not token.is_cancelled()
+            and not work_deadline.insufficient()
+            and valid_mapping
+            and type(request_index) is int
+            and code in {"invalid_url", "url_scope_rejected", "gate_denied", "request_revision"}
+            and self._permission_recovery_gate is not None
+            and callable(getattr(self._planner, "revise_permission", None))
+            and all(identifier not in acc.worker_artifacts for identifier in mapping[request_index])
+            and permission_window.open()
+        )
+        revision_done = Event()
+        revision_result: dict[str, Any] = {}
+        review_deadline = work_deadline.child(
+            min(spec.constraints.planner_round_timeout_s or 300.0, 300.0),
+            label="permission_review",
+        )
+
+        if eligible:
+            original = decision.permission_requests[request_index]
+            source = {
+                "run_id": run_id,
+                "round": round_index,
+                "denial_seq": denial_seq,
+                "request_index": request_index,
+                "intent_ids": list(mapping[request_index]),
+                "original_hash": _permission_digest(original),
+            }
+
+            def revise() -> None:
+                try:
+                    with deadline_scope(review_deadline):
+                        candidate = self._planner.revise_permission(
+                            dict(original),
+                            request_index=request_index,
+                            reason_code=code,
+                            purpose=" ".join(by_id[i].profile_id for i in mapping[request_index]),
+                        )
+                    if (
+                        not permission_window.is_open()
+                        or token.is_cancelled()
+                        or review_deadline.insufficient()
+                    ):
+                        permission_window.record({**source, "status": "discarded"})
+                        return
+                    if not _valid_revision(original, candidate):
+                        permission_window.record({**source, "status": "invalid_revision"})
+                        return
+                    batch = list(decision.permission_requests)
+                    batch[request_index] = candidate
+                    candidate_hash = _permission_digest(candidate)
+                    comparison = _revision_comparison(original, candidate)
+                    permission_window.record(
+                        {
+                            **source,
+                            "status": "submitted",
+                            "original": original,
+                            "candidate": candidate,
+                            "candidate_hash": candidate_hash,
+                            "comparison": comparison,
+                        }
+                    )
+                    try:
+                        approved = self._permission_recovery_gate(
+                            tuple(batch),
+                            lambda grant: permission_window.commit(token, review_deadline, grant),
+                            {
+                                "request_index": request_index,
+                                "original_hash": source["original_hash"],
+                                "candidate_hash": candidate_hash,
+                                "comparison": comparison,
+                                "original": {
+                                    "tool": original["tool"],
+                                    "method": original["method"],
+                                "url": original["url"],
+                                    "max_calls": original["max_calls"],
+                                },
+                                "candidate": {
+                                    "tool": candidate["tool"],
+                                    "method": candidate["method"],
+                                    "url": candidate["url"],
+                                    "max_calls": candidate["max_calls"],
+                                },
+                            },
+                        )
+                        revision_code = "approved" if approved else "gate_denied"
+                    except PermissionRequestDenied as exc:
+                        revision_code = _denial_code(exc.code)
+                    except Exception:
+                        revision_code = "gate_error"
+                    if (
+                        not permission_window.is_open()
+                        or token.is_cancelled()
+                        or review_deadline.insufficient()
+                    ):
+                        revision_code = "discarded"
+                    revision_result.update(
+                        approved=revision_code == "approved",
+                        code=revision_code,
+                        candidate_hash=candidate_hash,
+                        original_hash=source["original_hash"],
+                    )
+                    permission_window.record(
+                        {
+                            **source,
+                            "status": revision_code,
+                            "candidate_hash": candidate_hash,
+                            "comparison": comparison,
+                        }
+                    )
+                except Exception:
+                    permission_window.record({**source, "status": "revision_failed"})
+                finally:
+                    revision_done.set()
+
+            Thread(target=revise, daemon=True, name="permission-revision").start()
+
+        independent_outcome = schedule(tuple(independent))
+        if independent_outcome and independent_outcome.worker_failed:
+            if permission_window is not None:
+                permission_window.close()
+            for item in decision.intents:
+                if item.id in blocked or item in held:
+                    skip(item, "input_unavailable" if item.depends_on else "permission_denied")
+            return (
+                RunLifecycleStatus.FAILED,
+                EngineStopReason.WORKER_FAILED,
+                independent_outcome.failure_detail,
+            )
+        revision_code = "revision_failed"
+        if eligible:
+            while not revision_done.wait(_POLL_S):
+                if token.is_cancelled() or review_deadline.insufficient():
+                    permission_window.close()
+                    break
+            if (
+                revision_done.is_set()
+                and not token.is_cancelled()
+                and not review_deadline.insufficient()
+            ):
+                revision_code = revision_result.get("code", "revision_failed")
+            if revision_done.is_set():
+                emit(
+                    EngineEventType.PERMISSION_DECISION,
+                    round_index=round_index,
+                    original_denial_seq=denial_seq,
+                    original_hash=revision_result.get("original_hash", ""),
+                    candidate_hash=revision_result.get("candidate_hash", ""),
+                    approved=revision_code == "approved",
+                    approval_mode=self._permission_approval_mode,
+                    revision_status=(
+                        "approved"
+                        if revision_code == "approved"
+                        else "discarded"
+                        if revision_code == "discarded"
+                        else "denied"
+                        if revision_code in {"reviewer_declined", "gate_denied"}
+                        else "failed"
+                    ),
+                    **(
+                        {"reason_code": revision_code}
+                        if revision_code in {member.value for member in PermissionDenialCode}
+                        else {}
+                    ),
+                )
+            permission_window.close()
+
+        if token.is_cancelled():
+            for item in decision.intents:
+                if item.id not in scheduled:
+                    skip(item, "cancelled")
+            return RunLifecycleStatus.CANCELLED, EngineStopReason.CANCELLED, token.reason
+        if revision_result.get("code") in {
+            "gate_error",
+            "gate_unavailable",
+            "reviewer_unavailable",
+        }:
+            for item in decision.intents:
+                if item.id in blocked or item in held:
+                    skip(item, "permission_denied")
+            return (
+                RunLifecycleStatus.FAILED,
+                EngineStopReason.PERMISSION_DENIED,
+                revision_result["code"],
+            )
+
+        approved = revision_code == "approved"
+        if approved:
+            pending = [item for item in decision.intents if item.id in blocked or item in held]
+            while pending:
+                ready = [item for item in pending if all(completed(dep) for dep in item.depends_on)]
+                if not ready:
+                    break
+                for item in ready:
+                    pending.remove(item)
+                executable = []
+                for item in ready:
+                    if any(by_id.get(dep) is None or by_id[dep].inputs for dep in item.depends_on):
+                        # Pinned document output is deliberately absent from the public
+                        # artifact. A completion marker is not a usable prerequisite.
+                        skip(item, "input_unavailable")
+                    elif inputs_ready(item):
+                        executable.append(item)
+                    else:
+                        skip(item, "input_unavailable")
+                outcome = schedule(tuple(executable))
+                if token.is_cancelled():
+                    return RunLifecycleStatus.CANCELLED, EngineStopReason.CANCELLED, token.reason
+                if outcome and outcome.worker_failed:
+                    for item in pending:
+                        skip(item, "input_unavailable")
+                    return (
+                        RunLifecycleStatus.FAILED,
+                        EngineStopReason.WORKER_FAILED,
+                        outcome.failure_detail,
+                    )
+            for item in pending:
+                skip(item, "input_unavailable")
+        else:
+            for item in decision.intents:
+                if item.id in blocked or item in held:
+                    skip(item, "input_unavailable" if item.depends_on else "permission_denied")
+
+        if work_deadline.insufficient() or (independent_outcome and independent_outcome.timed_out):
+            return (
+                RunLifecycleStatus.COMPLETED,
+                EngineStopReason.DEADLINE_EXCEEDED,
+                "time budget exhausted",
+            )
+        if approved and all(completed(item.id) for item in decision.intents):
+            return RunLifecycleStatus.COMPLETED, EngineStopReason.PERMISSION_RECOVERY_COMPLETED, ""
+        if approved and any(
+            w.round_index == round_index and w.reason == "budget" for w in acc.incomplete_work
+        ):
+            return (
+                RunLifecycleStatus.COMPLETED,
+                EngineStopReason.MAX_TOTAL_STEPS,
+                "work budget exhausted",
+            )
+        if approved:
+            return (
+                RunLifecycleStatus.COMPLETED,
+                EngineStopReason.MAX_ROUNDS,
+                "original work unfinished",
+            )
+        return (
+            RunLifecycleStatus.COMPLETED,
+            EngineStopReason.PERMISSION_DENIED,
+            "permission request denied",
+        )
 
     def _finalize_synthesis(
         self,
@@ -847,6 +1461,138 @@ class ExplorationEngine:
             assessed_outcome=acc.assessed_outcome,
         )
 
+    def _execute_ordered_round_intents(
+        self,
+        *,
+        spec: ObjectiveSpec,
+        acc: _RunAccumulator,
+        intents: tuple[IntentTask, ...],
+        run_id: str,
+        round_index: int,
+        max_concurrency: int,
+        stop_on_worker_failure: bool,
+        token: CancellationToken,
+        emit: Callable[..., EngineEvent],
+        state_lock: Lock,
+        notify_state: Callable[[], None],
+        deadline: Deadline,
+    ) -> _RoundOutcome:
+        """Respect same-round prerequisites while reusing the ordinary worker executor."""
+        pending = list(intents)
+        by_id = {item.id: item for item in intents}
+        progressed = failed = timed_out = False
+        failure_detail = ""
+
+        def clean(identifier: str) -> bool:
+            artifact = acc.worker_artifacts.get(identifier)
+            return bool(
+                artifact
+                and artifact.result.stop_reason is StopReason.COMPLETED
+                and artifact.result.final_text.strip()
+                and not artifact.result.error
+                and artifact.summary is not None
+                and artifact.summary.stop_reason is StopReason.COMPLETED
+                and not artifact.summary.error
+                and not artifact.summary.tool_error_count
+            )
+
+        def skip(item: IntentTask, reason: str) -> None:
+            acc.release_reservation(1, item.max_steps, item.max_tool_calls)
+            acc.skipped_intent_ids.append(item.id)
+            acc.add_incomplete(item.id, round_index, reason)
+            emit(
+                EngineEventType.INTENT_SKIPPED,
+                round_index=round_index,
+                intent_id=item.id,
+                reason=reason,
+            )
+
+        while pending:
+            if token.is_cancelled() or (failed and stop_on_worker_failure):
+                for item in pending:
+                    skip(item, "cancelled" if token.is_cancelled() else "skipped")
+                break
+            present = {item.id for item in pending}
+            ready = [item for item in pending if not any(dep in present for dep in item.depends_on)]
+            if not ready:
+                for item in pending:
+                    skip(item, "input_unavailable")
+                break
+            for item in ready:
+                pending.remove(item)
+            runnable: list[IntentTask] = []
+            overrides: dict[str, str] = {}
+            for item in ready:
+                if any(
+                    by_id.get(dep) is None or by_id[dep].inputs or not clean(dep)
+                    for dep in item.depends_on
+                ):
+                    skip(item, "input_unavailable")
+                    continue
+                if item.inputs:
+                    expected = {"document_summary": 1, "document_comparison": 2}.get(
+                        item.profile_id
+                    )
+                    snapshot = getattr(self._planner, "snapshot", None)
+                    profile = snapshot.profiles.get(item.profile_id) if snapshot else None
+                    if (
+                        expected is None
+                        or len(item.inputs) != expected
+                        or item.tools
+                        or profile is None
+                        or profile.allowed_tools != ()
+                        or self._document_reader is None
+                    ):
+                        skip(item, "input_unavailable")
+                        continue
+                    try:
+                        texts = [
+                            self._document_reader(identifier, spec.document_hashes[identifier])
+                            for identifier in item.inputs
+                        ]
+                        if expected == 2 and any(len(text) > 8192 for text in texts):
+                            raise ValueError("input_unavailable")
+                    except (KeyError, OSError, ValueError):
+                        skip(item, "input_unavailable")
+                        continue
+                if item.depends_on:
+                    overrides[item.id] = (
+                        item.instructions
+                        + "\n\nVerified prerequisite outputs:\n"
+                        + "\n".join(
+                            f"[{dep}] {acc.worker_artifacts[dep].result.final_text}"
+                            for dep in item.depends_on
+                        )
+                    )
+                runnable.append(item)
+            if not runnable:
+                continue
+            phase = self._execute_round_intents(
+                acc=acc,
+                intents=tuple(runnable),
+                run_id=run_id,
+                round_index=round_index,
+                max_concurrency=max_concurrency,
+                stop_on_worker_failure=stop_on_worker_failure,
+                token=token,
+                emit=emit,
+                state_lock=state_lock,
+                notify_state=notify_state,
+                deadline=deadline,
+                instruction_overrides=overrides,
+            )
+            progressed |= phase.progressed
+            timed_out |= phase.timed_out
+            if phase.worker_failed:
+                failed = True
+                failure_detail = phase.failure_detail
+        return _RoundOutcome(
+            progressed=progressed,
+            worker_failed=failed,
+            failure_detail=failure_detail,
+            timed_out=timed_out,
+        )
+
     def _execute_round_intents(
         self,
         *,
@@ -861,6 +1607,7 @@ class ExplorationEngine:
         state_lock: Lock,
         notify_state: Callable[[], None],
         deadline: Deadline | None = None,
+        instruction_overrides: Mapping[str, str] | None = None,
     ) -> _RoundOutcome:
         work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
         for item in intents:
@@ -930,7 +1677,9 @@ class ExplorationEngine:
             try:
                 with deadline_scope(work_deadline):
                     artifact = self._worker.execute_intent(
-                        item,
+                        replace(item, instructions=instruction_overrides[item.id])
+                        if instruction_overrides and item.id in instruction_overrides
+                        else item,
                         run_id=run_id,
                         round_index=round_index,
                         event_callback=on_worker_event,
@@ -952,7 +1701,11 @@ class ExplorationEngine:
                     late = closed.is_set()
                     if not late:
                         results[item.id] = None
-                        worker_errors[item.id] = f"{type(exc).__name__}: {exc}"
+                        worker_errors[item.id] = (
+                            "input_unavailable"
+                            if isinstance(exc, ValueError) and str(exc) == "input_unavailable"
+                            else f"{type(exc).__name__}: {exc}"
+                        )
                 if late:
                     discard_late(item, "error")
                 elif stop_on_worker_failure:
@@ -1013,7 +1766,8 @@ class ExplorationEngine:
                 if token.is_cancelled():
                     code, reason = "cancelled", "cancelled"
                 elif item.id in worker_errors:
-                    code, reason = "worker_error", worker_errors[item.id]
+                    reason = worker_errors[item.id]
+                    code = "input_unavailable" if reason == "input_unavailable" else "worker_error"
                 elif item.id in timed_out_ids:
                     code, reason = "timeout", "time budget exhausted"
                 else:
@@ -1032,9 +1786,7 @@ class ExplorationEngine:
                 continue
 
             summary = _ensure_summary(item, artifact, round_index)
-            made_progress = acc.record_summary(
-                item, summary, artifact.masked_transactions
-            )
+            made_progress = acc.record_summary(item, summary, artifact.masked_transactions)
             if summary.progressed is not made_progress:
                 summary = replace(summary, progressed=made_progress)
                 acc.summaries[-1] = summary
@@ -1196,8 +1948,7 @@ def _query_values(raw_url: str) -> dict[str, tuple[str, ...]] | None:
     try:
         query = urlsplit(raw_url).query
         return {
-            key: tuple(values)
-            for key, values in parse_qs(query, keep_blank_values=True).items()
+            key: tuple(values) for key, values in parse_qs(query, keep_blank_values=True).items()
         }
     except ValueError:
         return None
@@ -1250,18 +2001,14 @@ def _has_same_worker_get_query_probe(
     # The reflected verifier records baseline, then probe, then browser evidence.
     # Its Finding.target deliberately omits the query, so only the referenced
     # HTTP transaction order and actual captured queries can identify the probe.
-    evidenced_http_ids = [
-        ref.call_id for ref in finding.evidence if ref.call_id in eligible
-    ]
+    evidenced_http_ids = [ref.call_id for ref in finding.evidence if ref.call_id in eligible]
     for probe_index in range(1, len(evidenced_http_ids)):
         probe_id = evidenced_http_ids[probe_index]
         probe_query = eligible[probe_id]
         probe_other = {key: val for key, val in probe_query.items() if key != parameter}
         for baseline_id in evidenced_http_ids[:probe_index]:
             baseline_query = eligible[baseline_id]
-            baseline_other = {
-                key: val for key, val in baseline_query.items() if key != parameter
-            }
+            baseline_other = {key: val for key, val in baseline_query.items() if key != parameter}
             if (
                 baseline_other == probe_other
                 and baseline_query[parameter] != probe_query[parameter]
@@ -1290,9 +2037,7 @@ def _assess_xss_candidate(
     if clean_target is None:
         return unverified
     successful_ids = {
-        activity.call_id
-        for activity in summary.tool_activities
-        if activity.status is ToolStatus.OK
+        activity.call_id for activity in summary.tool_activities if activity.status is ToolStatus.OK
     } & set(summary.evidence_ids)
     matched: list[Finding] = []
     for finding in summary.findings:
@@ -1325,6 +2070,23 @@ def _assess_xss_candidate(
         reason_code=selected.reason_code or "XSS_CANDIDATE_FINDING",
         evidence_call_ids=tuple(dict.fromkeys(ref.call_id for ref in selected.evidence)),
     )
+
+
+def unconfirmed_required_work(spec, artifacts, incomplete_work):
+    """Required work with no independently identifiable clean worker completion."""
+    incomplete_ids = {w.intent_id for w in incomplete_work}
+    completed_ids = {
+        intent_id
+        for intent_id, artifact in artifacts.items()
+        if (s := artifact.summary) is not None
+        and s.intent_id == intent_id == artifact.intent_id
+        and artifact.result.stop_reason is StopReason.COMPLETED
+        and s.stop_reason is StopReason.COMPLETED
+        and not (artifact.result.error or s.error or s.tool_error_count)
+        and intent_id not in incomplete_ids
+        and all(a.status is ToolStatus.OK for a in s.tool_activities)
+    }
+    return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
 
 
 class _RunAccumulator:
@@ -1440,24 +2202,13 @@ class _RunAccumulator:
         """Record unmet obligations at settlement; never schedule work from this review."""
         if not spec.required_work:
             return
-        incomplete_ids = {w.intent_id for w in self.incomplete_work}
-        completed_ids = {
-            intent_id
-            for intent_id, artifact in self.worker_artifacts.items()
-            if (s := artifact.summary) is not None
-            and s.intent_id == intent_id == artifact.intent_id
-            and artifact.result.stop_reason is StopReason.COMPLETED
-            and s.stop_reason is StopReason.COMPLETED
-            and not (artifact.result.error or s.error or s.tool_error_count)
-            and intent_id not in incomplete_ids
-            and all(a.status is ToolStatus.OK for a in s.tool_activities)
-        }
-        for work_id, alternatives in spec.required_work.items():
-            if completed_ids.isdisjoint(alternatives):
-                self.add_incomplete(
-                    work_id, self.round_index, "required_work_unfinished",
-                    "No clean completion recorded for: " + ", ".join(alternatives),
-                )
+        for work_id in unconfirmed_required_work(spec, self.worker_artifacts, self.incomplete_work):
+            self.add_incomplete(
+                work_id,
+                self.round_index,
+                "required_work_unfinished",
+                "No clean completion recorded for: " + ", ".join(spec.required_work[work_id]),
+            )
 
     def record_planner_cost(self, steps: int, tool_calls: int) -> None:
         self.planner_steps_used += steps
@@ -1574,7 +2325,8 @@ class _RunAccumulator:
                     new_observations = True
 
         login_failures = [
-            act for act in summary.tool_activities
+            act
+            for act in summary.tool_activities
             if act.tool_name == "browser_login" and act.status is not ToolStatus.OK
         ]
         if login_failures:

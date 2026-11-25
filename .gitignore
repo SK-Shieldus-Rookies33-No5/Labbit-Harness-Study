@@ -8,3 +8,4 @@ work/
 .ruff_cache/
 .codegraph/
 .local-tools/
+/resources/xss/reference_payloads.txt

@@ -40,6 +40,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     playwright_browser_observer,
 )
 from base_harness.tools.builtin.xss.canary_tool import xss_canary_transfer_tool
+from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 
@@ -453,10 +454,14 @@ class XssFlow:
         impact_max_cases: int = 0,
         marker_prefix: str = "",
         max_probes: int = 1,
+        payload_portfolio: str = "core",
         canary_cookie_transfer: bool = False,
     ) -> None:
-        if type(max_probes) is not int or not 1 <= max_probes <= 3:
-            raise ValueError("max_probes must be between 1 and 3")
+        if payload_portfolio not in {"core", "expanded"}:
+            raise ValueError("payload_portfolio must be core or expanded")
+        max_allowed = 3 if payload_portfolio == "core" else MAX_EXPANDED_PROBES
+        if type(max_probes) is not int or not 1 <= max_probes <= max_allowed:
+            raise ValueError(f"max_probes must be between 1 and {max_allowed}")
         self.url = url
         self.parameter = parameter
         self.mode = mode
@@ -465,6 +470,7 @@ class XssFlow:
         self.impact_max_cases = impact_max_cases
         self.marker_prefix = marker_prefix
         self.max_probes = max_probes
+        self.payload_portfolio = payload_portfolio
         self.canary_cookie_transfer = canary_cookie_transfer
         self.probe_id: str | None = None
         self.marker = "xssMarker" + uuid4().hex[:12]
@@ -530,6 +536,8 @@ class XssFlow:
                 arguments["marker_prefix"] = self.marker_prefix
             if self.max_probes > 1:
                 arguments["max_probes"] = self.max_probes
+            if self.payload_portfolio != "core":
+                arguments["payload_portfolio"] = self.payload_portfolio
             return _call(
                 "plan",
                 "xss_probe_plan",
@@ -842,6 +850,7 @@ def _run_attempt(
         impact_max_cases=args.impact_max_cases if args.characterize_impact else 0,
         marker_prefix=marker_prefix,
         max_probes=args.max_probes,
+        payload_portfolio=getattr(args, "payload_portfolio", "core"),
         canary_cookie_transfer=canary_enabled,
     )
     max_probe_calls = 3 + 3 * args.max_probes
@@ -913,7 +922,8 @@ def _run_attempt(
         if event["event"] == "tool_result"
     }
     browser_error = None
-    for browser_id in ("browser", "browser_2", "browser_3"):
+    for index in range(1, args.max_probes + 1):
+        browser_id = "browser" if index == 1 else f"browser_{index}"
         browser_result = results.get(browser_id, {})
         if browser_result.get("status") != "error":
             continue
@@ -957,6 +967,7 @@ def _run_attempt(
         "browser_versioned_font_paths": list(versioned_font_paths),
         "browser_external_static_origins": list(external_static_origins),
         "parameter": args.parameter,
+        "payload_portfolio": getattr(args, "payload_portfolio", "core"),
         "preserved_original_value": bool(marker_prefix),
         "input_source": (
             "raw_request_clipboard"
@@ -1165,9 +1176,13 @@ def main(argv: list[str] | None = None) -> int:
         help="After a verified XSS FAIL, run a bounded same-path syntax/capability profile",
     )
     parser.add_argument(
-        "--max-probes", type=int, choices=range(1, 4), default=1,
-        metavar="1..3",
-        help="Maximum vetted execution payloads to try per input (default: 1)",
+        "--max-probes", type=int, choices=range(1, MAX_EXPANDED_PROBES + 1), default=1,
+        metavar=f"1..{MAX_EXPANDED_PROBES}",
+        help="Maximum vetted execution payloads to try per input (default: 1; core max: 3)",
+    )
+    parser.add_argument(
+        "--payload-portfolio", choices=("core", "expanded"), default="core",
+        help="Core templates or a bounded expanded portfolio inspired by the reference corpus",
     )
     parser.add_argument(
         "--canary-cookie-transfer", action="store_true",
@@ -1191,6 +1206,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", type=Path, default=Path("work/xss-url-checks"))
     args = parser.parse_args(argv)
+    if args.payload_portfolio == "core" and args.max_probes > 3:
+        parser.error("--max-probes above 3 requires --payload-portfolio expanded")
     if args.capture_phpsessid_proxy != bool(args.capture_auth_marker):
         parser.error("--capture-phpsessid-proxy requires --capture-auth-marker, and vice versa")
 

@@ -233,8 +233,11 @@ def test_only_linked_record_keys_or_explicit_seed_values_are_preserved(
     candidate = next(item for item in candidates if item["parameter"] == parameter)
     prefixes: list[str] = []
 
-    def run_attempt(_args, *, marker_prefix: str, **_kwargs):
+    def run_attempt(
+        _args, *, marker_prefix: str, browser_query_paths: tuple[str, ...], **_kwargs
+    ):
         prefixes.append(marker_prefix)
+        assert browser_query_paths == ()
         return {
             "verdict": "REVIEW",
             "reason_code": "XSS_EVIDENCE_INCOMPLETE",

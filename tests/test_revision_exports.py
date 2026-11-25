@@ -4,7 +4,6 @@ import csv
 import hashlib
 import io
 import json
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 from zipfile import ZipFile
@@ -358,12 +357,13 @@ def test_default_zip_and_csv_golden_bytes(tmp_path):
         evidence_snapshots=(snap,),
     )
     data, _ = build_evidence_zip_bytes(result)
-    assert sha(data) == "6a44481c295f0de19a13484c3aa552ae6a3bd8bd25760134162a8dabbfd87eb2"
+    assert sha(data) == "6d653c9c62bea8415093fe6c92851861aeaa8364cfee8e0611bf1a463dda15f9"
     assert (
         sha(render_vulnerabilities_csv(result)[0].encode())
         == "0e6c26c9176f0c90fa4c2a2ca35ce89bcb93babec7475af6cb923d01d979edbb"
     )
     files = members(data)
+    assert json.loads(files["manifest.json"])["objective_outcome"] == "incomplete"
     assert (
         "trace.json" not in files
         and json.loads(files["manifest.json"])["schema_version"] == "base-harness-export-1"

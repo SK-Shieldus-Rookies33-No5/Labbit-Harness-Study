@@ -1183,7 +1183,33 @@ class RunDB:
                 )
             return cls(raw) if isinstance(cls, type) and issubclass(cls, Enum) else raw
 
-        doc = json.loads(self.report(run, "json", revision))
+        # Select report and verdict from the same read snapshot. A past revision
+        # must never borrow a later operator correction from the current head.
+        with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            self.identity(db, run)
+            row = db.execute(
+                "SELECT CASE WHEN length(json)<=? THEN json END, revision=head "
+                "FROM public_reports, archive WHERE revision=coalesce(?,head)",
+                (MAX_REPORT, revision),
+            ).fetchone()
+            if row is None:
+                raise KeyError("report revision not published")
+            if row[0] is None:
+                raise ValueError("report exceeds read limit")
+            doc = json.loads(row[0])
+            ref = (doc.get("settlement") or {}).get("id")
+            decision = db.execute(
+                "SELECT body FROM decisions WHERE run=? AND id=CASE WHEN ? THEN "
+                "(SELECT current FROM runs WHERE run=?) ELSE ? END",
+                (run, row[1], run, ref),
+            ).fetchone()
+            if decision is None:
+                raise ValueError("published decision missing")
+            doc["settlement"] = json.loads(decision[0])
+            doc["status"] = doc["settlement"]["status"]
+            doc["stop_reason"] = doc["settlement"]["stop_reason"]
         if doc["run_id"] != run:
             raise ValueError("wrong report run")
         for row in doc["state"].get("summaries", []):
