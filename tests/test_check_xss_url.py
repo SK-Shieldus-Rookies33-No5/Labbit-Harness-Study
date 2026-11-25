@@ -6,7 +6,9 @@ import argparse
 import io
 import json
 import subprocess
+from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -27,6 +29,7 @@ from base_harness.tools.builtin.xss.canary_transfer import (
     CanaryTransferResult,
     canary_transfer_script,
 )
+from base_harness.tools.builtin.xss.payload_portfolio import candidate_templates
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import Message, Verdict
 from examples.check_xss_url import (
@@ -183,6 +186,9 @@ def test_expanded_flow_passes_bounded_portfolio_to_planner() -> None:
     )
     flow.complete([], [])
     flow.complete([], [])
+    calibration_call = flow.complete([], []).message.tool_calls[0]
+    assert calibration_call.name == "http_request"
+    assert calibration_call.id == "calibration"
     plan_call = flow.complete([], []).message.tool_calls[0]
     assert plan_call.name == "xss_probe_plan"
     assert plan_call.arguments["max_probes"] == 16
@@ -190,6 +196,290 @@ def test_expanded_flow_passes_bounded_portfolio_to_planner() -> None:
 
     with pytest.raises(ValueError, match="between 1 and 3"):
         XssFlow("https://example.invalid/search?q=hello", "q", "reflected", max_probes=4)
+
+
+def test_expanded_flow_uses_filter_feedback_to_try_another_family_next() -> None:
+    flow = XssFlow(
+        "https://example.invalid/search?q=hello", "q", "reflected",
+        max_probes=3, payload_portfolio="expanded",
+    )
+
+    def msg(call_id: str, data: dict) -> Message:
+        return Message(
+            "tool",
+            content=(
+                f"[call_id={call_id} status=ok]\n"
+                "<<<UNTRUSTED_TOOL_OUTPUT abcdef0123456789>>>\n"
+                + json.dumps(data)
+                + "\n<<<END_UNTRUSTED_TOOL_OUTPUT abcdef0123456789>>>"
+            ),
+            tool_call_id=call_id,
+        )
+
+    for _ in range(4):
+        flow.complete([], [])
+    probes = [
+        ("xssProbe12345678", "img"),
+        ("xssProbe87654321", "img"),
+        ("xssProbe11223344", "script"),
+    ]
+    plan = {
+        "plan_status": "ready", "source_call_id": "marker", "mode": "reflected",
+        "max_probe_requests": 3, "target": "https://example.invalid:443/search",
+        "probes": [
+            {
+                "probe_id": probe_id, "template_id": f"test_{index}",
+                "family": family, "variant_kind": "core",
+                "request_tool": "http_request",
+                "request_arguments": {"url": f"https://example.invalid/search?q={probe_id}"},
+            }
+            for index, (probe_id, family) in enumerate(probes)
+        ],
+    }
+    assert flow.complete([msg("plan", plan)], []).message.tool_calls[0].id == "probe"
+    assert flow.complete([msg("probe", {})], []).message.tool_calls[0].id == "browser"
+    assert flow.complete([msg("browser", {})], []).message.tool_calls[0].id == "verify"
+    feedback_call = flow.complete([
+        msg("browser", {}),
+        msg("verify", {"verdict": "PASS", "reason_code": "XSS_BROWSER_SAFE_RENDER"}),
+    ], []).message.tool_calls[0]
+    assert (feedback_call.id, feedback_call.name) == ("feedback", "xss_probe_feedback")
+    next_call = flow.complete([msg("feedback", {
+        "status": "OBSERVED", "tag_stripped_possible": True,
+        "exact_reflection": False, "html_escaped_reflection": False,
+    })], []).message.tool_calls[0]
+    assert (next_call.id, next_call.name) == ("probe_3", "http_request")
+    assert flow.probe_history[0]["filter_feedback"]["tag_stripped_possible"] is True
+
+
+def test_time_budget_stops_before_first_payload() -> None:
+    flow = XssFlow(
+        "https://example.invalid/search?q=hello", "q", "reflected",
+        deadline_monotonic=0,
+    )
+    for _ in range(3):
+        flow.complete([], [])
+    response = flow.complete([_plan_message(True)], [])
+    assert response.message.tool_calls[0].name == "xss_verify_reflected"
+    assert flow.budget_stop_reason == "time_budget"
+    assert flow.payload_attempted is False
+
+
+def test_expired_time_budget_before_first_run_returns_review(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ticks = iter((0.0, 2.0))
+    monkeypatch.setattr(
+        cli_module, "time", SimpleNamespace(monotonic=lambda: next(ticks, 2.0))
+    )
+    assert main([
+        "--url", "https://example.invalid/search?q=hello", "--parameter", "q",
+        "--repeat-safe", "--time-budget-seconds", "1", "--out-dir", str(tmp_path),
+    ]) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["verdict"] == "REVIEW"
+    assert summary["payload_attempted"] is False
+    assert summary["probe_request_count"] == 0
+    assert summary["recovery"]["attempt_count"] == 0
+
+
+def test_all_applicable_dom_probes_do_not_look_budget_exhausted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A catalog-wide request may have fewer applicable DOM templates than its cap."""
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="<html><body><div id='app'></div></body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
+        is_probe = "__xss_probe_" in request.display_url
+        return BrowserObservationResult(
+            observation_complete=True,
+            render_mode="text" if is_probe else "undetermined",
+            literal_value_visible=is_probe,
+            dom_element_created=False,
+            probe_executed=False,
+            reproduced_after_reload=True,
+            probe_before_render=None,
+            probe_after_render=None,
+            probe_after_reload=None,
+            requests_seen=2,
+            observation_window_ms=1000,
+        )
+
+    original_tools = cli_module.default_tools
+
+    def offline_tools(store, limits, **kwargs):
+        return original_tools(store, limits, transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(cli_module, "default_tools", offline_tools)
+    monkeypatch.setattr(cli_module, "_bounded_browser", observe)
+    applicable_count = len(candidate_templates("dom_fragment"))
+    args = argparse.Namespace(
+        url="https://example.invalid/app#/search?q=hello", parameter="q", mode="dom",
+        characterize_impact=False, impact_max_cases=3,
+        max_probes=applicable_count,
+        requested_max_probes=cli_module.MAX_EXPANDED_PROBES,
+        payload_portfolio="expanded", raw_request_clipboard=False,
+        raw_request_stdin=False, capture_phpsessid_proxy=False,
+    )
+    summary = cli_module._run_attempt(
+        args,
+        run_dir=tmp_path,
+        clean_target="https://example.invalid/app",
+        allowed_host="example.invalid:443",
+        target_path="/app",
+        input_location="fragment_query",
+        browser_asset_paths=(), browser_read_paths=(), browser_query_paths=(),
+        versioned_font_paths=(), external_static_origins=(),
+        marker_prefix="", auth_store=None, auth_context_id="",
+    )
+    assert summary["stop_reason"] == "completed"
+    assert summary["probe_request_count"] == applicable_count, summary
+    assert summary["probe_plan"]["available_template_count"] == applicable_count
+    assert summary["probe_plan"]["coverage_complete"] is True
+    assert summary["verdict"] == "PASS"
+    assert summary["budget_exhausted"] is False
+
+
+@pytest.mark.parametrize(
+    ("max_probes", "requested_max_probes", "expected_verdict", "budget_exhausted"),
+    [
+        (2, 2, "PASS", False),
+        (2, cli_module.MAX_EXPANDED_PROBES, "REVIEW", True),
+        (cli_module.MAX_EXPANDED_PROBES, cli_module.MAX_EXPANDED_PROBES, "PASS", False),
+    ],
+)
+def test_expanded_reflected_flow_uses_same_run_filter_feedback(
+    tmp_path: Path, monkeypatch,
+    max_probes: int, requested_max_probes: int,
+    expected_verdict: str, budget_exhausted: bool,
+) -> None:
+    """Calibration and probe response classification must use the Harness evidence chain."""
+    def respond(request: httpx.Request) -> httpx.Response:
+        value = parse_qs(urlsplit(str(request.url)).query)["q"][0]
+        return httpx.Response(
+            200,
+            text=f"<html><body>{escape(value)}</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
+        is_probe = "__xss_probe_" in request.display_url
+        return BrowserObservationResult(
+            observation_complete=True,
+            render_mode="text" if is_probe else "undetermined",
+            literal_value_visible=is_probe,
+            dom_element_created=False,
+            probe_executed=False,
+            reproduced_after_reload=True,
+            probe_before_render=None,
+            probe_after_render=None,
+            probe_after_reload=None,
+            requests_seen=2,
+            observation_window_ms=1000,
+        )
+
+    original_tools = cli_module.default_tools
+
+    def offline_tools(store, limits, **kwargs):
+        return original_tools(store, limits, transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(cli_module, "default_tools", offline_tools)
+    monkeypatch.setattr(cli_module, "_bounded_browser", observe)
+    args = argparse.Namespace(
+        url="https://example.invalid/search?q=hello", parameter="q", mode="reflected",
+        characterize_impact=False, impact_max_cases=3,
+        max_probes=max_probes, requested_max_probes=requested_max_probes,
+        payload_portfolio="expanded",
+        raw_request_clipboard=False, raw_request_stdin=False,
+        capture_phpsessid_proxy=False,
+    )
+    summary = cli_module._run_attempt(
+        args,
+        run_dir=tmp_path,
+        clean_target="https://example.invalid/search",
+        allowed_host="example.invalid:443",
+        target_path="/search",
+        input_location="query",
+        browser_asset_paths=(), browser_read_paths=(), browser_query_paths=(),
+        versioned_font_paths=(), external_static_origins=(),
+        marker_prefix="", auth_store=None, auth_context_id="",
+    )
+    assert summary["tool_statuses"]["calibration"] == "ok"
+    assert summary["probe_plan"]["filter_profile"]["status"] == "OBSERVED"
+    assert summary["probe_plan"]["filter_profile"]["transformations"]["lt"] == "html_entity"
+    assert summary["tool_statuses"]["feedback"] == "ok"
+    assert summary["probe_attempts"][0]["filter_feedback"]["html_escaped_reflection"] is True
+    assert summary["probe_request_count"] == max_probes
+    assert summary["verdict"] == expected_verdict
+    assert summary["budget_exhausted"] is budget_exhausted
+    if budget_exhausted:
+        assert summary["reason_code"] == "XSS_PROBE_BUDGET_EXHAUSTED"
+
+
+def test_long_query_expanded_plan_executes_every_probe_without_output_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the selected q value changes even when another normal query is long."""
+    ordinary_value = "k" * 3000
+    target = "https://example.invalid/search"
+    url = target + "?q=hello&ordinary=" + ordinary_value
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested = str(request.url)
+        sent.append(requested)
+        value = parse_qs(urlsplit(requested).query)["q"][0]
+        return httpx.Response(
+            200, text=f"<html><body>{escape(value)}</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
+        is_probe = "__xss_probe_" in request.display_url
+        return BrowserObservationResult(
+            observation_complete=True,
+            render_mode="text" if is_probe else "undetermined",
+            literal_value_visible=is_probe, dom_element_created=False,
+            probe_executed=False, reproduced_after_reload=True,
+            probe_before_render=None, probe_after_render=None,
+            probe_after_reload=None, requests_seen=2,
+            observation_window_ms=1000,
+        )
+
+    original_tools = cli_module.default_tools
+
+    def offline_tools(store, limits, **kwargs):
+        return original_tools(store, limits, transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(cli_module, "default_tools", offline_tools)
+    monkeypatch.setattr(cli_module, "_bounded_browser", observe)
+    args = argparse.Namespace(
+        url=url, parameter="q", mode="reflected", characterize_impact=False,
+        impact_max_cases=3, max_probes=cli_module.MAX_EXPANDED_PROBES,
+        requested_max_probes=cli_module.MAX_EXPANDED_PROBES,
+        payload_portfolio="expanded", raw_request_clipboard=False,
+        raw_request_stdin=False, capture_phpsessid_proxy=False,
+    )
+    summary = cli_module._run_attempt(
+        args, run_dir=tmp_path, clean_target=target,
+        allowed_host="example.invalid:443", target_path="/search",
+        input_location="query", browser_asset_paths=(), browser_read_paths=(),
+        browser_query_paths=(), versioned_font_paths=(),
+        external_static_origins=(), marker_prefix="", auth_store=None,
+        auth_context_id="",
+    )
+    assert summary["tool_statuses"]["plan"] == "ok"
+    assert summary["probe_request_count"] == cli_module.MAX_EXPANDED_PROBES
+    assert len(sent) == 3 + cli_module.MAX_EXPANDED_PROBES
+    assert all(parse_qs(urlsplit(item).query)["ordinary"] == [ordinary_value] for item in sent)
+    assert summary["probe_plan"]["coverage_complete"] is True
+    assert summary["verdict"] == "PASS"
+    assert summary["budget_exhausted"] is False
 
 
 def test_bounded_probe_portfolio_continues_after_pass_then_stops_on_fail() -> None:
@@ -289,6 +579,89 @@ def test_canary_stage_requires_confirmed_fail() -> None:
     )
     response = flow.complete([review_message], [])
     assert response.message.tool_calls == ()
+
+
+def test_goal_path_wires_operator_proxy_context_without_navigation(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    original_tools = cli_module.default_tools
+    original_goal_tool = cli_module.xss_goal_navigation_tool
+    factories = []
+
+    def offline_tools(store, limits, **kwargs):
+        def respond(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, text="<html><body>plain page</body></html>",
+                headers={"content-type": "text/html"},
+            )
+
+        return original_tools(store, limits, transport=httpx.MockTransport(respond), **kwargs)
+
+    def capture_goal_tool(*args, **kwargs):
+        factories.append(kwargs.get("proxy_context_factory"))
+        return original_goal_tool(*args, **kwargs)
+
+    monkeypatch.setattr(cli_module, "default_tools", offline_tools)
+    monkeypatch.setattr(cli_module, "xss_goal_navigation_tool", capture_goal_tool)
+    assert cli_module.main([
+        "--url", "https://example.invalid/search?q=hello",
+        "--parameter", "q", "--mode", "reflected", "--repeat-safe",
+        "--goal-path", "/goal", "--out-dir", str(tmp_path),
+    ]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert factories == [cli_module._goal_proxy_context]
+    assert summary["goal_navigation"]["status"] == "NOT_RUN"
+
+
+def test_goal_navigation_runs_only_after_confirmed_execution() -> None:
+    def result(call_id: str, body: dict) -> Message:
+        return Message(
+            "tool",
+            f"[call_id={call_id} status=ok]\n"
+            "<<<UNTRUSTED_TOOL_OUTPUT abcdef0123456789>>>\n"
+            + json.dumps(body)
+            + "\n<<<END_UNTRUSTED_TOOL_OUTPUT abcdef0123456789>>>",
+            tool_call_id=call_id,
+        )
+
+    goal = "https://example.invalid/exam18/location.php"
+    for verdict in ("PASS", "FAIL"):
+        flow = XssFlow(
+            "https://example.invalid/exam18/noticeview.php?board_id=21",
+            "board_id", "reflected", goal_url=goal,
+        )
+        flow.step = 5
+        flow.probe_entries = [{
+            "template_id": "script_numeric_function_breakout_variable_v1",
+            "probe_id": "__xss_probe_123456789abc",
+            "http_id": "probe", "browser_id": "browser", "verify_id": "verify",
+        }]
+        flow.remaining_probe_indices = []
+        flow.probe_index = 0
+        flow.probe_stage = "await_verify"
+        response = flow.complete([
+            result("browser", {}),
+            result("verify", {
+                "verdict": verdict,
+                "reason_code": (
+                    "XSS_BROWSER_EXECUTION" if verdict == "FAIL"
+                    else "XSS_BROWSER_SAFE_RENDER"
+                ),
+            }),
+        ], [])
+        if verdict == "PASS":
+            assert response.message.tool_calls == ()
+            continue
+        call = response.message.tool_calls[0]
+        assert (call.id, call.name) == ("goal_navigation", "xss_goal_navigation")
+        assert call.arguments["goal_url"] == goal
+        assert call.arguments["method"] == "GET"
+        assert call.arguments["browser_call_id"] == "browser"
+        assert "cookie" not in call.arguments
+        assert flow.complete([result("goal_navigation", {
+            "assessment": "goal_navigation", "status": "OBSERVED",
+        })], []).message.tool_calls == ()
+        assert flow.goal_result["status"] == "OBSERVED"
 
 
 def test_canary_stage_uses_only_confirmed_probe_references() -> None:
@@ -848,6 +1221,69 @@ def test_cli_reports_blocked_browser_requests_without_a_verdict(
     assert summary["verdict"] == "REVIEW"
 
 
+def test_skipped_first_template_keeps_later_browser_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        value = parse_qs(urlsplit(str(request.url)).query)["q"][0]
+        return httpx.Response(
+            200, text=f"<html><body>{escape(value)}</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    original_tools = cli_module.default_tools
+
+    def offline_tools(store, limits, **kwargs):
+        return original_tools(store, limits, transport=httpx.MockTransport(respond), **kwargs)
+
+    fail_probe = False
+
+    def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
+        is_probe = "__xss_probe_" in request.display_url
+        if fail_probe and is_probe:
+            raise RuntimeError("simulated browser failure")
+        return BrowserObservationResult(
+            observation_complete=True,
+            render_mode="text" if is_probe else "undetermined",
+            literal_value_visible=is_probe,
+            dom_element_created=False,
+            probe_executed=False,
+            reproduced_after_reload=True,
+            probe_before_render=None,
+            probe_after_render=None,
+            probe_after_reload=None,
+            requests_seen=2,
+            observation_window_ms=1000,
+        )
+
+    monkeypatch.setattr(cli_module, "default_tools", offline_tools)
+    monkeypatch.setattr(cli_module, "_bounded_browser", observe)
+    args = argparse.Namespace(
+        url="https://site.test/search?q=hello", parameter="q", mode="reflected",
+        characterize_impact=False, impact_max_cases=0, max_probes=1,
+        payload_portfolio="core", raw_request_clipboard=False,
+        raw_request_stdin=False, capture_phpsessid_proxy=False,
+    )
+    options = {
+        "clean_target": "https://site.test/search",
+        "allowed_host": "site.test:443",
+        "target_path": "/search",
+        "input_location": "query",
+        "browser_asset_paths": (), "browser_read_paths": (),
+        "browser_query_paths": (), "versioned_font_paths": (),
+        "external_static_origins": (), "marker_prefix": "",
+        "auth_store": None, "auth_context_id": "",
+    }
+    first = cli_module._run_attempt(args, run_dir=tmp_path / "first", **options)
+    assert first["verdict"] == "PASS"
+    args.skip_template_ids = tuple(first["probe_plan"]["attempted_template_ids"])
+    fail_probe = True
+    second = cli_module._run_attempt(args, run_dir=tmp_path / "second", **options)
+    assert second["tool_statuses"]["browser_2"] == "error"
+    assert second["browser_error"]["reason_code"] == "XSS_BROWSER_RUNTIME_ERROR"
+    assert second["verdict"] == "REVIEW"
+
+
 def test_review_plan_records_review_without_payload() -> None:
     flow = XssFlow("https://example.invalid/search?q=hello", "q", "reflected")
     flow.step = 3
@@ -1169,6 +1605,7 @@ def test_cli_requires_opt_in_before_expanding_browser_paths(tmp_path, monkeypatc
                 "blocked_request_paths": ["/static/logo.png"],
             },
             "artifacts": {},
+                "probe_request_count": 0,
         }
 
     monkeypatch.setattr(cli_module, "_run_attempt", fake_attempt)

@@ -23,6 +23,7 @@ from base_harness.config import PolicyConfig
 from base_harness.prompts import load_prompt
 from base_harness.redaction import is_sensitive_name
 from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -58,6 +59,7 @@ class BrowserObservationRequest:
     policy: PolicyConfig = field(repr=False)
     timeout_s: float = 20.0
     max_requests: int = _MAX_REQUESTS
+    network_budget: NetworkRequestBudget | None = field(default=None, repr=False, compare=False)
     auth_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     record_blocked_requests: bool = False
     # Stored-GET replay must never turn a queryless display into a query-based write.
@@ -102,6 +104,19 @@ class BrowserObservationResult:
 BrowserObserver = Callable[[BrowserObservationRequest], BrowserObservationResult]
 
 
+class NetworkRequestBudgetExceeded(RuntimeError):
+    """An outbound browser request was denied by the shared network budget."""
+
+    reason_code = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
+
+    def __init__(self, budget: NetworkRequestBudget) -> None:
+        snapshot = budget.snapshot()
+        self.limit = snapshot["limit"]
+        self.used = snapshot["used"]
+        self.denied = snapshot["denied"]
+        super().__init__("browser network request budget exhausted")
+
+
 def _safe_primitive(value: Any) -> str | int | float | bool | None:
     if value is None or isinstance(value, bool | int | float):
         return value
@@ -110,9 +125,19 @@ def _safe_primitive(value: Any) -> str | int | float | bool | None:
     return _NON_PRIMITIVE
 
 
-def _expected_tag(value: str) -> str | None:
+def _expected_tag(value: str, probe_id: str) -> str | None:
     match = re.search(r"<([A-Za-z][A-Za-z0-9-]{0,31})\b", value)
-    return match.group(1).lower() if match else None
+    if match is None:
+        return None
+    tag = match.group(1).lower()
+    # In media-source variants the handler belongs to <source>, not the
+    # wrapping <audio>/<video> element.
+    if tag in {"audio", "video"} and any(
+        probe_id in source.group(0)
+        for source in re.finditer(r"<source\b[^<>]*>", value, flags=re.IGNORECASE)
+    ):
+        return "source"
+    return tag
 
 
 def _redacted_url(url: str) -> str:
@@ -334,6 +359,27 @@ def _browser_block_reason(
     return None
 
 
+def _browser_route_block_reason(
+    request: BrowserObservationRequest,
+    target: str,
+    method: str,
+    display_origin: tuple[str, str, int],
+    resource_type: str,
+    requests_seen: int,
+) -> str | None:
+    """Reserve one actual send only after the browser and scope limits pass."""
+    if requests_seen > request.max_requests:
+        return "request_limit"
+    reason = _browser_block_reason(
+        request, target, method, display_origin, resource_type
+    )
+    if reason is not None:
+        return reason
+    if request.network_budget is not None and not request.network_budget.reserve("browser"):
+        return "network_budget_exhausted"
+    return None
+
+
 def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
     if result.observation_complete is not True or result.render_mode not in {
         "html",
@@ -415,7 +461,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
     cookie_values = [
         value for name, value in request.auth_headers.items() if name.lower() == "cookie"
     ]
-    tag = _expected_tag(request.observed_value)
+    tag = _expected_tag(request.observed_value, request.probe_id)
     snapshot_name = "__harness_before_" + uuid4().hex
     init_script = (
         f"window[{json.dumps(snapshot_name)}] = "
@@ -423,6 +469,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         f"{json.dumps(_ABSENT)} : window[{json.dumps(request.probe_id)}];"
     )
     counts = {"seen": 0, "blocked": 0}
+    budget_denied_before = request.network_budget.denied if request.network_budget else 0
     blocked_reasons: dict[str, int] = {}
     blocked_types: dict[str, int] = {}
     blocked_origins: list[str] = []
@@ -467,16 +514,13 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             def route_request(route: Any) -> None:
                 counts["seen"] += 1
                 target = route.request.url
-                reason = (
-                    "request_limit"
-                    if counts["seen"] > request.max_requests
-                    else _browser_block_reason(
-                        request,
-                        target,
-                        route.request.method,
-                        display_origin,
-                        route.request.resource_type,
-                    )
+                reason = _browser_route_block_reason(
+                    request,
+                    target,
+                    route.request.method,
+                    display_origin,
+                    route.request.resource_type,
+                    counts["seen"],
                 )
                 if reason is not None:
                     counts["blocked"] += 1
@@ -601,10 +645,24 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                 }
                 return bool(literal), bool(element), executed, before, after
 
-            first = load_and_observe(False)
-            second = load_and_observe(True)
-            if counts["blocked"] and not request.record_blocked_requests:
-                raise RuntimeError("browser made a blocked request during observation")
+            try:
+                first = load_and_observe(False)
+                second = load_and_observe(True)
+                if (
+                    request.network_budget is not None
+                    and request.network_budget.denied > budget_denied_before
+                ):
+                    raise NetworkRequestBudgetExceeded(request.network_budget)
+                if counts["blocked"] and not request.record_blocked_requests:
+                    raise RuntimeError("browser made a blocked request during observation")
+            except Exception as exc:
+                if (
+                    not isinstance(exc, NetworkRequestBudgetExceeded)
+                    and request.network_budget is not None
+                    and request.network_budget.denied > budget_denied_before
+                ):
+                    raise NetworkRequestBudgetExceeded(request.network_budget) from exc
+                raise
             context.close()
         finally:
             browser.close()
@@ -758,6 +816,16 @@ def xss_browser_observe_tool(
         )
         try:
             result = observer(observation_request)
+        except NetworkRequestBudgetExceeded as exc:
+            return ToolOutput(
+                json.dumps({
+                    "reason_code": exc.reason_code,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                    "denied": exc.denied,
+                }),
+                is_error=True,
+            )
         except Exception as exc:
             # The error class is enough for the model; URLs, headers and browser output
             # can contain secrets and must not be reflected into tool logs.

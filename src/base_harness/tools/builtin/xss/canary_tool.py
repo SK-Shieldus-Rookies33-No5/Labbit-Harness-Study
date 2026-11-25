@@ -14,6 +14,7 @@ from typing import Any
 from base_harness.config import PolicyConfig
 from base_harness.redaction import mask_url
 from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -51,6 +52,7 @@ def xss_canary_transfer_tool(
     auth_store: AuthContextStore | None = None,
     external_static_origins: tuple[str, ...] = (),
     versioned_font_paths: tuple[str, ...] = (),
+    network_budget: NetworkRequestBudget | None = None,
     observer: Callable[[CanaryTransferRequest], CanaryTransferResult] = observe_canary_transfer,
 ) -> ToolSpec:
     """Create a read-only capability tool after a reflected or DOM XSS FAIL.
@@ -73,6 +75,7 @@ def xss_canary_transfer_tool(
             for value in policy.repeat_safe_get_targets
             if (target := _target(value)) is not None
         )
+        denied_before = network_budget.denied if network_budget is not None else 0
         try:
             kind, mode, location, original_url, baseline_id, original_value, prefix = (
                 _validated_original(store, observations, context, arguments, safe_targets)
@@ -136,6 +139,7 @@ def xss_canary_transfer_tool(
                 timeout_s=min(45.0, max(5.0, context.timeout_s - 2.0)),
                 external_static_origins=external_static_origins,
                 versioned_font_paths=versioned_font_paths,
+                network_budget=network_budget,
             )
             result = observer(request)
         except (ValueError, TypeError, KeyError, AttributeError, AuthContextError):
@@ -143,7 +147,11 @@ def xss_canary_transfer_tool(
         except Exception:
             # Browser/runtime error details may contain a URL with a payload or
             # credential. Keep both the tool output and audit trail generic.
+            if network_budget is not None and network_budget.denied > denied_before:
+                return _review("XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED")
             return _review("XSS_CANARY_BROWSER_INCOMPLETE")
+        if network_budget is not None and network_budget.denied > denied_before:
+            return _review("XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED")
         if (
             result.status not in {"OBSERVED", "NOT_OBSERVED", "INCONCLUSIVE"}
             or type(result.observation_complete) is not bool
