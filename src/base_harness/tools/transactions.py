@@ -78,6 +78,8 @@ class TransactionStore:
         self._runs: dict[str, dict[str, Record]] = {}
         self._worker_bindings: dict[str, tuple[str, str]] = {}
         self._worker_scopes: dict[str, ScopeCheck | None] = {}
+        # Keep only a capture-presence marker after raw worker records are discarded.
+        self._run_capture_workers: dict[str, tuple[str, bool]] = {}
         # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
         self._references: dict[str, dict[str, Record]] = {}
         self._persisted_references: set[tuple[str, str]] = set()
@@ -143,6 +145,14 @@ class TransactionStore:
         with self._lock:
             return self._worker_bindings.get(worker_run_id)
 
+    def has_other_worker_captures(self, worker_run_id: str) -> bool:
+        """Whether this store has seen captures by another worker in the same planner run."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            first_worker, multiple = self._run_capture_workers.get(run_id, (worker_run_id, False))
+            return multiple or first_worker != worker_run_id
+
     def cookie_run_id(self, worker_run_id: str) -> str:
         """Resolve a worker to its planner run for explicit cookie sessions."""
         with self._lock:
@@ -207,6 +217,11 @@ class TransactionStore:
                         context_scope=run_id,
                     )
             self._runs.setdefault(run_id, {})[transaction_id] = record
+            parent_run_id = self._worker_bindings.get(run_id, (run_id, ""))[0]
+            first_worker, multiple = self._run_capture_workers.get(parent_run_id, (run_id, False))
+            self._run_capture_workers[parent_run_id] = (
+                first_worker, multiple or first_worker != run_id
+            )
 
     def get(self, run_id: str, transaction_id: str) -> Record | None:
         with self._lock:
@@ -239,8 +254,10 @@ class TransactionStore:
         """끝난 실행의 레코드를 메모리에서 지운다."""
         with self._lock:
             self._runs.pop(run_id, None)
-            self._worker_bindings.pop(run_id, None)
+            binding = self._worker_bindings.pop(run_id, None)
             self._worker_scopes.pop(run_id, None)
+            if binding is None:
+                self._run_capture_workers.pop(run_id, None)
             self._references.pop(run_id, None)
             self._persisted_references = {
                 key for key in self._persisted_references if key[0] != run_id

@@ -94,12 +94,40 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 secret_records.append(record)
                 if transaction_id in context.evidence_ids:
                     records.append((transaction_id, record))
+        secret_coverage_unknown = store.has_other_worker_captures(context.run_id)
+        sink = store.durable_sink
+        if sink is not None:
+            binding = store.get_worker_binding(context.run_id)
+            durable_run_id = binding[0] if binding is not None else context.run_id
+            try:
+                total_count = sink.count(run_id=durable_run_id)
+                current_count = sink.count(
+                    run_id=durable_run_id, worker_run_id=context.run_id
+                )
+                reference_count = sink.count(run_id=durable_run_id, source="reference")
+                current_reference_count = sink.count(
+                    run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
+                )
+                prior_count = (
+                    total_count - current_count - reference_count + current_reference_count
+                )
+                # Durable captures have already lost raw credentials. A prior capture, or a
+                # current capture absent from memory, could hide a secret in any candidate URL.
+                secret_coverage_unknown |= prior_count > 0 or current_count > local_count
+            except Exception:
+                secret_coverage_unknown = True
+                issues.append("durable capture coverage could not be verified")
         if capture_incomplete:
             # An omitted capture may contain a credential used in an earlier candidate path.
             # Keep count/status metadata, but do not release any endpoint or fetch URL.
+            issues.append("endpoint candidates withheld because capture coverage is incomplete")
+        if secret_coverage_unknown:
+            issues.append(
+                "endpoint candidates withheld because earlier raw secrets are unavailable"
+            )
+        if capture_incomplete or secret_coverage_unknown:
             records = []
             secret_records = []
-            issues.append("endpoint candidates withheld because capture coverage is incomplete")
 
         endpoints: dict[tuple[str, str], dict[str, Any]] = {}
         source_counts: dict[str, int] = {}
@@ -206,14 +234,16 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             ],
             "truncated": truncated,
             "analysis_status": (
-                "partial" if truncated or issues or script_urls - observed_urls else "completed"
+                "partial"
+                if truncated or secret_coverage_unknown or issues or script_urls - observed_urls
+                else "completed"
             ),
             "issues": sorted(set(issues)),
             "completeness": "not_guaranteed",
             "limitations": [
                 "Only raw HTTP traffic and documents captured by this worker were examined.",
-                "Earlier-worker durable captures are excluded because their credentials "
-                "were redacted before storage.",
+                "Earlier-worker captures can cause URL output to be withheld because "
+                "their raw credentials are unavailable.",
                 "Unvisited authenticated flows, undisclosed server routes, and unprovided "
                 "API specifications may be missing.",
                 "JavaScript strings and declared paths are candidates until requested "
