@@ -23,10 +23,14 @@ from base_harness.server.api import (
 )
 from base_harness.settlement import Criteria, IntegrityError, Rule, SettlementStore, digest
 from base_harness.types import (
+    EngineRunResult,
+    EngineStopReason,
+    ExplorationState,
     ExportFormat,
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
+    RunLifecycleStatus,
     StopReason,
 )
 
@@ -56,6 +60,52 @@ def start(tmp_path, criteria=CRITERIA):
 
 def finish(store, status="completed"):
     return store.settle("job", status, "planner_completed" if status == "completed" else status)
+
+
+def test_manager_first_settlement_requires_worker_completion(tmp_path):
+    class ReceiptOnly:
+        def run(self, spec, *, run_id, settlement_store, **kwargs):
+            send(settlement_store)
+            return EngineRunResult(run_id, spec, RunLifecycleStatus.COMPLETED,
+                                   EngineStopReason.PLANNER_COMPLETED, ExplorationState(run_id))
+
+    manager = RunManager(lambda *_: ReceiptOnly(), out_dir=tmp_path)
+    try:
+        spec = ObjectiveSpec("offline", criteria=Criteria((RULE,)),
+                             required_work={"delivery": ("writer",)})
+        result = manager.run(spec, run_id="job")
+        assert result.exit_code == 2
+        assert result.settlement["validations"]["table"] == "valid"
+        assert tuple(result.settlement["unfinished"]) == ("delivery",)
+    finally:
+        manager.shutdown()
+
+
+def test_exception_during_failure_publication_leaves_no_verdict(tmp_path, monkeypatch):
+    def unavailable(*args):
+        raise OSError("offline fault injection")
+
+    monkeypatch.setattr(RunDB, "publish_summary", unavailable)
+    manager = RunManager(unavailable, out_dir=tmp_path)
+    try:
+        snap = manager.start_run("offline", run_id="job")
+        assert snap.status is RunLifecycleStatus.FAILED
+        assert snap.objective_outcome is None
+        assert manager.archive("job").outcome("job") is None
+        assert manager.archive("job").history("job") == []
+    finally:
+        manager.shutdown()
+
+
+def test_status_rejects_malformed_published_decision(tmp_path, capsys):
+    store = start(tmp_path)
+    finish(store)
+    assert main(["status", str(tmp_path)]) == 2
+    capsys.readouterr()
+    with store._tx() as db:
+        db.execute("UPDATE decisions SET body='{}'")
+    assert main(["status", str(tmp_path)]) == 64
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize(
