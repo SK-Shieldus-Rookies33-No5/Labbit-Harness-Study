@@ -24,6 +24,7 @@ _JS_LITERAL = re.compile(
 )
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
 _MAX_BODY_CHARS = 1_000_000
+_MAX_NEXT_FETCHES = 50
 
 
 class _Scripts(HTMLParser):
@@ -222,7 +223,14 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 add(candidate_method, raw, source)
 
         ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))
-        truncated = len(ordered) > max_results or capture_incomplete
+        pending_scripts = sorted(script_urls - observed_urls)
+        endpoints_limited = len(ordered) > max_results
+        fetches_limited = len(pending_scripts) > _MAX_NEXT_FETCHES
+        if endpoints_limited:
+            issues.append("endpoint results limited by max_results")
+        if fetches_limited:
+            issues.append(f"next_fetches limited to {_MAX_NEXT_FETCHES} JavaScript URLs")
+        truncated = capture_incomplete or endpoints_limited or fetches_limited
         output = {
             "origin": origin,
             "endpoints": ordered[:max_results],
@@ -230,12 +238,12 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "source_counts": source_counts,
             "next_fetches": [
                 {"method": "GET", "url": url, "reason": "referenced JavaScript not yet captured"}
-                for url in sorted(script_urls - observed_urls)[:50]
+                for url in pending_scripts[:_MAX_NEXT_FETCHES]
             ],
             "truncated": truncated,
             "analysis_status": (
                 "partial"
-                if truncated or secret_coverage_unknown or issues or script_urls - observed_urls
+                if truncated or secret_coverage_unknown or issues or pending_scripts
                 else "completed"
             ),
             "issues": sorted(set(issues)),

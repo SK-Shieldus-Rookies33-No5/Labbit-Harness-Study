@@ -352,3 +352,26 @@ def test_inventory_result_limit_keeps_safe_candidates_when_captures_are_complete
     ).content)
     assert [item["url"] for item in data["endpoints"]] == ["https://bank.example/api/one"]
     assert data["truncated"] is True
+    assert data["analysis_status"] == "partial"
+    assert "endpoint results limited by max_results" in data["issues"]
+
+
+@pytest.mark.parametrize("script_count, expected_truncated", [(50, False), (51, True)])
+def test_inventory_reports_when_next_fetches_limit_omits_scripts(
+    script_count, expected_truncated,
+):
+    store = TransactionStore()
+    scripts = "".join(
+        f'<script src="/assets/app-{index:02d}.js"></script>'
+        for index in range(script_count)
+    )
+    store.add("worker", record("page", "https://bank.example/", scripts, "text/html"))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"page"})),
+    ).content)
+    assert len(data["next_fetches"]) == min(script_count, 50)
+    assert data["next_fetches"][0]["url"] == "https://bank.example/assets/app-00.js"
+    assert data["truncated"] is expected_truncated
+    assert data["analysis_status"] == "partial"
+    assert ("next_fetches limited to 50 JavaScript URLs" in data["issues"]) is expected_truncated
