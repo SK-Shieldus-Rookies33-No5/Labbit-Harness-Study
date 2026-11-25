@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-25 13:13 KST (UTC+09:00)
+수정 일시: 2026-11-25 16:01 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -92,9 +92,44 @@
 
 커밋 대상만 분리해 합성 DB로 실행한 CLI 테스트 13개가 통과했다. 게시 바이트 일치, 조회 시 무변경, SQLite 보조 파일이 남은 사본의 조회 거부를 확인했다. 이 결과는 실제 엔진의 모든 저장 경로나 재시작 후 API 조회까지 검증했다는 뜻은 아니다.
 
+### 11월 25일 — 복원 직후 보고서 발행과 재검증 이력의 실행 ID 검사
+
+기준 `fc5b7bc`와 플래너 진단 변경이 있는 작업 트리에서 Claude의 독립 원인 분석과 호출 순서 제안을 대조했다. 보고 예제와 Harness의 보고서 갱신 경로는 SQLite 백업을 `DELETE` 모드로 복원한 뒤 읽기 스냅샷을 고정하기 전에 아카이브를 초기화한다. 단독 예제는 수정 전 `TrafficStoreBusy`로 종료했고, HTTP 보고서의 첫 갱신은 200으로 응답하면서 검색 상태를 `busy`로 기록했다. 수정 후 첫 갱신은 `available`을 반환하고, 고정 입력의 거래 `tx-a`, 필드 `/response/status`, 인용 `200`을 게시했다. 쌍을 이룬 거부 사례는 스냅샷 고정 뒤 다른 연결에서 커밋한 거래는 보존하고 새 리비전 없이 `snapshot_unavailable`을 반환했다.
+
+재검증 이력 조회자는 저장된 실행 ID를 요청의 기대값과 대조한다. 실행 ID 불일치를 `RevalidationError`와 `run_id` 문구로 알리고, 아카이브 버전 오류의 `version` 진단을 보존했다. 잘못된 실행의 재검증 기록이 거부되면 DB와 메모리의 이력이 그대로이고, 같은 실행의 기록은 한 건 추가되는 것을 합성 HTTP 응답으로 확인했다. 증거 보존 테스트는 게시된 JSON과 Markdown을 별도 위치의 닫힌 SQLite 백업에서 바이트 단위로 대조했고, 허용된 증거 참조와 변조된 참조의 422 응답을 확인했다.
+
+Linux에서 Python 3.12.14, SQLite 3.53.1, pytest 9.2.0으로 다음 명령을 실행했다. 합성 SQLite, 모의 HTTP 전송 및 루프백 관리 서버를 사용했다.
+
+```sh
+uv run --offline python -m pytest -p no:cacheprovider \
+  tests/test_architecture.py tests/test_cross_worker_traffic.py \
+  tests/test_examples.py::test_reporter_workflow_on_an_existing_run \
+  tests/test_evidence_output_boundaries.py tests/test_original_preservation.py \
+  tests/test_reporter_workflow.py tests/test_revalidation.py \
+  tests/test_traffic_audit_wait_reasons.py \
+  tests/test_server.py::test_tampered_export_path_and_secret_error_redaction_and_connection_bounds \
+  tests/test_planner_round_diagnostics.py
+```
+
+- 177건 통과, 2건 실패. `test_report_busy_raised_mid_read_keeps_reason[journal]`은 계속 200을 기대한다. 별도 합성 확인에서 503 `traffic_store_busy`, `rollback_journal_present`, `consult_store_owner`와 DB·저널 해시 및 이전 리비전 보존을 관찰했다. HTTP 계약 결정이 남아 있다.
+- `test_audit_expired_private_copy_budget`은 제거된 `traffic.store.time`을 대체하려다가 실패한다. 분리한 `fc5b7bc` 사본에서 같은 실패를 확인했다. 이번 원인 분석 목록 밖의 사례다.
+- 전체 스위트와 실제 공급자·대상은 검증 범위 밖이었다. Claude의 원인 분석과 설계 제안은 구현 검토와 별개이며, 독립 구현 검토가 남아 있다.
+
+**후속 — 사설 WAL 사본의 기한 시험.** SQLite 공용 헬퍼를 추출한 뒤 기한 계산, 복사 중 시각 확인과 재시도 대기가 모두 `sqlite_snapshot.time`을 사용한다. 시험에서 그 모듈의 시계만 대체했다. 위와 같은 환경에서 `uv run --offline python -m pytest -p no:cacheprovider tests/test_reporter_workflow.py::test_audit_expired_private_copy_budget`로 수정 전 `AttributeError` 1건, 수정 후 1건 통과를 확인했다. 복사 도중 기한이 지나면 HTTP 503 `traffic_store_busy`를 반환하고, 재시도 대기 호출 없이 원본 DB와 보조 파일의 바이트를 보존하며 임시 사본을 정리한다.
+
+```sh
+uv run --offline python -m pytest -p no:cacheprovider \
+  tests/test_reporter_workflow.py tests/test_traffic_page_snapshots.py \
+  tests/test_traffic_audit_wait_reasons.py \
+  -k 'not (test_report_busy_raised_mid_read_keeps_reason and journal)'
+```
+
+합성 저장소와 루프백 관리 서버에서 72건 통과, 계약 결정이 남은 저널 사례 1건 제외. 후속 독립 구현 검토에서 Claude는 보고서·재검증 수정과 기한 시험을 승인했다. 저널 사례는 승인 범위 밖이며 통과로 세지 않는다.
+
 ## 6. 테스트 자체의 결함과 재현 조건
 
 - **11월 24일 — 브라우저 격리 테스트의 오탐.** Chrome 실행 실패 후 Chromium으로 대체할 때 테스트가 실패한 시도도 브라우저 한 개로 셌다. 제품에서 로그인 브라우저 두 개가 열린 사건이 아니다. 성공적으로 반환된 인스턴스만 기록하고 로그인용과 캡처용이 서로 다른지 검증하도록 고쳤다. [원인과 재검증](../evidence-management/verification/auth-context-evidence-link-regression.md#마지막-실패-브라우저-실행-시도와-생성된-인스턴스의-혼동)
 - **11월 24일 — 작업 트리가 다른 테스트 결과.** 1,614개 통과·12개 실패 보고 이후 확인한 셸은 `0969ad7` 보존 작업 트리였고, 그 셸의 기본 Python은 패키지를 불러오지 못했다. 앞선 pytest가 불러온 소스는 확인되지 않았다. `81c077d`의 `src`와 인터프리터를 지정한 리비전 내보내기 모듈은 10개 모두 통과했다. 따라서 12건을 병합본 결함으로 등록하거나 이 결과만으로 전체 통과라고 쓰지 않는다.
+- **11월 25일 — 연결 상한 테스트의 순서 경합.** 서버는 응답 전송 뒤 핸들러가 끝날 때 연결 슬롯을 반환한다. 경로·마스킹 검사는 기본 서버에서 실행하고, 상한 검사는 별도 서버에서 유휴 연결의 슬롯 점유를 확인한 뒤 두 번째 연결을 연다. 수정된 테스트를 `uv run --offline python`에서 매번 새 임시 디렉터리로 직접 200회 호출했다. 실패는 0회였고, 매회 상한 1에서 503 `too_many_connections`, 상한 2에서 200을 확인했다.
 
 새 사건은 해당 주제의 끝에 추가한다. **어떤 버전에서 누가 무엇을 관찰했는지**, 수정 후 **어떤 조건에서 무엇을 다시 확인했는지**를 구분한다. 원인을 아직 모르면 증상만 남기고, 후속 검증이 생기면 원래 기록에 연결한다.

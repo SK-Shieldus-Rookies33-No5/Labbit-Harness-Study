@@ -142,8 +142,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from base_harness.run_db import NAME, RunDB
     out_dir.mkdir(parents=True, exist_ok=True)
-    RunDB(args.run_dir / NAME).backup(out_dir / NAME)
-    with TrafficStore(out_dir / NAME, read_only=True) as store:
+    archive = RunDB(out_dir / NAME)
+    RunDB(args.run_dir / NAME).backup(archive.path)
+    archive.initialize(result.run_id)
+    with TrafficStore(archive.path, read_only=True) as store:
         reporter = TrafficReporter(store)
         print("-- 취약점별 트래픽 검색 (intent · worker · target 범위)")
         for v in result.vulnerabilities:

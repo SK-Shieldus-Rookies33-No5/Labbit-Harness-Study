@@ -616,3 +616,22 @@ def test_revalidation_history_run_id_validation_and_concurrent_writes(
         )
     with pytest.raises(RevalidationError, match="run_id"):
         revalidator.revalidate_record(_vuln(run_id="run-other"), out_dir=run_dir)
+    assert not revalidator.history(run_id="run-other").entries
+    after_rejection = load_revalidation_history(run_dir / "run.sqlite3", expected_run_id="run-1")
+    assert after_rejection.entries == loaded.entries
+
+    accepted_id = run_one(8)
+    after_acceptance = load_revalidation_history(run_dir / "run.sqlite3", expected_run_id="run-1")
+    assert {entry.entry_id for entry in after_acceptance.entries} == {*entry_ids, accepted_id}
+
+
+def test_revalidation_history_rejects_incompatible_archive_version(tmp_path):
+    from base_harness.run_db import NAME, VERSION, RunDB
+
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize("run-1")
+    with archive.connect(write=True) as db:
+        db.execute("UPDATE archive SET version=?", (VERSION + 1,))
+
+    with pytest.raises(RevalidationError, match="version"):
+        load_revalidation_history(archive.path, expected_run_id="run-1")

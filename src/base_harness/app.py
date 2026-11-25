@@ -1248,6 +1248,9 @@ class Harness:
             ).verify_and_bind(result, out_dir=run_dir, **options)
 
         try:
+            if db_path.exists():
+                # Prepare restored DELETE-mode archives before pinning the traffic snapshot.
+                RunDB(db_path).initialize(result.run_id)
             store = TrafficStore(db_path, read_only=True)
         except FileNotFoundError:
             revision = render(None, "not_configured")

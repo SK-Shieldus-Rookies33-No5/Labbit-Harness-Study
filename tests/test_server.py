@@ -763,9 +763,8 @@ def test_tampered_export_path_and_secret_error_redaction_and_connection_bounds(t
             return None
 
     fake = _FakeManager()
-    cfg = ServerConfig(max_concurrent_connections=1, request_timeout_s=1.0)
     with (
-        LocalRunServer(fake, cfg) as server,
+        LocalRunServer(fake) as server,
         httpx.Client(base_url=server.url, trust_env=False, timeout=5.0) as client,
     ):
         # Secret and filesystem path redacted from error messages.
@@ -793,16 +792,30 @@ def test_tampered_export_path_and_secret_error_redaction_and_connection_bounds(t
         fake.export_path_override = bad_zip
         assert client.get("/runs/r1/exports/evidence_zip").status_code == 403
 
-        # Connection cap: hold 1 idle TCP socket open so 2nd concurrent connection gets 503.
-        raw_sock = socket.create_connection((server.host, server.port), timeout=2.0)
-        try:
-            raw_sock.sendall(b"GET /runs HTTP/1.1\r\n")  # incomplete request occupies handler
-            time.sleep(0.05)
-            over_resp = client.get("/runs")
-            assert over_resp.status_code == 503
-            assert over_resp.json()["error"]["code"] == "too_many_connections"
-        finally:
-            raw_sock.close()
+    # Each server starts with all slots free. The idle request must be admitted
+    # before the second connection tries to acquire a slot.
+    for limit, expected in ((1, 503), (2, 200)):
+        cfg = ServerConfig(max_concurrent_connections=limit, request_timeout_s=5.0)
+        with (
+            LocalRunServer(fake, cfg) as server,
+            httpx.Client(base_url=server.url, trust_env=False, timeout=2.0) as client,
+            socket.create_connection((server.host, server.port), timeout=2.0) as raw_sock,
+        ):
+            raw_sock.sendall(b"GET /runs HTTP/1.1\r\n")
+            httpd = server._httpd
+            assert httpd is not None
+            deadline = time.monotonic() + 2.0
+            while True:
+                with httpd._active_lock:
+                    admitted = len(httpd._active_threads) == 1
+                if admitted:
+                    break
+                assert time.monotonic() < deadline, "idle request did not acquire a slot"
+                time.sleep(0.005)
+            response = client.get("/runs")
+            assert response.status_code == expected
+            if limit == 1:
+                assert response.json()["error"]["code"] == "too_many_connections"
 
 
 def test_ownership_and_shutdown_semantics(tmp_path: Path):
