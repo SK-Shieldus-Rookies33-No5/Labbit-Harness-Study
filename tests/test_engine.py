@@ -207,7 +207,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
 
     def model_fn(idx: int, messages: Sequence[Message], tools: Sequence[dict[str, Any]]):
         if "iterative exploration planner" in messages[0].content:
-            assert [tool["function"]["name"] for tool in tools] == ["capture_graph"]
+            assert not tools
             state = json.loads(messages[-1].content)
             seen_planner_states.append(state)
             if state["round_index"] == 1:
@@ -267,7 +267,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
 
 
 @pytest.mark.parametrize("failure", (None, "budget", "cancel"))
-def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure: str | None):
+def test_opt_in_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure: str | None):
     from base_harness.run_db import NAME, RunDB
     from base_harness.traffic.store import TrafficStore
 
@@ -339,7 +339,7 @@ def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure
     )
     result = harness.run_iterative(ObjectiveSpec(
         "Explore current run", scope=ScopeSpec(allowed_hosts=("127.0.0.1",)),
-        constraints=RunConstraints(max_rounds=3,
+        constraints=RunConstraints(max_rounds=3, planner_tools=("capture_graph",),
                                    max_total_intents=1 if failure == "budget" else 8),
     ), cancel_token=token)
     if failure:
@@ -398,7 +398,7 @@ def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path
     harness = Harness(HarnessConfig(log_dir=tmp_path), model=_CallableClient(model_fn),
                       tools=_basic_tools(executed))
     result = harness.run_iterative(ObjectiveSpec(
-        "Investigate SQLi paths", constraints=RunConstraints(max_rounds=2)
+        "Investigate SQLi paths", constraints=RunConstraints(max_rounds=2, planner_tools=("capture_graph",))
     ))
 
     assert result.status is RunLifecycleStatus.COMPLETED, result.error
@@ -413,13 +413,13 @@ def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path
     assert "already exhausted: no new capture data" in skipped[0]["data"]["content"]
 
 
-def test_default_graph_cannot_authorize_denied_followup(tmp_path: Path):
+def test_default_planner_cannot_authorize_denied_followup(tmp_path: Path):
     worker_started = False
 
     def model_fn(_idx, messages, schemas):
         nonlocal worker_started
         if "iterative exploration planner" in messages[0].content:
-            assert [schema["function"]["name"] for schema in schemas] == ["capture_graph"]
+            assert not schemas
             state = json.loads(next(m.content for m in messages if m.role == "user"))
             if state["round_index"] == 1:
                 decision = json.loads(_decision_json("continue", "Request follow-up", [
