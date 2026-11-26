@@ -179,7 +179,8 @@ def test_ui_approval_controls_target_get(
                     "max_calls": 1,
                 }
             ]
-            assert set(pending) == {"id", "run_id", "requests"}
+            assert set(pending) == {"id", "run_id", "requests", "seconds_remaining"}
+            assert 1 <= pending["seconds_remaining"] <= 10
 
             if approved:
                 cross_site = client.post(
@@ -188,7 +189,11 @@ def test_ui_approval_controls_target_get(
                     headers={"Origin": "http://outside.invalid"},
                 )
                 assert cross_site.status_code == 403
-                assert client.get("/approvals/pending").json()["pending"] == pending
+                current = client.get("/approvals/pending").json()["pending"]
+                assert {key: current[key] for key in ("id", "run_id", "requests")} == {
+                    key: pending[key] for key in ("id", "run_id", "requests")
+                }
+                assert 1 <= current["seconds_remaining"] <= pending["seconds_remaining"]
                 assert observed == []
 
             settled = client.post(
@@ -213,6 +218,50 @@ def test_ui_approval_controls_target_get(
             else:
                 assert observed == []
                 assert snapshot["stop_reason"] == "permission_denied"
+    finally:
+        broker.close()
+        manager.shutdown(wait=True)
+
+
+def test_ui_approval_timeout_is_distinct_from_explicit_rejection(
+    tmp_path: Path, target_server
+) -> None:
+    target, observed = target_server
+    broker = LocalApprovalBroker(timeout_s=1)
+    config = HarnessConfig(
+        log_dir=tmp_path,
+        capture_model_exchanges=False,
+        policy=PolicyConfig(allowed_hosts=(target.split("/")[2],)),
+    )
+    manager = Harness(config, model=_ApprovedGetModel(target)).create_manager(
+        out_dir=tmp_path,
+        max_concurrent_runs=1,
+        permission_reviewer=broker.review,
+    )
+    try:
+        with (
+            LocalRunServer(manager, ServerConfig(), approval_broker=broker) as server,
+            httpx.Client(base_url=server.url, trust_env=False, timeout=5) as client,
+        ):
+            started = client.post("/runs", json={
+                "run_id": "approval_timeout",
+                "objective": "Read one local fixture",
+                "scope": {"target_urls": [target]},
+                "constraints": {"max_rounds": 2, "max_concurrency": 1},
+                "background": True,
+            })
+            assert started.status_code == 201
+            pending = _wait_for_pending(client)
+            assert pending["seconds_remaining"] == 1
+            snapshot = _wait_until_terminal(client, "approval_timeout")
+            assert observed == []
+            assert snapshot["stop_reason"] == "permission_denied"
+            assert snapshot["error"] == "reviewer_timeout"
+            events = client.get("/runs/approval_timeout/events?limit=100").json()["events"]
+            decisions = [event for event in events if event["event"] == "permission_decision"]
+            assert decisions[0]["data"]["reason_code"] == "reviewer_timeout"
+            result = client.get("/runs/approval_timeout/result").json()
+            assert result["error"] == "reviewer_timeout"
     finally:
         broker.close()
         manager.shutdown(wait=True)

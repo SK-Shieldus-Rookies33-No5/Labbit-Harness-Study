@@ -83,7 +83,14 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                         }
                         status = 200
                     elif path == "/runs/local-ui-smoke/state":
-                        response = {"findings": []}
+                        response = {"findings": [], "summaries": [{"tool_activities": [{
+                            "tool_name": "xss_browser_probe", "status": "error",
+                            "preview": json.dumps({
+                                "reason_code": "XSS_BROWSER_BLOCKED_REQUESTS",
+                                "blocked_request_paths": ["/assets/missing.css"],
+                                "blocked_other_origins": ["https://fonts.gstatic.com"],
+                            }),
+                        }]}]}
                         status = 200
                     else:
                         route.continue_()
@@ -126,6 +133,11 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                 )
                 assert page.locator("#badge").inner_text() == "미완료"
                 assert "planner_completed" in page.locator("#stop-reason").inner_text()
+                assert "브라우저 요청 차단" in page.locator("#run-error").inner_text()
+                assert "/assets/missing.css" in page.locator("#xss-static-paths").input_value()
+                assert "https://fonts.gstatic.com" in page.locator(
+                    "#xss-external-origins"
+                ).input_value()
                 assert page.locator("#phpsessid").input_value() == ""
                 assert len(submitted) == 1
                 body = submitted[0]
@@ -143,6 +155,7 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                 assert body["metadata"]["goal_kind"] == "xss_execution"
                 assert body["metadata"]["xss_browser"] == "enabled"
                 assert body["metadata"]["xss_repeat_safe_get"] == "confirmed"
+                assert body["metadata"]["xss_auto_static_recovery"] == "enabled"
                 assert json.loads(body["metadata"]["xss_static_paths"]) == [
                     "/assets/site.js"
                 ]

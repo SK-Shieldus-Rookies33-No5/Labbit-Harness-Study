@@ -146,6 +146,7 @@ def test_ui_provider_loader_marks_missing_keys_unavailable(tmp_path):
     assert default_id == "openai"
     assert configs["openai"].model.api_key == "SUPERSECRET"
     assert configs["openai"].model.model == "gpt-6-luna"
+    assert module._model_client(configs["openai"]).can_capture_exchanges
     exposed = json.dumps([choice.public() for choice in choices])
     assert "SUPERSECRET" not in exposed
     assert "https://api.openai.com" not in exposed

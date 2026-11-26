@@ -116,6 +116,7 @@ from base_harness.tools.auth import (
     validate_php_session_value,
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
@@ -1555,6 +1556,8 @@ class Harness:
             )
             if reviewer_result == "request_revision":
                 raise PermissionRequestDenied("request_revision")
+            if reviewer_result == "reviewer_timeout":
+                raise PermissionRequestDenied("reviewer_timeout")
             if reviewer_result is not True:
                 raise PermissionRequestDenied("reviewer_declined")
 
@@ -1966,6 +1969,9 @@ def _run_xss_browser_configuration(
         return None
     if spec.metadata.get("xss_repeat_safe_get") != "confirmed":
         raise PlannerError("xss_browser requires confirmed repeat-safe GET targets")
+    auto_static_recovery = spec.metadata.get("xss_auto_static_recovery", "")
+    if auto_static_recovery not in {"", "enabled"}:
+        raise PlannerError("xss_auto_static_recovery must be enabled or omitted")
     if observer is None:
         raise PlannerError("xss_browser requires a network-confined observer")
     if not spec.scope.target_urls:
@@ -2090,18 +2096,82 @@ def _run_xss_browser_configuration(
         allowed_url_paths=tuple((*target_paths, *static_paths)),
         repeat_safe_get_targets=tuple(targets),
     )
+    recovered_paths = list(static_paths)
+    recovered_fonts = list(versioned_font_paths)
+    recovery_lock = Lock()
+    # One XSS run may examine several candidate inputs on a page. A shared 256-request
+    # cap was exhausted before later candidates reached the browser verifier.
+    browser_budget = NetworkRequestBudget(768) if auto_static_recovery else None
 
     def bounded_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
-        return observer(replace(
-            request,
-            policy=browser_policy,
-            external_static_origins=tuple(external_origins),
-            exact_display_or_queryless_get=True,
-            repeat_safe_read_paths=(),
-            repeat_safe_query_paths=(),
-            versioned_font_paths=tuple(versioned_font_paths),
-            record_blocked_requests=True,
-        ))
+        deadline = monotonic() + request.timeout_s
+        last_result: BrowserObservationResult | None = None
+        for _ in range(3 if auto_static_recovery else 1):
+            remaining = deadline - monotonic()
+            if remaining < 5 and last_result is not None:
+                return last_result
+            with recovery_lock:
+                active_policy = replace(
+                    browser_policy,
+                    allowed_url_paths=tuple((*target_paths, *recovered_paths)),
+                )
+                active_fonts = tuple(recovered_fonts)
+            last_result = observer(replace(
+                request,
+                policy=active_policy,
+                timeout_s=min(request.timeout_s, max(5.0, remaining)),
+                network_budget=(
+                    browser_budget if browser_budget is not None else request.network_budget
+                ),
+                external_static_origins=tuple(external_origins),
+                exact_display_or_queryless_get=True,
+                repeat_safe_read_paths=(),
+                repeat_safe_query_paths=(),
+                versioned_font_paths=active_fonts,
+                record_blocked_requests=True,
+            ))
+            if not auto_static_recovery or last_result.blocked_requests == 0:
+                return last_result
+            added = False
+            with recovery_lock:
+                for path in last_result.recovery_static_paths:
+                    if (
+                        path not in recovered_paths
+                        and path not in target_paths
+                        and len(recovered_paths) < 64
+                        and 1 <= len(path) <= 256
+                        and path.startswith("/")
+                        and "//" not in path
+                        and not any(char in path for char in "?#*%\\;")
+                        and not any(ord(char) <= 32 or ord(char) == 127 for char in path)
+                        and not any(segment in {".", ".."} for segment in path.split("/"))
+                        and Path(path).suffix.lower() in STATIC_ASSET_SUFFIXES
+                        and scoped_policy.url_scope_error("url", target_origin + path) is None
+                    ):
+                        recovered_paths.append(path)
+                        added = True
+                for value in last_result.recovery_versioned_font_paths:
+                    parts = urlsplit(value)
+                    if (
+                        value not in recovered_fonts
+                        and len(recovered_fonts) < 16
+                        and parts.path in recovered_paths
+                        and Path(parts.path).suffix.lower() in {".woff", ".woff2", ".ttf"}
+                        and re.fullmatch(r"v=[0-9]+(?:\.[0-9]+){0,3}", parts.query)
+                        and not parts.scheme and not parts.netloc and not parts.fragment
+                    ):
+                        recovered_fonts.append(value)
+                        added = True
+            with recovery_lock:
+                policy_changed = (
+                    active_policy.allowed_url_paths
+                    != tuple((*target_paths, *recovered_paths))
+                    or active_fonts != tuple(recovered_fonts)
+                )
+            if not added and not policy_changed:
+                return last_result
+        assert last_result is not None
+        return last_result
 
     return browser_policy, bounded_observer
 
@@ -2183,6 +2253,48 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
     )
 
 
+def _xss_blocked_browser_preview(content: str) -> str | None:
+    """Keep only bounded, non-secret static retry hints in a public worker preview."""
+    try:
+        blocked = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(blocked, dict) or blocked.get("reason_code") != (
+        "XSS_BROWSER_BLOCKED_REQUESTS"
+    ):
+        return None
+    paths = blocked.get("blocked_request_paths", [])
+    origins = blocked.get("blocked_other_origins", [])
+    if not isinstance(paths, list) or not isinstance(origins, list):
+        return None
+    safe_paths = [
+        path for path in paths[:12]
+        if isinstance(path, str)
+        and len(path) <= 160
+        and (path == "[other-origin]" or (
+            path.startswith("/")
+            and "//" not in path
+            and "?" not in path
+            and "#" not in path
+            and Path(path).suffix.lower() in STATIC_ASSET_SUFFIXES
+        ))
+    ]
+    safe_origins: list[str] = []
+    for origin in origins[:4]:
+        if not isinstance(origin, str):
+            continue
+        try:
+            if normalize_external_static_origin(origin) == origin:
+                safe_origins.append(origin)
+        except ValueError:
+            continue
+    return json.dumps({
+        "reason_code": "XSS_BROWSER_BLOCKED_REQUESTS",
+        "blocked_request_paths": safe_paths,
+        "blocked_other_origins": safe_origins,
+    }, ensure_ascii=False)
+
+
 class _ForwardingEventSink:
     def __init__(
         self,
@@ -2234,6 +2346,13 @@ class _ForwardingEventSink:
                 "latency_s": raw_data.get("latency_s", 0.0),
             }
         elif event is EventType.TOOL_RESULT and isinstance(raw_data, dict):
+            content = str(raw_data.get("content", ""))
+            safe_browser_preview = (
+                _xss_blocked_browser_preview(content)
+                if raw_data.get("name") == "xss_browser_probe"
+                and raw_data.get("status") == ToolStatus.ERROR.value
+                else None
+            )
             raw_data = {
                 "step": raw_data.get("step"),
                 "call_id": raw_data.get("call_id"),
@@ -2242,7 +2361,11 @@ class _ForwardingEventSink:
                 "synthetic": raw_data.get("synthetic", False),
                 "duration_ms": raw_data.get("duration_ms"),
                 "truncated": raw_data.get("truncated"),
-                "preview": redact_event_data(str(raw_data.get("content", "")), max_str_chars=240),
+                "preview": (
+                    safe_browser_preview
+                    if safe_browser_preview is not None
+                    else redact_event_data(content, max_str_chars=240)
+                ),
             }
         else:
             raw_data = redact_event_data(raw_data, max_str_chars=240)
@@ -2723,13 +2846,19 @@ def _summarize_worker(
         status = ToolStatus(str(data.get("status", ToolStatus.ERROR.value)))
         target = call_targets.get(call_id, "")
         raw_content = str(data.get("preview", data.get("content", "")))
+        preview_limit = 300
+        if str(data.get("name", "")) == "xss_browser_probe" and status is ToolStatus.ERROR:
+            safe_browser_preview = _xss_blocked_browser_preview(raw_content)
+            if safe_browser_preview is not None:
+                raw_content = safe_browser_preview
+                preview_limit = 1200
         activities.append(
             ToolActivitySummary(
                 call_id=call_id,
                 tool_name=str(data.get("name", "")),
                 status=status,
                 target=target,
-                preview=str(redact_event_data(raw_content, max_str_chars=300)),
+                preview=str(redact_event_data(raw_content, max_str_chars=preview_limit)),
             )
         )
         if status is ToolStatus.OK and call_id not in finding_calls and not data.get("synthetic"):

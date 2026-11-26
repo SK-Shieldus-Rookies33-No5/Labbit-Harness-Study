@@ -119,6 +119,38 @@ def test_arbitrary_get_path_generates_one_benign_probe_without_sending() -> None
     assert store.get("run", "plan") is None
 
 
+def test_reflected_plan_rejects_dropped_seed_query_fields() -> None:
+    seed = TARGET + "?view=list&q=normal&lang=ko"
+    record = _record(url=TARGET + "?q=" + MARKER)
+    store = TransactionStore()
+    store.add("run", record)
+    tool = xss_probe_plan_tool(store, repeat_safe_targets=(TARGET,))
+    output = tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http",
+            "marker": MARKER, "parameter": "q",
+        },
+        ToolContext("run", "plan", frozenset({"marker_http"}), scan_target=seed),
+    )
+    plan = json.loads(output.content)
+    assert plan["reason_code"] == "XSS_BASELINE_QUERY_CHANGED"
+    assert plan["probes"] == []
+
+    preserved_store = TransactionStore()
+    preserved_store.add("run", _record(url=URL))
+    preserved_tool = xss_probe_plan_tool(
+        preserved_store, repeat_safe_targets=(TARGET,)
+    )
+    allowed = preserved_tool.handler(
+        {
+            "mode": "reflected", "marker_call_id": "marker_http",
+            "marker": MARKER, "parameter": "q",
+        },
+        ToolContext("run", "plan_2", frozenset({"marker_http"}), scan_target=seed),
+    )
+    assert json.loads(allowed.content)["plan_status"] == "ready"
+
+
 def test_expanded_plan_uses_same_run_calibration_without_claiming_safety() -> None:
     store = TransactionStore()
     store.add("run", _record())

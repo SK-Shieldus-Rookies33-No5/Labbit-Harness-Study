@@ -78,6 +78,7 @@ class PermissionDenialCode(StrEnum):
     INVALID_URL = "invalid_url"
     URL_SCOPE_REJECTED = "url_scope_rejected"
     REVIEWER_DECLINED = "reviewer_declined"
+    REVIEWER_TIMEOUT = "reviewer_timeout"
     GATE_DENIED = "gate_denied"
     REVIEWER_UNAVAILABLE = "reviewer_unavailable"
     GATE_UNAVAILABLE = "gate_unavailable"

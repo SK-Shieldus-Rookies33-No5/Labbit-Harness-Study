@@ -99,6 +99,12 @@ class BrowserObservationResult:
     blocked_reason_counts: tuple[tuple[str, int], ...] = ()
     blocked_resource_types: tuple[tuple[str, int], ...] = ()
     blocked_other_origins: tuple[str, ...] = ()
+    # In-process recovery candidates from browser-initiated, same-origin GETs.
+    # These are never serialized into the public observation or finding.
+    recovery_static_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    recovery_versioned_font_paths: tuple[str, ...] = field(
+        default=(), repr=False, compare=False
+    )
 
 
 BrowserObserver = Callable[[BrowserObservationRequest], BrowserObservationResult]
@@ -151,6 +157,14 @@ STATIC_ASSET_SUFFIXES = frozenset(
         ".otf", ".png", ".svg", ".ttf", ".webp", ".woff", ".woff2",
     }
 )
+_RECOVERY_RESOURCE_SUFFIXES = {
+    "script": frozenset({".js", ".mjs"}),
+    "stylesheet": frozenset({".css"}),
+    "image": frozenset({".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp"}),
+    "font": frozenset({".otf", ".ttf", ".woff", ".woff2"}),
+    # Browsers may label favicon requests as "other".
+    "other": frozenset({".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp"}),
+}
 
 
 def normalize_external_static_origin(value: str) -> str:
@@ -224,6 +238,44 @@ def _diagnostic_path(url: str, display_origin: tuple[str, str, int]) -> str:
         return safe[:160] if len(safe) <= 160 else "[long-path]"
     except ValueError:
         return "[invalid-url]"
+
+
+def _recovery_static_request(
+    url: str, method: str, resource_type: str,
+    display_origin: tuple[str, str, int], reason: str,
+) -> tuple[str, str] | None:
+    """Return only exact, bounded static GETs from the observed page."""
+    if method != "GET" or resource_type not in _RECOVERY_RESOURCE_SUFFIXES:
+        return None
+    if reason not in {"path_not_allowed", "query_not_allowed"}:
+        return None
+    try:
+        parts = urlsplit(url)
+        path = parts.path
+        if (
+            _origin(url) != display_origin
+            or not 1 <= len(path) <= 256
+            or not path.startswith("/")
+            or "//" in path
+            or any(char in path for char in "%*\\;")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in path)
+            or any(segment in {".", ".."} for segment in path.split("/"))
+            or Path(path).suffix.lower() not in _RECOVERY_RESOURCE_SUFFIXES[resource_type]
+            or parts.fragment
+        ):
+            return None
+        if not parts.query:
+            return path, ""
+        if (
+            resource_type == "font"
+            and Path(path).suffix.lower() in {".woff", ".woff2", ".ttf"}
+            and re.fullmatch(r"v=[0-9]+(?:\.[0-9]+){0,3}", parts.query)
+            and len(path + "?" + parts.query) <= 320
+        ):
+            return path, path + "?" + parts.query
+    except ValueError:
+        pass
+    return None
 
 
 def _url_contains_probe(url: str, probe_id: str) -> bool:
@@ -474,6 +526,8 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
     blocked_types: dict[str, int] = {}
     blocked_origins: list[str] = []
     blocked_paths: list[str] = []
+    recovery_static_paths: list[str] = []
+    recovery_versioned_font_paths: list[str] = []
     observation_window_ms = min(
         _DEFAULT_OBSERVATION_WINDOW_MS,
         max(_MIN_OBSERVATION_WINDOW_MS, int(request.timeout_s * 100)),
@@ -535,6 +589,23 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                     path = _diagnostic_path(target, display_origin)
                     if path not in blocked_paths and len(blocked_paths) < 12:
                         blocked_paths.append(path)
+                    recovery = _recovery_static_request(
+                        target, route.request.method, resource_type,
+                        display_origin, reason,
+                    )
+                    if recovery is not None:
+                        static_path, versioned_font = recovery
+                        if (
+                            static_path not in recovery_static_paths
+                            and len(recovery_static_paths) < 64
+                        ):
+                            recovery_static_paths.append(static_path)
+                        if (
+                            versioned_font
+                            and versioned_font not in recovery_versioned_font_paths
+                            and len(recovery_versioned_font_paths) < 16
+                        ):
+                            recovery_versioned_font_paths.append(versioned_font)
                     if reason == "other_origin" and len(blocked_origins) < 6:
                         parts = urlsplit(target)
                         origin = f"{parts.scheme}://{parts.netloc}"
@@ -698,6 +769,8 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         blocked_reason_counts=tuple(sorted(blocked_reasons.items())),
         blocked_resource_types=tuple(sorted(blocked_types.items())),
         blocked_other_origins=tuple(blocked_origins),
+        recovery_static_paths=tuple(recovery_static_paths),
+        recovery_versioned_font_paths=tuple(recovery_versioned_font_paths),
     )
 
 

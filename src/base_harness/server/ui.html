@@ -288,8 +288,9 @@
             <div class="field"><label for="targets">대상 URL</label><textarea id="targets" required spellcheck="false" placeholder="https://example.test/search?q=test&#10;https://example.test/items"></textarea><div class="hint">한 줄에 하나씩 입력합니다. URL에 비밀번호·토큰을 넣지 마세요.</div></div>
           </div>
           <div class="mode-panel"><div class="mode-head"><label for="scan-mode">점검 모드</label><span id="mode-state" class="mode-state" role="status" aria-live="polite">브라우저 검증 OFF</span></div><select id="scan-mode"><option value="general">일반 점검</option><option value="xss_execution">XSS 실행 검증</option></select><div id="xss-activation" class="xss-activation" hidden>
-            <label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">대상 URL의 반복 GET이 상태를 바꾸지 않음을 확인했습니다</label><div class="hint">확인 후 브라우저 실행 증거를 수집합니다. 브라우저는 대상과 지정한 정적 자산만 읽습니다.</div>
+            <label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">대상 URL의 반복 GET이 상태를 바꾸지 않음을 확인했습니다</label><div class="hint">기본적으로 대상 URL과 같은 출처의 정적 파일만 제한적으로 읽습니다. 페이지에서 실제 요청한 정적 파일은 최대 2회 자동 재시도합니다.</div>
             <details id="xss-options" class="advanced xss-options" hidden><summary>브라우저가 읽을 정적 자산</summary>
+              <label class="check-label" for="xss-auto-static-recovery"><input id="xss-auto-static-recovery" type="checkbox" checked>차단된 같은 출처의 정적 파일만 자동 재시도</label>
               <label for="xss-static-paths" class="hint">같은 출처의 정적 파일 경로 · 한 줄에 하나</label><textarea id="xss-static-paths" spellcheck="false" placeholder="/static/app.js&#10;/static/app.css"></textarea>
               <label for="xss-versioned-fonts" class="hint">버전 쿼리가 있는 폰트 · 정확한 경로와 버전만</label><textarea id="xss-versioned-fonts" spellcheck="false" placeholder="/fonts/fontawesome-webfont.woff2?v=4.7.0"></textarea>
               <label for="xss-external-origins" class="hint">외부 CSS·폰트 출처 · 정확한 HTTPS origin만</label><textarea id="xss-external-origins" spellcheck="false" placeholder="https://fonts.googleapis.com&#10;https://fonts.gstatic.com"></textarea>
@@ -320,6 +321,7 @@
         <section id="approval-panel" class="panel approval-panel" aria-labelledby="approval-title" aria-live="polite" hidden>
           <div class="panel-head"><h2 id="approval-title">요청 승인 대기</h2><span class="micro">직접 확인</span></div>
           <p class="approval-intro">하네스가 아래 범위의 요청을 실행하려고 합니다. 대상·메서드·횟수를 확인한 뒤 결정하세요.</p>
+          <p id="approval-countdown" class="approval-intro" role="status"></p>
           <ul id="approval-list" class="approval-list"></ul>
           <div class="approval-actions"><button id="approval-reject" class="secondary" type="button">거절</button><button id="approval-accept" class="primary" type="button">이 요청 승인</button></div>
         </section>
@@ -419,7 +421,10 @@
         }
         if (pendingApprovalId === pending.id) {
           setBadge("승인 대기", "running");
-          setText("status-message", "요청 범위를 확인하고 승인 또는 거절해 주세요.");
+          const seconds = Number(pending.seconds_remaining);
+          const countdown = Number.isFinite(seconds) && seconds > 0 ? `승인 대기 · 남은 ${seconds}초` : "승인 대기";
+          setText("approval-countdown", countdown);
+          setText("status-message", `${countdown}. 요청 범위를 확인해 주세요.`);
           return;
         }
         pendingApprovalId = pending.id;
@@ -438,7 +443,10 @@
         }
         approvalPanel.hidden = false;
         setBadge("승인 대기", "running");
-        setText("status-message", "요청 범위를 확인하고 승인 또는 거절해 주세요.");
+        const seconds = Number(pending.seconds_remaining);
+        const countdown = Number.isFinite(seconds) && seconds > 0 ? `승인 대기 · 남은 ${seconds}초` : "승인 대기";
+        setText("approval-countdown", countdown);
+        setText("status-message", `${countdown}. 요청 범위를 확인해 주세요.`);
         approvalPanel.scrollIntoView({ behavior: "smooth", block: "center" });
       }
       async function decideApproval(approved) {
@@ -595,7 +603,9 @@
           const outcome = snapshot.objective_outcome || "incomplete";
           const labels = { achieved: "목표 달성", incomplete: "미완료", failed: "실패", cancelled: "취소됨" };
           setBadge(labels[outcome] || outcome, outcome);
-          setText("status-message", snapshot.error || "실행이 종료되었습니다. 아래 결과와 종료 사유를 확인하세요.");
+          setText("status-message", snapshot.error === "reviewer_timeout"
+            ? "요청 승인 시간이 만료되어 점검이 중단됐습니다."
+            : snapshot.error || "실행이 종료되었습니다. 아래 결과와 종료 사유를 확인하세요.");
           setBusy(false);
         } else {
           setBadge(snapshot.status === "cancel_requested" ? "취소 중" : "진행 중", "running");
@@ -608,14 +618,51 @@
         if (!item || typeof item !== "object") return String(item);
         return [item.title || item.check || item.vulnerability_type || item.type || item.status || "발견 항목", item.target || item.url || "", item.verdict || ""].filter(Boolean).join(" · ");
       }
+      function suggestBlockedBrowserAssets(state) {
+        const paths = new Set();
+        const origins = new Set();
+        for (const worker of state?.summaries || []) {
+          for (const activity of worker.tool_activities || []) {
+            if (activity.tool_name !== "xss_browser_probe" || activity.status !== "error") continue;
+            let detail;
+            try { detail = JSON.parse(activity.preview); } catch { continue; }
+            if (detail.reason_code !== "XSS_BROWSER_BLOCKED_REQUESTS") continue;
+            for (const path of detail.blocked_request_paths || []) {
+              if (typeof path === "string" && path.length <= 160 &&
+                  /^\/(?!\/)[^?#\\\s]+\.(?:css|gif|ico|jpeg|jpg|js|mjs|otf|png|svg|ttf|webp|woff2?)$/i.test(path))
+                paths.add(path);
+            }
+            for (const origin of detail.blocked_other_origins || []) {
+              try {
+                const parsed = new URL(origin);
+                if (parsed.protocol === "https:" && parsed.origin === origin &&
+                    !parsed.username && !parsed.password) origins.add(origin);
+              } catch { /* Invalid origins are never suggested. */ }
+            }
+          }
+        }
+        if (!paths.size && !origins.size) return "";
+        const staticInput = $("xss-static-paths");
+        const externalInput = $("xss-external-origins");
+        const existingPaths = staticInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const existingOrigins = externalInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        staticInput.value = [...new Set([...existingPaths, ...paths])].slice(0, 64).join("\n");
+        externalInput.value = [...new Set([...existingOrigins, ...origins])].slice(0, 4).join("\n");
+        $("xss-options").open = true;
+        return `브라우저 요청 차단: 같은 출처 정적 경로 ${paths.size}개, 외부 정적 출처 ${origins.size}개를 다음 실행 입력란에 제안했습니다. 범위를 확인하고 다시 실행해 주세요.`;
+      }
       function renderResult(result, state) {
         setStage(2);
         const outcome = result.objective_outcome || "incomplete";
         const labels = { achieved: "목표 달성", incomplete: "목표 미완료", failed: "실행 실패", cancelled: "실행 취소" };
         setText("outcome", labels[outcome] || outcome);
         setText("stop-reason", `종료 사유: ${result.stop_reason || "기록 없음"}`);
-        setText("run-error", result.error ? `실패 원인: ${result.error}` : "");
-        $("run-error").hidden = !result.error;
+        const blockerAdvice = suggestBlockedBrowserAssets(state);
+        const failure = result.error === "reviewer_timeout"
+          ? "중단 원인: 요청 승인 시간이 만료됐습니다."
+          : result.error ? `실패 원인: ${result.error}` : "";
+        setText("run-error", [failure, blockerAdvice].filter(Boolean).join(" "));
+        $("run-error").hidden = !failure && !blockerAdvice;
         setText("synthesis", result.final_synthesis || state.final_synthesis || "최종 요약이 없습니다.");
         const list = $("finding-list"); list.replaceChildren();
         const findings = [...(Array.isArray(state.findings) ? state.findings : []), ...(Array.isArray(result.vulnerabilities) ? result.vulnerabilities : [])];
@@ -686,6 +733,7 @@
             goal_kind: "xss_execution",
             xss_browser: "enabled",
             xss_repeat_safe_get: "confirmed",
+            xss_auto_static_recovery: $("xss-auto-static-recovery").checked ? "enabled" : "",
             xss_static_paths: JSON.stringify(readXssStaticPaths()),
             xss_versioned_font_paths: JSON.stringify(readXssVersionedFonts()),
             xss_external_static_origins: JSON.stringify(readXssExternalOrigins(target_urls))

@@ -7,7 +7,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 import pytest
@@ -126,8 +126,13 @@ class _XssWorkflowModel:
 
         last = messages[-1]
         if last.role == "user":
-            path = self.target.partition("?")[0]
-            return self._tool("marker", "http_request", {"url": f"{path}?q={MARKER}"})
+            parsed = urlsplit(self.target)
+            fields = [
+                (key, MARKER if key == "q" else value)
+                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            ]
+            marker_url = urlunsplit(parsed._replace(query=urlencode(fields)))
+            return self._tool("marker", "http_request", {"url": marker_url})
         if last.tool_call_id == "marker":
             return self._tool("plan", "xss_probe_plan", {
                 "mode": "reflected", "marker_call_id": "marker",
@@ -217,9 +222,12 @@ def _require_local_chromium() -> None:
         browser.close()
 
 
-def test_ui_xss_goal_settles_real_playwright_execution(tmp_path, xss_target):
+@pytest.mark.parametrize("extra_query", [False, True])
+def test_ui_xss_goal_settles_real_playwright_execution(tmp_path, xss_target, extra_query):
     _require_local_chromium()
     target, requests = xss_target
+    if extra_query:
+        target += "&sort=recent"
     model = _XssWorkflowModel(target)
     broker = LocalApprovalBroker(timeout_s=15)
     policy = PolicyConfig(allowed_hosts=(urlsplit(target).netloc,))
@@ -272,6 +280,8 @@ def test_ui_xss_goal_settles_real_playwright_execution(tmp_path, xss_target):
             assert snapshot["stop_reason"] == "verified_goal_achieved"
             assert result["objective_outcome"] == "achieved"
             assert result["vulnerabilities"][0]["finding"]["verdict"] == "FAIL"
+            if extra_query:
+                assert all("sort=recent" in path for path in requests)
             assert model.planner_calls == 1
             assert model.plan is not None
             assert 4 <= len(requests) <= 10

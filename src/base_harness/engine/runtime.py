@@ -110,7 +110,7 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
-from base_harness.xss_workflow import xss_workflow_issue
+from base_harness.xss_workflow import preserve_xss_seed_query, xss_workflow_issue
 
 
 def _utc_now() -> datetime:
@@ -744,7 +744,9 @@ class ExplorationEngine:
                     capture_failed()
                     break
 
-            decision = replace(decision, round_index=round_index)
+            decision = preserve_xss_seed_query(
+                objective_spec, replace(decision, round_index=round_index)
+            )
             acc.record_planner_usage(decision)
             emit(
                 EngineEventType.PLANNER_DECISION,
@@ -1483,6 +1485,8 @@ class ExplorationEngine:
                         if revision_code == "approved"
                         else "discarded"
                         if revision_code == "discarded"
+                        else "timed_out"
+                        if revision_code == "reviewer_timeout"
                         else "denied"
                         if revision_code in {"reviewer_declined", "gate_denied"}
                         else "failed"
@@ -1576,7 +1580,9 @@ class ExplorationEngine:
         return (
             RunLifecycleStatus.COMPLETED,
             EngineStopReason.PERMISSION_DENIED,
-            "permission request denied",
+            "reviewer_timeout"
+            if code == "reviewer_timeout" or revision_code == "reviewer_timeout"
+            else "permission request denied",
         )
 
     def _finalize_synthesis(

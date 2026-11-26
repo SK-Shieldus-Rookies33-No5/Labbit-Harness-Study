@@ -31,7 +31,11 @@ from base_harness.types import (
     PlannerFinalization,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
-from base_harness.xss_workflow import xss_workflow_issue
+from base_harness.xss_workflow import (
+    preserve_xss_seed_query,
+    xss_completion_issue,
+    xss_workflow_issue,
+)
 
 from .iterative import (
     build_decision_messages,
@@ -43,7 +47,6 @@ from .iterative import (
     run_planner_conversation,
     validate_decision_payload,
 )
-
 
 _MAX_DECISION_ATTEMPTS = 3
 
@@ -491,6 +494,17 @@ class Planner:
             error_cls=PlannerError,
             snapshot=self.snapshot,
         )
+        decision = preserve_xss_seed_query(normalized_spec, decision)
+        completion_issue = xss_completion_issue(
+            normalized_spec,
+            normalized_state,
+            decision,
+            remaining_intents=remaining_intents,
+            remaining_steps=remaining_steps,
+            remaining_tool_calls=remaining_tool_calls,
+        )
+        if completion_issue is not None:
+            raise XssWorkflowPlanError(f"xss_goal_unchecked_candidates: {completion_issue}")
         issue = xss_workflow_issue(normalized_spec, decision)
         if issue is not None:
             _, reason, detail = issue

@@ -65,6 +65,13 @@ def _observe_xss_browser(request):
     return playwright_browser_observer(request)
 
 
+def _model_client(config: HarnessConfig) -> OpenAICompatClient:
+    """Keep the UI provider compatible with the Harness model audit setting."""
+    return OpenAICompatClient(
+        config.model, capture_transport=config.capture_model_exchanges
+    )
+
+
 def _allowed_host(value: str) -> str:
     """Accept one exact host with an optional port, never a pattern or URL."""
     if (
@@ -218,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         config = configs[default_id]
         models = {
-            provider_id: OpenAICompatClient(item.model)
+            provider_id: _model_client(item)
             for provider_id, item in configs.items()
         }
         allowed_hosts = tuple(dict.fromkeys((*_LOCAL_HOSTS, *args.allowed_host)))
@@ -239,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
                 env={"OPENAI_API_KEY": api_key},
                 provider_file=_ROOT / "providers/openai-gpt-6-luna.json",
             )
-            models["openai"] = OpenAICompatClient(openai_config.model)
+            models["openai"] = _model_client(openai_config)
 
         approval_broker = LocalApprovalBroker()
         manager = Harness(

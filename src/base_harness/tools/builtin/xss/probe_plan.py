@@ -690,6 +690,27 @@ def xss_probe_plan_tool(
                 "XSS_MARKER_INPUT_MISMATCH",
                 "한 query 또는 fragment-query 파라미터에만 고유 마커를 넣은 HTTP 요청",
             )
+        if (
+            mode == "reflected"
+            and context.scan_target
+            and _target(context.scan_target) == target
+        ):
+            original_fields = urlsplit(context.scan_target).query.split("&")
+            marker_fields = urlsplit(url).query.split("&")
+
+            def unchanged(fields: list[str]) -> tuple[str, ...]:
+                return tuple(
+                    field for field in fields
+                    if unquote_plus(field.partition("=")[0]) != parameter
+                )
+
+            if len(original_fields) > 1 and unchanged(marker_fields) != unchanged(
+                original_fields
+            ):
+                return review(
+                    "XSS_BASELINE_QUERY_CHANGED",
+                    "원래 대상 URL의 다른 query 항목과 순서를 유지한 마커 GET",
+                )
 
         context_output = xss_reflection_context_tool(store).handler(
             {"response_call_id": call_id, "marker": marker}, context

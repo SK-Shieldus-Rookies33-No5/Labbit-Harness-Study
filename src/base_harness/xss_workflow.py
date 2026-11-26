@@ -7,9 +7,16 @@ Discovery-only workers remain valid with a single approved GET.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from urllib.parse import urlsplit
+from dataclasses import replace
+from urllib.parse import parse_qsl, urlsplit
 
-from base_harness.types import IntentTask, ObjectiveSpec, PlannerDecision
+from base_harness.types import (
+    ExplorationState,
+    IntentTask,
+    ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
+)
 
 _VERIFICATION_TOOLS = frozenset({
     "xss_browser_probe", "xss_verify_reflected", "xss_verify_dom",
@@ -18,6 +25,101 @@ _REQUIRED_TOOLS = frozenset({"http_request", "xss_probe_plan", "xss_browser_prob
 _VERIFIERS = frozenset({"xss_verify_reflected", "xss_verify_dom"})
 MIN_XSS_STEPS = 6  # marker, plan, probe, browser, verifier, final response
 MIN_XSS_TOOL_CALLS = 5
+
+
+def xss_completion_issue(
+    spec: ObjectiveSpec,
+    state: ExplorationState,
+    decision: PlannerDecision,
+    *,
+    remaining_intents: int | None,
+    remaining_steps: int | None,
+    remaining_tool_calls: int | None,
+) -> str | None:
+    """Keep a bounded XSS run exploring eligible seed-page inputs before completion."""
+    if (
+        spec.metadata.get("goal_kind") != "xss_execution"
+        or spec.metadata.get("xss_repeat_safe_get") != "confirmed"
+        or decision.action is not PlannerAction.COMPLETE
+        or remaining_intents is not None and remaining_intents < 1
+        or remaining_steps is not None and remaining_steps < MIN_XSS_STEPS
+        or remaining_tool_calls is not None and remaining_tool_calls < MIN_XSS_TOOL_CALLS
+    ):
+        return None
+    seed_paths = {
+        (urlsplit(url).scheme, urlsplit(url).netloc, urlsplit(url).path)
+        for url in spec.scope.target_urls
+    }
+    assessed = {item.candidate_id for item in state.candidate_assessments}
+    pending = sorted(
+        (
+            candidate for candidate in state.input_candidates
+            if candidate.candidate_id not in assessed
+            and candidate.method == "GET"
+            and candidate.location == "query"
+            and not candidate.requires_approval
+            and (
+                urlsplit(candidate.url).scheme,
+                urlsplit(candidate.url).netloc,
+                urlsplit(candidate.url).path,
+            ) in seed_paths
+        ),
+        key=lambda candidate: (-candidate.priority_score, candidate.candidate_id),
+    )
+    if not pending:
+        return None
+    selected = pending[0]
+    return (
+        "Untested repeat-safe XSS input candidates remain on the operator's seed page. "
+        f"Continue with candidate_id={selected.candidate_id}, parameter={selected.parameter}; "
+        "reserve the full HTTP marker, probe plan, browser and verifier chain. "
+        "Do not claim completion from earlier REVIEW results."
+    )
+
+
+def preserve_xss_seed_query(spec: ObjectiveSpec, decision: PlannerDecision) -> PlannerDecision:
+    """Restore an omitted query only when one exact operator seed identifies the page.
+
+    The planner sometimes proposes a queryless target for a verifier even though
+    the operator supplied a multi-field URL. Restoring that exact URL keeps the
+    response context stable without widening the request permission or scope.
+    Ambiguous seeds and partly changed queries still require planner review.
+    """
+    if spec.metadata.get("goal_kind") != "xss_execution":
+        return decision
+    changed = False
+    restored: list[IntentTask] = []
+    for intent in decision.intents:
+        target = urlsplit(intent.target)
+        if (
+            not set(intent.tools).intersection(_VERIFICATION_TOOLS)
+            or target.query
+            or target.fragment
+            or target.scheme not in {"http", "https"}
+        ):
+            restored.append(intent)
+            continue
+        seeds = tuple(
+            url for url in spec.scope.target_urls
+            if urlsplit(url).scheme == target.scheme
+            and urlsplit(url).netloc == target.netloc
+            and urlsplit(url).path == target.path
+            and len(parse_qsl(urlsplit(url).query, keep_blank_values=True)) > 1
+        )
+        if len(seeds) != 1:
+            restored.append(intent)
+            continue
+        restored.append(replace(
+            intent,
+            target=seeds[0],
+            instructions=(
+                intent.instructions.rstrip()
+                + " Preserve every unchanged query field from the assigned target URL in "
+                "marker and probe requests; change only the selected input value."
+            ).strip(),
+        ))
+        changed = True
+    return replace(decision, intents=tuple(restored)) if changed else decision
 
 
 def _same_get_path(request_url: str, target: str) -> bool:
@@ -48,6 +150,23 @@ def xss_workflow_issue(
         selected = set(original.tools)
         if not selected.intersection(_VERIFICATION_TOOLS):
             continue
+        # A supplied multi-field URL is the baseline state for that page. Dropping
+        # its other fields can change the response and its reflection contexts.
+        seed_urls = tuple(
+            url for url in spec.scope.target_urls
+            if urlsplit(url).scheme == urlsplit(original.target).scheme
+            and urlsplit(url).netloc == urlsplit(original.target).netloc
+            and urlsplit(url).path == urlsplit(original.target).path
+            and len(parse_qsl(urlsplit(url).query, keep_blank_values=True)) > 1
+        )
+        if seed_urls and original.target not in seed_urls:
+            return (
+                original.id,
+                "xss_workflow_plan",
+                "Keep the full operator-supplied seed URL, including unchanged query fields, "
+                "as the XSS intent target. Only the selected input value changes in the "
+                "worker's marker and probe GETs; HTTP permission URLs stay queryless.",
+            )
         if not _REQUIRED_TOOLS.issubset(selected) or not selected.intersection(_VERIFIERS):
             return (
                 original.id,

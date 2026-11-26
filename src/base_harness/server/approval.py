@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from math import ceil
 from typing import Any
 from uuid import uuid4
 
@@ -19,6 +20,8 @@ class _PendingApproval:
     deadline: float
     event: threading.Event = field(default_factory=threading.Event, repr=False)
     approved: bool = False
+    decided: bool = False
+    timed_out: bool = False
 
 
 class LocalApprovalBroker:
@@ -57,7 +60,7 @@ class LocalApprovalBroker:
 
     def review(
         self, proposals: tuple[Approval, ...], _details: Any = None
-    ) -> bool:
+    ) -> bool | str:
         """Return True only for an explicit decision before the timeout."""
         with self._lock:
             run_id = self._thread_runs.get(threading.get_ident(), "")
@@ -84,10 +87,14 @@ class LocalApprovalBroker:
             )
             self._pending = pending
 
-        pending.event.wait(self._timeout_s)
+        signaled = pending.event.wait(self._timeout_s)
         with self._lock:
             if self._pending is pending:
                 self._pending = None
+            if not signaled and not pending.decided:
+                pending.timed_out = True
+            if pending.timed_out:
+                return "reviewer_timeout"
             return pending.approved and not self._closed
 
     def snapshot(self) -> dict[str, Any] | None:
@@ -98,12 +105,14 @@ class LocalApprovalBroker:
                 return None
             if time.monotonic() >= pending.deadline:
                 self._pending = None
+                pending.timed_out = True
                 pending.event.set()
                 return None
             return {
                 "id": pending.id,
                 "run_id": pending.run_id,
                 "requests": [dict(item) for item in pending.requests],
+                "seconds_remaining": max(1, ceil(pending.deadline - time.monotonic())),
             }
 
     def decide(self, approval_id: str, *, approved: bool) -> bool:
@@ -117,9 +126,11 @@ class LocalApprovalBroker:
             ):
                 if pending is not None and time.monotonic() >= pending.deadline:
                     self._pending = None
+                    pending.timed_out = True
                     pending.event.set()
                 return False
             pending.approved = approved
+            pending.decided = True
             self._pending = None
             pending.event.set()
             return True

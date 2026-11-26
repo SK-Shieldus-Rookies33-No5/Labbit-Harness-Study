@@ -31,6 +31,10 @@ Working rules
   probe and browser call IDs. An earlier worker's call ID is a provenance reference,
   not usable evidence for these tools. If approval, budget, the browser tool or
   linked evidence is missing, report REVIEW with the gap instead of a verdict.
+- For a reflected XSS target with several query fields, copy the entire assigned
+  target URL for the marker GET and replace only the selected parameter value.
+  Preserve all other raw query fields, empty values and their order; use the
+  exact probe request_arguments returned by xss_probe_plan for the probe GET.
 - For an assigned file-download check, use file_download_find_candidates on a same-worker
   successful attachment GET, prefer a filename-shaped selector when observed, then
   file_download_plan with that observed transaction ID and selector,
