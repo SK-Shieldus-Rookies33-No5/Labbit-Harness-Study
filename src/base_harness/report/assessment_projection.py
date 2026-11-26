@@ -23,6 +23,7 @@ from .revision_view import _decode_json, _unique_keys
 
 _COPY_BYTES = 16 * 1024
 _COPY_COUNT = 256
+_MIN_HARVEST_LENGTH = 4
 _MASKS = {"[masked]", "[redacted]", "[path]"}
 _URL_AUTHORITY = re.compile(r"(?i)^(https?://)([^/?#]*)")
 _JSON_ESCAPE = re.compile(
@@ -176,7 +177,7 @@ def _secrets(transactions, declared):
                     raise ValueError
                 _named_fields(tx[name], "headers")
                 _named_fields(tx[name], "query")
-    harvested = harvest_record_secrets(transactions, min_length=4)
+    harvested = harvest_record_secrets(transactions, min_length=_MIN_HARVEST_LENGTH)
     values = {value for value in (*declared, *harvested) if value.lower() not in _MASKS}
     for tx in transactions:
         for section in (tx.get("request") or {}, tx.get("response") or {}):
@@ -190,8 +191,14 @@ def _secrets(transactions, declared):
                         decoded = combined.decode("utf-8")
                     except (ValueError, UnicodeError):
                         continue
-                    if ":" in decoded and len(decoded) >= 4:
-                        values.add(decoded)
+                    # Like URL userinfo, either component can recur on its own.
+                    username, separator, password = decoded.partition(":")
+                    if separator:
+                        values.update(
+                            candidate for candidate in (decoded, username, password)
+                            if len(candidate) >= _MIN_HARVEST_LENGTH
+                            and candidate.lower() not in _MASKS
+                        )
     return tuple(sorted(values, key=lambda value: (-len(value), value)))
 
 

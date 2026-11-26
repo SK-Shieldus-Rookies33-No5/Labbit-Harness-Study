@@ -30,16 +30,21 @@ _IN = AssessmentScopePoint("synthetic.example.test:443", "/accepted")
 _OUT = AssessmentScopePoint("synthetic.example.test:443", "/other")
 
 
-def _public_db(path, *, summary_text=None, snapshot_text=None, summary_key=None, form=None):
+def _public_db(
+    path, *, summary_text=None, snapshot_text=None, summary_key=None, form=None,
+    extra_headers=(), response_text=None, search_suffix="",
+):
     _, doc, traffic = _v2_case(path)
     traffic.update({
         "request": {
-            "url": "https://u:xy@synthetic.example.test/accepted?token=xy&view=general",
+            "url": "https://u:xy@synthetic.example.test/accepted?token=xy&view=general"
+            + search_suffix,
             "method": "get",
             "headers": [
                 {"name": "Authorization", "value": f"Basic {_BASIC}"},
                 {"name": "Cookie", "value": "sid=F0UR"},
                 {"name": "Accept", "value": "text/plain"},
+                *extra_headers,
             ],
             "query": [{"name": "api_key", "value": "xy"}],
             "body": {"text": '{"password":"xy","description":"F0UR"}'},
@@ -55,6 +60,8 @@ def _public_db(path, *, summary_text=None, snapshot_text=None, summary_key=None,
         "transaction_id": "outside", "worker_run_id": "worker-a", "run_id": RUN,
         "request": {"headers": [{"name": "Cookie", "value": "sid=NSCP"}]},
     }
+    if response_text is not None:
+        traffic["response"]["body"] = {"text": response_text}
     if form is not None:
         traffic["request"]["headers"].append({
             "name": "Content-Type", "value": "application/x-www-form-urlencoded",
@@ -244,3 +251,92 @@ def test_projection_checks_canonical_size_and_total_copy_count(tmp_path):
         projection = project_assessment_evidence(selected, declared_secrets=())
         assert len(projection.items) == (256 if count == 256 else 0)
         assert projection.omitted_kinds == (() if count == 256 else ("traffic",))
+
+
+def _basic_header(name, username, password):
+    token = base64.b64encode(f"{username}:{password}".encode()).decode()
+    return {"name": name, "value": f"bAsIc   {token}"}
+
+
+@pytest.mark.parametrize("name", ["aUtHoRiZaTiOn", "pRoXy-AuThOrIzAtIoN"])
+def test_basic_components_masked_in_response_body_and_traffic_search(tmp_path, name):
+    path = tmp_path / "source.db"
+    username, password = "synthetic-alice", "pw-only:9876"
+    rows = _public_db(
+        path, extra_headers=(
+            _basic_header(name, username, password),
+            _basic_header(name.upper(), "secondary-user", "secondary:pass"),
+            _basic_header(name, username, password),
+        ),
+        response_text=f"<p>{password} {username} secondary:pass secondary-user</p>",
+        search_suffix=f"&detail={password}",
+    )
+    before = snapshot(tmp_path)
+    scoped = _select(path, rows)
+    projection = project_assessment_evidence(scoped, declared_secrets=())
+    assert projection == project_assessment_evidence(scoped, declared_secrets=())
+    assert projection.omitted_kinds == ()
+    traffic, _ = projection.items
+    data = json.loads(traffic.data)
+    assert data["response"]["body"]["text"] == "<p>[masked] [masked] [masked] [masked]</p>"
+    assert data["request"]["headers"] == [{"name": "Accept", "value": "text/plain"}]
+    assert data["request"]["url"] == traffic.traffic.url == (
+        "https://synthetic.example.test/accepted?view=general&detail=[masked]"
+    )
+    assert traffic.data == _canonical(data)
+    assert traffic.sha256 == _sha(traffic.data) != _sha(_canonical(rows[0]))
+    for component in (username, password, "secondary-user", "secondary:pass"):
+        assert component.encode() not in traffic.data
+        assert component not in traffic.traffic.url
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("target", ["username", "password"])
+@pytest.mark.parametrize("encoding", ["base64", "urlsafe", "percent", "json"])
+def test_basic_component_residual_variants_omit_only_affected_copy(tmp_path, target, encoding):
+    path = tmp_path / "source.db"
+    username, password = "synthetic-izÿ", "pw:îÿ-only"
+    value = username if target == "username" else password
+    variants = {
+        "base64": base64.b64encode(value.encode()).decode(),
+        "urlsafe": base64.urlsafe_b64encode(value.encode()).decode().rstrip("="),
+        "percent": "".join(f"%{byte:02x}" for byte in value.encode()),
+        "json": "".join(f"\\u{ord(char):04x}" for char in value),
+    }
+    rows = _public_db(
+        path, extra_headers=(_basic_header("Proxy-Authorization", username, password),),
+        summary_text=variants[encoding],
+    )
+    before = snapshot(tmp_path)
+    scoped = _select(path, rows, mixed=False, snapshot_missing=True)
+    result = project_assessment_evidence(scoped, declared_secrets=())
+    assert result == project_assessment_evidence(scoped, declared_secrets=())
+    assert [row.kind for row in result.items] == ["traffic"]
+    assert result.omitted_kinds == ("snapshot", "worker_summary")
+    traffic, = result.items
+    assert traffic.sha256 == _sha(traffic.data)
+    assert snapshot(tmp_path) == before
+
+
+def test_basic_invalid_and_unregistered_short_components_do_not_change_safe_prose(tmp_path):
+    path = tmp_path / "source.db"
+    no_delimiter = base64.b64encode(b"fixture-orphan").decode()
+    unreadable = base64.b64encode(b"fixture-\xff:invalid-bytes").decode()
+    text = "<p>fixture-orphan invalid-bytes 7Q 9Z</p>"
+    rows = _public_db(
+        path, extra_headers=(
+            {"name": "Authorization", "value": "Basic !!!"},
+            {"name": "Authorization", "value": f"Basic {no_delimiter}"},
+            {"name": "Proxy-Authorization", "value": f"Basic {unreadable}"},
+            _basic_header("Proxy-Authorization", "7Q", "9Z"),
+            _basic_header("Authorization", "[redacted]", ""),
+        ),
+        response_text=text,
+    )
+    projection = project_assessment_evidence(_select(path, rows), declared_secrets=())
+    assert projection.omitted_kinds == ()
+    traffic, _ = projection.items
+    data = json.loads(traffic.data)
+    assert data["response"]["body"]["text"] == text
+    assert data["request"]["headers"] == [{"name": "Accept", "value": "text/plain"}]
+    assert traffic.sha256 == _sha(traffic.data)

@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 08:01 KST (UTC+09:00)
+수정 일시: 2026-11-27 08:07 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1736,3 +1736,32 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 집중 122건, 회귀 1,215건, Ruff와 공백 검사가 통과했다. 아키텍처는 기준 실패 두 건과 29건 통과를 재현했다. 미등록 자유 텍스트, 명세 밖 인코딩 및 구조화 필드 밖 1~3자 값의 비노출은 보증 범위 밖이다. 실제 승인과 자격증명, 등록부 영속화, 평가 DB·공개 봉투·수신증·보고서, 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+### 11월 27일 — Basic 자격증명 구성요소의 평가 사본 노출
+
+Claude는 `c28f22b`의 집중 122건, 회귀 1,215건과 기준 아키텍처 실패 두 건을 재현했다. 합성 Basic 비밀번호가 HTML 응답에 단독 반복되면 공개 사본에 남는 차단 결함을 보고했다. 기존 코드는 Basic 토큰과 복호화한 합성값 전체만 수집했고, URL userinfo는 사용자명과 비밀번호를 각각 수집했다.
+
+인수 기준은 선택 자료의 Authorization·Proxy-Authorization Basic에서 첫 콜론으로 구분한 구성요소를 URL userinfo와 같은 최소 4자 기준으로 수집하고, 기존 합성값 보존·마스킹·변형 검사 경로를 그대로 쓰는 것이다. 비밀번호의 뒤쪽 콜론, 중복 및 대소문자 헤더를 지원한다. 복호 불능, 구분자 없는 값, 빈 값·마스킹 표식·짧은 구성요소는 별도 구성요소로 수집하지 않으며 구조화 헤더는 제거한다. 수정 전후 같은 합성 SQLite 사례에서 HTML 본문·거래 검색값·정규 바이트 및 지원 변형, 해시·결정성·누락 상태와 원본 보존을 대조한다.
+
+`c28f22b`에 새 시험만 적용했을 때 본문 원문과 인코딩 잔류 사례 10건이 실패했고 잘못된 입력과 짧은 값의 대조 1건은 통과했다. 수정 후 같은 11건이 통과했다. 콜론을 포함한 비밀번호는 본문과 URL 검색값에서 한 값으로 마스킹됐고, 대소문자·중복 헤더에서 별도 사용자명과 비밀번호도 보호됐다. 잔류 Base64 표준 및 URL 변형·퍼센트·JSON 이스케이프는 해당 사본만 누락시켰다. 기존 부분 공급, 반복 결과, 마스킹된 정규 바이트의 해시 및 원본 파일의 바이트와 수정 시각을 대조했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  -k basic --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_source.py tests/test_assessment_source_store.py \
+  tests/test_assessment_input_audit.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_projection.py \
+  tests/test_assessment_projection.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 133건, 회귀 1,226건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 29건 통과와 기준 실패 두 건을 재현했다. UTF-8 복호화가 불가능한 값에서 별도 구성요소를 추정하지 않으며 미등록 자유 텍스트, 계약 밖 인코딩, 실제 자격증명·네트워크, 공개 DB 쓰기와 운영 실행 및 전체 스위트는 미검증이다. 같은 Claude의 독립 재검토가 남았다.
