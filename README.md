@@ -15,7 +15,7 @@
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
 | `runs/` | 생성되는 산출물 (git 비추적) |
 | `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
-| [web/](docs/engineering/artex-readonly-stage1.md#실행-방법) | 로컬 공개 기록 조회 연결 확인용 Next 앱 |
+| [web/](docs/engineering/artex-ui-stage2.md#사용-방법) | 로컬 공개 실행 목록·상세를 보는 Next 앱 |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/runtime/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/runtime/planner.md), [traffic](docs/api/traffic.md), [reporter](docs/api/reporter.md), [server](docs/api/server.md), [adapters](docs/runtime/adapters.md), [backend-example](docs/api/backend-example.md), [day4-integration-contract](docs/engineering/day4-integration-contract.md) |

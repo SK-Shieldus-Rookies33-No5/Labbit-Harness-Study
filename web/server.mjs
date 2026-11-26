@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 
+import { isRunId, RUN_DETAIL_PAGE, runIdFromQuery } from "./lib/run-routes.mjs";
+
 const HOST = "127.0.0.1";
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 12_000;
@@ -160,7 +162,7 @@ function requestHosts(req) {
 function apiRequest(path, query, res, port) {
   const endpoint = path.slice("/api".length);
   const match = RUN_PATH.exec(endpoint);
-  if (endpoint !== "/runs" && (!match || match[1].includes(".."))) {
+  if (endpoint !== "/runs" && !isRunId(match?.[1])) {
     return deny(res, 404, "not_found", "endpoint not found");
   }
   if (query !== undefined &&
@@ -170,7 +172,7 @@ function apiRequest(path, query, res, port) {
   return proxy(res, query === undefined ? endpoint : `${endpoint}?${query}`, port);
 }
 
-function serve(index, upstreamPort) {
+function serve(index, detail, upstreamPort) {
   return async (req, res) => {
     const hosts = requestHosts(req);
     if (hosts.length !== 1 || hosts[0] !== hostHeader(req.socket.localPort)) {
@@ -187,6 +189,15 @@ function serve(index, upstreamPort) {
     const path = indexOfQuery < 0 ? req.url : req.url.slice(0, indexOfQuery);
     const query = indexOfQuery < 0 ? undefined : req.url.slice(indexOfQuery + 1);
     if (path.startsWith("/api/")) return apiRequest(path, query, res, upstreamPort);
+    if (path === RUN_DETAIL_PAGE) {
+      if (runIdFromQuery(query) === null) {
+        return deny(res, 400, "invalid_query_param", "one canonical run ID is required");
+      }
+      return send(res, 200, detail, { "Content-Type": "text/html; charset=utf-8" });
+    }
+    if (path.startsWith(`${RUN_DETAIL_PAGE}/`) || path.startsWith(`${RUN_DETAIL_PAGE}.`)) {
+      return deny(res, 404, "not_found", "endpoint not found");
+    }
     if (query !== undefined) return deny(res, 400, "invalid_query_param", "query is not allowed");
     if (path === "/") return send(res, 200, index, { "Content-Type": "text/html; charset=utf-8" });
 
@@ -209,8 +220,11 @@ function serve(index, upstreamPort) {
 async function start() {
   const port = portFromEnv("HARNESS_UI_PORT", 4173, 0);
   const upstream = portFromEnv("HARNESS_READ_PORT", 8765, 1);
-  const index = await readFile(new URL("index.html", OUT));
-  const dispatch = serve(index, upstream);
+  const [index, detail] = await Promise.all([
+    readFile(new URL("index.html", OUT)),
+    readFile(new URL("runs/detail.html", OUT)),
+  ]);
+  const dispatch = serve(index, detail, upstream);
   const server = createServer({ headersTimeout: 10_000, requestTimeout: 10_000 }, dispatch);
   server.on("checkContinue", dispatch);
   server.on("checkExpectation", dispatch);

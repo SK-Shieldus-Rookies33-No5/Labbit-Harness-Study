@@ -1,3 +1,5 @@
 /node_modules/
 /.next/
 /out/
+# Source route, separate from the repository's ignored execution directories.
+!/app/runs/

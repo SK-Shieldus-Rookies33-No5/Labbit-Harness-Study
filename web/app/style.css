@@ -65,7 +65,8 @@ body {
   letter-spacing: -0.025em;
 }
 
-.dashboard-header button {
+.dashboard-header button,
+.run-id-input button {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 0.375rem 0.75rem;
@@ -75,7 +76,8 @@ body {
   font-size: 0.875rem;
 }
 
-.dashboard-header button:hover:enabled {
+.dashboard-header button:hover:enabled,
+.run-id-input button:hover {
   background: var(--muted);
   cursor: pointer;
 }
@@ -84,7 +86,9 @@ body {
   opacity: 0.6;
 }
 
-.dashboard-header button:focus-visible {
+.dashboard-header button:focus-visible,
+.run-id-input :is(button, input):focus-visible,
+.dashboard a:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
@@ -134,4 +138,104 @@ body {
 
 .run-status[data-error="true"] {
   color: var(--destructive);
+}
+
+.run-table-scroll {
+  margin-top: 1rem;
+  overflow-x: auto;
+}
+
+.run-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.875rem;
+}
+
+.run-table :is(th, td) {
+  padding: 0.75rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.run-table :is(th, td):first-child,
+.run-table :is(th, td):last-child {
+  white-space: nowrap;
+}
+
+.run-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.run-table tbody tr:hover {
+  background: var(--muted);
+}
+
+.run-table a {
+  overflow-wrap: anywhere;
+}
+
+.dashboard a {
+  color: var(--foreground);
+  text-underline-offset: 0.2em;
+}
+
+.run-id-form {
+  display: grid;
+  justify-items: start;
+  gap: 0.375rem;
+  font-size: 0.875rem;
+}
+
+.run-id-input {
+  display: flex;
+  gap: 0.5rem;
+  width: min(100%, 26rem);
+}
+
+.run-id-input input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.375rem 0.75rem;
+  background: var(--card);
+  color: var(--card-foreground);
+  font: inherit;
+}
+
+.run-error {
+  margin: 0;
+  color: var(--destructive);
+}
+
+.lifecycle-label,
+.detail-id {
+  display: inline-block;
+  border-radius: var(--radius);
+  padding: 0.2rem 0.45rem;
+  background: var(--muted);
+  font-size: 0.875rem;
+}
+
+.detail-id {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.run-fields {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.75rem 1rem;
+  margin: 0;
+  font-size: 0.875rem;
+}
+
+.run-fields dt {
+  color: var(--muted-foreground);
+}
+
+.run-fields dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
