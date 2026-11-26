@@ -529,6 +529,28 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 - `EventType`, `ToolStatus`, `StopReason`, `EngineStopReason`, `Verdict`의 값은 로그와 보고서에 그대로 쓰인다.
   기존 값의 문자열은 바꾸지 않는다.
 
+### 오프라인 회고 보고서의 인증 오류 기록
+
+[실행 후 보고서 조회 안내](docs/api/retrospective-cli.md): 게시 원문은 `export`, 리비전별 증거 대조는 `retrospective`를 사용한다.
+
+`retrospective_accounting_view.v4_erratum`의
+`authentication_accounting.by_worker_run_id`에 워커별 `unclassified_non_ok_calls`를 추가한다.
+워커 요약 작성기는 호출별 상태와 미리보기를 게시 보고서에 기록한다. 회고 보고서 조회기는
+게시된 리비전 0의 워커 요약에서 기존 `unclassified_non_ok_count`에 해당하는
+`browser_login` 호출을 기록 순서대로 한 건씩 표시한다. 각 항목은 게시된 호출 ID의
+SHA-256(UTF-8, Python `surrogatepass`), 원래의 `ToolStatus`, 원인 분류가 불가능했다는
+설명을 담는다. 같은 워커의 공개 요약에서 호출 ID를 해시해 해당 행을 대조할 수 있다.
+
+`public_error_detail`은 같은 호출의 공개 미리보기에서 확인한 고정 문구만 `observed`로
+표시한다. 공개 이벤트와 보고서의 마스킹은 알려진 값과 정해진 패턴을 가리므로 임의의
+예외 문자열에 포함된 비밀까지 식별할 수는 없다. 따라서 미리보기의 자유 텍스트는
+제외한다. 미리보기가 없거나 텍스트로 기록되지 않았으면 `not_recorded`, 안전하게
+표시할 문구를 확인할 수 없으면 `not_derivable`이며 두 경우 모두 값은 `null`이다.
+
+해당 호출이 없는 워커의 목록은 `observed` 상태의 빈 배열이다. 워커 활동을 확인할 수
+없는 아카이브에서는 기존대로 `by_worker_run_id`가 `null`이다. 이 필드는 조회 결과에
+추가되며 기존 스키마 버전, 상태, 집계, 완전성 판정 및 게시 리비전은 그대로 유지한다.
+
 ### 비공개 모델 API 호출 기록
 
 기본값은 켜짐이다. 실행 전에 `HARNESS_CAPTURE_MODEL_EXCHANGES=0`을 지정하면 기존 기록을

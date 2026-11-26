@@ -233,6 +233,7 @@ def main(argv=None):
         ("capture-graph-review", "delegate model-assisted reporting over a settled DB snapshot"),
         ("model-exchanges", "read the private model exchange records for a run"),
         ("revisions", "list published revisions and identify the current revision"),
+        ("retrospective", "derive accounting for a selected published revision offline"),
         ("export", "write a published report to standard output"),
     ):
         command = commands.add_parser(name, help=help_text)
@@ -251,7 +252,22 @@ def main(argv=None):
         if name == "export":
             command.add_argument("--revision", type=_integer(0, 9999), help="default: current")
             command.add_argument("--format", choices=("json", "md"), default="json")
+        if name == "retrospective":
+            command.add_argument("--run-id", required=True, help="expected archived run ID")
+            command.add_argument("--revision", type=_integer(0, 9999), required=True)
     args = parser.parse_args(argv)
+    if args.command == "retrospective":
+        from base_harness.errors import RevisionReadError
+        from base_harness.report.retrospective_accounting import load_retrospective_accounting
+
+        try:
+            result = load_retrospective_accounting(args.database, args.run_id, args.revision)
+            print(json.dumps(result, allow_nan=False))
+        except RevisionReadError as error:
+            parser.exit(1, f"run-db: {error.code}\n")
+        except (ValueError, TypeError, RecursionError):
+            parser.exit(1, "run-db: revision_unreadable\n")
+        return 0
     if args.command == "model-exchanges":
         from base_harness.model.exchanges import read_exchanges
 
