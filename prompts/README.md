@@ -45,6 +45,7 @@
 | `planner/sqli_guidance.md` | 두 플래너 시스템 프롬프트의 SQLi 계획 지침 | 없음 |
 | `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
 | `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |
+| `planner/capture_graph.md` | `planner/iterative.py` `build_decision_messages` (`planner_tool_names`에 `capture_graph`가 있을 때만 덧붙임) | 없음 |
 | `planner/finalize_system.md` | `build_finalize_messages` | 없음 |
 | `planner/plan_system.md` | `planner/planning.py` `Planner.plan` | `sqli_guidance`, `schema`, `limits`, `tool_schemas` |
 

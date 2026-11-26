@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from base_harness.capture_generation import record_capture
 from base_harness.errors import TrafficError, TrafficSchemaError, TrafficStoreBusy
 from base_harness.redaction import (
     DEFAULT_MAX_BODY_BYTES,
@@ -538,6 +539,8 @@ class TrafficStore:
                         (seq, json.dumps(elements)),
                     )
                 self._conn.execute("COMMIT")
+                if not self._is_memory and source == "proxy" and status_code is not None:
+                    record_capture(self._path)
             except sqlite3.IntegrityError as exc:
                 with suppress(sqlite3.Error):
                     self._conn.execute("ROLLBACK")

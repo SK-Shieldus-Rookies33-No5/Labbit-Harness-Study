@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from threading import Lock
 
+from base_harness.capture_generation import capture_generation
 from base_harness.run_db import RunDB, review_summary
 from base_harness.types import EngineEventType, ToolOutput, ToolSpec
 
@@ -74,6 +76,9 @@ def _summary(db, run_id: str) -> dict:
 def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
     """Bind fixed read projections to the host-selected run, never to model input."""
     archive = RunDB(path, live=True)
+    graph_generation = capture_generation(path)
+    graph_lock = Lock()
+    exhausted_generation: int | None = None
 
     def read(operation: str, arguments: dict) -> ToolOutput:
         try:
@@ -87,6 +92,11 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
             return ToolOutput('{"status":"unavailable"}', is_error=True)
 
     def graph(arguments: dict, context) -> ToolOutput:
+        with graph_lock:
+            return read_graph(arguments, context)
+
+    def read_graph(arguments: dict, context) -> ToolOutput:
+        nonlocal exhausted_generation
         del context
         try:
             if type(arguments) is not dict or set(arguments) - {"after", "limit"}:
@@ -97,7 +107,17 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
                 raise ValueError("invalid cursor")
             if type(limit) is not int or not 1 <= limit <= 5:
                 raise ValueError("invalid limit")
+            generation = graph_generation.current()
+            if exhausted_generation == generation:
+                return ToolOutput(json.dumps({
+                    "status": "already_exhausted", "is_error": False,
+                    "reason": "no_new_capture_data", "edges": [], "next_after": after,
+                    "script_elements_omitted": 0,
+                }, separators=(",", ":")), synthetic=True)
             page = archive.capture_graph(run_id, after=after, limit=limit)
+            if (not page["edges"] and page["next_after"] == after
+                    and graph_generation.current() == generation):
+                exhausted_generation = generation
             # Keep a complete prefix of responses so next_after always points to
             # the last response actually returned. Reduce the response count
             # before omitting more script elements from a single response.
@@ -156,7 +176,8 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
         ToolSpec("capture_graph", "Read bounded current-run observed response provenance and "
                  "structural script leads. This is evidence, not permission or a vulnerability "
                  "verdict. status=ok and is_error=false mean the read succeeded, even with "
-                 "edges=[]. An empty page with unchanged next_after ends this read. "
+                 "edges=[]. An empty page with unchanged next_after ends this read; later "
+                 "requests return already_exhausted until new capture data arrives. "
                  "Bodies, URLs, headers and secret values are excluded.",
                  {"type": "object", "properties": {
                      "after": {"type": "integer", "minimum": 0, "maximum": 2**63 - 1},
