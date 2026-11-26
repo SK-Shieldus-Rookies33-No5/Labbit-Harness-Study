@@ -21,13 +21,17 @@ from base_harness.approval_initialization import (
     _validate_public_snapshot,
 )
 from base_harness.approval_publication_reservation import (
+    _FAILURE_CODES,
     InitialPublicationFinalization,
     InitialPublicationReservation,
     _check_confirmation_clock,
     _clock_value,
+    _confirm_under_lock,
     _confirmation_inputs,
     _finalize_initial_under_lock,
+    _matches_finalized_reservation,
     _public_file_binding,
+    _publication_audit_code,
 )
 from base_harness.errors import TrafficStoreBusy
 from base_harness.run_db import RunDB
@@ -45,6 +49,12 @@ class _InitialPublication:
     decision_id: str
     metadata: bytes
     replayed: bool
+
+
+class _RolledBackPublication(ApprovalCandidateError):
+    def __init__(self, code, during_staging):
+        super().__init__(code)
+        self.during_staging = during_staging
 
 
 @contextmanager
@@ -90,11 +100,17 @@ def _publish_initial_approval(
     ):
         raise ValueError("initial publication requires an unchanged private write transaction")
     _, _, deadline, _ = active
-    current, candidate, _ = _confirmation_inputs(db, expected, process_id, boot_id)
+    current, candidate, recovered = _confirmation_inputs(db, expected, process_id, boot_id)
+    if current.published and not recovered and _matches_finalized_reservation(
+        current, expected, recovered,
+    ):
+        return _publication_result(candidate, replayed=True)
     if current != expected or current.state != "pending":
         raise ApprovalCandidateError("publication_conflict")
     started = _clock_value(clock_ns)
     _check_confirmation_clock(current, started, current.reserved_ns)
+    if (prior_failure := _publication_audit_code(db, current)) is not None:
+        raise ApprovalCandidateError(prior_failure)
     try:
         path, file_id, owner = _public_file_binding(store, db, candidate.run)
         with (
@@ -107,6 +123,45 @@ def _publish_initial_approval(
             )
     except _PublicPathMismatch as exc:
         raise ApprovalCandidateError(exc.code) from exc
+    return _publication_result(candidate, replayed=replayed)
+
+
+def _publish_initial_approval_with_failure_audit(
+    store: ApprovalInitializationStore, expected: InitialPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+    check_settlement: Callable[[sqlite3.Connection], None],
+) -> _InitialPublication:
+    """Join the verified write path and audit only a confirmed public rollback."""
+    with _initial_publication_transaction(store) as db:
+        check_settlement(db)
+        try:
+            return _publish_initial_approval(
+                store, db, expected, process_id=process_id, boot_id=boot_id, clock_ns=clock_ns,
+            )
+        except _RolledBackPublication as error:
+            failure = error
+
+    try:
+        with _initial_publication_transaction(store) as db:
+            current, candidate, recovered = _confirmation_inputs(db, expected, process_id, boot_id)
+            if recovered:
+                raise ApprovalCandidateError("publication_conflict")
+            if current.published and _matches_finalized_reservation(current, expected, recovered):
+                return _publication_result(candidate, replayed=True)
+            if current != expected or current.state != "pending":
+                raise ApprovalCandidateError("publication_conflict")
+            observed = _confirm_under_lock(
+                store, db, current, candidate, clock_ns, mode="success",
+                rolled_back=(failure.code, failure.during_staging),
+            )
+            if observed.state == "matching_publication":
+                return _publication_result(candidate, replayed=True)
+    except Exception as audit_error:
+        raise audit_error from failure
+    raise failure
+
+
+def _publication_result(candidate, *, replayed):
     return _InitialPublication(
         candidate.run, candidate.revision, candidate.decision_id, candidate.metadata, replayed,
     )
@@ -154,21 +209,36 @@ def _commit_initial_publication(
             _check_owner_token(fd, owner)
             _check_public_entry(directory, path, info, active_sidecars)
             _check_confirmation_clock(lease, _clock_value(clock_ns), started)
-            state = _publication_state(db, candidate)
+            with _confirm_public_rollback(db, during_staging=False):
+                state = _publication_state(db, candidate)
+                if state not in ("published_validation_required", "resume_validation_required"):
+                    raise _PublicPathMismatch
             replayed = state == "published_validation_required"
             if not replayed:
-                if state != "resume_validation_required":
-                    raise _PublicPathMismatch
                 if lease.requires_confirmation:
                     raise ApprovalCandidateError("publication_conflict")
-                _stage_initial_publication(db, candidate)
-                if _publication_state(db, candidate) != "published_validation_required":
-                    raise _PublicPathMismatch
+                with _confirm_public_rollback(db, during_staging=True):
+                    _stage_initial_publication(db, candidate)
+                    if _publication_state(db, candidate) != "published_validation_required":
+                        raise _PublicPathMismatch
             db.execute(f"PRAGMA busy_timeout={int(_remaining_write_wait(deadline) * 1000)}")
             _check_confirmation_clock(lease, _clock_value(clock_ns), started)
             _check_owner_token(fd, owner)
             _check_public_entry(directory, path, info, active_sidecars)
         return replayed
+
+
+@contextmanager
+def _confirm_public_rollback(db, *, during_staging):
+    try:
+        yield
+    except (ApprovalCandidateError, _PublicPathMismatch) as exc:
+        if exc.code not in _FAILURE_CODES or not db.in_transaction:
+            raise
+        db.rollback()
+        if db.in_transaction:
+            raise RuntimeError("initial public rollback did not complete") from exc
+        raise _RolledBackPublication(exc.code, during_staging) from exc
 
 
 def _publication_state(db, candidate):

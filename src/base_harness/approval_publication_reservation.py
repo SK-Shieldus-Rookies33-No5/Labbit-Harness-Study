@@ -360,6 +360,7 @@ def _confirmation_inputs(db, expected, process_id, boot_id):
 def _confirm_under_lock(
     store, db, current, candidate, clock_ns,
     *, mode: Literal["observe", "success", "recovery"] = "observe",
+    rolled_back: tuple[str, bool] | None = None,
 ):
     started = _clock_value(clock_ns)
     _check_confirmation_clock(current, started, current.reserved_ns)
@@ -379,8 +380,11 @@ def _confirm_under_lock(
             elif state != "matching_publication" and mode == "recovery":
                 _record_publication_resolution(db, current, state, code)
                 updated = replace(current, resolution=state, failure_code=code)
-            staged = updated is not current
-            if staged:
+            elif rolled_back is not None and _matches_rolled_back_state(state, code, rolled_back):
+                _record_publication_audit(db, current, rolled_back[0])
+                staged = True
+            if updated is not current:
+                staged = True
                 updated = replace(updated, state="resolved", requires_confirmation=False)
             result = InitialPublicationConfirmation(updated, state, code)
     except _PublicPathMismatch as exc:
@@ -390,6 +394,13 @@ def _confirm_under_lock(
         result = InitialPublicationConfirmation(current, "rejected", exc.code)
     _check_confirmation_clock(current, _clock_value(clock_ns), started)
     return result
+
+
+def _matches_rolled_back_state(state, code, rolled_back):
+    failure, during_staging = rolled_back
+    if during_staging:
+        return state == "unpublished"
+    return state == "rejected" and code == failure
 
 
 def finalize_initial_approval_publication(
@@ -413,11 +424,7 @@ def _finalize_initial_under_lock(store, db, expected, process_id, boot_id, clock
     if recovered != recovery:
         raise ApprovalCandidateError("publication_conflict")
     if current.published or current.resolution is not None:
-        prior = replace(
-            current, state="pending", requires_confirmation=recovered, published=False,
-            resolution=None, failure_code=None,
-        )
-        if expected not in (current, prior):
+        if not _matches_finalized_reservation(current, expected, recovered):
             raise ApprovalCandidateError("publication_conflict")
         return InitialPublicationFinalization(
             current, "published" if current.published else current.resolution,
@@ -432,26 +439,48 @@ def _finalize_initial_under_lock(store, db, expected, process_id, boot_id, clock
     return InitialPublicationFinalization(observed.reservation, state, observed.error_code)
 
 
+def _matches_finalized_reservation(current, expected, recovered):
+    prior = replace(
+        current, state="pending", requires_confirmation=recovered, published=False,
+        resolution=None, failure_code=None,
+    )
+    return expected in (current, prior)
+
+
 def _record_publication_success(db, current):
     _resolve_reservation(db, current, published=True)
 
 
 def _record_publication_resolution(db, current, state, code):
     if state == "rejected":
-        if code not in _FAILURE_CODES:
-            raise ApprovalCandidateError(_MISMATCH)
-        event = current.run, current.audit_event_id
-        prior = db.execute(
-            "SELECT attempt_id,code FROM main.approval_audit WHERE run=? AND event_id=?", event,
-        ).fetchone()
-        if prior is None:
-            db.execute(
-                "INSERT INTO main.approval_audit(run,event_id,attempt_id,code) VALUES (?,?,?,?)",
-                (*event, current.attempt_id, code),
-            )
-        elif prior != (current.attempt_id, code):
-            raise ApprovalCandidateError("publication_conflict")
+        _record_publication_audit(db, current, code)
     _resolve_reservation(db, current, resolution=state)
+
+
+def _publication_audit_code(db, current):
+    row = db.execute(
+        "SELECT attempt_id,code FROM main.approval_audit WHERE run=? AND event_id=?",
+        (current.run, current.audit_event_id),
+    ).fetchone()
+    if row is None:
+        return None
+    attempt, code = row
+    if attempt != current.attempt_id or code not in _FAILURE_CODES:
+        raise ApprovalCandidateError("publication_conflict")
+    return code
+
+
+def _record_publication_audit(db, current, code):
+    if code not in _FAILURE_CODES:
+        raise ApprovalCandidateError(_MISMATCH)
+    prior = _publication_audit_code(db, current)
+    if prior is None:
+        db.execute(
+            "INSERT INTO main.approval_audit(run,event_id,attempt_id,code) VALUES (?,?,?,?)",
+            (current.run, current.audit_event_id, current.attempt_id, code),
+        )
+    elif prior != code:
+        raise ApprovalCandidateError("publication_conflict")
 
 
 def _resolve_reservation(db, current, *, published=False, resolution=None):
