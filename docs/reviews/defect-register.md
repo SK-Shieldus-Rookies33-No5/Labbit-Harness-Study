@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:39 KST (UTC+09:00)
+수정 일시: 2026-11-27 00:44 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -376,3 +376,25 @@ git diff --check
 확장 속성 미지원과 I/O 오류는 주입으로 검증했다. 다른 파일시스템, 전원 손실 및 배포 디렉터리 트리의 동시 이동은 미검증이다. 공개 DB 등록 완료와 WAL 연동은 후속 단위다. 독립 설계·구현 검토는 코디네이터가 배정한다.
 
 Claude 독립 검토(task_e86c2791787f)는 d6755e3의 설계와 구현을 각각 승인했다. 기준 6건 실패·3건 통과와 수정 후 226건 통과를 재현했다. tmpfs·btrfs의 합성 시험에서 공개 이름 연결 전 실패는 같은 키로 복구했고, 연결 후 동기화 실패·소유 커밋 전 강제 종료는 잔여 파일 보존과 거부로 끝났다. procfs 부재는 링크 오류 주입으로만 시험했다. 실제 미지원 파일시스템, 원격 파일시스템과 전원 손실은 미검증이다.
+
+### 11월 27일 — 소유 파일의 공개 초기화 저장 연산
+
+구현 기준은 `2722a6d`이고 선행 소유 예약의 승인 기준은 `d6755e3`이다. 인수 기준은 비공개 저장소가 같은 작업 키와 고정 입력, 사건, 경로, 열린 파일과 경로의 장치·inode, 토큰 및 사이드카를 다시 확인한 경우에만 공개 쓰기를 시작하는 것이다. WAL 확인 뒤 하나의 `BEGIN IMMEDIATE`에서 공개 아카이브·정산·거래 스키마와 기준 행을 커밋한다. 독자는 다른 연결에서 커밋 전에는 초기화 행을 볼 수 없고, 커밋 뒤 닫힌 공개 DB를 원래 폴더와 분리해 실행·규칙셋·공개 기준 바이트 및 해시, 비어 있는 헤드·현재 결정·마감과 거래 표를 확인할 수 있어야 한다. 경로와 소유 거부는 공개 파일·사이드카를 보존하며 비공개 감사 한 건을 남긴다. 저장 장애 뒤에는 같은 사건을 재시도할 수 있고, 이미 커밋된 공개 DB는 DDL을 다시 실행하지 않은 채 재개 검증으로 넘긴다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+저장소 전용 `ApprovalInitializationStore._initialize_public()`은 `acquire()`가 커밋한 소유 예약을 사용한다. 비공개 쓰기 경계 안에서 소유와 고정 입력을 검증하고, 빈 공개 파일의 WAL을 확인한 뒤 기존 `RunDB.prepare_public_schema()`와 `prepare_traffic_schema()`에 같은 쓰기 연결을 넘긴다. 공개 기준 행은 비공개에 고정한 공개 UTF-8 바이트와 해시에서 생성한다. 초기화 커밋 직후와 재전송 모두 `resume_validation_required`를 반환하고 비공개 상태는 `pre_registration`이다. 재전송은 기존 읽기 전용 스냅샷과 원본 파일 헤더로 공개 기준 및 WAL을 확인한다. 확정 거부와 감사는 같은 비공개 트랜잭션에 기록한다. 예약 누락이나 상이한 호출 입력은 공개 파일 접근 전에 저장소 호출 오류로 반환한다. [저장 코드](../../src/base_harness/approval_initialization.py) · [합성 저장 시험](../../tests/test_approval_initialization.py)
+
+Linux 7.3.6 x86_64의 `/tmp` tmpfs, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 아래 시험 245건이 통과했다. 기준 소스를 테스트 프로세스에 로드하면 새 사례 19건은 저장 연산 부재로 실패한다. 수정 후 별도 연결에서 커밋 전 사용자 카탈로그와 SQLite 버전이 비어 있었고, 닫힌 공개 파일을 원래 디렉터리 및 비공개 자료와 분리해 고정 기준 바이트·해시와 빈 포인터·거래를 대조했다. 초기화에는 보고 리비전이 없어 분리 조회에서 미게시를 확인했다. 교체된 inode·토큰·사이드카·스키마 및 커밋된 비WAL DB 거부에서는 보호 파일과 감사 행을 대조했다. 교체가 SQLite 연결 직전에 일어난 경우 두 파일 바이트가 같았다. WAL 확인 거부, SQLite DDL·COMMIT 거부, 다른 프로세스의 쓰기 잠금, WAL 확인 직후와 공개 커밋 전후의 강제 종료를 주입했다. 미커밋 상태의 동일 사건 재시도는 초기화를 커밋했고, 커밋된 WAL의 재전송은 공개 쓰기 연결 없이 DB와 사이드카 바이트를 보존했다.
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+별도 Python 프로세스에서 `git archive 2722a6d src`와 변경 `src`를 각각 `PYTHONPATH`에 지정해 같은 `fixed-v2-run`, 빈 규칙, 고정 리비전 0 메타데이터와 두 보고서 바이트를 저장했다. 두 닫힌 v2 SQLite 파일과 보고서 바이트가 같았고 파일 SHA-256은 `e9b2d64dde0e11f415923c365d773e1ed4e93578da78460a58e7377052da1ad1`이었다.
+
+운영 전제는 저장소에서 관리하는 로컬 경로와 생성 중 외부 노출을 막는 호출자다. Python SQLite 연결은 파일 이름을 사용하므로 경로·fd·토큰 재검사는 동시 경로 이동이나 저장소 경계 밖 작성자에 대한 배타적 보호를 보장하지 않는다. 전체 재개 검증과 일반 정산·게시 쓰기 가드가 남아 외부 런타임 연결 및 등록 완료 전이는 보류했다. 전원 손실과 다른 파일시스템, 전체 스위트, 실제 승인 실행·접수·게시 및 독립 Claude 검토는 미검증이다.

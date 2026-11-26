@@ -13,6 +13,7 @@ import pytest
 from base_harness import approval_initialization as initialization
 from base_harness.approval_initialization import ApprovalInitializationStore
 from base_harness.run_db import RunDB
+from base_harness.traffic import TrafficStore
 
 _CRITERIA = b'{"goal":"public goal"}'
 _HASH = hashlib.sha256(_CRITERIA).hexdigest()
@@ -27,17 +28,28 @@ def layout(tmp_path):
     return private, public
 
 
-def _acquire(layout, **overrides):
-    private, public = layout
-    arguments = {
+def _arguments(layout, overrides):
+    _, public = layout
+    return {
         "run": "run-1",
         "operation_key": "operator-key",
         "public_path": public / "run.sqlite3",
         "private_criteria": {"goal": "private goal"},
         "policy_snapshot": {"roles": ["operator"]},
         "public_objective": {"goal": "public goal"},
-    }
-    return ApprovalInitializationStore(private, public).acquire(**(arguments | overrides))
+    } | overrides
+
+
+def _acquire(layout, **overrides):
+    private, public = layout
+    return ApprovalInitializationStore(private, public).acquire(**_arguments(layout, overrides))
+
+
+def _initialize(layout, **overrides):
+    private, public = layout
+    return ApprovalInitializationStore(private, public)._initialize_public(
+        **_arguments(layout, overrides),
+    )
 
 
 def _query(private, sql):
@@ -582,3 +594,313 @@ def test_private_store_refuses_existing_unknown_files(layout, case):
         _acquire(layout)
     assert _entries(private) == before
     assert _entries(public) == {}
+
+
+def test_owned_public_baseline_commits_together_and_reopens_detached(layout, monkeypatch, tmp_path):
+    private, public = layout
+    path = public / "run.sqlite3"
+    reservation = _acquire(layout)
+    inode = path.stat().st_ino
+    token = os.getxattr(path, initialization._OWNER_ATTRIBUTE)
+    real_connect = sqlite3.connect
+    statements = []
+
+    class ObservedConnection(sqlite3.Connection):
+        def __exit__(self, *exc):
+            with closing(real_connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+                assert reader.execute("SELECT name FROM main.sqlite_schema").fetchall() == []
+                assert reader.execute("PRAGMA main.user_version").fetchone() == (0,)
+            return super().__exit__(*exc)
+
+    def connect(database, *args, **kwargs):
+        if database != path.as_uri() + "?mode=rw":
+            return real_connect(database, *args, **kwargs)
+        db = real_connect(database, *args, **kwargs, factory=ObservedConnection)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    result = _initialize(layout)
+    assert (result.event_id, result.generation, result.state, result.error_code) == (
+        reservation.event_id, 1, "resume_validation_required", None,
+    )
+    assert statements.count("BEGIN IMMEDIATE") == statements.count("COMMIT") == 1
+    begin = statements.index("BEGIN IMMEDIATE")
+    assert statements.index("PRAGMA main.journal_mode") < statements.index(
+        "PRAGMA main.journal_mode=WAL",
+    ) < begin
+    assert begin < next(i for i, sql in enumerate(statements) if "CREATE TABLE" in sql)
+    assert path.stat().st_ino == inode
+    assert os.getxattr(path, initialization._OWNER_ATTRIBUTE) == token
+    _assert_pending(private, owner=reservation.event_id)
+    assert _query(private, "SELECT state FROM approval_runs") == [("pre_registration",)]
+    before = _entries(public)
+    assert _initialize(layout) == result
+    assert _entries(public) == before
+    assert statements.count("BEGIN IMMEDIATE") == 1
+    moved = path.rename(tmp_path / "detached.sqlite3")
+    public.rmdir()
+    private.rename(tmp_path / "moved-private")
+    archive = RunDB(moved)
+    assert archive.run_id() == "run-1"
+    with archive.connect() as db:
+        assert db.execute("SELECT run,version,head FROM archive").fetchall() == [("run-1", 1, None)]
+        assert db.execute(
+            "SELECT run, version, CAST(criteria AS BLOB), criteria_hash, cutoff, current FROM runs",
+        ).fetchall() == [("run-1", "approval-workflow-v1", _CRITERIA, _HASH, None, None)]
+        assert db.execute("PRAGMA main.user_version").fetchone() == (1,)
+        assert db.execute("SELECT key,value FROM traffic_meta").fetchall() == [
+            ("schema_version", "base-harness-traffic-sqlite-1"),
+        ]
+        for table in (
+            "receipts", "decisions", "alerts", "public_reports", "public_events",
+            "capture_script_elements", "traffic_entries",
+        ):
+            assert db.execute(f"SELECT * FROM {table}").fetchall() == []
+    with TrafficStore(moved, read_only=True) as traffic:
+        assert traffic.search(run_id="run-1") == ()
+    with pytest.raises(KeyError, match="not published"):
+        archive.report("run-1", "json")
+    assert moved.read_bytes() == before[path.name][1]
+
+
+@pytest.mark.parametrize(
+    "case", ["private_criteria", "policy_snapshot", "public_objective", "path"],
+)
+def test_public_initialization_rechecks_frozen_inputs(layout, case, monkeypatch):
+    private, public = layout
+    first = _acquire(layout)
+    before = _entries(public)
+    changes = (
+        {"public_path": public / "different.sqlite3"} if case == "path" else {case: {"other": 1}}
+    )
+
+    def forbidden(*args):
+        pytest.fail("changed fixed input reached the public file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(initialization, "_owned_public_file", forbidden)
+        with pytest.raises(ValueError, match="inputs differ"):
+            _initialize(layout, **changes)
+        with pytest.raises(ValueError, match="recorded reservation"):
+            _initialize(layout, operation_key="other-key")
+    assert _entries(public) == before
+    _assert_pending(private, owner=first.event_id)
+    assert _initialize(layout).state == "resume_validation_required"
+
+
+@pytest.mark.parametrize(
+    "case", ["no_operation_owner", "replacement", "token", "sidecar", "foreign_schema", "nonwal"],
+)
+def test_public_initialization_denial_preserves_files(layout, case, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    first = _acquire(layout)
+    if case == "no_operation_owner":
+        with closing(sqlite3.connect(private / "approval-workflow.sqlite3")) as db, db:
+            db.execute("UPDATE approval_db_operations SET owner_event_id=NULL")
+    elif case == "replacement":
+        path.rename(public / "original.sqlite3")
+        path.write_bytes(b"unowned bytes")
+    elif case == "token":
+        os.setxattr(path, initialization._OWNER_ATTRIBUTE, b"different token")
+    elif case == "sidecar":
+        Path(f"{path}-wal").write_bytes(b"unowned sidecar")
+    elif case == "foreign_schema":
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE unrelated(body BLOB)")
+    else:
+        assert _initialize(layout).state == "resume_validation_required"
+        with closing(sqlite3.connect(path)) as db, db:
+            assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    before = _entries(public)
+    real_connect = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        assert database != path.as_uri() + "?mode=rw"
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    if case == "no_operation_owner":
+        with pytest.raises(ValueError, match="pending owned reservation"):
+            _initialize(layout)
+        assert _query(private, "SELECT * FROM approval_audit") == []
+    else:
+        result = _initialize(layout)
+        assert (result.event_id, result.state, result.error_code) == (
+            first.event_id, "rejected", _MISMATCH,
+        )
+        assert _initialize(layout) == result
+        assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+            (first.event_id, _MISMATCH),
+        ]
+    assert _entries(public) == before
+
+
+def test_public_initializer_rechecks_path_after_open_before_wal(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    moved = public / "original.sqlite3"
+    real_connect = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        if database == path.as_uri() + "?mode=rw":
+            path.rename(moved)
+            path.write_bytes(b"replacement file")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    result = _initialize(layout)
+    assert (result.event_id, result.error_code) == (owner, _MISMATCH)
+    assert moved.read_bytes() == b""
+    assert path.read_bytes() == b"replacement file"
+    assert set(_entries(public)) == {path.name, moved.name}
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
+
+
+@pytest.mark.parametrize("failure", ["wal_refused", "ddl", "commit"])
+def test_public_initialization_storage_failure_then_retry(layout, failure, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    event_id = _acquire(layout).event_id
+    real_connect = sqlite3.connect
+    statements = []
+
+    class FaultConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            statements.append(sql)
+            if failure == "wal_refused" and sql == "PRAGMA main.journal_mode=WAL":
+                return super().execute("PRAGMA main.journal_mode", parameters)
+            return super().execute(sql, parameters)
+
+    def authorizer(action, arg1, arg2, schema, _trigger):
+        if failure == "ddl" and (action, arg1, arg2, schema) == (
+            sqlite3.SQLITE_PRAGMA, "user_version", "1", "main",
+        ):
+            return sqlite3.SQLITE_DENY
+        if failure == "commit" and (action, arg1) == (sqlite3.SQLITE_TRANSACTION, "COMMIT"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def connect(database, *args, **kwargs):
+        if database != path.as_uri() + "?mode=rw":
+            return real_connect(database, *args, **kwargs)
+        db = real_connect(database, *args, **kwargs, factory=FaultConnection)
+        db.set_authorizer(authorizer)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        with pytest.raises(sqlite3.DatabaseError, match="requires WAL|not authorized"):
+            _initialize(layout)
+    assert ("BEGIN IMMEDIATE" in statements) == (failure != "wal_refused")
+    if failure == "wal_refused":
+        assert path.read_bytes() == b""
+    else:
+        assert path.read_bytes()[18:20] == b"\x02\x02"
+        with closing(real_connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            assert db.execute("SELECT name FROM main.sqlite_schema").fetchall() == []
+            assert db.execute("PRAGMA main.user_version").fetchone() == (0,)
+    _assert_pending(private, owner=event_id)
+    result = _initialize(layout)
+    assert (result.event_id, result.state) == (event_id, "resume_validation_required")
+
+
+def test_public_initializer_needs_immediate_lock_and_can_retry(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA main.journal_mode=WAL").fetchone() == ("wal",)
+    ctx = multiprocessing.get_context("fork")
+    locked, release = ctx.Event(), ctx.Event()
+    real_connect = sqlite3.connect
+
+    def hold_lock():
+        with closing(real_connect(path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            locked.set()
+            assert release.wait(timeout=10)
+
+    def connect(database, *args, **kwargs):
+        if database == path.as_uri() + "?mode=rw":
+            kwargs["timeout"] = 0
+        return real_connect(database, *args, **kwargs)
+
+    child = ctx.Process(target=hold_lock)
+    child.start()
+    try:
+        assert locked.wait(timeout=10)
+        before = _entries(public)
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", connect)
+            with pytest.raises(sqlite3.OperationalError) as error:
+                _initialize(layout)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert _entries(public) == before
+        _assert_pending(private, owner=owner)
+    finally:
+        release.set()
+        child.join(timeout=10)
+        if child.is_alive():
+            child.kill()
+            child.join()
+    assert child.exitcode == 0
+    assert _initialize(layout).state == "resume_validation_required"
+
+
+@pytest.mark.parametrize("phase", ["wal_confirmed", "before_commit", "after_commit"])
+def test_public_initializer_retries_same_event_after_process_exit(layout, phase, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    event_id = _acquire(layout).event_id
+    real_connect = sqlite3.connect
+
+    class ExitConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if phase == "wal_confirmed" and sql == "PRAGMA main.synchronous=FULL":
+                os._exit(81)
+            return cursor
+
+        def __exit__(self, *exc):
+            if phase == "before_commit":
+                os._exit(81)
+            super().__exit__(*exc)
+            os._exit(81)
+
+    def connect(database, *args, **kwargs):
+        if database == path.as_uri() + "?mode=rw":
+            return real_connect(database, *args, **kwargs, factory=ExitConnection)
+        return real_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        child = multiprocessing.get_context("fork").Process(target=_initialize, args=(layout,))
+        child.start()
+        child.join(timeout=10)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        assert child.exitcode == 81
+
+    _assert_pending(private, owner=event_id)
+    before = _entries(public)
+    assert path.read_bytes()[18:20] == b"\x02\x02"
+    if phase == "after_commit":
+        assert before[f"{path.name}-wal"][1]
+
+        def no_write_open(database, *args, **kwargs):
+            assert database != path.as_uri() + "?mode=rw"
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", no_write_open)
+    else:
+        assert _acquire(layout).state == "empty"
+        assert _entries(public) == before
+    result = _initialize(layout)
+    assert (result.event_id, result.state) == (event_id, "resume_validation_required")
+    if phase == "after_commit":
+        assert _entries(public) == before
+    _assert_pending(private, owner=event_id)

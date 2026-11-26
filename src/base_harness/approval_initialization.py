@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Literal
 
 from base_harness.errors import TrafficStoreBusy
+from base_harness.run_db import VERSION as ARCHIVE_VERSION
 from base_harness.run_db import RunDB
 from base_harness.settlement import canonical, digest, identity
 from base_harness.sqlite_snapshot import check_rollback_journal, copy_wal_snapshot
-from base_harness.traffic.store import APPROVAL_WORKFLOW_VERSION
+from base_harness.traffic.store import APPROVAL_WORKFLOW_VERSION, prepare_traffic_schema
 
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
@@ -214,17 +215,8 @@ class ApprovalInitializationStore:
         public_objective: object,
     ) -> InitializationResult:
         """Create or recover the file reservation behind a durable initialization event."""
-        if not isinstance(run, str) or not run:
-            raise ValueError("run and operation key are required")
-        if not isinstance(operation_key, str) or not operation_key:
-            raise ValueError("run and operation key are required")
-        path = _absolute(public_path)
-        if path.parent != self._public or path.name.endswith(_SIDECARS) or "\0" in path.name:
-            raise ValueError("expected a public database directly inside the configured directory")
-        criteria = canonical(public_objective).encode()
-        frozen = (
-            APPROVAL_WORKFLOW_VERSION, canonical(private_criteria).encode(),
-            canonical(policy_snapshot).encode(), criteria, digest(criteria), str(path),
+        path, frozen = self._frozen_inputs(
+            run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
         )
         generation, event_id = self._register(run, operation_key, frozen)
         with self._transaction() as db:
@@ -237,7 +229,7 @@ class ApprovalInitializationStore:
             try:
                 with _directory(path.parent, public=True) as directory:
                     state, owner_event = self._acquire_file(
-                        db, directory, path, run, event_id, criteria,
+                        db, directory, path, run, event_id, frozen[3],
                     )
             except _PublicPathMismatch:
                 pass
@@ -248,12 +240,84 @@ class ApprovalInitializationStore:
                     (owner_event, run, event_id),
                 )
                 return InitializationResult(event_id, generation, state)
-            db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, _MISMATCH))
-            db.execute(
-                "UPDATE approval_db_operations SET error_code=? WHERE run=? AND event_id=?",
-                (_MISMATCH, run, event_id),
-            )
-            return InitializationResult(event_id, generation, "rejected", _MISMATCH)
+            return self._reject(db, run, event_id, generation)
+
+    def _initialize_public(
+        self,
+        *,
+        run: str,
+        operation_key: str,
+        public_path: Path,
+        private_criteria: object,
+        policy_snapshot: object,
+        public_objective: object,
+    ) -> InitializationResult:
+        """Commit the public baseline for a reservation within the storage boundary.
+
+        The caller keeps the path private to this boundary. A successful result
+        still requires resume validation and registration before runtime use.
+        """
+        path, frozen = self._frozen_inputs(
+            run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
+        )
+        with self._transaction() as db:
+            stored = db.execute(
+                "SELECT version, private_criteria, policy_snapshot, public_criteria, "
+                "public_criteria_hash, public_path, state, owner_event_id, device, inode, "
+                "owner_token FROM approval_runs WHERE run=?", (run,),
+            ).fetchone()
+            if stored is None or stored[:6] != frozen:
+                raise ValueError("initialization inputs differ from the recorded run")
+            operation = db.execute(
+                "SELECT generation, event_id, error_code, owner_event_id "
+                "FROM approval_db_operations WHERE run=? AND kind='initialize' AND operation_key=?",
+                (run, operation_key),
+            ).fetchone()
+            if operation is None:
+                raise ValueError("initialization requires a recorded reservation")
+            generation, event_id, error, operation_owner = operation
+            if error is not None:
+                return InitializationResult(event_id, generation, "rejected", error)
+            state, owner_event, device, inode, token = stored[6:]
+            if state != "pre_registration" or owner_event is None or owner_event != operation_owner:
+                raise ValueError("initialization requires a pending owned reservation")
+            version, _, _, criteria, criteria_hash, _ = stored[:6]
+            try:
+                with (
+                    _directory(path.parent, public=True) as directory,
+                    _owned_public_file(directory, path, (device, inode), token) as fd,
+                ):
+                    _initialize_owned_public(
+                        directory, path, fd, token, run, version, criteria, criteria_hash,
+                    )
+            except _PublicPathMismatch:
+                return self._reject(db, run, event_id, generation)
+            return InitializationResult(event_id, generation, "resume_validation_required")
+
+    def _frozen_inputs(
+        self, run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
+    ):
+        if not isinstance(run, str) or not run:
+            raise ValueError("run and operation key are required")
+        if not isinstance(operation_key, str) or not operation_key:
+            raise ValueError("run and operation key are required")
+        path = _absolute(public_path)
+        if path.parent != self._public or path.name.endswith(_SIDECARS) or "\0" in path.name:
+            raise ValueError("expected a public database directly inside the configured directory")
+        criteria = canonical(public_objective).encode()
+        return path, (
+            APPROVAL_WORKFLOW_VERSION, canonical(private_criteria).encode(),
+            canonical(policy_snapshot).encode(), criteria, digest(criteria), str(path),
+        )
+
+    @staticmethod
+    def _reject(db, run, event_id, generation):
+        db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, _MISMATCH))
+        db.execute(
+            "UPDATE approval_db_operations SET error_code=? WHERE run=? AND event_id=?",
+            (_MISMATCH, run, event_id),
+        )
+        return InitializationResult(event_id, generation, "rejected", _MISMATCH)
 
     def _register(self, run: str, key: str, frozen: tuple) -> tuple[int, str]:
         with self._transaction() as db:
@@ -333,38 +397,111 @@ class ApprovalInitializationStore:
                 os.close(fd)
             return "empty", event_id
 
-        if owner_event is None or not _regular(entry) or _file_id(entry) != (device, inode):
+        if owner_event is None:
             raise _PublicPathMismatch
-        try:
-            fd = os.open(path.name, _READ_FLAGS, dir_fd=directory)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOENT):
-                raise _PublicPathMismatch from exc
-            raise
-        try:
+        with _owned_public_file(directory, path, (device, inode), token) as fd:
             info = os.fstat(fd)
-            if not _regular(info) or _file_id(info) != (device, inode):
-                raise _PublicPathMismatch
-            if not hasattr(os, "getxattr"):
-                raise OSError(errno.ENOTSUP, "public reservation requires Linux user xattrs")
-            try:
-                actual_token = os.getxattr(fd, _OWNER_ATTRIBUTE)
-            except OSError as exc:
-                if exc.errno == errno.ENODATA:
-                    raise _PublicPathMismatch from exc
-                raise
-            if actual_token != token:
-                raise _PublicPathMismatch
             _check_public_entry(directory, path, info, sidecars)
-            if info.st_size == 0:
-                if sidecars:
-                    raise _PublicPathMismatch
-                return "empty", owner_event
-            state = _inspect_public(path, run, criteria, sidecars)
+            state = _inspect_owned_public(path, run, criteria, info, sidecars)
             _check_public_entry(directory, path, info, sidecars)
             return state, owner_event
-        finally:
-            os.close(fd)
+
+
+@contextmanager
+def _owned_public_file(directory, path, expected_id, token):
+    entry = _entry(directory, path.name)
+    if entry is None or not _regular(entry) or _file_id(entry) != expected_id:
+        raise _PublicPathMismatch
+    try:
+        fd = os.open(path.name, _READ_FLAGS, dir_fd=directory)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOENT):
+            raise _PublicPathMismatch from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not _regular(info) or _file_id(info) != expected_id:
+            raise _PublicPathMismatch
+        _check_owner_token(fd, token)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _check_owner_token(fd, token):
+    if not hasattr(os, "getxattr"):
+        raise OSError(errno.ENOTSUP, "public reservation requires Linux user xattrs")
+    try:
+        actual_token = os.getxattr(fd, _OWNER_ATTRIBUTE)
+    except OSError as exc:
+        if exc.errno == errno.ENODATA:
+            raise _PublicPathMismatch from exc
+        raise
+    if actual_token != token:
+        raise _PublicPathMismatch
+
+
+def _inspect_owned_public(path, run, criteria, info, sidecars):
+    if info.st_size == 0:
+        if sidecars:
+            raise _PublicPathMismatch
+        return "empty"
+    return _inspect_public(path, run, criteria, sidecars)
+
+
+def _initialize_owned_public(directory, path, fd, token, run, version, criteria, criteria_hash):
+    info = os.fstat(fd)
+    sidecars = _sidecars(directory, path.name)
+    _check_public_entry(directory, path, info, sidecars)
+    state = _inspect_owned_public(path, run, criteria, info, sidecars)
+    # An immutable connection or a WAL snapshot copy cannot report the source mode.
+    wal_header = os.pread(fd, 20, 0)[18:20] == b"\x02\x02"
+    _check_owner_token(fd, token)
+    _check_public_entry(directory, path, info, sidecars)
+    if state == "resume_validation_required":
+        if not wal_header:
+            raise _PublicPathMismatch
+        return
+    if "-journal" in sidecars or (sidecars and not wal_header):
+        raise _PublicPathMismatch
+
+    # SQLite opens by name. Keep the verified fd until SQLite closes and check
+    # that the name still matches before journal changes and before committing.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+        _check_public_entry(directory, path, info, sidecars)
+        db.execute("PRAGMA trusted_schema=OFF")
+        mode = db.execute("PRAGMA main.journal_mode").fetchone()
+        if mode != ("wal",):
+            _check_owner_token(fd, token)
+            _check_public_entry(directory, path, info, sidecars)
+            if db.execute("PRAGMA main.journal_mode=WAL").fetchone() != ("wal",):
+                raise sqlite3.OperationalError("public initialization requires WAL")
+        db.execute("PRAGMA main.synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA main.journal_mode").fetchone() != ("wal",):
+            raise sqlite3.OperationalError("public initialization requires WAL")
+        active_sidecars = _sidecars(directory, path.name)
+        if "-journal" in active_sidecars or any(
+            active_sidecars.get(suffix) != identifier for suffix, identifier in sidecars.items()
+        ):
+            raise TrafficStoreBusy("public initialization sidecars changed before schema DDL")
+        _check_owner_token(fd, token)
+        _check_public_entry(directory, path, os.fstat(fd), active_sidecars)
+        try:
+            RunDB.prepare_public_schema(db)
+        except ValueError as exc:
+            raise _PublicPathMismatch from exc
+        prepare_traffic_schema(db)
+        db.execute(
+            "INSERT INTO main.archive(singleton,run,version,head) VALUES(1,?,?,NULL)",
+            (run, ARCHIVE_VERSION),
+        )
+        db.execute(
+            "INSERT INTO main.runs(run,criteria,criteria_hash,version,cutoff,current) "
+            "VALUES(?,?,?,?,NULL,NULL)", (run, criteria.decode(), criteria_hash, version),
+        )
+        _check_owner_token(fd, token)
+        _check_public_entry(directory, path, os.fstat(fd), active_sidecars)
 
 
 def _check_public_entry(directory, path, info, sidecars):
