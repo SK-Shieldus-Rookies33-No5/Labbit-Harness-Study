@@ -20,6 +20,7 @@ from base_harness.approval_publication_reservation import (
     InitialPublicationRequest,
     reserve_initial_approval_publication,
     restore_initial_publication_reservation,
+    take_over_initial_publication_reservation,
 )
 
 _NOW = 4_000_000_000
@@ -165,11 +166,12 @@ def test_initial_reservation_serializes_competing_writers(tmp_path, same_request
 def test_initial_reservation_schema_migrates_and_retains_generation_history(tmp_path):
     store, request, candidate, path, public = _reservation_layout(tmp_path)
     with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE approval_publication_recoveries")
         db.execute("DROP TABLE approval_publication_reservations")
         db.execute("PRAGMA user_version=5")
     before = _entries(public)
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
         first = reserve_initial_approval_publication(db, request, clock_ns=lambda: _NOW).reservation
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
@@ -247,3 +249,211 @@ def test_initial_reservation_rejects_corrupt_existing_record(tmp_path, column, v
             reserve_initial_approval_publication(db, request, clock_ns=lambda: _NOW)
         _assert_preserved(db, request.run, candidate)
     assert (_entries(path.parent), _entries(public)) == before
+
+
+def _recovery_layout(root):
+    store, request, candidate, path, public = _reservation_layout(root)
+    with store._transaction() as db:
+        first = reserve_initial_approval_publication(db, request, clock_ns=lambda: _NOW).reservation
+    return store, request, candidate, path, public, first
+
+
+def _take_over(db, first, *, key="recovery-1", process="process-2", boot="boot-1",
+               now=_EXPIRES, confirm=None):
+    return take_over_initial_publication_reservation(
+        db, first, recovery_key=key, process_id=process, boot_id=boot, clock_ns=lambda: now,
+        confirm_previous_owner_cannot_write=confirm or (lambda previous: True),
+    )
+
+
+@pytest.mark.parametrize(("boot", "now", "confirmed", "status"), [
+    ("boot-1", _EXPIRES - 1, True, "pending"),
+    ("boot-1", _EXPIRES, False, "owner_unconfirmed"),
+    ("boot-2", 0, False, "owner_unconfirmed"),
+    ("boot-1", _EXPIRES, True, "confirmation_required"),
+    ("boot-2", 0, True, "confirmation_required"),
+])
+def test_reservation_takeover_requires_expiration_and_owner_evidence(
+    tmp_path, boot, now, confirmed, status,
+):
+    store, request, candidate, path, public, first = _recovery_layout(tmp_path)
+    before = _entries(path.parent), _entries(public)
+    inspected = []
+
+    def confirm(previous):
+        inspected.append(previous)
+        return confirmed
+
+    with store._transaction() as db:
+        result = _take_over(db, first, boot=boot, now=now, confirm=confirm)
+        assert result.status == status
+        if status == "confirmation_required":
+            current = result.reservation
+            assert current == replace(
+                first, process_id="process-2", boot_id=boot, generation=2, reserved_ns=now,
+                expires_ns=now + 30_000_000_000, requires_confirmation=True,
+            )
+            assert _take_over(db, first, boot=boot, now=now, confirm=confirm) == result
+            restored = restore_initial_publication_reservation(db, first.run, first.request_key)
+            assert restored == current
+            recovered_request = replace(request, process_id="process-2", boot_id=boot)
+            assert reserve_initial_approval_publication(
+                db, recovered_request, clock_ns=lambda: now,
+            ) == result
+            assert db.execute("SELECT count(*) FROM approval_publication_recoveries"
+                              ).fetchone() == (1,)
+            for changed in ({"key": "other-key"}, {"process": "other-process"}):
+                with pytest.raises(ApprovalCandidateError, match="^publication_conflict$"):
+                    _take_over(db, first, boot=boot, now=now, **changed)
+        else:
+            assert result.reservation == first
+            assert db.execute("SELECT * FROM approval_publication_recoveries").fetchall() == []
+        _assert_preserved(db, request.run, candidate)
+    assert inspected == ([] if status == "pending" else [first])
+    if status != "confirmation_required":
+        assert _entries(path.parent) == before[0]
+    assert _entries(public) == before[1]
+
+
+def test_reservation_takeover_never_reactivates_older_generation(tmp_path):
+    store, request, candidate, _, public, first = _recovery_layout(tmp_path)
+    before = _entries(public)
+    with store._transaction() as db:
+        second = _take_over(db, first).reservation
+        third = _take_over(
+            db, second, key="recovery-2", process="process-3", now=second.expires_ns,
+        ).reservation
+        assert (third.generation, third.attempt_id, third.audit_event_id) == (
+            3, first.attempt_id, first.audit_event_id,
+        )
+        with pytest.raises(ApprovalCandidateError, match="^publication_conflict$"):
+            _take_over(db, first)
+        with pytest.raises(ApprovalCandidateError, match="^publication_conflict$"):
+            _take_over(db, third, process="process-4", now=third.expires_ns)
+        assert db.execute(
+            "SELECT previous_generation,generation FROM approval_publication_recoveries "
+            "ORDER BY generation",
+        ).fetchall() == [(1, 2), (2, 3)]
+        _assert_preserved(db, request.run, candidate)
+    assert _entries(public) == before
+
+
+def test_reservation_takeover_starts_lease_after_owner_confirmation(tmp_path):
+    store, _, _, _, _, first = _recovery_layout(tmp_path)
+    confirmed_at = _EXPIRES + 9_000_000_000
+    readings = iter((_EXPIRES, confirmed_at))
+    with store._transaction() as db:
+        result = take_over_initial_publication_reservation(
+            db, first, recovery_key="delayed-recovery", process_id="process-2", boot_id="boot-1",
+            clock_ns=readings.__next__, confirm_previous_owner_cannot_write=lambda previous: True,
+        )
+        assert result.reservation.reserved_ns == confirmed_at
+        assert result.reservation.expires_ns == confirmed_at + 30_000_000_000
+
+
+@pytest.mark.parametrize("same_request", [False, True])
+def test_reservation_takeover_serializes_competing_writers(tmp_path, same_request):
+    store, request, candidate, _, public, first = _recovery_layout(tmp_path)
+    before = _entries(public)
+    gate = Barrier(2)
+
+    def recover(key):
+        gate.wait(timeout=5)
+        with store._transaction() as db:
+            try:
+                return _take_over(db, first, key=key)
+            except ApprovalCandidateError as exc:
+                return exc.code
+
+    keys = ("recovery-1", "recovery-1" if same_request else "recovery-2")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(recover, keys))
+    if same_request:
+        assert outcomes[0] == outcomes[1]
+        assert outcomes[0].status == "confirmation_required"
+    else:
+        assert outcomes.count("publication_conflict") == 1
+    with store._transaction() as db:
+        row = restore_initial_publication_reservation(db, request.run, request.request_key)
+        assert row.generation == 2 and row.requires_confirmation
+        assert db.execute("SELECT count(*) FROM approval_publication_recoveries").fetchone() == (1,)
+        _assert_preserved(db, request.run, candidate)
+    assert _entries(public) == before
+
+
+def test_reservation_takeover_rolls_back_partial_record(tmp_path):
+    store, request, candidate, _, public, first = _recovery_layout(tmp_path)
+    with store._transaction() as db:
+        db.execute(
+            "CREATE TRIGGER reject_recovery BEFORE INSERT ON approval_publication_recoveries "
+            "BEGIN SELECT raise(ABORT,'synthetic recovery failure'); END",
+        )
+    before = _entries(public)
+    with store._transaction() as db:
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic recovery failure"):
+            _take_over(db, first)
+        saved = restore_initial_publication_reservation(db, request.run, request.request_key)
+        assert saved == first
+        assert db.execute("SELECT * FROM approval_publication_recoveries").fetchall() == []
+        _assert_preserved(db, request.run, candidate)
+    assert _entries(public) == before
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["before-commit", "after-commit"])
+def test_reservation_takeover_interruption_then_detached_restore(tmp_path, committed):
+    store, request, candidate, path, public, first = _recovery_layout(tmp_path)
+    # A genuine v6 reservation has no takeover history table.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE approval_publication_recoveries")
+        db.execute("PRAGMA user_version=6")
+    before = _entries(public)
+    program = """
+import os, sys
+from pathlib import Path
+from base_harness.approval_initialization import ApprovalInitializationStore
+from base_harness.approval_publication_reservation import (
+    restore_initial_publication_reservation, take_over_initial_publication_reservation,
+)
+store = ApprovalInitializationStore(Path(sys.argv[1]), Path(sys.argv[2]))
+with store._transaction() as db:
+    old = restore_initial_publication_reservation(db, sys.argv[3], 'request-1')
+    take_over_initial_publication_reservation(
+        db, old, recovery_key='recovery-1', process_id='process-2', boot_id='boot-1',
+        clock_ns=lambda: old.expires_ns, confirm_previous_owner_cannot_write=lambda previous: True,
+    )
+    if sys.argv[4] == 'before':
+        os._exit(86)
+os._exit(86)
+"""
+    result = subprocess.run([
+        sys.executable, "-c", program, os.fspath(path.parent), os.fspath(public),
+        request.run, "after" if committed else "before",
+    ], check=False, timeout=10, cwd=Path(__file__).resolve().parents[1])
+    assert result.returncode == 86
+    with store._transaction() as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        prior = restore_initial_publication_reservation(db, request.run, request.request_key)
+        assert (prior.generation, prior.requires_confirmation) == ((2, True) if committed
+                                                                   else (1, False))
+        repeated = _take_over(db, first).reservation
+        if committed:
+            assert repeated == prior
+        assert repeated.generation == 2 and repeated.requires_confirmation
+        assert (repeated.attempt_id, repeated.audit_event_id) == (
+            first.attempt_id, first.audit_event_id,
+        )
+        _assert_preserved(db, request.run, candidate)
+    assert _entries(public) == before
+    copied = tmp_path / "restored-takeover"
+    copied.mkdir()
+    restored_path = copied / path.name
+    restored_path.write_bytes(path.read_bytes())
+    path.parent.rename(tmp_path / "parked-private")
+    public.rename(tmp_path / "parked-public")
+    frozen = _entries(copied)
+    with closing(sqlite3.connect(restored_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("BEGIN")
+        saved = restore_initial_publication_reservation(db, request.run, request.request_key)
+        assert saved == repeated
+        _assert_preserved(db, request.run, candidate)
+    assert _entries(copied) == frozen

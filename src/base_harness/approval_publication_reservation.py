@@ -1,7 +1,7 @@
 """Private reservation records for an approval run's initial publication."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 from uuid import uuid4
 
@@ -18,7 +18,11 @@ _COLUMNS = (
     "run,request_key,preparation_id,decision_id,kind,revision,attempt_id,audit_event_id,"
     "generation,process_id,boot_id,reserved_ns,expires_ns,state"
 )
-_SELECT = f"SELECT {_COLUMNS} FROM main.approval_publication_reservations WHERE run=?"
+_SELECT = (
+    f"SELECT {_COLUMNS},EXISTS(SELECT 1 FROM main.approval_publication_recoveries AS h "
+    "WHERE h.run=r.run AND h.generation=r.generation AND h.request_key=r.request_key) "
+    "FROM main.approval_publication_reservations AS r WHERE run=?"
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -47,12 +51,16 @@ class InitialPublicationReservation:
     reserved_ns: int
     expires_ns: int
     state: Literal["pending", "resolved"]
+    requires_confirmation: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class InitialPublicationReservationResult:
     reservation: InitialPublicationReservation
-    status: Literal["recorded", "replayed", "pending", "recovery_required", "resolved"]
+    status: Literal[
+        "recorded", "replayed", "pending", "recovery_required", "resolved",
+        "confirmation_required", "owner_unconfirmed",
+    ]
 
 
 def _has_text(*values):
@@ -67,7 +75,9 @@ def _candidate_binding(db, run):
 
 
 def _decode_reservation(row, binding):
-    value = InitialPublicationReservation(*row)
+    value = InitialPublicationReservation(
+        *row[:-1], requires_confirmation=bool(row[-1]) and row[-2] == "pending",
+    )
     if (
         (value.preparation_id, value.decision_id) != binding
         or not _has_text(value.request_key, value.process_id, value.boot_id,
@@ -106,8 +116,25 @@ def _existing_result(existing, request, clock_ns):
     if now >= existing.expires_ns:
         return InitialPublicationReservationResult(existing, "recovery_required")
     if existing.request_key == request.request_key and existing.process_id == request.process_id:
-        return InitialPublicationReservationResult(existing, "replayed")
+        status = "confirmation_required" if existing.requires_confirmation else "replayed"
+        return InitialPublicationReservationResult(existing, status)
     return InitialPublicationReservationResult(existing, "pending")
+
+
+def _next_generation(db, run):
+    last, = db.execute(
+        "SELECT coalesce(max(generation),0) "
+        "FROM main.approval_publication_reservations WHERE run=?", (run,),
+    ).fetchone()
+    if last >= _MAX_SQLITE_INTEGER:
+        raise ApprovalCandidateError(_MISMATCH)
+    return last + 1
+
+
+def _expires_at(now):
+    if now > _MAX_SQLITE_INTEGER - _LEASE_NS:
+        raise ValueError("publication reservation expiration exceeds SQLite integer range")
+    return now + _LEASE_NS
 
 
 def reserve_initial_approval_publication(
@@ -135,23 +162,104 @@ def reserve_initial_approval_publication(
     if row is not None:
         return _existing_result(_decode_reservation(row, binding), request, clock_ns)
 
-    last, = db.execute(
-        "SELECT coalesce(max(generation),0) "
-        "FROM main.approval_publication_reservations WHERE run=?",
-        (request.run,),
-    ).fetchone()
-    if last >= _MAX_SQLITE_INTEGER:
-        raise ApprovalCandidateError(_MISMATCH)
     now = _clock_value(clock_ns)
-    if now > _MAX_SQLITE_INTEGER - _LEASE_NS:
-        raise ValueError("publication reservation expiration exceeds SQLite integer range")
     values = (
         request.run, request.request_key, request.preparation_id, request.decision_id,
         "initial", 0, f"attempt-{uuid4().hex}", f"audit-{uuid4().hex}",
-        last + 1, request.process_id, request.boot_id, now, now + _LEASE_NS, "pending",
+        _next_generation(db, request.run), request.process_id, request.boot_id,
+        now, _expires_at(now), "pending",
     )
     db.execute(
         f"INSERT INTO main.approval_publication_reservations ({_COLUMNS}) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values,
     )
     return InitialPublicationReservationResult(InitialPublicationReservation(*values), "recorded")
+
+
+def take_over_initial_publication_reservation(
+    db, expected: InitialPublicationReservation, *, recovery_key: str, process_id: str,
+    boot_id: str, clock_ns: Callable[[], int],
+    confirm_previous_owner_cannot_write: Callable[[InitialPublicationReservation], bool],
+) -> InitialPublicationReservationResult:
+    """Fence an expired owner and retain the attempt for public confirmation.
+
+    The caller holds the private write lock. The confirmation callback verifies
+    that the identified prior owner cannot write, including source-host
+    quiescence for restores on a different host. This operation neither checks
+    the public archive nor grants permission to write it.
+    """
+    _require_private_transaction(db)
+    if not _has_text(recovery_key, process_id, boot_id):
+        raise ValueError("publication recovery requires fixed identifiers")
+    current = restore_initial_publication_reservation(db, expected.run, expected.request_key)
+    if current is None or current.state != "pending":
+        raise ApprovalCandidateError("publication_conflict")
+    if (
+        current.attempt_id != expected.attempt_id
+        or current.audit_event_id != expected.audit_event_id
+        or current.preparation_id != expected.preparation_id
+        or current.decision_id != expected.decision_id
+    ):
+        raise ApprovalCandidateError("publication_conflict")
+    prior = db.execute(
+        "SELECT request_key,previous_generation,process_id,boot_id,generation "
+        "FROM main.approval_publication_recoveries WHERE run=? AND recovery_key=?",
+        (expected.run, recovery_key),
+    ).fetchone()
+    request = InitialPublicationRequest(
+        run=expected.run, request_key=expected.request_key, preparation_id=expected.preparation_id,
+        decision_id=expected.decision_id, process_id=process_id, boot_id=boot_id,
+    )
+    if prior is not None:
+        if prior != (expected.request_key, expected.generation, process_id, boot_id,
+                     current.generation):
+            raise ApprovalCandidateError("publication_conflict")
+        return _existing_result(current, request, clock_ns)
+    if current != expected:
+        raise ApprovalCandidateError("publication_conflict")
+
+    now = _clock_value(clock_ns)
+    if boot_id == current.boot_id and now < current.expires_ns:
+        return InitialPublicationReservationResult(current, "pending")
+    if (
+        (process_id, boot_id) == (current.process_id, current.boot_id)
+        or confirm_previous_owner_cannot_write(current) is not True
+    ):
+        return InitialPublicationReservationResult(current, "owner_unconfirmed")
+    _require_private_transaction(db)
+    reserved_at = _clock_value(clock_ns)
+    if reserved_at < now:
+        raise ValueError("publication recovery clock went backwards")
+    updated = replace(
+        current, generation=_next_generation(db, current.run), process_id=process_id,
+        boot_id=boot_id, reserved_ns=reserved_at, expires_ns=_expires_at(reserved_at),
+        requires_confirmation=True,
+    )
+    _record_takeover(db, current, updated, recovery_key)
+    return InitialPublicationReservationResult(updated, "confirmation_required")
+
+
+def _record_takeover(db, current, updated, recovery_key):
+    db.execute("SAVEPOINT approval_reservation_takeover")
+    try:
+        change = db.execute(
+            "UPDATE main.approval_publication_reservations SET generation=?,process_id=?,"
+            "boot_id=?,reserved_ns=?,expires_ns=? "
+            "WHERE run=? AND request_key=? AND generation=? AND state='pending'",
+            (updated.generation, updated.process_id, updated.boot_id, updated.reserved_ns,
+             updated.expires_ns, current.run, current.request_key, current.generation),
+        )
+        if change.rowcount != 1:
+            raise ApprovalCandidateError("publication_conflict")
+        db.execute(
+            "INSERT INTO main.approval_publication_recoveries "
+            "(run,recovery_key,request_key,previous_generation,generation,process_id,boot_id) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (current.run, recovery_key, current.request_key, current.generation, updated.generation,
+             updated.process_id, updated.boot_id),
+        )
+    except BaseException:
+        db.execute("ROLLBACK TO approval_reservation_takeover")
+        db.execute("RELEASE approval_reservation_takeover")
+        raise
+    db.execute("RELEASE approval_reservation_takeover")

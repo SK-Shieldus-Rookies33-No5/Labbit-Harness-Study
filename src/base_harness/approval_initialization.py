@@ -36,7 +36,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 6
+_PRIVATE_VERSION = 7
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -79,6 +79,15 @@ _PUBLICATION_RESERVATION_SCHEMA = (
     """CREATE UNIQUE INDEX approval_one_pending_publication
         ON approval_publication_reservations(run) WHERE state='pending'""",
 )
+_PUBLICATION_RECOVERY_SCHEMA = """CREATE TABLE approval_publication_recoveries (
+    run TEXT NOT NULL, recovery_key TEXT NOT NULL, request_key TEXT NOT NULL,
+    previous_generation INTEGER NOT NULL CHECK (previous_generation > 0),
+    generation INTEGER NOT NULL CHECK (generation > previous_generation),
+    process_id TEXT NOT NULL, boot_id TEXT NOT NULL,
+    PRIMARY KEY (run, recovery_key),
+    UNIQUE (run, previous_generation), UNIQUE (run, generation),
+    FOREIGN KEY (run, request_key) REFERENCES approval_publication_reservations(run, request_key)
+) STRICT"""
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -242,6 +251,7 @@ class ApprovalInitializationStore:
                 statements = (
                     *_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS,
                     _CANDIDATE_SCHEMA, _CANDIDATE_FAILURE_SCHEMA, *_PUBLICATION_RESERVATION_SCHEMA,
+                    _PUBLICATION_RECOVERY_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -287,6 +297,8 @@ class ApprovalInitializationStore:
                 if version < 6:
                     for statement in _PUBLICATION_RESERVATION_SCHEMA:
                         db.execute(statement)
+                if version < 7:
+                    db.execute(_PUBLICATION_RECOVERY_SCHEMA)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db

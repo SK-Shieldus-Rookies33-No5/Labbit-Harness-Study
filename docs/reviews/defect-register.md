@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:33 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:40 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -910,3 +910,29 @@ git diff --check
 ```
 
 권위 있는 정산 상태의 실제 확인, 프로세스 생존과 부팅 식별자 생산자, 미결 인수·결과 확정·공개 쓰기와 감사 발행, 운영 연동은 후속이다. 실제 호스트 재부팅·라이브 백업·다른 SQLite 환경과 전체 스위트, 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `7df7c35`를 비차단 승인했다. 현 `resolved` 표식에는 공개 성공과 미커밋 중단을 구분하는 값이 없으므로, 해소된 행 뒤 새 최초 예약이 가능한 것은 현재 저장 단위의 범위다. 결과 확정 단계는 검증된 게시 성공 뒤 새로운 최초 예약을 차단해야 한다.
+
+### 11월 27일 — 미결 최초 예약의 비공개 인수
+
+인수 기준은 같은 부팅에서 유효한 예약을 유지하고, 만료 또는 부팅 변경과 이전 소유자의 쓰기 불가 확인이 모두 충족될 때만 같은 시도·감사 ID에 새 실행별 세대와 소유자·30초 만료를 기록하는 것이다. 호출자는 같은 비공개 쓰기 잠금 안에서 프로세스·호스트의 권위 있는 확인을 제공한다. 인수 뒤 예약은 공개 결과 확인 대기로 남으며 공개 성공 또는 미커밋을 확정하지 않는다. 같은 입력 재전송은 동일 기록이고, 경쟁 호출·낡은 세대·변경된 입력은 기존 소유를 교체하지 못한다. 합성 SQLite에서 커밋 전후 중단, 분리 복원과 후보·등록·공개 파일 보존을 확인한다. 공개 결과 확인, 해소 결과 기록, 실제 재시도의 새 ID 쌍 및 게시 성공 뒤 최초 예약 차단은 후속이다. [예약 복구 계약](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+기준 `7df7c35`에 비공개 스키마 7과 인수 연산을 추가했다. 인수는 잠금 안에서 예약의 후보·시도·감사·이전 세대를 확인한다. 유효한 예약에는 쓰기 불가 확인을 요청하지 않는다. 확인 못한 소유는 유지한다. 실제 인수에서는 확인 직후 시각으로 만료를 정하고, 새 소유자·세대와 인수 이력을 같은 저장점에서 기록한다. 이후 같은 키 재전송에도 공개 확인 대기가 드러난다. 공개 상태를 조사하거나 결과를 확정하는 동작은 이 연산에 없다. [비공개 저장 경계](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0의 합성 SQLite에서 예약·인수 시험 29건과 관련 회귀 707건이 통과했다. 만료 직전과 정확한 만료 시각, 부팅 변경, 이전 소유자의 쓰기 불가 확인 여부, 두 작성자의 동일 키·별도 키 경합과 이전 세대 재사용을 대조했다. 인수 이력 저장 실패를 주입해 기존 소유·세대가 복원되는지 확인했다. 커밋 전후 별도 프로세스 중단 및 분리 복원에서 시도·감사 ID와 공개 확인 대기가 유지됐고 후보·등록·공개 DB는 보존됐다. 내부 저장점 롤백 뒤 외부 트랜잭션을 커밋한 시험에서는 SQLite 헤더의 변경 카운터가 증가할 수 있다. 보호 대상의 논리 행과 공개 파일 원문을 비교했다. Ruff와 `git diff --check`가 통과했다. [합성 시험](../../tests/test_approval_publication_reservation.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 소유자 생존 판별과 실제 호스트 복원, 공개 결과 확인·해소, 게시 성공 이후 최초 예약 차단, 새 쓰기 시도·권한·운영 연동은 후속이다. 전체 스위트, 다른 SQLite 환경과 이번 변경의 독립 Claude 검토는 미검증이다.
