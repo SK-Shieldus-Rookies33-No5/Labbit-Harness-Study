@@ -507,7 +507,10 @@ def load_revision_view(
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
-        from base_harness.run_db import MAX_REPORT, NAME, RunDB
+        from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, NAME, RunDB
+        from base_harness.settlement import VERSION as V2_RULESET
+
+        from .approval_revision_read import read_approval_revision_view, sqlite_revision_ruleset
 
         path = Path(".") if run_fd is not None else run_dir
         from contextlib import ExitStack
@@ -517,11 +520,16 @@ def load_revision_view(
             archive = RunDB(archive_path or run_dir / NAME)
             legacy_dir = None
             if archive.path.exists():
-                approval_view = archive._approval_revision_view(
-                    run_id, revision, item_id, loaded, input_limit,
-                )
-                if approval_view is not None:
-                    return approval_view
+                with archive.connect(private_read=True) as db:
+                    if not db.in_transaction:
+                        db.execute("BEGIN")
+                    ruleset = sqlite_revision_ruleset(db)
+                    if ruleset == APPROVAL_WORKFLOW_VERSION:
+                        return read_approval_revision_view(
+                            db, run_id, revision, item_id, loaded, input_limit,
+                        )
+                    if ruleset not in (None, V2_RULESET):
+                        raise RevisionReadError(422, "revision_schema_unsupported")
                 history = {
                     "run_id": archive.run_id(),
                     "schema_version": REPORT_HISTORY_SCHEMA_VERSION,

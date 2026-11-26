@@ -1,21 +1,19 @@
 """Read-only validation of a prepared approval publication candidate."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 
-from base_harness.approval_initialization import (
-    _TRAFFIC_RECORD_LIMIT,
-    _TRAFFIC_SUPPLY_LIMIT,
+from base_harness.errors import RevisionReadError
+from base_harness.report.approval_validation import (
     _decode_publication,
     _PublicPathMismatch,
     _sha256_text,
-    _traffic_references,
+    _supply_references,
     _validate_decision_projection,
     _validate_published_markdown,
+    _validate_report_timestamp,
     _validate_traffic_rows,
     _validate_work_projection,
 )
-from base_harness.errors import RevisionReadError
 from base_harness.report.revision_view import _decode_json, _json_equal
 from base_harness.run_db import MAX_EVENT, MAX_REPORT
 from base_harness.settlement import canonical, digest
@@ -85,70 +83,6 @@ def _decode_candidate_report(candidate):
         raise ApprovalCandidateError("publication_metadata_invalid")
     _validate_report_timestamp(meta, document)
     return document
-
-
-def _validate_report_timestamp(meta, document):
-    generated_at = document.get("generated_at")
-    if not isinstance(generated_at, str) or meta.get("created_at") != generated_at:
-        raise ApprovalCandidateError("publication_metadata_invalid")
-    try:
-        if datetime.fromisoformat(generated_at).utcoffset() != timedelta(0):
-            raise ValueError
-    except ValueError as exc:
-        raise ApprovalCandidateError("publication_metadata_invalid") from exc
-
-
-def _validate_inline_supply(supply, kind, run):
-    if (
-        not isinstance(supply, dict) or supply.keys() != {"status", "items"}
-        or supply["status"] not in ("complete", "partial", "unavailable")
-        or not isinstance(items := supply["items"], list)
-        or (supply["status"] == "unavailable" and items)
-    ):
-        raise _PublicPathMismatch
-    keys = []
-    for item in items:
-        if not isinstance(item, dict) or item.keys() != {"id", "worker_run_id", "sha256", "data"}:
-            raise _PublicPathMismatch
-        identifier, worker, data = item["id"], item["worker_run_id"], item["data"]
-        if (
-            not isinstance(identifier, str) or not identifier
-            or (worker is not None and (not isinstance(worker, str) or not worker))
-            or not isinstance(data, dict)
-            or "worker_run_id" not in data or data["worker_run_id"] != worker
-            or data.get("run_id", run) != run
-        ):
-            raise _PublicPathMismatch
-        if kind == "snapshot":
-            if data.get("snapshot_id") != identifier:
-                raise _PublicPathMismatch
-        elif identifier != worker:
-            raise _PublicPathMismatch
-        encoded = canonical(data).encode()
-        if len(encoded) > _TRAFFIC_RECORD_LIMIT or digest(encoded) != item["sha256"]:
-            raise _PublicPathMismatch
-        keys.append((identifier, worker or ""))
-    if keys != sorted(set(keys)):
-        raise _PublicPathMismatch
-    return len(keys)
-
-
-def _supply_references(supply, run):
-    if (
-        not isinstance(supply, dict)
-        or supply.keys() != {"traffic", "snapshot", "worker_summary"}
-        or len(canonical(supply).encode()) > 5 << 20
-        or not isinstance(supply["traffic"], dict)
-        or supply["traffic"].keys() != {"status", "items"}
-    ):
-        raise _PublicPathMismatch
-    references = _traffic_references(supply)
-    count = len(references) + sum(
-        _validate_inline_supply(supply[kind], kind, run) for kind in ("snapshot", "worker_summary")
-    )
-    if count > _TRAFFIC_SUPPLY_LIMIT:
-        raise _PublicPathMismatch
-    return references
 
 
 def _validate_supply(candidate, document):

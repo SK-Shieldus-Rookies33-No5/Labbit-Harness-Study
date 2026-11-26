@@ -2,27 +2,33 @@
 
 import sqlite3
 
-from base_harness.approval_candidate import _supply_references, _validate_report_timestamp
-from base_harness.approval_initialization import (
+from base_harness.errors import RevisionReadError
+from base_harness.redaction import sanitize_output
+from base_harness.run_db import (
+    APPROVAL_WORKFLOW_VERSION,
+    MAX_EVENT,
+    VERSION,
+    validate_revision_traffic_schema,
+)
+from base_harness.settlement import digest
+
+from .approval_validation import (
     _TRAFFIC_RECORD_LIMIT,
     APPROVAL_REPORT_SCHEMA,
     _publication_blobs,
     _PublicPathMismatch,
     _sha256_text,
+    _supply_references,
     _validate_correction_link,
     _validate_public_schema,
     _validate_publication_documents,
     _validate_published_decision,
     _validate_published_markdown,
+    _validate_report_timestamp,
     _validate_traffic_rows,
     _validate_work_projection,
 )
-from base_harness.errors import RevisionReadError
-from base_harness.redaction import sanitize_output
-from base_harness.report.revision_view import _META_DEFAULTS, _decode_json, _invalid, _strings
-from base_harness.run_db import MAX_EVENT, VERSION, validate_revision_traffic_schema
-from base_harness.settlement import digest
-from base_harness.traffic.store import APPROVAL_WORKFLOW_VERSION
+from .revision_view import _META_DEFAULTS, _decode_json, _invalid, _strings
 
 
 def sqlite_revision_ruleset(db):

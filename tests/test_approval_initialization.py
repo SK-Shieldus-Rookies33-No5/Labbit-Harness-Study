@@ -1710,10 +1710,9 @@ def _seed_published_head(writer, *, traffic=True, objective=_PUBLIC_OBJECTIVE, w
     return report, markdown
 
 
-def _fixed_work_projection(*, complete=True):
-    item_id = "item-1"
-    request_id = "request-1" if complete else None
-    owner = {"run_id": "run-1", "item_id": item_id, "approval_request_id": request_id}
+def _fixed_work_projection(*, complete=True, run="run-1", item_id="item-1", request="request-1"):
+    request_id = request if complete else None
+    owner = {"run_id": run, "item_id": item_id, "approval_request_id": request_id}
     refs = {}
 
     def reference(kind, data):
@@ -1756,7 +1755,7 @@ def _fixed_work_projection(*, complete=True):
             objective_outcome="incomplete", assessment="incomplete", unfinished=[item_id],
             reason="required_work_incomplete", reasons=reasons,
         )
-    records = {item_id: {"run_id": "run-1", "revision": 0, "evidence": copies, **pointers}}
+    records = {item_id: {"run_id": run, "revision": 0, "evidence": copies, **pointers}}
     return decision, records, refs
 
 

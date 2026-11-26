@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
-import re
 import sqlite3
 import stat
 import tempfile
@@ -13,11 +12,27 @@ import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Literal
 
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
+from base_harness.report.approval_validation import (
+    _TRAFFIC_RECORD_LIMIT,
+    _decode_publication,
+    _publication_blobs,
+    _PublicPathMismatch,
+    _PublicRevisionMismatch,
+    _traffic_references,
+    _validate_correction_link,
+    _validate_public_schema,
+    _validate_published_decision,
+    _validate_published_markdown,
+    _validate_traffic_rows,
+    _validate_work_projection,
+)
+from base_harness.report.approval_validation import (
+    _sha256_text as _sha256_text,
+)
 from base_harness.run_db import MAX_EVENT, MAX_REPORT, RunDB
 from base_harness.run_db import VERSION as ARCHIVE_VERSION
 from base_harness.settlement import canonical, digest, identity
@@ -25,17 +40,8 @@ from base_harness.sqlite_snapshot import check_rollback_journal, copy_wal_snapsh
 from base_harness.traffic.store import (
     APPROVAL_WORKFLOW_VERSION,
     prepare_traffic_schema,
-    validate_approval_traffic_schema,
 )
-from base_harness.types import EngineStopReason
 
-APPROVAL_REPORT_SCHEMA = "base-harness-approval-workflow-rev-1"
-
-_APPROVAL_STOPS = frozenset(reason.value for reason in EngineStopReason)
-_APPROVAL_FAILURE_STOPS = frozenset({
-    "planner_error", "planner_aborted", "worker_failed", "model_exchange_capture_failed",
-    "permission_denied",
-})
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
@@ -242,8 +248,7 @@ _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-_TRAFFIC_SUPPLY_LIMIT = 256
-_TRAFFIC_RECORD_LIMIT = 16 << 10
+
 
 _SCHEMA = (
     """CREATE TABLE approval_runs (
@@ -291,20 +296,6 @@ class ResumeResult:
 
 def _public_db_event_id(run, kind, generation):
     return identity([APPROVAL_WORKFLOW_VERSION, "public-db-operation", run, kind, generation])
-
-
-class _PublicPathMismatch(Exception):
-    """An existing path or file cannot be used by this initialization event."""
-
-    code = _MISMATCH
-
-
-class _PublicRevisionMismatch(_PublicPathMismatch):
-    code = "publication_metadata_invalid"
-
-
-class _PublicMarkdownMismatch(_PublicPathMismatch):
-    code = "publication_markdown_invalid"
 
 
 class _PublicPublicationConflict(_PublicPathMismatch):
@@ -1110,194 +1101,10 @@ def _check_public_entry(directory, path, info, sidecars):
         raise TrafficStoreBusy("public initialization file changed during inspection")
 
 
-@cache
-def _baseline_tables():
-    # Derive the archive and settlement table definitions from their writer.
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.execute("BEGIN IMMEDIATE")
-        RunDB.prepare_public_schema(db)
-        return frozenset(db.execute(
-            "SELECT type,name,sql FROM main.sqlite_schema WHERE type='table'",
-        ))
-
-
-def _validate_public_schema(db, catalog):
-    RunDB._check_tables(db)
-    if not _baseline_tables().issubset(catalog) or any(
-        kind in ("trigger", "view") for kind, _, _ in catalog
-    ):
-        raise _PublicPathMismatch
-    if not validate_approval_traffic_schema(db):
-        raise _PublicPathMismatch
-
-
-def _sha256_text(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
 def _published_revision(db, run, revision):
     raw_meta, json_blob, markdown_blob = _publication_blobs(db, revision)
     meta, document = _decode_publication(run, revision, raw_meta, json_blob, markdown_blob)
     return meta["decision_id"], document, markdown_blob
-
-
-def _publication_blobs(db, revision):
-    if type(revision) is not int or not 0 <= revision <= 9999:
-        raise _PublicRevisionMismatch
-    row = db.execute(
-        "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
-        "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
-        "CASE WHEN typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END "
-        "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, MAX_REPORT, revision),
-    ).fetchone()
-    if row is None or None in row:
-        raise _PublicRevisionMismatch
-    return row
-
-
-def _decode_publication(run, revision, raw_meta, json_blob, markdown_blob):
-    from base_harness.report.revision_view import _decode_json
-
-    try:
-        meta = _decode_json(raw_meta)
-        document = _decode_json(json_blob)
-    except RevisionReadError as exc:
-        raise _PublicRevisionMismatch from exc
-    _validate_publication_documents(run, revision, meta, document, json_blob, markdown_blob)
-    return meta, document
-
-
-def _validate_publication_documents(run, revision, meta, document, json_blob, markdown_blob):
-    decision_id = meta.get("decision_id")
-    embedded = document.get("settlement")
-    if (
-        any(record.get("run_id") != run or type(record.get("revision")) is not int
-            or record["revision"] != revision for record in (meta, document))
-        or not isinstance(decision_id, str) or not decision_id
-        or digest(json_blob) != meta.get("json_sha256")
-        or digest(markdown_blob) != meta.get("markdown_sha256")
-        or document.get("schema_version") != APPROVAL_REPORT_SCHEMA
-        or not isinstance(embedded, dict) or embedded.get("id") != decision_id
-    ):
-        raise _PublicRevisionMismatch
-
-
-def _read_decision(db, run, decision_id):
-    from base_harness.report.revision_view import _decode_json
-
-    row = db.execute(
-        "SELECT parent, CASE WHEN typeof(body) IN ('text','blob') "
-        "AND length(CAST(body AS BLOB))<=? THEN CAST(body AS BLOB) END "
-        "FROM main.decisions WHERE id=? COLLATE BINARY AND run=? COLLATE BINARY",
-        (MAX_REPORT, decision_id, run),
-    ).fetchone()
-    if row is None or row[1] is None:
-        raise _PublicPathMismatch
-    try:
-        return row[0], _decode_json(row[1])
-    except RevisionReadError as exc:
-        raise _PublicPathMismatch from exc
-
-
-def _validate_decision_outcome(decision, corrected):
-    status = decision.get("status")
-    stop = decision.get("stop_reason")
-    phase = decision.get("deadline_phase")
-    outcome = decision.get("objective_outcome")
-    if "deadline_phase" not in decision or not isinstance(stop, str) or stop not in _APPROVAL_STOPS:
-        raise _PublicPathMismatch
-    if stop == "deadline_exceeded":
-        valid = (status, outcome) == ("completed", "incomplete") and phase in (
-            "run", "assessment", "review",
-        )
-    elif phase is not None:
-        valid = False
-    elif stop == "planner_completed":
-        valid = status == "completed" and outcome in ("achieved", "incomplete")
-    elif stop == "cancelled":
-        valid = (status, outcome) == ("cancelled", "cancelled")
-    elif stop in _APPROVAL_FAILURE_STOPS:
-        valid = (status, outcome) == ("failed", "failed")
-    else:
-        valid = (status, outcome) == ("completed", "incomplete")
-    assessment = "complete" if outcome == "achieved" else "incomplete"
-    if not valid or decision.get("assessment") != assessment or (
-        corrected and (stop, outcome) != ("planner_completed", "incomplete")
-    ):
-        raise _PublicPathMismatch
-
-
-def _validate_published_decision(db, run, revision, criteria_hash, cutoff, decision_id, embedded):
-    parent, decision = _read_decision(db, run, decision_id)
-    _validate_decision_projection(
-        run, revision, criteria_hash, cutoff, decision_id, parent, decision, embedded,
-    )
-    return parent
-
-
-def _validate_decision_projection(
-    run, revision, criteria_hash, cutoff, decision_id, parent, decision, embedded,
-):
-    from base_harness.report.revision_view import _json_equal
-
-    try:
-        matches = _json_equal(decision, embedded)
-    except RecursionError as exc:
-        raise _PublicPathMismatch from exc
-    if (
-        not matches or decision.get("run") != run
-        or decision.get("version") != APPROVAL_WORKFLOW_VERSION
-        or decision.get("criteria_hash") != criteria_hash
-        or type(decision.get("cutoff")) is not int or decision["cutoff"] != cutoff
-        or decision.get("parent", parent) != parent
-    ):
-        raise _PublicPathMismatch
-
-    corrected = revision != 0
-    _validate_decision_outcome(decision, corrected)
-    if corrected:
-        correction = decision.get("correction")
-        if (
-            not isinstance(parent, str) or not parent or parent == decision_id
-            or not isinstance(correction, dict) or correction.get("kind") != "operator_downgrade"
-            or correction.keys() != {"kind", "request_id", "note_sha256"}
-            or not isinstance(request_id := correction.get("request_id"), str)
-            or re.fullmatch(r"[0-9a-f]{32}", request_id) is None
-            or not _sha256_text(correction.get("note_sha256"))
-        ):
-            raise _PublicPathMismatch
-        inputs = ["correction", run, parent, request_id]
-    else:
-        if parent != "" or decision.get("correction") is not None:
-            raise _PublicPathMismatch
-        inputs = [
-            "initial", run, criteria_hash, cutoff, decision["status"], decision["stop_reason"],
-            decision["deadline_phase"],
-        ]
-    if identity([APPROVAL_WORKFLOW_VERSION, *inputs]) != decision_id:
-        raise _PublicPathMismatch
-
-
-def _validate_correction_link(parent_id, parent_document, child_document):
-    from base_harness.report.revision_view import _json_equal
-
-    parent = parent_document["settlement"]
-    child = child_document["settlement"]
-    if parent["id"] != parent_id or parent["objective_outcome"] != "achieved":
-        raise _PublicPathMismatch
-    # The revision checks bind these fields to the operator downgrade.
-    changed_fields = {"id", "parent", "assessment", "objective_outcome", "correction"}
-    before = {key: value for key, value in parent.items() if key not in changed_fields}
-    after = {key: value for key, value in child.items() if key not in changed_fields}
-    try:
-        matches = _json_equal(before, after) and _json_equal(
-            parent_document.get("reviewed_evidence_supply"),
-            child_document.get("reviewed_evidence_supply"),
-        )
-    except RecursionError as exc:
-        raise _PublicPathMismatch from exc
-    if not matches:
-        raise _PublicPathMismatch
 
 
 def _validate_published_history(db, run, head, criteria, criteria_hash, current, cutoff, published):
@@ -1330,15 +1137,6 @@ def _validate_published_history(db, run, head, criteria, criteria_hash, current,
     if db.execute("SELECT count(*) FROM main.decisions").fetchone() != (head + 1,):
         raise _PublicPathMismatch
     return document["settlement"], markdown
-
-
-def _validate_work_projection(document, criteria, run, revision):
-    from base_harness.report.approval_work_projection import validate_approval_work_projection
-
-    try:
-        validate_approval_work_projection(document, criteria, run, revision)
-    except (ValueError, RecursionError) as exc:
-        raise _PublicPathMismatch from exc
 
 
 def _validate_published_auxiliary(db, run, first_decision, head_decision):
@@ -1380,39 +1178,6 @@ def _validate_published_auxiliary(db, run, first_decision, head_decision):
         raise _PublicPathMismatch from exc
 
 
-def _validate_published_markdown(markdown, decision, revision):
-    from base_harness.report.publication_markdown import validate_approval_markdown
-
-    try:
-        validate_approval_markdown(markdown, decision, revision)
-    except ValueError as exc:
-        raise _PublicMarkdownMismatch from exc
-
-
-def _traffic_references(supply):
-    traffic = supply.get("traffic") if isinstance(supply, dict) else None
-    items = traffic.get("items") if isinstance(traffic, dict) else None
-    if (
-        not isinstance(items, list) or len(items) > _TRAFFIC_SUPPLY_LIMIT
-        or traffic.get("status") not in ("complete", "partial", "unavailable")
-        or (traffic["status"] == "unavailable" and items)
-    ):
-        raise _PublicPathMismatch
-    references = {}
-    for item in items:
-        if not isinstance(item, dict) or item.keys() != {"id", "worker_run_id", "sha256"}:
-            raise _PublicPathMismatch
-        key = (item["id"], item["worker_run_id"])
-        if any(not isinstance(value, str) or not value for value in key) or (
-            key in references or not _sha256_text(item["sha256"])
-        ):
-            raise _PublicPathMismatch
-        references[key] = item["sha256"]
-    if list(references) != sorted(references):
-        raise _PublicPathMismatch
-    return references
-
-
 def _validate_published_references(db, run, document):
     if db.execute("SELECT 1 FROM main.capture_script_elements LIMIT 1").fetchone():
         raise _PublicPathMismatch
@@ -1423,28 +1188,6 @@ def _validate_published_references(db, run, document):
         (_TRAFFIC_RECORD_LIMIT, len(references) + 1),
     ).fetchall()
     _validate_traffic_rows(run, references, rows)
-
-
-def _validate_traffic_rows(run, references, rows, *, check_record_identity=False):
-    from base_harness.report.revision_view import _decode_json
-
-    if len(rows) != len(references):
-        raise _PublicPathMismatch
-    remaining = references.copy()
-    for owner, transaction, worker, data in rows:
-        expected = remaining.pop((transaction, worker), None)
-        if owner != run or expected is None or data is None or len(data) > _TRAFFIC_RECORD_LIMIT:
-            raise _PublicPathMismatch
-        try:
-            record = _decode_json(data)
-        except RevisionReadError as exc:
-            raise _PublicPathMismatch from exc
-        if identity(record) != expected or (check_record_identity and any(
-            record.get(key, value) != value for key, value in (
-                ("run_id", run), ("transaction_id", transaction), ("worker_run_id", worker),
-            )
-        )):
-            raise _PublicPathMismatch
 
 
 def _initial_candidate_matches_metadata(db, run, candidate):

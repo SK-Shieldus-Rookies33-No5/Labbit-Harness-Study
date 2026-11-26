@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 06:18 KST (UTC+09:00)
+수정 일시: 2026-11-27 06:27 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1420,3 +1420,31 @@ git diff --check
 Python 3.12.14·SQLite 3.53.1에서 관련 회귀 1,029건과 Ruff가 통과했다. 위 pytest에 `tests/test_architecture.py`를 추가한 실행에서는 1,057건 통과와 기존 실패 2건을 관찰했다. `git archive 15880b5 src tests/test_architecture.py`를 임시 디렉터리에 풀고 같은 pytest 옵션으로 기준 시험을 실행해 두 실패를 재현했다. 기존 `tools/builtin/run_archive.py → traffic`과 `run_db.py → traffic, report` 의존 검사다.
 
 이 단위는 승인 구조화 목록·상세·항목 및 기존 v2 회귀를 다뤘다. 평가 가져오기와 승인 회고·추적 내보내기·CLI 목록 전환, 실제 권한과 운영 실행, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `875721d`를 비차단 승인했다. Python 3.12.14·SQLite 3.53.1에서 관련 1,029건과 Ruff·diff 검사를 재현했다. 두 분리 사본에서 이전 422와 새 목록·상세·항목 오류를 비교하고, 정정의 부모·두 원문 해시·과거 리비전 독립성·오류 우선순위·WAL 일관성·저널 대기·파일 불변을 독립 확인했다. 결정 행 공백 변화는 허용됐고 기존 v2 구조화·회고·내보내기 시험 100건도 통과했다. 검토는 작업 항목이 든 상세의 독립 기대값과 새 상대 import를 후속으로 지목했다. `run_db`의 승인 리더 의존은 기존 아키텍처 실패 두 건과 별개이며 기존 검사가 상대 import를 세지 않아 드러나지 않았다.
+
+### 11월 27일 — 승인 조회 선택과 공개 저장소 의존 분리
+
+인수 기준은 `RunDB`에서 승인 리더를 가져오지 않고 기존 구조화 진입점에서 규칙셋을 읽고 리더를 선택하는 것이다. 승인 분기는 모드 선택과 본문 검증에 동일한 기존 읽기 연결을 사용한다. 공개 호출 시그니처와 과거 리비전 선택, 고정 오류의 우선순위 및 v2 동작을 보존한다. 승인 쓰기·후보·조회에 공통인 공개 검증은 한 구현을 사용한다. 두 리비전의 상세에서 비어 있지 않은 항목과 그 결정 귀속을 고정 입력에 대조하고 원본 불변을 확인한다. 아키텍처 검증은 상대·절대 import를 모두 검사하며 기준에 있던 별개 위반을 구분한다.
+
+`load_revision_view`가 기존 `RunDB.connect(private_read=True)` 연결에서 규칙셋을 읽고 같은 연결로 승인 리더를 호출한다. 리더와 양쪽 게시·조회가 재사용하는 공개 검증을 보고서 패키지에 두고 공유 저장소의 승인 리더 import를 제거했다. v2 및 과거 파일 조회는 기존 분기를 사용하며 호환 공개 호출 시그니처와 오류 분류를 유지했다.
+
+두 합성 작업 항목의 정규 입력과 결정·증거 해시를 게시 전에 고정했다. 실제 로컬 저장 경계를 거쳐 최초·정정을 게시한 뒤 닫힌 본체와 일관 WAL 백업을 각각 분리해 조회했다. 두 리비전의 상세가 같은 고정 항목 두 개를 각자의 결정 ID·부모·판정과 반환하고, 항목 지정은 `review-beta`만 같은 리비전에서 반환했다. 조회 전후 두 사본의 파일 바이트는 같았다. 기존 시험의 WAL 경합, 오류 우선순위, 과거 리비전 독립성 및 v2 원문·구조화·회고 대조군도 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/{approval_candidate,approval_initialization,run_db}.py \
+  src/base_harness/report/{approval_revision_read,approval_validation,revision_view}.py \
+  tests/test_{approval_initialization,approval_revision_view,approval_publication_roundtrip,architecture}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,030건과 Ruff가 통과했다. 아키텍처 검사는 상대와 절대 경로를 같은 모듈 이름으로 해석한다. `git archive <commit> src`를 임시 디렉터리에 풀어 새 `tests/test_architecture.py`를 복사하고 위 아키텍처 명령을 실행했다. `15880b5`는 기존 두 실패와 29건 통과, `875721d`는 여기에 `run_db → approval_revision_read`가 더해져 세 실패와 28건 통과였다. 이번 변경은 신규 의존 전용 시험이 통과하고 기존 `tools/builtin/run_archive → traffic`, `run_db → traffic·report` 두 실패와 29건 통과가 재현됐다.
+
+승인 회고·추적 내보내기·CLI 전환, 평가 가져오기, 실제 정산 권위·권한·운영 실행 및 다른 SQLite 환경과 전체 스위트는 이번 검증 범위 밖이다. 독립 Claude 검토는 대기 중이다.

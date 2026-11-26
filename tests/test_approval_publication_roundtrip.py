@@ -110,8 +110,9 @@ def _assert_detached_archive(path, initial, correction, request):
     assert _entries(path.parent) == before
 
 
-def _build_public_copies(tmp_path):
-    initial = _candidate_with_two_rows()
+def _build_public_copies(tmp_path, initial=None):
+    if initial is None:
+        initial = _candidate_with_two_rows()
     store, preparation, private, public = _private_layout(tmp_path, initial)
     request = ApprovalCorrectionRequest(
         run=initial.run,

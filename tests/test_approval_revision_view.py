@@ -3,14 +3,16 @@ import json
 import shutil
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
-from test_approval_candidate import _entries
+from test_approval_candidate import _entries, _rewrite
 from test_approval_initialization import (
     _fixed_work_projection,
     _registered_run,
     _seed_published_head,
 )
+from test_approval_publication import _candidate_with_two_rows
 from test_approval_publication_roundtrip import _build_public_copies
 
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
@@ -188,7 +190,7 @@ def test_approval_detail_reads_private_wal_snapshot_and_preserves_source(
     source, initial, correction = published_archive
     path = tmp_path / source.name
     shutil.copyfile(source, path)
-    from base_harness import approval_revision_read
+    from base_harness.report import approval_revision_read
 
     read_report = approval_revision_read._report
     with closing(sqlite3.connect(path)) as driver:
@@ -246,3 +248,73 @@ def test_approval_structured_read_rejects_unsupported_ruleset_or_container(
         db.execute(statement)
     for revision in (None, 0, 1):
         _assert_error(path, initial.run, revision, 422, "revision_schema_unsupported")
+
+
+def test_approval_detail_returns_fixed_nonempty_items_for_each_detached_revision(tmp_path):
+    preliminary = _candidate_with_two_rows()
+    run = preliminary.run
+    item_ids = ("review-alpha", "review-beta")
+    objective = {
+        "goal": "fixed approval item projections", "required_work": dict.fromkeys(item_ids),
+    }
+    document = json.loads(preliminary.json_blob)
+    document["objective"] = objective
+    decision = document["settlement"]
+
+    def encode(value):
+        return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+
+    def sha(value):
+        return hashlib.sha256(encode(value)).hexdigest()
+
+    fixed_items = []
+    for item_id in item_ids:
+        projection, records, refs = _fixed_work_projection(
+            run=run, item_id=item_id, request=f"request-{item_id}",
+        )
+        item, = projection["work_items"]
+        evidence, = records[item_id]["evidence"]
+        assert item["evidence"] == [{"key": "evidence-1", "sha256": sha(evidence["data"])}]
+        fixed_items.append(item)
+        document["work_records"].update(records)
+        document["work_record_refs"].update(refs)
+    criteria_hash = sha(objective)
+    first_id = sha([
+        "approval-workflow-v1", "initial", run, criteria_hash, preliminary.cutoff,
+        "completed", "planner_completed", None,
+    ])
+    decision.update(id=first_id, criteria_hash=criteria_hash, work_items=fixed_items)
+    # Freeze independent expectations before calling either publisher.
+    expected_items = encode(fixed_items)
+    request_id = "01" * 16
+    second_id = sha(["approval-workflow-v1", "correction", run, first_id, request_id])
+    candidate = _rewrite(
+        preliminary, document=document, decision_id=first_id, decision_body=encode(decision),
+        criteria=encode(objective), criteria_hash=criteria_hash,
+        markdown=preliminary.markdown_blob.replace(
+            preliminary.decision_id.encode(), first_id.encode(),
+        ),
+    )
+    metadata = json.loads(candidate.metadata)
+    metadata["decision_id"] = first_id
+    copies, _, _, request = _build_public_copies(
+        tmp_path, replace(candidate, metadata=encode(metadata)),
+    )
+    assert request.request_id == request_id
+    for path in copies:
+        before = _entries(path.parent)
+        for revision, expected_id, parent_id, outcome in (
+            (0, first_id, "", "achieved"), (1, second_id, first_id, "incomplete"),
+        ):
+            detail = _load(path, run, revision)
+            assert detail["run_id"] == run
+            assert detail["revision"] == detail["decision_revision"] == revision
+            assert detail["settlement"]["id"] == detail["metadata"]["decision_id"] == expected_id
+            assert detail["settlement"]["parent"] == parent_id
+            assert detail["settlement"]["objective_outcome"] == outcome
+            assert [item["id"] for item in detail["items"]] == list(item_ids)
+            assert encode(detail["items"]) == expected_items
+            selected = _load(path, run, revision, "review-beta")
+            assert selected["metadata"]["decision_id"] == expected_id
+            assert selected["items"] == [json.loads(expected_items)[1]]
+        assert _entries(path.parent) == before
