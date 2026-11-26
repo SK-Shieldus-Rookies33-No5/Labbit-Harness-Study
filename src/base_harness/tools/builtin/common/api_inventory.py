@@ -22,6 +22,10 @@ _JS_LITERAL = re.compile(
     r"(?P<quote>['\"`])(?:(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) )?"
     r"(?P<path>/[A-Za-z0-9_./{}%-]{1,250})(?P=quote)"
 )
+_JS_GET_TEMPLATE = re.compile(
+    r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}-]{1,250})`"
+)
+_JS_TEMPLATE_ID = re.compile(r"\$\{[A-Za-z_$][A-Za-z0-9_$]*\}")
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
 _MAX_BODY_CHARS = 1_000_000
 _MAX_NEXT_FETCHES = 50
@@ -59,6 +63,11 @@ def _safe_endpoint(raw: str, base: str, origin: str, secrets: set[str]) -> str |
 
 def _js_candidates(body: str) -> list[tuple[str, str, str]]:
     found = []
+    for match in _JS_GET_TEMPLATE.finditer(body):
+        template = match.group("path")
+        path = _JS_TEMPLATE_ID.sub("{object}", template)
+        if "${" not in path and "{object}" in path and not _STATIC_SUFFIX.search(path):
+            found.append(("GET", path, "javascript"))
     for match in _JS_LITERAL.finditer(body):
         path = match.group("path")
         if path.startswith("//") or _STATIC_SUFFIX.search(path):

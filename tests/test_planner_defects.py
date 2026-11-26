@@ -24,6 +24,7 @@ from base_harness.report.exporter import (
 )
 from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.types import (
+    BolaApiCandidate,
     EngineEvent,
     EngineEventType,
     EngineStopReason,
@@ -1018,6 +1019,155 @@ def test_plan003_planner_complete_without_evidence_exit_two_end_to_end(tmp_path:
     assert not result.completed
     assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE and result.exit_code == 2
     assert model.finalize_calls == 0
+
+
+def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
+    routes = (
+        BolaApiCandidate(
+            "bola_1111111111111111", "GET",
+            "https://bank.example/api/accounts/{object}/transactions",
+            "javascript", "discover", "w-discover", "inventory", "bundle",
+        ),
+        BolaApiCandidate(
+            "bola_2222222222222222", "GET",
+            "https://bank.example/api/accounts/{object}/limit",
+            "javascript", "discover", "w-discover", "inventory", "bundle",
+        ),
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            summary = artifact.summary
+            if intent.id == "discover":
+                summary = replace(summary, discovered_bola_candidates=routes)
+            if intent.bola_candidate_id:
+                route = next(
+                    item for item in routes if item.candidate_id == intent.bola_candidate_id
+                )
+                traffic = tuple(
+                    ToolActivitySummary(
+                        f"request_{index}", "http_request", ToolStatus.OK,
+                        route.url.replace("{object}", str(index)),
+                    )
+                    for index in range(3)
+                )
+                summary = replace(
+                    summary,
+                    transaction_ids=("owner", "own", "cross"),
+                    tool_activities=traffic + (
+                        ToolActivitySummary(
+                            "verify", "bola_verify_case",
+                            (
+                                ToolStatus.ERROR
+                                if intent.id == "check_transactions" else ToolStatus.OK
+                            ),
+                        ),
+                    ),
+                    tool_error_count=1 if intent.id == "check_transactions" else 0,
+                )
+            return replace(artifact, summary=summary)
+
+    first = replace(_task("check_transactions"), bola_candidate_id=routes[0].candidate_id)
+    second = replace(_task("check_limit"), bola_candidate_id=routes[1].candidate_id)
+    planner = _FakePlanner([
+        _continue(1, _task("discover")), _complete(),
+        _continue(3, first), _complete(),
+        _continue(5, second), _complete(),
+    ])
+    worker = Worker()
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=6))
+    assert [item.id for item in worker.executed] == [
+        "discover", "check_transactions", "check_limit"
+    ]
+    assert [item.candidate_id for item in result.state.bola_candidates] == [
+        route.candidate_id for route in routes
+    ]
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert not any(
+        item.reason == "bola_candidate_unassessed" for item in result.state.incomplete_work
+    )
+
+
+def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue():
+    route = BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}/limit",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            return replace(
+                artifact,
+                summary=replace(artifact.summary, discovered_bola_candidates=(route,)),
+            )
+
+    planner = _FakePlanner([_continue(1, _task("discover")), _complete(), _complete()])
+    result, _ = _run(planner, Worker(), RunConstraints(max_rounds=3))
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert any(
+        item.intent_id == route.candidate_id and item.reason == "bola_candidate_unassessed"
+        for item in result.state.incomplete_work
+    )
+
+
+def test_bola_planner_revisits_uninventoried_javascript_capture():
+    bundle = "https://bank.example/app.js"
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            activities = [ToolActivitySummary("bundle", "http_request", ToolStatus.OK, bundle)]
+            if intent.id == "inventory":
+                activities.append(ToolActivitySummary("routes", "api_inventory", ToolStatus.OK))
+            return replace(
+                artifact,
+                summary=replace(
+                    artifact.summary,
+                    transaction_ids=("bundle",),
+                    tool_activities=tuple(activities),
+                ),
+            )
+
+    planner = _FakePlanner([
+        _continue(1, _task("fetch")), _complete(),
+        _continue(3, _task("inventory")), _complete(),
+    ])
+    worker = Worker()
+    engine = ExplorationEngine(planner, worker)
+    result = engine.run(ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_rounds=4)))
+    assert [intent.id for intent in worker.executed] == ["fetch", "inventory"]
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert not any(
+        item.reason == "bola_inventory_unfinished" for item in result.state.incomplete_work
+    )
+
+
+def test_bola_budget_stop_records_unassessed_route():
+    route = BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}/limit",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            return replace(
+                artifact,
+                summary=replace(artifact.summary, discovered_bola_candidates=(route,)),
+            )
+
+    result, _ = _run(
+        _FakePlanner([_continue(1, _task("discover"))]), Worker(),
+        RunConstraints(max_rounds=1),
+    )
+    omission = next(
+        item for item in result.state.incomplete_work
+        if item.reason == "bola_candidate_unassessed"
+    )
+    assert omission.intent_id == route.candidate_id
+    assert "max_rounds" in omission.detail
 
 
 def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_fatal(

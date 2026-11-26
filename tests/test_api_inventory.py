@@ -4,13 +4,14 @@ import json
 
 import pytest
 
-from base_harness.config import ToolLimits
+from base_harness.app import _extract_bola_api_candidates
+from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic.store import TrafficStore
-from base_harness.types import ToolContext
+from base_harness.types import IntentTask, ToolContext
 from base_harness.worker_profiles import select_profile
 
 
@@ -73,6 +74,61 @@ def test_inventory_combines_observed_and_declared_routes_and_suggests_bundle_fet
         ("GET", "https://bank.example/api/accounts/7"),
     ]
     assert data["analysis_status"] == "partial"
+
+
+def test_inventory_preserves_get_template_route_suffixes_as_leads():
+    store = TransactionStore()
+    store.add("worker", record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/accounts/${accountId}`); '
+        'Q("GET", `/api/accounts/${accountId}/transactions`); '
+        'Q("GET", `/api/accounts/${accountId}/limit`);',
+        "application/javascript",
+    ))
+    output = api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    )
+    urls = {row["url"] for row in json.loads(output.content)["endpoints"]}
+    assert urls >= {
+        "https://bank.example/api/accounts/{object}",
+        "https://bank.example/api/accounts/{object}/transactions",
+        "https://bank.example/api/accounts/{object}/limit",
+    }
+
+
+def test_planner_bola_leads_require_saved_javascript_and_policy_scope():
+    bundle = record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/accounts/${accountId}/transactions`)',
+        "application/javascript",
+    )
+    inventory = {
+        "endpoints": [{
+            "method": "GET",
+            "url": "https://bank.example/api/accounts/{object}/transactions",
+            "sources": [{"kind": "javascript", "transaction_id": "bundle"}],
+        }, {
+            "method": "GET",
+            "url": "https://other.example/api/accounts/{object}/limit",
+            "sources": [{"kind": "javascript", "transaction_id": "bundle"}],
+        }, {
+            "method": "GET",
+            "url": "https://bank.example/api/tokens/{object}",
+            "sources": [{"kind": "javascript", "transaction_id": "bundle"}],
+        }],
+    }
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    source = [("inventory-call", inventory)]
+    leads = _extract_bola_api_candidates(
+        source, {"bundle": bundle}, PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker"
+    )
+    assert len(leads) == 1
+    assert leads[0].source_transaction_id == "bundle"
+    assert leads[0].url.endswith("/transactions")
+    assert _extract_bola_api_candidates(
+        source, {}, PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker"
+    ) == ()
 
 
 def test_inventory_excludes_redacted_earlier_worker_captures(tmp_path):

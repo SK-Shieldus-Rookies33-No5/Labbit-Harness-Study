@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
+from base_harness.bola_coverage import candidate_attempts, inventory_gaps
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
@@ -162,6 +163,7 @@ def decision_schema(
                         "target": {"type": "string"},
                         "rationale": {"type": "string"},
                         "candidate_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{0,64}$"},
+                        "bola_candidate_id": {"type": "string", "pattern": r"^bola_[a-f0-9]{16}$"},
                         "inputs": {
                             "type": "array",
                             "maxItems": 2,
@@ -315,6 +317,27 @@ def build_decision_messages(
         for candidate in input_candidates
         if candidate["candidate_id"] in latest_assessments
     ]
+    selected_bola = candidate_attempts(state)
+    bola_candidates = [
+        {
+            "candidate_id": candidate.candidate_id,
+            "method": candidate.method,
+            "url": candidate.url,
+            "source_kind": candidate.source_kind,
+            "source_intent_id": candidate.source_intent_id,
+            "source_worker_run_id": candidate.source_worker_run_id,
+            "source_call_id": candidate.source_call_id,
+            "source_transaction_id": candidate.source_transaction_id,
+            "status": (
+                "unassessed"
+                if candidate.candidate_id not in selected_bola
+                else "attempted_error"
+                if selected_bola[candidate.candidate_id].tool_error_count
+                else "attempted"
+            ),
+        }
+        for candidate in state.bola_candidates[:50]
+    ]
     prior_summaries = []
     for summary in state.summaries:
         summary_data = _planner_summary(summary)
@@ -359,6 +382,20 @@ def build_decision_messages(
         "input_candidate_count": len(ranked_input_candidates),
         "input_candidate_omitted_count": max(0, len(ranked_input_candidates) - candidate_limit),
         "candidate_assessments": candidate_assessments,
+        "bola_candidates": bola_candidates,
+        "bola_candidate_count": len(state.bola_candidates),
+        "bola_inventory_gaps": [
+            {"source_intent_id": intent_id, "url": url}
+            for intent_id, url in inventory_gaps(state, spec.objective)
+        ],
+        "bola_candidate_guidance": (
+            "These are source-backed JavaScript GET route leads, not confirmed endpoints, "
+            "ownership evidence, or HTTP approval. Assess distinct in-scope routes while "
+            "budget permits; select one lead using bola_candidate_id. One failed case must "
+            "not end coverage of other leads. A new worker must collect fresh authentication "
+            "and HTTP evidence. If a lead cannot be assessed, explain the specific blocker "
+            "in the terminal summary. Never infer concrete IDs from route templates."
+        ),
         "input_candidate_guidance": (
             "These are ranked XSS investigation leads, not vulnerability findings or probe "
             "authorization. Priority scores rank investigation value, not exploit likelihood. "
@@ -843,6 +880,7 @@ def validate_decision_payload(
             target=item.get("target", ""),
             rationale=item.get("rationale", ""),
             candidate_id=item.get("candidate_id", ""),
+            bola_candidate_id=item.get("bola_candidate_id", ""),
             profile_id=item.get("profile_id", "general"),
             inputs=tuple(item.get("inputs", ())),
             depends_on=tuple(item.get("depends_on", ())),

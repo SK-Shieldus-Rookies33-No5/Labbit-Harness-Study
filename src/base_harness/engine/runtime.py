@@ -45,6 +45,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from base_harness.bola_coverage import candidate_attempts, inventory_gaps
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
     Clock,
@@ -74,6 +75,7 @@ from base_harness.run_db import publication
 from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.types import (
     ActivityRecord,
+    BolaApiCandidate,
     DiscoveredAsset,
     EngineEvent,
     EngineEventType,
@@ -524,15 +526,8 @@ class ExplorationEngine:
         cancel_emitted = False
         permission_round_handled = False
         xss_replans = 0
-
-        def capture_failed() -> bool:
-            nonlocal final_status, final_reason, final_error
-            if self._model_capture is None or not self._model_capture.failed:
-                return False
-            final_status = RunLifecycleStatus.FAILED
-            final_reason = EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
-            final_error = ModelExchangeCaptureError.code
-            return True
+        bola_replans = 0
+        last_bola_pending: tuple[str, ...] = ()
 
         def capture_failed() -> bool:
             nonlocal final_status, final_reason, final_error
@@ -782,13 +777,34 @@ class ExplorationEngine:
                 handle_cancel()
                 break
 
-            if decision.action is not PlannerAction.CONTINUE:
-                acc.record_decision(decision)
             if decision.action is PlannerAction.COMPLETE:
+                pending = _pending_bola_candidates(acc)
+                inventory_pending = inventory_gaps(acc.build_state(), objective_spec.objective)
+                open_work = pending + tuple(
+                    f"inventory:{intent_id}:{url}" for intent_id, url in inventory_pending
+                )
+                can_replan = (
+                    open_work
+                    and bola_replans < 10
+                    and (not last_bola_pending or open_work != last_bola_pending)
+                    and (constraints.max_rounds == 0 or round_index < constraints.max_rounds)
+                    and constraints.max_total_intents - acc.intents_executed > 0
+                    and work_step_limit - acc.steps_used > 1
+                    and constraints.max_total_tool_calls - acc.tool_calls_used > 0
+                    and not work_deadline.insufficient()
+                )
+                if can_replan:
+                    bola_replans += 1
+                    last_bola_pending = open_work
+                    acc.record_decision(replace(decision, action=PlannerAction.CONTINUE))
+                    notify_state()
+                    continue
+                acc.record_decision(decision)
                 final_status = RunLifecycleStatus.COMPLETED
                 final_reason = EngineStopReason.PLANNER_COMPLETED
                 break
             if decision.action is PlannerAction.ABORT:
+                acc.record_decision(decision)
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
@@ -1047,6 +1063,7 @@ class ExplorationEngine:
 
         if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
+        _record_bola_omissions(acc, objective_spec, acc.round_index, final_reason.value)
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
         if (
@@ -2112,6 +2129,40 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
     )
 
 
+def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
+    """Read leads selected by an executed worker are attempted; all others remain open."""
+    attempted = candidate_attempts(acc.build_state())
+    return tuple(
+        candidate.candidate_id
+        for candidate in acc.bola_candidates
+        if candidate.candidate_id not in attempted
+    )
+
+
+def _record_bola_omissions(
+    acc: Any, spec: ObjectiveSpec, round_index: int, blocker: str
+) -> None:
+    existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
+    pending = set(_pending_bola_candidates(acc))
+    for candidate in acc.bola_candidates:
+        if candidate.candidate_id not in pending:
+            continue
+        key = (candidate.candidate_id, "bola_candidate_unassessed")
+        if key not in existing:
+            acc.add_incomplete(
+                candidate.candidate_id, round_index, key[1],
+                f"{candidate.url}: read route unassessed ({blocker}); "
+                "endpoint and authorization unverified",
+            )
+    for intent_id, url in inventory_gaps(acc.build_state(), spec.objective):
+        key = (intent_id, "bola_inventory_unfinished")
+        if key not in existing:
+            acc.add_incomplete(
+                intent_id, round_index, key[1],
+                f"{url}: JavaScript capture not inventoried ({blocker})",
+            )
+
+
 def _candidate_text(value: str, intent_id: str) -> str:
     """Remove a planner-generated id while retaining the candidate's semantics."""
     return " ".join(value.replace(intent_id, "<intent_id>").split())
@@ -2341,6 +2392,8 @@ class _RunAccumulator:
         self.input_candidates: list[XssInputCandidate] = []
         self._seen_input_candidate_ids: set[str] = set()
         self.candidate_assessments: list[XssCandidateAssessment] = []
+        self.bola_candidates: list[BolaApiCandidate] = []
+        self._seen_bola_candidate_ids: set[str] = set()
         self._seen_nodes: set[str] = set()
         self._seen_edges: set[tuple[str, str, str]] = set()
         self._seen_text_signatures: set[tuple[str, str]] = set()
@@ -2500,6 +2553,13 @@ class _RunAccumulator:
             self._seen_input_candidate_ids.add(candidate.candidate_id)
             self.input_candidates.append(candidate)
             new_input_candidates = True
+
+        for candidate in summary.discovered_bola_candidates:
+            if candidate.candidate_id in self._seen_bola_candidate_ids:
+                continue
+            self._seen_bola_candidate_ids.add(candidate.candidate_id)
+            self.bola_candidates.append(candidate)
+            new_assets = True
 
         if intent.candidate_id:
             selected_candidate = next(
@@ -2704,6 +2764,7 @@ class _RunAccumulator:
             assets=tuple(self.assets),
             input_candidates=tuple(self.input_candidates),
             candidate_assessments=tuple(self.candidate_assessments),
+            bola_candidates=tuple(self.bola_candidates),
             nodes=tuple(self.nodes),
             edges=tuple(self.edges),
             activity=tuple(self.activity),

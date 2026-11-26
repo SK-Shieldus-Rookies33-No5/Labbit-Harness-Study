@@ -131,6 +131,7 @@ from base_harness.traffic.store import TrafficSchemaError
 from base_harness.types import (
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
+    BolaApiCandidate,
     CitedObservation,
     EngineEvent,
     EngineRunResult,
@@ -2185,6 +2186,7 @@ class _ForwardingEventSink:
         # The audit preview is intentionally short. Keep only successful, bounded
         # surface-map documents in memory until this worker is summarized.
         self.xss_surface_maps: list[tuple[str, dict[str, Any]]] = []
+        self.api_inventories: list[tuple[str, dict[str, Any]]] = []
 
     def emit(self, event: EventType, **data: Any) -> None:
         raw_data = to_jsonable(data)
@@ -2193,7 +2195,7 @@ class _ForwardingEventSink:
         if event is EventType.TOOL_RESULT and isinstance(raw_data, dict):
             content = raw_data.get("content")
             if (
-                raw_data.get("name") == "xss_surface_map"
+                raw_data.get("name") in {"xss_surface_map", "api_inventory"}
                 and raw_data.get("status") == ToolStatus.OK.value
                 and raw_data.get("truncated") is False
                 and raw_data.get("synthetic") is not True
@@ -2206,7 +2208,12 @@ class _ForwardingEventSink:
                     pass
                 else:
                     if isinstance(document, dict):
-                        self.xss_surface_maps.append((str(raw_data.get("call_id", "")), document))
+                        destination = (
+                            self.xss_surface_maps
+                            if raw_data.get("name") == "xss_surface_map"
+                            else self.api_inventories
+                        )
+                        destination.append((str(raw_data.get("call_id", "")), document))
         if isinstance(raw_data, dict):
             self._jsonl.emit(event, **raw_data)
         else:
@@ -2466,6 +2473,7 @@ class _LoopIntentWorker:
             records=sink.records,
             masked_transactions=masked_transactions,
             surface_maps=sink.xss_surface_maps,
+            api_inventories=sink.api_inventories,
             candidate_policy=self._candidate_policy,
         )
         return WorkerExecutionArtifact(
@@ -2663,6 +2671,97 @@ def _extract_xss_input_candidates(
     return tuple(found.values())
 
 
+def _extract_bola_api_candidates(
+    inventories: Sequence[tuple[str, dict[str, Any]]],
+    masked_transactions: dict[str, dict[str, Any]],
+    policy: PolicyConfig | None,
+    intent: IntentTask,
+    worker_run_id: str,
+) -> tuple[BolaApiCandidate, ...]:
+    """Keep bounded read route leads only when a saved capture backs inventory provenance."""
+    if policy is None:
+        return ()
+    found: dict[str, BolaApiCandidate] = {}
+    for call_id, document in inventories[:10]:
+        rows = document.get("endpoints")
+        if not call_id or not isinstance(rows, list) or len(rows) > 500:
+            continue
+        for row in rows:
+            if len(found) >= 50 or not isinstance(row, dict) or row.get("method") != "GET":
+                continue
+            url = row.get("url")
+            try:
+                path = urlsplit(url).path if isinstance(url, str) else ""
+            except ValueError:
+                continue
+            segments = [segment for segment in path.split("/") if segment]
+            object_parents = [
+                segments[index - 1]
+                for index, segment in enumerate(segments)
+                if segment == "{object}" and index > 0
+            ]
+            if (
+                not isinstance(url, str)
+                or _xss_candidate_origin(url) is None
+                or mask_text(url) != url
+                or policy.url_scope_error("bola candidate", url) is not None
+                or re.search(r"/\{[A-Za-z_][A-Za-z0-9_]*\}(?:/|$)", path)
+                is None
+                or not object_parents
+                or any(
+                    is_sensitive_name(parent)
+                    or parent.lower() in {
+                        "auth", "login", "session", "sessions", "tokens", "credentials",
+                        "passwords", "secrets", "keys",
+                    }
+                    for parent in object_parents
+                )
+            ):
+                continue
+            for source in row.get("sources", [])[:10]:
+                if not isinstance(source, dict) or source.get("kind") != "javascript":
+                    continue
+                transaction_id = source.get("transaction_id")
+                record = masked_transactions.get(transaction_id)
+                if (
+                    not isinstance(transaction_id, str)
+                    or not isinstance(record, dict)
+                    or not _xss_source_record_usable(record)
+                    or _xss_source_origin(str((record.get("request") or {}).get("url", "")))
+                    != _xss_candidate_origin(url)
+                ):
+                    continue
+                headers = (record.get("response") or {}).get("headers") or []
+                media_types = [
+                    str(header.get("value", "")).split(";", 1)[0].strip().lower()
+                    for header in headers
+                    if isinstance(header, dict)
+                    and str(header.get("name", "")).lower() == "content-type"
+                ]
+                if len(media_types) != 1 or media_types[0] not in {
+                    "application/javascript", "text/javascript", "application/x-javascript"
+                }:
+                    continue
+                candidate_id = "bola_" + hashlib.sha256(
+                    ("GET\x00" + url).encode("utf-8")
+                ).hexdigest()[:16]
+                found.setdefault(
+                    candidate_id,
+                    BolaApiCandidate(
+                        candidate_id=candidate_id,
+                        method="GET",
+                        url=url,
+                        source_kind="javascript",
+                        source_intent_id=intent.id,
+                        source_worker_run_id=worker_run_id,
+                        source_call_id=call_id,
+                        source_transaction_id=transaction_id,
+                    ),
+                )
+                break
+    return tuple(found.values())
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -2672,6 +2771,7 @@ def _summarize_worker(
     records: list[dict[str, Any]],
     masked_transactions: dict[str, dict[str, Any]],
     surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
+    api_inventories: Sequence[tuple[str, dict[str, Any]]] = (),
     candidate_policy: PolicyConfig | None = None,
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
@@ -2733,6 +2833,9 @@ def _summarize_worker(
             add_asset(finding.target.strip())
 
     candidates = _extract_xss_input_candidates(surface_maps, masked_transactions, candidate_policy)
+    bola_candidates = _extract_bola_api_candidates(
+        api_inventories, masked_transactions, candidate_policy, intent, worker_run_id
+    )
     candidates = tuple(
         replace(
             item,
@@ -2768,6 +2871,7 @@ def _summarize_worker(
         transaction_ids=tuple(masked_transactions.keys()),
         discovered_assets=tuple(discovered_assets),
         discovered_input_candidates=candidates,
+        discovered_bola_candidates=bola_candidates,
         error=result.error,
         progressed=progressed,
     )

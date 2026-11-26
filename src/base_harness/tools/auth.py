@@ -103,6 +103,15 @@ class AuthContextStore:
         return context_id in self._contexts
 
     def distinct(self, left: str, right: str) -> bool:
+        return self.credential_relation(left, right) == "distinct"
+
+    def credential_relation(self, left: str, right: str) -> str:
+        """Return ``same``, ``distinct``, or ``unverified`` without exposing credentials.
+
+        Different login tokens alone cannot establish different people. Browser login
+        contexts currently lack a trusted principal identifier, so that case is
+        unverified rather than proof that the two credentials are identical.
+        """
         a, b = self._get(left), self._get(right)
 
         def credentials(context):
@@ -111,12 +120,11 @@ class AuthContextStore:
                 {(c.name, c.domain, c.path, c.value) for c in context.cookies.jar},
             )
 
-        return bool(
-            a.principal_id
-            and b.principal_id
-            and a.principal_id != b.principal_id
-            and credentials(a) != credentials(b)
-        )
+        if left == right or credentials(a) == credentials(b):
+            return "same"
+        if not a.principal_id or not b.principal_id:
+            return "unverified"
+        return "distinct" if a.principal_id != b.principal_id else "same"
 
     def object_access(self, context_id: str, object_id: object) -> str:
         """신뢰된 객체 인벤토리 기준 ``owner``/``delegated``/``none``/``unknown``."""

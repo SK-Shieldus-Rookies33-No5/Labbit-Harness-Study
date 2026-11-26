@@ -683,6 +683,7 @@ class IntentTask:
     profile_id: str = "general"
     inputs: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
+    bola_candidate_id: str = ""  # 선택한 관찰 API 후보; 실행 승인이나 검증 판정이 아니다.
 
 
 class PlannerAction(StrEnum):
@@ -768,6 +769,20 @@ class XssCandidateAssessment:
 
 
 @dataclass(frozen=True, slots=True)
+class BolaApiCandidate:
+    """Observed API-inventory read lead, not an authorized or confirmed endpoint."""
+
+    candidate_id: str
+    method: str
+    url: str
+    source_kind: str
+    source_intent_id: str
+    source_worker_run_id: str
+    source_call_id: str
+    source_transaction_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -789,6 +804,7 @@ class IntentExecutionSummary:
     progressed: bool = False
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
     discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
+    discovered_bola_candidates: tuple[BolaApiCandidate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -961,6 +977,7 @@ class ExplorationState:
     assessed_outcome: ObjectiveOutcome | None = None
     input_candidates: tuple[XssInputCandidate, ...] = ()
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
+    bola_candidates: tuple[BolaApiCandidate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -78,7 +78,10 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
                 "Transactions must be supplied in consecutive collection order", is_error=True
             )
         try:
-            if not auth_store.distinct(args["owner_context_id"], args["requester_context_id"]):
+            relation = auth_store.credential_relation(
+                args["owner_context_id"], args["requester_context_id"]
+            )
+            if relation == "same":
                 return ToolOutput("owner and requester credentials must be distinct", is_error=True)
         except AuthContextError:
             return ToolOutput("Unknown authentication context", is_error=True)
@@ -86,6 +89,16 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
             finding = evaluate_case(records, args, auth_store)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
             return ToolOutput("Invalid stored case evidence", is_error=True)
+        if relation == "unverified" and finding.reason_code == "AUTHORIZATION_UNKNOWN":
+            finding = replace(
+                finding,
+                reason_code="AUTHENTICATION_UNVERIFIED",
+                rationale="서로 다른 등록 자격 증명이 실제로 서로 다른 사용자인지 확인할 수 없음",
+                missing_evidence=(
+                    "두 등록 인증 문맥의 신뢰된 사용자 식별 근거",
+                    *finding.missing_evidence,
+                ),
+            )
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
     spec = ToolSpec(
@@ -213,12 +226,19 @@ def evaluate_case(
         if not bystander_context:
             return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥 ID가 누락됨")
         try:
-            distinct = auth_store.distinct(
-                owner_context, bystander_context
-            ) and auth_store.distinct(requester_context, bystander_context)
+            owner_relation = auth_store.credential_relation(owner_context, bystander_context)
+            requester_relation = auth_store.credential_relation(
+                requester_context, bystander_context
+            )
         except AuthContextError:
             return review("CONFLICTING_CONTEXT", "등록되지 않은 제3 사용자 문맥")
-        if not distinct or bystander["request"].get("auth_context_id") != bystander_context:
+        if "same" in {owner_relation, requester_relation}:
+            return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥이 독립적이지 않음")
+        if "unverified" in {owner_relation, requester_relation}:
+            return review(
+                "AUTHENTICATION_UNVERIFIED", "제3 사용자의 독립된 인증 주체를 확인할 수 없음"
+            )
+        if bystander["request"].get("auth_context_id") != bystander_context:
             return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥이 독립적이지 않음")
     evidence_mode = args.get("evidence_mode", "json_object")
     if evidence_mode == "json_object" and not args.get("object_pointer"):
