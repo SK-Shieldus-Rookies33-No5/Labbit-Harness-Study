@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-11-26 11:50 KST (UTC+09:00)
+수정 일시: 2026-11-26 14:25 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -306,7 +306,7 @@ offline with `tests/support/backend_acceptance.py` and `tests/test_backend_e2e.p
   (`not_run | confirmed | inconclusive | refuted`), and `snapshot_ids`.
 - `RunLifecycleStatus`: `queued | running | cancel_requested | completed | cancelled | failed`
   with `.is_terminal`.
-- `EngineStopReason`: `planner_completed | verified_goal_achieved | xss_review | planner_aborted | max_rounds | max_total_intents | max_total_steps | max_total_tool_calls | no_progress | worker_failed | planner_error | cancelled`.
+- `EngineStopReason`: `planner_completed | verified_goal_achieved | xss_review | planner_aborted | max_rounds | max_total_intents | max_total_steps | max_total_tool_calls | no_progress | worker_failed | planner_error | planner_round_budget | cancelled` 등. 종료 의미와 종료 코드는 [실행 한도](execution-limits.md#6-결과-중단-사유-목표-결과-종료-코드)를 따른다.
 - `EngineEvent` & `EventPage`: ordered events with monotonic `seq` (1..N), `ts`, `run_id`,
   `event` (`EngineEventType`), `round_index`, `intent_id`, `worker_run_id`, `data`, and
   cursor pagination (`next_cursor`, `has_more`).

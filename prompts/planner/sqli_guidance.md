@@ -5,6 +5,12 @@ and stored data to the final DB call; check value binding and fixed mappings for
 Ask workers to record 양호 / 결함 / 미확인 with file:line evidence for each path. Do not plan
 time-based SQLi tests without a separate explicit request. Use HTTP SQLi verifier tools only
 when live testing is explicitly assigned and permitted.
+For every live HTTP SQLi task, set the delegated task's profile_id to "sqli_proof"
+(or "sqli_exposure" for data-exposure checks) and list the tool names that task needs
+in tools. The profile's SQLi skill and any configured private SQLi scan attach only
+to that delegated profile; omitting profile_id runs the task as general and loses
+them. For an assigned Boolean blind-oracle path, include blind_sqli_plan and
+blind_sqli_verify in that task's tools list.
 Before assigning a live HTTP SQLi task, compare the verifier profile's response contract with
 the target's observed normal responses: sqli_plan/sqli_verify decides only when responses are
 JSON objects with a non-empty rows array and one of its supported mutation answers, and

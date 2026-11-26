@@ -231,6 +231,21 @@ def test_sqli_profile_contract_and_endpoint_sample_rules_present():
     )[0].content
 
 
+def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
+    guidance = load_prompt("planner/sqli_guidance.md")
+    assert 'profile_id to "sqli_proof"' in guidance
+    assert '"sqli_exposure" for data-exposure checks' in guidance
+    assert "list the tool names that task needs" in guidance
+    assert "in tools." in guidance
+    assert "omitting profile_id runs the task as general" in guidance
+    assert "include blind_sqli_plan and\nblind_sqli_verify" in guidance
+    spec = ObjectiveSpec("check")
+    state = ExplorationState(run_id="r1")
+    budgets = compute_budgets(spec, state, None, None, None)
+    prompt = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)[0].content
+    assert guidance in prompt
+
+
 def test_repeat_call_limit_wording_separates_run_plan_owner_from_worker():
     # defect register 11월 26일: the old imperative "Set repeat_call_limit >= 7" was addressed
     # to a worker that cannot change run-plan settings.

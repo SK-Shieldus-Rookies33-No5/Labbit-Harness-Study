@@ -1,0 +1,635 @@
+"""Passive findings accounting over decoded public report revisions."""
+
+import json
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from base_harness.redaction import MASK, is_sensitive_name, mask_url, sanitize_output_text
+
+
+_THREE = "GET query / SQLite JSON rows / single-quote error + input validation / 3 sets"
+_BLIND = (
+    "Boolean-only blind SQLi differential: three baseline, true-predicate, "
+    "false-predicate, and restoration samples; no timing, UNION, error, stacked, "
+    "destructive, or out-of-band probes"
+)
+_BLIND_CODE = "BOOLEAN_BLIND_SQLI_INSUFFICIENT_OR_CONFLICTING_EVIDENCE"
+_CODES = {"INCOMPLETE_TEST", "NOT_OBSERVABLE", "CONFLICTING", "SUSPECTED_UNCONFIRMED", _BLIND_CODE}
+_UNKNOWN = "not_derivable_from_public_record"
+_INCONSISTENT = "record_evidence_inconsistent"
+_MISSING = "missing_error_or_truncated_http_response"
+_UNSTABLE = "auth_cache_or_session_instability"
+_NON_OBJECT = "non_json_or_non_object_response"
+_ROWS = "incompatible_response_contract_missing_rows"
+_CONFLICT = "conflicting_or_unconfirmed_behavior"
+_COUNT_RATIONALE = "baseline→mutation→restoration 3세트(9건) 필요"
+_ROWS_RATIONALE = "정상 업무 기준에 비어 있지 않은 rows 필요"
+_BASELINE_RATIONALE = "baseline URL needs exactly one nonempty parameter and no fragment"
+_INVALID_URL = "baseline_url_or_parameter_invalid"
+
+
+def _text(value):
+    return (isinstance(value, str) and bool(value.strip())
+            and all(marker not in value.lower() for marker in (MASK, "[redacted]", "[path]")))
+
+
+def _label(value):
+    return (_text(value) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}", value)
+            and not is_sensitive_name(value) and sanitize_output_text(value) == value)
+
+
+def _rows(doc, key):
+    value = doc.get(key)
+    return value if isinstance(value, list) else []
+
+
+def _index(rows, key):
+    index = {}
+    for row in rows:
+        if isinstance(row, dict) and _text(identity := row.get(key)):
+            index[identity] = row if identity not in index else None
+    return index
+
+
+def _refs(finding):
+    """Match reporter enrichment identity; notes are descriptive."""
+    refs = finding.get("evidence") if isinstance(finding, dict) else None
+    if not isinstance(refs, list):
+        return None
+    result = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not _text(ref.get("call_id")):
+            return None
+        key = (ref["call_id"], ref.get("field", ""), ref.get("quote", ""))
+        if not all(isinstance(part, str) for part in key):
+            return None
+        result.append(key)
+    return result
+
+
+def _scope_matches(record, row):
+    return all(_text(record.get(k)) and record[k] == row.get(k)
+               for k in ("run_id", "intent_id", "worker_run_id"))
+
+
+class _Links:
+    """Index only snapshots authorized by this record's links in this revision."""
+
+    def __init__(self, record, snapshots, outcomes=()):
+        self.bound = {}
+        self.accepted = set()
+        self.ambiguous = set()
+        self.empty = set()
+        ids = record.get("snapshot_ids")
+        self.complete = isinstance(ids, list)
+        edges = [(sid, None) for sid in ids] if self.complete else []
+        for outcome in outcomes:
+            if (outcome.get("accepted") is True and _scope_matches(record, outcome)
+                    and _text(outcome.get("snapshot_id")) and _text(outcome.get("transaction_id"))):
+                edges.append((outcome["snapshot_id"], outcome["transaction_id"]))
+
+        for sid, accepted_tx in edges:
+            snap = snapshots.get(sid) if _text(sid) else None
+            if snap is None or not _scope_matches(record, snap):
+                self.complete = False
+                continue
+            txid, tx = snap.get("transaction_id"), snap.get("masked_transaction")
+            if txid == "" and tx == {} and accepted_tx is None:
+                if _text(snap.get("call_id")):
+                    self.empty.add(snap["call_id"])
+                elif len(ids) == 1:
+                    # Older projections omit call_id on the single empty snapshot.
+                    refs = _refs(record.get("finding", {}))
+                    if refs and len(refs) == 1:
+                        self.empty.add(refs[0][0])
+                continue
+            if not _text(txid) or not isinstance(tx, dict) or not tx:
+                self.complete = False
+                continue
+            if accepted_tx is not None and txid != accepted_tx:
+                self.ambiguous.add(accepted_tx)
+                continue
+            if (snap.get("call_id", txid) != txid or tx.get("transaction_id", txid) != txid
+                    or tx.get("run_id", record["run_id"]) not in (record["run_id"], record["worker_run_id"])
+                    or (txid in self.bound and self.bound[txid] != tx)):
+                self.ambiguous.add(txid)
+            self.bound[txid] = tx
+            if accepted_tx is not None:
+                self.accepted.add(txid)
+
+    def resolve(self, call, later):
+        if not self.complete or call in self.ambiguous:
+            return None, "ambiguous"
+        if call in self.bound:
+            return self.bound[call], "original"
+        if not later.complete or call in later.ambiguous:
+            return None, "ambiguous"
+        if call in later.bound:
+            return later.bound[call], "accepted" if call in later.accepted else "linked"
+        return None, "unbound" if call in self.empty else "ambiguous"
+
+
+def _reference(tx, worker):
+    """Return a public reference origin, False for a direct record, None if indeterminate."""
+    if "reference" not in tx:
+        if not isinstance(tx.get("request"), dict) or tx.get("source") == "reference":
+            return None
+        return False
+    ref = tx["reference"]
+    if not isinstance(ref, dict):
+        return None
+    origin = (ref.get("source_worker_run_id"), ref.get("source_transaction_id"))
+    if (all(_text(value) for value in origin) and origin[0] != worker
+            and ref.get("kind", "read_only_reference") == "read_only_reference"
+            and tx.get("source", "reference") == "reference"):
+        return origin
+    return None
+
+
+@dataclass
+class _Citations:
+    total: int = 0
+    unbound: int = 0
+    accepted: int = 0
+    added_refs: int = 0
+    refs_known: bool = True
+    bindings_known: bool = True
+    enrichment_known: bool = True
+    origins_known: bool = True
+    extra_origins_known: bool = True
+    origins: dict = field(default_factory=dict)
+    extra_origins: dict = field(default_factory=dict)
+
+    def collect(self, original, current, links, later, worker):
+        if original is None:
+            self.refs_known = self.bindings_known = self.enrichment_known = False
+            return None, False
+        self.total += len(original)
+        txs = []
+        genuine_unbound = False
+        for call, _, _ in original:
+            tx, status = links.resolve(call, later)
+            if status == "unbound":
+                self.unbound += 1
+                genuine_unbound = True
+            elif status == "ambiguous":
+                self.bindings_known = False
+            if tx is None:
+                continue
+            self.accepted += status == "accepted"
+            origin = _reference(tx, worker)
+            key = worker, call
+            if origin is None or self.origins.setdefault(key, origin) != origin:
+                self.origins_known = False
+            txs.append(tx)
+
+        if current is None or Counter(original) - Counter(current or []):
+            self.enrichment_known = False
+        else:
+            extras = Counter(current) - Counter(original)
+            self.added_refs += extras.total()
+            for call, _, _ in extras:
+                tx = later.bound.get(call)
+                if tx is None or call in later.ambiguous or not later.complete:
+                    self.extra_origins_known = False
+                    continue
+                origin = _reference(tx, worker)
+                key = worker, call
+                if origin is None or self.extra_origins.setdefault(key, origin) != origin:
+                    self.extra_origins_known = False
+        return txs if len(txs) == len(original) else None, genuine_unbound
+
+    def report(self, added, gate):
+        def metric(value, known, reason, *, envelope=False):
+            if gate:
+                return {"value": None, "status": "not_recorded", "reason": gate}
+            if not known:
+                return {"value": None, "status": "not_derivable", "reason": reason}
+            return {"value": value, "status": "observed"} if envelope else value
+
+        return {
+            "original_citations": {
+                "original_evidence_refs_count": metric(
+                    self.total, self.refs_known, "original_citations_unavailable"
+                ),
+                "original_unbound_citations_count": metric(
+                    self.unbound, self.bindings_known, "original_binding_state_unavailable"
+                ),
+                "resolved_by_later_revision_count": metric(
+                    self.accepted, self.bindings_known, "original_binding_state_unavailable"
+                ),
+                "original_cited_reference_copy_transactions_unique": metric(
+                    sum(bool(v) for v in self.origins.values()),
+                    self.bindings_known and not self.unbound and self.origins_known,
+                    "original_binding_or_reference_provenance_unavailable",
+                    envelope=True,
+                ),
+            },
+            "later_enrichment": {
+                "added_snapshots_count": metric(
+                    added, added is not None, "revision_snapshot_sets_unavailable"
+                ),
+                "auto_or_explicit_added_evidence_refs_count": metric(
+                    self.added_refs, self.enrichment_known, "original_or_later_citation_set_unavailable"
+                ),
+                "enrichment_reference_copy_transactions_unique": metric(
+                    sum(bool(v) for v in self.extra_origins.values()),
+                    self.enrichment_known and self.extra_origins_known,
+                    "later_binding_or_reference_provenance_unavailable",
+                    envelope=True,
+                ),
+            },
+        }
+
+
+@dataclass
+class _Location:
+    endpoint: str
+    pairs: list
+    fragment: bool
+
+
+def _location(raw):
+    if not _text(raw) or mask_url(raw) != raw or any(c.isspace() for c in raw):
+        return None
+    try:
+        url = urlsplit(raw)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+            return None
+        host = url.hostname.lower()
+        host = f"[{host}]" if ":" in host else host
+        port = url.port
+        if port is not None and port != {"http": 80, "https": 443}[url.scheme]:
+            host += f":{port}"
+        endpoint = f"{url.scheme}://{host}{url.path or '/'}"
+        decoded = unquote(endpoint)
+        if (sanitize_output_text(decoded) != decoded or MASK in decoded or mask_url(decoded) != decoded
+                or "|" in decoded or any(ord(c) < 32 for c in decoded)):
+            return None
+        return _Location(endpoint, parse_qsl(url.query, keep_blank_values=True), bool(url.fragment))
+    except ValueError:
+        return None
+
+
+def _changed_keys(locations):
+    queries = []
+    for location in locations:
+        query = defaultdict(list)
+        for name, value in location.pairs:
+            query[name].append(value)
+        queries.append(query)
+    first = queries[0]
+    return {key for query in queries for key in first.keys() | query.keys()
+            if first.get(key) != query.get(key)}
+
+
+def _candidate(finding, requests, vid):
+    unknown = {"candidate_key": f"unmerged_unknown:{vid}", "parameter_status": "not_derivable"}
+    check = finding.get("check")
+    target = _location(finding.get("target"))
+    if not requests or not target or not _label(check):
+        return unknown
+    locations = [_location(request.get("url")) for request in requests]
+    method = requests[0].get("method")
+    if (not _label(method) or any(request.get("method") != method for request in requests)
+            or any(loc is None or loc.endpoint != target.endpoint for loc in locations)):
+        return unknown
+    keys = _changed_keys(locations)
+    status = "observed"
+    if not keys:
+        keys = {name for name, _ in target.pairs}
+        status = "observed_from_target"
+    if len(keys) != 1:
+        return unknown
+    param = keys.pop()
+    if not _label(param):
+        return unknown
+    return {"candidate_key": f"{check}|{method}|{target.endpoint}|param:{param}",
+            "parameter_status": status, "method": method, "endpoint": target.endpoint,
+            "parameter": param, "check": check}
+
+
+def _response(tx):
+    """Describe only visible response facts. Absent fields differ from explicit HTTP failure."""
+    response, execution = tx.get("response"), tx.get("execution")
+    if "response" in tx and response is None:
+        return _MISSING, None
+    if isinstance(execution, dict) and _text(execution.get("error")):
+        return _MISSING, None
+    if not isinstance(response, dict):
+        return _UNKNOWN, None
+    body = response.get("body")
+    if not isinstance(body, dict):
+        return _UNKNOWN, None
+    if body.get("truncated") is True:
+        return "truncated", None
+    if (body.get("truncated") is not False or body.get("state", "captured") != "captured"
+            or not isinstance(execution, dict) or "error" not in execution
+            or execution["error"] not in (None, "")):
+        return _UNKNOWN, None
+    status, headers = response.get("status"), response.get("headers")
+    if type(status) is not int or not 100 <= status <= 599 or not isinstance(headers, list):
+        return _UNKNOWN, None
+    normalized = {}
+    for h in headers:
+        if (not isinstance(h, dict) or not _text(h.get("name")) or not isinstance(h.get("value"), str)
+                or h["name"].lower() in normalized):
+            return _UNKNOWN, None
+        normalized[h["name"].lower()] = h["value"].lower()
+    if (status in (401, 403, 407, 429) or 300 <= status < 400
+            or "set-cookie" in normalized or "x-intermediary" in normalized):
+        return _UNSTABLE, None
+    cache, age = normalized.get("cache-control", ""), normalized.get("age", "0")
+    if MASK in cache or MASK in age:
+        return _UNKNOWN, None
+    if "no-store" not in cache or age != "0":
+        return _UNSTABLE, None
+    body_text = body.get("text")
+    if not isinstance(body_text, str) or MASK in body_text:
+        return _UNKNOWN, None
+    try:
+        obj = json.loads(body_text)
+    except RecursionError:
+        return _UNKNOWN, None
+    except ValueError:
+        return _NON_OBJECT, None
+    return ("object", obj) if isinstance(obj, dict) else (_NON_OBJECT, None)
+
+
+def _baseline_parameters(target):
+    """Names for which the archived target can satisfy the singleton value condition."""
+    counts = Counter(key for key, _ in target.pairs)
+    return {key for key, value in target.pairs if counts[key] == 1 and value}
+
+
+def _request_shape(request, target, baseline_headers, *, mutation, parameters):
+    """Constrain the possible parameter using only the current archived request."""
+    if not isinstance(request, dict) or (loc := _location(request.get("url"))) is None:
+        return _UNKNOWN
+    headers, body = request.get("headers"), request.get("body")
+    if (not isinstance(headers, list) or not isinstance(body, dict)
+            or not isinstance(body.get("text"), str) or not _text(request.get("method"))):
+        return _UNKNOWN
+    if (body.get("truncated", False) is not False or MASK in body["text"]
+            or any(not isinstance(h, dict) or not _text(h.get("name"))
+                   or not isinstance(h.get("value"), str) or MASK in h["value"]
+                   for h in headers)):
+        return _UNKNOWN
+    if (loc.endpoint != target.endpoint or loc.fragment or request["method"] != "GET"
+            or body["text"] or (baseline_headers is not None and headers != baseline_headers)):
+        return _CONFLICT
+    if not mutation:
+        return "consistent" if loc.pairs == target.pairs else _CONFLICT
+    if len(loc.pairs) != len(target.pairs):
+        return _CONFLICT
+    changes = [
+        (key, original, actual)
+        for (key, original), (actual_key, actual) in zip(target.pairs, loc.pairs, strict=True)
+        if key != actual_key or original != actual
+    ]
+    if len(changes) != 1 or [key for key, _ in loc.pairs] != [key for key, _ in target.pairs]:
+        return _CONFLICT
+    key, original, actual = changes[0]
+    if key not in parameters or not actual.endswith("'") or actual[:-1] != original:
+        return _CONFLICT
+    parameters.intersection_update({key})
+    return "consistent"
+
+
+def _blind_conflict(txs, rationale):
+    """Only a public discrepancy can support the recorded disagreement."""
+    signatures = []
+    for tx in txs:
+        response, execution = tx.get("response"), tx.get("execution")
+        if not isinstance(response, dict) or not isinstance(execution, dict):
+            return _UNKNOWN
+        status, body = response.get("status"), response.get("body")
+        if (execution.get("error", True) not in (None, "") or type(status) is not int
+                or not isinstance(body, dict) or body.get("truncated") is not False
+                or not isinstance(body.get("text"), str) or MASK in body["text"]):
+            return _UNKNOWN
+        signatures.append((status, body["text"]))
+    repeated_disagreement = any(len(set(signatures[i:i + 3])) > 1 for i in range(0, 12, 3))
+    if rationale.startswith("Repeated ") and repeated_disagreement:
+        return _CONFLICT
+    if rationale.startswith("Restoration ") and signatures[:3] != signatures[9:]:
+        return _CONFLICT
+    if rationale.startswith("True and false predicates ") and signatures[3:6] != signatures[6:9]:
+        return _CONFLICT
+    return _UNKNOWN
+
+
+def _diagnose(finding, txs, details):
+    reason = finding.get("reason_code")
+    if _text(reason) and reason not in _CODES:
+        return "unrecognized_reason_code_shape"
+    verdict = finding.get("verdict")
+    profile = finding.get("limitations")
+    rationale = finding.get("rationale")
+    if (txs is None or verdict not in ("REVIEW", "PASS", "FAIL") or not isinstance(profile, list)
+            or not all(isinstance(item, str) for item in profile) or not isinstance(reason, str)
+            or MASK in reason or not isinstance(rationale, str)):
+        return _UNKNOWN
+    if any(MASK in item for item in profile) or MASK in rationale:
+        return _UNKNOWN
+    if verdict != "REVIEW":
+        if any(isinstance(resp := tx.get("response"), dict)
+               and isinstance(body := resp.get("body"), dict) and body.get("truncated") is True
+               for tx in txs):
+            return _UNKNOWN
+        return "non_review_verdict_shape_not_applicable"
+    if _THREE not in profile and _BLIND not in profile:
+        return "unmatched_or_non_profile_review_shape"
+    if _THREE in profile and _BLIND in profile:
+        return _UNKNOWN
+
+    blind = _BLIND in profile
+    expected = 12 if blind else 9
+    count = len(txs)
+    details["expected_profile_sample_count"] = expected
+    if count != expected:
+        if not blind and rationale in (_ROWS_RATIONALE, _BASELINE_RATIONALE):
+            return _INCONSISTENT
+        if reason != (_BLIND_CODE if blind else "INCOMPLETE_TEST"):
+            return _INCONSISTENT
+        if count > expected:
+            states = [_response(tx)[0] for tx in txs]
+            details["incomplete_responses_within_contaminated_set"] = (
+                None if _UNKNOWN in states else sum(s in (_MISSING, "truncated") for s in states)
+            )
+            return "sample_scope_contamination"
+        return "sample_count_shortfall"
+    if blind:
+        if reason != _BLIND_CODE:
+            return _INCONSISTENT
+        return _blind_conflict(txs, rationale)
+
+    target = _location(finding.get("target"))
+    if target is None:
+        return _UNKNOWN
+    if rationale == _COUNT_RATIONALE:
+        return _INCONSISTENT
+    parameters = _baseline_parameters(target)
+    if target.fragment or not parameters:
+        return _INVALID_URL if reason == "INCOMPLETE_TEST" and rationale != _ROWS_RATIONALE else _INCONSISTENT
+    if rationale == _BASELINE_RATIONALE:
+        # The verifier's selected parameter is not archived. A plausible key or
+        # matching sample sequence does not prove it selected a valid key.
+        return _UNKNOWN
+
+    obj, baseline_headers = None, None
+    for index, tx in enumerate(txs):
+        request = tx.get("request")
+        shape = _request_shape(
+            request, target, baseline_headers, mutation=index % 3 == 1, parameters=parameters,
+        )
+        if shape == _UNKNOWN:
+            return _UNKNOWN
+        if shape == _CONFLICT:
+            return shape if reason == "CONFLICTING" else _INCONSISTENT
+        response, payload = _response(tx)
+        if response == "truncated":
+            return _MISSING if reason == "NOT_OBSERVABLE" else _UNKNOWN
+        if response == _UNKNOWN:
+            return _UNKNOWN
+        if response != "object":
+            return response if reason == "NOT_OBSERVABLE" else _INCONSISTENT
+        if index == 0:
+            obj, baseline_headers = payload, request["headers"]
+    details["observed_baseline_json_keys"] = {
+        "status": "observed", "value": sorted(k for k in obj if _label(k))
+    }
+    rows = obj.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return _ROWS if reason == "INCOMPLETE_TEST" else _INCONSISTENT
+    return _CONFLICT if reason in ("CONFLICTING", "SUSPECTED_UNCONFIRMED") else _INCONSISTENT
+
+
+def _groups(rows, archived):
+    groups = {}
+    unknown = 0
+    for row in rows:
+        key = row["candidate_key"]
+        group = groups.setdefault(key, {
+            k: row[k] for k in ("candidate_key", "check", "method", "endpoint", "parameter", "parameter_status")
+            if k in row
+        })
+        group.setdefault("vulnerability_ids", []).append(row["vulnerability_id"])
+        counts = group.setdefault("verdict_counts", dict.fromkeys(("PASS", "REVIEW", "FAIL"), 0))
+        if row["verdict"] in counts:
+            counts[row["verdict"]] += 1
+        group["finding_records_count"] = len(group["vulnerability_ids"])
+        diagnoses = group.setdefault("diagnoses", [])
+        if row["evidence_shape_diagnosis"] not in diagnoses:
+            diagnoses.append(row["evidence_shape_diagnosis"])
+        unknown += row["parameter_status"] == "not_derivable"
+    return {
+        "finding_records_total": len(rows) if archived else None,
+        "unique_known_parameter_candidates": len(groups) - unknown if archived else None,
+        "unmerged_unknown_parameter_records": unknown if archived else None,
+        "duplicate_finding_records_total": len(rows) - len(groups) if archived else None,
+        "candidates": list(groups.values()) if archived else [],
+    }
+
+
+def derive_findings(baseline: dict | None, evaluated: dict, *, findings_archived: bool,
+                    shape_reason: str | None) -> tuple[dict, set[str]]:
+    """Derive candidate and citation summaries; the caller owns the archive completeness gate."""
+    base = baseline or {}
+    base_rows = _rows(base, "vulnerabilities")
+    current_rows = _rows(evaluated, "vulnerabilities")
+    originals = _index(base_rows, "vulnerability_id")
+    currents = _index(current_rows, "vulnerability_id")
+    base_snaps = _index(_rows(base, "evidence_snapshots"), "snapshot_id")
+    current_snaps = _index(_rows(evaluated, "evidence_snapshots"), "snapshot_id")
+    outcomes = defaultdict(list)
+    for out in _rows(evaluated, "binding_outcomes"):
+        if isinstance(out, dict) and _text(out.get("vulnerability_id")):
+            outcomes[out["vulnerability_id"]].append(out)
+
+    reasons = set()
+    rows = []
+    citations = _Citations()
+    records_complete = (findings_archived and baseline is not None
+                        and len(base_rows) == len(originals) and len(current_rows) == len(currents)
+                        and originals.keys() == currents.keys()
+                        and all(originals.values()) and all(currents.values()))
+    if not records_complete:
+        citations.refs_known = citations.bindings_known = citations.enrichment_known = False
+        if findings_archived:
+            reasons.add("original_finding_records_not_derivable")
+    for index, row in enumerate(current_rows):
+        if not isinstance(row, dict) or not isinstance(row.get("finding"), dict):
+            continue
+        vid = row.get("vulnerability_id")
+        matching = (
+            originals.get(vid) if findings_archived and _text(vid) and currents.get(vid) is row
+            else None
+        )
+        if matching and (not _scope_matches(matching, row)
+                         or row.get("run_id") != evaluated.get("run_id")
+                         or matching.get("run_id") != base.get("run_id")):
+            matching = None
+        source = matching.get("finding") if matching else None
+        original = source if isinstance(source, dict) else {}
+        safe_vid = vid if _label(vid) and currents.get(vid) is row else f"[record-{index + 1}]"
+        current = row["finding"]
+        links = _Links(matching or {}, base_snaps)
+        later = _Links(row, current_snaps, outcomes.get(vid, []) if _text(vid) else [])
+        refs = _refs(original)
+        txs, unbound = citations.collect(refs, _refs(current), links, later, row.get("worker_run_id"))
+        requests = [tx["request"] for tx in txs] if txs and all(
+            isinstance(tx.get("request"), dict) for tx in txs
+        ) else []
+        candidate = _candidate(original, requests, safe_vid)
+        details = {}
+        diagnosis = _diagnose(original, txs, details)
+        consistency = diagnosis if diagnosis in (_INCONSISTENT, _UNKNOWN) else (
+            _UNKNOWN if txs is None else "verified_consistent"
+        )
+        if findings_archived and consistency in (_INCONSISTENT, _UNKNOWN) and not unbound:
+            reasons.add(consistency)
+        verdict = current.get("verdict")
+        profile_match = diagnosis in {
+            "sample_count_shortfall", "sample_scope_contamination", _INVALID_URL,
+            _ROWS, _MISSING, _UNSTABLE, _NON_OBJECT, _CONFLICT,
+        }
+        profile_name = (
+            "blind_sqli_12sample" if _BLIND in original.get("limitations", []) else "sqli_error_3set"
+        ) if profile_match else None
+        rows.append({
+            "vulnerability_id": safe_vid, "verdict": verdict if verdict in ("FAIL", "PASS", "REVIEW") else None,
+            **candidate, "producer_attribution": {
+                "value": None, "status": "unknown", "source": "public_vulnerability_record",
+                "reason": "no_direct_per_finding_call_id_link_in_public_record",
+            },
+            "diagnosis_evidence_source": "rev0_original_finding_and_bound_snapshots" if source else None,
+            "evidence_shape_diagnosis": diagnosis, "snapshot_consistency": consistency, **details,
+            **({
+                "display_summary": f"프로필 {profile_name}의 분기 조건과 공개 증거 형태가 일치 "
+                                   "(생산자 미확인: producer=unknown)"
+            } if profile_name else {}),
+        })
+
+    if citations.unbound:
+        reasons.add(f"original_unbound_citations:{citations.unbound}")
+    added = None
+    if (isinstance(base.get("evidence_snapshots"), list)
+            and isinstance(evaluated.get("evidence_snapshots"), list)
+            and len(base_snaps) == len(base["evidence_snapshots"])
+            and len(current_snaps) == len(evaluated["evidence_snapshots"])
+            and base_snaps.keys() <= current_snaps.keys()):
+        added = len(current_snaps) - len(base_snaps)
+    if findings_archived:
+        if not citations.enrichment_known or not citations.extra_origins_known or added is None:
+            reasons.add("later_enrichment_not_derivable")
+        if not citations.origins_known:
+            reasons.add("original_reference_copy_provenance_not_derivable")
+    gate = shape_reason or (None if findings_archived and baseline is not None else "findings_not_archived")
+    return {
+        "findings_classification": rows,
+        "citation_accounting": citations.report(added, gate),
+        "candidate_and_scope_accounting": _groups(rows, records_complete),
+    }, reasons
