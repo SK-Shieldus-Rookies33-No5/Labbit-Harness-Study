@@ -1,0 +1,1 @@
+Compare an anonymous GET with a successful authenticated GET of the same URL against an explicitly supplied public/private access policy. A private endpoint is exposed only when the anonymous response contains the same nonempty JSON data. This tool sends no requests. The policy reference must identify an authoritative requirement; a model guess is not a policy.
