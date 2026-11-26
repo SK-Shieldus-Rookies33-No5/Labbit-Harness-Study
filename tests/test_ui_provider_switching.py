@@ -138,12 +138,13 @@ def test_ui_provider_loader_marks_missing_keys_unavailable(tmp_path):
     assert configs["local"].model.api_key == "local"
 
     choices, configs, default_id = module._configured_providers(
-        str(module._ROOT / "providers/openai-gpt-6.2-sol.json"),
+        str(module._ROOT / "providers/openai-gpt-6-luna.json"),
         [],
         {"OPENAI_API_KEY": "SUPERSECRET"},
     )
     assert default_id == "openai"
     assert configs["openai"].model.api_key == "SUPERSECRET"
+    assert configs["openai"].model.model == "gpt-6-luna"
     exposed = json.dumps([choice.public() for choice in choices])
     assert "SUPERSECRET" not in exposed
     assert "https://api.openai.com" not in exposed

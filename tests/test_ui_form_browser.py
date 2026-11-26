@@ -54,7 +54,7 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                     if path == "/providers":
                         response = {
                             "providers": [
-                                {"id": "openai", "label": "OpenAI API", "model": "gpt-6.2-sol",
+                                {"id": "openai", "label": "OpenAI API", "model": "gpt-6-luna",
                                  "kind": "cloud", "available": True},
                                 {"id": "local", "label": "Local model", "model": "local-test",
                                  "kind": "local", "available": True},

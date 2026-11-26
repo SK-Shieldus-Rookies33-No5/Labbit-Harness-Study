@@ -37,9 +37,9 @@ _PROVIDER_ID = re.compile(r"[a-z][a-z0-9_-]{0,39}\Z")
 _ROOT = Path(__file__).resolve().parents[2]
 _BUILTIN_PROVIDERS = (
     (
-        "openai", "OpenAI API · GPT-6.2 Sol",
+        "openai", "OpenAI API · GPT-6 Luna",
         "Responses API. OPENAI_API_KEY가 설정되면 사용 가능합니다.", "openai",
-        _ROOT / "providers/openai-gpt-6.2-sol.json",
+        _ROOT / "providers/openai-gpt-6-luna.json",
     ),
     (
         "local", "로컬 API · LM Studio",
