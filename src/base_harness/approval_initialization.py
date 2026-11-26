@@ -1,0 +1,395 @@
+"""Private initialization records and ownership of an approval run's public file."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import sqlite3
+import stat
+import tempfile
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from base_harness.errors import TrafficStoreBusy
+from base_harness.run_db import RunDB
+from base_harness.settlement import canonical, digest, identity
+from base_harness.sqlite_snapshot import check_rollback_journal, copy_wal_snapshot
+from base_harness.traffic.store import APPROVAL_WORKFLOW_VERSION
+
+_MISMATCH = "publication_projection_mismatch"
+_PRIVATE_DB = "approval-workflow.sqlite3"
+_APPLICATION_ID = 0x42484150
+_OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
+_SIDECARS = ("-journal", "-wal", "-shm")
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+
+_SCHEMA = (
+    """CREATE TABLE approval_runs (
+        run TEXT PRIMARY KEY, version TEXT NOT NULL, private_criteria BLOB NOT NULL,
+        policy_snapshot BLOB NOT NULL, public_criteria BLOB NOT NULL,
+        public_criteria_hash TEXT NOT NULL, public_path TEXT NOT NULL,
+        state TEXT NOT NULL, initialization_event_id TEXT NOT NULL,
+        owner_event_id TEXT, device INTEGER, inode INTEGER, owner_token BLOB,
+        CHECK ((owner_event_id IS NULL AND device IS NULL AND inode IS NULL
+                AND owner_token IS NULL)
+            OR (owner_event_id IS NOT NULL AND device IS NOT NULL AND inode IS NOT NULL
+                AND owner_token IS NOT NULL))
+    ) STRICT""",
+    """CREATE TABLE approval_db_operations (
+        run TEXT NOT NULL REFERENCES approval_runs(run), kind TEXT NOT NULL,
+        operation_key TEXT NOT NULL, generation INTEGER NOT NULL, event_id TEXT NOT NULL,
+        error_code TEXT, owner_event_id TEXT,
+        PRIMARY KEY (run, kind, operation_key),
+        UNIQUE (run, kind, generation), UNIQUE (run, event_id),
+        FOREIGN KEY (run, owner_event_id) REFERENCES approval_db_operations(run, event_id)
+    ) STRICT""",
+    """CREATE TABLE approval_audit (
+        run TEXT NOT NULL, event_id TEXT NOT NULL, code TEXT NOT NULL,
+        PRIMARY KEY (run, event_id),
+        FOREIGN KEY (run, event_id) REFERENCES approval_db_operations(run, event_id)
+    ) STRICT""",
+)
+
+
+@dataclass(frozen=True)
+class InitializationResult:
+    event_id: str
+    generation: int
+    state: Literal["empty", "resume_validation_required", "rejected"]
+    error_code: str | None = None
+
+
+class _PublicPathMismatch(Exception):
+    """An existing path or file cannot be used by this initialization event."""
+
+
+def _absolute(path: Path) -> Path:
+    path = Path(path).absolute()
+    if ".." in path.parts or path.anchor != "/":
+        raise ValueError("expected a canonical local path")
+    return path
+
+
+@contextmanager
+def _directory(path: Path, *, public: bool = False):
+    # Walk from the root so an intermediate symlink cannot redirect the operation.
+    fd = os.open(path.anchor, _DIRECTORY_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            try:
+                next_fd = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if public and exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                    raise _PublicPathMismatch from exc
+                raise
+            os.close(fd)
+            fd = next_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _file_id(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _entry(directory: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _regular(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _sidecars(directory: int, name: str) -> dict[str, tuple[int, int]]:
+    found = {}
+    for suffix in _SIDECARS:
+        info = _entry(directory, name + suffix)
+        if info is not None:
+            if not _regular(info):
+                raise _PublicPathMismatch
+            found[suffix] = _file_id(info)
+    return found
+
+
+class ApprovalInitializationStore:
+    """Reserve a public file for a pending initialization in a separate private DB."""
+
+    def __init__(self, private_directory: Path, public_directory: Path) -> None:
+        self._private = _absolute(private_directory)
+        self._public = _absolute(public_directory)
+        if self._private.is_relative_to(self._public):
+            raise ValueError("private storage must be outside the public directory")
+
+    def _install(self, directory: int, path: Path) -> None:
+        # Publish the completed private schema atomically. A crash before the link
+        # cannot leave a blank file at the configured private DB name.
+        with tempfile.TemporaryDirectory(prefix=".approval-", dir=self._private) as staging:
+            source = Path(staging) / _PRIVATE_DB
+            fd = os.open(source, _CREATE_FLAGS, 0o600)
+            os.close(fd)
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
+                db.execute("PRAGMA user_version=1")
+            os.link(source, path)
+            source.unlink()
+            os.fsync(directory)
+
+    @contextmanager
+    def _transaction(self):
+        path = self._private / _PRIVATE_DB
+        with _directory(self._private) as directory:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("private approval directory must be access restricted")
+            # Keep the raw header check outside the lifetime of any other store
+            # connection. Closing a file descriptor can release process SQLite locks.
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self._check_private_sidecars(directory)
+            if _entry(directory, _PRIVATE_DB) is None:
+                if any(_entry(directory, _PRIVATE_DB + s) for s in _SIDECARS):
+                    raise ValueError("orphan private approval database sidecar")
+                self._install(directory, path)
+            self._check_private_file(directory)
+            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+
+    @staticmethod
+    def _check_private_sidecars(directory: int) -> None:
+        for suffix in _SIDECARS:
+            info = _entry(directory, _PRIVATE_DB + suffix)
+            if info is not None and (
+                not _regular(info) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            ):
+                raise ValueError("unsafe private approval database sidecar")
+
+    @staticmethod
+    def _check_private_file(directory: int) -> None:
+        entry = _entry(directory, _PRIVATE_DB)
+        if entry is None or not stat.S_ISREG(entry.st_mode) or entry.st_uid != os.geteuid():
+            raise ValueError("unsafe private approval database file")
+        with os.fdopen(os.open(_PRIVATE_DB, _READ_FLAGS, dir_fd=directory), "rb") as file:
+            info = os.fstat(file.fileno())
+            if _file_id(info) != _file_id(entry) or info.st_mode & 0o077:
+                raise ValueError("unsafe private approval database file")
+            header = file.read(100)
+        if (
+            not header.startswith(b"SQLite format 3\0")
+            or int.from_bytes(header[68:72], "big") != _APPLICATION_ID
+            or int.from_bytes(header[60:64], "big") != 1
+        ):
+            raise ValueError("unrecognized private approval database file")
+
+    def acquire(
+        self,
+        *,
+        run: str,
+        operation_key: str,
+        public_path: Path,
+        private_criteria: object,
+        policy_snapshot: object,
+        public_objective: object,
+    ) -> InitializationResult:
+        """Create or recover the file reservation behind a durable initialization event."""
+        if not isinstance(run, str) or not run:
+            raise ValueError("run and operation key are required")
+        if not isinstance(operation_key, str) or not operation_key:
+            raise ValueError("run and operation key are required")
+        path = _absolute(public_path)
+        if path.parent != self._public or path.name.endswith(_SIDECARS) or "\0" in path.name:
+            raise ValueError("expected a public database directly inside the configured directory")
+        criteria = canonical(public_objective).encode()
+        frozen = (
+            APPROVAL_WORKFLOW_VERSION, canonical(private_criteria).encode(),
+            canonical(policy_snapshot).encode(), criteria, digest(criteria), str(path),
+        )
+        generation, event_id = self._register(run, operation_key, frozen)
+        with self._transaction() as db:
+            error = db.execute(
+                "SELECT error_code FROM approval_db_operations WHERE run=? AND event_id=?",
+                (run, event_id),
+            ).fetchone()[0]
+            if error is not None:
+                return InitializationResult(event_id, generation, "rejected", error)
+            try:
+                with _directory(path.parent, public=True) as directory:
+                    state, owner_event = self._acquire_file(
+                        db, directory, path, run, event_id, criteria,
+                    )
+            except _PublicPathMismatch:
+                pass
+            else:
+                db.execute(
+                    "UPDATE approval_db_operations SET owner_event_id=? "
+                    "WHERE run=? AND event_id=? AND owner_event_id IS NULL",
+                    (owner_event, run, event_id),
+                )
+                return InitializationResult(event_id, generation, state)
+            db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, _MISMATCH))
+            db.execute(
+                "UPDATE approval_db_operations SET error_code=? WHERE run=? AND event_id=?",
+                (_MISMATCH, run, event_id),
+            )
+            return InitializationResult(event_id, generation, "rejected", _MISMATCH)
+
+    def _register(self, run: str, key: str, frozen: tuple) -> tuple[int, str]:
+        with self._transaction() as db:
+            stored = db.execute(
+                "SELECT version, private_criteria, policy_snapshot, public_criteria, "
+                "public_criteria_hash, public_path FROM approval_runs WHERE run=?", (run,),
+            ).fetchone()
+            if stored is not None and stored != frozen:
+                raise ValueError("initialization inputs differ from the recorded run")
+            existing = db.execute(
+                "SELECT generation, event_id FROM approval_db_operations "
+                "WHERE run=? AND kind='initialize' AND operation_key=?", (run, key),
+            ).fetchone()
+            if existing is not None:
+                return existing
+            generation, pending = db.execute(
+                "SELECT coalesce(max(generation), 0)+1, count(*) FILTER (WHERE error_code IS NULL) "
+                "FROM approval_db_operations WHERE run=? AND kind='initialize'", (run,),
+            ).fetchone()
+            if pending:
+                raise ValueError("retry the pending initialization with its original operation key")
+            event_id = identity([APPROVAL_WORKFLOW_VERSION, "public-db-operation",
+                                 run, "initialize", generation])
+            if stored is None:
+                db.execute(
+                    "INSERT INTO approval_runs (run, version, private_criteria, policy_snapshot, "
+                    "public_criteria, public_criteria_hash, public_path, state, "
+                    "initialization_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'pre_registration', ?)",
+                    (run, *frozen, event_id),
+                )
+            db.execute(
+                "INSERT INTO approval_db_operations "
+                "(run, kind, operation_key, generation, event_id) "
+                "VALUES (?, 'initialize', ?, ?, ?)", (run, key, generation, event_id),
+            )
+            return generation, event_id
+
+    @staticmethod
+    def _acquire_file(db, directory, path, run, event_id, criteria):
+        ownership = db.execute(
+            "SELECT owner_event_id, device, inode, owner_token FROM approval_runs WHERE run=?",
+            (run,),
+        ).fetchone()
+        owner_event, device, inode, token = ownership
+        entry = _entry(directory, path.name)
+        sidecars = _sidecars(directory, path.name)
+        if entry is None:
+            if owner_event is not None or sidecars:
+                raise _PublicPathMismatch
+            try:
+                fd = os.open(path.name, _CREATE_FLAGS, 0o600, dir_fd=directory)
+            except FileExistsError as exc:
+                raise _PublicPathMismatch from exc
+            try:
+                token = os.urandom(16)
+                os.setxattr(fd, _OWNER_ATTRIBUTE, token, os.XATTR_CREATE)
+                os.fsync(fd)
+                os.fsync(directory)
+                info = os.fstat(fd)
+                _check_public_entry(directory, path, info, sidecars)
+                db.execute(
+                    "UPDATE approval_runs SET owner_event_id=?, device=?, inode=?, owner_token=? "
+                    "WHERE run=?", (event_id, *_file_id(info), token, run),
+                )
+            finally:
+                os.close(fd)
+            return "empty", event_id
+
+        if owner_event is None or not _regular(entry) or _file_id(entry) != (device, inode):
+            raise _PublicPathMismatch
+        try:
+            fd = os.open(path.name, _READ_FLAGS, dir_fd=directory)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOENT):
+                raise _PublicPathMismatch from exc
+            raise
+        try:
+            info = os.fstat(fd)
+            if not _regular(info) or _file_id(info) != (device, inode):
+                raise _PublicPathMismatch
+            try:
+                actual_token = os.getxattr(fd, _OWNER_ATTRIBUTE)
+            except OSError as exc:
+                if exc.errno == errno.ENODATA:
+                    raise _PublicPathMismatch from exc
+                raise
+            if actual_token != token:
+                raise _PublicPathMismatch
+            _check_public_entry(directory, path, info, sidecars)
+            if info.st_size == 0:
+                if sidecars:
+                    raise _PublicPathMismatch
+                return "empty", owner_event
+            state = _inspect_public(path, run, criteria, sidecars)
+            _check_public_entry(directory, path, info, sidecars)
+            return state, owner_event
+        finally:
+            os.close(fd)
+
+
+def _check_public_entry(directory, path, info, sidecars):
+    with _directory(path.parent, public=True) as current:
+        if _file_id(os.fstat(current)) != _file_id(os.fstat(directory)):
+            raise _PublicPathMismatch
+    entry = _entry(directory, path.name)
+    if entry is None or not _regular(entry) or _file_id(entry) != _file_id(info):
+        raise _PublicPathMismatch
+    if (entry.st_ctime_ns, entry.st_size, _sidecars(directory, path.name)) != (
+        info.st_ctime_ns, info.st_size, sidecars,
+    ):
+        raise TrafficStoreBusy("public initialization file changed during inspection")
+
+
+def _inspect_public(path, run, criteria, sidecars):
+    check_rollback_journal(path)
+    with tempfile.TemporaryDirectory(prefix="approval-public-") as directory:
+        wal = Path(f"{path}-wal")
+        if "-wal" in sidecars and wal.stat().st_size:
+            uri = copy_wal_snapshot(path, wal, Path(directory) / path.name)
+        else:
+            uri = path.as_uri() + "?mode=ro&immutable=1"
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                catalog = db.execute("SELECT type, name FROM main.sqlite_schema").fetchall()
+                if not catalog and db.execute("PRAGMA main.user_version").fetchone() == (0,):
+                    return "empty"
+                if {("table", "archive"), ("table", "runs")}.issubset(catalog):
+                    RunDB.identity(db, run)
+                    row = db.execute(
+                        "SELECT version, cast(criteria AS BLOB), criteria_hash FROM main.runs "
+                        "WHERE run=?", (run,),
+                    ).fetchone()
+                    if row == (APPROVAL_WORKFLOW_VERSION, criteria, digest(criteria)):
+                        return "resume_validation_required"
+        except ValueError as exc:
+            raise _PublicPathMismatch from exc
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (
+                sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_ERROR,
+            ):
+                raise
+            raise _PublicPathMismatch from exc
+    raise _PublicPathMismatch

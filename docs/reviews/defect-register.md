@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:18 KST (UTC+09:00)
+수정 일시: 2026-11-27 00:25 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -331,3 +331,23 @@ git diff --check
 파일 소유 기록과 새 승인 파일 초기화, 실제 승인 게시·재개·마감 연동, 네트워크 캡처, 플래너·권한 실행, 전체 테스트 스위트와 다른 플랫폼의 SQLite 잠금은 이번 검증 범위 밖이다. 고정 커밋의 Claude 독립 구현 검토는 코디네이터가 진행한다.
 
 Claude 독립 구현 검토(task_b33e300c3258)는 5fe59e9를 승인했다. 184건 통과, 기준에서 거부·잠금 8건 실패 및 v2 대조 2건 통과를 재현했다. 승인 전환 경합의 거부, 배타 잠금 해제와 재시도, 닫힌 승인 WAL의 바이트 보존을 합성 DB에서 확인했다. 비차단 관찰로 간격 없는 v2 WAL 연속 쓰기 중 직접 쓰기 열기는 60회 중 0회 성공(기준 60회 성공), 5 ms 간격에서는 60회 성공했다. 롤백 저널 경합에서는 대기 중 다른 작성자의 커밋이 지연됐다. BUSY 분류와 전체 WAL 복사 비용, 다중 프로세스·다른 파일시스템 검증은 남는다.
+
+### 11월 27일 — 승인 공개 DB의 비공개 초기화 사건과 파일 소유 기록
+
+구현 기준은 `e390a84`, 설계 기준은 `3d81594`와 `6ae6359`다. 초기화 생성기는 공개 경로를 보기 전에 비공개 DB에 고정 입력과 작업 키·세대·사건 ID를 커밋한다. 한 공개 경로의 배타 생성은 비공개 쓰기 경계에서 이루어지고, 배타적으로 만든 파일의 장치·inode를 원 생성 사건에 귀속한다. 동일 입력과 작업 키는 저장된 사건을 이어 쓴다. 상이한 입력은 기존 귀속을 유지하며, 확정 거부의 재전송은 공개 파일을 다시 검사하지 않는다. 출처 불명 파일과 안전하지 않은 경로·사이드카는 기존 바이트와 디렉터리 항목을 보존하고 같은 사건에 거부 감사 한 건만 남긴다. 일시 저장 오류는 미결 사건을 보존하고 파일 소유 커밋 전 중단은 남은 파일을 재사용하지 않는다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [초기화 사건](../engineering/settlement-approval-design.md#초기화재개-감사-사건)
+
+운영 경계가 발급한 작업 키와 실행 입력을 `ApprovalInitializationStore`가 접근 제한 디렉터리의 `approval-workflow.sqlite3`에 고정한다. 같은 실행의 초기화 작업은 `approval_runs`의 입력을 공유하고, `approval_db_operations`는 세대·사건 ID와 원 소유 사건을 연결한다. 재시도는 장치·inode와 배타 생성 시 파일에 붙인 임의 확장 속성 토큰을 비공개 기록에 대조한다. 토큰은 파일 삭제 뒤 같은 inode를 재할당받은 파일의 소유권 오인을 막는다. 바이트가 있는 소유 파일은 기존 WAL 사본과 `RunDB.identity()` 경로를 사용해 빈 SQLite인지 초기화 행 검증으로 넘길 파일인지 읽는다. 확정 거부 결과와 `approval_audit`는 같은 비공개 트랜잭션에서 커밋한다. [저장 계층](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 신규 32건을 포함한 관련 216건이 통과했다. 닫힌 비공개 DB를 원래 경로에서 옮겨 고정 입력과 파일 식별값을 대조했다. 합성 공개 SQLite의 바이트와 디렉터리 목록을 보존하며 활성 WAL의 초기화 행을 검사했다. 두 프로세스가 같은 경로의 배타 생성에 동시에 진입했을 때 소유 기록 한 건과 거부 감사 한 건이 남았다. 파일 생성과 비공개 소유 행 쓰기 직후 프로세스를 종료했을 때 미커밋 소유 기록이 사라졌고, 재시도는 최초 사건을 사용해 남은 파일을 거부했다. 결과 갱신 실패는 감사 삽입도 롤백했으며 같은 사건의 재시도로 거부 결과와 감사 한 건을 함께 확정했다. [합성 저장 시험](../../tests/test_approval_initialization.py) · [테스트 전략](../engineering/test-strategy.md)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+이 단위는 운영자 관리 로컬 디렉터리와 사용자 확장 속성을 지원하는 Linux 파일시스템에서 시험했다. 다른 플랫폼·파일시스템, 전원 손실과 배포 디렉터리 트리의 동시 이동은 미검증이다. 후속 공개 초기화는 비공개 쓰기 경계 안에서 소유권을 다시 대조하고 WAL 설정·공개 DDL·기준 행 커밋 및 등록 완료를 맡는다. 전체 공개 거래 스키마 검증과 재개, 실제 승인·접수·게시 연동, 권한 및 플래너 실행, 네트워크·캡처, 전체 테스트 스위트, Claude 구현 검토는 별도 단계다.
