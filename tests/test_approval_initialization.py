@@ -12,6 +12,7 @@ import pytest
 
 from base_harness import approval_initialization as initialization
 from base_harness.approval_initialization import ApprovalInitializationStore
+from base_harness.errors import TrafficReadWait, TrafficStoreBusy
 from base_harness.run_db import RunDB
 from base_harness.traffic import TrafficStore
 
@@ -904,3 +905,185 @@ def test_public_initializer_retries_same_event_after_process_exit(layout, phase,
     if phase == "after_commit":
         assert _entries(public) == before
     _assert_pending(private, owner=event_id)
+
+
+def _exit_at_wal_progress(db, step):
+    calls = 0
+
+    def exit_during_pragma():
+        nonlocal calls
+        calls += 1
+        if calls == step:
+            os._exit(81)
+        return 0
+
+    db.set_progress_handler(exit_during_pragma, 1)
+
+
+def _run_until_process_exit(target):
+    child = multiprocessing.get_context("fork").Process(target=target)
+    child.start()
+    child.join(timeout=10)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 81
+
+
+@pytest.mark.parametrize("step", [3, 6])
+@pytest.mark.parametrize("generation", [1, 2])
+def test_wal_pragma_process_exit_allows_same_key_retry(layout, step, generation, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    key = "operator-key"
+    if generation == 2:
+        sidecar = Path(f"{path}-wal")
+        sidecar.write_bytes(b"foreign sidecar")
+        assert _acquire(layout).error_code == _MISMATCH
+        assert sidecar.read_bytes() == b"foreign sidecar"
+        sidecar.rename(public.parent / "foreign-wal")
+        key = "second-key"
+        assert _acquire(layout, operation_key=key).event_id == _event("run-1", generation)
+    expected_audit = [] if generation == 1 else [(owner, _MISMATCH)]
+    event = _event("run-1", generation)
+    info = path.stat()
+    token = os.getxattr(path, initialization._OWNER_ATTRIBUTE)
+    real_connect = sqlite3.connect
+
+    class ExitConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == "PRAGMA main.journal_mode=WAL":
+                _exit_at_wal_progress(self, step)
+            return super().execute(sql, parameters)
+
+    def connect(database, *args, **kwargs):
+        if database == path.as_uri() + "?mode=rw":
+            return real_connect(database, *args, **kwargs, factory=ExitConnection)
+        return real_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        _run_until_process_exit(lambda: _initialize(layout, operation_key=key))
+
+    before = _entries(public)
+    result = _acquire(layout, operation_key=key)
+    sizes = {name: len(data) for name, (_, data) in before.items()}
+    assert result.state == "empty", (result, sizes)
+    assert result.event_id == event
+    assert _entries(public) == before
+    assert set(before) == {path.name}
+    assert len(before[path.name][1]) == (0 if step == 3 else 4096)
+    result = _initialize(layout, operation_key=key)
+    assert (result.event_id, result.generation, result.state) == (
+        event, generation, "resume_validation_required",
+    )
+    assert (path.stat().st_dev, path.stat().st_ino) == (info.st_dev, info.st_ino)
+    assert os.getxattr(path, initialization._OWNER_ATTRIBUTE) == token
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == expected_audit
+    assert _query(
+        private, "SELECT error_code,owner_event_id FROM approval_db_operations "
+        f"WHERE generation={generation}",
+    ) == [(None, owner)]
+    assert _query(private, "SELECT state FROM approval_runs") == [("pre_registration",)]
+    with RunDB(path).connect() as db:
+        assert db.execute("SELECT run,head FROM archive").fetchall() == [("run-1", None)]
+        assert db.execute(
+            "SELECT CAST(criteria AS BLOB),criteria_hash,cutoff,current FROM runs",
+        ).fetchall() == [(_CRITERIA, _HASH, None, None)]
+
+
+@pytest.mark.parametrize("size", [0, 4096])
+def test_owned_rollback_residue_is_busy_and_preserved(layout, size):
+    private, public = layout
+    path = public / "run.sqlite3"
+    journal = Path(f"{path}-journal")
+    owner = _acquire(layout).event_id
+
+    def leave_rollback_journal():
+        with closing(sqlite3.connect(path)) as db:
+            if size == 0:
+                db.execute("PRAGMA main.journal_mode").fetchone()
+                _exit_at_wal_progress(db, 3)
+                db.execute("PRAGMA main.journal_mode=WAL").fetchone()
+            else:
+                db.execute("VACUUM")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("PRAGMA main.user_version=7")
+                os._exit(81)
+
+    _run_until_process_exit(leave_rollback_journal)
+    before = _entries(public)
+    assert len(before[path.name][1]) == size
+    assert len(before[journal.name][1]) == (512 if size == 0 else 4616)
+    for operation in (_acquire, _initialize):
+        with pytest.raises(TrafficStoreBusy) as error:
+            operation(layout)
+        assert error.value.reason == TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+        assert _entries(public) == before
+        _assert_pending(private, owner=owner)
+    # The test knows who produced the residue and acts as the store owner.
+    # The initializer itself leaves it in place because it has no proof of this.
+    moved = journal.rename(public.parent / journal.name)
+    assert _acquire(layout).event_id == owner
+    assert _initialize(layout).state == "resume_validation_required"
+    assert moved.read_bytes() == before[journal.name][1]
+
+
+@pytest.mark.parametrize("kind", ["replacement", "symlink", "hardlink"])
+def test_owned_file_does_not_authorize_replaced_or_linked_journal(layout, kind):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    source = public.parent / "foreign-journal"
+    source.write_bytes(b"foreign journal payload")
+    journal = Path(f"{path}-journal")
+    if kind == "replacement":
+        journal.write_bytes(b"previous journal")
+        journal.rename(public.parent / "previous-journal")
+        journal.write_bytes(source.read_bytes())
+    elif kind == "symlink":
+        journal.symlink_to(source)
+    else:
+        journal.hardlink_to(source)
+    before = _entries(public)
+    if kind == "replacement":
+        with pytest.raises(TrafficStoreBusy) as error:
+            _initialize(layout)
+        assert error.value.reason == TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+        _assert_pending(private, owner=owner)
+    else:
+        assert _initialize(layout).error_code == _MISMATCH
+        assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
+    assert _entries(public) == before
+    assert source.read_bytes() == b"foreign journal payload"
+
+
+def test_wal_transition_rechecks_sidecars_after_memory_mode(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    journal = Path(f"{path}-journal")
+    owner = _acquire(layout).event_id
+    real_connect = sqlite3.connect
+
+    class JournalArrival(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            assert sql != "PRAGMA main.journal_mode=WAL"
+            result = super().execute(sql, parameters)
+            if sql == "PRAGMA main.journal_mode=MEMORY":
+                journal.write_bytes(b"foreign journal")
+            return result
+
+    def connect(database, *args, **kwargs):
+        if database == path.as_uri() + "?mode=rw":
+            return real_connect(database, *args, **kwargs, factory=JournalArrival)
+        return real_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        with pytest.raises(TrafficStoreBusy) as error:
+            _initialize(layout)
+    assert error.value.reason == TrafficReadWait.SNAPSHOT_UNAVAILABLE
+    assert path.read_bytes() == b""
+    assert journal.read_bytes() == b"foreign journal"
+    _assert_pending(private, owner=owner)

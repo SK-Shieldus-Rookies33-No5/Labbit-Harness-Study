@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:44 KST (UTC+09:00)
+수정 일시: 2026-11-27 00:52 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -398,3 +398,24 @@ git diff --check
 별도 Python 프로세스에서 `git archive 2722a6d src`와 변경 `src`를 각각 `PYTHONPATH`에 지정해 같은 `fixed-v2-run`, 빈 규칙, 고정 리비전 0 메타데이터와 두 보고서 바이트를 저장했다. 두 닫힌 v2 SQLite 파일과 보고서 바이트가 같았고 파일 SHA-256은 `e9b2d64dde0e11f415923c365d773e1ed4e93578da78460a58e7377052da1ad1`이었다.
 
 운영 전제는 저장소에서 관리하는 로컬 경로와 생성 중 외부 노출을 막는 호출자다. Python SQLite 연결은 파일 이름을 사용하므로 경로·fd·토큰 재검사는 동시 경로 이동이나 저장소 경계 밖 작성자에 대한 배타적 보호를 보장하지 않는다. 전체 재개 검증과 일반 정산·게시 쓰기 가드가 남아 외부 런타임 연결 및 등록 완료 전이는 보류했다. 전원 손실과 다른 파일시스템, 전체 스위트, 실제 승인 실행·접수·게시 및 독립 Claude 검토는 미검증이다.
+
+### 11월 27일 — WAL 전환 도중 중단된 공개 초기화의 재시도
+
+Claude는 `ef44103`에서 SQLite 진행 콜백이 `PRAGMA journal_mode=WAL` 도중 프로세스를 종료하면 0바이트 본체와 512바이트 롤백 저널이 남고, 동일 키가 `publication_projection_mismatch`로 확정되는 것을 확인했다. 인수 기준은 전환 중단 뒤 같은 사건으로 초기화를 재시도하고 이전 사건이 확정 거부된 실행의 다음 세대에서도 복구하는 것이다. 소유 본체에 남은 일반 비어 있지 않은 저널은 0바이트·4096바이트 본체 모두 대기로 분류하고, 교체되거나 연결된 사이드카는 원본을 보존한다. 확정 거부와 대기 뒤 비공개 감사·사건 상태를 각각 대조한다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+초기화 저장소는 소유·경로·장치·inode·토큰·사이드카를 대조한 0바이트 파일의 WAL 전환에 연결 로컬 `journal_mode=MEMORY`를 사용한다. 메모리 모드 반환 뒤 소유와 경로가 그대로인지 다시 확인하고 WAL 모드가 확인된 뒤에만 기존 `BEGIN IMMEDIATE`와 스키마·공개 기준 트랜잭션을 실행한다. 이미 페이지가 있는 파일의 WAL 전환은 기존 모드를 사용한다. 소유가 확인된 본체에 일반 비어 있지 않은 롤백 저널이 있으면 초기화·예약 조회 모두 기존 `rollback_journal_present` 대기를 반환하며, 감사와 사건을 미결로 유지한다. 소유 증명이 없는 저널의 처리는 저장소 소유자가 맡는다. 파일·사이드카가 사전에 검증한 상태와 달라지면 공개 쓰기 전에 중단한다. 심링크·하드 링크와 확인된 손상은 기존 거부를 따르고, 기존 확정 거부의 재전송에는 같은 사건을 반환한다. 공개 초기화가 이미 커밋된 WAL은 기존 읽기 전용 사본으로 재생한다. [저장 코드](../../src/base_harness/approval_initialization.py) · [합성 저장 시험](../../tests/test_approval_initialization.py)
+
+Linux 7.3.6 x86_64의 `/tmp` tmpfs, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. `ef44103` 모듈로 새 사례를 실행해 5건 실패·5건 통과를 확인했다. 진행 콜백의 세 번째 호출에서 종료한 두 세대 모두 0바이트 본체와 512바이트 저널을 남기고 확정 거부됐다. 수정 후 같은 콜백에서 두 세대 모두 0바이트 본체만 남겼으며, 여섯 번째 콜백에서는 4096바이트 WAL 본체가 남았다. 각 재시도는 동일 키·사건·본체 inode·토큰으로 기준 바이트와 해시를 커밋했다. 기존 모드에서 남긴 0바이트 본체와 512바이트 저널, 4096바이트 본체와 4616바이트 저널은 원본 보존, 대기, 감사 추가 0건을 확인했다. 시험이 생성한 저널을 소유자 역할로 별도 경로에 보존한 뒤 같은 키로 진행했다. 교체품·심링크·하드 링크와 메모리 모드 직후 도착한 저널도 바이트를 보존했다. 관련 255건, Ruff와 `git diff --check`가 통과했다.
+
+```sh
+.venv/bin/python -c 'import subprocess, pytest; import base_harness.approval_initialization as m; source = subprocess.check_output(["git", "show", "ef44103:src/base_harness/approval_initialization.py"]); exec(compile(source, "ef44103:approval_initialization.py", "exec"), m.__dict__); raise SystemExit(pytest.main(["-o", "addopts=", "-q", "-p", "no:cacheprovider", "--tb=short", "tests/test_approval_initialization.py", "-k", "wal_pragma_process_exit or owned_rollback_residue or replaced_or_linked_journal or rechecks_sidecars_after_memory_mode"]))'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+전원 손실, 다른 SQLite 빌드와 파일시스템, 경로 교체가 모든 재검사 사이에서 동시에 일어나는 경우, 전체 스위트와 수정본의 독립 Claude 검토는 미검증이다. 기존 운영 저널의 출처 판정과 제거는 저장소 소유자의 영역이다. 전체 재개 검증과 등록 완료 및 외부 런타임 연동은 후속 단위다.

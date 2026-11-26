@@ -442,6 +442,9 @@ def _check_owner_token(fd, token):
 
 
 def _inspect_owned_public(path, run, criteria, info, sidecars):
+    # File ownership does not prove ownership of a rollback journal. Report it
+    # as busy even if SQLite was stopped before writing the first database page.
+    check_rollback_journal(path)
     if info.st_size == 0:
         if sidecars:
             raise _PublicPathMismatch
@@ -474,6 +477,14 @@ def _initialize_owned_public(directory, path, fd, token, run, version, criteria,
         if mode != ("wal",):
             _check_owner_token(fd, token)
             _check_public_entry(directory, path, info, sidecars)
+            if info.st_size == 0:
+                # A reserved zero-byte file has no pages to roll back. Use a
+                # connection-local journal for the WAL transition, so process
+                # death before the first page cannot strand a disk journal.
+                if db.execute("PRAGMA main.journal_mode=MEMORY").fetchone() != ("memory",):
+                    raise sqlite3.OperationalError("public initialization requires memory journal")
+                _check_owner_token(fd, token)
+                _check_public_entry(directory, path, info, sidecars)
             if db.execute("PRAGMA main.journal_mode=WAL").fetchone() != ("wal",):
                 raise sqlite3.OperationalError("public initialization requires WAL")
         db.execute("PRAGMA main.synchronous=FULL")
@@ -518,7 +529,6 @@ def _check_public_entry(directory, path, info, sidecars):
 
 
 def _inspect_public(path, run, criteria, sidecars):
-    check_rollback_journal(path)
     with tempfile.TemporaryDirectory(prefix="approval-public-") as directory:
         wal = Path(f"{path}-wal")
         if "-wal" in sidecars and wal.stat().st_size:
