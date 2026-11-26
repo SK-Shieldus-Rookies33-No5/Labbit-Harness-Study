@@ -201,6 +201,8 @@ def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
             assert "text/html" in ui.headers["content-type"]
             assert "Content-Security-Policy" in ui.headers
             assert "img-src 'self'" in ui.headers["Content-Security-Policy"]
+            assert '<header class="hero"><img src="labbit-logo.png"' in ui.text
+            assert '<h1>INPUT</h1>' not in ui.text
             for image_name in ("labbit-logo.png", "labbit-mascot.png"):
                 assert f'src="{image_name}"' in ui.text
                 image = client.get(f"/{image_name}")

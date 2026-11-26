@@ -85,10 +85,8 @@
     .provider-switch label { margin: 0; color: var(--quiet); font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .1em; }
     .provider-switch select { width: 194px; min-height: 35px; padding: 6px 27px 6px 11px; border-radius: 8px; font-size: 11px; background-position: calc(100% - 15px) 14px, calc(100% - 10px) 14px; }
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-    .hero { margin: 39px 0 26px; }
     .eyebrow { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 780; letter-spacing: .18em; }
     h1 { margin: 11px 0 5px; font-size: clamp(42px, 5vw, 58px); line-height: 1; font-weight: 760; letter-spacing: -.065em; }
-    .hero p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
     .stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 17px; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: rgba(12, 20, 29, .88); }
     .stage { position: relative; display: flex; align-items: center; gap: 12px; padding: 13px 17px; min-width: 0; color: var(--quiet); font-size: 11px; font-weight: 720; letter-spacing: .08em; }
     .stage + .stage { border-left: 1px solid var(--line-soft); }
@@ -216,12 +214,11 @@
     .finding-list li + li { margin-top: 6px; }
     .error { color: #ffc3c5; background: rgba(179, 64, 79, .13); border: 1px solid rgba(255, 154, 159, .25); border-radius: 9px; padding: 10px 12px; margin-top: 16px; font-size: 12px; line-height: 1.5; }
     .error[hidden] { display: none; }
-    @media (max-width: 800px) { .primary-fields, .config-grid, .right { grid-template-columns: 1fr; } .hero { margin-top: 34px; } }
+    @media (max-width: 800px) { .primary-fields, .config-grid, .right { grid-template-columns: 1fr; } }
     @media (max-width: 560px) {
       .shell { width: calc(100% - 26px); padding-bottom: 42px; }
       .topline { min-height: 68px; flex-wrap: wrap; padding: 12px 0; }
       .brand { font-size: 16px; }
-      .hero { margin: 29px 0 23px; }
       h1 { font-size: 48px; }
       .form-panel, .status-panel, .approval-panel, .events-panel, .result-panel { padding: 19px; }
       .limits { gap: 10px; }
@@ -229,13 +226,8 @@
       .primary, .secondary { flex: 1 1 120px; }
     }
     /* Desktop console masthead and input surface */
-    .hero { position: relative; isolation: isolate; display: flex; align-items: center; justify-content: space-between; gap: 30px; overflow: hidden; margin: 20px 0 18px; padding: 24px 32px; border: 1px solid #324944; border-radius: 14px; background: linear-gradient(105deg,#142822,#0d1a1b 52%,#10282b); }
-    .hero-copy { position: relative; z-index: 1; min-width: 0; }
-    .hero h1 { margin: 0 0 8px; line-height: .98; letter-spacing: -.055em; }
-    .hero-logo { position: relative; z-index: 1; flex: 0 0 43%; max-width: 440px; overflow: hidden; border: 1px solid rgba(255,255,255,.75); border-radius: 11px; background: #faf9f8; box-shadow: 0 14px 34px rgba(0,0,0,.2); }
-    .hero-logo img { display: block; width: 100%; height: auto; }
-    .signal { position: absolute; z-index: -1; inset: 0 0 0 42%; overflow: hidden; background-image: radial-gradient(#70998b66 1px,transparent 1px); background-size: 14px 14px; mask-image: linear-gradient(90deg, transparent,black 32%); }
-    .signal::before { content: ""; position: absolute; width: 135%; height: 270%; top: -96%; right: -22%; transform: rotate(-19deg); background: repeating-radial-gradient(ellipse at center,transparent 0 9px,#9ae2c866 10px,transparent 11px 17px); }
+    .hero { height: 245px; overflow: hidden; margin: 20px 0 18px; border: 1px solid #dce1e4; border-radius: 14px; background: #faf9f8; }
+    .hero img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center; }
     .stages { border: 0; background: transparent; gap: 10px; border-radius: 0; }
     .stage, .stage + .stage { padding: 10px 0; border: 0; border-bottom: 1px solid var(--line); }
     .stage.active { color: var(--accent); background: none; border-color: var(--accent); }
@@ -254,17 +246,13 @@
     .stat { background: transparent; border: 0; border-radius: 0; padding: 0 12px; }
     .stat:first-child { padding-left: 0; }
     .stat + .stat { border-left: 1px solid var(--line); }
-    @media (max-width: 560px) { .hero { flex-direction: column; align-items: stretch; } .hero-logo { flex-basis: auto; max-width: none; } }
+    @media (max-width: 560px) { .hero { height: 190px; } }
   </style>
 </head>
 <body>
   <main class="shell">
     <div class="topline"><div class="brand"><span class="mark"><img src="labbit-mascot.png" alt="" width="1280" height="1280"></span><span>LABBIT</span></div><div class="top-controls"><span class="local">LOCAL CONSOLE</span><div class="provider-switch"><label for="provider">MODEL</label><select id="provider" form="run-form" aria-describedby="provider-description"><option value="">서버 기본 모델</option></select><span id="provider-description" class="sr-only" aria-live="polite">사용할 API 연결을 불러오는 중입니다.</span></div></div></div>
-    <header class="hero">
-      <div class="signal" aria-hidden="true"></div>
-      <div class="hero-copy"><h1>INPUT</h1><p>대상과 점검 목표를 입력하세요.</p></div>
-      <div class="hero-logo"><img src="labbit-logo.png" alt="Labbit 팀 로고" width="2172" height="724"></div>
-    </header>
+    <header class="hero"><img src="labbit-logo.png" alt="Labbit 팀 로고" width="2172" height="724"></header>
     <nav class="stages" aria-label="점검 단계">
       <div class="stage active" data-stage="0" aria-current="step"><span class="stage-index">01</span><span>INPUT</span></div>
       <div class="stage" data-stage="1"><span class="stage-index">02</span><span>EXECUTION</span></div>
