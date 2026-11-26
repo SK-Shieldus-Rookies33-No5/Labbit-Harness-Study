@@ -144,6 +144,9 @@
     .mode-state.on { color: var(--accent); border-color: rgba(105, 213, 167, .4); background: rgba(105, 213, 167, .09); }
     .mode-state.pending { color: #eec88d; border-color: rgba(243, 197, 124, .3); }
     .mode-panel select { max-width: 360px; }
+    .session-field { margin-top: 16px; padding: 14px 17px; border: 1px solid var(--line); border-radius: 9px; background: rgba(9, 18, 27, .66); }
+    .session-field label { margin-bottom: 8px; }
+    .session-field input { max-width: 360px; }
     .xss-activation { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
     .xss-activation[hidden] { display: none; }
     textarea, select, input[type="number"], input[type="password"] {
@@ -297,13 +300,12 @@
               <div class="hint">필요한 파일만 지정하세요. 차단된 요청은 결과에 표시되며 XSS 실행 판정에는 사용하지 않습니다.</div>
             </details>
           </div></div>
-          <details id="run-options" class="advanced run-options"><summary><span>검증 및 실행 설정</span><span class="config-summary-meta">SESSION / BUDGET / CRITERIA</span></summary>
-            <div class="config-body"><div class="config-grid"><div class="config-column">
-          <div class="field"><label for="phpsessid">PHPSESSID <span class="micro">선택</span></label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="쿠키 값만 입력"><div class="hint">로그인이 필요한 대상에 사용합니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더를 제외한 값만 입력하세요. 같은 출처의 대상 URL에만 적용됩니다.</div></div>
-          </div><div class="config-column">
+          <div class="field session-field"><label for="phpsessid">로그인 세션 · PHPSESSID <span class="micro">선택</span></label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="쿠키 값만 입력"><div class="hint">로그인이 필요한 대상은 매 실행마다 값을 입력하세요. 값은 실행 후 지우며 저장하지 않습니다. 비워 두면 익명으로 점검합니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더는 입력하지 마세요.</div></div>
+          <details id="run-options" class="advanced run-options"><summary><span>검증 및 실행 설정</span><span class="config-summary-meta">BUDGET / CRITERIA</span></summary>
+            <div class="config-body"><div class="config-column">
           <div class="field"><div class="limits"><div><label for="rounds">최대 라운드</label><input id="rounds" type="number" min="0" max="20" step="1" value="0"><div class="hint">0 = 시간·호출 예산 내 자동</div></div><div><label for="intents">최대 작업 수</label><input id="intents" type="number" min="1" max="50" step="1" value="16"><div class="hint">후보별 워커 작업 상한</div></div><div><label for="steps">총 단계 예산</label><input id="steps" type="number" min="1" max="200" step="1" value="80"><div class="hint">플래너와 워커가 함께 사용</div></div><div><label for="calls">최대 도구 호출</label><input id="calls" type="number" min="1" max="300" step="1" value="60"><div class="hint">예산에 도달하면 종료</div></div></div></div>
           <details class="advanced"><summary>성공 기준 · 고급 JSON</summary><label for="criteria" class="hint">하네스의 <code>criteria</code> 형식을 입력하세요.</label><textarea id="criteria" spellcheck="false" placeholder='{"rules":[{"artifact":"public_evidence_inventory","kind":"csv","columns":["snapshot_id"],"producer":"evidence_inventory"}]}'></textarea><div class="hint">위 예시는 증거 스냅샷 목록을 필수 산출물로 요구합니다. 목표에 맞는 검증 가능한 산출물 기준을 사용하세요.</div></details>
-          </div></div><p id="criteria-note" class="hint criteria-note">일반 점검은 성공 기준이 비어 있으면 목표 달성을 판정할 수 없습니다. XSS 실행 검증 모드에서는 브라우저 실행 증거가 기본 성공 기준으로 적용됩니다.</p></div>
+          </div><p id="criteria-note" class="hint criteria-note">일반 점검은 성공 기준이 비어 있으면 목표 달성을 판정할 수 없습니다. XSS 실행 검증 모드에서는 브라우저 실행 증거가 기본 성공 기준으로 적용됩니다.</p></div>
           </details>
           <div class="actions"><button class="primary" id="start" type="submit">점검 시작</button><button class="secondary" id="cancel" type="button" disabled>실행 취소</button></div>
           <div id="form-error" class="error" role="alert" hidden></div>
@@ -356,6 +358,8 @@
       let terminalSeen = false;
       let pendingApprovalId = null;
       let approvalBusy = false;
+      let runSessionProvided = false;
+      let runXssMode = false;
       const providerCatalog = new Map();
 
       function setText(id, value) { $(id).textContent = value == null ? "" : String(value); }
@@ -658,11 +662,14 @@
         setText("outcome", labels[outcome] || outcome);
         setText("stop-reason", `종료 사유: ${result.stop_reason || "기록 없음"}`);
         const blockerAdvice = suggestBlockedBrowserAssets(state);
+        const sessionAdvice = outcome === "incomplete" && runXssMode && !runSessionProvided
+          ? "이번 실행은 PHPSESSID 없이 익명 요청으로 진행했습니다. 로그인이 필요한 대상이면 새 세션 값을 입력하고 재실행하세요."
+          : "";
         const failure = result.error === "reviewer_timeout"
           ? "중단 원인: 요청 승인 시간이 만료됐습니다."
           : result.error ? `실패 원인: ${result.error}` : "";
-        setText("run-error", [failure, blockerAdvice].filter(Boolean).join(" "));
-        $("run-error").hidden = !failure && !blockerAdvice;
+        setText("run-error", [failure, blockerAdvice, sessionAdvice].filter(Boolean).join(" "));
+        $("run-error").hidden = !failure && !blockerAdvice && !sessionAdvice;
         setText("synthesis", result.final_synthesis || state.final_synthesis || "최종 요약이 없습니다.");
         const list = $("finding-list"); list.replaceChildren();
         const findings = [...(Array.isArray(state.findings) ? state.findings : []), ...(Array.isArray(result.vulnerabilities) ? result.vulnerabilities : [])];
@@ -751,6 +758,8 @@
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ objective, scope: { target_urls }, constraints: { max_rounds, max_total_intents, max_total_steps, max_total_tool_calls }, metadata: xssMetadata, ...(provider_id ? { provider_id } : {}), ...(criteria ? { criteria } : {}), ...(phpSession ? { auth: { type: "phpsessid", value: phpSession } } : {}), background: true })
           });
+          runSessionProvided = Boolean(phpSession);
+          runXssMode = xssMode;
           runId = snapshot.run_id;
           setText("run-id", `Run ID · ${runId}`); $("run-id").hidden = false;
           setBusy(true); renderSnapshot(snapshot);

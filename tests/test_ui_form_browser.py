@@ -118,6 +118,8 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                 assert not submitted
                 page.check("#xss-browser")
                 assert page.locator("#mode-state").inner_text() == "브라우저 검증 ON"
+                assert page.locator("#phpsessid").is_visible()
+                assert "매 실행마다" in page.locator(".session-field").inner_text()
                 page.locator("#run-options > summary").click()
                 page.fill("#phpsessid", "LocalSession2468")
                 page.locator("#xss-options summary").click()
@@ -166,6 +168,11 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                     "https://fonts.googleapis.com"
                 ]
                 assert body["background"] is True
+                page.click("#start")
+                page.locator("#result-panel").wait_for(state="visible", timeout=5000)
+                assert len(submitted) == 2
+                assert "auth" not in submitted[1]
+                assert "PHPSESSID 없이 익명 요청" in page.locator("#run-error").inner_text()
                 assert not external
                 context.close()
             finally:
