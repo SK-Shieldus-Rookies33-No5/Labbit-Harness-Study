@@ -225,7 +225,8 @@ def reserve_initial_approval_publication(
         return _existing_result(_decode_reservation(row, binding), request, clock_ns)
 
     if db.execute(
-        "SELECT 1 FROM main.approval_correction_reservations WHERE run=?", (request.run,),
+        "SELECT 1 FROM main.approval_correction_reservations WHERE run=? AND resolution IS NULL",
+        (request.run,),
     ).fetchone() is not None:
         raise TrafficStoreBusy("correction publication reservation is pending")
     previous = db.execute(
@@ -482,27 +483,28 @@ def _record_publication_resolution(db, current, state, code):
     _resolve_reservation(db, current, resolution=state)
 
 
-def _publication_audit_code(db, current):
+def _publication_audit_code(db, current, *, correction=False):
     row = db.execute(
-        "SELECT attempt_id,code FROM main.approval_audit WHERE run=? AND event_id=?",
+        "SELECT attempt_id,code,correction FROM main.approval_audit WHERE run=? AND event_id=?",
         (current.run, current.audit_event_id),
     ).fetchone()
     if row is None:
         return None
-    attempt, code = row
-    if attempt != current.attempt_id or code not in _FAILURE_CODES:
+    attempt, code, kind = row
+    if attempt != current.attempt_id or kind != int(correction) or code not in _FAILURE_CODES:
         raise ApprovalCandidateError("publication_conflict")
     return code
 
 
-def _record_publication_audit(db, current, code):
+def _record_publication_audit(db, current, code, *, correction=False):
     if code not in _FAILURE_CODES:
         raise ApprovalCandidateError(_MISMATCH)
-    prior = _publication_audit_code(db, current)
+    prior = _publication_audit_code(db, current, correction=correction)
     if prior is None:
         db.execute(
-            "INSERT INTO main.approval_audit(run,event_id,attempt_id,code) VALUES (?,?,?,?)",
-            (current.run, current.audit_event_id, current.attempt_id, code),
+            "INSERT INTO main.approval_audit(run,event_id,attempt_id,code,correction) "
+            "VALUES (?,?,?,?,?)", (current.run, current.audit_event_id, current.attempt_id, code,
+                                  int(correction)),
         )
     elif prior != code:
         raise ApprovalCandidateError("publication_conflict")

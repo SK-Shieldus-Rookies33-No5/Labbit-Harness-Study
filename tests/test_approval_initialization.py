@@ -1528,7 +1528,7 @@ def test_registration_upgrades_existing_private_v1_reservation(layout):
         db.execute("PRAGMA user_version=1")
     result = _complete_registration(layout)
     assert (result.event_id, result.state) == (owner, "registered")
-    assert _query(private, "PRAGMA user_version") == [(13,)]
+    assert _query(private, "PRAGMA user_version") == [(14,)]
     assert _registration(private) == [("registered", owner)]
     assert _entries(public) == before
 
@@ -3141,7 +3141,7 @@ def test_registered_resume_preserves_completed_registration_in_private_v2(layout
         db.execute("DROP TABLE approval_corrections")
         db.execute("PRAGMA user_version=2")
     assert _resume_registered(layout).state == "unpublished_validated"
-    assert _query(private, "PRAGMA user_version") == [(13,)]
+    assert _query(private, "PRAGMA user_version") == [(14,)]
     assert _complete_registration(layout) == registered
     assert _entries(public) == before
 

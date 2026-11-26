@@ -176,7 +176,7 @@ def test_initial_reservation_schema_migrates_and_retains_generation_history(tmp_
         db.execute("PRAGMA user_version=5")
     before = _entries(public)
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        assert db.execute("PRAGMA user_version").fetchone() == (14,)
         first = reserve_initial_approval_publication(db, request, clock_ns=lambda: _NOW).reservation
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
@@ -449,7 +449,7 @@ os._exit(86)
     ], check=False, timeout=10, cwd=Path(__file__).resolve().parents[1])
     assert result.returncode == 86
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        assert db.execute("PRAGMA user_version").fetchone() == (14,)
         prior = restore_initial_publication_reservation(db, request.run, request.request_key)
         assert (prior.generation, prior.requires_confirmation) == ((2, True) if committed
                                                                    else (1, False))

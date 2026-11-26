@@ -203,6 +203,7 @@ def test_correction_takeover_migrates_and_restores_after_interruption(tmp_path, 
     before = _entries(public)
     with closing(sqlite3.connect(private)) as db, db:
         db.execute("DROP TABLE approval_correction_recoveries")
+        db.execute("DROP INDEX approval_one_pending_correction")
         db.execute("ALTER TABLE approval_correction_reservations DROP COLUMN requires_confirmation")
         db.execute("PRAGMA user_version=12")
     program = """
@@ -226,7 +227,7 @@ os._exit(86)
     ], timeout=10, check=False)
     assert child.returncode == 86
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (13,)
+        assert db.execute("PRAGMA user_version").fetchone() == (14,)
         previous = restore_approval_correction_reservation(db, old.run, old.request_id)
         assert previous.requires_confirmation is committed
         assert previous.generation == old.generation + int(committed)

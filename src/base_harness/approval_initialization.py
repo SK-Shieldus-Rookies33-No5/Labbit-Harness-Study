@@ -37,7 +37,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 13
+_PRIVATE_VERSION = 14
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -164,6 +164,76 @@ _PUBLICATION_FAILURE_SCHEMA = (
     "INSERT INTO approval_audit(run,event_id,code) "
     "SELECT run,event_id,code FROM approval_previous_audit ORDER BY rowid",
     "DROP TABLE approval_previous_audit",
+)
+_CORRECTION_FINALIZATION_SCHEMA = (
+    "ALTER TABLE approval_correction_request_audit RENAME TO approval_correction_requests_v13",
+    "ALTER TABLE approval_correction_recoveries RENAME TO approval_correction_recoveries_v13",
+    "ALTER TABLE approval_correction_reservations RENAME TO approval_correction_reservations_v13",
+    "ALTER TABLE approval_audit RENAME TO approval_audit_v13",
+    """CREATE TABLE approval_correction_reservations (
+        run TEXT NOT NULL, request_id TEXT NOT NULL, candidate_sha256 TEXT NOT NULL,
+        parent_decision_id TEXT NOT NULL, decision_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9999),
+        attempt_id TEXT NOT NULL, audit_event_id TEXT NOT NULL CHECK (audit_event_id <> attempt_id),
+        generation INTEGER NOT NULL CHECK (generation > 0),
+        process_id TEXT NOT NULL, boot_id TEXT NOT NULL, reserved_ns INTEGER NOT NULL,
+        expires_ns INTEGER NOT NULL CHECK (reserved_ns >= 0 AND expires_ns > reserved_ns),
+        requires_confirmation INTEGER NOT NULL DEFAULT 0 CHECK (requires_confirmation IN (0,1)),
+        resolution TEXT CHECK (resolution IN ('published','unpublished','rejected')),
+        PRIMARY KEY (run, attempt_id), UNIQUE (run, generation), UNIQUE (run, audit_event_id),
+        UNIQUE (run, audit_event_id, attempt_id),
+        FOREIGN KEY (run, request_id) REFERENCES approval_corrections(run, request_id)
+    ) STRICT""",
+    "CREATE UNIQUE INDEX approval_one_pending_correction "
+    "ON approval_correction_reservations(run) WHERE resolution IS NULL",
+    """CREATE TABLE approval_correction_request_audit (
+        run TEXT NOT NULL, request_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        PRIMARY KEY (run, request_id), UNIQUE (run, event_id),
+        FOREIGN KEY (run, request_id) REFERENCES approval_corrections(run, request_id)
+    ) STRICT""",
+    """CREATE TABLE approval_correction_recoveries (
+        run TEXT NOT NULL, recovery_key TEXT NOT NULL, request_id TEXT NOT NULL,
+        previous_generation INTEGER NOT NULL CHECK (previous_generation > 0),
+        generation INTEGER NOT NULL CHECK (generation > previous_generation),
+        process_id TEXT NOT NULL, boot_id TEXT NOT NULL, expected_sha256 TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        PRIMARY KEY (run, recovery_key), UNIQUE (run, previous_generation),
+        UNIQUE (run, generation),
+        FOREIGN KEY (run, attempt_id) REFERENCES approval_correction_reservations(run, attempt_id)
+    ) STRICT""",
+    """CREATE TABLE approval_audit (
+        run TEXT NOT NULL, event_id TEXT NOT NULL, code TEXT NOT NULL, attempt_id TEXT,
+        correction INTEGER NOT NULL DEFAULT 0
+            CHECK (correction=0 OR (correction=1 AND attempt_id IS NOT NULL)),
+        operation_event_id TEXT GENERATED ALWAYS AS
+            (CASE WHEN attempt_id IS NULL THEN event_id END) VIRTUAL,
+        initial_attempt_id TEXT GENERATED ALWAYS AS
+            (CASE WHEN correction=0 THEN attempt_id END) VIRTUAL,
+        correction_attempt_id TEXT GENERATED ALWAYS AS
+            (CASE WHEN correction=1 THEN attempt_id END) VIRTUAL,
+        PRIMARY KEY (run, event_id),
+        FOREIGN KEY (run, operation_event_id) REFERENCES approval_db_operations(run, event_id),
+        FOREIGN KEY (run, event_id, initial_attempt_id)
+            REFERENCES approval_publication_reservations(run, audit_event_id, attempt_id),
+        FOREIGN KEY (run, event_id, correction_attempt_id)
+            REFERENCES approval_correction_reservations(run, audit_event_id, attempt_id)
+    ) STRICT""",
+    """INSERT INTO approval_correction_reservations
+        SELECT run,request_id,candidate_sha256,parent_decision_id,decision_id,revision,
+               attempt_id,audit_event_id,generation,process_id,boot_id,reserved_ns,expires_ns,
+               requires_confirmation,NULL FROM approval_correction_reservations_v13""",
+    "INSERT INTO approval_correction_request_audit SELECT * FROM approval_correction_requests_v13",
+    """INSERT INTO approval_correction_recoveries
+        SELECT h.run,h.recovery_key,h.request_id,h.previous_generation,h.generation,h.process_id,
+               h.boot_id,h.expected_sha256,r.attempt_id
+        FROM approval_correction_recoveries_v13 AS h
+        JOIN approval_correction_reservations AS r USING (run,request_id)""",
+    "INSERT INTO approval_audit(run,event_id,code,attempt_id) "
+    "SELECT run,event_id,code,attempt_id FROM approval_audit_v13 ORDER BY rowid",
+    "DROP TABLE approval_audit_v13",
+    "DROP TABLE approval_correction_requests_v13",
+    "DROP TABLE approval_correction_recoveries_v13",
+    "DROP TABLE approval_correction_reservations_v13",
 )
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
@@ -358,6 +428,7 @@ class ApprovalInitializationStore:
                     *_CORRECTION_PARENT_ARTIFACTS,
                     *_CORRECTION_RESERVATION_SCHEMA,
                     *_CORRECTION_RECOVERY_SCHEMA,
+                    *_CORRECTION_FINALIZATION_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -425,6 +496,9 @@ class ApprovalInitializationStore:
                         db.execute(statement)
                 if version < 13:
                     for statement in _CORRECTION_RECOVERY_SCHEMA:
+                        db.execute(statement)
+                if version < 14:
+                    for statement in _CORRECTION_FINALIZATION_SCHEMA:
                         db.execute(statement)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")

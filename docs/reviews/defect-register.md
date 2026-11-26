@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 05:03 KST (UTC+09:00)
+수정 일시: 2026-11-27 05:13 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1237,3 +1237,32 @@ git diff --check
 ```
 
 예약 해소와 감사 커밋, 실제 운영자 권한·파일 재등록, 공개 쓰기·운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `6898226`을 비차단 승인했다. 부모 결정 테이블 행은 기존 공개 이력의 JSON 의미 비교를 적용한다. 고정 부모 바이트 계약은 저장 당시 공개 부모의 JSON·Markdown·메타데이터 원문이며 부모 결정 행의 직렬화 공백은 별도의 고정 입력이 아니다. 대상 정정 결정 행은 후보의 정규 결정 바이트와 일치해야 한다. 따라서 부모 결정의 공백만 바뀌는 경우 기존 의미 비교를 유지한다.
+
+### 11월 27일 — 인수한 정정 예약의 비공개 결과 확정
+
+인수 기준은 현재 소유자·부팅·세대·예약 식별자와 새 안정 공개 스냅샷으로 결과를 다시 확인하는 것이다. 동일 게시의 성공은 기존 리비전을 기록하고, 유효한 부모만 남은 미게시 결과는 같은 고정 후보의 명시적 새 시도에만 재사용한다. 다른 유효 정정이나 안정된 손상은 예약 감사 ID의 단일 감사와 함께 거부를 커밋한다. 미확인·WAL 변경·만료·오래된 세대에서는 확정하지 않는다. 확정 뒤 다른 요청은 현재 부모의 정상 검증과 기존 권한 전제를 통과해야 한다. 동시 호출·중단·분리 복원과 공개 원본 및 비공개 후보 보존을 검증한다.
+
+스키마 14는 미결 시도만 실행당 한 건으로 제한하고 확정 시도와 감사 이력을 보존한다. 같은 고정 후보의 명시적 미게시 재시도는 새 시도/감사 쌍과 세대를 받는다. 정정 거부 뒤에는 같은 부모의 고정 원문과 거래를 다시 확인하므로 기존 손상을 새 후보의 기준으로 삼을 수 없다. 기존 최초 실패 감사의 코드·단일성 저장기를 재사용했고, 같은 정정 성공·거부 재전송에는 과거 결과를 반환한다.
+
+합성 SQLite에서 부모 결정 행 공백 허용, 공개 원문의 변경 거부, 새 공개 관찰로 이전 미게시 결과 갱신, 다른 정정·손상의 고정 오류와 감사 한 건을 확인했다. 동시 확정·임대 만료·세대 인수·WAL/소유 변경·강제 중단 전후 및 분리 복원을 대조했고 공개 원본과 후보·등록·기존 감사를 보존했다. `git archive 6898226 src tests`로 분리한 기존 코드가 만든 스키마 13의 인수 예약 및 초기화 감사도 새 저장기로 이행 후 외래 키와 미게시 확정을 확인했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 16건을 포함해 관련 시험 900건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_finalization.py tests/test_approval_correction_confirmation.py \
+  tests/test_approval_correction_recovery.py tests/test_approval_correction_reservation.py \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation}.py \
+  tests/test_approval_{candidate,initialization,publication_reservation,publication_finalization,correction_store,correction_recovery,correction_finalization}.py
+git diff --check
+```
+
+실제 권한과 운영 연동, 공개 정정 쓰기, 두 저장소 사이의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
