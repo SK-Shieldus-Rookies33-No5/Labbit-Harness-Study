@@ -37,8 +37,10 @@ def test_sensitive_inputs_require_dedicated_environment_name(field):
         _field_value(field)
 
 
-def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
-    state: dict = {"routes": [], "fields": {}, "grants": []}
+def _fake_playwright(
+    monkeypatch, *, leak_plaintext: bool = False, activation_counts: dict[str, int] | None = None
+):
+    state: dict = {"routes": [], "fields": {}, "grants": [], "clicks": []}
 
     class Request:
         def __init__(self, method: str, url: str, body: str | None = None):
@@ -61,10 +63,14 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
         def __init__(self, selector: str):
             self.selector = selector
 
+        def count(self):
+            return (activation_counts or {}).get(self.selector, 1)
+
         def fill(self, value: str, *, timeout: int):
             state["fields"][self.selector] = value
 
         def click(self, *, timeout: int):
+            state["clicks"].append(self.selector)
             if self.selector == "#submit":
                 secret = state["fields"]["#password"]
                 encrypted = base64.b64encode(secret.encode()).decode()
@@ -140,6 +146,29 @@ def test_inspect_discovers_rendered_inputs(monkeypatch):
     assert not output.is_error
     assert json.loads(output.content)["inputs"][0]["id"] == "password"
     assert state["routes"][0].action == "continued"
+
+
+@pytest.mark.parametrize("matches", [0, 2])
+def test_inspect_rejects_missing_or_ambiguous_login_activation(monkeypatch, matches):
+    state = _fake_playwright(monkeypatch, activation_counts={"button": matches})
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", "form_activation_selector": "button"},
+        CONTEXT,
+    )
+    assert output.is_error
+    assert f"form_activation: activation selector matched {matches} controls" in output.content
+    assert state["clicks"] == []
+
+
+def test_inspect_uses_single_observed_login_activation(monkeypatch):
+    selector = 'button:text-is("로그인")'
+    state = _fake_playwright(monkeypatch, activation_counts={selector: 1})
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", "form_activation_selector": selector},
+        CONTEXT,
+    )
+    assert not output.is_error
+    assert state["clicks"] == [selector]
 
 
 def test_inspect_grants_local_access_for_approved_companion(monkeypatch):

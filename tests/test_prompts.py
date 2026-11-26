@@ -25,11 +25,15 @@ from base_harness.tools import ToolRegistry
 from base_harness.types import (
     ExplorationState,
     FinishReason,
+    IntentExecutionSummary,
     Message,
     ModelResponse,
     ObjectiveSpec,
     RunConstraints,
+    StopReason,
+    ToolActivitySummary,
     ToolSpec,
+    ToolStatus,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -249,6 +253,36 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     budgets = compute_budgets(spec, state, None, None, None)
     prompt = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)[0].content
     assert guidance in prompt
+
+
+def test_planner_guides_login_gate_reinspection_before_authentication():
+    spec = ObjectiveSpec("check BOLA access")
+    summary = IntentExecutionSummary(
+        intent_id="inspect-login", worker_run_id="worker-1", round_index=1,
+        intent="Inspect login form", target="https://bank.test/login",
+        stop_reason=StopReason.COMPLETED, final_text="No inputs until login activation",
+        steps=1, tool_calls=1,
+        tool_activities=(ToolActivitySummary(
+            call_id="inspect-1", tool_name="prepare_e2e_body", status=ToolStatus.OK,
+            preview='{"inputs":[],"controls":[{"tag":"button","text":"로그인"},'
+            '{"tag":"button","text":"로그인하고 시작하기"}]}',
+        ),),
+    )
+    state = ExplorationState(run_id="r1", summaries=(summary,))
+    messages = build_decision_messages(
+        spec, state, _registry(), LoopLimits(), 1,
+        compute_budgets(spec, state, None, None, None),
+    )
+    prompt = messages[0].content
+    assert "If login form inspection returns no inputs" in prompt
+    assert "form_activation_selector grounded in that control" in prompt
+    assert "exact 로그인 button" in prompt
+    assert "Preserve an independently observed login POST URL" in prompt
+    assert "Do not dispatch browser_login until the activated inspection" in prompt
+    prior = json.loads(messages[1].content)["prior_summaries"][0]
+    preview = prior["tool_activities"][0]["preview"]
+    assert '"text":"로그인"' in preview
+    assert '"text":"로그인하고 시작하기"' in preview
 
 
 def test_repeat_call_limit_wording_separates_run_plan_owner_from_worker():

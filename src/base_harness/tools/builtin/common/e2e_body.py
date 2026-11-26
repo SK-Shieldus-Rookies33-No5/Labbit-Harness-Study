@@ -144,7 +144,15 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
             activation = args.get("form_activation_selector")
             if activation:
                 try:
-                    page.locator(activation).click(timeout=remaining_ms())
+                    activation_control = page.locator(activation)
+                    matches = activation_control.count()
+                    if matches != 1:
+                        raise E2EPreparationError(
+                            "form_activation", f"activation selector matched {matches} controls"
+                        )
+                    activation_control.click(timeout=remaining_ms())
+                except E2EPreparationError:
+                    raise
                 except Exception as exc:
                     raise E2EPreparationError("form_activation", type(exc).__name__) from exc
 
@@ -289,6 +297,8 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
             "observed POST URL. Supply secrets through a HARNESS_E2E_* environment "
             "variable named by value_env so they do not enter "
             "tool arguments. "
+            "When inspect shows no inputs, activate only an observed control with a selector "
+            "that matches exactly one element, then inspect again. "
             "This observes an app-generated body; it does not independently prove encryption."
         ),
         parameters={
