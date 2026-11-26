@@ -19,17 +19,13 @@ from base_harness.approval_candidate_store import (
 from base_harness.approval_initialization import (
     ApprovalInitializationStore,
     _decode_publication,
-    _directory,
-    _inspect_owned_public,
-    _owned_public_file,
     _publication_blobs,
     _PublicPathMismatch,
     _PublicPublicationConflict,
-    _sidecars,
     _validate_candidate_traffic,
     _validate_correction_link,
 )
-from base_harness.approval_publication_reservation import _public_file_binding
+from base_harness.approval_publication_reservation import _inspect_reserved_public
 from base_harness.errors import RevisionReadError
 from base_harness.report.publication_markdown import validate_approval_correction_markdown
 from base_harness.report.revision_view import _decode_json, _json_equal
@@ -184,16 +180,7 @@ def _read_parent(store, db, candidate, *, legacy_json=None):
         return artifacts
 
     try:
-        path, file_id, token = _public_file_binding(store, db, candidate.run)
-        with (
-            _directory(path.parent, public=True) as directory,
-            _owned_public_file(directory, path, file_id, token) as fd,
-            _inspect_owned_public(
-                directory, path, fd, token, _sidecars(directory, path.name),
-                candidate.run, candidate.criteria, candidate.criteria_hash,
-                defer_published=True, read_published=read,
-            ) as (artifacts, _, _),
-        ):
+        with _inspect_reserved_public(store, db, candidate, read_published=read) as artifacts:
             if not isinstance(artifacts, tuple):
                 raise _PublicPublicationConflict
     except _PublicPathMismatch as exc:

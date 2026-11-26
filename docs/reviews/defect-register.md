@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 04:57 KST (UTC+09:00)
+수정 일시: 2026-11-27 05:03 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1209,3 +1209,31 @@ git diff --check
 ```
 
 실제 이전 소유자의 쓰기 불가 검증과 권한, 성공·미게시·실패 해소 뒤의 새 요청, 공개 쓰기와 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `65790c4`를 독립 승인했다.
+
+### 11월 27일 — 인수한 정정 예약의 공개 결과 확인
+
+인수 기준은 확인 대기인 현재 세대·소유자·부팅·요청·시도/감사 ID와 검증된 정정 후보를 같은 비공개 잠금에서 먼저 대조하는 것이다. 하나의 안정 공개 스냅샷에서 부모 이력과 고정 부모 원문, 대상 리비전의 두 보고서·메타데이터·결정·선택 거래를 확인한다. 부모만 유효하면 미게시, 같은 정정이면 일치, 다른 유효 정정은 충돌로 반환한다. 공개 내용 손상, 파일 귀속을 확인할 수 없는 경우, WAL 변경·만료와 오래된 소유자는 각각 기존 오류 계약을 따른다. 구 후보의 부모 검증 우회는 허용하지 않는다. 분리 복원과 원본·감사 보존을 확인하며 이 관찰에서 예약을 해소하지 않는다.
+
+최초 공개 확인과 같은 파일 귀속·WAL 검사를 재사용했다. 공개 부모 이력과 후보의 고정 부모 원문을 같은 스냅샷에서 대조하며, 일치한 정정은 실제 메타데이터·두 BLOB·정규 결정·마감·거래 열 및 바이트를 검사한다. 미게시 반환은 유효한 부모만 남아 있다는 뜻이다. 소유 파일 미확인은 안정된 공개 손상과 구별한다.
+
+합성 SQLite에서 일치·미게시·경합·손상, 메타데이터와 결정·거래의 별도 변형, 메모가 유입된 공개 사본, 구 후보 체크섬 재계산, 검사 중 WAL·inode 변경과 만료를 대조했다. 분리 비공개 복원은 등록된 공개 파일에서 동작했고 그 파일을 복제본으로 바꾸면 미확정이었다. 공개 원본과 비공개 후보·예약·감사는 보존됐다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 17건을 포함한 관련 시험 884건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_confirmation.py tests/test_approval_correction_recovery.py \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation,approval_correction_store}.py \
+  tests/test_approval_correction_confirmation.py
+git diff --check
+```
+
+예약 해소와 감사 커밋, 실제 운영자 권한·파일 재등록, 공개 쓰기·운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.

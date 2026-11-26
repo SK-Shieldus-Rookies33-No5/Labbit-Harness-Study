@@ -536,7 +536,10 @@ def _public_file_binding(store, db, run):
 
 
 @contextmanager
-def _observe_publication(store, db, candidate):
+def _inspect_reserved_public(
+    store, db, candidate, *, match_initial_candidate=False, capture_mismatch=False,
+    read_published=None,
+):
     path, file_id, token = _public_file_binding(store, db, candidate.run)
     with (
         _directory(path.parent, public=True) as directory,
@@ -544,9 +547,18 @@ def _observe_publication(store, db, candidate):
         _inspect_owned_public(
             directory, path, fd, token, _sidecars(directory, path.name),
             candidate.run, candidate.criteria, candidate.criteria_hash,
-            defer_published=True, candidate=candidate, capture_mismatch=True,
+            defer_published=True, candidate=candidate if match_initial_candidate else None,
+            capture_mismatch=capture_mismatch, read_published=read_published,
         ) as (state, _, _),
     ):
+        yield state
+
+
+@contextmanager
+def _observe_publication(store, db, candidate):
+    with _inspect_reserved_public(
+        store, db, candidate, match_initial_candidate=True, capture_mismatch=True,
+    ) as state:
         if isinstance(state, _PublicPathMismatch) or state in (
             "resume_validation_required", "published_validation_required",
         ):

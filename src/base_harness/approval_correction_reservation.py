@@ -12,12 +12,23 @@ from base_harness.approval_correction_store import (
     restore_approval_correction_candidate,
     store_approval_correction_candidate,
 )
-from base_harness.approval_initialization import ApprovalInitializationStore
+from base_harness.approval_initialization import (
+    ApprovalInitializationStore,
+    _decode_publication,
+    _publication_blobs,
+    _PublicPathMismatch,
+    _PublicPublicationConflict,
+    _PublicRevisionMismatch,
+    _validate_candidate_projection,
+    _validate_candidate_traffic,
+)
 from base_harness.approval_publication_reservation import (
     _LEASE_NS,
+    _check_confirmation_clock,
     _clock_value,
     _expires_at,
     _has_text,
+    _inspect_reserved_public,
     _new_attempt_ids,
     _next_generation,
     _pending_reservation_status,
@@ -61,6 +72,13 @@ class CorrectionPublicationReservationResult:
         "recorded", "replayed", "pending", "recovery_required",
         "owner_unconfirmed", "confirmation_required",
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class CorrectionPublicationConfirmation:
+    reservation: CorrectionPublicationReservation
+    state: Literal["matching_publication", "unpublished", "rejected", "unconfirmed"]
+    error_code: str | None = None
 
 
 def _request_audit_event(run, request_id):
@@ -258,3 +276,66 @@ def _record_correction_takeover(db, current, updated, recovery_key, previous_sha
             db.execute("RELEASE approval_correction_takeover")
         raise
     db.execute("RELEASE approval_correction_takeover")
+
+
+def confirm_approval_correction_publication(
+    store: ApprovalInitializationStore, expected: CorrectionPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+) -> CorrectionPublicationConfirmation:
+    """Compare a recovered correction against the owned public snapshot without resolving it."""
+    with store._transaction(create=False) as db:
+        row = _stored_reservation(db, expected.run, expected.request_id)
+        if row is None:
+            raise ApprovalCandidateError("publication_conflict")
+        stored, fingerprint, parent = _binding(db, expected.run, expected.request_id)
+        current = _decode_reservation(row, stored, fingerprint)
+        if (
+            current != expected or not current.requires_confirmation
+            or (current.process_id, current.boot_id) != (process_id, boot_id)
+        ):
+            raise ApprovalCandidateError("publication_conflict")
+        started = _clock_value(clock_ns)
+        _check_confirmation_clock(current, started, current.reserved_ns)
+
+        def read(public_db):
+            return _observe_corrected_revision(public_db, stored.candidate, parent)
+
+        try:
+            with _inspect_reserved_public(
+                store, db, stored.candidate, capture_mismatch=True, read_published=read,
+            ) as observed:
+                if isinstance(observed, _PublicPathMismatch):
+                    result = CorrectionPublicationConfirmation(current, "rejected", observed.code)
+                elif observed in ("matching_publication", "unpublished"):
+                    result = CorrectionPublicationConfirmation(current, observed)
+                else:
+                    result = CorrectionPublicationConfirmation(current, "rejected", _MISMATCH)
+        except _PublicPathMismatch as exc:
+            # Ownership could not be established or was lost during inspection.
+            result = CorrectionPublicationConfirmation(current, "unconfirmed", exc.code)
+        except (FileNotFoundError, NotADirectoryError):
+            result = CorrectionPublicationConfirmation(current, "unconfirmed", _MISMATCH)
+        _check_confirmation_clock(current, _clock_value(clock_ns), started)
+        return result
+
+
+def _observe_corrected_revision(db, candidate, parent):
+    head, cutoff = db.execute(
+        "SELECT archive.head,runs.cutoff FROM main.archive JOIN main.runs USING (run)",
+    ).fetchone()
+    previous = candidate.previous_revision
+    if head < previous or _publication_blobs(db, previous) != parent:
+        raise _PublicRevisionMismatch
+    if head == previous:
+        _validate_candidate_traffic(db, candidate)
+        return "unpublished"
+
+    artifacts = _publication_blobs(db, candidate.revision)
+    meta, _ = _decode_publication(candidate.run, candidate.revision, *artifacts)
+    if meta["decision_id"] != candidate.decision_id:
+        _validate_candidate_traffic(db, candidate)
+        raise _PublicPublicationConflict
+    if artifacts != (candidate.metadata, candidate.json_blob, candidate.markdown_blob):
+        raise _PublicRevisionMismatch
+    _validate_candidate_projection(db, candidate, cutoff)
+    return "matching_publication"

@@ -1373,11 +1373,11 @@ def _initial_candidate_matches_metadata(db, run, candidate):
     return True
 
 
-def _validate_initial_candidate_projection(db, candidate, cutoff):
+def _validate_candidate_projection(db, candidate, cutoff):
     decision = db.execute(
         "SELECT CASE WHEN length(CAST(body AS BLOB))<=? THEN CAST(body AS BLOB) END "
-        "FROM main.decisions WHERE run=? AND id=? AND parent=''",
-        (MAX_REPORT, candidate.run, candidate.decision_id),
+        "FROM main.decisions WHERE run=? AND id=? AND parent=?",
+        (MAX_REPORT, candidate.run, candidate.decision_id, candidate.parent_id),
     ).fetchone()
     if cutoff != candidate.cutoff or decision != (candidate.decision_body,):
         raise _PublicPathMismatch
@@ -1439,7 +1439,7 @@ def _validate_committed_baseline(
         decision = document["settlement"]
         _validate_published_references(db, run, document)
         if matches_candidate:
-            _validate_initial_candidate_projection(db, candidate, cutoff)
+            _validate_candidate_projection(db, candidate, cutoff)
         _validate_published_auxiliary(db, run, first_decision, decision)
         _validate_published_markdown(markdown, decision, head)
         if head:
