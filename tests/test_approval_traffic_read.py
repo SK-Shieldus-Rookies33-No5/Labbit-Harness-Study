@@ -1,9 +1,13 @@
 """Approval traffic schema checks on closed, detached SQLite archives."""
 
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +93,134 @@ def file_bytes(path):
 def traffic_entries(archive):
     with TrafficStore(archive.path, read_only=True) as store:
         return store.search(run_id=RUN)
+
+
+@pytest.mark.parametrize(("mode", "populated", "damage"), [
+    ("approval-workflow-v1", False, ""),
+    ("approval-workflow-v1", True, ""),
+    ("csv-summary-v2", False, "report-only"),
+    ("csv-summary-v2", True, "DROP TABLE capture_script_elements"),
+])
+def test_backup_restores_revisions_and_refs_from_pinned_snapshot(
+    tmp_path, monkeypatch, capsysbinary, mode, populated, damage,
+):
+    archive, first = closed_archive(tmp_path, mode=mode, populated=populated, damage=damage)
+    refs = [{"id": TX, "worker_run_id": WORKER}] if populated else []
+    second = (
+        json.dumps({"run_id": RUN, "reviewed_evidence_supply": {"traffic": refs}}).encode(),
+        b"# Revision 1\r\n",
+    )
+    archive.publish(RUN, 1, {"revision": 1, "run_id": RUN}, *second, previous=0)
+    destination = tmp_path / "restored" / "run.sqlite3"
+    destination.parent.mkdir()
+
+    # Commit after identity pins the source snapshot but before schema validation or copying.
+    check_tables = archive._check_tables
+    with closing(sqlite3.connect(archive.path)) as writer:
+        def commit_after_pin(db):
+            check_tables(db)
+            with writer:
+                writer.execute("PRAGMA user_version=42")
+                writer.execute("UPDATE public_reports SET json=? WHERE revision=1", (b"late",))
+
+        monkeypatch.setattr(archive, "_check_tables", commit_after_pin)
+        archive.backup(destination)
+        assert writer.execute("PRAGMA user_version").fetchone() == (42,)
+    archive.path.unlink()
+    archive.path.parent.rmdir()
+
+    restored = RunDB(destination)
+    before = file_bytes(destination)
+    assert set(before) == {destination.name}
+    expected_version = 0 if damage == "report-only" else 1
+    with restored.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert db.execute("PRAGMA user_version").fetchone() == (expected_version,)
+    for revision, (report, markdown) in enumerate(((first, MARKDOWN), second)):
+        data = restored.report(RUN, "json", revision, validate_traffic=True)
+        assert data == report
+        assert restored.report(RUN, "markdown", revision) == markdown
+        assert json.loads(data)["reviewed_evidence_supply"]["traffic"] == refs
+        for fmt, expected in (("json", report), ("md", markdown)):
+            assert run_db_main([
+                "export", str(destination), "--revision", str(revision), "--format", fmt,
+            ]) == 0
+            assert capsysbinary.readouterr().out == expected
+    if damage == "report-only":
+        with pytest.raises(TrafficNotConfigured):
+            traffic_entries(restored)
+    else:
+        rows = traffic_entries(restored)
+        assert [(row.seq, row.run_id, row.worker_run_id, row.transaction_id) for row in rows] == (
+            [(1, RUN, WORKER, TX)] if populated else []
+        )
+        if populated:
+            assert restored.traffic(RUN, WORKER, TX) == RECORD
+    with pytest.raises(FileExistsError):
+        archive.backup(destination)
+    assert file_bytes(destination) == before
+
+
+@pytest.mark.parametrize(("damage", "error"), [
+    ("report-only", TrafficSchemaError),
+    ("PRAGMA user_version=42", TrafficSchemaError),
+    ("DROP TABLE capture_script_elements", TrafficSchemaError),
+    ("CREATE TABLE private_data(body TEXT)", ValueError),
+])
+def test_backup_rejects_invalid_approval_archive_without_installing(tmp_path, damage, error):
+    archive, _ = closed_archive(tmp_path, damage=damage)
+    with closing(sqlite3.connect(archive.path)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    before = file_bytes(archive.path)
+    destination = tmp_path / "restored" / "run.sqlite3"
+    destination.parent.mkdir()
+    with pytest.raises(error):
+        archive.backup(destination)
+    assert not list(destination.parent.iterdir())
+    assert file_bytes(archive.path) == before
+
+
+def test_backup_removes_installed_file_when_directory_sync_fails(tmp_path, monkeypatch):
+    archive, _ = closed_archive(tmp_path)
+    destination = tmp_path / "restored" / "run.sqlite3"
+    destination.parent.mkdir()
+
+    def reject_sync(_fd):
+        raise OSError("directory sync failed")
+
+    monkeypatch.setattr(os, "fsync", reject_sync)
+    with pytest.raises(OSError, match="directory sync failed"):
+        archive.backup(destination)
+    assert not list(destination.parent.iterdir())
+
+
+def test_reporting_cli_does_not_install_backup_with_invalid_approval_schema(tmp_path):
+    archive, first = closed_archive(tmp_path, damage="DROP TABLE capture_script_elements")
+    report = json.loads(first)
+    report.update(
+        objective={"objective": "synthetic", "scope": {"allowed_hosts": [], "target_urls": []}},
+        status="completed", stop_reason="planner_completed",
+    )
+    archive.publish(
+        RUN, 1, {"revision": 1, "run_id": RUN}, json.dumps(report).encode(), MARKDOWN, previous=0,
+    )
+    with closing(sqlite3.connect(archive.path)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    before = file_bytes(archive.path)
+    output = tmp_path / "reporting"
+    script = Path(__file__).resolve().parents[1] / "examples/04_reporting/reporter_workflow.py"
+    result = subprocess.run(
+        [
+            sys.executable, str(script),
+            "--run-dir", str(archive.path.parent), "--out-dir", str(output),
+        ],
+        capture_output=True, check=False,
+    )
+    assert result.returncode == 1
+    error = b"TrafficSchemaError: approval archive is missing required traffic tables"
+    assert error in result.stderr
+    assert output.is_dir() and not list(output.iterdir())
+    assert file_bytes(archive.path) == before
 
 
 @pytest.mark.parametrize("populated", [False, True])

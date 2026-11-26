@@ -1295,6 +1295,7 @@ class RunDB:
                 source.execute("BEGIN")
                 self.identity(source)
                 self._check_tables(source)
+                validate_approval_traffic_schema(source)
                 (page_size,) = source.execute("PRAGMA page_size").fetchone()
 
                 def progress(status, left, total):
@@ -1303,10 +1304,14 @@ class RunDB:
 
                 source.backup(target, pages=128, progress=progress, sleep=0.02)
                 target.execute("PRAGMA journal_mode=DELETE")
-            os.link(name, destination)
             dirfd = os.open(destination.parent, os.O_DIRECTORY)
             try:
-                os.fsync(dirfd)
+                os.link(name, destination)
+                try:
+                    os.fsync(dirfd)
+                except OSError:
+                    destination.unlink()
+                    raise
             finally:
                 os.close(dirfd)
         finally:

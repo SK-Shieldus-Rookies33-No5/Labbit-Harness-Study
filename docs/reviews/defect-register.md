@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 23:51 KST (UTC+09:00)
+수정 일시: 2026-11-26 23:56 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -261,3 +261,27 @@ uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
 ```
 
 200건 통과. 변경한 Python 파일의 Ruff 검사와 `git diff --check`도 통과했다. 전체 스위트와 실제 네트워크는 검증 범위 밖이다. Claude 독립 재검토(task_8c0184a5e61c)는 b786239를 승인했다. 관련 시험 206건 통과·기존 journal 503 실패 1건을 확인했다. 실제 SQLite 경합의 capture/graph 조회가 성공했고, 닫힌 DB의 미체크포인트 WAL도 live=False에서 원본과 사이드카 변경 없이 읽었다. 운영 코드의 닫힌 DB 호출자는 이 모드를 명시해야 한다.
+
+### 11월 26일 — 승인 공개 SQLite의 백업 검증
+
+구현 기준은 `53ca652`이며 설계 승인 기준은 `3d81594`다. 백업은 `RunDB`가 소유하고 기존 보고 CLI는 그 백업 연산을 호출한다. 승인 모드의 거래 스키마 정의는 거래 저장 계층이 소유한다. [공개 거래 설계](../engineering/settlement-publication-design.md#승인-공개-거래-스키마) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+- 백업을 생성하는 `RunDB`는 복사에 사용하는 SQLite 읽기 스냅샷에서 승인 DB의 거래 스키마를 검사한다. 별도 연결의 커밋으로 원본 상태가 바뀌어도 검사 결과와 사본은 같은 시점에 속한다.
+- 운영자는 정상 빈 승인 DB, 거래가 있는 승인 DB, 기존 v2의 닫힌 백업만 빈 디렉터리에서 연다. 리비전별 JSON·Markdown 원문, 거래 키와 공개 참조를 게시 입력과 함께 별도로 보관한 값과 대조한다.
+- 손상된 승인 스키마와 미등록 테이블은 백업을 거부한다. 백업 오류 뒤 새 대상 및 임시 파일은 없고, 기존 대상의 바이트는 유지된다.
+
+`RunDB.backup()`은 기존 SQLite 읽기 트랜잭션에서 실행 ID와 테이블 허용 목록을 확인한 뒤 거래 저장 계층의 승인 스키마 검사를 호출한다. 같은 연결을 SQLite 백업의 원본으로 사용한다. 정상 사본은 `DELETE` 저널 모드로 닫은 뒤 하드 링크로 설치한다. 대상 디렉터리는 설치 전에 열고, 설치 뒤 `fsync`가 실패하면 새 링크를 제거한다. 보고 예제의 CLI 백업은 이 검사를 거친다. [`RunDB.backup()`](../../src/base_harness/run_db.py#L1285) · [보고 CLI](../../examples/04_reporting/reporter_workflow.py#L146)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. `git archive 53ca652 src prompts`로 기준 소스를 별도 디렉터리에 풀고 그 `src`를 `PYTHONPATH`에 지정해 아래 명령의 첫 테스트 모듈을 `-k backup --tb=line`으로 실행했다. 기준은 5건 실패·5건 통과였다. 승인 스키마 결손·버전 오류 세 사례는 백업이 성공했고, 보고 CLI는 오류를 반환했지만 대상 DB를 남겼으며, 디렉터리 동기화 오류도 대상 DB를 남겼다. 미등록 테이블 거부와 정상 사본 네 사례는 기준에서도 통과했다.
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py
+uv run --offline ruff check src/base_harness/run_db.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+수정 후 88건 통과. 정상 승인 및 v2 파일에서 실행 ID 조회 직후 별도 쓰기 연결이 DB 버전과 리비전 1의 본문을 커밋했다. 운영자용 `run-db export`와 `RunDB`는 원래 폴더를 제거한 뒤 단독 사본에서 두 리비전의 보고서 원문을 게시 입력과 일치하게 읽었다. 공개 공급 참조와 거래 키를 대조했고, 보고서 전용 v2에서는 `TrafficNotConfigured`를 확인했다. 잘못된 승인 스키마, 미등록 테이블, 동기화 실패는 대상에 파일을 남기지 않았다. 보고 CLI의 손상 DB 거부 뒤 출력 폴더가 비었다. `RunDB.backup()`은 같은 대상에 대한 재요청을 `FileExistsError`로 거부하고 기존 백업의 바이트를 보존했다. Ruff와 `git diff --check`도 통과했다. 합성 로컬 SQLite 경로를 검증했다. 전체 스위트, 라이브 자동화, 플래너·캡처 실행 및 대상 검증은 범위 밖이다. [백업 시험](../../tests/test_approval_traffic_read.py)
+
+Claude 독립 구현 검토(`task_181d256d1626`)는 `53ca652` 위의 미커밋 소스·테스트 차이 `ee2e00c143daceed3ae96591d6d25ac3db4ed519`를 승인했다. 위 명령의 88건 통과와 기준의 5건 실패·5건 통과를 재현했다. 검증기만 별도 연결에서 실행하는 변이에서는 승인 백업 스냅샷 시험 두 건이 실패했다. 검토 의견에 따라 보고 CLI 링크와 `FileExistsError` 설명을 고쳤다. `fsync` 오류 뒤 링크 제거도 실패하면 링크 제거 오류가 먼저 전달된다. 이중 오류는 이번 검증 범위 밖이다. 거래를 포함한 명시 v2 사례는 부수 테이블이 없는 변형이다. 전체 거래 스키마를 가진 기존 아카이브의 복원은 별도 스냅샷 테스트에서 확인했다. [기존 스냅샷 시험](../../tests/test_run_db_snapshot.py)
