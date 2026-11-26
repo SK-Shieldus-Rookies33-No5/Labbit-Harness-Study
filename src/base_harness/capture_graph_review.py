@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from base_harness.run_db import RunDB
+from base_harness.errors import ModelExchangeCaptureError
+from base_harness.model.exchanges import ExchangeCapture
+from base_harness.protocols import complete_phase
+from base_harness.run_db import NAME, RunDB
 from base_harness.tools.adapters.skill import SkillDefinition
 from base_harness.types import FinishReason, Message
 from base_harness.worker_profiles import select_profile
@@ -35,7 +38,9 @@ def _consult(model, archive, run, system, task):
     messages = [Message("system", system), Message("user", task)]
     pages = []
     for _ in range(9):
-        response = model.complete(messages, [_PAGE] if len(pages) < 8 else [])
+        response = complete_phase(
+            model, "capture_graph_review", messages, [_PAGE] if len(pages) < 8 else []
+        )
         message = response.message
         calls = message.tool_calls
         if not calls:
@@ -64,8 +69,22 @@ def _consult(model, archive, run, system, task):
     raise ValueError("review step budget exhausted")
 
 
-def review_capture_graph(archive, model):
+def review_capture_graph(archive, model, *, run_dir=None, capture_model_exchanges=True):
     """Both roles read the same private snapshot; neither has access to scanner tools."""
+    if capture_model_exchanges:
+        from base_harness.model.scripted import ScriptedClient
+
+        if type(model) is not ScriptedClient:
+            if run_dir is None:
+                raise ModelExchangeCaptureError()
+            directory = Path(run_dir)
+            if directory.is_symlink() or not (directory / NAME).is_file():
+                raise ModelExchangeCaptureError()
+            if RunDB(directory / NAME).run_id() != archive.run_id():
+                raise ModelExchangeCaptureError()
+            capture = ExchangeCapture(directory)
+            model = ExchangeCapture.bind(model, capture)
+            capture.prepare()
     profile = select_profile("capture_graph_review")
     root = profile.source.parents[2] / "skills"
     skill = "\n".join(SkillDefinition.from_file(root / path, skill_root=root).instructions

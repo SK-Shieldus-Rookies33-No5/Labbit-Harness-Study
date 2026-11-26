@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -41,6 +42,12 @@ ARGUMENTS = [
     "--read-url",
     READ_URL,
 ]
+
+
+@pytest.fixture
+def in_process_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = partial(cli_module.HarnessConfig, capture_model_exchanges=False)
+    monkeypatch.setattr(cli_module, "HarnessConfig", config)
 
 
 def _result(*, executed: bool) -> BrowserObservationResult:
@@ -103,6 +110,7 @@ def test_cli_rejects_nonstatic_browser_asset_before_network(tmp_path: Path) -> N
     assert sent == []
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_one_approved_write_is_verified_by_harness_and_reported(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -160,6 +168,7 @@ def test_one_approved_write_is_verified_by_harness_and_reported(
     assert report["findings"][0]["verdict"] == "FAIL"
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_proxy_captured_session_reaches_stored_write_read_and_browser(
     tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -210,6 +219,7 @@ def test_proxy_captured_session_reaches_stored_write_read_and_browser(
     )
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_failed_baseline_does_not_write_or_open_browser(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -255,6 +255,7 @@ class StopReason(StrEnum):
     MAX_STEPS = "max_steps"
     MAX_TOOL_CALLS = "max_tool_calls"
     MODEL_ERROR = "model_error"
+    MODEL_EXCHANGE_CAPTURE_FAILED = "model_exchange_capture_failed"
     OUTPUT_TRUNCATED = "output_truncated"  # 잘린 응답이 한도를 넘겨 반복됨
     TIMEOUT = "timeout"  # 주입된 시간 예산(deadline)이 소진되어 다음 단계를 시작하지 않음
 
@@ -1097,6 +1098,7 @@ class EngineStopReason(StrEnum):
     NO_PROGRESS = "no_progress"
     WORKER_FAILED = "worker_failed"
     PLANNER_ERROR = "planner_error"
+    MODEL_EXCHANGE_CAPTURE_FAILED = "model_exchange_capture_failed"
     CANCELLED = "cancelled"
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
     PERMISSION_DENIED = "permission_denied"
@@ -1124,6 +1126,7 @@ def derive_objective_outcome(
         EngineStopReason.PLANNER_ABORTED,
         EngineStopReason.PLANNER_ERROR,
         EngineStopReason.WORKER_FAILED,
+        EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED,
     }:
         return ObjectiveOutcome.FAILED
     return ObjectiveOutcome.INCOMPLETE

@@ -262,6 +262,7 @@ def test_harness_run_iterative_with_opt_in_http_proxy_end_to_end(tmp_path: Path)
             return ModelResponse(Message("assistant", "Completed proxy probe"), FinishReason.STOP)
 
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(
                 allowed_hosts=(authority,),
@@ -346,6 +347,7 @@ def test_harness_run_iterative_default_tools_persist_durable_traffic_without_pro
             return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
 
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(allowed_hosts=(authority,)),
         )
@@ -385,6 +387,7 @@ def test_run_manager_background_proxy_runs_isolate_and_close_resources(tmp_path:
             return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
 
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(allowed_hosts=(authority,)),
         )
@@ -447,7 +450,7 @@ def test_custom_tools_preserve_prior_behavior(tmp_path: Path) -> None:
             return _calls(("c_cust", "echo_custom", {"x": "hello"}))
         return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
 
-    config = HarnessConfig(log_dir=tmp_path)
+    config = HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path)
     with pytest.raises(ValueError, match="default tools"):
         Harness(config, model=_CallableModel(model_fn), tools=[custom_tool], use_http_proxy=True)
 
@@ -516,6 +519,7 @@ def test_initial_engine_reports_redact_objective_and_finding_secrets(tmp_path: P
             return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
 
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(allowed_hosts=(authority,)),
         )
@@ -595,6 +599,7 @@ def test_run_manager_search_update_report_revalidate_and_exports(tmp_path: Path)
             return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
 
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(allowed_hosts=(authority,)),
         )
@@ -665,7 +670,11 @@ def test_run_manager_cleanup_closes_resources_when_planner_fails(tmp_path: Path)
         def complete(self, _messages: Sequence[Message], _tools: Any) -> ModelResponse:
             raise ModelError("planner crashed intentionally")
 
-    config = HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",)))
+    config = HarnessConfig(
+        capture_model_exchanges=False,
+        log_dir=tmp_path,
+        policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+    )
     harness = Harness(config, model=_FailingPlannerModel(), use_http_proxy=True)
     manager = harness.create_manager()
     try:

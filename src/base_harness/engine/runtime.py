@@ -53,6 +53,7 @@ from base_harness.deadline import (
     deadline_scope,
 )
 from base_harness.errors import (
+    ModelExchangeCaptureError,
     PermissionDenialCode,
     PermissionRequestDenied,
     PlannerError,
@@ -63,9 +64,11 @@ from base_harness.protocols import (
     IntentPlanner,
     IntentWorker,
     RunExporter,
+    RunModelAudit,
     ToolExecutor,
     VulnerabilityRevalidator,
 )
+from base_harness.redaction import mask_known_secrets
 from base_harness.run_db import publication
 from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.types import (
@@ -293,9 +296,11 @@ class ExplorationEngine:
         clock: Callable[[], datetime] = _utc_now,
         monotonic: Clock = time.monotonic,
         capability_digest: str | None = None,
+        model_capture: RunModelAudit | None = None,
     ) -> None:
         self._monotonic = monotonic
         self._capability_digest = capability_digest
+        self._model_capture = model_capture
         self._planner = planner
         self._worker = worker
         self._planner_executor = planner_executor
@@ -427,7 +432,10 @@ class ExplorationEngine:
                     round_index=round_index,
                     intent_id=intent_id,
                     worker_run_id=worker_run_id,
-                    data=redact_event_data(to_jsonable(data)),
+                    data=redact_event_data(
+                        mask_known_secrets(to_jsonable(data), self._model_capture.keys)
+                        if self._model_capture is not None else to_jsonable(data)
+                    ),
                 )
                 if on_event is not None:
                     on_event(record)
@@ -476,6 +484,15 @@ class ExplorationEngine:
         cancel_emitted = False
         permission_round_handled = False
 
+        def capture_failed() -> bool:
+            nonlocal final_status, final_reason, final_error
+            if self._model_capture is None or not self._model_capture.failed:
+                return False
+            final_status = RunLifecycleStatus.FAILED
+            final_reason = EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+            final_error = ModelExchangeCaptureError.code
+            return True
+
         def handle_cancel() -> None:
             nonlocal final_status, final_reason, final_error, cancel_emitted
             final_status = RunLifecycleStatus.CANCELLED
@@ -485,8 +502,15 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
+        if self._model_capture is not None:
+            try:
+                self._model_capture.prepare()
+            except ModelExchangeCaptureError:
+                capture_failed()
         rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
         for round_index in rounds:
+            if capture_failed():
+                break
             if token.is_cancelled():
                 handle_cancel()
                 break
@@ -567,6 +591,10 @@ class ExplorationEngine:
                 round_deadline,
                 token,
             )
+            if capture_failed():
+                if isinstance(sink, _PlannerEventAdapter):
+                    sink.close()
+                break
             if outcome != "ok":
                 if isinstance(sink, _PlannerEventAdapter):
                     sink.close()
@@ -626,6 +654,12 @@ class ExplorationEngine:
                     )
                 break
             decision = payload
+            if self._model_capture is not None:
+                try:
+                    self._model_capture.accept_decision(decision)
+                except ModelExchangeCaptureError:
+                    capture_failed()
+                    break
 
             decision = replace(decision, round_index=round_index)
             acc.record_planner_usage(decision)
@@ -836,6 +870,8 @@ class ExplorationEngine:
                 round_kwargs["spec"] = objective_spec
             round_outcome = execute_round(**round_kwargs)
 
+            if capture_failed():
+                break
             if token.is_cancelled():
                 handle_cancel()
                 notify_state()
@@ -888,7 +924,7 @@ class ExplorationEngine:
 
             notify_state()
 
-        if token.is_cancelled():
+        if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
@@ -926,7 +962,7 @@ class ExplorationEngine:
             )
             notify_state()
 
-        if token.is_cancelled():
+        if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancellation during synthesis still settles as CANCELLED
         final_state = acc.build_state()
         ended_at = self._timestamp()
@@ -1688,7 +1724,11 @@ class ExplorationEngine:
             )
 
         def run_one(item: IntentTask) -> None:
-            if token.is_cancelled() or (stop_on_worker_failure and abort_remaining.is_set()):
+            if (
+                (self._model_capture is not None and self._model_capture.failed)
+                or token.is_cancelled()
+                or (stop_on_worker_failure and abort_remaining.is_set())
+            ):
                 with round_lock:
                     if not closed.is_set():
                         results[item.id] = None

@@ -7,13 +7,123 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+import httpx2
 import openai
+from httpx2._decoders import SUPPORTED_DECODERS, DeflateDecoder, GZipDecoder, MultiDecoder
 
 from base_harness.config import ModelConfig
 from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
-from base_harness.errors import ModelError
+from base_harness.errors import ModelError, ModelExchangeCaptureError
+from base_harness.model.exchanges import LogicalCall, active_call
 from base_harness.model.responses import ResponsesAdapter
 from base_harness.types import Message, ModelResponse
+
+
+class _CaptureAbort(openai.OpenAIError):
+    """The SDK propagates OpenAIErrors without treating them as connection failures."""
+
+
+def _incomplete_decoding(response: httpx2.Response, decoded_bytes: int) -> bool:
+    decoder = getattr(response, "_decoder", None)
+    decoders = decoder.children if isinstance(decoder, MultiDecoder) else [decoder]
+    return bool(response.num_bytes_downloaded or decoded_bytes) and any(
+        isinstance(child, (GZipDecoder, DeflateDecoder))
+        and not child.decompressor.decompressor.eof
+        for child in decoders
+    )
+
+
+def _observe_response(response: httpx2.Response, call: LogicalCall) -> None:
+    """Record the normal HTTPX read before its bytes or exception reach the SDK."""
+    read = response.read
+    iter_bytes = response.iter_bytes
+    original_iter_bytes = response.__dict__.get("iter_bytes")
+    original_read = response.__dict__.get("read")
+    status = response.status_code
+    encoding = response.headers.get("content-encoding")
+    unsupported = any(
+        coding.strip().lower() not in SUPPORTED_DECODERS
+        for coding in response.headers.get_list("content-encoding", split_commas=True)
+    )
+
+    def record_read() -> bytes:
+        observed = 0
+        reading_stream = not response.is_stream_consumed
+
+        def count_bytes(chunk_size=None):
+            nonlocal observed
+            for chunk in iter_bytes(chunk_size):
+                observed += len(chunk)
+                yield chunk
+
+        response.iter_bytes = count_bytes
+        try:
+            try:
+                body = read()
+            except Exception as exc:
+                state = (
+                    "decoding_failed" if isinstance(exc, httpx2.DecodingError) else "interrupted"
+                )
+                call.response(
+                    state,
+                    status,
+                    encoding,
+                    observed_bytes=None if unsupported else (observed or None),
+                    wire_bytes=response.num_bytes_downloaded or None,
+                    encoding_observation="unsupported" if unsupported else None,
+                )
+                raise
+            observation = None
+            if unsupported:
+                observation = "unsupported"
+            elif _incomplete_decoding(response, len(body)):
+                observation = "incomplete"
+            call.response(
+                "received",
+                status,
+                encoding,
+                body,
+                wire_bytes=response.num_bytes_downloaded if reading_stream else None,
+                encoding_observation=observation,
+            )
+            return body
+        except ModelExchangeCaptureError:
+            raise _CaptureAbort() from None
+        finally:
+            if original_iter_bytes is None:
+                del response.iter_bytes
+            else:
+                response.iter_bytes = original_iter_bytes
+            if original_read is None:
+                del response.read
+            else:
+                response.read = original_read
+
+    response.read = record_read
+
+
+class ExchangeHTTPClient(openai.DefaultHttpxClient):
+    """Observe every send, including SDK retries and redirects on mounted transports."""
+
+    def _send_single_request(self, request: httpx2.Request) -> httpx2.Response:
+        call = active_call.get()
+        if call is None:
+            return super()._send_single_request(request)
+        try:
+            try:
+                call.request(request.read())
+            except (ValueError, TypeError, RecursionError, httpx2.HTTPError):
+                call.capture.fail()
+            call.capture.check()
+            try:
+                response = super()._send_single_request(request)
+            except Exception:
+                call.response("not_received")
+                raise
+            _observe_response(response, call)
+            return response
+        except ModelExchangeCaptureError:
+            raise _CaptureAbort() from None
 
 
 class OpenAICompatClient:
@@ -26,6 +136,7 @@ class OpenAICompatClient:
         client: openai.OpenAI | None = None,
         sleep: Callable[[float], None] = time.sleep,
         response_format: Mapping[str, Any] | None = None,
+        capture_transport: bool = False,
     ) -> None:
         """An injected SDK client remains owned by its caller.
 
@@ -45,10 +156,23 @@ class OpenAICompatClient:
                 api_key=config.api_key,
                 timeout=config.timeout_s,
                 max_retries=0,
+                **({"http_client": ExchangeHTTPClient()} if capture_transport else {}),
             )
         )
         self._sleep = sleep
         self._responses = ResponsesAdapter(config, copy.deepcopy(response_format))
+
+    @property
+    def can_capture_exchanges(self) -> bool:
+        return (
+            type(self._client) is openai.OpenAI
+            and type(self._client._client) is ExchangeHTTPClient
+            and isinstance(self._client.api_key, str)
+        )
+
+    @property
+    def exchange_api_key(self) -> str:
+        return self._client.api_key
 
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
@@ -59,6 +183,8 @@ class OpenAICompatClient:
             try:
                 response = self._client.responses.create(**self._request_options(payload))
                 return self._responses.normalize(response, time.monotonic() - started)
+            except _CaptureAbort:
+                raise ModelExchangeCaptureError() from None
             except ModelError as exc:
                 if not exc.retryable or attempt == self._config.max_retries:
                     raise
@@ -70,11 +196,19 @@ class OpenAICompatClient:
                 openai.InternalServerError,
             ) as exc:
                 if attempt == self._config.max_retries:
-                    raise ModelError(str(exc), retryable=True) from exc
+                    raise ModelError(self._error_text(exc), retryable=True) from exc
                 self._backoff(attempt)
             except openai.APIError as exc:
-                raise ModelError(str(exc), retryable=False) from exc
+                raise ModelError(self._error_text(exc), retryable=False) from exc
         raise ModelError("max_retries must be nonnegative")
+
+    @staticmethod
+    def _error_text(exc: openai.APIError) -> str:
+        text = str(exc)
+        if (call := active_call.get()) is not None:
+            for key in call.capture.keys:
+                text = text.replace(key, "[redacted]")
+        return text
 
     def _request_options(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Payload plus a per-request `timeout` when an ambient deadline clips it.

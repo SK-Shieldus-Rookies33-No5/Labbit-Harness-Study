@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import subprocess
+from functools import partial
 from html import escape
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,12 @@ from examples.check_xss_url import (
     _target,
     main,
 )
+
+
+@pytest.fixture
+def in_process_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = partial(cli_module.HarnessConfig, capture_model_exchanges=False)
+    monkeypatch.setattr(cli_module, "HarnessConfig", config)
 
 
 def _plan_message(ready: bool) -> Message:
@@ -283,6 +290,7 @@ def test_expired_time_budget_before_first_run_returns_review(
     assert summary["recovery"]["attempt_count"] == 0
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_all_applicable_dom_probes_do_not_look_budget_exhausted(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -345,6 +353,7 @@ def test_all_applicable_dom_probes_do_not_look_budget_exhausted(
     assert summary["budget_exhausted"] is False
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 @pytest.mark.parametrize(
     ("max_probes", "requested_max_probes", "expected_verdict", "budget_exhausted"),
     [
@@ -421,6 +430,7 @@ def test_expanded_reflected_flow_uses_same_run_filter_feedback(
         assert summary["reason_code"] == "XSS_PROBE_BUDGET_EXHAUSTED"
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_long_query_expanded_plan_executes_every_probe_without_output_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -581,6 +591,7 @@ def test_canary_stage_requires_confirmed_fail() -> None:
     assert response.message.tool_calls == ()
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_goal_path_wires_operator_proxy_context_without_navigation(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -730,6 +741,7 @@ def test_canary_stage_follows_bounded_impact_summary() -> None:
     assert call.arguments["observation_call_id"] == "browser_2"
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_portfolio_report_selects_later_confirmed_fail(tmp_path: Path, monkeypatch) -> None:
     visits: list[BrowserObservationRequest] = []
 
@@ -787,6 +799,7 @@ def test_portfolio_report_selects_later_confirmed_fail(tmp_path: Path, monkeypat
     assert len(visits) == 4
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_confirmed_xss_runs_synthetic_cookie_stage_without_network(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -879,6 +892,7 @@ def test_flow_passes_auth_context_id_without_cookie_value() -> None:
         assert "cookie" not in json.dumps(call.arguments).lower()
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 @pytest.mark.parametrize("prompt_prefix", ["", "Cookie: "])
 def test_cookie_prompt_keeps_secret_out_of_harness_artifacts(
     tmp_path, monkeypatch, capsys, prompt_prefix
@@ -924,6 +938,7 @@ def test_cookie_prompt_keeps_secret_out_of_harness_artifacts(
     )
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_proxy_captured_cookie_reaches_xss_http_by_context_id(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1010,6 +1025,7 @@ def test_raw_get_request_rejects_unsafe_or_ambiguous_input(raw: str) -> None:
         _raw_get_url_and_cookie(raw, "https://example.invalid")
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_raw_request_stdin_uses_harness_without_logging_cookie(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1062,6 +1078,7 @@ def test_raw_request_stdin_uses_harness_without_logging_cookie(
     )
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_raw_request_clipboard_waits_for_fresh_copy_and_hides_cookie(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1157,6 +1174,7 @@ def test_raw_request_clipboard_rejects_empty_copy_before_network(monkeypatch) ->
     assert result.value.code == 2
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_cli_reports_blocked_browser_requests_without_a_verdict(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1221,6 +1239,7 @@ def test_cli_reports_blocked_browser_requests_without_a_verdict(
     assert summary["verdict"] == "REVIEW"
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_skipped_first_template_keeps_later_browser_error(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1638,6 +1657,7 @@ def test_browser_asset_cli_rejects_wildcard_before_network() -> None:
     assert result.value.code == 2
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_cli_retries_review_for_exact_static_asset_then_verifies(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1714,6 +1734,7 @@ def test_cli_retries_review_for_exact_static_asset_then_verifies(
     assert all(Path(item["summary"]).is_file() for item in summary["recovery"]["history"])
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_cli_stops_review_after_bounded_static_asset_retries(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1808,6 +1829,7 @@ def test_full_reflected_flow_uses_harness_tools_and_links_evidence(tmp_path) -> 
         repeat_safe_get_targets=(target,),
     )
     config = HarnessConfig(
+        capture_model_exchanges=False,
         loop=LoopLimits(max_steps=7, max_tool_calls=6, stop_after_findings=1),
         tools=ToolLimits(timeout_s=30),
         policy=policy,
@@ -1885,6 +1907,7 @@ def test_quoted_input_value_reflected_flow_reaches_browser_and_verifier(tmp_path
         repeat_safe_get_targets=(target,),
     )
     config = HarnessConfig(
+        capture_model_exchanges=False,
         loop=LoopLimits(max_steps=7, max_tool_calls=6, stop_after_findings=1),
         tools=ToolLimits(timeout_s=30),
         policy=policy,
@@ -1916,6 +1939,7 @@ def test_quoted_input_value_reflected_flow_reaches_browser_and_verifier(tmp_path
     assert output.result.findings[0].verdict is Verdict.FAIL
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 @pytest.mark.parametrize(("max_cases", "expected_trials"), [(3, 3), (5, 4)])
 def test_cli_characterizes_only_after_verified_fail_with_linked_trials(
     tmp_path, monkeypatch, capsys, max_cases: int, expected_trials: int
@@ -1999,6 +2023,7 @@ def test_cli_characterizes_only_after_verified_fail_with_linked_trials(
     assert "Cookie:" not in json.dumps(summary)
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_cli_skips_impact_profile_when_xss_is_review(tmp_path, monkeypatch, capsys) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -2068,6 +2093,7 @@ def test_full_dom_fragment_flow_uses_harness_tools_and_links_evidence(tmp_path) 
         repeat_safe_get_targets=(target,),
     )
     config = HarnessConfig(
+        capture_model_exchanges=False,
         loop=LoopLimits(max_steps=7, max_tool_calls=6, stop_after_findings=1),
         tools=ToolLimits(timeout_s=30),
         policy=policy,
@@ -2145,6 +2171,7 @@ def test_full_dom_query_flow_uses_harness_tools_and_links_evidence(tmp_path) -> 
         repeat_safe_get_targets=(target,),
     )
     config = HarnessConfig(
+        capture_model_exchanges=False,
         loop=LoopLimits(max_steps=7, max_tool_calls=6, stop_after_findings=1),
         tools=ToolLimits(timeout_s=30),
         policy=policy,
