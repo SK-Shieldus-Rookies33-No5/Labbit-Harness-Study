@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:59 KST (UTC+09:00)
+수정 일시: 2026-11-27 01:06 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -421,3 +421,25 @@ git diff --check
 전원 손실, 다른 SQLite 빌드와 파일시스템, 경로 교체가 모든 재검사 사이에서 동시에 일어나는 경우, 전체 스위트와 수정본의 독립 Claude 검토는 미검증이다. 기존 운영 저널의 출처 판정과 제거는 저장소 소유자의 영역이다. 전체 재개 검증과 등록 완료 및 외부 런타임 연동은 후속 단위다.
 
 Claude의 9번째 독립 검토는 `60fb226`을 비차단 승인했다. 진행 콜백 1902개 중단점에서 재시도를 확인하고 관련 255건 통과를 재현했다. 0바이트 본체 옆의 빈 `-journal`은 기존대로 확정 거부되며 비차단 관찰 사항이다.
+
+### 11월 27일 — 승인·평가 공개 SQLite의 일반 v2 쓰기 제한
+
+아카이브·정산 저장 계층은 SQLite의 쓰기 잠금에서 저장한 실행과 규칙셋을 대조한다. 인수 기준은 초기화만 된 파일과 게시된 두 새 모드 파일에서 v2 초기화·수신·정산·정정·일반/요약/후속 보고 및 터미널 게시 묶음을 `revision_schema_unsupported`로 거부하는 것이다. 보호 대상은 기존 경로와 사이드카 바이트, SQLite 카탈로그, 기준·감사·수신증·결정·종료 이벤트, 헤드와 두 보고서 BLOB이다. 허용 대조군은 무정산 첫 보고서, 명시 v2의 정산·정정과 분리한 과거 DB의 조회다. 기존 정산 시험은 정정의 원본 보존과 독립 복원을 다루며, 기존 승인 거래 시험의 모드 판별·쓰기 잠금 대조를 재사용한다. [공개 게시 설계의 v2 쓰기 제한](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한) · [기존 계약 조사](../engineering/test-contract-audit.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `60fb226`이며 독립 승인 문서 커밋은 `3133791`이다. 승인 거래 가드의 `main.archive`와 `main.runs` 판별을 재사용한다. `SettlementStore`는 시작·수신·정산·정정의 같은 쓰기 잠금에서 판별하고 시작 DDL도 그 트랜잭션에서 실행한다. `_write_engine_reports()`와 `TrafficReporter` 후속 보고는 `RunDB.initialize()`를 통해 모드 전환·DDL 전에 차단된다. `RunDB.publish()`·`publish_summary()`·직접 `publish_correction()`은 헤드·요약 이력·정정 부모의 조기 반환보다 먼저 판별한다. 매니저의 큐 취소·완료·실패 폴백이 사용하는 `publication()`은 쓰기 묶음에 들어가기 전에 거부를 전달한다. 쓰기 연결 전에 기존 읽기 전용 아카이브 경로로 미체크포인트 WAL을 검사하며 실제 쓰기 잠금 안에서 다시 확인한다. v2의 DELETE→WAL 전환은 잠금을 유지하면서 진행한다. 저장된 새 규칙셋을 식별하는 범위의 계약이며, 알려진 규칙셋이 손실된 새 모드의 재개 검증과 정식 새 모드 게시기는 별도 단위다. [아카이브](../../src/base_harness/run_db.py) · [정산](../../src/base_harness/settlement.py) · [공유 판별](../../src/base_harness/traffic/store.py) · [오프라인 저장 시험](../../tests/test_v2_write_guard.py)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. `git archive 60fb226 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령의 `tests/test_v2_write_guard.py`만 실행하면 50건 실패·3건 통과다. 수정 후 관련 333건 및 Ruff와 `git diff --check`가 통과했다. 두 새 모드와 두 게시 상태에서 보호 파일 전체를 대조하고, 감사·종료 이벤트 증가 0과 기존 보고서 원문을 확인했다. 별도 연결이 쓰기 잠금 직전에 새 규칙셋을 커밋하면 거부됐고 잠금 뒤 WAL 전환 순간의 경쟁 쓰기는 `SQLITE_BUSY`였다. 이미 종료된 작성자의 미체크포인트 WAL에만 저장된 새 규칙셋은 원본 DB·WAL·SHM의 변경 없이 차단됐다. 허용 대조군은 정상 v2 무정산·요약·후속 보고와 명시 v2 정산·정정 및 닫힌 분리 파일의 조회를 검증했다. 기존 승인 거래 조회 픽스처는 승인 게시가 완료된 합성 행을 SQL로 준비한다. [거부와 허용 대조](../../tests/test_v2_write_guard.py) · [기존 승인 조회 픽스처](../../tests/test_approval_traffic_read.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_traffic.py \
+  tests/test_objective_settlement.py tests/test_retrospective_accounting.py \
+  tests/test_portable_run.py tests/test_planner_round_diagnostics.py
+.venv/bin/ruff check src/base_harness/run_db.py src/base_harness/settlement.py \
+  src/base_harness/traffic/store.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+별도 Python 프로세스의 `PYTHONPATH`에 기준과 수정 소스를 각각 지정해 같은 `fixed-v2-run`, CSV, 고정 시계, 최초 보고서와 정정을 저장했다. 조회한 리비전 0·1의 메타데이터·JSON·Markdown 및 결정 행을 바이트 단위로 대조했고 두 결과의 직렬화 SHA-256이 `9ec8762e7200e1876b95afd2de3954b815e71c585c002d6acfca416cf2880c07`로 같았다. 두 프로세스에서 새로 쓴 SQLite 컨테이너의 전체 해시는 달랐다. 저장 경계가 기존 아카이브의 미해결 롤백 저널을 만나면 기존 읽기 경계의 대기를 반환한다. 이 단위의 합성 시험은 로컬 SQLite와 기존 스크립트 대조에 한정했다. 실제 대상·제공자, 다른 파일시스템, 전체 스위트, 수정본의 독립 Claude 검토는 미검증이다.

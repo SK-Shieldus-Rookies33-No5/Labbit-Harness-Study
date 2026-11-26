@@ -1,0 +1,290 @@
+"""Exercise report and settlement storage using synthetic local SQLite archives."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+
+from base_harness.app import _write_engine_reports
+from base_harness.report.reporter import TrafficReporter
+from base_harness.run_db import NAME, RunDB, publication, publish_correction
+from base_harness.settlement import Criteria, Rule, SettlementStore, canonical, digest, identity
+from base_harness.types import (
+    EngineRunResult,
+    EngineStopReason,
+    ExplorationState,
+    ObjectiveSpec,
+    RunLifecycleStatus,
+)
+
+RUN = "stored-run"
+STOP = "planner_completed"
+CRITERIA = Criteria((Rule("table", "csv", columns=("name",)),))
+CSV = b"name\nAda\n"
+FROZEN = b'{"fixture":"fixed public input"}'
+PARENT = "fixture-decision"
+REPORT = b'{"run_id":"stored-run","settlement":{"id":"fixture-decision"}}\n'
+MARKDOWN = "- **목표 결과:** `achieved`\n".encode()
+META = {"run_id": RUN, "revision": 0}
+NOW = "2026-11-27T00:00:00+00:00"
+EVENT = {"seq": 1, "run_id": RUN, "event": "engine_run_finished", "ts": NOW, "data": {}}
+
+
+def _result():
+    return EngineRunResult(
+        RUN, ObjectiveSpec("synthetic"), RunLifecycleStatus.COMPLETED,
+        EngineStopReason.PLANNER_COMPLETED, ExplorationState(run_id=RUN), ended_at=NOW,
+    )
+
+
+def _seed(path, mode, published, *, missing_legacy_schema=False):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        RunDB.prepare_public_schema(db)
+        db.execute("INSERT INTO archive(singleton,run,version) VALUES (1,?,1)", (RUN,))
+        db.execute(
+            "INSERT INTO runs(run,criteria,criteria_hash,version) VALUES (?,?,?,?)",
+            (RUN, FROZEN.decode(), digest(FROZEN), mode),
+        )
+        if published:
+            db.execute("INSERT INTO public_reports VALUES (0,?,?,?)", (
+                json.dumps(META), REPORT, MARKDOWN,
+            ))
+            db.execute("UPDATE archive SET head=0")
+            db.execute("UPDATE runs SET cutoff=0,current=?", (PARENT,))
+            decision = {"id": PARENT, "status": "completed", "stop_reason": STOP,
+                        "assessment": "complete", "objective_outcome": "achieved"}
+            db.execute("INSERT INTO decisions VALUES (?,?,'',?)", (
+                PARENT, RUN, canonical(decision),
+            ))
+        if missing_legacy_schema:
+            # Missing legacy tables expose accidental DDL during v2 start/initialize.
+            db.execute("DROP TABLE alerts")
+            db.execute("DROP TABLE public_revalidation")
+
+
+def _receive(ledger):
+    return ledger.receive(
+        RUN, "table", origin=RUN, attempt="worker", sha256=digest(CSV), completed=True, data=CSV,
+    )
+
+
+def _fallback(archive, result):
+    with publication(archive.path):
+        archive.append_events([EVENT])
+        archive.publish_summary(result)
+
+
+def _direct_correction(path):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        publish_correction(db, RUN, {
+            "parent": PARENT, "id": "correction", "reason": "review", "status": "completed",
+            "stop_reason": STOP, "assessment": "incomplete", "objective_outcome": "incomplete",
+        })
+
+
+def _files(path):
+    return {file.name: file.read_bytes() for file in path.parent.iterdir()}
+
+
+@pytest.mark.parametrize("mode", ["approval-workflow-v1", "reviewed-evidence-v1"])
+@pytest.mark.parametrize("published", [False, True], ids=["initial", "published"])
+@pytest.mark.parametrize("operation", [
+    "initialize", "start", "receipt", "settle", "correct", "direct_correction",
+    "publish", "summary", "ordinary_report", "followup_report", "fallback",
+])
+def test_new_modes_reject_v2_writers_without_side_effects(tmp_path, mode, published, operation):
+    archive = RunDB(tmp_path / NAME)
+    missing_schema = operation in ("initialize", "start")
+    _seed(archive.path, mode, published, missing_legacy_schema=missing_schema)
+    ledger, result = SettlementStore(archive.path), _result()
+    before = _files(archive.path)
+    revision = int(published)
+    operations = {
+        "initialize": lambda: archive.initialize("caller-selected-run"),
+        "start": lambda: ledger.start("caller-selected-run", CRITERIA),
+        "receipt": lambda: _receive(ledger),
+        "settle": lambda: ledger.settle(RUN, "completed", STOP),
+        "correct": lambda: ledger.correct(RUN, PARENT, reason="review", assessment="incomplete"),
+        "direct_correction": lambda: _direct_correction(archive.path),
+        "publish": lambda: archive.publish(
+            RUN, revision, META | {"revision": revision}, REPORT, MARKDOWN,
+            previous=0 if published else None,
+        ),
+        "summary": lambda: archive.publish_summary(result),
+        "ordinary_report": lambda: _write_engine_reports(result, tmp_path),
+        "followup_report": lambda: TrafficReporter(None).verify_and_bind(
+            result, out_dir=tmp_path, include_persisted_revalidation=False,
+        ),
+        "fallback": lambda: _fallback(archive, result),
+    }
+    with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+        operations[operation]()
+    assert _files(archive.path) == before
+    assert archive.history(RUN) == ([META] if published else [])
+    assert ledger.receipt_history(RUN) == []
+    assert archive.events(RUN) == []
+    if not missing_schema:
+        with archive.connect() as reader:
+            assert reader.execute("SELECT * FROM alerts").fetchall() == []
+    if published:
+        assert archive.report(RUN, "json", 0) == REPORT
+        assert archive.report(RUN, "markdown", 0) == MARKDOWN
+    assert _files(archive.path) == before
+
+
+def test_v2_writers_and_detached_reader_keep_fixed_bytes(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = RunDB(source / NAME)
+    ledger = SettlementStore(archive.path)
+    archive.initialize(RUN)
+    ledger.start(RUN, CRITERIA)
+    assert _receive(ledger) == (1, "accepted")
+    decision = ledger.settle(RUN, "completed", STOP)
+    parent = identity([RUN, digest(canonical({"rules": [{
+        "artifact": "table", "kind": "csv", "required": True, "allow_empty": False,
+        "columns": ["name"], "source": "", "producer": "receipt", "attempts": [],
+    }], "selection": "unique"}).encode()), 1, "csv-summary-v2"])
+    assert decision["id"] == parent
+    report = REPORT.replace(PARENT.encode(), parent.encode())
+    archive.publish(RUN, 0, META, report, MARKDOWN, previous=None)
+    correction = ledger.correct(RUN, parent, reason="review", assessment="incomplete")
+    expected = identity([RUN, parent, "csv-summary-v2", "review", "incomplete"])
+    assert correction["current"] == expected
+    assert ledger.correct(RUN, parent, reason="review", assessment="incomplete") == correction
+    moved = archive.path.rename(tmp_path / "detached.sqlite3")
+    source.rmdir()
+    before = moved.read_bytes()
+    restored = RunDB(moved)
+    assert restored.report(RUN, "json", 0) == report
+    assert restored.report(RUN, "markdown", 0) == MARKDOWN
+    assert json.loads(restored.report(RUN, "json", 1))["settlement"]["id"] == expected
+    assert SettlementStore(moved).open_receipt(RUN, 1) == CSV
+    assert moved.read_bytes() == before
+
+
+def test_v2_summary_without_settlement_and_followup_are_allowed(tmp_path):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    result = _result()
+    _fallback(archive, result)
+    prior = {fmt: archive.report(RUN, fmt, 0) for fmt in ("json", "markdown")}
+    archive.publish_summary(result)
+    revision = TrafficReporter(None).verify_and_bind(
+        replace(result, reports={"run_db": str(archive.path)}),
+        out_dir=tmp_path, include_persisted_revalidation=False,
+    )
+    assert revision.revision == 1
+    assert archive.events(RUN) == [EVENT]
+    assert [entry["revision"] for entry in archive.history(RUN)] == [0, 1]
+    for fmt, expected in prior.items():
+        assert archive.report(RUN, fmt, 0) == expected
+
+
+def test_summary_still_requires_an_existing_archive(tmp_path):
+    archive = RunDB(tmp_path / NAME)
+    with pytest.raises(FileNotFoundError):
+        archive.publish_summary(_result())
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_new_mode_in_uncheckpointed_wal_is_read_without_touching_files(tmp_path):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    script = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA wal_autocheckpoint=0')
+db.execute('BEGIN IMMEDIATE')
+db.execute('CREATE TABLE runs(run TEXT PRIMARY KEY, version TEXT)')
+db.execute('INSERT INTO runs VALUES (?,?)', ('stored-run','reviewed-evidence-v1'))
+db.commit()
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", script, os.fspath(archive.path)], check=True)
+    before = _files(archive.path)
+    assert before[f"{NAME}-wal"]
+    for write in (lambda: archive.initialize(RUN), lambda: archive.publish_summary(_result()),
+                  lambda: SettlementStore(archive.path).start(RUN, CRITERIA)):
+        with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+            write()
+        assert _files(archive.path) == before
+
+
+@pytest.mark.parametrize("writer", ["initialize", "start", "publish"])
+def test_storage_rechecks_mode_after_another_connection_commits(tmp_path, monkeypatch, writer):
+    archive = RunDB(tmp_path / NAME)
+    _seed(archive.path, "csv-summary-v2", False)
+    inspect = RunDB._check_v2_write_destination
+    competitor_commit = []
+
+    def change_mode_after_read(self):
+        inspect(self)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE runs SET version='approval-workflow-v1'")
+        competitor_commit.append(_files(self.path))
+
+    monkeypatch.setattr(RunDB, "_check_v2_write_destination", change_mode_after_read)
+    operations = {
+        "initialize": lambda: archive.initialize(RUN),
+        "start": lambda: SettlementStore(archive.path).start(RUN, CRITERIA),
+        "publish": lambda: archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None),
+    }
+    with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+        operations[writer]()
+    assert competitor_commit == [_files(archive.path)]
+
+
+def test_initialize_holds_the_write_boundary_until_wal_transition(tmp_path, monkeypatch):
+    archive = RunDB(tmp_path / NAME)
+    _seed(archive.path, "csv-summary-v2", False)
+    real_connect = sqlite3.connect
+    attempted = []
+
+    class ObserveTransition(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql in ("PRAGMA main.journal_mode=WAL", "PRAGMA journal_mode=WAL"):
+                with closing(real_connect(archive.path, timeout=0)) as other, other:
+                    try:
+                        other.execute("UPDATE runs SET version='approval-workflow-v1'")
+                    except sqlite3.OperationalError as exc:
+                        attempted.append(exc.sqlite_errorcode)
+                    else:
+                        attempted.append(None)
+            return super().execute(sql, parameters)
+
+    def connect(database, *args, **kwargs):
+        if database == archive.path.as_uri() + "?mode=rwc":
+            kwargs["factory"] = ObserveTransition
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    archive.initialize(RUN)
+    assert attempted == [sqlite3.SQLITE_BUSY]
+    with archive.connect() as db:
+        assert db.execute("SELECT version FROM runs").fetchone() == ("csv-summary-v2",)
+    assert archive.path.read_bytes()[18:20] == b"\x02\x02"
+
+
+def test_direct_correction_guard_uses_main_and_connection_factories_do_not_hide_it(tmp_path):
+    path = tmp_path / NAME
+    _seed(path, "approval-workflow-v1", True)
+    before = _files(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TEMP TABLE archive(singleton,run)")
+        db.execute("CREATE TEMP TABLE runs(run,version)")
+        db.execute("INSERT INTO temp.archive VALUES (1,?)", (RUN,))
+        db.execute("INSERT INTO temp.runs VALUES (?,'csv-summary-v2')", (RUN,))
+        db.text_factory = bytes
+        db.row_factory = sqlite3.Row
+        with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+            publish_correction(db, RUN, {"parent": PARENT})
+        assert db.text_factory is bytes and db.row_factory is sqlite3.Row
+    assert _files(path) == before

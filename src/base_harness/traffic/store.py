@@ -239,21 +239,29 @@ def _has_seq_primary_key(columns: dict, indexes: list) -> bool:
     return primary_key == [("seq", "INTEGER")] and not any(row[3] == "pk" for row in indexes)
 
 
+def archive_uses_ruleset(db: sqlite3.Connection, *versions: str) -> bool:
+    """Match the stored archive identity and ruleset in the caller's snapshot."""
+    with closing(db.cursor()) as cursor:
+        cursor.row_factory = None
+        if cursor.execute(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type='table' "
+            "AND name IN ('archive', 'runs')"
+        ).fetchone() != (2,):
+            return False
+        for table, required in (("archive", ("singleton", "run")), ("runs", ("run", "version"))):
+            columns = {row[1] for row in cursor.execute(f"PRAGMA main.table_info({table})")}
+            if any(name not in columns and name.encode() not in columns for name in required):
+                return False
+        parameters = ",".join("?" for _ in versions)
+        return cursor.execute(
+            "SELECT 1 FROM main.archive AS a JOIN main.runs AS r ON r.run=a.run COLLATE BINARY "
+            f"WHERE a.singleton=1 AND r.version COLLATE BINARY IN ({parameters}) LIMIT 1",
+            versions,
+        ).fetchone() is not None
+
+
 def _is_approval_archive(db: sqlite3.Connection) -> bool:
-    if db.execute(
-        "SELECT count(*) FROM main.sqlite_schema WHERE type='table' "
-        "AND name IN ('archive', 'runs')"
-    ).fetchone() != (2,):
-        return False
-    archive_columns = {row[1] for row in db.execute("PRAGMA main.table_info(archive)")}
-    runs_columns = {row[1] for row in db.execute("PRAGMA main.table_info(runs)")}
-    if not {"singleton", "run"} <= archive_columns or not {"run", "version"} <= runs_columns:
-        return False
-    return db.execute(
-        "SELECT 1 FROM main.archive AS a JOIN main.runs AS r ON r.run=a.run COLLATE BINARY "
-        "WHERE a.singleton=1 AND r.version=? COLLATE BINARY LIMIT 1",
-        (APPROVAL_WORKFLOW_VERSION,),
-    ).fetchone() is not None
+    return archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION)
 
 
 def _require_general_traffic_write(db: sqlite3.Connection) -> None:

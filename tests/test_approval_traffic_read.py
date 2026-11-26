@@ -50,6 +50,16 @@ WRITE_RECORD = {
 DENIED = "^revision_schema_unsupported$"
 
 
+def _seed_approval_revision(archive, revision, report, markdown):
+    # Synthetic approved publications bypass the legacy report writer on purpose.
+    with closing(sqlite3.connect(archive.path)) as db, db:
+        meta = json.dumps({"revision": revision, "run_id": RUN})
+        db.execute(
+            "INSERT INTO public_reports VALUES (?,?,?,?)", (revision, meta, report, markdown),
+        )
+        db.execute("UPDATE archive SET head=?", (revision,))
+
+
 def closed_archive(
     tmp_path, *, mode="approval-workflow-v1", populated=False, damage="", published=True,
 ):
@@ -92,7 +102,10 @@ def closed_archive(
                                      if populated else []},
     }).encode() + b"\n"
     if published:
-        archive.publish(RUN, 0, {"revision": 0, "run_id": RUN}, report, MARKDOWN, previous=None)
+        if mode == "approval-workflow-v1":
+            _seed_approval_revision(archive, 0, report, MARKDOWN)
+        else:
+            archive.publish(RUN, 0, {"revision": 0, "run_id": RUN}, report, MARKDOWN, previous=None)
     detached = tmp_path / "detached"
     detached.mkdir()
     path = archive.path.rename(detached / archive.path.name)
@@ -313,7 +326,10 @@ def test_backup_restores_revisions_and_refs_from_pinned_snapshot(
         json.dumps({"run_id": RUN, "reviewed_evidence_supply": {"traffic": refs}}).encode(),
         b"# Revision 1\r\n",
     )
-    archive.publish(RUN, 1, {"revision": 1, "run_id": RUN}, *second, previous=0)
+    if mode == "approval-workflow-v1":
+        _seed_approval_revision(archive, 1, *second)
+    else:
+        archive.publish(RUN, 1, {"revision": 1, "run_id": RUN}, *second, previous=0)
     destination = tmp_path / "restored" / "run.sqlite3"
     destination.parent.mkdir()
 
@@ -404,9 +420,7 @@ def test_reporting_cli_does_not_install_backup_with_invalid_approval_schema(tmp_
         objective={"objective": "synthetic", "scope": {"allowed_hosts": [], "target_urls": []}},
         status="completed", stop_reason="planner_completed",
     )
-    archive.publish(
-        RUN, 1, {"revision": 1, "run_id": RUN}, json.dumps(report).encode(), MARKDOWN, previous=0,
-    )
+    _seed_approval_revision(archive, 1, json.dumps(report).encode(), MARKDOWN)
     with closing(sqlite3.connect(archive.path)) as db:
         assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
     before = file_bytes(archive.path)

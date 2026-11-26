@@ -19,9 +19,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from base_harness.errors import RevisionReadError, RunStoreUnreadable, TrafficSchemaError
-from base_harness.settlement import SETTLEMENT_SCHEMA_STATEMENTS
+from base_harness.settlement import SETTLEMENT_SCHEMA_STATEMENTS, IntegrityError
 from base_harness.sqlite_snapshot import copy_wal_snapshot
-from base_harness.traffic.store import validate_approval_traffic_schema
+from base_harness.traffic.store import (
+    APPROVAL_WORKFLOW_VERSION,
+    archive_uses_ruleset,
+    validate_approval_traffic_schema,
+)
 
 NAME = "run.sqlite3"
 VERSION = 1
@@ -560,14 +564,18 @@ def active_connection(path):
     return active[1] if active and active[0] == Path(path).resolve() else None
 
 
+def _require_v2_write(db):
+    if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, "reviewed-evidence-v1"):
+        raise IntegrityError("revision_schema_unsupported")
+
+
 @contextmanager
 def publication(path):
     """Bind the terminal decision, report and finished event to one short transaction."""
     if active_connection(path) is not None:
         yield
         return
-    with RunDB(path).connect(write=True) as db:
-        db.execute("BEGIN IMMEDIATE")
+    with RunDB(path)._v2_write() as db:
         token = _PUBLICATION.set((Path(path).resolve(), db))
         try:
             yield
@@ -606,6 +614,9 @@ _PUBLIC_TABLES = frozenset(
 
 def publish_correction(db, run, decision):
     """Advance the published report and settlement pointers in the writer's same transaction."""
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    _require_v2_write(db)
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
         raise ValueError("cannot correct before the first public report is published")
     row = db.execute(
@@ -819,13 +830,44 @@ class RunDB:
                 raise
             raise RunStoreUnreadable() from exc
 
+    def _check_v2_write_destination(self):
+        """Reject before a writable open can checkpoint or change SQLite sidecars."""
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            return
+        with self.connect(private_read=True) as db:
+            db.execute("BEGIN")
+            _require_v2_write(db)
+
+    @contextmanager
+    def _v2_write(self):
+        if active_connection(self.path) is None:
+            self._check_v2_write_destination()
+        with self.connect(write=True) as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
+            yield db
+
     def initialize(self, run):
         active = active_connection(self.path)
         if active is not None:
+            _require_v2_write(active)
             self.identity(active, run)
             return
         # Traffic owns SQLite user_version=1; archive/settlement version independently.
+        self._check_v2_write_destination()
         with self.connect(write=True) as db:
+            needs_wal = db.execute("PRAGMA main.journal_mode").fetchone() != ("wal",)
+            if needs_wal:
+                # A journal mode change needs autocommit. Keep the exclusive
+                # lock across the guard, COMMIT and WAL transition.
+                db.execute("PRAGMA main.locking_mode=EXCLUSIVE")
+                db.execute("BEGIN EXCLUSIVE")
+            else:
+                db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
             self._check_tables(db)
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise ValueError("incompatible public run database format")
@@ -844,8 +886,12 @@ class RunDB:
                 ).fetchone()
             ):
                 raise ValueError("mixed-run traffic database cannot become a public archive")
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            if needs_wal:
+                db.commit()
+                db.execute("PRAGMA main.journal_mode=WAL").fetchone()
+                db.execute("BEGIN IMMEDIATE")
+            for statement in _SCHEMA_STATEMENTS:
+                db.execute(statement)
             db.execute(
                 "INSERT OR IGNORE INTO archive(singleton,run,version) VALUES(1,?,?)", (run, VERSION)
             )
@@ -955,9 +1001,7 @@ class RunDB:
         if not 0 <= revision <= 9999 or meta["revision"] != revision or meta["run_id"] != run:
             raise ValueError("invalid revision metadata")
         record = _bounded(json.dumps(meta, ensure_ascii=False).encode(), MAX_EVENT)
-        with self.connect(write=True) as db:
-            if not db.in_transaction:
-                db.execute("BEGIN IMMEDIATE")
+        with self._v2_write() as db:
             self.identity(db, run)
             (head,) = db.execute("SELECT head FROM archive").fetchone()
             if head != previous or (head is not None and revision != head + 1):
@@ -978,6 +1022,12 @@ class RunDB:
 
     def publish_summary(self, result):
         """Guaranteed public receipt when a custom report hook fails or execution never starts."""
+        if active_connection(self.path) is None:
+            self.path.stat()
+        with publication(self.path):
+            self._publish_summary(result)
+
+    def _publish_summary(self, result):
         from base_harness.redaction import sanitize_output
         from base_harness.types import to_jsonable
 

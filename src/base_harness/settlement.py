@@ -273,7 +273,6 @@ SETTLEMENT_SCHEMA_STATEMENTS = (
  body TEXT NOT NULL, UNIQUE(run,parent))""",
     "CREATE TABLE IF NOT EXISTS main.alerts(run TEXT, decision TEXT, detail TEXT)",
 )
-_SCHEMA = "\n" + ";\n".join(SETTLEMENT_SCHEMA_STATEMENTS) + ";\n"
 
 
 class IntegrityError(ValueError):
@@ -366,24 +365,27 @@ class SettlementStore:
 
     @contextmanager
     def _tx(self):
-        from base_harness.run_db import active_connection
+        from base_harness.run_db import RunDB, _require_v2_write, active_connection
 
         active = active_connection(self.path)
         if active is not None:
+            _require_v2_write(active)
             yield active
             return
+        RunDB(self.path)._check_v2_write_destination()
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
             yield db
 
     def start(self, run, criteria: Criteria):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.executescript(_SCHEMA)
         with self._tx() as db:
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
                 from base_harness.run_db import RunDB
 
                 RunDB.identity(db, run)
+            for statement in SETTLEMENT_SCHEMA_STATEMENTS:
+                db.execute(statement)
             frozen = canonical(asdict(criteria))
             if len(frozen.encode()) > 65536 or len(criteria.rules) > 128:
                 raise ValueError("settlement criteria exceed public storage limit")
