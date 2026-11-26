@@ -50,8 +50,8 @@ XSS_PLANNER_RULE = (
 )
 
 
-def _registry() -> ToolRegistry:
-    registry = ToolRegistry()
+def _registry(*, with_capture_graph: bool = False) -> ToolRegistry:
+    registry = ToolRegistry(allow_run_archive=with_capture_graph)
     registry.register_all(
         [
             ToolSpec(
@@ -64,7 +64,7 @@ def _registry() -> ToolRegistry:
                 },
                 handler=lambda args: None,
             )
-            for name in ("read", "fetch")
+            for name in (("read", "fetch", "capture_graph") if with_capture_graph else ("read", "fetch"))
         ]
     )
     return registry
@@ -106,6 +106,26 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     assert schema["properties"]["intents"]["items"]["properties"]["candidate_id"]
 
 
+@pytest.mark.parametrize("planner_tools", [(), ("read",), ("capture_graph",)])
+def test_capture_graph_instructions_follow_planner_tools(planner_tools):
+    state = ExplorationState(run_id="r1")
+    spec = ObjectiveSpec("check", constraints=RunConstraints(planner_tools=planner_tools))
+    budgets = compute_budgets(spec, state, None, None, None)
+    prompt = build_decision_messages(
+        spec, state, _registry(with_capture_graph=True), LoopLimits(), 1, budgets
+    )[0].content
+    instructions = "\n".join(
+        line for line in prompt.splitlines()
+        if not line.startswith(("Schema: ", "Worker tool schemas (data): ", "Planner tool schemas: "))
+    )
+    if "capture_graph" not in planner_tools:
+        assert "capture_graph" not in instructions
+    else:
+        assert instructions.count("it does not grant permission") == 1
+        assert instructions.count("Stop reading there.") == 1
+        assert "stop paging" not in instructions
+
+
 def test_finalize_system_prompt_requests_a_tool_free_assessment():
     state = ExplorationState(run_id="r1")
     messages = build_finalize_messages(ObjectiveSpec("check"), state, remaining_steps=3)
@@ -124,7 +144,14 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     guidance = load_prompt("planner/sqli_guidance.md") + "\n"
     prompt = model.calls[0][0][0].content
     assert prompt.count(guidance) == 1
-    prefix, schema = prompt.replace(guidance, "").split("\nSchema: ")
+    bola_guidance = (
+        'For an assigned BOLA/IDOR object-level authorization check, select '
+        'profile_id="bola_idor" when it appears in the schema. Keep the selected '
+        "task's tools within the catalog and the needed request scope; the profile "
+        "does not grant HTTP approval.\n"
+    )
+    assert prompt.count(bola_guidance) == 1
+    prefix, schema = prompt.replace(guidance, "").replace(bola_guidance, "").split("\nSchema: ")
     baseline_prefix, baseline_schema = BASELINE["plan"].split("\nSchema: ")
     assert prefix.startswith(baseline_prefix + "\nFor standards reporting,")
     assert "If no baseline was supplied, standards coverage is not assessed." in prefix
@@ -132,8 +159,10 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     baseline_data, baseline_end = json.JSONDecoder().raw_decode(baseline_schema)
     task_properties = schema_data["properties"]["tasks"]["items"]["properties"]
     assert set(task_properties.pop("profile_id")["enum"]) == {
-        "general", "sqli_proof", "sqli_exposure", "document_summary", "document_comparison",
+        "general", "bola_idor", "sqli_proof", "sqli_exposure",
+        "document_summary", "document_comparison",
         "capture_graph_review",
+        "file_download_proof",
     }
     assert schema_data == baseline_data
     assert schema[schema_end:] == baseline_schema[baseline_end:]

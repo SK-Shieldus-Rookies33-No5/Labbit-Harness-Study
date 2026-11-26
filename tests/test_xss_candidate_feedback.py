@@ -224,6 +224,7 @@ def _harness(
     )
     return Harness(
         HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
             tools=limits,

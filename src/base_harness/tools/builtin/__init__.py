@@ -13,6 +13,7 @@ from .bola.case import bola_case_tools
 from .bola.inventory import bola_register_inventory_tool
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
+from .common.api_inventory import api_inventory_tool
 from .common.browser_login import browser_login_tool
 from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
@@ -53,6 +54,7 @@ __all__ = [
     "blind_sqli_tools",
     "browser_login_tool",
     "prepare_e2e_body_tool",
+    "api_inventory_tool",
     "bola_find_candidates_tool",
     "bola_register_inventory_tool",
     "bola_plan_tool",
@@ -132,6 +134,7 @@ def default_tools(
         file_download_find_candidates_tool(store),
         file_download_plan_tool(file_download_case, download_plans, store, file_download_profile),
         file_download_verify_tool(store, file_download_case, download_plans),
+        api_inventory_tool(store),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),

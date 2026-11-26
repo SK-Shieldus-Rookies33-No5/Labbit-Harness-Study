@@ -207,7 +207,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
 
     def model_fn(idx: int, messages: Sequence[Message], tools: Sequence[dict[str, Any]]):
         if "iterative exploration planner" in messages[0].content:
-            assert [tool["function"]["name"] for tool in tools] == ["capture_graph"]
+            assert not tools
             state = json.loads(messages[-1].content)
             seen_planner_states.append(state)
             if state["round_index"] == 1:
@@ -233,7 +233,11 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
         return _text(f"worker done after {messages[-1].name}")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",))),
+        HarnessConfig(
+            capture_model_exchanges=False,
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+        ),
         model=_CallableClient(model_fn),
         tools=_basic_tools(executed),
     )
@@ -267,7 +271,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
 
 
 @pytest.mark.parametrize("failure", (None, "budget", "cancel"))
-def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure: str | None):
+def test_opt_in_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure: str | None):
     from base_harness.run_db import NAME, RunDB
     from base_harness.traffic.store import TrafficStore
 
@@ -329,7 +333,11 @@ def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure
         return _text("worker done")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",))),
+        HarnessConfig(
+            capture_model_exchanges=False,
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+        ),
         model=_CallableClient(model_fn),
         tools=[
             ToolSpec("capture", "Synthetic capture", {"type": "object"}, capture),
@@ -339,7 +347,7 @@ def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure
     )
     result = harness.run_iterative(ObjectiveSpec(
         "Explore current run", scope=ScopeSpec(allowed_hosts=("127.0.0.1",)),
-        constraints=RunConstraints(max_rounds=3,
+        constraints=RunConstraints(max_rounds=3, planner_tools=("capture_graph",),
                                    max_total_intents=1 if failure == "budget" else 8),
     ), cancel_token=token)
     if failure:
@@ -361,13 +369,65 @@ def test_default_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure
     assert RunDB(Path(result.events_path)).capture_graph(result.run_id)["edges"]
 
 
-def test_default_graph_cannot_authorize_denied_followup(tmp_path: Path):
+def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path, monkeypatch):
+    from base_harness.run_db import RunDB
+
+    actual_reads = []
+    original = RunDB.capture_graph
+
+    def counted_read(archive, *args, **kwargs):
+        actual_reads.append(kwargs.get("after", 0))
+        return original(archive, *args, **kwargs)
+
+    monkeypatch.setattr(RunDB, "capture_graph", counted_read)
+    executed = []
+
+    def model_fn(_index, messages, schemas):
+        if "iterative exploration planner" in messages[0].content:
+            state = json.loads(next(m.content for m in messages if m.role == "user"))
+            if state["round_index"] == 2:
+                return _decision_json("complete", "SQLi review was assigned")
+            graph_results = [m for m in messages if m.role == "tool" and m.name == "capture_graph"]
+            if not graph_results:
+                assert [s["function"]["name"] for s in schemas] == ["capture_graph"]
+                return _calls(("first-graph", "capture_graph", {"after": 0, "limit": 1}))
+            assert schemas == []
+            if len(graph_results) == 1:
+                return _calls(("duplicate-graph", "capture_graph", {"after": 3, "limit": 5}))
+            assert "already exhausted: no new capture data" in graph_results[-1].content
+            return _decision_json("continue", "Inspect another SQLi path", [
+                _intent_dict("sqli_source_review", tools=["read"], max_steps=2,
+                             max_tool_calls=1),
+            ])
+        if messages[-1].role == "user":
+            return _calls(("source-read", "read", {"target": "sql-construction"}))
+        return _text("Reviewed SQL query construction")
+
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=_CallableClient(model_fn),
+                      tools=_basic_tools(executed))
+    result = harness.run_iterative(ObjectiveSpec(
+        "Investigate SQLi paths", constraints=RunConstraints(max_rounds=2, planner_tools=("capture_graph",))
+    ))
+
+    assert result.status is RunLifecycleStatus.COMPLETED, result.error
+    assert result.state.intents_executed == 1
+    assert [name for name, _, _ in executed] == ["read"]
+    assert actual_reads == [0]
+    assert result.state.planner_tool_calls_used == 1
+    events = RunDB(result.events_path).events(result.run_id, round_index=1)
+    skipped = [event for event in events if event["event"] == "planner_tool_result"
+               and event["data"].get("call_id") == "duplicate-graph"]
+    assert len(skipped) == 1
+    assert "already exhausted: no new capture data" in skipped[0]["data"]["content"]
+
+
+def test_default_planner_cannot_authorize_denied_followup(tmp_path: Path):
     worker_started = False
 
     def model_fn(_idx, messages, schemas):
         nonlocal worker_started
         if "iterative exploration planner" in messages[0].content:
-            assert [schema["function"]["name"] for schema in schemas] == ["capture_graph"]
+            assert not schemas
             state = json.loads(next(m.content for m in messages if m.role == "user"))
             if state["round_index"] == 1:
                 decision = json.loads(_decision_json("continue", "Request follow-up", [
@@ -384,7 +444,11 @@ def test_default_graph_cannot_authorize_denied_followup(tmp_path: Path):
         return _text("worker should not run")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",))),
+        HarnessConfig(
+            capture_model_exchanges=False,
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+        ),
         model=_CallableClient(model_fn),
     )
     manager = harness.create_manager(permission_reviewer=lambda _items: False)
@@ -442,7 +506,7 @@ def test_finite_total_budgets_and_max_rounds_terminate_run(
         return _text(f"finished {messages[-1].content}")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableClient(model_fn),
         tools=_basic_tools(executed),
     )
@@ -481,7 +545,11 @@ def test_no_progress_protection_stops_stalled_rounds(tmp_path: Path):
             )
         return _text("same unchanged observation")
 
-    harness = Harness(HarnessConfig(log_dir=tmp_path), model=_CallableClient(model_fn), tools=[])
+    harness = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
+        model=_CallableClient(model_fn),
+        tools=[],
+    )
     result = harness.run_iterative(
         ObjectiveSpec(
             "Check",
@@ -517,7 +585,9 @@ def test_worker_failure_can_be_recovered_or_fail_fast(tmp_path: Path):
 
         return _CallableClient(fn)
 
-    harness = Harness(HarnessConfig(log_dir=tmp_path), model=make_model(), tools=[])
+    harness = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path), model=make_model(), tools=[]
+    )
     tolerant = harness.run_iterative(
         ObjectiveSpec(
             "Resilient run",
@@ -528,7 +598,9 @@ def test_worker_failure_can_be_recovered_or_fail_fast(tmp_path: Path):
     assert tolerant.state.summaries[0].stop_reason is StopReason.MODEL_ERROR
     assert tolerant.state.summaries[1].stop_reason is StopReason.COMPLETED
 
-    harness_strict = Harness(HarnessConfig(log_dir=tmp_path), model=make_model(), tools=[])
+    harness_strict = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path), model=make_model(), tools=[]
+    )
     strict = harness_strict.run_iterative(
         ObjectiveSpec(
             "Fail-fast run",
@@ -575,7 +647,7 @@ def test_bounded_concurrency_cap_and_order_preservation(tmp_path: Path):
         return _text("worker ok")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableClient(model_fn),
         tools=[slow_spec],
     )
@@ -630,7 +702,9 @@ def test_midrun_cancel_and_terminal_status_preservation(tmp_path: Path):
         return _text("done")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path), model=_CallableClient(model_fn), tools=[tool]
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
+        model=_CallableClient(model_fn),
+        tools=[tool],
     )
     manager = harness.create_manager()
     manager_holder.append(manager)
@@ -816,7 +890,11 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
         return _text("worker verified")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1",))),
+        HarnessConfig(
+            capture_model_exchanges=False,
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+        ),
         model=_CallableClient(model_fn),
         tools=_basic_tools(executed),
     )
@@ -966,6 +1044,7 @@ def test_evidence_isolation_snapshots_and_concurrent_runs(tmp_path: Path):
         )
 
     config = HarnessConfig(
+        capture_model_exchanges=False,
         log_dir=tmp_path,
         policy=PolicyConfig(
             allowed_hosts=("127.0.0.1:18081", "localhost:18082"),
@@ -1126,7 +1205,7 @@ def test_run_manager_concurrent_runs_cursor_events_and_extensions(tmp_path: Path
     assert isinstance(_CsvExporter(), RunExporter)
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableClient(run_model_fn),
         tools=_basic_tools([]),
     )
@@ -1231,6 +1310,7 @@ def test_protocols_and_revalidator_integration_with_fake_worker():
 def test_concurrent_runs_isolate_approval_ledger_and_builtin_exports(tmp_path: Path):
     executed: list[tuple[str, str, dict[str, Any]]] = []
     config = HarnessConfig(
+        capture_model_exchanges=False,
         log_dir=tmp_path,
         policy=PolicyConfig(
             allowed_hosts=("127.0.0.1",),
@@ -1402,7 +1482,7 @@ def test_no_progress_with_repeated_ok_tool_observations(tmp_path: Path):
         return _text(f"unique text {messages[-1].tool_call_id}")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableClient(model_fn),
         tools=_basic_tools(executed),
     )
@@ -1452,6 +1532,7 @@ def test_ui_events_redact_secrets_and_manager_returns_defensive_copies(tmp_path:
         return _text("fetched")
 
     config = HarnessConfig(
+        capture_model_exchanges=False,
         log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("127.0.0.1:18081",))
     )
     store = TransactionStore()

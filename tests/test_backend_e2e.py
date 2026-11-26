@@ -9,6 +9,7 @@ import sys
 import threading
 import zipfile
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,6 +51,15 @@ def _load_backend_module() -> Any:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _disable_capture_for_in_process_model(monkeypatch: pytest.MonkeyPatch, mod: Any) -> None:
+    harness = mod.Harness
+
+    def build(config: HarnessConfig, *, model, **kwargs):
+        return harness(replace(config, capture_model_exchanges=False), model=model, **kwargs)
+
+    monkeypatch.setattr(mod, "Harness", build)
 
 
 def test_offline_backend_cli_and_full_e2e_pipeline(tmp_path: Path) -> None:
@@ -120,6 +130,7 @@ def test_revalidation_error_inconclusive_cross_run_isolation_and_cancel(tmp_path
     assert not hasattr(mod, "_narrow_policy_for_objective")
     with mod.SyntheticBackendServer() as fixture:
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path,
             policy=PolicyConfig(allowed_hosts=(fixture.authority,)),
         )
@@ -361,6 +372,7 @@ def test_provider_inspection_masks_secrets_and_blocks_external_tool_targets(
                 )
 
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=tmp_path / "ext_guard",
             policy=PolicyConfig(allowed_hosts=(fixture.authority,)),
         )
@@ -714,6 +726,7 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mod = _load_backend_module()
+    _disable_capture_for_in_process_model(monkeypatch, mod)
     monkeypatch.setenv("LIVE_TEST_KEY", "sk-live-offline-mock")
     provider_json = tmp_path / "provider.json"
     provider_json.write_text(
@@ -922,6 +935,29 @@ def _write_mock_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mod: A
     return provider_json
 
 
+def test_in_process_live_shape_opt_out_preserves_provider_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_backend_module()
+    provider_file = _write_mock_provider(tmp_path, monkeypatch, mod)
+    calls = _no_network(monkeypatch, mod)
+    monkeypatch.delenv("HARNESS_CAPTURE_MODEL_EXCHANGES", raising=False)
+    monkeypatch.setattr(mod, "Harness", lambda config, *, model: (config, model))
+    _disable_capture_for_in_process_model(monkeypatch, mod)
+
+    probe, model_config = mod.inspect_live_provider(provider_file=provider_file, probe=False)
+    assert probe.available and model_config is not None
+    assert calls == []
+    config = mod.HarnessConfig.from_env(provider_file=provider_file)
+    assert config.capture_model_exchanges is True
+    model = SimpleNamespace(complete=lambda *_: pytest.fail("unexpected model call"))
+    local_config, local_model = mod.Harness(config, model=model)
+    assert local_model is model
+    assert local_config == replace(config, capture_model_exchanges=False)
+    assert mod.HarnessConfig is HarnessConfig
+    assert HarnessConfig().capture_model_exchanges is True
+
+
 def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -932,6 +968,7 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
     the name-based masks cannot recognise in plain prose. This model echoes the same shapes.
     """
     mod = _load_backend_module()
+    _disable_capture_for_in_process_model(monkeypatch, mod)
     provider_json = _write_mock_provider(tmp_path, monkeypatch, mod)
     secret = mod.FIXTURE_COOKIE_SECRET
     tool_outputs_seen: list[str] = []

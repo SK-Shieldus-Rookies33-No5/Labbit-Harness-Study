@@ -13,6 +13,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 VERSION = "csv-summary-v2"
+XSS_EXECUTION_ARTIFACT = "xss_verified_execution"
+XSS_EXECUTION_COLUMNS = ("worker_run_id", "verifier_call_id")
+_XSS_VERIFIER_NAMES = frozenset({
+    "xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
+    "xss_verify_stored_generic",
+})
+_XSS_BROWSER_NAMES = frozenset({
+    "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
+})
 
 
 def canonical(value):
@@ -64,7 +73,9 @@ class Rule:
         ):
             raise ValueError("attempts must be an array of nonblank identifiers")
         object.__setattr__(self, "attempts", tuple(sorted(set(self.attempts))))
-        if self.producer not in ("receipt", "worker_output", "evidence_inventory"):
+        if self.producer not in (
+            "receipt", "worker_output", "evidence_inventory", "xss_verifier"
+        ):
             raise ValueError("unknown public artifact producer")
         if self.producer == "worker_output" and not self.attempts:
             raise ValueError("worker_output requires declared attempts")
@@ -72,6 +83,15 @@ class Rule:
             self.kind != "csv" or self.columns != ("snapshot_id",) or self.allow_empty
         ):
             raise ValueError("evidence_inventory requires nonempty snapshot_id CSV")
+        if self.producer == "xss_verifier" and (
+            self.artifact != XSS_EXECUTION_ARTIFACT
+            or self.kind != "csv"
+            or self.columns != XSS_EXECUTION_COLUMNS
+            or self.allow_empty
+            or not self.required
+            or self.attempts
+        ):
+            raise ValueError("xss_verifier requires a required nonempty verifier CSV")
         if (
             self.kind == "csv"
             and self.columns
@@ -256,6 +276,84 @@ class IntegrityError(ValueError):
     pass
 
 
+def verified_xss_rows(run, workers, snapshots):
+    """Select only same-worker deterministic verifier proof, never model prose."""
+    rows = set()
+    for artifact in workers.values():
+        result = artifact.result
+        summary = artifact.summary
+        if (
+            summary is None
+            or result.run_id != artifact.worker_run_id
+            or summary.worker_run_id != artifact.worker_run_id
+            or summary.intent_id != artifact.intent_id
+        ):
+            continue
+        activities = {
+            item.call_id: item
+            for item in summary.tool_activities
+            if item.status.value == "ok"
+        }
+        evidence_ids = set(summary.evidence_ids)
+        for proof in result.verified_xss_executions:
+            index = proof.finding_index
+            if (
+                proof.verifier_tool_name not in _XSS_VERIFIER_NAMES
+                or type(index) is not int
+                or not 0 <= index < len(result.findings)
+                or not proof.verifier_call_id
+            ):
+                continue
+            verifier = activities.get(proof.verifier_call_id)
+            if verifier is None or verifier.tool_name != proof.verifier_tool_name:
+                continue
+            finding = result.findings[index]
+            refs = tuple(ref.call_id for ref in finding.evidence)
+            if (
+                finding.check not in {"xss", "reflected_xss", "dom_xss", "stored_xss"}
+                or finding.verdict.value != "FAIL"
+                or finding.reason_code != "XSS_BROWSER_EXECUTION"
+                or finding.missing_evidence
+                or len(refs) < 3
+                or refs != proof.evidence_call_ids
+                or len(set(refs)) != len(refs)
+                or not set(refs).issubset(evidence_ids)
+            ):
+                continue
+            browser_ids = [
+                call_id for call_id in refs
+                if (activity := activities.get(call_id)) is not None
+                and activity.tool_name in _XSS_BROWSER_NAMES
+            ]
+            if len(browser_ids) != 1:
+                continue
+            http_ids = set(refs) - set(browser_ids)
+            if not all(
+                (activity := activities.get(call_id)) is not None
+                and activity.tool_name in {"http_request", "http_send"}
+                and (record := artifact.masked_transactions.get(call_id)) is not None
+                and record.get("run_id") == artifact.worker_run_id
+                and record.get("transaction_id") == call_id
+                for call_id in http_ids
+            ):
+                continue
+            if not all(
+                any(
+                    snap.run_id == run
+                    and snap.worker_run_id == artifact.worker_run_id
+                    and snap.intent_id == artifact.intent_id
+                    and snap.call_id == call_id
+                    and snap.finding_check == finding.check
+                    and snap.finding_target == finding.target
+                    for snap in snapshots
+                )
+                for call_id in refs
+            ):
+                continue
+            rows.add((artifact.worker_run_id, proof.verifier_call_id))
+    return sorted(rows)
+
+
 class SettlementStore:
     """One SQLite transaction serializes receipt, cutoff, publication and pointer changes."""
 
@@ -391,6 +489,21 @@ class SettlementStore:
                     rule.artifact,
                     origin=run,
                     attempt="inventory",
+                    sha256=digest(data),
+                    completed=True,
+                    data=data,
+                )
+            elif rule.producer == "xss_verifier":
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(rule.columns)
+                writer.writerows(verified_xss_rows(run, workers, snapshots))
+                data = out.getvalue().encode()
+                self.receive(
+                    run,
+                    rule.artifact,
+                    origin=run,
+                    attempt="verifier",
                     sha256=digest(data),
                     completed=True,
                     data=data,

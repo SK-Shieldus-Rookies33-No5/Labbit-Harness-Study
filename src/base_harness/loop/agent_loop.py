@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
-from base_harness.errors import ModelError
+from base_harness.errors import ModelError, ModelExchangeCaptureError
 from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
 from base_harness.protocols import (
     EventSink,
@@ -31,10 +31,25 @@ from base_harness.types import (
     ToolContext,
     ToolResult,
     ToolStatus,
+    Verdict,
+    VerifiedXssExecution,
 )
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
+_XSS_VERIFIER_EVIDENCE_KEYS = {
+    "xss_verify_reflected": ("baseline_call_id", "probe_call_id", "observation_call_id"),
+    "xss_verify_dom": ("baseline_call_id", "probe_call_id", "observation_call_id"),
+    "xss_verify_stored": (
+        "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id"
+    ),
+    "xss_verify_stored_generic": (
+        "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id"
+    ),
+}
+_XSS_BROWSER_TOOL_NAMES = frozenset({
+    "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic"
+})
 
 
 def _utc_now() -> datetime:
@@ -53,6 +68,8 @@ class _RunState:
     tool_calls: int = 0
     findings: list[Finding] = field(default_factory=list)
     evidence_ids: set[str] = field(default_factory=set)
+    successful_tool_names: dict[str, str] = field(default_factory=dict)
+    verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
     repeats: dict[tuple[str, str], int] = field(default_factory=dict)
     usage: dict[str, int] = field(default_factory=dict)
     model: str = ""
@@ -79,6 +96,7 @@ class AgentLoop:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         output_guard: OutputGuard | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        trusted_xss_verifiers: bool = False,
     ) -> None:
         self._model = model
         self._catalog = catalog
@@ -88,6 +106,8 @@ class AgentLoop:
         self._system_prompt = system_prompt
         self._output_guard = output_guard
         self._clock = clock
+        # Only the code-owned default tool registry may attest verifier findings.
+        self._trusted_xss_verifiers = trusted_xss_verifiers
 
     def run(
         self,
@@ -125,6 +145,10 @@ class AgentLoop:
             state.steps = step
             try:
                 response = self._request(state)
+            except ModelExchangeCaptureError as exc:
+                state.error = exc.code
+                reason = StopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+                break
             except ModelError as exc:
                 state.error = str(exc)
                 self._sink.emit(
@@ -298,6 +322,8 @@ class AgentLoop:
         # 판정 기록 호출 자체는 증거가 아니다. 판정이 다른 판정을 근거로 삼지 못하게 한다.
         if result.ok and not result.findings and not result.synthetic:
             state.evidence_ids.add(call.id)
+            if not result.truncated and result.call_id == call.id and result.name == call.name:
+                state.successful_tool_names[call.id] = call.name
         if result.status is ToolStatus.BLOCKED:
             self._sink.emit(
                 EventType.POLICY_BLOCK,
@@ -316,9 +342,64 @@ class AgentLoop:
             )
         self._inspect_output(state, call, result)
         for finding in result.findings:
+            if self._trusted_xss_verifiers and self._verified_xss_execution(
+                state, call, result, finding
+            ):
+                state.verified_xss_executions.append(
+                    VerifiedXssExecution(
+                        verifier_call_id=call.id,
+                        verifier_tool_name=call.name,
+                        finding_index=len(state.findings),
+                        evidence_call_ids=tuple(ref.call_id for ref in finding.evidence),
+                    )
+                )
             state.findings.append(finding)
             self._sink.emit(EventType.FINDING, call_id=call.id, finding=finding)
         return result
+
+    @staticmethod
+    def _verified_xss_execution(
+        state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> bool:
+        """Retain only a verifier FAIL linked to successful calls in this worker."""
+        keys = _XSS_VERIFIER_EVIDENCE_KEYS.get(call.name)
+        args = call.arguments
+        if (
+            keys is None
+            or not isinstance(args, dict)
+            or result.call_id != call.id
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or result.truncated
+            or len(result.findings) != 1
+            or finding.check not in {"xss", "reflected_xss", "dom_xss", "stored_xss"}
+            or finding.verdict is not Verdict.FAIL
+            or finding.reason_code != "XSS_BROWSER_EXECUTION"
+            or finding.missing_evidence
+        ):
+            return False
+        ids = [args.get(key) for key in keys]
+        refs = [ref.call_id for ref in finding.evidence]
+        if (
+            any(not isinstance(value, str) or not value for value in ids)
+            or len(set(ids)) != len(ids)
+            or set(refs) != set(ids)
+            or len(refs) != len(ids)
+            or any(value not in state.successful_tool_names for value in ids)
+            or state.successful_tool_names.get(args["observation_call_id"])
+            not in _XSS_BROWSER_TOOL_NAMES
+        ):
+            return False
+        for key in keys:
+            if key != "observation_call_id" and state.successful_tool_names.get(args[key]) not in {
+                "http_request", "http_send"
+            }:
+                return False
+        try:
+            return json.loads(result.content) == json.loads(json.dumps(asdict(finding)))
+        except (TypeError, ValueError):
+            return False
 
     def _inspect_output(self, state: _RunState, call: ToolCall, result: ToolResult) -> None:
         """대상에서 온 출력에 지시문처럼 보이는 텍스트가 있으면 기록하고 표시해 둔다."""
@@ -382,6 +463,7 @@ class AgentLoop:
             model=state.model,
             usage=state.usage,
             error=state.error,
+            verified_xss_executions=tuple(state.verified_xss_executions),
         )
         self._sink.emit(
             EventType.RUN_END,

@@ -17,7 +17,12 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-from base_harness.settlement import Criteria
+from base_harness.settlement import (
+    XSS_EXECUTION_ARTIFACT,
+    XSS_EXECUTION_COLUMNS,
+    Criteria,
+    Rule,
+)
 
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
@@ -250,8 +255,19 @@ class StopReason(StrEnum):
     MAX_STEPS = "max_steps"
     MAX_TOOL_CALLS = "max_tool_calls"
     MODEL_ERROR = "model_error"
+    MODEL_EXCHANGE_CAPTURE_FAILED = "model_exchange_capture_failed"
     OUTPUT_TRUNCATED = "output_truncated"  # 잘린 응답이 한도를 넘겨 반복됨
     TIMEOUT = "timeout"  # 주입된 시간 예산(deadline)이 소진되어 다음 단계를 시작하지 않음
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedXssExecution:
+    """Same-worker verifier call bound to one Finding in its RunResult."""
+
+    verifier_call_id: str
+    verifier_tool_name: str
+    finding_index: int
+    evidence_call_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +287,8 @@ class RunResult:
     usage: Mapping[str, int] = dc_field(default_factory=dict)
     error: str = ""
     log_path: str = ""  # 이벤트 로그 파일 경로(있을 때)
+    # Internal provenance from a deterministic XSS verifier, not model prose.
+    verified_xss_executions: tuple[VerifiedXssExecution, ...] = ()
 
 
 # --------------------------------------------------------------------------- 이벤트
@@ -616,7 +634,23 @@ class ObjectiveSpec:
             raise ValueError("metadata must be a mapping of string keys and values")
         object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(self, "required_work", normalize_required_work(self.required_work))
-        object.__setattr__(self, "criteria", Criteria.parse(self.criteria))
+        criteria = Criteria.parse(self.criteria)
+        if self.metadata.get("goal_kind") == "xss_execution":
+            proof_rule = Rule(
+                artifact=XSS_EXECUTION_ARTIFACT,
+                kind="csv",
+                columns=XSS_EXECUTION_COLUMNS,
+                producer="xss_verifier",
+            )
+            existing = next(
+                (rule for rule in criteria.rules if rule.artifact == XSS_EXECUTION_ARTIFACT),
+                None,
+            )
+            if existing is not None and existing != proof_rule:
+                raise ValueError("xss_execution goal conflicts with its verifier criterion")
+            if existing is None:
+                criteria = Criteria(rules=(*criteria.rules, proof_rule), selection=criteria.selection)
+        object.__setattr__(self, "criteria", criteria)
         if not isinstance(self.document_hashes, Mapping) or any(
             not isinstance(k, str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k)
@@ -1055,6 +1089,7 @@ class ObjectiveOutcome(StrEnum):
 
 class EngineStopReason(StrEnum):
     PLANNER_COMPLETED = "planner_completed"
+    VERIFIED_GOAL_ACHIEVED = "verified_goal_achieved"
     PLANNER_ABORTED = "planner_aborted"
     MAX_ROUNDS = "max_rounds"
     MAX_TOTAL_INTENTS = "max_total_intents"
@@ -1063,6 +1098,7 @@ class EngineStopReason(StrEnum):
     NO_PROGRESS = "no_progress"
     WORKER_FAILED = "worker_failed"
     PLANNER_ERROR = "planner_error"
+    MODEL_EXCHANGE_CAPTURE_FAILED = "model_exchange_capture_failed"
     CANCELLED = "cancelled"
     DEADLINE_EXCEEDED = "deadline_exceeded"  # 실행 전체 시간(max_run_seconds - 예약분) 소진
     PERMISSION_DENIED = "permission_denied"
@@ -1090,6 +1126,7 @@ def derive_objective_outcome(
         EngineStopReason.PLANNER_ABORTED,
         EngineStopReason.PLANNER_ERROR,
         EngineStopReason.WORKER_FAILED,
+        EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED,
     }:
         return ObjectiveOutcome.FAILED
     return ObjectiveOutcome.INCOMPLETE
