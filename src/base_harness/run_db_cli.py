@@ -231,13 +231,18 @@ def main(argv=None):
         ("events", "show a page of public events in sequence order"),
         ("capture-graph", "list observed public response edges since a capture cursor"),
         ("capture-graph-review", "delegate model-assisted reporting over a settled DB snapshot"),
+        ("model-exchanges", "read the private model exchange records for a run"),
         ("revisions", "list published revisions and identify the current revision"),
         ("export", "write a published report to standard output"),
     ):
         command = commands.add_parser(name, help=help_text)
+        if name == "model-exchanges":
+            command.add_argument("run_dir", type=Path)
+            continue
         command.add_argument("database", type=Path, help="standalone public run database")
         if name == "capture-graph-review":
             command.add_argument("--provider-file", type=Path, required=True)
+            command.add_argument("--run-dir", type=Path, help="original run directory for capture")
         if name in {"events", "capture-graph"}:
             command.add_argument("--after", type=_integer(0, 2**63 - 1), default=0)
             command.add_argument("--limit", type=_integer(1, 100), default=50)
@@ -247,6 +252,14 @@ def main(argv=None):
             command.add_argument("--revision", type=_integer(0, 9999), help="default: current")
             command.add_argument("--format", choices=("json", "md"), default="json")
     args = parser.parse_args(argv)
+    if args.command == "model-exchanges":
+        from base_harness.model.exchanges import read_exchanges
+
+        try:
+            print(json.dumps({"attempts": read_exchanges(args.run_dir)}, allow_nan=False))
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+            parser.exit(1, "run-db: cannot read private model exchange records\n")
+        return 0
     try:
         # Normalize directory aliases (e.g. macOS /tmp), not the archive itself.
         args.database = args.database.parent.resolve(strict=True) / args.database.name
@@ -278,7 +291,14 @@ def main(argv=None):
 
             try:
                 config = HarnessConfig.from_env(provider_file=args.provider_file)
-                result = review_capture_graph(archive, OpenAICompatClient(config.model))
+                result = review_capture_graph(
+                    archive,
+                    OpenAICompatClient(
+                        config.model, capture_transport=config.capture_model_exchanges
+                    ),
+                    run_dir=args.run_dir,
+                    capture_model_exchanges=config.capture_model_exchanges,
+                )
             except HarnessError:
                 parser.exit(1, "run-db: model-assisted review unavailable\n")
         elif args.command == "events":

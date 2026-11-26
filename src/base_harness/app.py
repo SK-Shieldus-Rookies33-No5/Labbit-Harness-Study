@@ -32,6 +32,7 @@ from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.errors import (
     ModelError,
+    ModelExchangeCaptureError,
     PermissionRequestDenied,
     ToolRegistrationError,
     TrafficReadWait,
@@ -40,6 +41,7 @@ from base_harness.errors import (
 )
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import OpenAICompatClient
+from base_harness.model.exchanges import ExchangeCapture
 from base_harness.planner import (
     Plan,
     Planner,
@@ -706,7 +708,9 @@ class Harness:
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
-        self._model = model if model is not None else OpenAICompatClient(config.model)
+        self._model = model if model is not None else OpenAICompatClient(
+            config.model, capture_transport=config.capture_model_exchanges
+        )
         self._store = store if store is not None else TransactionStore()
         self._xss_observations = (
             xss_observations if xss_observations is not None else XssObservationStore()
@@ -816,18 +820,30 @@ class Harness:
         run_id: str | None = None,
         scan_check: str = "",
         scan_target: str = "",
+        exchange_dir: Path | None = None,
     ) -> RunOutput:
         out_dir = out_dir if out_dir is not None else self._config.log_dir
         effective_run_id = run_id if run_id is not None else uuid4().hex
+        model = self._model
+        capture = ExchangeCapture.for_models(
+            self._config.capture_model_exchanges,
+            exchange_dir if exchange_dir is not None else out_dir / effective_run_id,
+            model,
+        )
+        model = ExchangeCapture.bind(model, capture)
         active_store = store if store is not None else self._store
         active_observations = observations if observations is not None else self._xss_observations
         log_path = out_dir / f"{effective_run_id}.events.jsonl"
         transactions_path = out_dir / f"{effective_run_id}.transactions.jsonl"
         browser_observations_path = out_dir / f"{effective_run_id}.browser-observations.jsonl"
         try:
-            with JsonlEventLog(log_path, effective_run_id) as sink:
+            with JsonlEventLog(log_path, effective_run_id) as raw_sink:
+                sink = (
+                    _ForwardingEventSink(raw_sink, effective_run_id, None, lambda: capture.keys)
+                    if capture is not None else raw_sink
+                )
                 loop = AgentLoop(
-                    self._model,
+                    model,
                     catalog,
                     executor,
                     sink,
@@ -843,6 +859,8 @@ class Harness:
                     scan_check=scan_check,
                     scan_target=scan_target,
                 )
+                if capture is not None:
+                    result = _mask_worker_result(result, capture.keys)
             active_store.export(effective_run_id, transactions_path)
             active_observations.export(effective_run_id, browser_observations_path)
         finally:
@@ -863,10 +881,17 @@ class Harness:
         *,
         planner_model: ModelClient | None = None,
         limits: PlannerLimits | None = None,
+        run_dir: Path | None = None,
     ) -> Plan:
         """Generate a validated plan from the injected tool registry, without executing tools."""
+        model = planner_model if planner_model is not None else self._model
+        capture = ExchangeCapture.for_models(
+            self._config.capture_model_exchanges,
+            run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
+            model,
+        )
         return Planner(
-            planner_model if planner_model is not None else self._model,
+            ExchangeCapture.bind(model, capture),
             self._registry,
             limits=limits,
             loop_limits=self._config.loop,
@@ -880,6 +905,10 @@ class Harness:
         out_dir: Path | None = None,
     ) -> PlanOutput:
         """Validate every task first, then stop on the first incomplete task loop."""
+        directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
+        return self._run_plan(plan, limits, directory)
+
+    def _run_plan(self, plan: Plan, limits: PlannerLimits | None, directory: Path) -> PlanOutput:
         snapshot = worker_profiles.load_snapshot()
         plan = Planner(
             self._model,
@@ -889,7 +918,6 @@ class Harness:
             snapshot=snapshot,
         ).validate(plan)
         outputs: dict[str, RunOutput] = {}
-        directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
         for task in plan.tasks:
             profile = snapshot.profiles[task.profile_id]
             catalog, executor = _task_tooling(
@@ -898,6 +926,7 @@ class Harness:
             output = self._run(
                 task.task,
                 out_dir=directory,
+                exchange_dir=directory,
                 catalog=catalog,
                 executor=executor,
                 capability_digest=snapshot.digest,
@@ -931,8 +960,11 @@ class Harness:
         out_dir: Path | None = None,
     ) -> PlanOutput:
         """Plan and execute independent tasks with the existing policy-protected AgentLoop."""
-        plan = self.plan(objective, planner_model=planner_model, limits=limits)
-        return self.run_plan(plan, limits=limits, out_dir=out_dir)
+        if self._config.capture_model_exchanges and not ExchangeCapture.supports(self._model):
+            raise ModelExchangeCaptureError()
+        directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
+        plan = self.plan(objective, planner_model=planner_model, limits=limits, run_dir=directory)
+        return self._run_plan(plan, limits, directory)
 
     def run_scan(
         self, requests: Sequence[ScanRequest], *, out_dir: Path | None = None
@@ -975,6 +1007,7 @@ class Harness:
         state: ExplorationState | None = None,
         *,
         planner_model: ModelClient | None = None,
+        run_dir: Path | None = None,
     ) -> PlannerDecision:
         """Plan one iterative round against current exploration state and validated scope."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
@@ -982,8 +1015,14 @@ class Harness:
         scoped_executor = DefaultToolExecutor(
             self._registry, DefaultPolicyGuard(scoped_policy), self._config.tools
         )
+        model = planner_model if planner_model is not None else self._model
+        capture = ExchangeCapture.for_models(
+            self._config.capture_model_exchanges,
+            run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
+            model,
+        )
         return Planner(
-            planner_model if planner_model is not None else self._model,
+            ExchangeCapture.bind(model, capture),
             self._registry,
             loop_limits=self._config.loop,
         ).decide(
@@ -1033,12 +1072,23 @@ class Harness:
         result = engine.run(
             objective_spec,
             settlement_store=SettlementStore(events_path),
-            publish_result=lambda r: reports.update(_write_engine_reports(r, run_dir)),
+            publish_result=lambda r: reports.update(
+                _write_engine_reports(r, run_dir, provider_keys=self._provider_keys(planner_model))
+            ),
             run_id=run_id,
             cancel_token=cancel_token,
             on_event=on_event,
         )
         return replace(result, events_path=str(events_path), reports=reports)
+
+    def _provider_keys(self, planner_model: ModelClient | None) -> tuple[str, ...]:
+        if not self._config.capture_model_exchanges:
+            return ()
+        return tuple({
+            model.exchange_api_key
+            for model in (self._model, planner_model)
+            if type(model) is OpenAICompatClient and model.can_capture_exchanges
+        })
 
     def create_manager(
         self,
@@ -1085,7 +1135,10 @@ class Harness:
 
         def on_complete(result: EngineRunResult, run_dir: Path) -> tuple[dict[str, str], str]:
             events_path = str(run_dir / NAME)
-            reports = _write_engine_reports(result, run_dir, events_path=events_path)
+            reports = _write_engine_reports(
+                result, run_dir, events_path=events_path,
+                provider_keys=self._provider_keys(planner_model),
+            )
             return reports, events_path
 
         def revalidate_cb(
@@ -1386,6 +1439,12 @@ class Harness:
         snapshot: CapabilitySnapshot | None = None,
     ) -> ExplorationEngine:
         snapshot = snapshot or worker_profiles.load_snapshot()
+        planning_model = planner_model if planner_model is not None else self._model
+        capture = ExchangeCapture.for_models(
+            self._config.capture_model_exchanges, run_dir, planning_model, self._model
+        )
+        planning_model = ExchangeCapture.bind(planning_model, capture)
+        worker_model = ExchangeCapture.bind(self._model, capture)
         effective_proxy = (
             self._use_http_proxy
             if use_http_proxy is None
@@ -1498,14 +1557,14 @@ class Harness:
             )
             run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
             planner = Planner(
-                planner_model if planner_model is not None else self._model,
+                planning_model,
                 run_registry,
                 snapshot=snapshot,
                 loop_limits=self._config.loop,
             )
             worker = _LoopIntentWorker(
                 snapshot=snapshot,
-                model=self._model,
+                model=worker_model,
                 registry=run_registry,
                 executor=run_executor,
                 store=run_store,
@@ -1517,10 +1576,12 @@ class Harness:
                 candidate_policy=scoped_policy,
                 document_hashes=spec.document_hashes,
                 trusted_xss_verifiers=False,
+                provider_keys=capture.keys if capture is not None else (),
             )
             return _ResourceScopedEngine(
                 planner=planner,
                 worker=worker,
+                model_capture=capture,
                 planner_executor=run_executor,
                 permission_gate=lambda requests: permission_gate(requests, run_guard),
                 permission_recovery_gate=lambda requests, commit, details: permission_gate(
@@ -1568,14 +1629,14 @@ class Harness:
         run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
-            planner_model if planner_model is not None else self._model,
+            planning_model,
             run_registry,
             snapshot=snapshot,
             loop_limits=self._config.loop,
         )
         worker = _LoopIntentWorker(
             snapshot=snapshot,
-            model=self._model,
+            model=worker_model,
             registry=run_registry,
             executor=run_executor,
             store=run_store,
@@ -1586,6 +1647,7 @@ class Harness:
             scope=spec.scope,
             candidate_policy=scoped_policy,
             document_hashes=spec.document_hashes,
+            provider_keys=capture.keys if capture is not None else (),
             experiment_auth_name=(
                 self._worker_auth_header[0] if self._worker_auth_header is not None else None
             ),
@@ -1649,6 +1711,7 @@ class Harness:
         return _ResourceScopedEngine(
             planner=planner,
             worker=worker,
+            model_capture=capture,
             planner_executor=run_executor,
             permission_gate=lambda requests: permission_gate(requests, run_guard, proxy_guard),
             permission_recovery_gate=lambda requests, commit, details: permission_gate(
@@ -1699,6 +1762,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         operator_auth_origins: frozenset[str] = frozenset(),
         document_reader: Callable[[str, str], str] | None = None,
         permission_approval_mode: str = "interactive",
+        model_capture: ExchangeCapture | None = None,
     ) -> None:
         super().__init__(
             planner,
@@ -1711,6 +1775,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             permission_recovery_gate=permission_recovery_gate,
             document_reader=document_reader,
             permission_approval_mode=permission_approval_mode,
+            model_capture=model_capture,
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
@@ -2031,11 +2096,14 @@ class _WorkerSecrets:
     tools for evidence verification.
     """
 
-    def __init__(self, store: TransactionStore, worker_run_id: str) -> None:
+    def __init__(
+        self, store: TransactionStore, worker_run_id: str, provider_keys: Sequence[str] = ()
+    ) -> None:
         self._store = store
         self._worker_run_id = worker_run_id
         self._seen = -1
         self._secrets: tuple[str, ...] = ()
+        self._provider_keys = tuple(provider_keys)
 
     def __call__(self) -> tuple[str, ...]:
         ids = self._store.ids(self._worker_run_id)
@@ -2043,7 +2111,7 @@ class _WorkerSecrets:
             records = (self._store.get(self._worker_run_id, tx_id) for tx_id in ids)
             self._secrets = harvest_record_secrets(r for r in records if r is not None)
             self._seen = len(ids)
-        return self._secrets
+        return self._provider_keys + self._secrets
 
 
 def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
@@ -2217,6 +2285,7 @@ class _LoopIntentWorker:
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
+        provider_keys: Sequence[str] = (),
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -2232,6 +2301,7 @@ class _LoopIntentWorker:
         self._document_hashes = dict(document_hashes or {})
         self._experiment_auth_name = experiment_auth_name
         self._trusted_xss_verifiers = trusted_xss_verifiers
+        self._provider_keys = provider_keys
 
     def enable_operator_php_session(self, origin: str) -> None:
         """Tell workers the non-secret context ID without exposing the session value."""
@@ -2325,7 +2395,7 @@ class _LoopIntentWorker:
                 ),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):
-                known_secrets = _WorkerSecrets(self._store, worker_run_id)
+                known_secrets = _WorkerSecrets(self._store, worker_run_id, self._provider_keys)
                 sink = _ForwardingEventSink(
                     raw_sink,
                     worker_run_id,
@@ -2697,7 +2767,8 @@ def _merge_revalidation_snapshots(result: EngineRunResult, reval_report: Any) ->
 
 
 def _write_engine_reports(
-    result: EngineRunResult, run_dir: Path, *, events_path: str = ""
+    result: EngineRunResult, run_dir: Path, *, events_path: str = "",
+    provider_keys: Sequence[str] = (),
 ) -> dict[str, str]:
     run_dir.mkdir(parents=True, exist_ok=True)
     enriched = replace(
@@ -2706,6 +2777,8 @@ def _write_engine_reports(
     )
     archive = RunDB(run_dir / NAME)
     archive.initialize(result.run_id)
+    report_json = render_report_json(enriched)
+    report_md = sanitize_output_markdown(render_report_markdown(enriched), enriched)
     archive.publish(
         result.run_id,
         0,
@@ -2719,8 +2792,8 @@ def _write_engine_reports(
             "vulnerabilities_count": len(result.vulnerabilities),
             "evidence_snapshots_count": len(result.evidence_snapshots),
         },
-        render_report_json(enriched).encode(),
-        sanitize_output_markdown(render_report_markdown(enriched), enriched).encode(),
+        mask_known_secrets(report_json, provider_keys).encode(),
+        mask_known_secrets(report_md, provider_keys).encode(),
         previous=None,
     )
     reports = {"run_db": str(archive.path)}

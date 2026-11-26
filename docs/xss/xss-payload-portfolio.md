@@ -1,6 +1,8 @@
 # XSS 실행 확인 구문 포트폴리오
 
-수정 일시: 2026-11-25 15:33 KST (UTC+09:00)
+수정 일시: 2026-11-26 10:40 KST (UTC+09:00)
+
+기본 모델 교환 기록과 호환되지 않는 예제 명령이 있다. `model_exchange_capture_failed`는 대상 점검 결과가 아니다. [해당 예제와 중단 시점](../../README.md#xss-url-점검-선택)을 먼저 확인한다.
 
 사용자가 이전에 제공한 구문 목록과 [PayloadsAllTheThings XSS Intruders](https://github.com/swisskyrepo/PayloadsAllTheThings/tree/08ea40e77db3f42ef8f20c65196f3936a19b6c86/XSS%20Injection/Intruders)의 태그 구분자·이벤트·JavaScript 문맥 예시를 검토했다. 참고한 자료의 구문을 일괄 복사하지 않고, 같은 페이지에서 고유한 **로컬 실행 신호**를 만드는 고정 템플릿으로 재구성했다. 이전 사용자 제공 원문의 출처·라이선스는 확인되지 않았으므로 저장소에 게시하지 않는다. 스캐너는 참고 파일을 내려받아 자동 재생하지 않는다.
 

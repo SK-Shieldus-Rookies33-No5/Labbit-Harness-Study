@@ -25,6 +25,15 @@ class ModelError(HarnessError):
         self.retryable = retryable
 
 
+class ModelExchangeCaptureError(HarnessError):
+    """The run cannot safely continue after a private audit failure."""
+
+    code = "model_exchange_capture_failed"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
 class ToolRegistrationError(HarnessError):
     """도구 정의가 잘못됨(이름 중복, 스키마 오류). 등록 시점에 던진다."""
 

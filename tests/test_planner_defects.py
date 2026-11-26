@@ -794,7 +794,11 @@ def _stalled_planner(payload: dict[str, Any]) -> ModelResponse:
 
 
 def _basic_harness(tmp_path: Path, model: Any, tools: list[ToolSpec] | None = None) -> Harness:
-    return Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=tools or [])
+    return Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
+        model=model,
+        tools=tools or [],
+    )
 
 
 def test_plan003_basalt_shape_no_progress_with_budget_left_is_incomplete_end_to_end(

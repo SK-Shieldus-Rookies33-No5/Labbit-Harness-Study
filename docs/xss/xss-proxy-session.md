@@ -1,5 +1,9 @@
 # XSS 점검에서 프록시로 PHPSESSID 전달
 
+수정 일시: 2026-11-26 10:40 KST (UTC+09:00)
+
+기본 모델 교환 기록과 호환되지 않는 예제 명령이 있다. `model_exchange_capture_failed`는 대상 점검 결과가 아니다. [해당 예제와 중단 시점](../../README.md#xss-url-점검-선택)을 먼저 확인한다.
+
 기존 로그인 브라우저가 **정확한 점검 GET**을 Harness의 로컬 프록시로 보내면,
 프록시는 그 요청의 `PHPSESSID` 하나를 실행 중 메모리의 `AuthContextStore`에
 등록한다. XSS 도구에는 쿠키 원문 대신 `auth_context_id`만 전달한다.

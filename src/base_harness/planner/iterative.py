@@ -13,7 +13,14 @@ from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
 from base_harness.prompts import load_prompt
-from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
+from base_harness.protocols import (
+    EventSink,
+    ModelClient,
+    ToolCatalog,
+    ToolExecutor,
+    complete_phase,
+    decision_outcome,
+)
 from base_harness.types import (
     EventType,
     ExplorationState,
@@ -422,19 +429,23 @@ def run_finalize_call(
 ) -> str:
     """One tool-free model call; reject tool calls, non-STOP finish, or blank/oversized text."""
     try:
-        response = model.complete(messages, [])
+        response = complete_phase(model, "planner_finalize", messages, [])
     except DeadlineExceeded:
         raise  # a time budget is not a planner failure: the engine classifies it
     except ModelError as exc:
         raise error_cls(f"final synthesis model failed: {exc}") from exc
     if response.finish_reason is not FinishReason.STOP:
+        decision_outcome(model, "not_checked", "rejected")
         raise error_cls(f"final synthesis did not finish normally: {response.finish_reason}")
     if response.message.role != "assistant" or response.message.tool_calls:
+        decision_outcome(model, "not_checked", "rejected")
         raise error_cls("final synthesis must be assistant text without tool calls")
     text = response.message.content
     if not isinstance(text, str) or not text.strip():
+        decision_outcome(model, "invalid", "rejected")
         raise error_cls("final synthesis was blank")
     if len(text) > max_chars:
+        decision_outcome(model, "invalid", "rejected")
         raise error_cls("final synthesis exceeds max_plan_chars")
     return text
 
@@ -454,14 +465,16 @@ def run_planner_conversation(
     planner_tools = spec.constraints.planner_tools
     if not planner_tools:
         try:
-            response = model.complete(messages, [])
+            response = complete_phase(model, "planner_decision", messages, [])
         except DeadlineExceeded:
             raise
         except ModelError as exc:
             raise error_cls(f"planning model failed: {exc}") from exc
         if response.finish_reason is not FinishReason.STOP:
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
         if response.message.role != "assistant" or response.message.tool_calls:
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner decision must be assistant JSON without tool calls")
         return response.message.content, 1, 0
 
@@ -505,8 +518,9 @@ def run_planner_conversation(
             # more pages or the model has not used its tool-call allowance.
             require_decision = True
         try:
-            response = model.complete(
-                messages, [] if require_decision or graph_exhausted else tool_schemas
+            response = complete_phase(
+                model, "planner_decision", messages,
+                [] if require_decision or graph_exhausted else tool_schemas,
             )
             if graph_exhausted:
                 tool_free_decision_attempts += 1
@@ -515,17 +529,22 @@ def run_planner_conversation(
         except ModelError as exc:
             raise error_cls(f"planning model failed: {exc}") from exc
         if response.finish_reason is FinishReason.LENGTH:
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision truncated: {response.finish_reason}")
         if response.message.role != "assistant":
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner response must have assistant role")
         if not response.message.tool_calls:
             if response.finish_reason is not FinishReason.STOP:
+                decision_outcome(model, "not_checked", "rejected")
                 raise error_cls(
                     f"planner decision did not finish normally: {response.finish_reason}"
                 )
             return response.message.content, step, tool_calls_used
         if step == max_steps:
+            decision_outcome(model, "not_checked", "rejected")
             raise PlannerRoundBudgetExhausted(max_steps)
+        decision_outcome(model, "not_applicable", "tool_step")
         if require_decision:
             # Some model providers still return a tool call after tools=[] was sent.
             # Close each call with a synthetic result so the next stateless request
