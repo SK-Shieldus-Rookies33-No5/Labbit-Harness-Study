@@ -84,6 +84,18 @@
     .provider-switch { display: flex; align-items: center; gap: 9px; min-width: 0; }
     .provider-switch label { margin: 0; color: var(--quiet); font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .1em; }
     .provider-switch select { width: 194px; min-height: 35px; padding: 6px 27px 6px 11px; border-radius: 8px; font-size: 11px; background-position: calc(100% - 15px) 14px, calc(100% - 10px) 14px; }
+    .key-settings { position: relative; font-size: 11px; }
+    .key-settings summary { list-style: none; cursor: pointer; color: var(--accent); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: rgba(20, 33, 44, .72); white-space: nowrap; }
+    .key-settings summary::-webkit-details-marker { display: none; }
+    .key-settings[open] summary { border-color: var(--accent); }
+    .key-panel { position: absolute; z-index: 10; right: 0; top: calc(100% + 8px); width: 300px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: #15212b; box-shadow: 0 18px 38px rgba(0,0,0,.38); }
+    .key-panel label { display: block; margin-bottom: 8px; color: var(--text); font-weight: 700; }
+    .key-panel input { width: 100%; min-height: 36px; }
+    .key-panel p { margin: 9px 0 0; color: var(--quiet); line-height: 1.5; }
+    .key-actions { display: flex; gap: 7px; margin-top: 10px; }
+    .key-actions button { flex: 1; min-height: 34px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: #20313b; font-size: 11px; font-weight: 700; }
+    .key-actions button:hover:not(:disabled) { border-color: var(--accent); }
+    #api-key-status.error { margin-top: 9px; }
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .eyebrow { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 780; letter-spacing: .18em; }
     h1 { margin: 11px 0 5px; font-size: clamp(42px, 5vw, 58px); line-height: 1; font-weight: 760; letter-spacing: -.065em; }
@@ -251,7 +263,7 @@
 </head>
 <body>
   <main class="shell">
-    <div class="topline"><div class="brand"><span class="mark"><img src="labbit-mascot.png" alt="" width="1280" height="1280"></span><span>LABBIT</span></div><div class="top-controls"><span class="local">LOCAL CONSOLE</span><div class="provider-switch"><label for="provider">MODEL</label><select id="provider" form="run-form" aria-describedby="provider-description"><option value="">서버 기본 모델</option></select><span id="provider-description" class="sr-only" aria-live="polite">사용할 API 연결을 불러오는 중입니다.</span></div></div></div>
+    <div class="topline"><div class="brand"><span class="mark"><img src="labbit-mascot.png" alt="" width="1280" height="1280"></span><span>LABBIT</span></div><div class="top-controls"><span class="local">LOCAL CONSOLE</span><div class="provider-switch"><label for="provider">MODEL</label><select id="provider" form="run-form" aria-describedby="provider-description"><option value="">서버 기본 모델</option></select><span id="provider-description" class="sr-only" aria-live="polite">사용할 API 연결을 불러오는 중입니다.</span></div><details class="key-settings" id="key-settings"><summary>API KEY</summary><div class="key-panel"><label for="openai-key">OpenAI API 키</label><input id="openai-key" type="password" autocomplete="off" spellcheck="false" placeholder="키 입력"><div class="key-actions"><button type="button" id="save-openai-key">적용</button><button type="button" id="clear-openai-key">제거</button></div><p>키는 이 서버의 메모리에만 보관되며 서버를 종료하면 지워집니다.</p><p id="api-key-status" role="status" aria-live="polite"></p></div></details></div></div>
     <header class="hero"><img src="labbit-logo.png" alt="Labbit 팀 로고" width="2172" height="724"></header>
     <nav class="stages" aria-label="점검 단계">
       <div class="stage active" data-stage="0" aria-current="step"><span class="stage-index">01</span><span>INPUT</span></div>
@@ -313,6 +325,9 @@
       const start = $("start");
       const cancel = $("cancel");
       const provider = $("provider");
+      const openaiKey = $("openai-key");
+      const saveOpenaiKey = $("save-openai-key");
+      const clearOpenaiKey = $("clear-openai-key");
       const stages = [...document.querySelectorAll(".stage")];
       const badge = $("badge");
       const events = $("events");
@@ -341,7 +356,7 @@
       function showError(message) { const el = $("form-error"); el.textContent = message; el.hidden = false; }
       function clearError() { const el = $("form-error"); el.hidden = true; el.textContent = ""; }
       function setBadge(label, kind) { badge.textContent = label; badge.className = "badge" + (kind ? " " + kind : ""); }
-      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; cancel.disabled = !isBusy || !runId; }
+      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; cancel.disabled = !isBusy || !runId; saveOpenaiKey.disabled = isBusy; clearOpenaiKey.disabled = isBusy; }
       function showProviderDescription() {
         const choice = providerCatalog.get(provider.value);
         const description = choice
@@ -436,6 +451,28 @@
         const body = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(body.error?.message || `요청 실패 (HTTP ${response.status})`);
         return body;
+      }
+      async function changeOpenaiKey(clear) {
+        if (saveOpenaiKey.disabled || clearOpenaiKey.disabled) return;
+        const api_key = clear ? "" : openaiKey.value;
+        openaiKey.value = "";
+        if (!clear && !api_key) { setText("api-key-status", "키를 입력해 주세요."); return; }
+        saveOpenaiKey.disabled = true; clearOpenaiKey.disabled = true;
+        setText("api-key-status", "설정을 변경하는 중입니다.");
+        try {
+          await request("/providers/openai/key", {
+            method: clear ? "DELETE" : "PUT",
+            ...(clear ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ api_key }) })
+          });
+          await loadProviders();
+          setText("api-key-status", clear ? "OpenAI 키가 제거됐습니다." : "OpenAI API를 사용할 수 있습니다.");
+        } catch (error) {
+          setText("api-key-status", error.message || "키 설정에 실패했습니다.");
+        } finally {
+          openaiKey.value = "";
+          saveOpenaiKey.disabled = start.disabled;
+          clearOpenaiKey.disabled = start.disabled;
+        }
       }
       function readUrls() {
         const lines = $("targets").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -683,6 +720,9 @@
         $("criteria-note").hidden = Boolean($("criteria").value.trim()) || $("xss-browser").checked;
       });
       provider.addEventListener("change", showProviderDescription);
+      saveOpenaiKey.addEventListener("click", () => changeOpenaiKey(false));
+      clearOpenaiKey.addEventListener("click", () => changeOpenaiKey(true));
+      window.addEventListener("pageshow", () => { openaiKey.value = ""; });
       if (location.protocol === "file:") {
         setBadge("서버 연결 필요", "failed");
         setText("status-message", "이 HTML 파일을 직접 열어 하네스 서버에 연결되지 않았습니다.");

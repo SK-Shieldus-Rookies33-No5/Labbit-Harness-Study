@@ -5,7 +5,8 @@ Run from the repository root::
     PYTHONPATH=src .venv/bin/python examples/05_local_ui/run_ui.py \
         --allowed-host lab.eqst.co.kr:8083
 
-The selected provider can change for each run; credentials stay in the environment.
+The selected provider can change for each run. The OpenAI key can be provided
+through the local UI and remains in server memory only.
 Target hosts must be explicitly added with ``--allowed-host`` when they are not local.
 """
 
@@ -230,6 +231,16 @@ def main(argv: list[str] | None = None) -> int:
             except KeyError:
                 raise ConfigError("selected provider is unavailable") from None
 
+        def configure_openai_key(api_key: str | None) -> None:
+            if api_key is None:
+                models.pop("openai", None)
+                return
+            openai_config = HarnessConfig.from_env(
+                env={"OPENAI_API_KEY": api_key},
+                provider_file=_ROOT / "providers/openai-gpt-6-luna.json",
+            )
+            models["openai"] = OpenAICompatClient(openai_config.model)
+
         approval_broker = LocalApprovalBroker()
         manager = Harness(
             config,
@@ -249,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
             approval_broker=approval_broker,
             providers=choices,
             default_provider_id=default_id,
+            provider_key_configurer=configure_openai_key,
         ).start()
         ui_url = f"{server.url}/ui"
         print(f"LABBIT 점검 화면: {ui_url}", flush=True)

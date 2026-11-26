@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -165,6 +166,105 @@ def test_ui_provider_loader_marks_missing_keys_unavailable(tmp_path):
     assert "THIRDSECRET" not in json.dumps([choice.public() for choice in choices])
 
 
+def test_openai_key_is_memory_only_and_switches_model(tmp_path):
+    local = _RecordingModel("local")
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _BlockingModel(_RecordingModel):
+        def complete(self, messages, tools):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=5)
+            return super().complete(messages, tools)
+
+    cloud = _BlockingModel("cloud")
+    models = {"local": local}
+    observed_keys: list[str | None] = []
+    marker = "TEST_SECRET_KEY_9b5c1d"
+
+    def configure_key(key: str | None) -> None:
+        observed_keys.append(key)
+        if key is None:
+            models.pop("openai", None)
+        else:
+            models["openai"] = cloud
+
+    manager = Harness(HarnessConfig(log_dir=tmp_path), model=local).create_manager(
+        out_dir=tmp_path,
+        max_concurrent_runs=1,
+        model_resolver=lambda spec: models[spec.metadata["_ui_provider_id"]],
+    )
+    try:
+        with (
+            LocalRunServer(
+                manager, ServerConfig(),
+                providers=(
+                    ProviderChoice("openai", "OpenAI", available=False, model="gpt-6-luna"),
+                    ProviderChoice("local", "Local", model="local-test"),
+                ),
+                default_provider_id="local",
+                provider_key_configurer=configure_key,
+            ) as server,
+            httpx.Client(base_url=server.url, trust_env=False, timeout=5) as client,
+        ):
+            origin = server.url
+            denied = client.put("/providers/openai/key", json={"api_key": marker})
+            assert denied.status_code == 403
+            denied = client.put(
+                "/providers/openai/key", headers={"Origin": "https://attacker.test"},
+                json={"api_key": marker},
+            )
+            assert denied.status_code == 403
+            assert observed_keys == []
+            added = client.put(
+                "/providers/openai/key", headers={"Origin": origin},
+                json={"api_key": marker},
+            )
+            assert added.status_code == 200, added.text
+            assert added.json()["available"] is True
+            assert marker not in added.text
+            listing = client.get("/providers")
+            assert listing.json()["default_provider"] == "openai"
+            openai = next(
+                row for row in listing.json()["providers"] if row["id"] == "openai"
+            )
+            assert openai["available"]
+            assert marker not in listing.text
+            started = client.post(
+                "/runs", json={
+                    "objective": "Inspect local task", "provider_id": "openai",
+                    "background": True,
+                }
+            )
+            assert started.status_code == 201, started.text
+            assert entered.wait(timeout=5)
+            blocked = client.delete("/providers/openai/key", headers={"Origin": origin})
+            assert blocked.status_code == 409
+            assert observed_keys == [marker]
+            release.set()
+            _wait_terminal(client, started.json()["run_id"])
+            assert cloud.planner_calls == 2
+            assert local.calls == 0
+            snapshot = manager.get_snapshot(started.json()["run_id"])
+            assert marker not in json.dumps(snapshot, default=str)
+            assert not any(
+                marker.encode() in path.read_bytes()
+                for path in tmp_path.rglob("*") if path.is_file()
+            )
+            cleared = client.delete("/providers/openai/key", headers={"Origin": origin})
+            assert cleared.status_code == 200
+            assert cleared.json()["available"] is False
+            assert cleared.json()["default_provider"] == "local"
+            assert client.post(
+                "/runs", json={"objective": "Denied", "provider_id": "openai"}
+            ).status_code == 409
+            assert observed_keys == [marker, None]
+    finally:
+        release.set()
+        manager.shutdown(wait=True)
+
+
 def test_browser_provider_selection_reaches_planner_and_worker(tmp_path):
     sync_api = pytest.importorskip("playwright.sync_api")
     first = _RecordingModel("first")
@@ -226,6 +326,62 @@ def test_browser_provider_selection_reaches_planner_and_worker(tmp_path):
                 assert first.worker_calls == 1
                 assert second.planner_calls == 2
                 assert second.worker_calls == 1
+            finally:
+                browser.close()
+    finally:
+        manager.shutdown(wait=True)
+
+
+def test_browser_can_register_and_remove_openai_key(tmp_path):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    local = _RecordingModel("local")
+    models = {"local": local}
+    manager = Harness(HarnessConfig(log_dir=tmp_path), model=local).create_manager(
+        out_dir=tmp_path,
+        model_resolver=lambda spec: models[spec.metadata["_ui_provider_id"]],
+    )
+
+    def configure_key(key: str | None) -> None:
+        if key is None:
+            models.pop("openai", None)
+        else:
+            models["openai"] = _RecordingModel("openai")
+
+    try:
+        with (
+            LocalRunServer(
+                manager, ServerConfig(),
+                providers=(
+                    ProviderChoice("openai", "OpenAI", available=False, model="gpt-6-luna"),
+                    ProviderChoice("local", "Local"),
+                ),
+                default_provider_id="local",
+                provider_key_configurer=configure_key,
+            ) as server,
+            sync_api.sync_playwright() as playwright,
+        ):
+            try:
+                browser = playwright.chromium.launch(headless=True)
+            except sync_api.Error as exc:
+                if "Executable doesn't exist" in str(exc):
+                    pytest.skip("local Chromium is not installed")
+                raise
+            try:
+                page = browser.new_page()
+                page.goto(f"{server.url}/ui")
+                page.locator('#provider option[value="openai"]').wait_for(state="attached")
+                assert page.locator('#provider option[value="openai"]').is_disabled()
+                page.locator("#key-settings summary").click()
+                page.fill("#openai-key", "TEST_BROWSER_SECRET_1234")
+                page.click("#save-openai-key")
+                page.get_by_text("OpenAI API를 사용할 수 있습니다.").wait_for()
+                assert page.locator("#openai-key").input_value() == ""
+                assert page.locator("#provider").input_value() == "openai"
+                assert page.locator('#provider option[value="openai"]').is_enabled()
+                page.click("#clear-openai-key")
+                page.get_by_text("OpenAI 키가 제거됐습니다.").wait_for()
+                assert page.locator('#provider option[value="openai"]').is_disabled()
+                assert page.locator("#provider").input_value() == "local"
             finally:
                 browser.close()
     finally:

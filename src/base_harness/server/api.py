@@ -33,6 +33,7 @@ from base_harness.auth_contract import (
 )
 from base_harness.engine import RunManager
 from base_harness.errors import (
+    ConfigError,
     EngineError,
     HarnessError,
     PlanningError,
@@ -788,6 +789,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         providers: tuple[ProviderChoice, ...] = (),
         default_provider_id: str = "default",
         provider_switching_enabled: bool = False,
+        provider_key_configurer: Callable[[str | None], None] | None = None,
     ) -> None:
         self.manager = manager
         self.config = config
@@ -797,6 +799,8 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         self.providers = providers
         self.default_provider_id = default_provider_id
         self.provider_switching_enabled = provider_switching_enabled
+        self.provider_key_configurer = provider_key_configurer
+        self.provider_lock = threading.Lock()
         self.connection_sem = threading.BoundedSemaphore(config.max_concurrent_connections)
         self.stream_sem = threading.BoundedSemaphore(config.max_concurrent_streams)
         self._active_lock = threading.Lock()
@@ -941,7 +945,11 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                         headers={"Allow": "GET"},
                     )
                 self._require_query(query)
-                filename = "labbit-logo.png" if parsed.path == "/labbit-logo.png" else "labbit-mascot.png"
+                filename = (
+                    "labbit-logo.png"
+                    if parsed.path == "/labbit-logo.png"
+                    else "labbit-mascot.png"
+                )
                 self._send_ui_image(filename)
                 return
 
@@ -959,7 +967,11 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {
                     "providers": [choice.public() for choice in self.server.providers],
                     "default_provider": self.server.default_provider_id,
-                })
+                }, headers={"Cache-Control": "no-store"})
+                return
+
+            if parsed.path == "/providers/openai/key" and self.server.provider_key_configurer:
+                self._handle_openai_key(method, query)
                 return
 
             if segs == ["approvals", "pending"] and self.server.approval_broker is not None:
@@ -991,7 +1003,11 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
             if segs == ["runs"]:
                 if method == "POST":
-                    self._handle_start_run(query)
+                    if self.server.provider_key_configurer:
+                        with self.server.provider_lock:
+                            self._handle_start_run(query)
+                    else:
+                        self._handle_start_run(query)
                     return
                 if method == "GET":
                     self._handle_list_runs(query)
@@ -1296,6 +1312,63 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 "server_shutting_down",
                 "server is shutting down",
+            )
+
+    def _handle_openai_key(self, method: str, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        if not _is_loopback_host(self.server.config.host):
+            raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        if method not in {"PUT", "DELETE"}:
+            raise _HttpApiError(
+                HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "PUT or DELETE required",
+                headers={"Allow": "PUT, DELETE"},
+            )
+        # Unlike ordinary run requests, a key change requires a browser Origin.
+        # This prevents a cross-site form or no-cors request from changing local credentials.
+        if len(self.headers.get_all("Origin", [])) != 1:
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "invalid_origin", "same-origin browser required"
+            )
+        api_key: str | None = None
+        if method == "PUT":
+            payload = self._require_json_object()
+            api_key = payload.get("api_key")
+            if (
+                set(payload) != {"api_key"}
+                or not isinstance(api_key, str)
+                or not api_key.isascii()
+                or not 8 <= len(api_key) <= 512
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in api_key)
+            ):
+                raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_api_key", "invalid API key")
+        with self.server.provider_lock:
+            self._require_not_shutting_down()
+            if any(not run.status.is_terminal for run in self.server.manager.list_runs()):
+                raise _HttpApiError(
+                    HTTPStatus.CONFLICT, "run_active", "finish or cancel the current run first"
+                )
+            try:
+                assert self.server.provider_key_configurer is not None
+                self.server.provider_key_configurer(api_key)
+            except (ConfigError, ValueError):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_api_key", "API key configuration failed"
+                ) from None
+            self.server.providers = tuple(
+                replace(choice, available=api_key is not None) if choice.id == "openai" else choice
+                for choice in self.server.providers
+            )
+            if api_key is not None:
+                self.server.default_provider_id = "openai"
+            elif self.server.default_provider_id == "openai":
+                self.server.default_provider_id = next(
+                    choice.id for choice in self.server.providers if choice.available
+                )
+            self._send_json(
+                HTTPStatus.OK,
+                {"provider_id": "openai", "available": api_key is not None,
+                 "default_provider": self.server.default_provider_id},
+                headers={"Cache-Control": "no-store"},
             )
 
     def _handle_start_run(self, query: dict[str, list[str]]) -> None:
@@ -2298,6 +2371,7 @@ class LocalRunServer:
         approval_broker: LocalApprovalBroker | None = None,
         providers: Sequence[ProviderChoice] | None = None,
         default_provider_id: str | None = None,
+        provider_key_configurer: Callable[[str | None], None] | None = None,
     ) -> None:
         if not isinstance(manager, (RunManager, RunManagerProtocol)):
             raise TypeError("manager must satisfy RunManagerProtocol")
@@ -2306,6 +2380,8 @@ class LocalRunServer:
         cfg = config if config is not None else ServerConfig()
         if approval_broker is not None and not _is_loopback_host(cfg.host):
             raise ValueError("local approval broker requires a loopback server")
+        if provider_key_configurer is not None and not _is_loopback_host(cfg.host):
+            raise ValueError("provider key configuration requires a loopback server")
         if owns_manager is not None:
             if type(owns_manager) is not bool:
                 raise ValueError("owns_manager must be a boolean")
@@ -2319,6 +2395,11 @@ class LocalRunServer:
             raise ValueError("providers must contain ProviderChoice entries")
         if len({item.id for item in choices}) != len(choices):
             raise ValueError("provider IDs must be unique")
+        if provider_key_configurer is not None and (
+            not any(item.id == "openai" for item in choices)
+            or not any(item.id != "openai" and item.available for item in choices)
+        ):
+            raise ValueError("OpenAI key configuration requires an available fallback provider")
         selected = default_provider_id or next(
             (item.id for item in choices if item.available), choices[0].id
         )
@@ -2332,6 +2413,7 @@ class LocalRunServer:
         self._providers = choices
         self._default_provider_id = selected
         self._provider_switching_enabled = providers is not None
+        self._provider_key_configurer = provider_key_configurer
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._httpd: _BoundedHTTPServer | None = None
@@ -2382,6 +2464,7 @@ class LocalRunServer:
                 providers=self._providers,
                 default_provider_id=self._default_provider_id,
                 provider_switching_enabled=self._provider_switching_enabled,
+                provider_key_configurer=self._provider_key_configurer,
             )
             thread = threading.Thread(
                 target=httpd.serve_forever,
