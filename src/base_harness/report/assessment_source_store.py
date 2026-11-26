@@ -4,7 +4,7 @@ import fcntl
 import hashlib
 import os
 import stat
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -117,21 +117,26 @@ def _remove_staging(root, name, folder):
     os.rmdir(name, dir_fd=root)
 
 
+def _replay_copy(private, root, name, binding, source_args):
+    target = os.stat(name, dir_fd=root, follow_symlinks=False)
+    fd = os.open(name, _DIRECTORY, dir_fd=root)
+    try:
+        _require(os.path.samestat(os.fstat(fd), target))
+        return _verify_copy(private / name, fd, binding, source_args)
+    finally:
+        os.close(fd)
+
+
 def _store_copy(origin, private, root, name, binding, source_args):
     _same_directory(private, root)
     try:
-        target = os.stat(name, dir_fd=root, follow_symlinks=False)
+        os.stat(name, dir_fd=root, follow_symlinks=False)
     except FileNotFoundError:
-        target = None
-    if target is not None:
-        fd = os.open(name, _DIRECTORY, dir_fd=root)
-        try:
-            _require(os.path.samestat(os.fstat(fd), target))
-            stored = _verify_copy(private / name, fd, binding, source_args)
-            os.fsync(root)
-            return stored
-        finally:
-            os.close(fd)
+        pass
+    else:
+        stored = _replay_copy(private, root, name, binding, source_args)
+        os.fsync(root)
+        return stored
 
     staging = f".assessment-{uuid4().hex}"
     os.mkdir(staging, 0o700, dir_fd=root)
@@ -164,6 +169,22 @@ def _store_copy(origin, private, root, name, binding, source_args):
             os.close(folder)
 
 
+def _source_binding(key, run_id, revision, expected_sha256):
+    _require(_text(key) and _text(run_id) and type(revision) is int and 0 <= revision <= 9999)
+    _require(_sha256_text(expected_sha256))
+    name = f"assessment-source-{digest(key.encode())}"
+    args = {"run_id": run_id, "revision": revision, "expected_sha256": expected_sha256}
+    return name, canonical(args).encode(), args
+
+
+@contextmanager
+def _locked_private_directory(private):
+    with open_directory(private) as root:
+        _private_directory(root)
+        fcntl.flock(root, fcntl.LOCK_EX)
+        yield root
+
+
 def freeze_assessment_source(origin, private_directory, *, key, run_id, revision, expected_sha256):
     """Install or replay a checked copy in an existing owner-only private directory.
 
@@ -171,16 +192,10 @@ def freeze_assessment_source(origin, private_directory, *, key, run_id, revision
     binding and authenticates any approval separately.
     """
     try:
-        _require(_text(key) and _text(run_id) and type(revision) is int and 0 <= revision <= 9999)
-        _require(_sha256_text(expected_sha256))
         origin = Path(origin).absolute()
         private = Path(private_directory).absolute()
-        name = f"assessment-source-{digest(key.encode())}"
-        source_args = {"run_id": run_id, "revision": revision, "expected_sha256": expected_sha256}
-        binding = canonical(source_args).encode()
-        with open_directory(private) as root:
-            _private_directory(root)
-            fcntl.flock(root, fcntl.LOCK_EX)
+        name, binding, source_args = _source_binding(key, run_id, revision, expected_sha256)
+        with _locked_private_directory(private) as root:
             stored = _store_copy(origin, private, root, name, binding, source_args)
             _same_directory(private, root)
             _private_directory(root)

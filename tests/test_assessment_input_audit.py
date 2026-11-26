@@ -1,0 +1,253 @@
+import hashlib
+import json
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict, replace
+
+import pytest
+from test_approval_publication_roundtrip import _build_public_copies
+from test_run_db_cli import snapshot
+
+from base_harness.report import assessment_input_audit as audit
+from base_harness.report.assessment_source import AssessmentSourceError
+from base_harness.report.assessment_source_store import freeze_assessment_source
+
+_FIXED = "source_fixed"
+_RECHECKED = "before_envelope"
+
+
+@pytest.fixture(scope="module")
+def archives(tmp_path_factory):
+    return _build_public_copies(tmp_path_factory.mktemp("audit-origin"))
+
+
+@pytest.fixture
+def prepared(tmp_path, archives, request):
+    paths, initial, _, _ = archives
+    selected_copy = paths[getattr(request, "param", 1)]
+    origin = tmp_path / "public.sqlite3"
+    shutil.copyfile(selected_copy, origin)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    expected = hashlib.sha256(origin.read_bytes()).hexdigest()
+    binding = audit.AssessmentInputBinding(
+        "synthetic-input", initial.run, 1, expected, "operator-fixture",
+        "independent-grant-fixture", hashlib.sha256(b"synthetic scope").hexdigest(),
+    )
+    fixed = freeze_assessment_source(
+        origin, private, key=binding.key, run_id=initial.run, revision=1, expected_sha256=expected,
+    )
+    return origin, private, binding, fixed
+
+
+def _record(private, binding, phase=_FIXED, *, operator=None):
+    check = operator if operator is not None else lambda item: item == binding
+    return audit._record_assessment_input_audit(
+        private, binding, phase=phase, verify_operator_authority=check,
+    )
+
+
+def _read(private, binding, phase=_FIXED):
+    return audit._read_assessment_input_audit(private, key=binding.key, phase=phase)
+
+
+def _database(private):
+    return private / audit._AUDIT_DIR / audit._DB
+
+
+@pytest.mark.parametrize("prepared", [0, 1], indirect=True, ids=["closed", "backup"])
+def test_audit_binds_both_observations_and_restores_with_verified_input(prepared, tmp_path):
+    public, private, binding, fixed = prepared
+    original = snapshot(public.parent)
+    source_bytes = snapshot(fixed.path.parent)
+    first = _record(private, binding)
+    final = _record(private, binding, _RECHECKED)
+    for phase, row in ((_FIXED, first), (_RECHECKED, final)):
+        assert row.binding == binding
+        assert row.phase == phase and row.recorded_at
+        assert (row.observed_sha256, row.decision_id) == (
+            hashlib.sha256(public.read_bytes()).hexdigest(), fixed.source.decision_id,
+        )
+    path = _database(private)
+    before = snapshot(path.parent)
+    assert _record(private, binding) == _read(private, binding) == first
+    assert _record(private, binding, _RECHECKED) == _read(private, binding, _RECHECKED) == final
+    assert snapshot(path.parent) == before
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert snapshot(public.parent) == original
+    assert snapshot(fixed.path.parent) == source_bytes
+
+    detached = tmp_path / "detached-audit"
+    shutil.copytree(private, detached)
+    public.unlink()
+    shutil.rmtree(private)
+    assert _read(detached, binding) == first
+    assert _read(detached, binding, _RECHECKED) == final
+    assert _record(detached, binding, _RECHECKED) == final
+    assert snapshot(_database(detached).parent) == before
+
+
+def test_audit_needs_separate_authority_and_first_observation(prepared):
+    public, private, binding, fixed = prepared
+    before = snapshot(public.parent), snapshot(fixed.path.parent)
+    seen = []
+
+    def denied(value):
+        seen.append(value)
+        return False
+
+    with pytest.raises(AssessmentSourceError):
+        _record(private, binding, operator=denied)
+    assert seen == [binding]
+    with pytest.raises(AssessmentSourceError):
+        _record(private, binding, _RECHECKED)
+    assert _read(private, binding) is None
+    assert not _database(private).exists()
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == before
+
+
+def test_audit_revalidates_fixed_copy_and_preserves_prior_records_on_conflict(prepared):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    raw = snapshot(_database(private).parent)
+    for newer in (
+        replace(binding, revision=0), replace(binding, operator_subject="other"),
+        replace(binding, authority_ref="another-grant"), replace(binding, scope_sha256="a" * 64),
+    ):
+        for phase in (_FIXED, _RECHECKED):
+            with pytest.raises(AssessmentSourceError):
+                _record(private, newer, phase)
+        assert _read(private, binding) == first
+        assert snapshot(_database(private).parent) == raw
+
+    fixed.path.chmod(0o600)
+    fixed.path.write_bytes(b"damaged")
+    fixed.path.chmod(0o400)
+    damaged = snapshot(fixed.path.parent)
+    for phase in (_FIXED, _RECHECKED):
+        with pytest.raises(AssessmentSourceError):
+            _record(private, binding, phase)
+    assert _read(private, binding, _RECHECKED) is None
+    assert snapshot(_database(private).parent) == raw
+    assert snapshot(fixed.path.parent) == damaged
+    assert hashlib.sha256(public.read_bytes()).hexdigest() == binding.expected_sha256
+
+
+def test_audit_cooperating_calls_are_serialized_and_idempotent(prepared):
+    _, private, binding, _ = prepared
+    for phase in (_FIXED, _RECHECKED):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            future = [pool.submit(_record, private, binding, phase) for _ in range(4)]
+            records = [result.result(timeout=5) for result in future]
+        assert len(set(records)) == 1
+    with closing(sqlite3.connect(_database(private))) as db:
+        assert db.execute("SELECT count(*) FROM input_audit").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("failure", ["unsafe-file", "sidecar", "wrong-schema"])
+def test_audit_storage_failures_do_not_overwrite_prior_observation(prepared, failure):
+    public, private, binding, fixed = prepared
+    _record(private, binding)
+    path = _database(private)
+    if failure == "unsafe-file":
+        path.chmod(0o644)
+    elif failure == "sidecar":
+        path.with_name(path.name + "-journal").symlink_to(fixed.path)
+    else:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("PRAGMA user_version=99")
+    protected = (snapshot(path.parent), snapshot(fixed.path.parent), snapshot(public.parent))
+    with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$"):
+        _record(private, binding, _RECHECKED)
+    actual = snapshot(path.parent), snapshot(fixed.path.parent), snapshot(public.parent)
+    assert actual == protected
+
+
+_CRASH = """
+import json, os, sqlite3, sys
+from base_harness.report import assessment_input_audit as audit
+private, raw, point, phase = sys.argv[1:]
+binding = audit.AssessmentInputBinding(**json.loads(raw))
+connect, record = sqlite3.connect, audit._record
+class Connection(sqlite3.Connection):
+    def __exit__(self, *args):
+        if point == "before":
+            os._exit(71)
+        super().__exit__(*args)
+        os._exit(71)
+def instrument(path, *args, **kwargs):
+    if str(path).endswith("?mode=rw"):
+        return connect(path, *args, factory=Connection, **kwargs)
+    return connect(path, *args, **kwargs)
+def trace(*args):
+    result = record(*args)
+    print(result.recorded_at, flush=True)
+    return result
+audit.sqlite3.connect = instrument
+audit._record = trace
+audit._record_assessment_input_audit(private, binding, phase=phase,
+                                     verify_operator_authority=lambda binding: True)
+"""
+
+
+@pytest.mark.parametrize("phase", [_FIXED, _RECHECKED])
+@pytest.mark.parametrize("point", ["before", "after"])
+def test_commit_crash_and_replay_preserve_prior_audit(prepared, point, phase):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding) if phase == _RECHECKED else None
+    protected = snapshot(public.parent), snapshot(fixed.path.parent)
+    process = subprocess.run(
+        [sys.executable, "-c", _CRASH, str(private), json.dumps(asdict(binding)), point, phase],
+        capture_output=True, timeout=10,
+    )
+    assert process.returncode == 71, process.stderr
+    initial_timestamp = process.stdout.decode().strip()
+    assert initial_timestamp
+    final = _record(private, binding, phase)
+    assert (final.recorded_at == initial_timestamp) is (point == "after")
+    assert _read(private, binding, phase) == final
+    if first is not None:
+        assert _read(private, binding) == first
+    with closing(sqlite3.connect(_database(private))) as db:
+        expected = 1 if phase == _FIXED else 2
+        assert db.execute("SELECT count(*) FROM input_audit").fetchone() == (expected,)
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == protected
+
+
+def test_audit_rolls_back_when_binding_file_changes_after_staging(prepared, monkeypatch):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    before = snapshot(_database(private).parent), snapshot(public.parent)
+    original = audit._record
+
+    def stage(*args):
+        row = original(*args)
+        manifest = fixed.path.parent / "binding.json"
+        manifest.chmod(0o600)
+        manifest.write_bytes(b"replacement")
+        manifest.chmod(0o400)
+        return row
+
+    monkeypatch.setattr(audit, "_record", stage)
+    with pytest.raises(AssessmentSourceError):
+        _record(private, binding, _RECHECKED)
+    assert _read(private, binding, _RECHECKED) is None
+    assert _read(private, binding) == first
+    assert (snapshot(_database(private).parent), snapshot(public.parent)) == before
+
+
+def test_audit_authority_unavailability_does_not_open_store(prepared):
+    _, private, binding, _ = prepared
+
+    def unavailable(value):
+        raise RuntimeError("private authority detail")
+
+    with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$"):
+        _record(private, binding, operator=unavailable)
+    assert not _database(private).exists()

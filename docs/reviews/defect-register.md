@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 07:12 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:21 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1575,3 +1575,29 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 회귀 1,151건과 Ruff가 통과했다. 아키텍처 검사에서는 기준 실패 두 건과 29건 통과를 재현했다. 충돌 시험은 소유자 전용 디렉터리와 잠금을 따르는 호출을 대상으로 한다. 전원 장애, 권한이 있는 프로세스의 잠금 밖 개입, 남은 임시 자료의 운영 정리, 실제 승인 권위·감사·범위·마스킹·평가 실행과 제공자 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `02b4a91`을 비차단 승인했다. 회귀 1,151건, 기준 아키텍처 실패 두 건, 고정 바이트와 하향 정정 판정, 분리 재전송을 재현했다. 여섯 프로세스의 같은 입력은 한 슬롯에 수렴했고 서로 다른 입력은 하나만 설치됐다. 강제 종료 뒤 소유자 전용 `.assessment-*` 임시 디렉터리가 남을 수 있다. 이름 변경은 협력 잠금 안에서 수행하며 잠금 밖 동일 소유자가 만든 빈 디렉터리에는 원자적 무교체를 보장하지 않는다. 전원 장애 내구성과 임시 자료의 운영 정리는 별도다.
+
+### 11월 27일 — 평가 입력의 비공개 감사
+
+인수 기준은 고정 직후와 봉투 확정 직전의 두 읽기 관찰에 대해, 실제 설치 사본의 파일 전체 해시·원본 실행·선택 리비전·결정과 함께 승인 주체·권위 기록 참조·범위 결속을 접근 제한 SQLite에 기록하는 것이다. 두 번째 관찰은 같은 결속의 첫 관찰을 요구한다. 실행 ID 없는 입력 키로 재전송을 멱등 처리하고 결속 변경과 선행 기록 결손은 거부한다. 운영자 권위를 재확인할 수 있는 내부 호출자만 기록할 수 있다. 해시만 일치한 오류·거부 입력에는 성공 관찰을 쓰지 않으며 감사 저장 장애를 독립 오류로 전달한다. 기존 감사와 공개 파일을 보존하고 동시 기록·커밋 전후 중단·분리 복원으로 재현한다. 실제 운영자 인증·설정 거부 및 취소의 상위 감사·봉투 확정·평가 생성은 후속 호출 경계다.
+
+내부 감사 연산은 `source_fixed`와 `before_envelope`의 각각에 대해 설치된 사본을 실제로 열어 전체 해시·원본 실행·리비전·결정 ID를 확인한다. 운영자 주체·독립 권위 기록 참조·범위 해시는 호출자의 권위 대조를 거쳐 비공개 행에 기록한다. 앞 관찰 없이 뒤 관찰을 기록하거나 같은 입력 키의 결속을 바꾸면 거부한다. 사본 및 결속 파일의 귀속은 감사 커밋 직전에도 확인한다. 운영자 권위 확인 의존성이나 저장 호출이 실패하면 `plan_unavailable`, 검증 불일치·결속 충돌·권위 거부는 `assessment_source_invalid`다. 권위 확인 콜백의 실제 인증 연결은 후속이다.
+
+닫힌 본체와 WAL 백업을 각각 고정해 원장의 해시·결정을 고정 입력과 대조했다. 두 단계의 동시 재전송은 단계마다 한 행에 수렴했다. 기존 행과 사본을 분리 복원하고 원본 경로 없이 같은 감사 키로 재기록했다. 두 단계 각각에서 SQLite 커밋 전후 프로세스를 종료한 뒤 실제 저장 연산으로 재시도했다. 커밋 직후 종료에서는 최초 기록 시각이 보존됐으며 직전 종료에서는 이전 행을 보존하고 새 행을 한 번 기록했다. 저장 경합·권위 확인 실패·손상 거부 및 행 삽입 뒤 결속 파일 교체의 대조에서 공개 원본과 기존 감사가 보존됐다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{assessment_input_audit,assessment_source_store}.py \
+  tests/test_assessment_input_audit.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 회귀 1,165건과 Ruff가 통과했다. 아키텍처 검사에서는 29건 통과와 기준 실패 두 건을 재현했다. 실제 정책·운영자 인증, 고정 전 설정 실패·취소의 상위 감사, 봉투·평가 생성과 운영 실행, 권한 있는 프로세스의 잠금 밖 개입, 전원 장애, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
