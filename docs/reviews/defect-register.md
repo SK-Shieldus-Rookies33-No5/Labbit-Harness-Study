@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 06:00 KST (UTC+09:00)
+수정 일시: 2026-11-27 06:08 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1355,3 +1355,41 @@ git diff --check
 ```
 
 실제 권한·정산·운영 연결, 운영 잠금 대기 감사, 두 DB 사이 원자성, 합성 시험에 없는 I/O 장애와 다른 SQLite 환경, 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `18b5ccb`를 독립 검토해 비차단 승인했다. 관련 943건 및 Ruff와 diff 검사를 재현하고, 여섯 프로세스의 같은 예약 감사가 한 건으로 수렴하며 감사 커밋 전후 중단·분리 복원 뒤에도 이를 유지함을 확인했다. 실제 파일을 바꾸지 않은 무변경 UPDATE는 파일 변화 검사에 잡히지 않았고, 같은 실험에서 내용이 바뀐 경우는 거부됐다. 이 관찰에 따른 동작 변경은 없다.
+
+### 11월 27일 — 최초 게시부터 정정 확정까지의 오프라인 저장·복원
+
+인수 기준은 같은 합성 실행에서 실제 저장 진입점으로 등록·최초 후보 저장·예약·공개 게시·비공개 확정에 이어 정정 요청 및 예약·공개 정정·비공개 확정을 수행하는 것이다. SQLite 행을 시험에서 직접 게시하지 않는다. 최초 헤드를 읽는 연결이 열린 동안 정정을 게시해 WAL에 있는 최신 상태를 `RunDB.backup()`으로 보관하고, 연결 종료 뒤 체크포인트한 공개 본체도 따로 보관한다. 두 원본 폴더를 옮긴 뒤 각 사본에서 최초와 정정의 JSON·Markdown·결정·메타데이터 및 공개 인용과 거래를 게시 전 보관한 입력에 대조한다. 공개 사본에 비공개 메모·nonce가 없고 조회가 사본 바이트를 바꾸지 않아야 한다.
+
+기존 최초·정정 게시 시험은 단계별 분리 복원과 재전송을 다루고, 확정·감사 시험은 롤백·경합·응답 유실을 다룬다. 거래 조회 시험은 일관 백업과 CLI export의 별도 사례를 다룬다. 이번 시험은 두 실제 게시·확정 경로와 두 유형의 공개 사본을 같은 실행으로 연결한다. 권한·정산 원본의 확인은 저장 호출자의 전제이며 합성 입력은 그 전이의 구현 증거가 아니다.
+
+두 공개 커밋 뒤 비공개 예약을 다시 열어 확정 상태를 확인했다. 정정 커밋 뒤에도 고정 읽기 연결과 공개 본체는 최초 상태를 유지했으며, 별도 백업에는 WAL의 정정까지 포함됐다. 닫힌 본체 단독 사본과 일관 백업에서 각각 리비전 0·1의 두 보고서 BLOB, 결정 행 및 메타데이터 원문, 거래·스냅샷·워커 요약 인용과 선택 거래 원문이 고정 입력과 일치했다. 공개 허용 목록과 메모·nonce·주체 표식 부재를 확인했고 조회 전후 사본의 모든 파일 바이트가 같았다. Python 3.12.14·SQLite 3.53.1에서 새 통합 시험 1건과 관련 회귀를 포함한 944건 및 Ruff가 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_roundtrip.py \
+  tests/test_approval_correction_failure_audit.py tests/test_approval_correction_completion.py \
+  tests/test_approval_correction_publication.py tests/test_approval_correction_finalization.py \
+  tests/test_approval_correction_confirmation.py tests/test_approval_correction_recovery.py \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check tests/test_approval_publication_roundtrip.py
+git diff --check
+```
+
+같은 통합 시험을 별도 `--basetemp`로 실행한 뒤 사본의 `load_revision_view(directory, "fixed-run", revision, None, True)`를 Python에서 호출했다. 실제 승인 보고서 봉투는 리비전 0·1 모두 HTTP 상태에 대응하는 오류 `422 / revision_schema_unsupported`로 거부됐다. 원문 저장 조회를 통과한 사본이며 구조화 상세 조회와 이 버전 검사를 공유하는 평가 가져오기는 남은 계약이다. 평가 가져오기 자체는 이번에 실행하지 않았다.
+
+승인 설계 대비 남은 계약과 의존 순서
+
+1. 인증 주체·현재 정책과 스냅샷을 권위 있는 비공개 사건에 결속하고, 승인 요청·완료와 증거 접수·평가와 독립 검토·마감의 버전 및 감사 전이를 내구성 있게 저장한다. 이 기록이 있어야 최종 검토 수락·정산 확정·고정 후보를 한 비공개 커밋으로 검증할 수 있다.
+2. 권위 있는 후보·요청 기록을 전제로 통합 재개에서 서로 다른 백업 시점과 이전 소유자의 쓰기 불가를 확인하고, 유실된 게시 확인만 복구한다. 정정의 운영 잠금 대기 초과에 대한 `publication_busy` 감사와 정책 재확인 호출도 남아 있다.
+3. 공개 읽기 쪽은 원문 조회와 별도로 실제 승인 봉투·리비전·참조를 구조화 상세 조회와 평가 가져오기에 연결한다. 이 작업은 비공개 권위 저장과 병행할 수 있다. 운영 게시와 종료 연결은 비공개 권위와 복구 계약에 의존한다. [승인 설계](../engineering/settlement-approval-design.md)
+
+실제 권한·정산·실행 및 제공자 호출, 서로 다른 백업 시점의 통합 복구, 다른 SQLite 환경과 전체 스위트는 이번 시험 범위 밖이다. 독립 Claude 검토는 대기 중이다.
