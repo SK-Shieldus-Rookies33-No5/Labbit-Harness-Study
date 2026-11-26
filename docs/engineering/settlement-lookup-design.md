@@ -1,6 +1,6 @@
 # 정산 공개 리비전 조회와 SQLite 분리 복원 설계
 작성 일시: 2026-11-26 19:18 KST (UTC+09:00)
-수정 일시: 2026-11-26 20:12 KST (UTC+09:00)
+수정 일시: 2026-11-26 20:22 KST (UTC+09:00)
 
 기준은 `fb3584e`의 코드와 통합 제안이다. 승인 실행과 오프라인 평가의 공개 리비전 저장·조회 계약을 구체화한다. 게시된 결정이 목표 판정의 정본이다. 정상 종료한 메모리 결과에 정산이 없으면 `incomplete`이고, 이미 게시된 판정의 결손·손상은 해당 조회 계약에 따라 처리한다. [통합 제안](../reviews/settlement-refactoring.md) · [승인 실행 설계](../reviews/approval-settlement-workflow.md) · [오프라인 평가 명세](../reviews/reviewed-evidence-settlement.md)
 
@@ -40,7 +40,7 @@
 | 규칙셋 | JSON 최상위 필수 키와 의미 |
 | --- | --- |
 | 두 v1 | `schema_version`, `run_id`, `revision`, `generated_at`, `settlement`. 생성 시각은 게시 후보에서 고정한 UTC 시각이다. 정정 정보의 출처는 `settlement.correction`이다. |
-| 승인 v1 추가 | `objective`는 공개 기준 투영이며 `required_work` 선언 맵을 포함한다. `work_records`는 공개 항목 ID를 키로 하며 각 값은 `{run_id, revision, approval_request_id, scope_ref, completion_ref, assessment_ref, review_ref, evidence}`다. 보고기는 각 항목의 같은 실행·리비전·승인 요청에 귀속된 마스킹 참조와 증거를 기록한다. 참조 값은 결정의 해당 필드와 같고 증거는 `{key, sha256, data}`로 보관하며 `H(C(data))`를 대조한다. 같은 JSON의 `work_record_refs`에는 참조 해시별 마스킹 범위·완료·평가·검토 기록을 넣는다. 조회기는 두 맵과 결정의 참조 집합·귀속·해시를 승인 상세 계약에 따라 대조한다. 증거가 없는 항목도 빈 배열과 해당하는 `null` 참조를 보관한다. 선언·결정·기록의 항목 키 집합이 같다. 공개 요청 ID와 범위·완료·증거 검증은 승인 상세의 항목 계약을 따른다. |
+| 승인 v1 추가 | `reviewed_evidence_supply`는 아래 인용 공급 규칙을 따른다. `objective`는 공개 기준 투영이며 `required_work` 선언 맵을 포함한다. `work_records`는 공개 항목 ID를 키로 하며 각 값은 `{run_id, revision, approval_request_id, scope_ref, completion_ref, assessment_ref, review_ref, evidence}`다. 보고기는 각 항목의 같은 실행·리비전·승인 요청에 귀속된 마스킹 참조와 증거를 기록한다. 참조 값은 결정의 해당 필드와 같고 증거는 `{key, sha256, data}`로 보관하며 `H(C(data))`를 대조한다. 같은 JSON의 `work_record_refs`에는 참조 해시별 마스킹 범위·완료·평가·검토 기록을 넣는다. 조회기는 두 맵과 결정의 참조 집합·귀속·해시를 승인 상세 계약에 따라 대조한다. 증거가 없는 항목도 빈 배열과 해당하는 `null` 참조를 보관한다. 선언·결정·기록의 항목 키 집합이 같다. 공개 요청 ID와 범위·완료·증거 검증은 승인 상세의 항목 계약을 따른다. |
 | 평가 v1 추가 | `evaluation_status`, `phases`, `reviewed_evidence_copies`. 정정에는 `settlement.correction`과 일치하는 최상위 `correction`도 둔다. `evaluation_status`는 `runs.evaluation_status`, `cutoff`의 종료 수신증 및 결정과 대조한다. `phases`는 `runs.evaluation_phases`와 같은 수신증의 공개 값에 대조한다. 사본 배열의 각 항목은 `{kind, id, worker_run_id, sha256, data}`이며 매니페스트에서 선택한 사본과 일대일이다. 공개 봉투는 `runs.criteria`, 매니페스트는 수락 수신증에서 읽는다. 원본 종료 사실은 `settlement`의 세 필드에 고정한다. |
 | 기존 v2 및 과거 DB | 기존 표식과 본문 키·시각·정정 이력 직렬화를 적용한다. |
 
@@ -49,6 +49,26 @@
 목록 조회기는 `runs.version`에서 SQLite 이력 스키마 번호를 도출해 v1 목록 응답의 최상위 `schema_version`에 둔다. 승인·평가 v1은 2, v2와 과거 경로는 1이다. `RunDB.history()`의 행 배열 반환형을 유지한다. v1의 이 메서드와 HTTP·CLI 목록 어댑터는 같은 메타데이터 전용 조회를 사용한다. 이 조회는 한 읽기 트랜잭션에서 실행·규칙셋·헤드·정렬한 행을 확인한다. 파일 아카이브의 `report.history.json`은 기록된 스키마 1을 검사한다. SQLite에서는 미지원 `runs.version`, 파일에서는 미지원 이력 스키마가 `revision_schema_unsupported`다. v1 목록은 각 메타 행의 실행 ID·번호·필수 세 필드의 타입과 해시 형식을 확인하고 헤드가 등록된 마지막 리비전인지와 v1의 등록 결정 ID가 중복되지 않는지 검사한다. 필수 키 결손이나 등록 구조 손상은 `revision_unreadable`이다. HTTP v1은 기존 행 필드와 `registered=true`, `readable=null`에 세 필드를 추가한다. CLI v1의 `revisions`는 리비전 번호순 메타데이터 행 배열이며 세 필드를 포함한다. CLI v1의 `current_revision`은 `archive.head`, v2는 기존 마지막 행의 번호 또는 `null`이다. 목록은 BLOB이나 결정 본문을 검증하지 않는다. v2 HTTP와 CLI는 내부에서 이력 스키마 1을 사용하고 응답 필드와 직렬화는 기존과 같다.
 
 두 v1의 게시기는 각 형식 32 MiB, 인코딩된 메타데이터 1 MiB, 리비전 0–9999를 적용한다. Markdown의 첫 `## ` 앞에 목표 결과 행 하나와 판정 행을 쓰고 선택 결정과 대조한다. 직전 리비전이 정정이면 해당 번호의 표식을 정확히 한 번 찾아 교체한다. 정정기는 `## 운영자 정정 · N`을 정확히 한 번 출력한다. `publication_projection_mismatch`, `publication_report_too_large`, `publication_metadata_invalid`, `publication_conflict`, `publication_markdown_invalid`, `publication_revision_limit`의 판정과 롤백은 공통 게시 계약을 적용한다. [승인 정정과 Markdown](settlement-approval-design.md#결정-id와-운영자-정정) · [공통 게시](settlement-publication-design.md) · [평가 게시](../reviews/reviewed-evidence-settlement.md#게시와-닫힌-db-복원-d3-x5-g1-g6)
+
+### 승인 원본의 평가 인용 공급
+
+이 절은 제안 계약이다. 승인 게시기는 운영자가 승인한 범위에서 이미 수집하고 마스킹한 공개 사본만 공급한다. 승인 실행기의 마감 스냅샷이 선택한 증거를 보고기가 선택 리비전 JSON의 최상위 `reviewed_evidence_supply`에 고정한다. 승인 게시기는 거기에 인용한 공개 거래의 `traffic_entries` 행을 같은 공개 게시 트랜잭션에 기록하거나 이미 일치하는 행을 재사용한다. 정정은 최초 게시의 공급 상태·항목·원본 해시를 보존한다. 조회기와 평가 가져오기는 같은 읽기 스냅샷의 선택 보고서와 그 보고서가 지정한 거래만 검증한다. 게시 뒤 DB에 들어온 거래나 다른 리비전의 자료는 공급 범위를 넓히지 않는다. [승인 상세의 오프라인 평가 인용 공급](settlement-approval-design.md#오프라인-평가-인용-공급) · [평가 상세의 공개 투영](settlement-assessment-design.md#공개-투영과-보관-책임)
+
+`reviewed_evidence_supply`의 키 집합은 `traffic`, `snapshot`, `worker_summary`다. 각 값은 `{status, items}`다. 항목은 종류별 `(id, worker_run_id)`로 고유하며 ID·워커 ID 순으로 정렬한다. 실행 단위 스냅샷의 `null` 워커는 문자열보다 앞선다. 조회기는 사본별 16 KiB와 전체 256건의 승인 공급 한도도 확인한다. 해시는 마스킹한 **원본 공개 사본**의 정규 JSON UTF-8 바이트에 대한 소문자 16진 SHA-256이다. `C`의 중복 키·비유한 수 거부와 `H`의 SHA-256 표현은 평가 상세의 정규화를 따른다.
+
+| 종류 | 승인 게시기가 고정하는 항목 | 조회기·가져오기의 귀속 및 바이트 대조 |
+| --- | --- | --- |
+| `traffic` | `{id, worker_run_id, sha256}` | `id`는 `traffic_entries.transaction_id`의 공개 거래 ID다. 선택 JSON에 등록된 동일 원본 실행·거래·워커의 마감 내 참조로 `traffic_entries` 행 한 건을 골라 `record_json`을 파싱한다. 행과 공개 거래에 기록된 식별자를 대조하고 `H(C(record_json의 파싱 값))`를 참조의 해시와 비교한다. 공개 컷오프는 승인 접수 순번이므로 공개 거래 행의 순번과 직접 비교하지 않는다. 게시기가 접수 기록의 마감 귀속을 보증하고, 권한 있는 감사자는 고정 접수 기록을 대조한다. |
+| `snapshot` | `{id, worker_run_id, sha256, data}` | `id`는 공개 스냅샷 ID다. 선택 본문의 사본을 사용하고 사본의 스냅샷·워커 귀속과 `H(C(data))`를 대조한다. 워커가 없는 경우는 원본이 실행 단위로 명시한 스냅샷으로 한정하고 `worker_run_id=null`을 사용한다. |
+| `worker_summary` | `{id, worker_run_id, sha256, data}` | 선택 본문의 공개 워커 요약을 사용한다. `id`, `worker_run_id`, 사본에 기록한 워커 ID가 같고 `H(C(data))`가 참조의 해시와 같아야 한다. |
+
+| 공급 상태 | 조회·가져오기가 해석하는 범위 |
+| --- | --- |
+| `complete` | 승인 게시기가 공급 범위의 전체를 확인하고 공개했다. `items=[]`는 확인한 관측 건수 0이다. |
+| `partial` | 승인 게시기가 범위 전체를 확인하거나 공급하지 못했다. 가져오기는 검증한 항목을 보존하고 종류를 `omitted_kinds`에 기록한다. |
+| `unavailable` | 미공급이다. `items=[]`이며 가져오기는 종류를 `omitted_kinds`에 기록한다. 승인 원본에서 작업 검증용 `work_records`·`work_record_refs`만 자료로 제공할 수 있으면 공급 객체의 세 상태 모두 `unavailable`이다. |
+
+광고된 사본·거래 행의 누락·중복, 타 실행·워커·리비전 혼입, 필수 공급 객체의 결손·구조·해시 불일치, 정정에서 최초 공급 객체가 변경된 경우는 게시 손상이다. 구조 조회는 `422 revision_unreadable`, 평가 가져오기는 평가 ID·DB 생성 전에 `assessment_source_invalid`로 거부하고 접근 제한 감사에 남긴다. 미공급이나 선언한 부분 공급 자체는 입력 손상으로 처리하지 않는다. 가져오기가 원본에서 검증한 키와 해시는 원본 귀속 검증의 입력이다. 평가 DB의 공개 투영기는 평가용 마스킹·한도 적용 뒤 생성한 정규 바이트로 사본과 매니페스트 및 인용 해시를 기록한다. 필수 단계가 누락 종류를 요구할 때에는 평가 명세의 우선순위에 따라 `insufficient_evidence`가 될 수 있다. 전체 공급은 평가·검토와 다른 정산 조건의 전제가 된다. [평가 상세의 공급 인수 사례](settlement-assessment-design.md#복원과-인수-시험)
 
 ### 초기화와 제품 백업
 
@@ -164,6 +184,8 @@ CLI 요약은 별도 `outcome()` 재조회를 제거하고 라이브러리 요�
 | 회고·항목·추적·첨부 / 투영기 | 정정된 두 v1 아카이브에서 회고 stdout의 스키마·선택 출처·기준선·원본과 평가 상태, 상세 항목 키·인용·증거 해시, 추적 JSON과 ZIP 내부 경로·각 파일 바이트 및 HTTP 두 형식의 첨부 바이트를 비교한다. 정상 ID와 미등록 ID, 잘못된 결정 결합과 미등록 ID를 각각 짝지어 200·404·422의 우선순위를 확인한다. 구조 오류에서 stdout은 비고 stderr·종료 1이 일치한다. 현재와 명시 번호의 미게시 다운로드는 각각 409·404다. |
 | 한도와 형식 독립성 / 조회기·HTTP | 10 MiB보다 크고 32 MiB 이하인 BLOB을 두 버전에서 읽어 상세·회고·CLI 원문이 정상이고 v1 HTTP 공개본·추적의 해당 입력 한도에서는 413임을 확인한다. 같은 입력의 기본 SQLite v2 HTTP 공개본은 400, v2 추적은 상세 입력 한도에서 422다. 32 MiB 직전·정확·초과에서 형식별 BLOB을 번갈아 변형한다. v2 SQLite 상세는 큰 JSON에서 422, 두 v1은 JSON 또는 Markdown 초과에 구조 조회 413이다. 원문은 요청하지 않은 형식이 초과해도 요청 형식이 한도 이하면 성공한다. 추적은 유효한 입력에서 출력 한도만 넘기는 사례를 별도로 둔다. |
 | 사이드카·심링크 및 v2 입력 / 조회기·가져오기 | 정상 단독 DB와 각 사이드카 사본, DB 심링크를 따로 준비한다. 회고·일반 CLI·직접 라이브러리의 경계와 파일 불변을 확인한다. 승인 원본 가져오기 외에도 선언 없음·기계적 완료·미완료의 v2 `unfinished` 생략을 대조하고, 허용된 경우만 빈 집합을 사용한다. 거부는 평가 ID·DB가 없고 `assessment_source_invalid`가 비공개 감사에 남는다. |
+| 승인 공개 인용 공급 / 승인 게시기·조회기·평가 가져오기 | 같은 승인 실행의 최초·정정 사본에서 세 종류의 정상 공급과 확인된 빈 공급, `partial`, `unavailable`을 대조한다. 사본 크기·건수의 경계와 고정 정렬을 검증한다. 거래와 각 인라인 사본의 원본 ID·워커·정규 바이트 해시를 DB 외부 기대값으로 비교하고 평가 매니페스트의 사본과 누락 표시를 점검한다. 늦은 미등록 거래는 인용 0건이며 과거 선택 결과를 보존한다. 광고한 거래·사본 누락, 다른 실행·워커 귀속, 중복 키 및 정규 해시 불일치 사본은 조회 422이며 가져오기에 평가 ID·DB가 없고 고정 감사 코드가 남는다. |
+| 평가 종료와 새 모델 제출 / 평가기·구조 조회기 | 동기화 지점에서 마감 전 취소·실패 확정과 새 모델 결과 도착의 순서를 바꾼다. 먼저 수락한 결과는 정상 체인에 보존한다. 취소·실패가 먼저면 새 모델 결과는 비공개 `receipt_after_evaluation_end` 감사에 남고 공개 수신증·마감 산출·`validations`에 영향을 주지 않는다. 완료 원본에서 선행 사유가 없으면 게시·복원 사유는 각각 `evaluation_cancelled`·`evaluation_failed`다. 먼저 도착해 실제로 `rejected`된 제출은 `invalid`와 `receipt_invalid`를 유지한다. |
 
 기존 `test_portable_standalone_and_live_backup`, `test_correct_copied_archive_after_restart`, `test_exact_decision_binding_and_masking` 및 리비전 내보내기 한도 사례를 v2 대조군으로 사용한다. 새 사례의 결손·혼입 변형은 정상군과 동일한 진입점에서 실행한다. 원래 경로 제거, 응답 건수 단언, 기대값 바이트 보관을 독립적으로 확인한다. 수정 전 재현이 가능한 기존 결함은 같은 사례의 수정 전 실패·후속 통과를 기록한다. [분리 복원 시험](../../tests/test_portable_run.py) · [회고 시험](../../tests/test_retrospective_accounting.py) · [내보내기 시험](../../tests/test_revision_export_limits.py) · [테스트 전략](test-strategy.md) · [기존 계약 조사](test-contract-audit.md)
 
@@ -206,6 +228,10 @@ Claude는 `225073a:docs/engineering/settlement-lookup-design.md`를 정적으로
 | N3 — 비차단, 승인 공개 기준의 SQLite 표현 | 채택. `runs.criteria`의 정규 텍스트 및 SHA-256을 선택 본문과 대조한다. | 고정 `C(objective)` 텍스트와 해시를 쓰는 최초·정정은 보관 판정과 바이트를 반환한다. 같은 JSON 값의 비정규 텍스트만 저장한 사본과 공개 기준·해시 불일치 사본은 구조 조회 422다. |
 | N4 — 비차단, 비정정 후속 보고와 반복 등록 | 채택. 두 v1의 최초·정정에 결정 ID를 한 번씩 등록한다. | 정상 정정은 새 결정과 새 번호를 만들고 동일 요청 재전송은 보관한 원 번호와 바이트를 반환한다. 같은 결정 ID를 다음 번호에 덧붙인 사본과 정정 없이 새 보고서를 붙인 사본은 구조 조회 422다. v2 후속 보고서는 기준선과 같다. |
 | N5 — 비차단, 승인 증거 키 명칭 | 채택. 승인 상세의 `work_records`와 `work_record_refs`를 승인 보고기·조회기·평가 가져오기가 공유한다. | 같은 실행·항목·범위에 귀속된 정상 사본의 키·해시는 일치한다. 필드를 다른 이름으로 바꾼 사본 및 타 항목 증거를 섞은 사본은 조회 422, 평가 가져오기는 `assessment_source_invalid`와 공개 평가 생성 0건이다. |
+
+## 평가 상세 재검토의 인용 공급 대응
+
+Claude의 `ec5251a` 고정 평가 상세 재검토에서, 승인 원본의 작업 증거만으로는 평가가 세 인용 종류를 검증할 수 없다는 차단을 채택했다. 위 공급 규칙과 인수 표는 누락·혼입·해시 손상과 정상·부분·미공급을 분리한다. 조회 문서와 README의 등록은 설계 상태다. 승인 게시기 및 가져오기의 구현, 개정 설계 검토와 독립 인수 시험은 남아 있다.
 
 ## 통합 등록과 미검증 범위
 
