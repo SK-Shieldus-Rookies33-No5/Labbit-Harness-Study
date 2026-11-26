@@ -1192,7 +1192,8 @@ class Harness:
 
     def search_traffic_page(self, run_id: str, run_dir: Path, **filters: Any) -> dict[str, Any]:
         """Describe coverage of a bounded, read-only search over one run."""
-        return search_traffic_page(self._traffic_pages, run_id, run_dir, **filters)
+        path = run_dir if run_dir.is_file() else run_dir / NAME
+        return search_traffic_page(self._traffic_pages, run_id, path, **filters)
 
     def update_report(
         self, result: EngineRunResult, run_dir: Path, **options: Any

@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 from base_harness.errors import TrafficStoreUnreadable
-from base_harness.run_db import NAME
 from base_harness.types import to_jsonable
 
 from .page_snapshot import TrafficPageSnapshots
@@ -17,7 +16,7 @@ _TEXT_QUERY_MAX_MATCHES = 500
 
 
 def search_traffic_page(
-    snapshots: TrafficPageSnapshots, run_id: str, run_dir: Path, **filters: Any
+    snapshots: TrafficPageSnapshots, run_id: str, path: Path, **filters: Any
 ) -> dict[str, Any]:
     """Describe coverage of a bounded, read-only search over one run."""
     text_query = filters.pop("text_query", None)
@@ -109,7 +108,7 @@ def search_traffic_page(
         )
 
     try:
-        return snapshots.read(run_id, run_dir if run_dir.is_file() else run_dir / NAME, query)
+        return snapshots.read(run_id, path, query)
     except FileNotFoundError:
         return missing
     except (sqlite3.Error, TrafficSchemaError, OSError) as exc:

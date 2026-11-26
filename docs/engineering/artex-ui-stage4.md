@@ -1,7 +1,7 @@
 # Artex 활동·마스킹 트래픽과 인텐트 그래프 설계
 
 작성 일시: 2026-11-26 16:35 KST (UTC+09:00)
-수정 일시: 2026-11-26 17:04 KST (UTC+09:00)
+수정 일시: 2026-11-26 17:15 KST (UTC+09:00)
 
 변경 기준은 `research/artex-ui-integration`의 `112ccda`다. Artex 표시는 `556495c52ce724f02858b02d0efd61af93dcac1b`의 `SessionsTab`, `TrafficPage`, `GraphTab`, `ExplorationGraph`에서 읽기 부분을 가져온다. 원본 경로·blob·실제 변경·고지는 [NOTICE](../../web/NOTICE.md)에 기록한다. 생산자는 실행 관리자와 마스킹 트래픽 저장소다. 조회 전용 Python이 실행별 DB를 열고 Next는 같은 출처 화면에 정해진 조회만 전달한다.
 
@@ -61,7 +61,7 @@
 | 실행 | 관찰 |
 | --- | --- |
 | `NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build`, `node --test web/test/*.test.mjs` | 정적 빌드 성공과 Node 21건 통과. 고정 입력으로 교차 실행, 혼합·유실 관계, 스트림 타임아웃·중복 가드·지연, 트래픽의 고정 커서 및 오류 매핑을 대조했다. |
-| `uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider`에 `test_artex_activity.py`, `test_artex_published_report.py`, `test_artex_run_navigation.py`, `test_read_runs.py`, `test_architecture.py`, `test_server.py`, `test_reporter_workflow.py`, `test_revision_views.py`, `test_revision_exports.py`, `test_original_preservation.py`, `test_run_db_cli.py`, `test_portable_run.py`와 `-k 'not test_server_full_lifecycle_events_artifacts_and_exports'` 적용 | 163건 통과, 기존 실패 1건 제외. 이전 검토에서 `_CallableModel`의 모델 교환 캡처 실패를 변경 전에도 재현했다. 모델 모듈 미로딩 및 외부 소켓 연결 거부 시험을 포함한다. |
+| `uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider`에 `test_artex_activity.py`, `test_artex_published_report.py`, `test_artex_run_navigation.py`, `test_read_runs.py`, `test_architecture.py`, `test_server.py`, `test_reporter_workflow.py`, `test_revision_views.py`, `test_revision_exports.py`, `test_original_preservation.py`, `test_run_db_cli.py`, `test_portable_run.py`, `test_traffic.py`와 `-k 'not test_server_full_lifecycle_events_artifacts_and_exports'` 적용 | 의존 경계 보강 뒤 183건 통과, 기존 실패 1건 제외. 이전 검토에서 `_CallableModel`의 모델 교환 캡처 실패를 변경 전에도 재현했다. 트래픽 계층 의존성, 모델 모듈 미로딩 및 외부 소켓 연결 거부 시험을 포함한다. |
 | [4단계 HTTP 시험](../../tests/test_artex_activity.py)의 실제 Python·Next | 게시 전 상태의 409와 게시 행·정산·식별자·크기 결함의 500, 실제 WAL 및 곁파일 링크의 503, 경로·헤더·UTF-8 경계 거부를 확인했다. 분리 DB의 정상 프레임을 수신하고, 32번째 이벤트 뒤 WAL과 파일 교체를 각각 유도해 종료·HTTP 오류 바이트가 섞이지 않음을 확인했다. 마스킹된 헤더와 JSON 본문, 트래픽 0건·미수집·부분 검색·저장소 오류를 확인했다. 5,002건 보관본으로 교체한 뒤 기존 스냅샷으로 이어 읽으면 5,001건 범위가 유지됐다. 읽기 전후 DB·곁파일을 대조했다. |
 | [루프백 고정 응답 시험](../../tests/test_artex_activity.py)의 Next 중계 | upstream 연결이 끝나기 전에 프레임을 받았다. 브라우저 자격 증명 헤더는 중계되지 않았고 하류가 끊기면 upstream 연결도 닫혔다. SSE 경로에서 다른 MIME은 502였다. |
 | `PYTHONPATH="$PWD/src:$PWD/tests" uv run --offline python tests/support/artex_stage4_browser.py --orca /home/ctype/.orca/cli/bin/orca` | 분리 사본의 활동·마스킹 트래픽·인텐트 그래프와 옛 기록·빈 그래프·미게시 409, 두 번째 트래픽 페이지의 스냅샷 및 부분 검색을 확인했다. 고정 응답으로 스트림 시간 제한 뒤 재접속·중복 제거·탭 전환 취소, 잘못된 실행의 상태 응답과 이전 실행의 늦은 응답 폐기를 검사했다. |
@@ -69,3 +69,8 @@
 | 변경 Python 파일의 `.venv/bin/ruff check`와 `git diff --check` | 위반 0건. |
 
 독립 조회 프로세스는 이미 보존된 데이터를 읽는다. 브라우저 재연결 시험의 `stream_timeout`은 고정 루프백 프레임으로 유도했다. 별도 CLI의 기록 중 메모리 상태·라이브 스트림이나 실제 외부 대상·서비스 모델은 시험하지 않았다. Next의 일반 응답과 SSE의 상한은 16 MiB이며 트래픽의 마스킹 본문이 큰 페이지는 게이트웨이 한도에 걸릴 수 있다.
+
+## 구현 독립 검토
+
+- Claude Code가 `9f933e3` 구현에 변경을 요청했다. 작업 `task_9f39b7cf3c4b`, 회신 `msg_568f1a47b9ca`, 필수 1건이다. `traffic/search.py`의 `run_db` 의존으로 `test_traffic_and_redaction_respect_architecture_boundaries`가 실패했다. 호출자가 DB 파일 경로를 확정하도록 옮긴 뒤 같은 시험을 통과했고, 회귀 묶음에 `test_traffic.py`를 추가했다. 전체 시험의 기존 실패 두 건인 `test_server_full_lifecycle_events_artifacts_and_exports`와 `test_report_busy_raised_mid_read_keeps_reason[journal]`은 검토자가 기준 `112ccda`에서도 재현했다.
+- 첫 구현 검토는 합성 SQLite 및 루프백에서 스트림 중 손상 행, 35초 제한, 16 MiB 상한, 9번째 연결의 429와 `Retry-After: 1`을 관찰했다. 코디네이터는 8개 연결 중 하나가 닫힌 뒤 슬롯이 재사용되는 것과, 모델 모듈 및 외부 연결을 감시하면서 실제 분리 보관본의 활동·SSE·상태·트래픽 응답 200을 별도로 확인했다.
