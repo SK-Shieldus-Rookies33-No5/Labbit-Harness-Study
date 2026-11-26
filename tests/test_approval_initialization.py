@@ -18,7 +18,9 @@ from base_harness.run_db import RunDB
 from base_harness.traffic import TrafficStore
 from base_harness.traffic.store import prepare_traffic_schema
 
-_CRITERIA = b'{"goal":"public goal"}'
+_PUBLIC_OBJECTIVE = {"goal": "public goal", "required_work": {}}
+_WORK_OBJECTIVE = {"goal": "public goal", "required_work": {"item-1": {"description": "check"}}}
+_CRITERIA = b'{"goal":"public goal","required_work":{}}'
 _HASH = hashlib.sha256(_CRITERIA).hexdigest()
 _MISMATCH = "publication_projection_mismatch"
 
@@ -54,7 +56,7 @@ def _arguments(layout, overrides):
         "public_path": public / "run.sqlite3",
         "private_criteria": {"goal": "private goal"},
         "policy_snapshot": {"roles": ["operator"]},
-        "public_objective": {"goal": "public goal"},
+        "public_objective": _PUBLIC_OBJECTIVE,
     } | overrides
 
 
@@ -1533,10 +1535,10 @@ def _resume_registered(layout, **overrides):
     return ApprovalInitializationStore(private, public).resume_before_publication(**args)
 
 
-def _registered_run(layout):
-    _acquire(layout)
-    assert _initialize(layout).state == "resume_validation_required"
-    result = _complete_registration(layout)
+def _registered_run(layout, **overrides):
+    _acquire(layout, **overrides)
+    assert _initialize(layout, **overrides).state == "resume_validation_required"
+    result = _complete_registration(layout, **overrides)
     assert result.state == "registered"
     return result
 
@@ -1624,20 +1626,28 @@ def test_registered_resume_rejects_current_damage_without_rewriting_original(lay
     assert _resume_rows(private) == [(1, event, error, registered.event_id, None)]
 
 
-def _seed_published_head(writer, *, traffic=True):
+def _seed_published_head(writer, *, traffic=True, objective=_PUBLIC_OBJECTIVE, work=None):
+    criteria_hash = _fixture_decision_id(objective)
+    decision_id = _fixture_decision_id([
+        "approval-workflow-v1", "initial", "run-1", criteria_hash, 1,
+        "completed", "planner_completed", None,
+    ])
     decision = {
-        "id": _FIRST_DECISION, "run": "run-1", "version": "approval-workflow-v1",
-        "parent": "", "criteria_hash": _HASH, "cutoff": 1, "status": "completed",
+        "id": decision_id, "run": "run-1", "version": "approval-workflow-v1",
+        "parent": "", "criteria_hash": criteria_hash, "cutoff": 1, "status": "completed",
         "stop_reason": "planner_completed", "deadline_phase": None, "assessment": "complete",
         "objective_outcome": "achieved", "reason": "verified", "reasons": [],
         "unfinished": [], "work_items": [],
     }
+    item_decision, records, refs = work if work is not None else ({}, {}, {})
+    decision.update(item_decision)
     record = b'{"request":{"method":"GET"},"response":{"status":200}}'
     references = [{"id": "tx-1", "worker_run_id": "worker-1",
                    "sha256": hashlib.sha256(record).hexdigest()}] if traffic else []
     report = json.dumps({
         "schema_version": "base-harness-approval-workflow-rev-1",
         "run_id": "run-1", "revision": 0, "settlement": decision,
+        "objective": objective, "work_records": records, "work_record_refs": refs,
         "note": "고정 원문",
         "reviewed_evidence_supply": {
             "traffic": {"status": "complete", "items": references},
@@ -1654,9 +1664,9 @@ def _seed_published_head(writer, *, traffic=True):
     with writer:
         writer.execute("BEGIN IMMEDIATE")
         writer.execute("INSERT INTO decisions VALUES (?,'run-1','',?)", (
-            _FIRST_DECISION, json.dumps(decision),
+            decision_id, json.dumps(decision),
         ))
-        writer.execute("UPDATE runs SET current=?,cutoff=1", (_FIRST_DECISION,))
+        writer.execute("UPDATE runs SET current=?,cutoff=1", (decision_id,))
         writer.execute("INSERT INTO public_reports VALUES (0,?,?,?)", (meta, report, markdown))
         writer.execute("UPDATE archive SET head=0,ended_at='fixed-end'")
         if traffic:
@@ -1666,6 +1676,56 @@ def _seed_published_head(writer, *, traffic=True):
                 "VALUES ('run-1','tx-1','worker-1','fixed-time',?)", (record.decode(),),
             )
     return report, markdown
+
+
+def _fixed_work_projection(*, complete=True):
+    item_id = "item-1"
+    request_id = "request-1" if complete else None
+    owner = {"run_id": "run-1", "item_id": item_id, "approval_request_id": request_id}
+    refs = {}
+
+    def reference(kind, data):
+        envelope = {"kind": kind, "data": data, **owner}
+        key = _fixture_decision_id(envelope)
+        refs[key] = envelope
+        return key
+
+    scope = completion = assessment = review = None
+    copies = []
+    citations = []
+    reasons = ["insufficient_evidence", "required_work_incomplete"]
+    if complete:
+        operation = {"resource": "synthetic-record", "action": "read"}
+        scope = reference("scope", {"operations": [operation]})
+        completion = reference("completion", {"scope_ref": scope, "operations": [operation]})
+        data = {
+            **owner, "scope_ref": scope, "completion_ref": completion,
+            "operation": operation, "payload": {"count": 1, "label": "공개 증거"},
+        }
+        copies = [{"key": "evidence-1", "data": data, "sha256": _fixture_decision_id(data)}]
+        citations = ["evidence-1"]
+        assessment = reference("assessment", {"assessment": "met", "citations": citations})
+        review = reference("review", {"assessment_ref": assessment, "review": "agreed"})
+        reasons = []
+    pointers = {
+        "approval_request_id": request_id, "scope_ref": scope, "completion_ref": completion,
+        "assessment_ref": assessment, "review_ref": review,
+    }
+    item = {
+        "id": item_id, "request_status": "approved" if complete else "none", **pointers,
+        "assessment": "met" if complete else "missing",
+        "review": "agreed" if complete else "missing",
+        "citations": citations, "reasons": reasons,
+        "evidence": [{"key": copy["key"], "sha256": copy["sha256"]} for copy in copies],
+    }
+    decision = {"work_items": [item]}
+    if not complete:
+        decision.update(
+            objective_outcome="incomplete", assessment="incomplete", unfinished=[item_id],
+            reason="required_work_incomplete", reasons=reasons,
+        )
+    records = {item_id: {"run_id": "run-1", "revision": 0, "evidence": copies, **pointers}}
+    return decision, records, refs
 
 
 @pytest.mark.parametrize("traffic", [False, True])
@@ -1776,6 +1836,8 @@ def _seed_corrected_head(writer, parent_report, *, parent_id=None, request_id=_C
     corrected = json.loads(parent_report)
     corrected["revision"] += 1
     revision = corrected["revision"]
+    for record in corrected["work_records"].values():
+        record["revision"] = revision
     parent_id = parent_id or corrected["settlement"]["id"]
     decision_id = _fixture_decision_id([
         "approval-workflow-v1", "correction", "run-1", parent_id, request_id,
@@ -2201,18 +2263,19 @@ def test_head_decision_wal_change_retries_same_resume_without_audit(layout, monk
 ])
 def test_published_history_rejects_invalid_links_and_history(layout, damage, error):
     private, public = layout
-    registered = _registered_run(layout)
+    incomplete = damage == "incomplete_parent"
+    objective = _WORK_OBJECTIVE if incomplete else _PUBLIC_OBJECTIVE
+    options = {"public_objective": objective}
+    registered = _registered_run(layout, **options)
     with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
-        first, first_markdown = _seed_published_head(writer)
-        if damage == "incomplete_parent":
-            with writer:
-                body = _rewrite_head_settlement(writer, 0, lambda value: value.update(
-                    objective_outcome="incomplete", assessment="incomplete",
-                    reason="review_disagreement", reasons=["review_disagreement"],
-                ))
-                writer.execute("UPDATE decisions SET body=?", (json.dumps(body),))
-                first = writer.execute("SELECT json FROM public_reports").fetchone()[0]
-            initial = _resume_registered(layout, operation_key="before-invalid-correction")
+        first, first_markdown = _seed_published_head(
+            writer, objective=objective, work=_fixed_work_projection(complete=False)
+            if incomplete else None,
+        )
+        if incomplete:
+            initial = _resume_registered(
+                layout, operation_key="before-invalid-correction", **options,
+            )
             assert initial.state == "published_validation_required"
 
         parent = "b" * 64 if damage in ("absent_parent_with_valid_id", "skip_parent") else None
@@ -2278,11 +2341,11 @@ def test_published_history_rejects_invalid_links_and_history(layout, damage, err
                 )
 
     before = _entries(public)
-    result = _resume_registered(layout)
+    result = _resume_registered(layout, **options)
     assert (result.state, result.error_code) == ("rejected", error)
     private_after = _entries(private)
-    assert _resume_registered(layout) == result
-    assert _complete_registration(layout) == registered
+    assert _resume_registered(layout, **options) == result
+    assert _complete_registration(layout, **options) == registered
     assert _entries(private) == private_after
     assert _entries(public) == before
     assert _query(private, "SELECT event_id,code FROM approval_audit") == [
@@ -2347,6 +2410,222 @@ def test_correction_preserves_decision_fields(layout, damage):
     assert _complete_registration(layout) == registered
     assert _entries(private) == private_after
     assert _entries(public) == before
+
+
+def _store_work_document(writer, document):
+    revision = document["revision"]
+    decision = document["settlement"]
+    blob = json.dumps(document, ensure_ascii=False, indent=2).encode()
+    writer.execute(
+        "UPDATE public_reports SET json=?,meta=json_set(meta,'$.json_sha256',?) WHERE revision=?",
+        (blob, hashlib.sha256(blob).hexdigest(), revision),
+    )
+    writer.execute("UPDATE decisions SET body=? WHERE id=?", (
+        json.dumps(decision), decision["id"],
+    ))
+
+
+@pytest.mark.parametrize(("head", "complete", "damage"), [
+    (0, True, None), (1, True, None), (0, False, None),
+    (0, True, "objective"), (0, True, "item_id"), (0, True, "request_state"),
+    (0, True, "missing_record"), (0, True, "foreign_record"), (1, True, "record_revision"),
+    (0, True, "unused_ref"), (0, True, "ref_owner"), (0, True, "completion_outside_scope"),
+    (0, True, "evidence_hash"), (0, True, "evidence_foreign"), (0, True, "citation"),
+    (0, True, "missing_review"), (0, True, "unfinished"), (0, False, "false_achievement"),
+    (0, True, "false_reason"), (0, False, "unknown_reason"), (1, True, "compound"),
+])
+def test_approval_work_projection_matches_fixed_public_inputs(layout, head, complete, damage):
+    private, public = layout
+    path = public / "run.sqlite3"
+    options = {"public_objective": _WORK_OBJECTIVE}
+    criteria = json.dumps(_WORK_OBJECTIVE, sort_keys=True, separators=(",", ":")).encode()
+    registered = _registered_run(layout, **options)
+    with closing(sqlite3.connect(path)) as writer:
+        first = _seed_published_head(
+            writer, objective=_WORK_OBJECTIVE, work=_fixed_work_projection(complete=complete),
+        )
+        stored = [first]
+        if head:
+            stored.append(_seed_corrected_head(writer, first[0]))
+        raw, markdown = stored[-1]
+        if damage:
+            altered = json.loads(raw)
+            _damage_work_projection(altered, damage)
+            with writer:
+                _store_work_document(writer, altered)
+                if damage == "compound":
+                    writer.execute("UPDATE public_reports SET markdown=? WHERE revision=?", (
+                        markdown + b" ", head,
+                    ))
+    before = _entries(public)
+    result = _resume_registered(layout, **options)
+    private_after = _entries(private)
+    assert _resume_registered(layout, **options) == result
+    assert _complete_registration(layout, **options) == registered
+    assert _entries(private) == private_after
+    assert _entries(public) == before
+    audit = _query(private, "SELECT event_id,code FROM approval_audit")
+    if damage:
+        code = "publication_metadata_invalid" if damage == "compound" else _MISMATCH
+        assert (result.state, result.error_code) == ("rejected", code)
+        assert audit == [(result.event_id, code)]
+        return
+
+    assert result.state == "published_validation_required" and audit == []
+    restored_dir = public.with_name("restored-work")
+    restored_dir.mkdir()
+    restored = RunDB(restored_dir / path.name)
+    restored.path.write_bytes(path.read_bytes())
+    public.rename(public.with_name("parked-work"))
+    copied = _entries(restored_dir)
+    with restored.connect() as reader:
+        reader.execute("BEGIN")
+        catalog = set(reader.execute("SELECT type,name,sql FROM main.sqlite_schema"))
+        assert initialization._validate_committed_baseline(
+            reader, catalog, "run-1", criteria, hashlib.sha256(criteria).hexdigest(),
+            defer_published=True,
+        ) == "published_validation_required"
+        reports = reader.execute("SELECT json,markdown FROM public_reports ORDER BY revision")
+        assert reports.fetchall() == stored
+        for report, _ in stored:
+            expected = json.loads(report)["settlement"]
+            row = reader.execute(
+                "SELECT body FROM decisions WHERE id=?", (expected["id"],),
+            ).fetchone()
+            assert row == (json.dumps(expected),)
+    assert _entries(restored_dir) == copied
+
+
+def _damage_work_projection(document, damage):
+    decision = document["settlement"]
+    item = decision["work_items"][0]
+    records = document["work_records"]
+    record = records["item-1"]
+    refs = document["work_record_refs"]
+    if damage == "objective":
+        document["objective"]["goal"] = "other goal"
+    elif damage == "item_id":
+        item["id"] = "other-item"
+    elif damage == "request_state":
+        item["request_status"] = "denied"
+    elif damage == "missing_record":
+        records.clear()
+    elif damage in ("foreign_record", "compound"):
+        record["run_id"] = "foreign"
+    elif damage == "record_revision":
+        record["revision"] = True
+    elif damage == "unused_ref":
+        refs["unused"] = {}
+    elif damage in ("ref_owner", "completion_outside_scope", "missing_review"):
+        field = "completion_ref" if damage == "completion_outside_scope" else "review_ref"
+        envelope = refs.pop(item[field])
+        if damage == "ref_owner":
+            envelope["approval_request_id"] = "foreign"
+        elif damage == "completion_outside_scope":
+            envelope["data"]["operations"] = [{"resource": "outside", "action": "read"}]
+        if damage == "missing_review":
+            item[field] = record[field] = None
+        else:
+            new_key = _fixture_decision_id(envelope)
+            refs[new_key] = envelope
+            item[field] = record[field] = new_key
+            if field == "completion_ref":
+                copy = record["evidence"][0]
+                copy["data"]["completion_ref"] = new_key
+                copy["sha256"] = item["evidence"][0]["sha256"] = _fixture_decision_id(copy["data"])
+    elif damage in ("evidence_hash", "evidence_foreign"):
+        copy = record["evidence"][0]
+        copy["data"]["payload"]["count"] = 2
+        if damage == "evidence_foreign":
+            copy["data"]["item_id"] = "foreign"
+            copy["sha256"] = item["evidence"][0]["sha256"] = _fixture_decision_id(copy["data"])
+    elif damage == "citation":
+        item["citations"] = ["unpublished-evidence"]
+    elif damage == "unfinished":
+        decision["unfinished"] = ["item-1"]
+    elif damage == "false_achievement":
+        decision.update(objective_outcome="achieved", assessment="complete", reason="verified")
+    elif damage == "false_reason":
+        decision["reason"] = "required_work_incomplete"
+    elif damage == "unknown_reason":
+        item["reasons"].append("unknown")
+        decision["reasons"].append("unknown")
+
+
+@pytest.mark.parametrize("approval", [False, True], ids=["unapproved-assessed", "disagreement"])
+def test_approval_work_projection_accepts_incomplete_with_public_assessment(layout, approval):
+    private, public = layout
+    options = {"public_objective": _WORK_OBJECTIVE}
+    _registered_run(layout, **options)
+    decision, records, refs = _fixed_work_projection(complete=approval)
+    item = decision["work_items"][0]
+    record = records[item["id"]]
+    owner = {
+        "run_id": "run-1", "item_id": item["id"],
+        "approval_request_id": item["approval_request_id"],
+    }
+    if approval:
+        refs.pop(item["review_ref"])
+        reason = "review_disagreement"
+        data = {"assessment_ref": item["assessment_ref"], "review": "disagreed"}
+        envelope = {"kind": "review", "data": data, **owner}
+        field = "review_ref"
+        item.update(review="disagreed", reasons=[reason])
+        decision.update(objective_outcome="incomplete", assessment="incomplete",
+                        reason=reason, reasons=[reason])
+    else:
+        data = {"assessment": "unmet", "citations": []}
+        envelope = {"kind": "assessment", "data": data, **owner}
+        field = "assessment_ref"
+        item["assessment"] = "unmet"
+    key = _fixture_decision_id(envelope)
+    refs[key] = envelope
+    item[field] = record[field] = key
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
+        _seed_published_head(writer, objective=_WORK_OBJECTIVE, work=(decision, records, refs))
+    before = _entries(public)
+    assert _resume_registered(layout, **options).state == "published_validation_required"
+    assert _entries(public) == before
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+
+def test_approval_work_projection_retries_same_key_after_wal_repair(layout, monkeypatch):
+    private, public = layout
+    options = {"public_objective": _WORK_OBJECTIVE}
+    registered = _registered_run(layout, **options)
+    event = _event("run-1", 1, "resume")
+    copy_snapshot = initialization.copy_wal_snapshot
+    repaired = []
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        raw, _ = _seed_published_head(
+            writer, objective=_WORK_OBJECTIVE, work=_fixed_work_projection(),
+        )
+        altered = json.loads(raw)
+        _damage_work_projection(altered, "foreign_record")
+        with writer:
+            _store_work_document(writer, altered)
+
+        def repair_after_copy(*args):
+            snapshot = copy_snapshot(*args)
+            with writer:
+                writer.execute(
+                    "UPDATE public_reports SET json=?,meta=json_set(meta,'$.json_sha256',?)",
+                    (raw, hashlib.sha256(raw).hexdigest()),
+                )
+            repaired.append(_entries(public))
+            return snapshot
+
+        with monkeypatch.context() as patch:
+            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
+            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+                _resume_registered(layout, **options)
+        assert _entries(public) == repaired[0]
+        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
+        result = _resume_registered(layout, **options)
+        assert (result.event_id, result.state) == (event, "published_validation_required")
+        assert _entries(public) == repaired[0]
+    assert _query(private, "SELECT * FROM approval_audit") == []
 
 
 def test_published_history_wal_change_retries_ancestor_check(layout, monkeypatch):

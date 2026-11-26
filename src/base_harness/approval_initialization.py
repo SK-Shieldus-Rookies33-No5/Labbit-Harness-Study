@@ -982,7 +982,7 @@ def _validate_correction_link(parent_id, parent_document, child_document):
         raise _PublicPathMismatch
 
 
-def _validate_published_history(db, run, head, criteria_hash, current, cutoff, published):
+def _validate_published_history(db, run, head, criteria, criteria_hash, current, cutoff, published):
     bounds = db.execute(
         "SELECT count(*),min(revision),max(revision) FROM main.public_reports",
     ).fetchone()
@@ -997,17 +997,28 @@ def _validate_published_history(db, run, head, criteria_hash, current, cutoff, p
     parent_id = _validate_published_decision(
         db, run, head, criteria_hash, cutoff, decision_id, document["settlement"],
     )
+    _validate_work_projection(document, criteria, run, head)
     for revision in range(head - 1, -1, -1):
         decision_id, parent_document = previous
         next_parent_id = _validate_published_decision(
             db, run, revision, criteria_hash, cutoff, decision_id, parent_document["settlement"],
         )
+        _validate_work_projection(parent_document, criteria, run, revision)
         _validate_correction_link(parent_id, parent_document, document)
         document, parent_id = parent_document, next_parent_id
         previous = _published_revision(db, run, revision - 1) if revision else None
 
     if db.execute("SELECT count(*) FROM main.decisions").fetchone() != (head + 1,):
         raise _PublicPathMismatch
+
+
+def _validate_work_projection(document, criteria, run, revision):
+    from base_harness.report.approval_work_projection import validate_approval_work_projection
+
+    try:
+        validate_approval_work_projection(document, criteria, run, revision)
+    except (ValueError, RecursionError) as exc:
+        raise _PublicPathMismatch from exc
 
 
 def _validate_published_references(db, run, document):
@@ -1082,7 +1093,9 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
     _validate_public_schema(db, catalog)
     if published is not None:
         current, cutoff = rows[0][4:]
-        _validate_published_history(db, run, head, criteria_hash, current, cutoff, published)
+        _validate_published_history(
+            db, run, head, criteria, criteria_hash, current, cutoff, published,
+        )
         _validate_published_references(db, run, published[1])
         return "published_validation_required"
     if rows[0][4:] != (None, None):

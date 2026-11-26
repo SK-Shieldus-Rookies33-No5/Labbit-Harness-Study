@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:21 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:28 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -657,3 +657,27 @@ git diff --check
 ```
 
 항목별 투영의 유효성, 정정 권한과 메모 원문, 비공개 후보·예약 대조 및 실행기·대상·제공자 연동은 후속이다. 전체 스위트, 다른 SQLite 빌드·파일시스템 및 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `cf4e716`을 비차단 승인했다. 후속 승인 정정 생산자는 최초 산출 결정의 `reason`을 보존해야 한다는 검토 의견을 남겼다. 정정의 `incomplete`에 맞춰 최초의 `verified`를 다시 산출하거나 v2처럼 사유를 교체하지 않는다.
+
+### 11월 27일 — 승인 게시의 항목별 공개 투영 검증
+
+인수 기준은 같은 공개 SQLite 읽기 스냅샷에서 고정 기준의 공개 `required_work`, 결정의 정렬된 항목, 보고서의 작업 레코드 키를 일치시키는 것이다. 작업 레코드의 실행·리비전·승인 요청과 참조의 타입·상태·값, 참조 봉투의 해시와 귀속 및 범위·완료·평가·검토의 공개 연결, 증거 사본 귀속·해시·인용을 대조한다. 공개된 기계적 충족과 평가·검토 값으로 `unfinished` 및 최초 결정의 판정·사유를 확인한다. 정정은 부모의 항목 근거와 최초 사유를 보존하고 작업 레코드의 리비전 번호만 바뀔 수 있다. 빈 선언과 실제 항목이 있는 정상 최초·정정, 손상된 공개 투영, 분리 복원, 오류 우선순위, 같은 키 재시도·감사·원본 보존을 SQLite로 대조한다. 공개 바이트의 일관성에서 도출할 수 없는 실제 승인·수락 시점, 평가자의 독립성 및 원본 증거 의미는 비공개 검증에 남긴다. 기존 승인 이력·복원 시험과 저장 테스트 전략을 확인했다. [승인 항목 계약](../engineering/settlement-approval-design.md#항목별-공개-결정) · [조회 계약](../engineering/settlement-lookup-design.md)
+
+기준 `cf4e716`의 재개 진입점에서 연결된 리비전의 메타데이터·해시 및 결정 본문 검사 뒤 항목 투영을 검증한다. 공개 기준 정규 바이트와 참조·증거 해시 및 귀속을 대조한다. 스코프와 완료의 공개 작업 집합, 인용의 포함 관계, 기계적 충족과 공개 평가·검토에서 확인할 수 있는 판정과 사유를 검사한다. 결손·불일치는 `publication_projection_mismatch`이며 먼저 확인한 보고서 메타데이터·해시 오류는 기존 코드를 유지한다. 정정의 최초 사유 보존을 후속 생산자 계약에 명시했다. 결과는 `published_validation_required`다. [공개 항목 검증](../../src/base_harness/report/approval_work_projection.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive cf4e716 src prompts`의 `src`를 임시 `PYTHONPATH`로 삼으면 집중 시험 17건 실패·7건 통과다. 수정본에서는 집중 시험 24건과 관련 저장·조회 회귀 497건이 통과했다. 정상 최초·정정 및 미완료를 분리 복원해 고정 보고서·결정 원문과 대조했다. 미승인 평가와 기계적 충족 뒤 검토 불일치를 허용했다. 바뀐 보고서 해시까지 다시 계산한 참조·범위·근거 손상 및 허위 판정을 거부했고, 복합 오류는 메타데이터 우선순위를 지켰다. 동일 키의 확정 거부 감사 한 건, 원본·사이드카 보존, WAL 변경 후 동일 사건 재시도의 감사 미추가를 확인했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k test_approval_work_projection
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/report/approval_work_projection.py tests/test_approval_initialization.py
+git diff --check
+```
+
+비공개 권한·접수 시점·근거 원본·평가자 독립성 및 비공개 후보·예약 대조, 부수 표의 행 검증, 공개 서비스·실행 연동과 다른 환경의 전체 시험은 미검증이다. 수정본의 독립 Claude 검토는 대기한다.
