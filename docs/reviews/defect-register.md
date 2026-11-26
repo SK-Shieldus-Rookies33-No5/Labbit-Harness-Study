@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:28 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:33 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -681,3 +681,26 @@ git diff --check
 ```
 
 비공개 권한·접수 시점·근거 원본·평가자 독립성 및 비공개 후보·예약 대조, 부수 표의 행 검증, 공개 서비스·실행 연동과 다른 환경의 전체 시험은 미검증이다. 수정본의 독립 Claude 검토는 대기한다.
+
+Claude는 `615fb03`을 비차단 승인했다. 필수 사유를 포함하는지만 검사해 충족된 `approved` 항목에 `approval_denied`가 붙어도 통과할 수 있었다. `denied`·`expired`처럼 승인되지 않은 요청을 선택할 때 작업 레코드의 공개 요청 ID와 평가 봉투의 귀속 ID가 같은 개념인지도 구분이 필요했다.
+
+### 11월 27일 — 승인 항목 사유와 요청 식별자
+
+인수 기준은 공개 상태에서 필수이거나 모순으로 판별되는 사유만 양방향으로 대조하는 것이다. 요청 상태는 `approval_denied`와 항목의 요청 기한 `deadline_expired`, 기계적 충족 여부는 `required_work_incomplete`, 검토 상태는 `review_disagreement`와 일치해야 한다. `insufficient_evidence`는 명세의 필수 조건에서 요구하고 모든 공개 충족 조건을 만족한 경우 거부한다. 비공개 입력을 확인해야 하는 공표된 증거 오류 사유는 기존 범위에서 허용한다. 기존 승인 범위 증거와 평가·검토 봉투의 귀속을 별도로 설명하고, 미승인 작업 레코드의 새 식별자 정책은 명세와 기존 생산자가 확정한 범위를 넘겨 선택하지 않는다. 합성 최초·정정에서 정상·모순·공개 판정 불가 사유, 미승인 요청 식별자와 봉투의 경계, 동일 키 감사와 원본 보존을 대조한다. [승인 항목 및 봉투](../engineering/settlement-approval-design.md#항목별-공개-결정) · [공개 사유 계약](approval-settlement-workflow.md#공개-사유-계약)
+
+기준은 `615fb03`이다. 공개 상태가 결정하는 사유는 조건의 성립과 목록 포함을 함께 검사한다. 사본에 남은 해시가 모두 일치해도 접수되지 않은 원본의 해시 불일치나 인용 누락은 공개 조회가 판정할 수 없다. 공개 명세의 증거 오류 코드는 그 한도에서 허용한다. 현재 구현에는 승인 공개 결정 생산자가 없고 v2 정산기는 이 투영을 쓰지 않는다. 합성 호환 입력과 설계의 평가 봉투 `null` 계약을 확인해 미승인 요청 ID와 승인 범위의 수용 조건을 유지했다. 선택한 미승인 요청을 공개할 경우 상태만 남기는 현재 양식, 별도 마스킹 ID, 기존 필드의 재정의에 따른 귀속·노출·호환 영향은 승인 설계에 적었다. [검증기](../../src/base_harness/report/approval_work_projection.py) · [식별자 경계](../engineering/settlement-approval-design.md#항목별-공개-결정)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 615fb03 src prompts`의 `src`를 임시 `PYTHONPATH`로 쓰면 집중 시험 6건 실패·15건 통과다. 수정본의 집중 시험 21건과 관련 저장·조회 회귀 518건이 통과했다. 최초·정정에서 충족된 `approved`에 반려가 붙은 사례를 거부했고, 공개 입력만으로 판정할 수 없는 해시·인용 사유가 포함된 정상 이력을 허용했다. 반려·만료·취소의 작업 레코드 및 미승인 상태에서 수락한 평가 봉투의 귀속을 대조했다. 확정 거부의 동일 키 재전송과 감사 한 건, 공개 원본 바이트 보존을 확인했다. [합성 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k 'test_approval_item_reasons or test_approval_item_request_ids'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/report/approval_work_projection.py tests/test_approval_initialization.py
+git diff --check
+```
+
+미승인 요청 ID의 새 공개 정책, 사유를 입증할 비공개 기록과 실제 승인 생산자·런타임 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 재개 결과는 `published_validation_required`를 유지하고 수정본의 독립 Claude 검토를 기다린다.

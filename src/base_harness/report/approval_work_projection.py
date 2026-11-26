@@ -99,6 +99,9 @@ def _validate_item(item, record, refs, used, run, revision):
     if request == "approved":
         _require(_text(approval_id) and _text(item["scope_ref"]))
     else:
+        # Preserve the existing approved-request projection. A terminal request
+        # status is public, but the assessment/review envelopes still have no
+        # approved request to attribute their records to.
         _require(approval_id is item["scope_ref"] is item["completion_ref"] is None)
 
     owner = {"run_id": run, "item_id": item["id"], "approval_request_id": approval_id}
@@ -134,20 +137,21 @@ def _validate_item(item, record, refs, used, run, revision):
         _require(data.get("review") == {"assessment_ref": item["assessment_ref"], "review": review})
 
     mechanical = request == "approved" and item["completion_ref"] is not None and bool(keys)
+    satisfied = mechanical and assessment == "met" and review == "agreed"
     reasons = _ordered_strings(item["reasons"])
-    required = set()
-    if not mechanical:
-        required.add("required_work_incomplete")
-    if request == "denied":
-        required.add("approval_denied")
-    if request == "expired":
-        required.add("deadline_expired")
+    _require(reasons <= _PUBLIC_REASONS)
+    publicly_decidable = {
+        "required_work_incomplete": not mechanical,
+        "approval_denied": request == "denied",
+        "deadline_expired": request == "expired",
+        "review_disagreement": review == "disagreed",
+    }
+    _require(all((reason in reasons) == applies for reason, applies in publicly_decidable.items()))
     if assessment != "met" or review == "missing":
-        required.add("insufficient_evidence")
-    if review == "disagreed":
-        required.add("review_disagreement")
-    _require(required <= reasons <= _PUBLIC_REASONS)
-    return mechanical, mechanical and assessment == "met" and review == "agreed", reasons
+        _require("insufficient_evidence" in reasons)
+    elif satisfied:
+        _require("insufficient_evidence" not in reasons)
+    return mechanical, satisfied, reasons
 
 
 def _validate_initial_result(decision, all_satisfied, unresolved_reasons):

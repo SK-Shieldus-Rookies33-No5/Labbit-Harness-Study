@@ -2589,6 +2589,98 @@ def test_approval_work_projection_accepts_incomplete_with_public_assessment(layo
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
+@pytest.mark.parametrize(("head", "reason", "valid"), [
+    (0, None, True),
+    (0, "approval_denied", False),
+    (1, "approval_denied", False),
+    (0, "deadline_expired", False),
+    (0, "required_work_incomplete", False),
+    (0, "review_disagreement", False),
+    (0, "insufficient_evidence", False),
+    (0, "hash_mismatch", True),
+    (1, "missing_citation", True),
+])
+def test_approval_item_reasons_distinguish_public_contradictions(layout, head, reason, valid):
+    private, public = layout
+    path = public / "run.sqlite3"
+    options = {"public_objective": _WORK_OBJECTIVE}
+    registered = _registered_run(layout, **options)
+    decision, records, refs = _fixed_work_projection()
+    if reason:
+        decision["work_items"][0]["reasons"] = [reason]
+    with closing(sqlite3.connect(path)) as writer:
+        report, markdown = _seed_published_head(
+            writer, objective=_WORK_OBJECTIVE, work=(decision, records, refs),
+        )
+        if head:
+            report, markdown = _seed_corrected_head(writer, report)
+    before = _entries(public)
+    result = _resume_registered(layout, **options)
+    if valid:
+        assert (result.state, result.error_code) == ("published_validation_required", None)
+        assert RunDB(path).report("run-1", "json", head) == report
+        assert RunDB(path).report("run-1", "markdown", head) == markdown
+        audit = []
+    else:
+        assert (result.state, result.error_code) == ("rejected", _MISMATCH)
+        audit = [(result.event_id, _MISMATCH)]
+    frozen = _entries(private)
+    assert _resume_registered(layout, **options) == result
+    assert _complete_registration(layout, **options) == registered
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == audit
+    assert _entries(private) == frozen
+    assert _entries(public) == before
+
+
+@pytest.mark.parametrize(("status", "status_reason"), [
+    ("denied", "approval_denied"), ("expired", "deadline_expired"), ("cancelled", None),
+])
+@pytest.mark.parametrize("damage", ["none", "work_request_id", "claimed_scope", "assessment_owner"])
+def test_approval_item_request_ids_preserve_unapproved_projection(
+    layout, status, status_reason, damage,
+):
+    private, public = layout
+    options = {"public_objective": _WORK_OBJECTIVE}
+    _registered_run(layout, **options)
+    decision, records, refs = _fixed_work_projection(complete=False)
+    item = decision["work_items"][0]
+    record = records[item["id"]]
+    item.update(request_status=status, assessment="unmet")
+    if status_reason is not None:
+        item["reasons"] = decision["reasons"] = sorted([*item["reasons"], status_reason])
+    if damage == "work_request_id":
+        item["approval_request_id"] = record["approval_request_id"] = "selected-unapproved"
+    if damage == "claimed_scope":
+        scope = {
+            "kind": "scope", "run_id": "run-1", "item_id": item["id"], "approval_request_id": None,
+            "data": {"operations": [{"resource": "synthetic-record", "action": "read"}]},
+        }
+        key = _fixture_decision_id(scope)
+        item["scope_ref"] = record["scope_ref"] = key
+        refs[key] = scope
+    assessment = {
+        "kind": "assessment", "run_id": "run-1", "item_id": item["id"],
+        "approval_request_id": "selected-unapproved" if damage == "assessment_owner" else None,
+        "data": {"assessment": "unmet", "citations": []},
+    }
+    key = _fixture_decision_id(assessment)
+    item["assessment_ref"] = record["assessment_ref"] = key
+    refs[key] = assessment
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
+        _seed_published_head(writer, objective=_WORK_OBJECTIVE, work=(decision, records, refs))
+    before = _entries(public)
+    result = _resume_registered(layout, **options)
+    if damage == "none":
+        assert (result.state, result.error_code) == ("published_validation_required", None)
+        audit = []
+    else:
+        assert (result.state, result.error_code) == ("rejected", _MISMATCH)
+        audit = [(result.event_id, _MISMATCH)]
+    assert _resume_registered(layout, **options) == result
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == audit
+    assert _entries(public) == before
+
+
 def test_approval_work_projection_retries_same_key_after_wal_repair(layout, monkeypatch):
     private, public = layout
     options = {"public_objective": _WORK_OBJECTIVE}
