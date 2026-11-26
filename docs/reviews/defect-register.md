@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:31 KST (UTC+09:00)
+수정 일시: 2026-11-27 00:35 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -353,3 +353,24 @@ git diff --check
 이 단위는 운영자 관리 로컬 디렉터리와 사용자 확장 속성을 지원하는 Linux 파일시스템에서 시험했다. 다른 플랫폼·파일시스템, 전원 손실과 배포 디렉터리 트리의 동시 이동은 미검증이다. 후속 공개 초기화는 비공개 쓰기 경계 안에서 소유권을 다시 대조하고 WAL 설정·공개 DDL·기준 행 커밋 및 등록 완료를 맡는다. 전체 공개 거래 스키마 검증과 재개, 실제 승인·접수·게시 연동, 권한 및 플래너 실행, 네트워크·캡처, 전체 테스트 스위트, Claude 구현 검토는 별도 단계다.
 
 Claude 독립 검토(task_51c358bb8bdb)는 ffb0f72를 승인했다. 관련 216건과 다중 프로세스 경합, 강제 종료, 토큰 교체·제거, 심링크, 동시 재시도의 거부 감사 한 건을 확인했다. 현 구현의 소유 토큰 경로는 사용자 확장 속성을 지원하는 Linux 전용이다. 디렉터리 부재가 영구 거부로 확정되는 문제와 xattr 미지원 시 생성 파일이 남는 문제는 후속 보완 대상으로 기록한다. 미결 성공 사건의 등록 완료 전이, 소유 파일 삭제 정책 및 비공개 DB 하드 링크 검사도 별도 확인이 필요하다.
+
+### 11월 27일 — 초기화 저장소 전제 실패와 같은 키 복구
+
+구현 기준은 `9f6c7e7`이며, `ffb0f72` 독립 검토의 재시도 지적을 다룬다. 초기화 저장소는 경로 구성요소의 부재·디렉터리 미준비, 소유 확장 속성의 읽기·쓰기 실패를 저장 오류로 호출자에게 전달한다. 공개 이름에 새 파일을 연결하기 전 오류는 기존 공개 파일과 사이드카를 보존하고 비공개 사건을 미결로 유지한다. 운영자가 저장소 전제를 복구하면 같은 작업 키·세대·사건 ID로 이어갈 수 있어야 한다. 심링크, 출처 미확인 파일과 사이드카, 커밋된 소유 토큰의 누락·불일치는 확정 거부이며, 원본을 보존하고 사건당 감사 한 건을 기록한다. 생성 경합의 승자는 한 명이어야 하며 공개 이름 연결 뒤 소유 기록을 커밋하기 전에 중단되면 미확인 파일을 보존하고 거부한다. [초기화 사건](../engineering/settlement-approval-design.md#초기화재개-감사-사건) · [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal)
+
+`ApprovalInitializationStore`는 공개 경로를 구성요소별로 열고, `ENOTDIR` 또는 `ELOOP`에서 심링크를 확인할 때만 경로 거부를 확정한다. `ENOENT`와 심링크가 확인되지 않은 `ENOTDIR`는 원래 저장 오류로 전달한다. 새 파일 예약은 사용자 확장 속성 및 `O_TMPFILE`을 지원하는 Linux 파일시스템과 `/proc/self/fd`가 필요하다. 저장소는 공개 디렉터리의 이름 없는 inode에 소유 토큰을 쓰고 동기화한 뒤 기존 대상을 덮어쓸 수 없는 링크를 만든다. 링크 전 실패는 파일 디스크립터를 닫으면 정리된다. 링크 뒤 디렉터리 동기화 또는 비공개 커밋에 실패해 파일이 남으면 후속 조회에서 커밋된 소유권을 증명할 수 없어 원본을 보존하고 거부한다. 기존 소유 파일에서 `ENODATA`는 토큰 누락으로 거부하고, `EOPNOTSUPP`나 `EIO`는 감사와 결과를 확정하지 않은 채 전달한다. 운영자는 비공개 DB의 미결 작업을 원래 키로 재시도한다. [저장 계층](../../src/base_harness/approval_initialization.py)
+
+Linux 7.3.6 x86_64의 `/tmp` tmpfs, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. 변경된 테스트를 `9f6c7e7`의 모듈에 적용했을 때 디렉터리 부재·일반 파일 가로막힘 4건은 확정 거부로, 속성 쓰기 오류 2건은 빈 공개 파일을 남겨 실패했다. 속성 읽기 오류 2건과 디렉터리 심링크 거부 대조군은 기준에서도 통과했다. 수정 후 관련 226건이 통과했다. 실제 임시 경로와 합성 SQLite로 원본 inode·바이트, 속성 값, 비공개 사건과 감사 행을 대조했다. 링크 직전 강제 종료 뒤 같은 사건으로 예약했고, 소유 커밋 직전 강제 종료 뒤에는 남은 파일을 보존하며 거부했다. 프로세스 두 개가 같은 공개 이름을 연결하는 경합에서는 한 건만 소유를 커밋했다. 링크 시점에 외부 심링크가 생긴 시험에서는 링크와 대상 바이트가 보존되고 거부 감사가 한 건이었다. [합성 저장 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -c 'import subprocess,pytest; import base_harness.approval_initialization as m; source=subprocess.check_output(["git","show","9f6c7e7:src/base_harness/approval_initialization.py"]); exec(compile(source,"9f6c7e7:approval_initialization.py","exec"),m.__dict__); raise SystemExit(pytest.main(["-o","addopts=","-q","-p","no:cacheprovider","tests/test_approval_initialization.py","-k","unavailable_public_directory or failed_owner_attribute or symlink_in_directory_chain"]))'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+확장 속성 미지원과 I/O 오류는 주입으로 검증했다. 다른 파일시스템, 전원 손실 및 배포 디렉터리 트리의 동시 이동은 미검증이다. 공개 DB 등록 완료와 WAL 연동은 후속 단위다. 독립 설계·구현 검토는 코디네이터가 배정한다.

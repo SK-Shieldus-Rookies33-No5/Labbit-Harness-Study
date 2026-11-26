@@ -84,8 +84,12 @@ def _directory(path: Path, *, public: bool = False):
             try:
                 next_fd = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
             except OSError as exc:
-                if public and exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
-                    raise _PublicPathMismatch from exc
+                if public and exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    # Linux can report ENOTDIR for both a symlink and an ordinary
+                    # file. Only an observed symlink is an unsafe path.
+                    entry = _entry(fd, part)
+                    if entry is not None and stat.S_ISLNK(entry.st_mode):
+                        raise _PublicPathMismatch from exc
                 raise
             os.close(fd)
             fd = next_fd
@@ -121,7 +125,10 @@ def _sidecars(directory: int, name: str) -> dict[str, tuple[int, int]]:
 
 
 class ApprovalInitializationStore:
-    """Reserve a public file for a pending initialization in a separate private DB."""
+    """Reserve a public file for a pending initialization in a separate private DB.
+
+    New reservations require Linux with user xattrs, O_TMPFILE and /proc/self/fd.
+    """
 
     def __init__(self, private_directory: Path, public_directory: Path) -> None:
         self._private = _absolute(private_directory)
@@ -296,14 +303,25 @@ class ApprovalInitializationStore:
         if entry is None:
             if owner_event is not None or sidecars:
                 raise _PublicPathMismatch
-            try:
-                fd = os.open(path.name, _CREATE_FLAGS, 0o600, dir_fd=directory)
-            except FileExistsError as exc:
-                raise _PublicPathMismatch from exc
+            tmpfile = getattr(os, "O_TMPFILE", 0)
+            if not tmpfile or not hasattr(os, "setxattr"):
+                raise OSError(
+                    errno.ENOTSUP, "public reservation requires Linux O_TMPFILE and user xattrs",
+                )
+            # Prepare and sync the actual inode before making a directory entry.
+            # A failure here drops the unnamed inode when its fd closes.
+            fd = os.open(".", os.O_WRONLY | tmpfile, 0o600, dir_fd=directory)
             try:
                 token = os.urandom(16)
                 os.setxattr(fd, _OWNER_ATTRIBUTE, token, os.XATTR_CREATE)
                 os.fsync(fd)
+                try:
+                    os.link(
+                        f"/proc/self/fd/{fd}", path.name,
+                        dst_dir_fd=directory, follow_symlinks=True,
+                    )
+                except FileExistsError as exc:
+                    raise _PublicPathMismatch from exc
                 os.fsync(directory)
                 info = os.fstat(fd)
                 _check_public_entry(directory, path, info, sidecars)
@@ -327,6 +345,8 @@ class ApprovalInitializationStore:
             info = os.fstat(fd)
             if not _regular(info) or _file_id(info) != (device, inode):
                 raise _PublicPathMismatch
+            if not hasattr(os, "getxattr"):
+                raise OSError(errno.ENOTSUP, "public reservation requires Linux user xattrs")
             try:
                 actual_token = os.getxattr(fd, _OWNER_ATTRIBUTE)
             except OSError as exc:

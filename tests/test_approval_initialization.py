@@ -61,6 +61,16 @@ def _entries(directory):
     }
 
 
+def _assert_pending(private, *, owner=None):
+    event_id = _event("run-1", 1)
+    assert _query(
+        private, "SELECT operation_key,generation,event_id,error_code,owner_event_id "
+        "FROM approval_db_operations",
+    ) == [("operator-key", 1, event_id, None, owner)]
+    assert _query(private, "SELECT owner_event_id FROM approval_runs") == [(owner,)]
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+
 def test_reservation_persists_fixed_inputs_and_file_identity_after_reopen(layout, tmp_path):
     private, public = layout
     path = public / "run.sqlite3"
@@ -169,6 +179,102 @@ def test_symlink_in_directory_chain_is_rejected_without_touching_target(layout):
     assert result.error_code == _MISMATCH
     assert list(directory.iterdir()) == []
     assert redirect.readlink() == directory
+    assert _acquire((private, redirect)) == result
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+        (_event("run-1", 1), _MISMATCH),
+    ]
+
+
+@pytest.mark.parametrize("failure", [errno.ENOENT, errno.ENOTDIR])
+@pytest.mark.parametrize("owned", [False, True])
+def test_unavailable_public_directory_retries_with_the_same_event(layout, failure, owned):
+    private, public = layout
+    path = public / "run.sqlite3"
+    if owned:
+        assert _acquire(layout).state == "empty"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("VACUUM")
+    before = _entries(public)
+    parked = public.with_name("parked")
+    public.rename(parked)
+    if failure == errno.ENOTDIR:
+        public.write_bytes(b"foreign path component")
+
+    with pytest.raises(OSError) as error:
+        _acquire(layout)
+    assert error.value.errno == failure
+    event_id = _event("run-1", 1)
+    _assert_pending(private, owner=event_id if owned else None)
+    assert _entries(parked) == before
+    if failure == errno.ENOTDIR:
+        assert public.read_bytes() == b"foreign path component"
+        public.rename(public.with_name("parked-file"))
+    else:
+        assert not public.exists()
+    parked.rename(public)
+    result = _acquire(layout)
+    assert (result.event_id, result.generation, result.state) == (event_id, 1, "empty")
+    if owned:
+        assert _entries(public) == before
+    else:
+        assert path.read_bytes() == b""
+    _assert_pending(private, owner=event_id)
+
+
+@pytest.mark.parametrize("failure", [errno.EOPNOTSUPP, errno.EIO])
+def test_failed_owner_attribute_write_leaves_no_public_entry_and_allows_retry(
+    layout, failure, monkeypatch,
+):
+    private, public = layout
+    path = public / "run.sqlite3"
+    (public / "unrelated.bin").write_bytes(b"untouched")
+    before = _entries(public)
+
+    def fail(*args):
+        raise OSError(failure, "injected owner attribute write error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "setxattr", fail)
+        with pytest.raises(OSError) as error:
+            _acquire(layout)
+    assert error.value.errno == failure
+    _assert_pending(private)
+    assert _entries(public) == before
+    with pytest.raises(ValueError, match="original operation key"):
+        _acquire(layout, operation_key="new-key")
+    result = _acquire(layout)
+    assert (result.event_id, result.generation, result.state) == (_event("run-1", 1), 1, "empty")
+    assert path.read_bytes() == b""
+    assert len(os.getxattr(path, initialization._OWNER_ATTRIBUTE)) == 16
+    assert _acquire(layout) == result
+    _assert_pending(private, owner=result.event_id)
+
+
+@pytest.mark.parametrize("failure", [errno.EOPNOTSUPP, errno.EIO])
+def test_failed_owner_attribute_read_preserves_owned_sqlite_and_allows_retry(
+    layout, failure, monkeypatch,
+):
+    private, public = layout
+    path = public / "run.sqlite3"
+    first = _acquire(layout)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("VACUUM")
+    before = _entries(public)
+    token = os.getxattr(path, initialization._OWNER_ATTRIBUTE)
+
+    def fail(*args):
+        raise OSError(failure, "injected owner attribute read error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getxattr", fail)
+        with pytest.raises(OSError) as error:
+            _acquire(layout)
+    assert error.value.errno == failure
+    _assert_pending(private, owner=first.event_id)
+    assert _entries(public) == before
+    assert _acquire(layout) == first
+    assert _entries(public) == before
+    assert os.getxattr(path, initialization._OWNER_ATTRIBUTE) == token
 
 
 @pytest.mark.parametrize("case", ["replacement", "missing", "lost_token", "unsafe_sidecar"])
@@ -264,42 +370,34 @@ def test_event_registration_failure_accesses_no_public_path(layout, monkeypatch)
     assert _acquire(layout).event_id == _event("run-1", 1)
 
 
-@pytest.mark.parametrize("step", ["before_create", "after_create"])
-def test_file_failure_preserves_pending_event_and_unowned_file(layout, step, monkeypatch):
+@pytest.mark.parametrize("step", ["anonymous_open", "public_link"])
+def test_creation_io_failure_preserves_pending_event_for_retry(layout, step, monkeypatch):
     private, public = layout
-    real_open = os.open
-    real_setxattr = os.setxattr
+    real_open, real_link = os.open, os.link
 
-    def fail_open(path, flags, *args, **kwargs):
-        if step == "before_create" and path == "run.sqlite3" and flags & os.O_EXCL:
-            raise OSError(errno.EIO, "injected creation failure")
+    def open_file(path, flags, *args, **kwargs):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            raise OSError(errno.EIO, "injected anonymous open failure")
         return real_open(path, flags, *args, **kwargs)
 
-    def fail_xattr(*args):
-        if step == "after_create":
-            raise OSError(errno.EIO, "injected identity failure")
-        return real_setxattr(*args)
+    def link_file(source, destination, *args, **kwargs):
+        if destination == "run.sqlite3":
+            raise OSError(errno.EIO, "injected public link failure")
+        return real_link(source, destination, *args, **kwargs)
 
+    before = _entries(public)
     with monkeypatch.context() as patch:
-        patch.setattr(os, "open", fail_open)
-        patch.setattr(os, "setxattr", fail_xattr)
+        if step == "anonymous_open":
+            patch.setattr(os, "open", open_file)
+        else:
+            patch.setattr(os, "link", link_file)
         with pytest.raises(OSError, match="injected"):
             _acquire(layout)
-    event_id = _event("run-1", 1)
-    assert _query(private, "SELECT event_id,error_code FROM approval_db_operations") == [
-        (event_id, None),
-    ]
-    assert _query(private, "SELECT owner_event_id FROM approval_runs") == [(None,)]
-    assert _query(private, "SELECT * FROM approval_audit") == []
-    before = _entries(public)
+    _assert_pending(private)
+    assert _entries(public) == before
     result = _acquire(layout)
-    assert result.event_id == event_id
-    if step == "after_create":
-        assert result.error_code == _MISMATCH
-        assert _entries(public) == before
-    else:
-        assert result.state == "empty"
-        assert (public / "run.sqlite3").read_bytes() == b""
+    assert (result.event_id, result.state) == (_event("run-1", 1), "empty")
+    assert (public / "run.sqlite3").read_bytes() == b""
 
 
 def test_audit_write_failure_rolls_back_denial_and_allows_same_event_retry(layout, monkeypatch):
@@ -350,17 +448,29 @@ def test_concurrent_operations_agree_on_owner_and_exclude_other_runs(layout):
     assert _query(private, "SELECT run,code FROM approval_audit") == [(denied, _MISMATCH)]
 
 
-def test_process_exit_before_owner_commit_cannot_adopt_leftover_file(layout, monkeypatch):
+@pytest.mark.parametrize("phase", ["before_public_link", "before_owner_commit"])
+def test_process_exit_preserves_publication_boundary(layout, phase, monkeypatch):
     private, public = layout
     ctx = multiprocessing.get_context("fork")
     acquire_file = ApprovalInitializationStore._acquire_file
+    real_link = os.link
+
+    def exit_before_public_link(source, destination, *args, **kwargs):
+        if destination == "run.sqlite3":
+            os._exit(81)
+        return real_link(source, destination, *args, **kwargs)
 
     def exit_after_create(*args):
         acquire_file(*args)
         os._exit(81)
 
     with monkeypatch.context() as patch:
-        patch.setattr(ApprovalInitializationStore, "_acquire_file", staticmethod(exit_after_create))
+        if phase == "before_public_link":
+            patch.setattr(os, "link", exit_before_public_link)
+        else:
+            patch.setattr(
+                ApprovalInitializationStore, "_acquire_file", staticmethod(exit_after_create),
+            )
         process = ctx.Process(target=_acquire, args=(layout,))
         process.start()
         process.join(timeout=10)
@@ -369,7 +479,16 @@ def test_process_exit_before_owner_commit_cannot_adopt_leftover_file(layout, mon
             process.join()
         assert process.exitcode == 81
 
+    _assert_pending(private)
     before = _entries(public)
+    if phase == "before_public_link":
+        assert before == {}
+        found = _acquire(layout)
+        assert (found.event_id, found.state) == (_event("run-1", 1), "empty")
+        _assert_pending(private, owner=found.event_id)
+        assert (public / "run.sqlite3").read_bytes() == b""
+        return
+
     assert before["run.sqlite3"][1] == b""
     found = _acquire(layout)
     assert (found.event_id, found.error_code) == (_event("run-1", 1), _MISMATCH)
@@ -386,18 +505,18 @@ def test_processes_reaching_exclusive_create_together_have_one_winner(layout, mo
     other_private.mkdir(mode=0o700)
     ctx = multiprocessing.get_context("fork")
     barrier = ctx.Barrier(2)
-    real_open = os.open
+    real_link = os.link
 
-    def synchronized_open(path, flags, *args, **kwargs):
-        if path == "run.sqlite3" and flags & os.O_EXCL:
+    def synchronized_link(source, destination, *args, **kwargs):
+        if destination == "run.sqlite3":
             barrier.wait(timeout=5)
-        return real_open(path, flags, *args, **kwargs)
+        return real_link(source, destination, *args, **kwargs)
 
     def contender(private_directory):
         _acquire((private_directory, public))
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "open", synchronized_open)
+        patch.setattr(os, "link", synchronized_link)
         processes = [ctx.Process(target=contender, args=(folder,))
                      for folder in (private, other_private)]
         for process in processes:
@@ -416,6 +535,32 @@ def test_processes_reaching_exclusive_create_together_have_one_winner(layout, mo
     assert owners.count((None,)) == 1
     assert errors == [(_MISMATCH,)]
     assert list(_entries(public)) == ["run.sqlite3"]
+
+
+def test_symlink_appearing_at_publication_is_preserved(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    target = public.parent / "untouched.sqlite3"
+    target.write_bytes(b"foreign file")
+    real_link = os.link
+
+    def competing_link(source, destination, *args, **kwargs):
+        if destination == path.name:
+            path.symlink_to(target)
+        return real_link(source, destination, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", competing_link)
+        result = _acquire(layout)
+    assert (result.event_id, result.error_code) == (_event("run-1", 1), _MISMATCH)
+    assert _acquire(layout) == result
+    assert list(_entries(public)) == [path.name]
+    assert path.readlink() == target
+    assert target.read_bytes() == b"foreign file"
+    assert _query(private, "SELECT owner_event_id FROM approval_runs") == [(None,)]
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+        (result.event_id, _MISMATCH),
+    ]
 
 
 @pytest.mark.parametrize("case", ["foreign_db", "orphan_sidecar", "symlink"])
