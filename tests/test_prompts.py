@@ -50,8 +50,8 @@ XSS_PLANNER_RULE = (
 )
 
 
-def _registry() -> ToolRegistry:
-    registry = ToolRegistry()
+def _registry(*, with_capture_graph: bool = False) -> ToolRegistry:
+    registry = ToolRegistry(allow_run_archive=with_capture_graph)
     registry.register_all(
         [
             ToolSpec(
@@ -64,7 +64,7 @@ def _registry() -> ToolRegistry:
                 },
                 handler=lambda args: None,
             )
-            for name in ("read", "fetch")
+            for name in (("read", "fetch", "capture_graph") if with_capture_graph else ("read", "fetch"))
         ]
     )
     return registry
@@ -104,6 +104,26 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     ]
     assert prompt.count(XSS_PLANNER_RULE) == 1
     assert schema["properties"]["intents"]["items"]["properties"]["candidate_id"]
+
+
+@pytest.mark.parametrize("planner_tools", [(), ("read",), ("capture_graph",)])
+def test_capture_graph_instructions_follow_planner_tools(planner_tools):
+    state = ExplorationState(run_id="r1")
+    spec = ObjectiveSpec("check", constraints=RunConstraints(planner_tools=planner_tools))
+    budgets = compute_budgets(spec, state, None, None, None)
+    prompt = build_decision_messages(
+        spec, state, _registry(with_capture_graph=True), LoopLimits(), 1, budgets
+    )[0].content
+    instructions = "\n".join(
+        line for line in prompt.splitlines()
+        if not line.startswith(("Schema: ", "Worker tool schemas (data): ", "Planner tool schemas: "))
+    )
+    if "capture_graph" not in planner_tools:
+        assert "capture_graph" not in instructions
+    else:
+        assert instructions.count("it does not grant permission") == 1
+        assert instructions.count("Stop reading there.") == 1
+        assert "stop paging" not in instructions
 
 
 def test_finalize_system_prompt_requests_a_tool_free_assessment():
