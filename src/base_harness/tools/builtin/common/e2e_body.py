@@ -149,16 +149,57 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                     raise E2EPreparationError("form_activation", type(exc).__name__) from exc
 
             if args["mode"] == "inspect":
+                # Playwright's nth selector keeps the path within the tool's
+                # 200-character schema even when the form is deeply nested.
+                form_script = """els => {
+                    return els.map(e => {
+                        const form = e.form || null;
+                        const formIndex = form ?
+                            Array.prototype.indexOf.call(document.forms, form) : -1;
+                        const formSelector = formIndex < 0 ? '' : `css=form >> nth=${formIndex}`;
+                        const isSubmit = form && e.type === 'submit' &&
+                            (e.tagName === 'BUTTON' || e.tagName === 'INPUT');
+                        let submitSelector = '';
+                        if (isSubmit && form.contains(e)) {
+                            const candidates = form.querySelectorAll('button,input[type=submit]');
+                            const index = Array.prototype.indexOf.call(candidates, e);
+                            submitSelector = `${formSelector} >> ` +
+                                `css=button,input[type=submit] >> nth=${index}`;
+                        } else if (isSubmit && form.id && /^[A-Za-z0-9_-]{1,80}$/.test(form.id)) {
+                            const candidates = document.querySelectorAll(
+                                `:is(button,input[type=submit])[form="${form.id}"]`);
+                            const index = Array.prototype.indexOf.call(candidates, e);
+                            submitSelector =
+                                `css=:is(button,input[type=submit])[form="${form.id}"]` +
+                                ` >> nth=${index}`;
+                        } else if (isSubmit) {
+                            const candidates = document.querySelectorAll(
+                                'button,input[type=submit]');
+                            const index = Array.prototype.indexOf.call(candidates, e);
+                            submitSelector = `css=button,input[type=submit] >> nth=${index}`;
+                        }
+                        return {
+                            tag: e.tagName.toLowerCase(), id: e.id || '',
+                            type: e.type || '', role: e.getAttribute('role') || '',
+                            text: (e.innerText || '').trim().slice(0, 80),
+                            form_selector: formSelector,
+                            submit_selector: submitSelector,
+                        };
+                    }).slice(0, 50);
+                }"""
                 inputs = page.locator("input,textarea,select").evaluate_all(
                     "els => els.map(e => ({tag: e.tagName.toLowerCase(), type: e.type || '', "
                     "id: e.id || '', name: e.name || '', placeholder: e.placeholder || '', "
-                    "required: !!e.required})).slice(0, 50)"
+                    "required: !!e.required, form_id: e.form?.id || ''})).slice(0, 50)"
                 )
-                controls = page.locator("button,[role=tab]").evaluate_all(
-                    "els => els.map(e => ({tag: e.tagName.toLowerCase(), id: e.id || '', "
-                    "type: e.type || '', role: e.getAttribute('role') || '', "
-                    "text: (e.innerText || '').trim().slice(0, 80)})).slice(0, 50)"
-                )
+                controls = page.locator(
+                    "button,input[type=submit],[role=tab]"
+                ).evaluate_all(form_script)
+                for control in controls:
+                    selector = control.get("submit_selector", "")
+                    control["submit_match_count"] = (
+                        page.locator(selector).count() if selector else 0
+                    )
                 notices = page.locator("h1,h2,[role=status]").evaluate_all(
                     "els => els.map(e => (e.innerText || '').trim().slice(0, 160))"
                     ".filter(Boolean).slice(0, 20)"
@@ -242,8 +283,9 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
             "Inspect a scoped app page for input fields, or fill its observed form and capture the "
             "request body produced by the app's own JavaScript. The target POST is aborted before "
             "transmission; all other writes and out-of-scope requests are blocked. "
-            "Use mode=inspect "
-            "to discover rendered inputs, then mode=prepare with observed selectors and the exact "
+            "Use mode=inspect after form activation to discover inputs and a form-associated "
+            "submit_selector with submit_match_count=1, then mode=prepare with observed "
+            "selectors and the exact "
             "observed POST URL. Supply secrets through a HARNESS_E2E_* environment "
             "variable named by value_env so they do not enter "
             "tool arguments. "
