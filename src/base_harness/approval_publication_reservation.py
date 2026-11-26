@@ -170,8 +170,10 @@ def _existing_result(existing, request, clock_ns):
 
 def _next_generation(db, run):
     last, = db.execute(
-        "SELECT coalesce(max(generation),0) "
-        "FROM main.approval_publication_reservations WHERE run=?", (run,),
+        "SELECT coalesce(max(generation),0) FROM ("
+        "SELECT max(generation) AS generation FROM main.approval_publication_reservations "
+        "WHERE run=? UNION ALL SELECT max(generation) FROM main.approval_correction_reservations "
+        "WHERE run=?)", (run, run),
     ).fetchone()
     if last >= _MAX_SQLITE_INTEGER:
         raise ApprovalCandidateError(_MISMATCH)
@@ -182,6 +184,10 @@ def _expires_at(now):
     if now > _MAX_SQLITE_INTEGER - _LEASE_NS:
         raise ValueError("publication reservation expiration exceeds SQLite integer range")
     return now + _LEASE_NS
+
+
+def _new_attempt_ids():
+    return f"attempt-{uuid4().hex}", f"audit-{uuid4().hex}"
 
 
 def reserve_initial_approval_publication(
@@ -211,6 +217,10 @@ def reserve_initial_approval_publication(
     if row is not None:
         return _existing_result(_decode_reservation(row, binding), request, clock_ns)
 
+    if db.execute(
+        "SELECT 1 FROM main.approval_correction_reservations WHERE run=?", (request.run,),
+    ).fetchone() is not None:
+        raise TrafficStoreBusy("correction publication reservation is pending")
     previous = db.execute(
         f"{_SELECT} ORDER BY generation DESC LIMIT 1", (request.run,),
     ).fetchone()
@@ -221,7 +231,7 @@ def reserve_initial_approval_publication(
     now = _clock_value(clock_ns)
     values = (
         request.run, request.request_key, request.preparation_id, request.decision_id,
-        "initial", 0, f"attempt-{uuid4().hex}", f"audit-{uuid4().hex}",
+        "initial", 0, *_new_attempt_ids(),
         _next_generation(db, request.run), request.process_id, request.boot_id,
         now, _expires_at(now), "pending",
     )

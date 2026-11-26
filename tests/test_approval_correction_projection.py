@@ -135,6 +135,8 @@ def _model_legacy_row(private, candidate):
             (candidate.json_blob, candidate.markdown_blob, candidate.metadata,
              _payload_hash(values, keys)),
         )
+        db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_reservations")
         db.execute("ALTER TABLE approval_corrections DROP COLUMN parent_metadata")
         db.execute("ALTER TABLE approval_corrections DROP COLUMN parent_markdown")
         db.execute("PRAGMA user_version=10")

@@ -200,6 +200,8 @@ def test_correction_refuses_unbound_parent_request_or_projection(tmp_path, chang
 def test_correction_store_joins_caller_rollback_and_migrates_v9(tmp_path):
     store, private, public, initial, request, candidate = _prepared(tmp_path)
     with closing(sqlite3.connect(private)) as db, db:
+        db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_reservations")
         db.execute("DROP TABLE approval_corrections")
         db.execute("PRAGMA user_version=9")
     before = _entries(public)
@@ -209,7 +211,7 @@ def test_correction_store_joins_caller_rollback_and_migrates_v9(tmp_path):
     with closing(sqlite3.connect(private)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (9,)
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (11,)
+        assert db.execute("PRAGMA user_version").fetchone() == (12,)
         assert restore_initial_approval_candidate(db, request.run) == initial
         assert restore_approval_correction_candidate(db, request.run, _REQUEST_ID) is None
         store_approval_correction_candidate(store, db, request, candidate)

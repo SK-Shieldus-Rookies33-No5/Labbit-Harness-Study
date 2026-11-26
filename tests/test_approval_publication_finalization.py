@@ -73,6 +73,8 @@ def test_initial_finalization_replays_and_blocks_new_reservations(tmp_path, corr
         db.execute("ALTER TABLE approval_publication_reservations DROP COLUMN resolution")
         db.execute("DROP INDEX approval_one_published_initial")
         db.execute("ALTER TABLE approval_publication_reservations DROP COLUMN published")
+        db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_reservations")
         db.execute("DROP TABLE approval_corrections")
         db.execute("PRAGMA user_version=7")
     with closing(sqlite3.connect(public / "run.sqlite3")) as db, db:
@@ -99,7 +101,7 @@ def test_initial_finalization_replays_and_blocks_new_reservations(tmp_path, corr
     assert _finalize(store, lease, lambda: lease.expires_ns) == result
     assert _finalize(store, result.reservation, lambda: lease.expires_ns) == result
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (11,)
+        assert db.execute("PRAGMA user_version").fetchone() == (12,)
         assert _protected_rows(db, lease.run) == before
         assert reserve_initial_approval_publication(
             db, _request(lease), clock_ns=lambda: lease.expires_ns,
@@ -183,6 +185,8 @@ def test_initial_finalization_upgrades_v8_audit_and_fences_unproved_resolution(t
         ) STRICT""")
         event, = db.execute("SELECT registration_event_id FROM approval_runs").fetchone()
         db.execute("INSERT INTO approval_audit VALUES (?,?,?)", (lease.run, event, _PROJECTION))
+        db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_reservations")
         db.execute("DROP TABLE approval_corrections")
         db.execute("PRAGMA user_version=8")
     _prepare_outcome(public, candidate, "rejected")

@@ -37,7 +37,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 11
+_PRIVATE_VERSION = 12
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -79,6 +79,25 @@ _CORRECTION_SCHEMA = """CREATE TABLE approval_corrections (
 _CORRECTION_PARENT_ARTIFACTS = (
     "ALTER TABLE approval_corrections ADD COLUMN parent_metadata BLOB",
     "ALTER TABLE approval_corrections ADD COLUMN parent_markdown BLOB",
+)
+_CORRECTION_RESERVATION_SCHEMA = (
+    """CREATE TABLE approval_correction_reservations (
+        run TEXT NOT NULL, request_id TEXT NOT NULL, candidate_sha256 TEXT NOT NULL,
+        parent_decision_id TEXT NOT NULL, decision_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9999),
+        attempt_id TEXT NOT NULL, audit_event_id TEXT NOT NULL CHECK (audit_event_id <> attempt_id),
+        generation INTEGER NOT NULL CHECK (generation > 0),
+        process_id TEXT NOT NULL, boot_id TEXT NOT NULL, reserved_ns INTEGER NOT NULL,
+        expires_ns INTEGER NOT NULL CHECK (reserved_ns >= 0 AND expires_ns > reserved_ns),
+        PRIMARY KEY (run, request_id), UNIQUE (run), UNIQUE (run, generation),
+        UNIQUE (run, attempt_id), UNIQUE (run, audit_event_id),
+        FOREIGN KEY (run, request_id) REFERENCES approval_corrections(run, request_id)
+    ) STRICT""",
+    """CREATE TABLE approval_correction_request_audit (
+        run TEXT NOT NULL, request_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        PRIMARY KEY (run, request_id), UNIQUE (run, event_id),
+        FOREIGN KEY (run, request_id) REFERENCES approval_correction_reservations(run, request_id)
+    ) STRICT""",
 )
 _PUBLICATION_RESERVATION_SCHEMA = (
     """CREATE TABLE approval_publication_reservations (
@@ -324,6 +343,7 @@ class ApprovalInitializationStore:
                     *_PUBLICATION_FAILURE_SCHEMA,
                     _CORRECTION_SCHEMA,
                     *_CORRECTION_PARENT_ARTIFACTS,
+                    *_CORRECTION_RESERVATION_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -385,6 +405,9 @@ class ApprovalInitializationStore:
                     db.execute(_CORRECTION_SCHEMA)
                 if version < 11:
                     for statement in _CORRECTION_PARENT_ARTIFACTS:
+                        db.execute(statement)
+                if version < 12:
+                    for statement in _CORRECTION_RESERVATION_SCHEMA:
                         db.execute(statement)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
