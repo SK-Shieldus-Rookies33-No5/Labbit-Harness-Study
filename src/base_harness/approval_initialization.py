@@ -37,7 +37,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 9
+_PRIVATE_VERSION = 10
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -62,6 +62,19 @@ _CANDIDATE_FAILURE_SCHEMA = """CREATE TABLE approval_candidate_failures (
     run TEXT NOT NULL REFERENCES approval_runs(run), preparation_id TEXT NOT NULL,
     event_id TEXT NOT NULL, code TEXT NOT NULL,
     PRIMARY KEY (run, preparation_id, code)
+) STRICT"""
+_CORRECTION_SCHEMA = """CREATE TABLE approval_corrections (
+    run TEXT NOT NULL REFERENCES approval_runs(run), request_id TEXT NOT NULL,
+    registration_event_id TEXT NOT NULL, registration_generation INTEGER NOT NULL,
+    subject TEXT NOT NULL, request_body BLOB NOT NULL, request_sha256 TEXT NOT NULL,
+    nonce BLOB NOT NULL CHECK (length(nonce)=32),
+    parent_revision INTEGER NOT NULL CHECK (parent_revision BETWEEN 0 AND 9998),
+    parent_json BLOB NOT NULL, cutoff INTEGER NOT NULL, decision_id TEXT NOT NULL,
+    criteria BLOB NOT NULL, criteria_hash TEXT NOT NULL, frozen_supply BLOB NOT NULL,
+    decision_body BLOB NOT NULL, metadata BLOB NOT NULL, json_blob BLOB NOT NULL,
+    markdown_blob BLOB NOT NULL, traffic_rows BLOB NOT NULL, payload_sha256 TEXT NOT NULL,
+    PRIMARY KEY (run, request_id),
+    FOREIGN KEY (run, registration_event_id) REFERENCES approval_db_operations(run, event_id)
 ) STRICT"""
 _PUBLICATION_RESERVATION_SCHEMA = (
     """CREATE TABLE approval_publication_reservations (
@@ -305,6 +318,7 @@ class ApprovalInitializationStore:
                     _PUBLICATION_RECOVERY_SCHEMA,
                     *_PUBLICATION_SUCCESS_SCHEMA,
                     *_PUBLICATION_FAILURE_SCHEMA,
+                    _CORRECTION_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -362,6 +376,8 @@ class ApprovalInitializationStore:
                 if version < 9:
                     for statement in _PUBLICATION_FAILURE_SCHEMA:
                         db.execute(statement)
+                if version < 10:
+                    db.execute(_CORRECTION_SCHEMA)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db
@@ -834,7 +850,7 @@ def _wal_version(directory, name):
 @contextmanager
 def _inspect_owned_public(
     directory, path, fd, token, sidecars, run, criteria, criteria_hash, *, defer_published=False,
-    candidate=None, capture_mismatch=False,
+    candidate=None, capture_mismatch=False, read_published=None,
 ):
     info = os.fstat(fd)
     wal = _wal_version(directory, path.name)
@@ -852,6 +868,7 @@ def _inspect_owned_public(
                 state = _inspect_public(
                     path, run, criteria, criteria_hash, wal_header, wal,
                     defer_published=defer_published, candidate=candidate,
+                    read_published=read_published,
                 )
             except _PublicPathMismatch as exc:
                 if not capture_mismatch:
@@ -1316,6 +1333,10 @@ def _validate_initial_candidate_projection(db, candidate, cutoff):
     ).fetchone()
     if cutoff != candidate.cutoff or decision != (candidate.decision_body,):
         raise _PublicPathMismatch
+    _validate_candidate_traffic(db, candidate)
+
+
+def _validate_candidate_traffic(db, candidate):
     expected = sorted(
         (row.transaction_id, row.worker_run_id, row.run_id, row.intent_id, row.source,
          row.created_at, row.method, row.url, row.status_code, row.record_json)
@@ -1391,6 +1412,7 @@ def _validate_committed_baseline(
 
 def _inspect_public(
     path, run, criteria, criteria_hash, wal_header, wal, *, defer_published, candidate=None,
+    read_published=None,
 ):
     with tempfile.TemporaryDirectory(prefix="approval-public-") as directory:
         if wal is not None and wal[1]:
@@ -1402,9 +1424,14 @@ def _inspect_public(
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
-                return _validate_public_snapshot(
+                state = _validate_public_snapshot(
                     db, run, criteria, criteria_hash, wal_header,
                     defer_published=defer_published, candidate=candidate,
+                )
+                return (
+                    read_published(db)
+                    if state == "published_validation_required" and read_published is not None
+                    else state
                 )
         except ValueError as exc:
             raise _PublicPathMismatch from exc

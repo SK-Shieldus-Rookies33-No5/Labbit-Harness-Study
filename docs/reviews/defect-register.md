@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 04:26 KST (UTC+09:00)
+수정 일시: 2026-11-27 04:35 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1097,3 +1097,29 @@ git diff --check
 ```
 
 권위 있는 정산 확인의 실제 구현, 운영 대상·실행기·권한 연동, 정정과 종료 이벤트, 합성 시험에 포함하지 않은 시스템·I/O 장애, 두 DB 커밋의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토 대기 상태다.
+
+Claude는 `f9426da`를 독립 승인했다. 공개 롤백 또는 커밋과 비공개 감사 커밋은 서로 다른 SQLite 경계다. 공개 오류가 확인돼도 비공개 감사 기록은 실패하거나 유실될 수 있으며, 사이에 동일 후보가 커밋되면 새 공개 관찰을 근거로 성공을 확정한다.
+
+### 11월 27일 — 정정 후보의 비공개 저장과 복원
+
+인수 기준은 인증 주체·정산 원본 확인을 호출자 전제로 두고 이미 등록된 승인 실행의 소유 공개 DB에서 안정된 현재 부모를 읽는 것이다. 요청 ID·주체·정규 요청 바이트, 고정 nonce와 메모 해시, 부모·결정 ID·대상 리비전 및 두 보고서 원문과 선택 거래를 결속한다. 공개 부모가 달성 상태이고 보존 대상 판단 근거·참조가 그대로인 하향 정정만 준비한다. 같은 요청과 고정 후보는 원 준비를 반환하며 상이 입력은 `decision_conflict`다. 호출자 롤백·거부는 후보나 공개 행에 영향을 주지 않는다. 분리 비공개 복원에서 고정 원문·참조와 부모를 대조하고 기존 최초 후보와 v2 경로를 유지한다. 공개 정정 쓰기와 첫 정정 게시 예약의 연결은 별도다.
+
+비공개 스키마 10은 최초 후보와 예약·감사를 보존하며 정정 요청별 준비 결과를 추가한다. 공개 부모 이력·거래 검증과 공통 후보 검증을 재사용했다. 준비 중 쓰는 행은 비공개 요청과 후보에 한정된다. 저장된 체크섬은 손상 탐지에 사용하며 별도 원본 인증이나 두 DB 사이의 원자성을 제공하지 않는다.
+
+합성 SQLite에서 빈 선택과 고정 거래가 있는 정정, 공개 헤드가 이동한 뒤의 동일 요청 재전송, 상이 주체·메모·nonce·후보·등록의 충돌을 확인했다. 다른 부모·리비전·강등된 부모, 변형된 판단 근거와 거래 열, 메모 해시와 요청 식별자 불일치는 거부했다. 스키마 9 이행과 호출자 롤백, 경쟁 WAL 변경의 미저장 및 재시도, 닫힌 비공개 파일의 분리 복원에서 부모 JSON·결정·두 보고서·메타데이터·거래 원문을 고정값에 대조했다. 공개 바이트와 최초 후보를 보존했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 22건을 포함한 관련 시험 830건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_candidate_store,approval_correction_store}.py \
+  tests/test_approval_{correction_store,candidate,initialization,publication_finalization,publication_reservation}.py
+git diff --check
+```
+
+실제 운영자의 인증·권한, 권위 있는 정산 원본, 정정의 첫 예약·요청 감사 및 공개 쓰기, 대상·실행기 연결, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이 구현의 독립 Claude 검토는 대기 중이다.

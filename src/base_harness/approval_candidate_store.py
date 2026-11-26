@@ -96,20 +96,25 @@ def _registered_preparation(db, preparation):
         ))
     ):
         raise ApprovalCandidateError(_MISMATCH)
+    return _registered_run(
+        db, preparation.run, preparation.registration_event_id, preparation.registration_generation,
+    )
+
+
+def _registered_run(db, run, event, generation):
     row = db.execute(
         "SELECT version,public_criteria,public_criteria_hash,state,registration_event_id,"
-        "owner_event_id FROM main.approval_runs WHERE run=?", (preparation.run,),
+        "owner_event_id FROM main.approval_runs WHERE run=?", (run,),
     ).fetchone()
     if (
         row is None or row[0] != APPROVAL_WORKFLOW_VERSION
-        or row[3:5] != ("registered", preparation.registration_event_id)
+        or row[3:5] != ("registered", event)
         or digest(row[1]) != row[2]
     ):
         raise ApprovalCandidateError(_MISMATCH)
     try:
         ApprovalInitializationStore._check_registration_event(
-            db, preparation.run, preparation.registration_event_id,
-            preparation.registration_generation, row[5],
+            db, run, event, generation, row[5],
         )
     except ValueError as exc:
         raise ApprovalCandidateError(_MISMATCH) from exc
@@ -164,9 +169,9 @@ def _decode_traffic(raw):
     )
 
 
-def _payload_hash(values):
+def _payload_hash(values, fields=_COLUMNS[:-1]):
     return identity([digest(values[key]) if isinstance(values[key], bytes) else values[key]
-                     for key in _COLUMNS[:-1]])
+                     for key in fields])
 
 
 def _restore(db, row):
