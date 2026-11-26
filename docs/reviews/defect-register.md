@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:39 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:44 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -727,3 +727,28 @@ git diff --check
 ```
 
 승인 전용 생산자의 전달 시점·이벤트 진단 필드 공개 계약, 비공개 후보·예약 대조, 운영 실행 및 다른 SQLite 환경·전체 스위트는 미검증이다. 결과는 `published_validation_required`를 유지하고 수정본은 독립 Claude 검토를 기다린다.
+
+Claude는 `81efe17`을 비차단 승인했다. 종료 이벤트의 JSON 본문은 저장·조회 호환상 SQLite TEXT와 JSON 바이트 BLOB을 모두 읽는다. 보고서의 두 BLOB에 적용하는 저장 타입 계약을 이벤트에 그대로 적용하지 않는다.
+
+### 11월 27일 — 승인 게시 재개의 Markdown 결정 앵커
+
+인수 기준은 보고서 해시와 공개 결정·투영 검사 뒤 동일 스냅샷에 있는 Markdown에서 첫 `## ` 제목 앞의 목표 결과·판정 행과 정정 제목을 확인하는 것이다. 기존 점 목록·표 표식을 재사용하고 목표 결과와 결정 ID·평가·사유를 커밋된 결정과 대조한다. 정정의 리비전 제목은 한 번만 나타나야 하며 명세가 요구한 종류·메모 해시 표시를 그 섹션에서 확인한다. 근거·진단 본문에 있는 유사 행은 결정 헤더로 집계하지 않는다. 앵커 결손·중복 및 표시값 불일치는 `publication_markdown_invalid`다. 메타데이터·해시와 결정·투영 오류는 먼저 적용한다. 최초·정정의 정상 원문, 해시까지 맞춘 Markdown 변조, 같은 키 재전송·감사와 원본 보존 및 분리 복원을 합성 SQLite로 대조한다. 기존 v2 정정과 원문 조회의 호환을 보존한다. [공통 게시 오류 순서](../engineering/settlement-publication-design.md#거부와-실패-감사) · [Markdown 조회 계약](../engineering/settlement-lookup-design.md)
+
+기준은 `81efe17`이다. 기존 v2 정정기의 결정 헤더 범위·앵커·행 형식을 공유하고, 승인 재개에서만 반드시 존재해야 할 두 앵커의 수와 공개 결정을 대조한다. 기존 v2 저장과 원문 조회는 종전 경로를 사용한다. 정정의 종류·해시를 섹션 안에서 확인하되 명세가 정하지 않은 별도 라벨은 요구하지 않는다. 재개는 선택한 헤드와 최초의 저장 BLOB을 같은 스냅샷의 기존 크기·해시 검사에서 받아 사용한다. 원문을 저장하거나 줄바꿈을 바꾸지 않는다. [공통 표식](../../src/base_harness/report/publication_markdown.py) · [재개 경계](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 81efe17 src prompts`의 `src`를 임시 `PYTHONPATH`로 쓰면 집중 시험 14건 실패·5건 통과다. 수정본의 집중 시험 19건과 관련 저장·조회·보고서 회귀 604건이 통과했다. 기존 JSON을 유지하며 Markdown 해시까지 다시 기록한 목표 결과·결정·정정 정보 손상을 거부했다. 앵커 결손·중복과 최초 원문의 손상, 헤더 밖 진단 행과 코드 블록 양성 대조, 복합 오류 우선순위, 원본과 분리 사본의 CRLF 원문 및 동일 키 안정 거부의 감사 한 건을 확인했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k approval_markdown
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py src/base_harness/run_db.py \
+  src/base_harness/report/publication_markdown.py tests/test_approval_initialization.py
+git diff --check
+```
+
+승인 생산자의 전체 렌더링, 범용 Markdown 구조 검증, 비공개 후보·예약 대조, 운영 실행과 이번 수정본의 독립 Claude 검토는 미검증이다. 재개 결과는 `published_validation_required`를 유지한다.

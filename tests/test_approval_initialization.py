@@ -1626,6 +1626,30 @@ def test_registered_resume_rejects_current_damage_without_rewriting_original(lay
     assert _resume_rows(private) == [(1, event, error, registered.event_id, None)]
 
 
+def _fixture_markdown(decision, revision=0, *, table=False):
+    outcome = f"`{decision['objective_outcome']}`"
+    verdict = f"`{decision['id']}` · `{decision['assessment']}` · {decision['reason']}"
+    if table:
+        header = [f"| 목표 결과 | {outcome} |", f"| 판정 | {verdict} |"]
+    else:
+        header = [f"- **목표 결과:** {outcome}", f"- **판정:** {verdict}"]
+    lines = ["# 고정 보고서", *header, "", "## 근거", "공개 기록"]
+    if revision:
+        correction = decision["correction"]
+        lines.extend([
+            "", f"## 운영자 정정 · {revision}",
+            f"- 정정 종류: `{correction['kind']}`", f"- 메모 해시: `{correction['note_sha256']}`",
+        ])
+    return ("\r\n".join(lines) + "\r\n").encode()
+
+
+def _store_fixture_markdown(writer, revision, markdown):
+    writer.execute(
+        "UPDATE public_reports SET markdown=?,meta=json_set(meta,'$.markdown_sha256',?) "
+        "WHERE revision=?", (markdown, hashlib.sha256(markdown).hexdigest(), revision),
+    )
+
+
 def _seed_published_head(writer, *, traffic=True, objective=_PUBLIC_OBJECTIVE, work=None):
     criteria_hash = _fixture_decision_id(objective)
     decision_id = _fixture_decision_id([
@@ -1655,7 +1679,7 @@ def _seed_published_head(writer, *, traffic=True, objective=_PUBLIC_OBJECTIVE, w
             "worker_summary": {"status": "complete", "items": []},
         },
     }, ensure_ascii=False, indent=2).encode() + b"\r\n"
-    markdown = "# 고정 최초 리비전\r\n".encode()
+    markdown = _fixture_markdown(decision)
     meta = json.dumps({
         "schema_version": 2, "run_id": "run-1", "revision": 0, "decision_id": decision["id"],
         "json_sha256": hashlib.sha256(report).hexdigest(),
@@ -1850,7 +1874,7 @@ def _seed_corrected_head(writer, parent_report, *, parent_id=None, request_id=_C
         },
     )
     report = json.dumps(corrected, ensure_ascii=False, indent=2).encode() + b"\n"
-    markdown = "# 고정 정정 리비전\r\n".encode()
+    markdown = _fixture_markdown(corrected["settlement"], revision, table=True)
     meta = json.dumps({
         "run_id": "run-1", "revision": revision, "decision_id": decision_id,
         "json_sha256": hashlib.sha256(report).hexdigest(),
@@ -2080,6 +2104,7 @@ def test_head_decision_accepts_other_terminal_outcomes_at_zero_cutoff(
             writer.execute("UPDATE public_reports SET meta=json_set(meta,'$.decision_id',?)", (
                 expected_id,
             ))
+            _store_fixture_markdown(writer, 0, _fixture_markdown(body))
     before = _entries(public)
     assert _resume_registered(layout).state == "published_validation_required"
     assert _entries(public) == before
@@ -2165,7 +2190,7 @@ def test_head_decision_rejects_inconsistent_body_and_cutoff(layout, head, damage
                     "UPDATE decisions SET body=? WHERE id=?", (json.dumps(body), decision_id),
                 )
             if damage != "compound":
-                found_id, _ = initialization._published_revision(writer, "run-1", head)
+                found_id, *_ = initialization._published_revision(writer, "run-1", head)
                 assert found_id == ("a" * 64 if damage == "wrong_decision_id" else decision_id)
     public_before = _entries(public)
     expected = "publication_metadata_invalid" if damage == "compound" else _MISMATCH
@@ -2898,6 +2923,116 @@ def test_published_history_wal_change_retries_ancestor_check(layout, monkeypatch
         assert _resume_registered(layout) == result
         assert _entries(public) == repaired[0]
     assert _query(private, "SELECT * FROM approval_audit") == []
+
+
+@pytest.mark.parametrize(("head", "damage"), [
+    (0, "none"), (1, "none"), (1, "diagnostic"),
+    (0, "wrong_outcome"), (1, "wrong_verdict_id"), (1, "wrong_assessment"),
+    (0, "wrong_reason"), (0, "missing_outcome"), (1, "missing_verdict"),
+    (1, "duplicate_outcome"), (0, "duplicate_verdict"), (1, "missing_correction"),
+    (1, "duplicate_correction"), (1, "wrong_correction_kind"), (1, "wrong_note_hash"),
+    (1, "damaged_ancestor"), (0, "invalid_utf8"), (1, "metadata_priority"),
+    (1, "projection_priority"),
+])
+def test_approval_markdown_matches_committed_decisions(layout, head, damage):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    with closing(sqlite3.connect(path)) as writer:
+        first = _seed_published_head(writer)
+        report, markdown = _seed_corrected_head(writer, first[0]) if head else first
+        revision = 0 if damage == "damaged_ancestor" else head
+        target = first[1] if damage == "damaged_ancestor" else markdown
+        altered = _alter_fixture_markdown(target, damage)
+        with writer:
+            if damage == "metadata_priority":
+                writer.execute("UPDATE public_reports SET markdown=? WHERE revision=?", (
+                    altered, revision,
+                ))
+            else:
+                _store_fixture_markdown(writer, revision, altered)
+            if damage == "projection_priority":
+                writer.execute("DELETE FROM decisions WHERE id=?", (_CORRECTED_DECISION,))
+        saved_report = writer.execute(
+            "SELECT json FROM public_reports WHERE revision=?", (head,),
+        ).fetchone()
+        assert saved_report == (report,)
+    before = _entries(public)
+    result = _resume_registered(layout)
+    frozen = _entries(private)
+    if damage in ("none", "diagnostic"):
+        assert (result.state, result.error_code) == ("published_validation_required", None)
+        audit = []
+    else:
+        code = {
+            "metadata_priority": "publication_metadata_invalid",
+            "projection_priority": _MISMATCH,
+        }.get(damage, "publication_markdown_invalid")
+        assert (result.state, result.error_code) == ("rejected", code)
+        audit = [(result.event_id, code)]
+    assert _resume_registered(layout) == result
+    assert _complete_registration(layout) == registered
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == audit
+    assert _entries(private) == frozen
+    assert _entries(public) == before
+    if damage == "diagnostic":
+        restored_dir = public.with_name("restored-markdown")
+        restored_dir.mkdir()
+        restored = RunDB(restored_dir / path.name)
+        restored.path.write_bytes(path.read_bytes())
+        public.rename(public.with_name("parked-markdown"))
+        copy_before = _entries(restored_dir)
+        with restored.connect() as reader:
+            reader.execute("BEGIN")
+            catalog = set(reader.execute("SELECT type,name,sql FROM main.sqlite_schema"))
+            assert initialization._validate_committed_baseline(
+                reader, catalog, "run-1", _CRITERIA, _HASH, defer_published=True,
+            ) == "published_validation_required"
+        assert restored.report("run-1", "json", head) == report
+        assert restored.report("run-1", "markdown", head) == altered
+        assert restored.report("run-1", "markdown", 0) == first[1]
+        assert _entries(restored_dir) == copy_before
+
+
+def _alter_fixture_markdown(raw, damage):
+    if damage == "invalid_utf8":
+        return raw + b"\xff"
+    lines = raw.decode().splitlines()
+    outcome = next(i for i, line in enumerate(lines) if "목표 결과" in line)
+    verdict = next(i for i, line in enumerate(lines) if "판정" in line)
+    if damage in ("wrong_outcome", "damaged_ancestor", "metadata_priority", "projection_priority"):
+        lines[outcome] = lines[outcome].replace("`achieved`", "`failed`").replace(
+            "`incomplete`", "`failed`",
+        )
+    elif damage == "wrong_verdict_id":
+        lines[verdict] = lines[verdict].replace(_CORRECTED_DECISION, _FIRST_DECISION)
+    elif damage == "wrong_assessment":
+        lines[verdict] = lines[verdict].replace("`incomplete`", "`complete`")
+    elif damage == "wrong_reason":
+        lines[verdict] = lines[verdict].replace("verified", "insufficient_evidence")
+    elif damage == "missing_outcome":
+        del lines[outcome]
+    elif damage == "missing_verdict":
+        del lines[verdict]
+    elif damage == "duplicate_outcome":
+        lines.insert(outcome, lines[outcome])
+    elif damage == "duplicate_verdict":
+        lines.insert(verdict, lines[verdict])
+    elif damage == "missing_correction":
+        lines.remove("## 운영자 정정 · 1")
+    elif damage == "duplicate_correction":
+        lines.append("## 운영자 정정 · 1")
+    elif damage == "wrong_correction_kind":
+        lines[-2] = lines[-2].replace("operator_downgrade", "operator_promote")
+    elif damage == "wrong_note_hash":
+        lines[-1] = lines[-1].replace("a" * 64, "b" * 64)
+    elif damage == "diagnostic":
+        section = lines.index("## 근거") + 1
+        lines[section:section] = [
+            "- **목표 결과:** `achieved`", "| 판정 | 옛 진단 |",
+            "```markdown", "## 운영자 정정 · 1", "```",
+        ]
+    return ("\r\n".join(lines) + "\r\n").encode()
 
 
 def test_registered_resume_rejects_mismatched_backup_times(layout):

@@ -108,6 +108,10 @@ class _PublicRevisionMismatch(_PublicPathMismatch):
     code = "publication_metadata_invalid"
 
 
+class _PublicMarkdownMismatch(_PublicPathMismatch):
+    code = "publication_markdown_invalid"
+
+
 def _absolute(path: Path) -> Path:
     path = Path(path).absolute()
     if ".." in path.parts or path.anchor != "/":
@@ -869,7 +873,7 @@ def _published_revision(db, run, revision):
         or not isinstance(embedded, dict) or embedded.get("id") != decision_id
     ):
         raise _PublicRevisionMismatch
-    return decision_id, document
+    return decision_id, document, markdown_blob
 
 
 def _read_decision(db, run, decision_id):
@@ -989,7 +993,7 @@ def _validate_published_history(db, run, head, criteria, criteria_hash, current,
     if bounds != (head + 1, 0, head):
         raise _PublicRevisionMismatch
 
-    decision_id, document = published
+    decision_id, document, markdown = published
     # Report errors precede the projections of either decision in this link.
     previous = _published_revision(db, run, head - 1) if head else None
     if current != decision_id or type(cutoff) is not int or cutoff < 0:
@@ -999,18 +1003,19 @@ def _validate_published_history(db, run, head, criteria, criteria_hash, current,
     )
     _validate_work_projection(document, criteria, run, head)
     for revision in range(head - 1, -1, -1):
-        decision_id, parent_document = previous
+        decision_id, parent_document, parent_markdown = previous
         next_parent_id = _validate_published_decision(
             db, run, revision, criteria_hash, cutoff, decision_id, parent_document["settlement"],
         )
         _validate_work_projection(parent_document, criteria, run, revision)
         _validate_correction_link(parent_id, parent_document, document)
         document, parent_id = parent_document, next_parent_id
+        markdown = parent_markdown
         previous = _published_revision(db, run, revision - 1) if revision else None
 
     if db.execute("SELECT count(*) FROM main.decisions").fetchone() != (head + 1,):
         raise _PublicPathMismatch
-    return document["settlement"]
+    return document["settlement"], markdown
 
 
 def _validate_work_projection(document, criteria, run, revision):
@@ -1059,6 +1064,15 @@ def _validate_published_auxiliary(db, run, first_decision, head_decision):
             raise _PublicPathMismatch
     except (RevisionReadError, RecursionError) as exc:
         raise _PublicPathMismatch from exc
+
+
+def _validate_published_markdown(markdown, decision, revision):
+    from base_harness.report.publication_markdown import validate_approval_markdown
+
+    try:
+        validate_approval_markdown(markdown, decision, revision)
+    except ValueError as exc:
+        raise _PublicMarkdownMismatch from exc
 
 
 def _validate_published_references(db, run, document):
@@ -1133,11 +1147,16 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
     _validate_public_schema(db, catalog)
     if published is not None:
         current, cutoff = rows[0][4:]
-        first_decision = _validate_published_history(
+        first_decision, first_markdown = _validate_published_history(
             db, run, head, criteria, criteria_hash, current, cutoff, published,
         )
-        _validate_published_references(db, run, published[1])
-        _validate_published_auxiliary(db, run, first_decision, published[1]["settlement"])
+        _, document, markdown = published
+        decision = document["settlement"]
+        _validate_published_references(db, run, document)
+        _validate_published_auxiliary(db, run, first_decision, decision)
+        _validate_published_markdown(markdown, decision, head)
+        if head:
+            _validate_published_markdown(first_markdown, first_decision, 0)
         return "published_validation_required"
     if rows[0][4:] != (None, None):
         raise _PublicPathMismatch

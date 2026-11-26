@@ -683,20 +683,19 @@ def publish_correction(db, run, decision):
         lines = lines[: len(lines) - 1 - lines[::-1].index(marker)]
     # Only the report header carries authoritative decisions; identically named rows
     # in later evidence tables are historical observations, never decision fields.
+    from base_harness.report.publication_markdown import (
+        decision_anchor,
+        decision_header_lines,
+        decision_row,
+    )
+
     outcome_rows = 0
     reason_text = " ".join(sanitize_output_text(public["reason"]).splitlines())
-    for i, line in enumerate(lines):
-        if line.startswith("## "):
-            break
-        if line.startswith("- **목표 결과:**"):
-            lines[i] = f"- **목표 결과:** `{public['objective_outcome']}`"
-            outcome_rows += 1
-        elif line.startswith("| 목표 결과 |"):
-            lines[i] = f"| 목표 결과 | `{public['objective_outcome']}` |"
-            outcome_rows += 1
-        elif line.startswith(("- **판정:**", "| 판정 |")):
-            text = f"`{public['id']}` · `{public['assessment']}` · {reason_text}"
-            lines[i] = f"- **판정:** {text}" if line.startswith("-") else f"| 판정 | {text} |"
+    for i, line in decision_header_lines(lines):
+        anchor = decision_anchor(line)
+        if anchor is not None:
+            lines[i] = decision_row(anchor, public, reason_text)
+            outcome_rows += anchor[0] == "outcome"
         elif line.startswith("| 개정 번호 |"):
             lines[i] = f"| 개정 번호 | {revision} |"
         elif line.startswith("| 생성 시각 |"):
