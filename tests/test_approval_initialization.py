@@ -2290,6 +2290,65 @@ def test_published_history_rejects_invalid_links_and_history(layout, damage, err
     ]
 
 
+@pytest.mark.parametrize("damage", [
+    None, "flag_flip", "basis_added", "basis_deleted", "nested_type", "correction_basis",
+])
+def test_correction_preserves_decision_fields(layout, damage):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    extension = {"flag": True, "opaque_basis": {"references": [{"count": 1, "label": "근거"}]}}
+    with closing(sqlite3.connect(path)) as writer:
+        _seed_published_head(writer)
+        with writer:
+            body = _rewrite_head_settlement(writer, 0, lambda value: value.update(extension))
+            writer.execute("UPDATE decisions SET body=?", (json.dumps(body),))
+        original = writer.execute("SELECT json FROM public_reports WHERE revision=0").fetchone()[0]
+        corrected, markdown = _seed_corrected_head(writer, original)
+
+        def change_basis(value):
+            if damage == "flag_flip":
+                value["flag"] = False
+            elif damage == "basis_added":
+                value["basis"] = {"override": True}
+            elif damage == "basis_deleted":
+                del value["opaque_basis"]
+            elif damage == "nested_type":
+                value["opaque_basis"]["references"][0]["count"] = 1.0
+            elif damage == "correction_basis":
+                value["correction"]["basis"] = "override"
+
+        if damage:
+            with writer:
+                child = _rewrite_head_settlement(writer, 1, change_basis)
+                writer.execute("UPDATE decisions SET body=? WHERE id=?", (
+                    json.dumps(child), _CORRECTED_DECISION,
+                ))
+        else:
+            assert all(
+                json.loads(corrected)["settlement"][key] == value
+                for key, value in extension.items()
+            )
+
+    before = _entries(public)
+    result = _resume_registered(layout)
+    private_after = _entries(private)
+    audit = _query(private, "SELECT event_id,code FROM approval_audit")
+    if damage:
+        assert (result.state, result.error_code) == ("rejected", _MISMATCH)
+        assert audit == [(result.event_id, _MISMATCH)]
+    else:
+        assert (result.state, result.error_code) == ("published_validation_required", None)
+        assert audit == []
+        assert RunDB(path).report("run-1", "json", 0) == original
+        assert RunDB(path).report("run-1", "json", 1) == corrected
+        assert RunDB(path).report("run-1", "markdown", 1) == markdown
+    assert _resume_registered(layout) == result
+    assert _complete_registration(layout) == registered
+    assert _entries(private) == private_after
+    assert _entries(public) == before
+
+
 def test_published_history_wal_change_retries_ancestor_check(layout, monkeypatch):
     private, public = layout
     registered = _registered_run(layout)

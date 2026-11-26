@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:17 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:21 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -634,3 +634,26 @@ git diff --check
 ```
 
 정정 권한·메모 원문, 항목별 투영의 유효성, 비공개 후보·게시 예약, 승인 원본 대조와 실행기·대상·제공자 연결은 미검증이다. 라이브 백업 복원, 다른 SQLite 빌드·파일시스템, 전체 스위트와 수정본의 독립 Claude 검토도 미검증이다.
+
+Claude는 `21e799a`를 비차단 승인했다. 직전 리비전의 실제 부모는 확인했으나 보존 비교에 명시된 필드만 넣어, 다른 결정 필드에 있는 근거의 `flag`를 뒤집거나 새 `basis`를 추가한 정정이 통과할 수 있었다.
+
+### 11월 27일 — 승인 정정의 결정 필드 보존
+
+인수 기준은 정정으로 달라지는 새 결정 ID, 부모 참조, `assessment`, `objective_outcome`, 명세에 정한 `correction` 정보만 기존 전이 검증에서 허용하는 것이다. 그 밖의 결정 필드는 이름을 미리 열거하지 않고 중첩 키·배열 순서·값·JSON 타입을 대조한다. 이미 공개된 확장 필드는 그대로 보존할 수 있고 필드의 존재만으로 거부하지 않는다. 보고서의 생성 시각·리비전 번호처럼 결정 본문 밖에서 합법적으로 달라지는 값과 v2 정정기의 기존 사유 변경은 종전 계약을 따른다. 승인 공개 명세의 사유·판단 근거·참조 보존 요구와 모드 구분, 기존 v2 생산자와 승인 이력 시험을 확인했다. 고정 부모·정정에 대해 허용과 거부를 짝짓고, BLOB 해시를 다시 맞춘 손상도 투영 오류와 단일 감사가 되며 원본은 보존되는지 검증한다. [승인 정정 필드](../engineering/settlement-approval-design.md#결정-id와-운영자-정정) · [v2 정정 생산자](../../src/base_harness/settlement.py)
+
+기준 `21e799a`의 보존 필드 열거를 정정이 바꿀 수 있는 필드만 제외하는 비교로 바꿨다. 정정의 부모·식별자와 두 판정 값은 기존 리비전 및 전이 검사를 적용하며, `correction`에는 명세의 `kind`, `request_id`, `note_sha256` 세 키를 요구한다. 공개 근거를 담은 나머지 본문의 확장 필드는 그대로 읽고, 정정의 두 BLOB을 재직렬화하거나 원본에 기록하지 않는다. 저장소에는 별도의 승인 정정 생산자가 아직 없으며 실제 v2 정정기를 확인해 사유 변경을 허용하는 규칙셋과 구분했다. [저장 검증](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 `git archive 21e799a src prompts`를 별도 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 집중 시험을 실행했다. 확장 필드를 보존한 정상 정정 한 건은 통과했고, 플래그 반전·근거 추가·삭제·중첩 정수의 실수 변환·정정 객체의 근거 추가 다섯 건은 실패했다. 수정 후 집중 시험 6건과 관련 저장·조회 회귀 473건, Ruff 및 `git diff --check`가 통과했다. 저장 결정과 보고서 내장 결정을 동일하게 바꾸고 해시를 다시 계산한 경우도 `publication_projection_mismatch`로 거부됐다. 안정된 거부는 동일 키에서 감사 한 건을 남겼고 공개 원본·비공개 등록을 보존했다. 정상 정정의 보관 원문과 부분 검증 상태가 유지됐다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k correction_preserves_decision_fields
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+항목별 투영의 유효성, 정정 권한과 메모 원문, 비공개 후보·예약 대조 및 실행기·대상·제공자 연동은 후속이다. 전체 스위트, 다른 SQLite 빌드·파일시스템 및 수정본의 독립 Claude 검토는 미검증이다.

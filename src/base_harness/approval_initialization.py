@@ -941,6 +941,7 @@ def _validate_published_decision(db, run, revision, criteria_hash, cutoff, decis
         if (
             not isinstance(parent, str) or not parent or parent == decision_id
             or not isinstance(correction, dict) or correction.get("kind") != "operator_downgrade"
+            or correction.keys() != {"kind", "request_id", "note_sha256"}
             or not isinstance(request_id := correction.get("request_id"), str)
             or re.fullmatch(r"[0-9a-f]{32}", request_id) is None
             or not _sha256_text(correction.get("note_sha256"))
@@ -966,11 +967,10 @@ def _validate_correction_link(parent_id, parent_document, child_document):
     child = child_document["settlement"]
     if parent["id"] != parent_id or parent["objective_outcome"] != "achieved":
         raise _PublicPathMismatch
-    # Each decision's baseline fields are already bound to the same runs row.
-    preserved = ("status", "stop_reason", "deadline_phase", "reason", "reasons",
-                 "work_items", "unfinished")
-    before = {key: parent[key] for key in preserved if key in parent}
-    after = {key: child[key] for key in preserved if key in child}
+    # The revision checks bind these fields to the operator downgrade.
+    changed_fields = {"id", "parent", "assessment", "objective_outcome", "correction"}
+    before = {key: value for key, value in parent.items() if key not in changed_fields}
+    after = {key: value for key, value in child.items() if key not in changed_fields}
     try:
         matches = _json_equal(before, after) and _json_equal(
             parent_document.get("reviewed_evidence_supply"),
