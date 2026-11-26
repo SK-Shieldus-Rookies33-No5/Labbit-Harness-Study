@@ -36,7 +36,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 5
+_PRIVATE_VERSION = 6
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -62,6 +62,23 @@ _CANDIDATE_FAILURE_SCHEMA = """CREATE TABLE approval_candidate_failures (
     event_id TEXT NOT NULL, code TEXT NOT NULL,
     PRIMARY KEY (run, preparation_id, code)
 ) STRICT"""
+_PUBLICATION_RESERVATION_SCHEMA = (
+    """CREATE TABLE approval_publication_reservations (
+        run TEXT NOT NULL REFERENCES approval_candidates(run), request_key TEXT NOT NULL,
+        preparation_id TEXT NOT NULL, decision_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind = 'initial'),
+        revision INTEGER NOT NULL CHECK (revision = 0),
+        attempt_id TEXT NOT NULL, audit_event_id TEXT NOT NULL CHECK (audit_event_id <> attempt_id),
+        generation INTEGER NOT NULL CHECK (generation > 0),
+        process_id TEXT NOT NULL, boot_id TEXT NOT NULL, reserved_ns INTEGER NOT NULL,
+        expires_ns INTEGER NOT NULL CHECK (reserved_ns >= 0 AND expires_ns > reserved_ns),
+        state TEXT NOT NULL CHECK (state IN ('pending', 'resolved')),
+        PRIMARY KEY (run, request_key),
+        UNIQUE (run, generation), UNIQUE (run, attempt_id), UNIQUE (run, audit_event_id)
+    ) STRICT""",
+    """CREATE UNIQUE INDEX approval_one_pending_publication
+        ON approval_publication_reservations(run) WHERE state='pending'""",
+)
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -224,7 +241,7 @@ class ApprovalInitializationStore:
                 db.execute("BEGIN IMMEDIATE")
                 statements = (
                     *_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS,
-                    _CANDIDATE_SCHEMA, _CANDIDATE_FAILURE_SCHEMA,
+                    _CANDIDATE_SCHEMA, _CANDIDATE_FAILURE_SCHEMA, *_PUBLICATION_RESERVATION_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -267,6 +284,9 @@ class ApprovalInitializationStore:
                     db.execute(_CANDIDATE_SCHEMA)
                 if version < 5:
                     db.execute(_CANDIDATE_FAILURE_SCHEMA)
+                if version < 6:
+                    for statement in _PUBLICATION_RESERVATION_SCHEMA:
+                        db.execute(statement)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db

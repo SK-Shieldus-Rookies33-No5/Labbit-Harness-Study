@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:26 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:33 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -884,3 +884,29 @@ git diff --check
 ```
 
 실제 최종 검토·권위 있는 마감·승인 상태 및 운영 호출, 디스크 I/O 장애, 다른 SQLite 환경과 전체 스위트, 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `62d49c2`를 비차단 승인했다. 독립 검토에서 준비 호출이 겹치는 경우와 커밋 경계의 경합을 대조해 이미 저장된 후보의 재전송과 실제 준비 실패의 별도 감사를 확인했다.
+
+### 11월 27일 — 비공개 최초 게시 시도 예약
+
+인수 기준은 호출자가 같은 비공개 쓰기 잠금에서 권위 있는 정산 상태를 확인한 뒤 등록과 저장 후보에 결속된 최초 게시 예약을 한 건 기록하는 것이다. 실행·준비/결정 ID·리비전 0, 시도와 감사 ID, 실행별 증가 세대, 프로세스·호스트 부팅 ID와 단조 시각의 30초 만료를 보존한다. 동일 요청은 원래 저장값을 재사용한다. 다른 호출이 기존 미결 예약을 발견하면 대기 또는 복구 필요를 반환하며 만료나 부팅 변경만으로 인수·게시 완료를 선언하지 않는다. 정상·거부·동시 호출·커밋 전후 중단과 분리 복원에서 후보·등록·공개 바이트를 대조한다. 정산 권위를 저장할 생산자와 공개 쓰기·실행 권한 발급은 이 연산 밖에 있다. [예약과 복구 계약](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+기준은 `62d49c2`다. 비공개 스키마 6과 활성 트랜잭션에 참여하는 최초 게시 예약·조회 연산을 추가했다. 실행별 미결 예약 한 건을 SQLite 부분 고유 인덱스로 제한한다. 호출자가 제공한 고정 요청 키의 재전송은 이미 저장한 시도·감사 쌍을 재사용한다. 할당 시 남아 있는 최대 쓰기 세대를 사용하고, 시도·감사 ID는 별도 불투명 값으로 발급한다. 소유자·부팅·단조 시계 값은 호출자가 확보한 값을 받아 보존한다. 만료된 기록과 이전 부팅의 기록은 인수 없이 복구 필요로 반환된다. 저장된 후보만으로 예약의 정산 권위를 입증할 수 없다. [저장 연산](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 17건과 관련 회귀 695건이 통과했다. 후보·ID 불일치, 잘못된 시계 입력과 손상된 기록을 거부했다. 같은 요청과 경쟁 요청을 별도 SQLite 연결로 대조하고 미결 예약 한 건을 확인했다. 합성 종료 이력에서 증가 세대를 확인했으며, 실제 복구를 흉내 낸 저장 코드는 추가하지 않았다. 별도 프로세스에서 커밋 전후를 끊어 미커밋 부재와 커밋된 원 ID 재전송을 확인했다. 옮긴 닫힌 비공개 사본에서 예약과 후보를 복원하고 등록·기존 감사·공개 파일 바이트를 보존했다. Ruff와 `git diff --check`도 통과했다. [합성 저장 시험](../../tests/test_approval_publication_reservation.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 정산 상태의 실제 확인, 프로세스 생존과 부팅 식별자 생산자, 미결 인수·결과 확정·공개 쓰기와 감사 발행, 운영 연동은 후속이다. 실제 호스트 재부팅·라이브 백업·다른 SQLite 환경과 전체 스위트, 이번 변경의 독립 Claude 검토는 미검증이다.
