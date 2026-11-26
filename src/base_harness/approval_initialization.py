@@ -1010,6 +1010,7 @@ def _validate_published_history(db, run, head, criteria, criteria_hash, current,
 
     if db.execute("SELECT count(*) FROM main.decisions").fetchone() != (head + 1,):
         raise _PublicPathMismatch
+    return document["settlement"]
 
 
 def _validate_work_projection(document, criteria, run, revision):
@@ -1018,6 +1019,45 @@ def _validate_work_projection(document, criteria, run, revision):
     try:
         validate_approval_work_projection(document, criteria, run, revision)
     except (ValueError, RecursionError) as exc:
+        raise _PublicPathMismatch from exc
+
+
+def _validate_published_auxiliary(db, run, first_decision, head_decision):
+    from base_harness.report.revision_view import _decode_json, _json_equal
+
+    for table in ("alerts", "receipts", "public_revalidation"):
+        if db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone():
+            raise _PublicPathMismatch
+    rows = db.execute(
+        "SELECT seq,intent,event,CASE WHEN length(CAST(body AS BLOB))<=? "
+        "THEN CAST(body AS BLOB) END FROM main.public_events LIMIT 2", (MAX_EVENT,),
+    ).fetchall()
+    if not rows:
+        return
+    if len(rows) != 1:
+        raise _PublicPathMismatch
+    sequence, intent, kind, body = rows[0]
+    if sequence <= 0 or kind != "engine_run_finished" or body is None:
+        raise _PublicPathMismatch
+    try:
+        event = _decode_json(body)
+        data = event.get("data")
+        if (
+            event.get("run_id") != run or event.get("event") != kind
+            or type(event.get("seq")) is not int or event["seq"] != sequence
+            or event.get("intent_id", "") != intent or not isinstance(event.get("ts"), str)
+            or not isinstance(data, dict)
+        ):
+            raise _PublicPathMismatch
+        decision = data.get("settlement")
+        if (
+            not isinstance(decision, dict)
+            or not any(_json_equal(decision, saved) for saved in (first_decision, head_decision))
+            or any(data.get(key) != decision[key]
+                   for key in ("status", "stop_reason", "objective_outcome"))
+        ):
+            raise _PublicPathMismatch
+    except (RevisionReadError, RecursionError) as exc:
         raise _PublicPathMismatch from exc
 
 
@@ -1093,10 +1133,11 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
     _validate_public_schema(db, catalog)
     if published is not None:
         current, cutoff = rows[0][4:]
-        _validate_published_history(
+        first_decision = _validate_published_history(
             db, run, head, criteria, criteria_hash, current, cutoff, published,
         )
         _validate_published_references(db, run, published[1])
+        _validate_published_auxiliary(db, run, first_decision, published[1]["settlement"])
         return "published_validation_required"
     if rows[0][4:] != (None, None):
         raise _PublicPathMismatch

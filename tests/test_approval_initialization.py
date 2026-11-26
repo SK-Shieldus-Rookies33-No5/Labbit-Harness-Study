@@ -2720,6 +2720,148 @@ def test_approval_work_projection_retries_same_key_after_wal_repair(layout, monk
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
+def _fixed_finished_event(report):
+    decision = json.loads(report)["settlement"]
+    return {
+        "seq": 7, "ts": "2026-11-27T00:00:00Z", "run_id": "run-1",
+        "intent_id": "", "event": "engine_run_finished",
+        "data": {
+            "status": decision["status"], "stop_reason": decision["stop_reason"],
+            "objective_outcome": decision["objective_outcome"], "settlement": decision,
+        },
+    }
+
+
+@pytest.mark.parametrize(("head", "damage"), [
+    (0, "empty"), (1, "empty"), (0, "none"), (1, "none"), (1, "head_event"),
+    (0, "alert"), (1, "receipt"), (0, "revalidation"), (1, "nonterminal"),
+    (0, "foreign"), (1, "wrong_kind"), (0, "wrong_sequence"), (0, "wrong_intent"),
+    (1, "wrong_decision"), (0, "altered_decision"), (1, "wrong_outcome"),
+    (0, "invalid_json"), (0, "oversize"), (1, "duplicate"), (1, "compound"),
+])
+def test_published_auxiliary_rows_follow_approval_contract(layout, head, damage):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    with closing(sqlite3.connect(path)) as writer:
+        first = _seed_published_head(writer)
+        report, markdown = _seed_corrected_head(writer, first[0]) if head else first
+        event = _fixed_finished_event(report if damage == "head_event" else first[0])
+        kind = "engine_run_finished"
+        if damage == "head_event":
+            event["data"]["rounds"] = 3
+        elif damage == "nonterminal":
+            kind = event["event"] = "engine_run_started"
+        elif damage == "foreign":
+            event["run_id"] = "other-run"
+        elif damage == "wrong_kind":
+            event["event"] = "engine_run_started"
+        elif damage == "wrong_sequence":
+            event["seq"] = 8
+        elif damage == "wrong_intent":
+            event["intent_id"] = "other-intent"
+        elif damage == "wrong_decision":
+            event["data"]["settlement"]["id"] = "b" * 64
+        elif damage == "altered_decision":
+            event["data"]["settlement"]["cutoff"] = True
+        elif damage == "wrong_outcome":
+            event["data"]["objective_outcome"] = "incomplete"
+        raw = json.dumps(event, ensure_ascii=False, indent=2)
+        if damage == "invalid_json":
+            raw = '{"seq":7,"seq":7}'
+        elif damage == "oversize":
+            raw += " " * initialization.MAX_EVENT
+        with writer:
+            if damage != "empty":
+                writer.execute("INSERT INTO public_events VALUES (7,'',?,?)", (kind, raw))
+            if damage in ("alert", "compound"):
+                writer.execute("INSERT INTO alerts VALUES ('run-1',NULL,'publication_conflict')")
+            if damage == "receipt":
+                writer.execute("INSERT INTO receipts (seq,run) VALUES (8,'run-1')")
+            if damage == "revalidation":
+                writer.execute("INSERT INTO public_revalidation VALUES ('synthetic','{}')")
+            if damage == "compound":
+                writer.execute("UPDATE public_reports SET markdown=? WHERE revision=?", (
+                    markdown + b" ", head,
+                ))
+            if damage == "duplicate":
+                event["seq"] = 8
+                writer.execute("INSERT INTO public_events VALUES (8,'',?,?)", (
+                    kind, json.dumps(event),
+                ))
+
+    before = _entries(public)
+    result = _resume_registered(layout)
+    frozen = _entries(private)
+    audit = _query(private, "SELECT event_id,code FROM approval_audit")
+    if damage in ("empty", "none", "head_event"):
+        assert (result.state, result.error_code) == ("published_validation_required", None)
+        assert audit == []
+        assert RunDB(path).events("run-1") == ([] if damage == "empty" else [event])
+        assert RunDB(path).report("run-1", "json", head) == report
+        assert RunDB(path).report("run-1", "markdown", head) == markdown
+    else:
+        code = "publication_metadata_invalid" if damage == "compound" else _MISMATCH
+        assert (result.state, result.error_code) == ("rejected", code)
+        assert audit == [(result.event_id, code)]
+    assert _resume_registered(layout) == result
+    assert _complete_registration(layout) == registered
+    assert _entries(private) == frozen
+    assert _entries(public) == before
+    if head and damage == "none":
+        restored_dir = public.with_name("restored-auxiliary")
+        restored_dir.mkdir()
+        restored = RunDB(restored_dir / path.name)
+        restored.path.write_bytes(path.read_bytes())
+        public.rename(public.with_name("parked-auxiliary"))
+        copy_before = _entries(restored_dir)
+        with restored.connect() as reader:
+            reader.execute("BEGIN")
+            catalog = set(reader.execute("SELECT type,name,sql FROM main.sqlite_schema"))
+            assert initialization._validate_committed_baseline(
+                reader, catalog, "run-1", _CRITERIA, _HASH, defer_published=True,
+            ) == "published_validation_required"
+            assert reader.execute("SELECT body FROM public_events").fetchone() == (raw,)
+        assert restored.events("run-1") == [event]
+        assert restored.report("run-1", "json", head) == report
+        assert _entries(restored_dir) == copy_before
+
+
+def test_published_auxiliary_wal_repair_retries_same_event(layout, monkeypatch):
+    private, public = layout
+    registered = _registered_run(layout)
+    event = _event("run-1", 1, "resume")
+    copy_snapshot = initialization.copy_wal_snapshot
+    repaired = []
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        first, _ = _seed_published_head(writer)
+        finish = _fixed_finished_event(first)
+        with writer:
+            writer.execute("INSERT INTO public_events VALUES (7,'','engine_run_finished',?)", (
+                json.dumps(finish | {"run_id": "foreign"}),
+            ))
+
+        def repair_after_copy(*args):
+            snapshot = copy_snapshot(*args)
+            with writer:
+                writer.execute("UPDATE public_events SET body=?", (json.dumps(finish),))
+            repaired.append(_entries(public))
+            return snapshot
+
+        with monkeypatch.context() as patch:
+            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
+            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+                _resume_registered(layout)
+        assert _entries(public) == repaired[0]
+        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
+        result = _resume_registered(layout)
+        assert (result.event_id, result.state) == (event, "published_validation_required")
+        assert _resume_registered(layout) == result
+        assert _entries(public) == repaired[0]
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+
 def test_published_history_wal_change_retries_ancestor_check(layout, monkeypatch):
     private, public = layout
     registered = _registered_run(layout)

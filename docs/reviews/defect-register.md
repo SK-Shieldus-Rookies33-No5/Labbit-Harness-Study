@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:33 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:39 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -704,3 +704,26 @@ git diff --check
 ```
 
 미승인 요청 ID의 새 공개 정책, 사유를 입증할 비공개 기록과 실제 승인 생산자·런타임 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 재개 결과는 `published_validation_required`를 유지하고 수정본의 독립 Claude 검토를 기다린다.
+
+Claude는 `866aabb`를 비차단 승인했다. 미승인 요청의 마스킹 ID 정책은 미결이다. `work_records`의 키 호환은 현재 명세가 정한 고정 레코드 모양과 향후 필드 확장을 구분해야 한다. 항목 사유의 종료·사건 계열 코드는 기존 관용 범위가 남아 있으며 직전 변경은 공개 데이터가 직접 판별하는 조건만 강화했다.
+
+### 11월 27일 — 승인 게시 재개의 부수 표 검증
+
+인수 기준은 기존 공개 읽기 스냅샷에서 승인 감사·수락을 위한 공개 `alerts`·`receipts` 행과 별도 승인 쓰기 계약이 없는 `public_revalidation` 행을 거부하는 것이다. `public_events`는 비어 있거나 기존 공개 이벤트 저장·조회 계약에 맞는 한 건의 `engine_run_finished`를 가질 수 있다. 종료 이벤트가 있으면 종류·순번·실행 귀속과 공개 상태·종료 사유·판정·내장 결정이 실제 커밋된 결정에 연결되는지 확인한다. 최초 종료 이벤트가 있는 정정 이력을 보존한다. 승인 전용 이벤트 생산자가 아직 없으므로 특정 전달 시점, `archive.ended_at`과 이벤트 시각의 등식, 승인 이벤트의 추가 진단 필드 범위는 이 검사에서 고정하지 않는다. 일반 이벤트·재검증 v2 쓰기가 승인 모드에서 차단된다는 기존 저장 계약과 합성 복원 시험을 확인했다. 정상 최초·정정과 부수 행 손상에서 기존 메타데이터 오류 우선순위, 원본 보존, 안정된 거부의 감사 한 건과 동일 키 재전송, 일시 WAL 변경 후 재시도를 대조한다. [승인 게시](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점) · [공개 쓰기 가드](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한)
+
+기준은 `866aabb`다. 승인 게시 재개의 보고서·이력·거래 검사 뒤 같은 읽기 트랜잭션에서 세 표의 빈 상태와 종료 이벤트를 확인한다. 이벤트 JSON에 현재 문서화된 공통 공개 형태와 크기 한도를 적용하며 내장 결정은 같은 스냅샷에서 검증한 최초 또는 현재 결정에 결속한다. 이 범위는 기존 v2 저장·조회와 승인 모드 쓰기 가드를 변경하지 않는다. `work_records`의 명세상 키와 항목 사유의 종료·사건 코드 관용은 후속에 검토한다. [저장 검증](../../src/base_harness/approval_initialization.py) · [승인 재개 설계](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 866aabb src prompts`의 `src`를 임시 `PYTHONPATH`로 지정하면 집중 시험 14건 실패·7건 통과였다. 수정본에서 집중 시험 21건, 관련 저장·조회 회귀 539건, Ruff와 `git diff --check`가 통과했다. 정상 최초·정정에서 빈 이벤트 표와 정상 종료 이벤트를 허용했고, 닫힌 정정 파일을 분리한 뒤 최초 종료 이벤트와 보고서의 고정 바이트를 확인했다. 부수 표 혼입, 비종료·중복·타 실행 이벤트, 잘못된 본문·결정·판정 및 크기 초과를 거부했다. 메타데이터 오류 우선순위, 동일 키의 단일 감사, 공개 원본 보존과 WAL 수리 뒤 동일 사건 재시도를 확인했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k published_auxiliary
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+승인 전용 생산자의 전달 시점·이벤트 진단 필드 공개 계약, 비공개 후보·예약 대조, 운영 실행 및 다른 SQLite 환경·전체 스위트는 미검증이다. 결과는 `published_validation_required`를 유지하고 수정본은 독립 Claude 검토를 기다린다.
