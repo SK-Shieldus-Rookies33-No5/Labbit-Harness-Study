@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
@@ -15,6 +16,7 @@ import pytest
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig, PolicyConfig, ToolLimits
 from base_harness.tools.builtin.common.http import http_tools
+from base_harness.tools.builtin.xss.surface_map import xss_surface_map_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
     EvidenceRef,
@@ -23,6 +25,8 @@ from base_harness.types import (
     Message,
     ModelResponse,
     ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
     RunConstraints,
     ScopeSpec,
     ToolCall,
@@ -30,6 +34,7 @@ from base_harness.types import (
     ToolSpec,
     Verdict,
 )
+from base_harness.xss_workflow import xss_completion_issue
 
 SEED_URL = "http://127.0.0.1:18081/noticelist.php?keyword=test&pageIndex=1"
 SEARCH_URL = "http://127.0.0.1:18081/noticelist.php"
@@ -244,6 +249,108 @@ def _spec() -> ObjectiveSpec:
         ),
         constraints=RunConstraints(max_rounds=4, max_concurrency=1),
     )
+
+
+def test_filtered_list_recovery_reaches_linked_board_id_in_planner_state(
+    tmp_path: Path,
+) -> None:
+    """A saved empty list leads to one neutral GET, then an observed detail input."""
+    neutral_url = "http://127.0.0.1:18081/noticelist.php?keyword=&pageIndex=1"
+    observed_url = DETAIL_URL + "?board_id=17"
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requests.append(url)
+        assert url in {SEED_URL, neutral_url}
+        html = (
+            "<html><body><p>No notices found</p></body></html>"
+            if url == SEED_URL
+            else '<html><body><a href="/noticeview.php?board_id=17">Notice</a></body></html>'
+        )
+        return httpx.Response(200, text=html, headers={"Content-Type": "text/html"})
+
+    def model_fn(kind: str, state: dict[str, Any] | None, messages: Sequence[Message]):
+        if kind == "planner":
+            assert state is not None
+            if state["round_index"] == 1:
+                return _decision(
+                    "continue", intent_id="discover_seed",
+                    tools=("http_request", "xss_surface_map"), target=SEED_URL,
+                )
+            if state["round_index"] == 2:
+                assert not any(
+                    row["parameter"] == "board_id" for row in state["input_candidates"]
+                )
+                assert state["discovery_followups"] == [{
+                    "url": neutral_url,
+                    "parameter": "keyword",
+                    "reason_code": "no_distinct_html_link_input_observed",
+                    "source_intent_id": "discover_seed",
+                    "status": "pending",
+                }]
+                return _decision(
+                    "continue", intent_id="discover_neutral",
+                    tools=("http_request", "xss_surface_map"), target=neutral_url,
+                )
+            assert state["round_index"] == 3
+            linked = [
+                row for row in state["input_candidates"]
+                if row["parameter"] == "board_id"
+            ]
+            assert len(linked) == 1
+            assert linked[0]["url"] == DETAIL_URL
+            assert linked[0]["observed_url"] == observed_url
+            assert linked[0]["observed_in"] == ["html_link"]
+            assert state["discovery_followups"][0]["status"] == "attempted"
+            return _decision("complete")
+
+        if messages[-1].role == "user":
+            if "Assigned exploration intent (discover_seed)" in messages[0].content:
+                return _calls(
+                    ("seed", "http_request", {"url": SEED_URL}),
+                    ("seed_map", "xss_surface_map", {"response_call_ids": ["seed"]}),
+                )
+            return _calls(
+                ("neutral", "http_request", {"url": neutral_url}),
+                ("neutral_map", "xss_surface_map", {"response_call_ids": ["neutral"]}),
+            )
+        return _text("Saved HTTP inputs mapped")
+
+    store = TransactionStore()
+    limits = ToolLimits(max_output_chars=20_000)
+    request = http_tools(store, limits, transport=httpx.MockTransport(respond))[0]
+    model = _Model(model_fn)
+    harness = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+            tools=limits,
+        ),
+        model=model, tools=[request, xss_surface_map_tool(store)], store=store,
+    )
+    spec = replace(_spec(), constraints=RunConstraints(max_rounds=3, max_concurrency=1))
+    result = harness.run_iterative(spec)
+
+    assert result.status.value == "completed"
+    assert requests == [SEED_URL, neutral_url]
+    assert len(model.planner_states) == 3
+    assert len(result.state.summaries[0].discovery_followups) == 1
+    linked = next(
+        row for row in result.state.input_candidates if row.parameter == "board_id"
+    )
+    assert linked.observed_url == observed_url
+    guarded_spec = replace(
+        spec, metadata={"goal_kind": "xss_execution", "xss_repeat_safe_get": "confirmed"},
+    )
+    issue = xss_completion_issue(
+        guarded_spec, result.state,
+        PlannerDecision(3, PlannerAction.COMPLETE, "No XSS"),
+        remaining_intents=2, remaining_steps=12, remaining_tool_calls=10,
+    )
+    assert issue is not None and f"candidate_id={linked.candidate_id}" in issue
+    assert "assess GET repeat safety" in issue
 
 
 def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(

@@ -30,6 +30,7 @@ from base_harness.config import HarnessConfig, load_model_config
 from base_harness.errors import ConfigError
 from base_harness.model import OpenAICompatClient
 from base_harness.server import LocalApprovalBroker, LocalRunServer, ProviderChoice, ServerConfig
+from base_harness.server.session_capture import LocalSessionCaptureBroker
 from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
 
 _LOCAL_HOSTS = ("127.0.0.1", "localhost")
@@ -217,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     manager = None
     server = None
     approval_broker = None
+    session_capture_broker = None
     try:
         load_dotenv()
         selected_file = args.provider_file or os.environ.get("LLM_PROVIDER_FILE")
@@ -249,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             models["openai"] = _model_client(openai_config)
 
         approval_broker = LocalApprovalBroker()
+        session_capture_broker = LocalSessionCaptureBroker()
         manager = Harness(
             config,
             model=models[default_id],
@@ -268,6 +271,8 @@ def main(argv: list[str] | None = None) -> int:
             providers=choices,
             default_provider_id=default_id,
             provider_key_configurer=configure_openai_key,
+            session_capture_broker=session_capture_broker,
+            session_capture_policy=config.policy,
         ).start()
         ui_url = f"{server.url}/ui"
         print(f"LABBIT 점검 화면: {ui_url}", flush=True)
@@ -277,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.use_proxy:
             print(
                 "하네스 HTTP 트래픽 프록시가 실행별로 켜집니다. "
-                "로그인 쿠키 캡처는 별도입니다.",
+                "로그인 세션 연결은 화면의 전용 로그인 창에서 진행합니다.",
                 flush=True,
             )
         print("HTTP 요청은 화면에서 범위를 확인하고 승인하면 실행됩니다.", flush=True)
@@ -313,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
             approval_broker.close()
         if server is not None:
             server.close()
+        elif session_capture_broker is not None:
+            session_capture_broker.close()
         if manager is not None:
             manager.shutdown(wait=True)
     return 0

@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from base_harness.auth_contract import CapturedCookie
 from base_harness.config import PolicyConfig
 from base_harness.redaction import mask_url
 
@@ -28,6 +29,7 @@ from ..common.request_budget import NetworkRequestBudget
 from .browser_runtime import (
     BrowserObservationRequest,
     _browser_block_reason,
+    _captured_browser_cookie_items,
     _external_request_headers,
     _origin,
     normalize_external_static_origin,
@@ -62,6 +64,7 @@ class CanaryTransferRequest:
     policy: PolicyConfig = field(repr=False)
     input_location: str = "query"
     auth_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    browser_cookies: tuple[CapturedCookie, ...] = field(default=(), repr=False, compare=False)
     timeout_s: float = 30.0
     max_requests: int = 128
     observation_window_ms: int = 2500
@@ -228,18 +231,25 @@ def _add_browser_cookies(context: Any, request: CanaryTransferRequest, nonce: st
     auth_values = [
         value for name, value in request.auth_headers.items() if name.lower() == "cookie"
     ]
+    if auth_values and request.browser_cookies:
+        raise ValueError("browser cookies conflict with a raw Cookie header")
     cookies = SimpleCookie()
     for value in auth_values:
         cookies.load(value)
-    if CANARY_COOKIE_NAME in cookies:
+    if CANARY_COOKIE_NAME in cookies or any(
+        cookie.name == CANARY_COOKIE_NAME for cookie in request.browser_cookies
+    ):
         raise ValueError("authentication context already uses the canary cookie name")
     # A captured Cookie header does not carry its original HttpOnly flag.
     # Keep operator session cookies unreadable to probe JavaScript; only the
     # freshly generated synthetic canary is deliberately script-readable.
-    items = [
-        {"name": name, "value": morsel.value, "url": cookie_url, "httpOnly": True}
-        for name, morsel in cookies.items()
-    ]
+    items = (
+        _captured_browser_cookie_items(request.browser_cookies, request.probe_url)
+        if request.browser_cookies else [
+            {"name": name, "value": morsel.value, "url": cookie_url, "httpOnly": True}
+            for name, morsel in cookies.items()
+        ]
+    )
     items.append(
         {
             "name": CANARY_COOKIE_NAME,
@@ -305,6 +315,7 @@ def observe_canary_transfer(
                     observed_value="",
                     policy=request.policy,
                     auth_headers=request.auth_headers,
+                    browser_cookies=request.browser_cookies,
                     max_requests=request.max_requests,
                     exact_display_or_queryless_get=True,
                     external_static_origins=request.external_static_origins,

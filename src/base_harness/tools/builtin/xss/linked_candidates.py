@@ -38,11 +38,15 @@ class _Links(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.hrefs: list[str] = []
+        self.base_href: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(reversed(attrs))  # HTML uses the first duplicate attribute.
+        if tag == "base" and "href" in values and self.base_href is None:
+            self.base_href = values["href"] or ""
+            return
         if tag != "a" or len(self.hrefs) >= _MAX_LINKS:
             return
-        values = dict(reversed(attrs))  # HTML uses the first duplicate attribute.
         href = values.get("href")
         if href:
             self.hrefs.append(href)
@@ -123,12 +127,13 @@ def select_linked_get_candidates(
     parser = _Links()
     parser.feed(seed_html)
     parser.close()
+    base = seed if parser.base_href is None else resolve_http_url(parser.base_href, seed) or ""
     selected: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for raw_href in parser.hrefs:
         if "#" in raw_href or "\\" in raw_href:
             continue
-        resolved = resolve_http_url(raw_href, seed)
+        resolved = resolve_http_url(raw_href, base)
         if resolved is None:
             continue
         parts = urlsplit(resolved)

@@ -32,6 +32,7 @@ from base_harness.types import (
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
 from base_harness.xss_workflow import (
+    preserve_xss_observed_link_query,
     preserve_xss_seed_query,
     xss_completion_issue,
     xss_workflow_issue,
@@ -495,6 +496,9 @@ class Planner:
             snapshot=self.snapshot,
         )
         decision = preserve_xss_seed_query(normalized_spec, decision)
+        decision = preserve_xss_observed_link_query(
+            normalized_spec, normalized_state, decision
+        )
         completion_issue = xss_completion_issue(
             normalized_spec,
             normalized_state,

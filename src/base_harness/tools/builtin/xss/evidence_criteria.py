@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from typing import Any
 
 from base_harness.types import Verdict
+from base_harness.xss_browser_evidence import browser_requests_complete
 
 _PROBE_FIELDS = (
     "probe_before_render",
@@ -278,7 +279,7 @@ def classify_browser_proof(
         observation.get("observation_complete") is not True
         or type(window) is not int
         or not 1000 <= window <= 10000
-        or observation.get("blocked_requests") != 0
+        or not browser_requests_complete(observation, baseline_required=baseline_required)
         or observation.get("response_modified") is not False
         or observation.get("devtools_injected") is not False
         or any(key not in observation for key in _PROBE_FIELDS)

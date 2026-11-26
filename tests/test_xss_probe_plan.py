@@ -119,6 +119,29 @@ def test_arbitrary_get_path_generates_one_benign_probe_without_sending() -> None
     assert store.get("run", "plan") is None
 
 
+def test_linked_get_probe_plan_uses_current_run_exact_approval() -> None:
+    store = TransactionStore()
+    store.add("run", _record())
+    approved: set[str] = set()
+    tool = xss_probe_plan_tool(
+        store,
+        repeat_safe_targets=(),
+        linked_repeat_safe_target_check=lambda target: target in approved,
+        id_factory=lambda: "abcdef0123456789",
+    )
+    args = {
+        "mode": "reflected", "marker_call_id": "marker_http",
+        "marker": MARKER, "parameter": "q",
+    }
+    context = ToolContext("run", "plan", frozenset({"marker_http"}))
+    before = json.loads(tool.handler(args, context).content)
+    assert before["reason_code"] == "XSS_GET_SIDE_EFFECT_UNKNOWN"
+    approved.add(TARGET)
+    after = json.loads(tool.handler(args, context).content)
+    assert after["plan_status"] == "ready"
+    assert after["probes"][0]["request_arguments"]["url"].startswith(TARGET + "?")
+
+
 def test_reflected_plan_rejects_dropped_seed_query_fields() -> None:
     seed = TARGET + "?view=list&q=normal&lang=ko"
     record = _record(url=TARGET + "?q=" + MARKER)

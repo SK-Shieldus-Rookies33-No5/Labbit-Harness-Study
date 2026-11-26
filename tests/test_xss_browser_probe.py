@@ -5,6 +5,7 @@ import json
 import httpx
 import pytest
 
+from base_harness.auth_contract import CapturedCookie
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
@@ -13,6 +14,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
     NetworkRequestBudgetExceeded,
+    _opaque_browser_budget_group_id,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -30,15 +32,23 @@ def _case(
     clear_on_control=False,
     contaminated=False,
     blocked=False,
+    passive_font_blocks=False,
+    passive_block_kind="font",
+    mismatched_font=False,
+    no_probe_execution=False,
+    probe_value=VALUE,
     observer_error=False,
     requests_seen=2,
+    captured_session=False,
+    browser_policy=None,
+    linked_target_check=None,
 ):
     requests = []
     observed = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        body = "<html>old</html>" if len(requests) == 1 else f"<html>{VALUE}</html>"
+        body = "<html>old</html>" if len(requests) == 1 else f"<html>{probe_value}</html>"
         if mode == "dom":
             body = "<html>static</html>"
         return httpx.Response(200, text=body, headers={"Content-Type": "text/html"})
@@ -51,7 +61,7 @@ def _case(
             raise NetworkRequestBudgetExceeded(budget)
         if observer_error:
             raise RuntimeError("private browser diagnostic value")
-        active = len(observed) == 2
+        active = len(observed) == 2 and not no_probe_execution
         if not active and clear_on_control:
             auth.clear()
         return BrowserObservationResult(
@@ -66,17 +76,37 @@ def _case(
             probe_after_reload=1 if active else None,
             requests_seen=requests_seen,
             observation_window_ms=1000,
-            blocked_requests=1 if blocked else 0,
-            blocked_request_paths=("[redacted-path]",) if blocked else (),
-            blocked_reason_counts=(("request_limit", 1),) if blocked else (),
-            blocked_resource_types=(("font", 1),) if blocked else (),
+            blocked_requests=1 if blocked or passive_font_blocks else 0,
+            blocked_request_paths=("[redacted-path]",) if blocked else (
+                ("[other-origin]",) if passive_font_blocks else ()
+            ),
+            blocked_reason_counts=(("request_limit", 1),) if blocked else (
+                (("other_origin", 1),) if passive_font_blocks else ()
+            ),
+            blocked_resource_types=((
+                passive_block_kind if passive_font_blocks else "font", 1
+            ),) if blocked or passive_font_blocks else (),
             blocked_other_origins=("https://fonts.example.invalid",) if blocked else (),
+            blocked_font_url_hashes=(
+                ("b" if mismatched_font and active else "a") * 64,
+            ) if passive_font_blocks else (),
         )
 
     store = TransactionStore()
     observations = XssObservationStore()
     auth = AuthContextStore()
-    auth.register("owner", origin="https://site.test", headers={"Authorization": "Bearer one"})
+    if captured_session:
+        auth.register(
+            "owner",
+            origin="https://site.test",
+            browser_cookies=(CapturedCookie(
+                name="APPSESSID", value="captured_private_session",
+                domain="site.test", path="/page", secure=True, expires=None,
+                http_only=True, same_site="Lax",
+            ),),
+        )
+    else:
+        auth.register("owner", origin="https://site.test", headers={"Authorization": "Bearer one"})
     tools = {
         tool.name: tool
         for tool in default_tools(
@@ -86,16 +116,17 @@ def _case(
             transport=httpx.MockTransport(respond),
             xss_observations=observations,
             xss_live_browser=True,
-            xss_browser_policy=PolicyConfig(allowed_hosts=("site.test",)),
+            xss_browser_policy=browser_policy or PolicyConfig(allowed_hosts=("site.test",)),
             xss_browser_observer=observe,
+            xss_repeat_safe_target_check=linked_target_check,
         )
     }
     if mode == "reflected":
         baseline_url = BASE + "?q=old"
-        probe_url = str(httpx.URL(BASE, params={"q": VALUE}))
+        probe_url = str(httpx.URL(BASE, params={"q": probe_value}))
     else:
         baseline_url = BASE + "#/?q=old"
-        probe_url = BASE + "#/?" + str(httpx.QueryParams({"q": VALUE}))
+        probe_url = BASE + "#/?" + str(httpx.QueryParams({"q": probe_value}))
     for call_id, url in (("baseline", baseline_url), ("probe", probe_url)):
         output = tools["http_request"].handler(
             {"url": url, "auth_context_id": "owner"}, ToolContext("run", call_id)
@@ -126,6 +157,9 @@ def test_probe_records_only_operator_browser_observation(mode):
     )
     assert not output.is_error, output.content
     assert len(observed) == 2
+    assert observed[0].budget_group_id == observed[1].budget_group_id == (
+        _opaque_browser_budget_group_id("run")
+    )
     record = observations.get("run", "browser")
     assert record["source_kind"] == "browser_runtime"
     assert record["observation_kind"] == mode
@@ -134,6 +168,42 @@ def test_probe_records_only_operator_browser_observation(mode):
     assert not output.findings
     assert record["baseline_transaction_id"] == "baseline"
     assert record["source_transaction_id"] == "probe"
+
+
+def test_browser_probe_requires_exact_linked_target_grant_outside_seed_path() -> None:
+    policy = PolicyConfig(allowed_hosts=("site.test",), allowed_url_paths=("/seed",))
+    tools, observations, observed, arguments = _case(
+        "reflected", browser_policy=policy
+    )
+    context = ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    denied = tools["xss_browser_probe"].handler(arguments, context)
+    assert denied.is_error
+    assert observed == []
+    assert observations.get("run", "browser") is None
+
+    tools, observations, observed, arguments = _case(
+        "reflected",
+        browser_policy=policy,
+        linked_target_check=lambda target: target == BASE,
+    )
+    allowed = tools["xss_browser_probe"].handler(arguments, context)
+    assert not allowed.is_error, allowed.content
+    assert len(observed) == 2
+    assert observations.get("run", "browser") is not None
+
+
+def test_probe_passes_captured_session_without_raw_cookie_header() -> None:
+    tools, observations, observed, arguments = _case("reflected", captured_session=True)
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert not output.is_error, output.content
+    assert len(observed) == 2
+    assert all(request.auth_headers == {} for request in observed)
+    assert all(len(request.browser_cookies) == 1 for request in observed)
+    assert all(request.browser_cookies[0].path == "/page" for request in observed)
+    assert "captured_private_session" not in output.content
+    assert observations.get("run", "browser") is not None
 
 
 def test_browser_probe_rejects_credential_drift():
@@ -172,6 +242,79 @@ def test_browser_probe_reports_blocked_requests_without_a_verdict() -> None:
     assert detail["blocked_resource_types"] == {"font": 1}
     assert detail["blocked_other_origins"] == ["https://fonts.example.invalid"]
     assert observed[0].record_blocked_requests is True
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_keeps_matching_passive_font_blocks_with_positive_execution() -> None:
+    tools, observations, observed, arguments = _case(
+        "reflected", passive_font_blocks=True, requests_seen=4
+    )
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert not output.is_error, output.content
+    assert observed[0].baseline_control is True
+    assert observed[1].baseline_control is False
+    public = json.loads(output.content)
+    assert public["blocked_requests"] == 2
+    assert public["matched_passive_font_blocks"] == 2
+    stored = observations.get("run", "browser")
+    assert stored["matched_passive_font_blocks"] == 2
+    assert "blocked_font_url_hashes" not in stored
+    verified = tools["xss_verify_reflected"].handler(
+        {
+            "baseline_call_id": "baseline",
+            "probe_call_id": "probe",
+            "observation_call_id": "browser",
+            "probe_id": PROBE_ID,
+            "parameter": "q",
+        },
+        ToolContext("run", "verify", frozenset({"baseline", "probe", "browser"})),
+    )
+    assert not verified.is_error
+    assert verified.findings[0].verdict.value == "FAIL"
+
+
+@pytest.mark.parametrize("change", ["mismatched_font", "no_probe_execution"])
+def test_browser_probe_rejects_unmatched_or_nonexecuting_font_blocks(change: str) -> None:
+    tools, observations, _, arguments = _case(
+        "reflected", passive_font_blocks=True, requests_seen=4,
+        **{change: True},
+    )
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert output.is_error
+    assert json.loads(output.content)["reason_code"] == "XSS_BROWSER_BLOCKED_REQUESTS"
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_rejects_font_error_dependent_custom_probe() -> None:
+    value = (
+        '<link rel="preload" as="font" href="/missing.woff2" '
+        f'onerror="window.{PROBE_ID}=1">'
+    )
+    tools, observations, _, arguments = _case(
+        "reflected", passive_font_blocks=True, probe_value=value, requests_seen=4
+    )
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert output.is_error
+    assert json.loads(output.content)["reason_code"] == "XSS_BROWSER_BLOCKED_REQUESTS"
+    assert observations.get("run", "browser") is None
+
+
+def test_browser_probe_does_not_accept_image_abort_as_execution() -> None:
+    tools, observations, _, arguments = _case(
+        "reflected", passive_font_blocks=True, passive_block_kind="image",
+        requests_seen=4,
+    )
+    output = tools["xss_browser_probe"].handler(
+        arguments, ToolContext("run", "browser", frozenset({"baseline", "probe"}))
+    )
+    assert output.is_error
+    assert json.loads(output.content)["reason_code"] == "XSS_BROWSER_BLOCKED_REQUESTS"
     assert observations.get("run", "browser") is None
 
 

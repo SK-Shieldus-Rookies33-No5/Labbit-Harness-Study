@@ -2493,6 +2493,15 @@ class _RunAccumulator:
             )
             self._add_edge(intent_node, candidate_node, "discovered")
             if candidate.candidate_id in self._seen_input_candidate_ids:
+                if candidate.observed_url:
+                    for index, earlier in enumerate(self.input_candidates):
+                        if earlier.candidate_id == candidate.candidate_id:
+                            if not earlier.observed_url:
+                                # Promote the later observed anchor with the
+                                # fresh worker's own evidence identifiers.
+                                self.input_candidates[index] = candidate
+                                new_input_candidates = True
+                            break
                 continue
             self._seen_input_candidate_ids.add(candidate.candidate_id)
             self.input_candidates.append(candidate)

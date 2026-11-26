@@ -112,7 +112,9 @@ from base_harness.tools.auth import (
     OPERATOR_PHP_AUTH_CONTEXT_ID,
     AuthContextError,
     AuthContextStore,
+    CapturedCookie,
     canonical_http_origin,
+    validate_captured_cookies,
     validate_php_session_value,
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
@@ -123,8 +125,10 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
     BrowserObserver,
+    _recoverable_external_static_url,
     normalize_external_static_origin,
 )
+from base_harness.tools.builtin.xss.linked_candidates import select_linked_get_candidates
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
@@ -159,6 +163,7 @@ from base_harness.types import (
     to_jsonable,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, WorkerProfileDefinition
+from base_harness.xss_discovery_followup import extract_xss_discovery_followups
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -1487,10 +1492,24 @@ class Harness:
             raise ValueError("xss_execution goal requires the built-in verifier tools")
 
         scoped_policy = _scoped_policy(self._config.policy, spec.scope)
+        linked_xss_get_scope: _XssLinkedGetScope | None = None
         xss_browser = (
-            _run_xss_browser_configuration(spec, scoped_policy, self._xss_browser_observer)
+            _run_xss_browser_configuration(
+                spec,
+                scoped_policy,
+                self._xss_browser_observer,
+                linked_target_approved=lambda target: (
+                    linked_xss_get_scope is not None
+                    and linked_xss_get_scope.is_approved(target)
+                ),
+            )
             if self._custom_tools is None else None
         )
+        if xss_browser is not None:
+            linked_xss_get_scope = _XssLinkedGetScope(
+                scoped_policy,
+                xss_browser[0].repeat_safe_get_targets,
+            )
 
         def permission_gate(
             requests: tuple[dict[str, Any], ...],
@@ -1569,6 +1588,8 @@ class Harness:
                         guard.grant_http_permission(approval)
                     if proxy_guard is not None and approval.tool == "http_send":
                         proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+                    if linked_xss_get_scope is not None:
+                        linked_xss_get_scope.grant_approved_get(approval)
 
             if commit_grant is not None:
                 if not commit_grant(grant_all):
@@ -1649,6 +1670,10 @@ class Harness:
                 xss_live_browser=xss_browser is not None,
                 xss_browser_policy=xss_browser[0] if xss_browser else None,
                 xss_browser_observer=xss_browser[1] if xss_browser else None,
+                xss_repeat_safe_target_check=(
+                    linked_xss_get_scope.is_approved
+                    if linked_xss_get_scope is not None else None
+                ),
                 file_download_profile=self._config.file_download_profile,
             )
         )
@@ -1676,6 +1701,10 @@ class Harness:
             run_dir=run_dir,
             scope=spec.scope,
             candidate_policy=scoped_policy,
+            on_xss_candidates=(
+                linked_xss_get_scope.observe_candidates
+                if linked_xss_get_scope is not None else None
+            ),
             private_sqlmap_tool=(sqlmap_scan_tool(
                 run_store, executable=self._private_sqlmap[0],
                 artifact_root=run_dir / "sqlmap", max_request_cap=self._private_sqlmap[1],
@@ -1838,6 +1867,31 @@ class _ResourceScopedEngine(ExplorationEngine):
         self._worker.enable_operator_php_session(canonical_origin)
         return OPERATOR_PHP_AUTH_CONTEXT_ID
 
+    def register_operator_browser_session(
+        self, *, origin: str, cookies: tuple[CapturedCookie, ...]
+    ) -> str:
+        """Install target-scoped browser cookies in this run's memory-only store."""
+        parts = urlsplit(origin)
+        if parts.path not in {"", "/"} or parts.query or parts.fragment:
+            raise AuthContextError("Operator browser session requires a bare origin")
+        canonical_origin = canonical_http_origin(origin)
+        if (
+            self._operator_auth_store is None
+            or canonical_origin not in self._operator_auth_origins
+            or not isinstance(self._worker, _LoopIntentWorker)
+        ):
+            raise AuthContextError(
+                "Operator browser session is unavailable for this run and origin"
+            )
+        validated = validate_captured_cookies(cookies, canonical_origin)
+        self._operator_auth_store.register(
+            OPERATOR_PHP_AUTH_CONTEXT_ID,
+            origin=canonical_origin,
+            browser_cookies=validated,
+        )
+        self._worker.enable_operator_browser_session(canonical_origin)
+        return OPERATOR_PHP_AUTH_CONTEXT_ID
+
     def run(self, spec: ObjectiveSpec | str, **kwargs: Any) -> EngineRunResult:
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         if not objective_spec.constraints.planner_tools and self._default_planner_tools:
@@ -1959,10 +2013,142 @@ def _scoped_policy(base: PolicyConfig, scope: ScopeSpec) -> PolicyConfig:
     return replace(base, allowed_hosts=allowed_hosts, allowed_paths=allowed_paths)
 
 
+def _canonical_linked_get_target(value: str) -> str | None:
+    """Only plain, queryless paths may become additional browser GET targets."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 2048:
+        return None
+    try:
+        parts = urlsplit(value)
+        path = parts.path or "/"
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+            or not path.startswith("/")
+            or path.startswith("//")
+            or any(char in path for char in "%\\;*?#")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in value)
+            or any(segment in {".", ".."} for segment in path.split("/"))
+            or urlunsplit(parts) != value
+        ):
+            return None
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return f"{parts.scheme}://{_format_host_port(parts.hostname.lower(), port)}{path}"
+
+
+class _XssLinkedGetScope:
+    """Run-local intersection of observed HTML links and approved repeat-safe GETs."""
+
+    def __init__(self, policy: PolicyConfig, seed_targets: tuple[str, ...]) -> None:
+        self._policy = policy
+        self._seed_targets = frozenset(seed_targets)
+        self._observed: set[str] = set()
+        self._approved: set[str] = set()
+        self._lock = Lock()
+
+    def observe_candidates(
+        self,
+        candidates: tuple[XssInputCandidate, ...],
+        transactions: Mapping[str, dict[str, Any]],
+    ) -> None:
+        """Recheck a surface-map lead against the actual complete HTML anchor."""
+        for candidate in candidates[:50]:
+            target = _canonical_linked_get_target(candidate.url)
+            if (
+                target is None
+                or target in self._seed_targets
+                or candidate.method != "GET"
+                or candidate.location != "query"
+                or candidate.requires_approval
+                or "html_link" not in candidate.observed_in
+                or "http_html" not in candidate.discovered_by
+                or self._policy.url_scope_error("linked XSS target", target) is not None
+            ):
+                continue
+            path = urlsplit(target).path
+            surface_row = {
+                "candidate_id": candidate.candidate_id,
+                "method": candidate.method,
+                "url": candidate.url,
+                "location": candidate.location,
+                "parameter": candidate.parameter,
+                "requires_approval": False,
+                "observed_in": ["html_link"],
+                "evidence_call_ids": list(candidate.evidence_call_ids),
+            }
+            for call_id in candidate.evidence_call_ids[:10]:
+                record = transactions.get(call_id)
+                if not isinstance(record, dict) or not _xss_source_record_usable(record):
+                    continue
+                response = record.get("response") or {}
+                headers = response.get("headers") or []
+                if (
+                    not isinstance(headers, list)
+                    or not any(
+                        isinstance(header, dict)
+                        and str(header.get("name", "")).lower() == "content-type"
+                        and str(header.get("value", "")).split(";", 1)[0].strip().lower()
+                        == "text/html"
+                        for header in headers
+                    )
+                ):
+                    continue
+                request_url = str((record.get("request") or {}).get("url", ""))
+                html = ((response.get("body") or {}).get("text"))
+                if not isinstance(html, str):
+                    continue
+                try:
+                    links = select_linked_get_candidates(
+                        seed_url=request_url,
+                        seed_html=html,
+                        surface_candidates=[surface_row],
+                        allowed_paths=(path,),
+                        limit=1,
+                    )
+                except ValueError:
+                    continue
+                if any(
+                    link.get("parameter") == candidate.parameter
+                    and link.get("surface_candidate_id") == candidate.candidate_id
+                    for link in links
+                ):
+                    with self._lock:
+                        self._observed.add(target)
+                    break
+
+    def grant_approved_get(self, approval: Approval) -> None:
+        """A discovered link gains no replay authority until its exact GET is approved."""
+        target = _canonical_linked_get_target(approval.url)
+        if (
+            approval.tool != "http_request"
+            or approval.method != "GET"
+            or approval.max_calls < 2
+            or target is None
+        ):
+            return
+        with self._lock:
+            if target in self._observed:
+                self._approved.add(target)
+
+    def is_approved(self, target: str) -> bool:
+        canonical = _canonical_linked_get_target(target)
+        if canonical is None:
+            return False
+        with self._lock:
+            return canonical in self._seed_targets or canonical in self._approved
+
+
 def _run_xss_browser_configuration(
     spec: ObjectiveSpec,
     scoped_policy: PolicyConfig,
     observer: BrowserObserver | None,
+    *,
+    linked_target_approved: Callable[[str], bool] | None = None,
 ) -> tuple[PolicyConfig, BrowserObserver] | None:
     """Build a run-local, exact-target browser capability only after operator opt-in."""
     if spec.metadata.get("xss_browser") != "enabled":
@@ -1972,6 +2158,16 @@ def _run_xss_browser_configuration(
     auto_static_recovery = spec.metadata.get("xss_auto_static_recovery", "")
     if auto_static_recovery not in {"", "enabled"}:
         raise PlannerError("xss_auto_static_recovery must be enabled or omitted")
+    raw_candidate_budget = spec.metadata.get("xss_browser_requests_per_candidate", "2000")
+    if (
+        type(raw_candidate_budget) is not str
+        or re.fullmatch(r"[1-9][0-9]{0,3}", raw_candidate_budget) is None
+        or not 128 <= int(raw_candidate_budget) <= 2000
+    ):
+        raise PlannerError(
+            "xss_browser_requests_per_candidate must be an integer string in 128..2000"
+        )
+    candidate_budget_limit = int(raw_candidate_budget)
     if observer is None:
         raise PlannerError("xss_browser requires a network-confined observer")
     if not spec.scope.target_urls:
@@ -2098,32 +2294,88 @@ def _run_xss_browser_configuration(
     )
     recovered_paths = list(static_paths)
     recovered_fonts = list(versioned_font_paths)
+    # Reflected/DOM browser pairs share only the exact external URLs learned
+    # from their own benign baseline. Other candidates cannot borrow them.
+    recovered_external_urls: dict[str, list[str]] = {}
     recovery_lock = Lock()
-    # One XSS run may examine several candidate inputs on a page. A shared 256-request
-    # cap was exhausted before later candidates reached the browser verifier.
-    browser_budget = NetworkRequestBudget(768) if auto_static_recovery else None
+    # Bound each input-check worker and all browser sends in this run. Atomic
+    # child/parent reservations prevent concurrent workers from overspending
+    # the shared ceiling while preserving a separate quota for each worker.
+    shared_browser_budget = NetworkRequestBudget(2500)
+    candidate_budgets: dict[str, NetworkRequestBudget] = {}
+    unallocated_budget = NetworkRequestBudget(0)
+
+    def budget_for(request: BrowserObservationRequest) -> NetworkRequestBudget:
+        group_id = request.budget_group_id or request.recovery_group_id or "ungrouped"
+        with recovery_lock:
+            if group_id not in candidate_budgets:
+                if len(candidate_budgets) >= spec.constraints.max_total_intents:
+                    return unallocated_budget
+                candidate_budgets[group_id] = NetworkRequestBudget(
+                    candidate_budget_limit, parent=shared_browser_budget
+                )
+            return candidate_budgets[group_id]
 
     def bounded_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
         deadline = monotonic() + request.timeout_s
         last_result: BrowserObservationResult | None = None
-        for _ in range(3 if auto_static_recovery else 1):
+        try:
+            displayed = urlsplit(request.display_url)
+            displayed_port = displayed.port or (
+                443 if displayed.scheme == "https" else 80
+            )
+            displayed_target = (
+                f"{displayed.scheme}://"
+                f"{_format_host_port((displayed.hostname or '').lower(), displayed_port)}"
+                f"{displayed.path or '/'}"
+            )
+        except ValueError:
+            raise ValueError("invalid XSS browser target") from None
+        dynamic_target = ""
+        if displayed_target not in targets:
+            if (
+                _canonical_linked_get_target(displayed_target) != displayed_target
+                or (displayed.scheme, displayed.hostname, displayed_port)
+                != (scheme, host, port)
+                or scoped_policy.url_scope_error("linked XSS target", displayed_target)
+                is not None
+                or linked_target_approved is None
+                or not linked_target_approved(displayed_target)
+            ):
+                raise ValueError("XSS browser target lacks exact linked GET approval")
+            dynamic_target = displayed_target
+        dynamic_paths = (urlsplit(dynamic_target).path,) if dynamic_target else ()
+        dynamic_targets = (dynamic_target,) if dynamic_target else ()
+        # The run-local candidate quota is mandatory even when automatic
+        # static recovery is off. An upstream budget cannot be silently
+        # replaced, because that could widen an operator's traffic limit.
+        if request.network_budget is not None:
+            raise ValueError("browser request already has a network budget")
+        browser_budget = budget_for(request)
+        # A same-origin stylesheet can reveal an external CSS URL, which can
+        # reveal its font URL only after the CSS is loaded. The fourth load
+        # confirms the complete chain under the final scoped policy.
+        for _ in range(4 if auto_static_recovery else 1):
             remaining = deadline - monotonic()
             if remaining < 5 and last_result is not None:
                 return last_result
             with recovery_lock:
                 active_policy = replace(
                     browser_policy,
-                    allowed_url_paths=tuple((*target_paths, *recovered_paths)),
+                    allowed_url_paths=tuple((*target_paths, *dynamic_paths, *recovered_paths)),
+                    repeat_safe_get_targets=tuple((*targets, *dynamic_targets)),
                 )
                 active_fonts = tuple(recovered_fonts)
+                active_external_urls = tuple(
+                    recovered_external_urls.get(request.recovery_group_id, ())
+                ) if request.recovery_group_id else ()
             last_result = observer(replace(
                 request,
                 policy=active_policy,
                 timeout_s=min(request.timeout_s, max(5.0, remaining)),
-                network_budget=(
-                    browser_budget if browser_budget is not None else request.network_budget
-                ),
+                network_budget=browser_budget,
                 external_static_origins=tuple(external_origins),
+                external_static_urls=active_external_urls,
                 exact_display_or_queryless_get=True,
                 repeat_safe_read_paths=(),
                 repeat_safe_query_paths=(),
@@ -2162,11 +2414,39 @@ def _run_xss_browser_configuration(
                     ):
                         recovered_fonts.append(value)
                         added = True
+                if request.baseline_control and request.recovery_group_id:
+                    group_urls = recovered_external_urls.setdefault(
+                        request.recovery_group_id, []
+                    )
+                    known_origins = set(external_origins)
+                    known_origins.update(
+                        f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
+                        for url in group_urls
+                    )
+                    for url in last_result.recovery_external_static_urls:
+                        if (
+                            url in group_urls
+                            or len(group_urls) >= 16
+                            or _recoverable_external_static_url(
+                                url, "GET", "stylesheet", request.probe_id
+                            ) is None
+                        ):
+                            continue
+                        parts = urlsplit(url)
+                        origin = f"{parts.scheme}://{parts.netloc}"
+                        if origin not in known_origins and len(known_origins) >= 4:
+                            continue
+                        group_urls.append(url)
+                        known_origins.add(origin)
+                        added = True
             with recovery_lock:
                 policy_changed = (
                     active_policy.allowed_url_paths
-                    != tuple((*target_paths, *recovered_paths))
+                    != tuple((*target_paths, *dynamic_paths, *recovered_paths))
                     or active_fonts != tuple(recovered_fonts)
+                    or active_external_urls != tuple(
+                        recovered_external_urls.get(request.recovery_group_id, ())
+                    )
                 )
             if not added and not policy_changed:
                 return last_result
@@ -2437,6 +2717,9 @@ class _LoopIntentWorker:
         run_dir: Path,
         scope: ScopeSpec | None = None,
         candidate_policy: PolicyConfig | None = None,
+        on_xss_candidates: Callable[
+            [tuple[XssInputCandidate, ...], Mapping[str, dict[str, Any]]], None
+        ] | None = None,
         private_sqlmap_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
@@ -2446,6 +2729,7 @@ class _LoopIntentWorker:
         self._snapshot = snapshot
         self._scope = scope
         self._candidate_policy = candidate_policy
+        self._on_xss_candidates = on_xss_candidates
         self._private_sqlmap_tool = private_sqlmap_tool
         self._model = model
         self._registry = registry
@@ -2467,6 +2751,16 @@ class _LoopIntentWorker:
             f"{json.dumps(origin)}. Use auth_context_id "
             f"{OPERATOR_PHP_AUTH_CONTEXT_ID!r} on same-origin HTTP and XSS tool requests. "
             "Never place the Cookie header or its value in tool arguments or reports. "
+            "Do not use this auth context for other origins."
+        )
+
+    def enable_operator_browser_session(self, origin: str) -> None:
+        """Tell workers that captured target cookies are available by context ID."""
+        self._system_prompt += (
+            "\n\nAn operator supplied a browser session for the exact origin "
+            f"{json.dumps(origin)}. Use auth_context_id "
+            f"{OPERATOR_PHP_AUTH_CONTEXT_ID!r} on same-origin HTTP and XSS tool requests. "
+            "Never place Cookie headers or values in tool arguments or reports. "
             "Do not use this auth context for other origins."
         )
 
@@ -2605,6 +2899,8 @@ class _LoopIntentWorker:
             surface_maps=sink.xss_surface_maps,
             candidate_policy=self._candidate_policy,
         )
+        if self._on_xss_candidates is not None and summary.discovered_input_candidates:
+            self._on_xss_candidates(summary.discovered_input_candidates, masked_transactions)
         return WorkerExecutionArtifact(
             intent_id=intent.id,
             worker_run_id=worker_run_id,
@@ -2668,6 +2964,56 @@ def _xss_source_record_usable(record: dict[str, Any]) -> bool:
     )
 
 
+def _xss_observed_link_url(
+    row: dict[str, Any], evidence_ids: list[str],
+    transactions: Mapping[str, dict[str, Any]], policy: PolicyConfig,
+) -> str:
+    """Recover an original detail URL only when it matches a saved HTML anchor."""
+    if (
+        row.get("method") != "GET"
+        or row.get("location") != "query"
+        or "html_link" not in row.get("observed_in", [])
+    ):
+        return ""
+    path = urlsplit(row["url"]).path
+    for call_id in evidence_ids:
+        record = transactions[call_id]
+        response = record.get("response") or {}
+        headers = response.get("headers") or []
+        if not any(
+            isinstance(header, dict)
+            and str(header.get("name", "")).lower() == "content-type"
+            and str(header.get("value", "")).split(";", 1)[0].strip().lower() == "text/html"
+            for header in headers
+        ):
+            continue
+        html = (response.get("body") or {}).get("text")
+        source_url = (record.get("request") or {}).get("url")
+        if not isinstance(html, str) or not isinstance(source_url, str):
+            continue
+        try:
+            links = select_linked_get_candidates(
+                seed_url=source_url,
+                seed_html=html,
+                surface_candidates=[row],
+                allowed_paths=(path,),
+                limit=1,
+            )
+        except (ValueError, TypeError):
+            continue
+        for link in links:
+            candidate_url = link.get("url")
+            if (
+                link.get("surface_candidate_id") == row["candidate_id"]
+                and link.get("parameter") == row["parameter"]
+                and isinstance(candidate_url, str)
+                and mask_text(candidate_url) == candidate_url
+                and policy.url_scope_error("observed link", candidate_url) is None
+            ):
+                return candidate_url
+    return ""
+
+
 def _extract_xss_input_candidates(
     surface_maps: Sequence[tuple[str, dict[str, Any]]],
     masked_transactions: dict[str, dict[str, Any]],
@@ -2699,8 +3045,6 @@ def _extract_xss_input_candidates(
         ):
             continue
         for row in rows:
-            if len(found) >= 50:
-                break
             if not isinstance(row, dict):
                 continue
             candidate_id = row.get("candidate_id")
@@ -2774,29 +3118,34 @@ def _extract_xss_input_candidates(
                 )
             ):
                 continue
-            found.setdefault(
-                candidate_id,
-                XssInputCandidate(
-                    candidate_id=candidate_id,
-                    method=method,
-                    url=url,
-                    location=location,
-                    parameter=parameter,
-                    requires_approval=requires_approval,
-                    evidence_call_ids=tuple(evidence_ids),
-                    source_call_id=map_call_id,
-                    priority_score=priority,
-                    observed_in=tuple(observed),
-                    discovered_by=tuple(discovered),
-                    probe_permission_status=(
-                        "exact_write_approval_required"
-                        if requires_approval
-                        else "repeat_safety_unassessed"
-                    ),
+            candidate = XssInputCandidate(
+                candidate_id=candidate_id,
+                method=method,
+                url=url,
+                location=location,
+                parameter=parameter,
+                requires_approval=requires_approval,
+                evidence_call_ids=tuple(evidence_ids),
+                source_call_id=map_call_id,
+                priority_score=priority,
+                observed_url=_xss_observed_link_url(
+                    row, evidence_ids, masked_transactions, policy
+                ),
+                observed_in=tuple(observed),
+                discovered_by=tuple(discovered),
+                probe_permission_status=(
+                    "exact_write_approval_required"
+                    if requires_approval
+                    else "repeat_safety_unassessed"
                 ),
             )
-            if len(found) >= 50:
-                break
+            previous = found.get(candidate_id)
+            if previous is None and len(found) < 50:
+                found[candidate_id] = candidate
+            elif previous is not None and candidate.observed_url and not previous.observed_url:
+                # A later saved HTML page can reveal the concrete record link
+                # for the same path and parameter. Keep its own provenance.
+                found[candidate_id] = candidate
     return tuple(found.values())
 
 
@@ -2884,6 +3233,9 @@ def _summarize_worker(
         )
         for item in candidates
     )
+    discovery_followups = extract_xss_discovery_followups(
+        surface_maps, masked_transactions, candidate_policy
+    )
 
     # A budget stop describes why the worker stopped, not whether the work it
     # completed before stopping produced evidence.  The engine performs the
@@ -2911,6 +3263,7 @@ def _summarize_worker(
         transaction_ids=tuple(masked_transactions.keys()),
         discovered_assets=tuple(discovered_assets),
         discovered_input_candidates=candidates,
+        discovery_followups=discovery_followups,
         error=result.error,
         progressed=progressed,
     )

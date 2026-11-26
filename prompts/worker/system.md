@@ -35,6 +35,8 @@ Working rules
   target URL for the marker GET and replace only the selected parameter value.
   Preserve all other raw query fields, empty values and their order; use the
   exact probe request_arguments returned by xss_probe_plan for the probe GET.
+  For an observed detail link, the marker GET serves as the baseline; do not
+  spend an extra GET on the original record value.
 - For an assigned file-download check, use file_download_find_candidates on a same-worker
   successful attachment GET, prefer a filename-shaped selector when observed, then
   file_download_plan with that observed transaction ID and selector,

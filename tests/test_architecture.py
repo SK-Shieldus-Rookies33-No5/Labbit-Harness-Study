@@ -24,6 +24,8 @@ SHARED = {
     "documents",
     "auth_contract",
     "xss_workflow",
+    "xss_browser_evidence",
+    "xss_discovery_followup",
 }
 MODULES = [
     "model",

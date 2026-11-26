@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 
 import base_harness.tools.builtin.xss.canary_tool as canary_module
+from base_harness.auth_contract import CapturedCookie
 from base_harness.config import PolicyConfig
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.xss.canary_tool import xss_canary_transfer_tool
@@ -173,6 +174,36 @@ def test_verified_script_text_fail_runs_canary_without_outputting_secrets() -> N
         for secret in ("private_session_value", "PHPSESSID", "document.cookie", "proof=", TARGET)
     )
     assert not ({"url", "payload", "sink", "cookie"} & set(tool.parameters["properties"]))
+
+
+def test_captured_cookie_is_passed_to_canary_observer_with_its_scope() -> None:
+    store, observations, arguments, context = _setup("captured-session")
+    auth_store = AuthContextStore()
+    auth_store.register(
+        "captured-session",
+        origin="https://example.invalid",
+        browser_cookies=(CapturedCookie(
+            name="APPSESSID", value="captured_private_session",
+            domain="example.invalid", path="/noticeview.php",
+            secure=True, expires=None, http_only=True, same_site="Lax",
+        ),),
+    )
+    observed = []
+
+    def observer(request):
+        observed.append(request)
+        assert request.auth_headers == {}
+        assert len(request.browser_cookies) == 1
+        assert request.browser_cookies[0].path == "/noticeview.php"
+        return CanaryTransferResult("OBSERVED", True, False, True, True, 6, 0)
+
+    tool = xss_canary_transfer_tool(
+        store, observations, policy=POLICY, auth_store=auth_store, observer=observer,
+    )
+    result = json.loads(tool.handler(arguments, context).content)
+    assert len(observed) == 1
+    assert result["status"] == "OBSERVED"
+    assert "captured_private_session" not in json.dumps(result)
 
 
 def test_missing_or_unproven_browser_evidence_stops_before_observer() -> None:

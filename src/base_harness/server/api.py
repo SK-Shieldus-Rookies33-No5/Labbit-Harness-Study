@@ -31,6 +31,7 @@ from base_harness.auth_contract import (
     canonical_http_origin,
     validate_php_session_value,
 )
+from base_harness.config import PolicyConfig
 from base_harness.engine import RunManager
 from base_harness.errors import (
     ConfigError,
@@ -69,9 +70,11 @@ from base_harness.types import (
 )
 
 from .approval import LocalApprovalBroker
+from .session_capture import LocalSessionCaptureBroker, SessionCaptureError
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PROVIDER_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,39}\Z")
+_CAPTURE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _RUN_PROVIDER_METADATA_KEY = "_ui_provider_id"
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
@@ -790,6 +793,8 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         default_provider_id: str = "default",
         provider_switching_enabled: bool = False,
         provider_key_configurer: Callable[[str | None], None] | None = None,
+        session_capture_broker: LocalSessionCaptureBroker | None = None,
+        session_capture_policy: PolicyConfig | None = None,
     ) -> None:
         self.manager = manager
         self.config = config
@@ -800,6 +805,8 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         self.default_provider_id = default_provider_id
         self.provider_switching_enabled = provider_switching_enabled
         self.provider_key_configurer = provider_key_configurer
+        self.session_capture_broker = session_capture_broker
+        self.session_capture_policy = session_capture_policy
         self.provider_lock = threading.Lock()
         self.connection_sem = threading.BoundedSemaphore(config.max_concurrent_connections)
         self.stream_sem = threading.BoundedSemaphore(config.max_concurrent_streams)
@@ -967,12 +974,38 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {
                     "providers": [choice.public() for choice in self.server.providers],
                     "default_provider": self.server.default_provider_id,
+                    "session_capture_available": self.server.session_capture_broker is not None,
                 }, headers={"Cache-Control": "no-store"})
                 return
 
             if parsed.path == "/providers/openai/key" and self.server.provider_key_configurer:
                 self._handle_openai_key(method, query)
                 return
+
+            if self.server.session_capture_broker is not None:
+                if segs == ["session-captures"]:
+                    if method != "POST":
+                        raise _HttpApiError(
+                            HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "POST required",
+                            headers={"Allow": "POST"},
+                        )
+                    self._handle_start_session_capture(query)
+                    return
+                if len(segs) in {2, 3} and segs[0] == "session-captures":
+                    if not _CAPTURE_ID_RE.fullmatch(segs[1]) or raw_segs[1] != segs[1]:
+                        raise _HttpApiError(
+                            HTTPStatus.BAD_REQUEST, "invalid_session_capture", "invalid capture ID"
+                        )
+                    if len(segs) == 2 and method in {"GET", "DELETE"}:
+                        self._handle_session_capture(segs[1], method, query)
+                        return
+                    if len(segs) == 3 and segs[2] == "confirm" and method == "POST":
+                        self._handle_session_capture(segs[1], method, query)
+                        return
+                    raise _HttpApiError(
+                        HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed",
+                        "method not allowed", headers={"Allow": "GET, POST, DELETE"},
+                    )
 
             if segs == ["approvals", "pending"] and self.server.approval_broker is not None:
                 if method != "GET":
@@ -1314,6 +1347,79 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 "server is shutting down",
             )
 
+    def _require_capture_browser_origin(self) -> None:
+        # Opening a browser and binding a credential must never be triggered
+        # by a cross-site form, no-cors request, or another local origin.
+        if len(self.headers.get_all("Origin", [])) != 1:
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "invalid_origin", "same-origin browser required"
+            )
+
+    def _handle_start_session_capture(self, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        self._require_capture_browser_origin()
+        payload = self._require_json_object()
+        target = payload.get("url")
+        policy = self.server.session_capture_policy
+        broker = self.server.session_capture_broker
+        assert policy is not None and broker is not None
+        if (
+            set(payload) != {"url"}
+            or not isinstance(target, str)
+            or len(target) > 2048
+        ):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_session_capture", "invalid capture target"
+            )
+        try:
+            if policy.url_scope_error("url", target) is not None:
+                raise ValueError
+            self._require_not_shutting_down()
+            capture_id = broker.start(target)
+            status = broker.status(capture_id)
+        except (ValueError, SessionCaptureError):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_session_capture", "capture target unavailable"
+            ) from None
+        self._send_json(
+            HTTPStatus.CREATED,
+            {"capture_id": capture_id, **status},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _handle_session_capture(
+        self, capture_id: str, method: str, query: dict[str, list[str]]
+    ) -> None:
+        self._require_query(query)
+        broker = self.server.session_capture_broker
+        assert broker is not None
+        if method != "GET":
+            self._require_capture_browser_origin()
+            payload = self._read_optional_json_object()
+            if payload:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_session_capture", "empty body required"
+                )
+        try:
+            if method == "GET":
+                status = broker.status(capture_id)
+            elif method == "POST":
+                status = broker.confirm(capture_id)
+            else:
+                status = broker.cancel(capture_id)
+            if status is None:
+                status = broker.status(capture_id)
+        except SessionCaptureError:
+            raise _HttpApiError(
+                HTTPStatus.CONFLICT, "session_capture_unavailable",
+                "session capture is unavailable",
+            ) from None
+        self._send_json(
+            HTTPStatus.OK,
+            {"capture_id": capture_id, **status},
+            headers={"Cache-Control": "no-store"},
+        )
+
     def _handle_openai_key(self, method: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
         if not _is_loopback_host(self.server.config.host):
@@ -1442,18 +1548,38 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         if raw_auth is not auth_absent:
             if (
                 not isinstance(raw_auth, dict)
-                or set(raw_auth) != {"type", "value"}
-                or raw_auth["type"] != "phpsessid"
+                or raw_auth.get("type") not in {"phpsessid", "capture_ticket"}
+                or set(raw_auth) != (
+                    {"type", "value"} if raw_auth.get("type") == "phpsessid"
+                    else {"type", "id"}
+                )
             ):
                 raise _HttpApiError(
                     HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session input"
                 )
-            try:
-                session_value = validate_php_session_value(raw_auth["value"])
-            except AuthContextError:
-                raise _HttpApiError(
-                    HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session input"
-                ) from None
+            capture_id: str | None = None
+            if raw_auth["type"] == "phpsessid":
+                try:
+                    session_value = validate_php_session_value(raw_auth["value"])
+                except AuthContextError:
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session input"
+                    ) from None
+            else:
+                self._require_capture_browser_origin()
+                if self.server.session_capture_broker is None:
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_session", "session capture unavailable"
+                    )
+                raw_capture_id = raw_auth["id"]
+                if (
+                    not isinstance(raw_capture_id, str)
+                    or not _CAPTURE_ID_RE.fullmatch(raw_capture_id)
+                ):
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_session", "invalid capture ID"
+                    )
+                capture_id = raw_capture_id
             if not spec.scope.target_urls or "auth_context_id" in spec.metadata:
                 raise _HttpApiError(
                     HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session scope"
@@ -1471,8 +1597,20 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session scope"
                 )
             origin = origins.pop()
+            if capture_id is not None:
+                try:
+                    assert self.server.session_capture_broker is not None
+                    session_credentials = self.server.session_capture_broker.consume(
+                        capture_id, origin
+                    )
+                except SessionCaptureError:
+                    raise _HttpApiError(
+                        HTTPStatus.CONFLICT, "invalid_session", "session capture unavailable"
+                    ) from None
+            else:
+                session_credentials = session_value
             guidance = (
-                f"An operator PHP session is available for {origin} as "
+                f"An operator browser session is available for {origin} as "
                 f"auth_context_id '{OPERATOR_PHP_AUTH_CONTEXT_ID}'. "
                 "Use this ID for same-origin authenticated HTTP and XSS tool calls."
             )
@@ -1485,7 +1623,14 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             )
 
             def auth_setup(engine: Any) -> None:
-                engine.register_operator_php_session(origin=origin, value=session_value)
+                if isinstance(session_credentials, str):
+                    engine.register_operator_php_session(
+                        origin=origin, value=session_credentials
+                    )
+                else:
+                    engine.register_operator_browser_session(
+                        origin=origin, cookies=session_credentials
+                    )
 
         engine_setup: Callable[[Any], None] | None = None
         if broker is not None or auth_setup is not None:
@@ -2381,6 +2526,8 @@ class LocalRunServer:
         providers: Sequence[ProviderChoice] | None = None,
         default_provider_id: str | None = None,
         provider_key_configurer: Callable[[str | None], None] | None = None,
+        session_capture_broker: LocalSessionCaptureBroker | None = None,
+        session_capture_policy: PolicyConfig | None = None,
     ) -> None:
         if not isinstance(manager, (RunManager, RunManagerProtocol)):
             raise TypeError("manager must satisfy RunManagerProtocol")
@@ -2391,6 +2538,13 @@ class LocalRunServer:
             raise ValueError("local approval broker requires a loopback server")
         if provider_key_configurer is not None and not _is_loopback_host(cfg.host):
             raise ValueError("provider key configuration requires a loopback server")
+        if session_capture_broker is not None and (
+            not _is_loopback_host(cfg.host)
+            or not isinstance(session_capture_policy, PolicyConfig)
+        ):
+            raise ValueError("session capture requires loopback and an explicit target policy")
+        if session_capture_policy is not None and session_capture_broker is None:
+            raise ValueError("session capture policy requires a broker")
         if owns_manager is not None:
             if type(owns_manager) is not bool:
                 raise ValueError("owns_manager must be a boolean")
@@ -2423,6 +2577,8 @@ class LocalRunServer:
         self._default_provider_id = selected
         self._provider_switching_enabled = providers is not None
         self._provider_key_configurer = provider_key_configurer
+        self._session_capture_broker = session_capture_broker
+        self._session_capture_policy = session_capture_policy
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._httpd: _BoundedHTTPServer | None = None
@@ -2474,6 +2630,8 @@ class LocalRunServer:
                 default_provider_id=self._default_provider_id,
                 provider_switching_enabled=self._provider_switching_enabled,
                 provider_key_configurer=self._provider_key_configurer,
+                session_capture_broker=self._session_capture_broker,
+                session_capture_policy=self._session_capture_policy,
             )
             thread = threading.Thread(
                 target=httpd.serve_forever,
@@ -2501,6 +2659,8 @@ class LocalRunServer:
         deadline = time.monotonic() + max(0.0, wait_s)
         if self._approval_broker is not None:
             self._approval_broker.close()
+        if self._session_capture_broker is not None:
+            self._session_capture_broker.close()
         if httpd is not None:
             try:
                 httpd.shutdown()

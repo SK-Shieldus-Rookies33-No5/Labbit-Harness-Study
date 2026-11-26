@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from base_harness.auth_contract import CapturedCookie
 from base_harness.config import PolicyConfig
 from base_harness.protocols import PolicyGuard
 from base_harness.redaction import mask_url
@@ -28,6 +29,7 @@ from base_harness.types import PolicyDecision, ToolContext, ToolOutput, ToolSpec
 
 from .browser_runtime import (
     STATIC_ASSET_SUFFIXES,
+    _captured_browser_cookie_items,
     _diagnostic_path,
     _external_request_headers,
     normalize_external_static_origin,
@@ -112,6 +114,7 @@ class GoalNavigationRequest:
     policy: PolicyConfig = field(repr=False)
     input_location: str = "query"
     auth_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    browser_cookies: tuple[CapturedCookie, ...] = field(default=(), repr=False, compare=False)
     static_asset_paths: tuple[str, ...] = ()
     versioned_font_paths: tuple[str, ...] = ()
     external_static_origins: tuple[str, ...] = ()
@@ -278,6 +281,13 @@ def _add_session_cookies(context: Any, request: GoalNavigationRequest) -> None:
     cookie_values = [
         value for name, value in request.auth_headers.items() if name.lower() == "cookie"
     ]
+    if cookie_values and request.browser_cookies:
+        raise ValueError("browser cookies conflict with a raw Cookie header")
+    if request.browser_cookies:
+        context.add_cookies(
+            _captured_browser_cookie_items(request.browser_cookies, request.probe_url)
+        )
+        return
     cookies = SimpleCookie()
     for value in cookie_values:
         cookies.load(value)
@@ -739,17 +749,23 @@ def xss_goal_navigation_tool(
             ):
                 return _review("XSS_GOAL_PROBE_OUT_OF_SCOPE")
             auth_headers: dict[str, str] = {}
+            browser_cookies = ()
             if probe_auth:
                 if auth_store is None:
                     return _review("XSS_GOAL_AUTH_CONTEXT_MISSING")
                 auth_headers = auth_store.inject(probe_auth, goal_probe_url, {})
+                browser_cookies = auth_store.browser_cookies(probe_auth, goal_probe_url)
             request = GoalNavigationRequest(
                 baseline_url=baseline_url,
                 probe_url=goal_probe_url,
                 goal_url=goal_url,
                 policy=policy,
                 input_location=location,
-                auth_headers=auth_headers,
+                auth_headers={
+                    name: value for name, value in auth_headers.items()
+                    if not browser_cookies or name.lower() != "cookie"
+                },
+                browser_cookies=browser_cookies,
                 static_asset_paths=static_asset_paths,
                 versioned_font_paths=versioned_font_paths,
                 external_static_origins=external_static_origins,

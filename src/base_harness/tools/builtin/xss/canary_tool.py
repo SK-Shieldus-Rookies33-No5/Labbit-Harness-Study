@@ -126,16 +126,22 @@ def xss_canary_transfer_tool(
             ):
                 return _review("XSS_CANARY_TARGET_OUT_OF_SCOPE")
             auth_headers: dict[str, str] = {}
+            browser_cookies = ()
             if auth_id:
                 if auth_store is None:
                     return _review("XSS_CANARY_AUTH_CONTEXT_MISSING")
                 auth_headers = auth_store.inject(auth_id, canary_url, {})
+                browser_cookies = auth_store.browser_cookies(auth_id, canary_url)
             request = CanaryTransferRequest(
                 baseline_url=baseline_url,
                 probe_url=canary_url,
                 policy=policy,
                 input_location=location,
-                auth_headers=auth_headers,
+                auth_headers={
+                    name: value for name, value in auth_headers.items()
+                    if not browser_cookies or name.lower() != "cookie"
+                },
+                browser_cookies=browser_cookies,
                 timeout_s=min(45.0, max(5.0, context.timeout_s - 2.0)),
                 external_static_origins=external_static_origins,
                 versioned_font_paths=versioned_font_paths,

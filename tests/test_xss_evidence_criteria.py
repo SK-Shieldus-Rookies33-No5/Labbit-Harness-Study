@@ -50,6 +50,42 @@ def test_complete_browser_chain(executed, verdict, reason) -> None:
     assert decision.reason_code == reason
 
 
+def test_matched_passive_font_blocks_allow_only_confirmed_execution() -> None:
+    observation = _observation(executed=True)
+    observation.update(
+        observation_kind="reflected", blocked_requests=2, matched_passive_font_blocks=2
+    )
+    proof = classify_browser_proof(observation, baseline_required=True)
+    assert (proof.verdict, proof.reason_code) == (Verdict.FAIL, "XSS_BROWSER_EXECUTION")
+    assert classify_browser_proof(observation).verdict is Verdict.REVIEW
+
+    observation = _observation(executed=False)
+    observation.update(
+        observation_kind="reflected", blocked_requests=2, matched_passive_font_blocks=2
+    )
+    assert classify_browser_proof(observation, baseline_required=True).verdict is Verdict.REVIEW
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"matched_passive_font_blocks": 1},
+        {"matched_passive_font_blocks": True},
+        {"observation_kind": "stored_generic"},
+        {"observation_kind": "reflected", "probe_executed": False},
+        {"observation_kind": "reflected", "reproduced_after_reload": False},
+        {"matched_passive_font_blocks": 0},
+    ],
+)
+def test_unmatched_or_untrusted_blocks_remain_review(changes: dict) -> None:
+    observation = _observation(executed=True)
+    observation.update(
+        observation_kind="dom", blocked_requests=2, matched_passive_font_blocks=2
+    )
+    observation.update(changes)
+    assert classify_browser_proof(observation, baseline_required=True).verdict is Verdict.REVIEW
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

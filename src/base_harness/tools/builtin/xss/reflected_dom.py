@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from base_harness.redaction import (
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.xss_browser_evidence import browser_requests_complete
 
 from .browser_runtime import (
     _PROBE_ID,
@@ -32,6 +34,7 @@ from .browser_runtime import (
     BrowserObservationResult,
     BrowserObserver,
     NetworkRequestBudgetExceeded,
+    _opaque_browser_budget_group_id,
     _result_valid,
     playwright_browser_observer,
 )
@@ -47,6 +50,15 @@ from .verdict import XssObservationStore, bind_xss_scan_finding
 def _redacted(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _font_error_dependent_probe(value: str) -> bool:
+    """Keep font-error-based custom probes out of the passive-font exception."""
+    return re.search(
+        r"(?i)<\s*(?:link|style)\b|@font-face|\bfontface\b|"
+        r"\bfonts\s*(?:\[|\.)|\.\s*fonts\b|\bas\s*=\s*['\"]?font\b",
+        value,
+    ) is not None
 
 
 def _blocked_browser_result(result: BrowserObservationResult, probe_id: str) -> ToolOutput:
@@ -357,6 +369,7 @@ def xss_browser_probe_tool(
     *,
     policy: PolicyConfig | None = None,
     auth_store: AuthContextStore | None = None,
+    linked_repeat_safe_target_check: Callable[[str], bool] | None = None,
 ) -> ToolSpec:
     """Opt-in browser collector; the model supplies references, never observation facts."""
 
@@ -388,11 +401,19 @@ def xss_browser_probe_tool(
             return ToolOutput("HTTP probe chain incomplete: " + "; ".join(missing), is_error=True)
         baseline_url = baseline["request"]["url"]
         probe_url = probe["request"]["url"]
+        budget_group_id = _opaque_browser_budget_group_id(context.run_id)
         if (sent_at := _sent_at(probe)) is None or sent_at >= datetime.now(UTC):
             return ToolOutput("Invalid HTTP observation time", is_error=True)
         if context.scan_target and context.scan_target not in {_redacted(probe_url), probe_url}:
             return ToolOutput("Browser page differs from the scan target", is_error=True)
-        if any(policy.url_scope_error("url", url) for url in (baseline_url, probe_url)):
+        if any(
+            policy.url_scope_error("url", url) is not None
+            and not (
+                linked_repeat_safe_target_check is not None
+                and linked_repeat_safe_target_check(_redacted(url))
+            )
+            for url in (baseline_url, probe_url)
+        ):
             return ToolOutput("browser URL outside allowed scope", is_error=True)
         auth_id = probe["request"].get("auth_context_id", "")
         raw_headers = [record["request"].get("headers") for record in records]
@@ -422,6 +443,10 @@ def xss_browser_probe_tool(
             auth_headers = (
                 auth_store.inject(auth_id, probe_url, {}) if auth_id and auth_store else {}
             )
+            browser_cookies = (
+                auth_store.browser_cookies(auth_id, probe_url)
+                if auth_id and auth_store else ()
+            )
         except AuthContextError:
             return ToolOutput("browser auth context unavailable", is_error=True)
         if auth_id and not auth_headers:
@@ -440,9 +465,11 @@ def xss_browser_probe_tool(
                     "Browser credentials differ from stored HTTP calls", is_error=True
                 )
 
-        def observe(url: str) -> BrowserObservationResult:
+        def observe(url: str, *, baseline_control: bool) -> BrowserObservationResult:
             if auth_id and (
-                auth_store is None or auth_store.inject(auth_id, url, {}) != auth_headers
+                auth_store is None
+                or auth_store.inject(auth_id, url, {}) != auth_headers
+                or auth_store.browser_cookies(auth_id, url) != browser_cookies
             ):
                 raise ValueError("Authentication context changed")
             result = observer(
@@ -451,10 +478,17 @@ def xss_browser_probe_tool(
                     probe_id=probe_id,
                     observed_value=value,
                     policy=policy,
-                    timeout_s=min(context.timeout_s, 20),
+                    timeout_s=min(context.timeout_s, 30),
                     max_requests=REFLECTED_BROWSER_MAX_REQUESTS,
-                    auth_headers=dict(auth_headers),
+                    auth_headers={
+                        name: header_value for name, header_value in auth_headers.items()
+                        if not browser_cookies or name.lower() != "cookie"
+                    },
+                    browser_cookies=browser_cookies,
                     record_blocked_requests=True,
+                    baseline_control=baseline_control,
+                    recovery_group_id=context.call_id,
+                    budget_group_id=budget_group_id,
                 )
             )
             if isinstance(result, BrowserObservationResult) and (
@@ -468,8 +502,11 @@ def xss_browser_probe_tool(
             return result
 
         try:
-            control = observe(baseline_url)
-            if control.blocked_requests:
+            control = observe(baseline_url, baseline_control=True)
+            if control.blocked_requests and not _result_valid(
+                control, REFLECTED_BROWSER_MAX_REQUESTS,
+                allow_passive_font_blocks=True,
+            ):
                 return _blocked_browser_result(control, probe_id)
             if (
                 control.probe_executed
@@ -481,9 +518,27 @@ def xss_browser_probe_tool(
                 or control.reproduced_after_reload is not True
             ):
                 return ToolOutput("Contaminated browser baseline", is_error=True)
-            result = observe(probe_url)
-            if result.blocked_requests:
+            result = observe(probe_url, baseline_control=False)
+            if result.blocked_requests and not _result_valid(
+                result, REFLECTED_BROWSER_MAX_REQUESTS,
+                allow_passive_font_blocks=True,
+            ):
                 return _blocked_browser_result(result, probe_id)
+            matched_passive_font_blocks = 0
+            if control.blocked_requests or result.blocked_requests:
+                if (
+                    control.blocked_requests == result.blocked_requests
+                    and control.blocked_font_url_hashes
+                    == result.blocked_font_url_hashes
+                    and result.probe_executed is True
+                    and result.reproduced_after_reload is True
+                    and not _font_error_dependent_probe(value)
+                ):
+                    matched_passive_font_blocks = (
+                        control.blocked_requests + result.blocked_requests
+                    )
+                else:
+                    return _blocked_browser_result(result, probe_id)
         except NetworkRequestBudgetExceeded as exc:
             return ToolOutput(
                 json.dumps({
@@ -547,6 +602,7 @@ def xss_browser_probe_tool(
             "observation_window_ms": result.observation_window_ms,
             "requests_seen": control.requests_seen + result.requests_seen,
             "blocked_requests": control.blocked_requests + result.blocked_requests,
+            "matched_passive_font_blocks": matched_passive_font_blocks,
             "response_modified": False,
             "devtools_injected": False,
         }
@@ -588,6 +644,7 @@ def xss_browser_probe_tool(
                     "response_modified": False,
                     "devtools_injected": False,
                     "blocked_requests": observation["blocked_requests"],
+                    "matched_passive_font_blocks": matched_passive_font_blocks,
                 },
                 ensure_ascii=False,
             )
@@ -613,7 +670,7 @@ def xss_browser_probe_tool(
             "additionalProperties": False,
         },
         handler=handler,
-        timeout_s=45,
+        timeout_s=75,
     )
 
 
@@ -692,7 +749,7 @@ def _xss_verify_tool(
                 and observation.get("observation_complete") is True
                 and observation.get("response_modified") is False
                 and observation.get("devtools_injected") is False
-                and observation.get("blocked_requests") == 0
+                and browser_requests_complete(observation, baseline_required=True)
                 and type(observation.get("observation_window_ms")) is int
                 and 1000 <= observation["observation_window_ms"] <= 10000
                 and observed_at is not None

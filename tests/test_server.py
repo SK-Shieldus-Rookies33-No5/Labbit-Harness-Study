@@ -201,6 +201,7 @@ def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
             assert ui.status_code == 200
             assert "text/html" in ui.headers["content-type"]
             assert "Content-Security-Policy" in ui.headers
+            assert client.get("/providers").json()["session_capture_available"] is False
             assert "img-src 'self'" in ui.headers["Content-Security-Policy"]
             assert '<header class="hero"><img src="labbit-logo.png"' in ui.text
             assert '<h1>INPUT</h1>' not in ui.text
@@ -220,8 +221,8 @@ def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
             assert 'id="xss-external-origins"' in ui.text
             assert 'goal_kind: "xss_execution"' in ui.text
             assert 'xss_repeat_safe_get: "confirmed"' in ui.text
-            assert 'id="steps" type="number" min="1" max="200" step="1" value="80"' in ui.text
-            assert 'id="intents" type="number" min="1" max="50" step="1" value="16"' in ui.text
+            assert 'id="steps" type="number" min="1" max="200" step="1" value="160"' in ui.text
+            assert 'id="intents" type="number" min="1" max="50" step="1" value="32"' in ui.text
             assert 'readNumber("steps", 1, 200, "총 단계 예산")' in ui.text
             assert (
                 'constraints: { max_rounds, max_total_intents, max_total_steps, '

@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from base_harness.redaction import public_record_digest, same_recorded_context
 from base_harness.types import Finding, RunResult, ScanRequest, Verdict, to_jsonable
+from base_harness.xss_browser_evidence import browser_requests_complete
 
 from .json_reporter import JsonReporter
 from .markdown_reporter import MarkdownReporter, _cell
@@ -318,7 +319,11 @@ def _probe_result_matches(result_data: dict, observation: dict, call_id: str) ->
     return (
         content.get("baseline_probe_executed") is False
         and type(content.get("blocked_requests")) is int
-        and content["blocked_requests"] == 0
+        and content["blocked_requests"] == observation.get("blocked_requests")
+        and browser_requests_complete(observation, baseline_required=True)
+        and type(content.get("matched_passive_font_blocks", 0)) is int
+        and content.get("matched_passive_font_blocks", 0)
+        == observation.get("matched_passive_font_blocks", 0)
         and all(
             type(content.get(key)) is type(value) and content.get(key) == value
             for key, value in expected.items()

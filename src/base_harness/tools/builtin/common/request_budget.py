@@ -15,10 +15,15 @@ from threading import Lock
 class NetworkRequestBudget:
     """Atomically reserve a bounded number of outbound network requests."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, parent: NetworkRequestBudget | None = None) -> None:
         if type(limit) is not int or limit < 0:
             raise ValueError("network request limit must be a non-negative integer")
+        if parent is not None and (
+            not isinstance(parent, NetworkRequestBudget) or parent._parent is not None
+        ):
+            raise ValueError("network request budget parent must be a root budget")
         self.limit = limit
+        self._parent = parent
         self._used = 0
         self._denied = 0
         self._by_source: dict[str, int] = {}
@@ -32,6 +37,19 @@ class NetworkRequestBudget:
             if self._used >= self.limit:
                 self._denied += 1
                 return False
+            if self._parent is not None:
+                # Every child takes its own lock before the shared parent's
+                # lock. Check and charge both while holding both locks, so a
+                # concurrent worker cannot overspend the run-wide ceiling.
+                with self._parent._lock:
+                    if self._parent._used >= self._parent.limit:
+                        self._denied += 1
+                        self._parent._denied += 1
+                        return False
+                    self._parent._used += 1
+                    self._parent._by_source[source] = (
+                        self._parent._by_source.get(source, 0) + 1
+                    )
             self._used += 1
             self._by_source[source] = self._by_source.get(source, 0) + 1
             return True
@@ -47,6 +65,15 @@ class NetworkRequestBudget:
                 "denied": self._denied,
                 "by_source": dict(self._by_source),
             }
+
+    def exhaustion_snapshot(self) -> dict[str, int | bool | dict[str, int]]:
+        """Report the ceiling that actually blocked this child budget."""
+        own = self.snapshot()
+        if not own["exhausted"] and self._parent is not None:
+            parent = self._parent.snapshot()
+            if parent["exhausted"]:
+                return parent
+        return own
 
     @property
     def used(self) -> int:

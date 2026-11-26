@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from http.cookiejar import Cookie
 from http.cookies import SimpleCookie
 from threading import RLock
 from urllib.parse import urlsplit
@@ -15,7 +16,9 @@ import httpx
 from base_harness.auth_contract import (
     OPERATOR_PHP_AUTH_CONTEXT_ID,
     AuthContextError,
+    CapturedCookie,
     canonical_http_origin,
+    validate_captured_cookies,
     validate_php_session_value,
 )
 from base_harness.redaction import is_sensitive_name
@@ -32,6 +35,7 @@ class _AuthContext:
     principal_id: str = ""
     owned_object_ids: frozenset[str] | None = None
     delegated_object_ids: frozenset[str] | None = None
+    browser_cookies_registered: bool = False
 
 
 def _origin(url: str) -> str:
@@ -51,6 +55,7 @@ class AuthContextStore:
         *,
         origin: str,
         headers: dict[str, str] | None = None,
+        browser_cookies: tuple[CapturedCookie, ...] | None = None,
         principal_id: str = "",
         owned_object_ids: frozenset[str] | None = None,
         delegated_object_ids: frozenset[str] | None = None,
@@ -58,6 +63,10 @@ class AuthContextStore:
         if not context_id or context_id in self._contexts:
             raise AuthContextError("auth context id must be nonempty and unique")
         canonical = _origin(origin)
+        if browser_cookies is not None:
+            validate_captured_cookies(browser_cookies, canonical)
+            if any(name.lower() == "cookie" for name in (headers or {})):
+                raise AuthContextError("Cannot combine captured cookies with a Cookie header")
         normalized: dict[str, str] = {}
         cookies = httpx.Cookies()
         for name, value in (headers or {}).items():
@@ -81,6 +90,33 @@ class AuthContextStore:
                 )
             else:
                 normalized[name] = value
+        for captured in browser_cookies or ():
+            rest: dict[str, str | None] = {}
+            if captured.http_only:
+                rest["HttpOnly"] = None
+            if captured.same_site is not None:
+                rest["SameSite"] = captured.same_site
+            cookies.jar.set_cookie(
+                Cookie(
+                    version=0,
+                    name=captured.name,
+                    value=captured.value,
+                    port=None,
+                    port_specified=False,
+                    domain=captured.domain,
+                    domain_specified=False,
+                    domain_initial_dot=False,
+                    path=captured.path,
+                    path_specified=True,
+                    secure=captured.secure,
+                    expires=captured.expires,
+                    discard=captured.expires is None,
+                    comment=None,
+                    comment_url=None,
+                    rest=rest,
+                    rfc2109=False,
+                )
+            )
         if (owned_object_ids is None) != (delegated_object_ids is None):
             raise AuthContextError(
                 "owned and delegated object inventories must both be provided or both omitted"
@@ -97,6 +133,7 @@ class AuthContextStore:
                 principal_id,
                 frozenset(owned_object_ids) if owned_object_ids is not None else None,
                 frozenset(delegated_object_ids) if delegated_object_ids is not None else None,
+                browser_cookies is not None,
             )
 
     def exists(self, context_id: str) -> bool:
@@ -174,6 +211,46 @@ class AuthContextStore:
                 merged["Cookie"] = request.headers["Cookie"]
         return merged
 
+    def browser_cookies(self, context_id: str, url: str) -> tuple[CapturedCookie, ...]:
+        """Return target-origin browser cookies; the browser enforces each path."""
+        context = self._get(context_id)
+        if _origin(url) != context.origin:
+            raise AuthContextError("auth context origin does not match request origin")
+        if not context.browser_cookies_registered:
+            return ()
+        host = urlsplit(context.origin).hostname
+        if host is None:
+            raise AuthContextError("Invalid auth context origin")
+        result: list[CapturedCookie] = []
+        with self._lock:
+            for stored in context.cookies.jar:
+                if stored.is_expired() or (
+                    stored.secure and urlsplit(context.origin).scheme != "https"
+                ):
+                    continue
+                same_site: str | None = None
+                http_only = False
+                for name, value in stored._rest.items():
+                    if name.lower() == "httponly":
+                        http_only = True
+                    elif name.lower() == "samesite" and isinstance(value, str):
+                        same_site = value.capitalize()
+                result.append(
+                    CapturedCookie(
+                        name=stored.name,
+                        value=stored.value,
+                        domain=host,
+                        path=stored.path,
+                        secure=stored.secure,
+                        expires=stored.expires,
+                        http_only=http_only,
+                        same_site=same_site,
+                    )
+                )
+        if result:
+            validate_captured_cookies(tuple(result), context.origin)
+        return tuple(result)
+
     def update_cookies(self, context_id: str, url: str, response: httpx.Response) -> None:
         with self._lock:
             context = self._get(context_id)
@@ -206,7 +283,9 @@ class AuthContextStore:
 __all__ = (
     "OPERATOR_PHP_AUTH_CONTEXT_ID",
     "AuthContextError",
+    "CapturedCookie",
     "AuthContextStore",
     "canonical_http_origin",
+    "validate_captured_cookies",
     "validate_php_session_value",
 )

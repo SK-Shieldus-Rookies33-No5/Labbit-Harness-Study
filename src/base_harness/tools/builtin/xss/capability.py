@@ -23,6 +23,7 @@ from uuid import uuid4
 from base_harness.redaction import mask_url
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.xss_browser_evidence import browser_requests_complete
 
 from .evidence_criteria import (
     classify_browser_proof,
@@ -579,7 +580,7 @@ def summarize_xss_capabilities(
                 and observation.get("baseline_reproduced_after_reload") is True
                 and observation.get("baseline_observation_complete") is True
                 and observation.get("observation_complete") is True
-                and observation.get("blocked_requests") == 0
+                and browser_requests_complete(observation, baseline_required=True)
                 and observation.get("response_modified") is False
                 and observation.get("devtools_injected") is False
                 and observation.get("reproduced_after_reload") is True

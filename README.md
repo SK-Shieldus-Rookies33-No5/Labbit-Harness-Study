@@ -49,6 +49,29 @@ PYTHONPATH=src .venv/bin/python examples/05_local_ui/run_ui.py \
     --provider-file providers/basalt.json                                      # 로컬 점검 화면
 ```
 
+로컬 화면의 XSS 브라우저 검증에서 정적 자산 자동 재시도를 켜면, 기준 화면이 실제
+요청한 외부 HTTPS CSS·폰트의 정확한 URL만 같은 기준·프로브 쌍에 추가한다.
+외부 요청에는 대상의 인증 헤더와 `Referer`를 전달하지 않는다. 브라우저가
+스크립트·이미지 등을 차단하면 판정은 여전히 `REVIEW`다. 폰트 요청만 기준·프로브에서
+동일하게 차단되고 XSS 실행이 새로고침 후 재현된 경우에는 실행 증거를 유지한다.
+XSS 브라우저 요청은 입력 점검 작업별 기본 2,000회(설정 범위 128~2,000회)와 실행
+전체 공유 2,500회 중 먼저 도달한 상한에서 멈춘다. 한도를 소진하면 남은 후보는
+미검증으로 남을 수 있다.
+로컬 화면의 기본 최대 작업 수는 32개이며 총 단계와 도구 호출 기본 예산은 각각
+160회다. 작업 수·시간·도구 예산 중 먼저 도달한 조건에서 실행을 마친다.
+
+로컬 화면에서 로그인 세션이 필요한 점검은 대상 URL을 입력한 뒤 **로그인 창 열기**를
+누른다. 새로 열린 전용 브라우저에서 평소 로그인 주소로 직접 이동해 로그인하고,
+그 창에서 점검 대상 화면을 연다. **로그인 완료 · 연결**을 누르면 점검 대상 출처에 적용되는
+쿠키를 원래 경로와 보안 범위에 맞춰 이번 실행에 연결한다. 로그인 중의 브라우저 탐색은 사용자가 조작하며, 점검 도구의 요청은 기존
+허용 범위 정책을 따른다. UI 응답과 실행 기록에는 쿠키
+값을 표시하지 않으며, 연결은 한 번 사용하거나 5분이 지나면 폐기된다. 이 기능은
+기존 브라우저의 쿠키를 읽지 않는다. 전용 창을 사용할 수 없으면 직접 입력을 쓸 수 있다.
+세션 연결은 쿠키 존재를 확인하는 절차이며, 실제 로그인 권한은 점검 대상의 응답으로
+판별해야 한다. 다른 출처의 SSO를 거쳐도 쿠키는 점검 대상 출처에서만 수집한다.
+`PHPSESSID` 직접 입력은 기존 방식으로 남는다. Bearer 토큰과 브라우저 저장소만 쓰는
+서비스는 현재 자동 연결 대상이 아니다.
+
 학습용 단계별 스크립트(HTTP 도구 → 프록시 증거 → planner 라운드 → 보고서 내보내기)는
 [examples/README.md](examples/README.md)를 본다. 모두 사용자가 지정한 `--target`에 실제 API를 호출한다.
 실험 스키마와 경로·우선순위 규칙은 [experiments/README.md](experiments/README.md),
@@ -260,7 +283,7 @@ tests/            모듈별 test_<module>.py
 
 ## 의존 규칙
 
-1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools`, `xss_workflow` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
+1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools`, `xss_workflow`, `xss_browser_evidence` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
 2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 공유 모듈만 import한다. **서로를 import하지 않는다.**
    예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
 3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.

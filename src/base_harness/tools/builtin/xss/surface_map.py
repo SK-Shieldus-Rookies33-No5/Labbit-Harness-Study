@@ -9,12 +9,20 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.xss_discovery_followup import has_observed_detail_link
 
-from .discovery import xss_discover_inputs_tool
+from .discovery import _header, xss_discover_inputs_tool
 from .js_discovery import xss_js_discover_inputs_tool
+from .linked_candidates import _MAX_HTML_CHARS, _SIDE_EFFECT_PATH, _safe_pairs
+
+_SEARCH_QUERY_NAMES = frozenset(
+    {"keyword", "search", "searchterm", "search_term", "query", "q", "term"}
+)
+_MAX_RECOVERY_ACTIONS = 2
 
 
 def _id(prefix: str, *parts: str) -> str:
@@ -49,6 +57,84 @@ def _rank(
     else:
         reasons.append("get_side_effects_unassessed")
     return score, reasons
+
+
+def _recovery_actions(
+    store: TransactionStore,
+    run_id: str,
+    ordered_ids: list[str],
+    http_discovery: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Suggest a bounded neutral GET when no detail input appeared in saved HTML.
+
+    This is a request *plan*, not a repeat-safety decision or an HTTP request.
+    The original URL and query values remain in the transaction store and are
+    never returned in the tool output.
+    """
+    if http_discovery["candidate_list_capped"]:
+        return []  # An omitted link could otherwise look like an empty result.
+    issues = http_discovery["issues"]
+    actions: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for call_id in ordered_ids:
+        if len(actions) >= _MAX_RECOVERY_ACTIONS:
+            break
+        if any(issue.startswith(f"{call_id}:") for issue in issues):
+            continue
+        record = store.get(run_id, call_id)
+        if record is None or (record.get("request") or {}).get("method") != "GET":
+            continue
+        request_url = (record.get("request") or {}).get("url")
+        response = record.get("response") or {}
+        body = response.get("body") or {}
+        if (
+            not isinstance(request_url, str)
+            or not isinstance(response.get("status"), int)
+            or not 200 <= response["status"] < 300
+            or _header(record, "response", "content-type") != "text/html"
+            or body.get("state") != "captured"
+            or body.get("truncated") is not False
+            or not isinstance(body.get("text"), str)
+            or len(body["text"]) > _MAX_HTML_CHARS
+        ):
+            continue
+        try:
+            parts = urlsplit(request_url)
+            pairs = _safe_pairs(request_url)
+        except ValueError:
+            continue
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.netloc
+            or parts.username is not None
+            or parts.password is not None
+            or parts.fragment
+            or "\\" in parts.path
+            or ".." in parts.path
+            or _SIDE_EFFECT_PATH.search(parts.path)
+            or pairs is None
+        ):
+            continue
+        current_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        if has_observed_detail_link(body["text"], request_url):
+            continue
+        for parameter, value in pairs:
+            key = (current_url, parameter)
+            if not value or parameter.casefold() not in _SEARCH_QUERY_NAMES or key in seen:
+                continue
+            seen.add(key)
+            actions.append(
+                {
+                    "action": "clear_query_parameter",
+                    "source_call_id": call_id,
+                    "parameter": parameter,
+                    "reason": "no_distinct_html_link_input_observed",
+                    "requires_repeat_safe_get": True,
+                }
+            )
+            if len(actions) >= _MAX_RECOVERY_ACTIONS:
+                break
+    return actions
 
 
 def xss_surface_map_tool(store: TransactionStore) -> ToolSpec:
@@ -173,6 +259,7 @@ def xss_surface_map_tool(store: TransactionStore) -> ToolSpec:
             f"{name}: {issue}" for name, document in documents for issue in document["issues"]
         ]
         capped = any(document["candidate_list_capped"] for _, document in documents)
+        recovery_actions = _recovery_actions(store, context.run_id, ordered_ids, documents[0][1])
         return ToolOutput(
             json.dumps(
                 {
@@ -186,6 +273,7 @@ def xss_surface_map_tool(store: TransactionStore) -> ToolSpec:
                     "candidates": selected,
                     "edges": edges,
                     "issues": issues,
+                    "recovery_actions": recovery_actions,
                     "xss_verdict": "REVIEW",
                     "interpretation": (
                         "Investigation order only. Static JS and HTTP input leads do not prove a "

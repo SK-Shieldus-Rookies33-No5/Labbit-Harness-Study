@@ -24,6 +24,8 @@ from .browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
     BrowserObserver,
+    NetworkRequestBudgetExceeded,
+    _opaque_browser_budget_group_id,
     _result_valid,
     _url_contains_probe,
 )
@@ -234,6 +236,11 @@ def xss_browser_observe_stored_generic_tool(
                 if registered_id and auth_store is not None
                 else {}
             )
+            browser_cookies = (
+                auth_store.browser_cookies(registered_id, display_url)
+                if registered_id and auth_store is not None
+                else ()
+            )
         except AuthContextError:
             return ToolOutput("browser auth context unavailable or outside scope", is_error=True)
         if registered_id and not auth_headers:
@@ -245,14 +252,29 @@ def xss_browser_observe_stored_generic_tool(
             policy=policy,
             timeout_s=min(context.timeout_s, 20),
             max_requests=60,
-            auth_headers=auth_headers,
+            auth_headers={
+                name: value for name, value in auth_headers.items()
+                if not browser_cookies or name.lower() != "cookie"
+            },
+            browser_cookies=browser_cookies,
             record_blocked_requests=True,
             require_queryless_subrequests=True,
+            budget_group_id=_opaque_browser_budget_group_id(context.run_id),
         )
         try:
             if observer is None:
                 return ToolOutput("operator browser observer is required", is_error=True)
             result = observer(observation_request)
+        except NetworkRequestBudgetExceeded as exc:
+            return ToolOutput(
+                json.dumps({
+                    "reason_code": exc.reason_code,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                    "denied": exc.denied,
+                }),
+                is_error=True,
+            )
         except Exception as exc:
             known = {
                 "browser navigation incomplete or outside read-only scope",

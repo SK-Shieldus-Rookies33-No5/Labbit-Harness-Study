@@ -69,6 +69,37 @@ def test_selects_original_record_key_from_same_run_surface_map() -> None:
     assert candidates[0]["surface_candidate_id"].startswith("input_")
 
 
+def test_resolves_relative_link_against_first_html_base_even_when_base_follows_link() -> None:
+    html = (
+        '<a href="noticeview.php?board_id=17">notice</a>'
+        '<base href="/records/">'
+        '<base href="/ignored/">'
+    )
+    candidates = select_linked_get_candidates(
+        seed_url=SEED,
+        seed_html=html,
+        surface_candidates=_mapped_candidates(html),
+        allowed_paths=("/records/noticeview.php",),
+    )
+    assert [(item["url"], item["parameter"], item["original_value"]) for item in candidates] == [
+        ("https://lab.example.invalid/records/noticeview.php?board_id=17", "board_id", "17")
+    ]
+
+
+def test_cross_origin_html_base_never_resolves_relative_link_against_seed() -> None:
+    html = '<base href="https://elsewhere.invalid/"><a href="noticeview.php?board_id=17">notice</a>'
+    mapped_without_base = _mapped_candidates('<a href="noticeview.php?board_id=17">notice</a>')
+    assert (
+        select_linked_get_candidates(
+            seed_url=SEED,
+            seed_html=html,
+            surface_candidates=mapped_without_base,
+            allowed_paths=(DETAIL,),
+        )
+        == []
+    )
+
+
 def test_rejects_external_unapproved_side_effect_and_sensitive_links() -> None:
     html = """<a href="https://elsewhere.invalid/exam17/noticeview.php?board_id=17">external</a>
     <a href="/exam17/other.php?board_id=17">unapproved</a>

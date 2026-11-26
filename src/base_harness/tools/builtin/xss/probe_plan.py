@@ -441,6 +441,7 @@ def xss_probe_plan_tool(
     store: TransactionStore,
     *,
     repeat_safe_targets: tuple[str, ...] = (),
+    linked_repeat_safe_target_check: Callable[[str], bool] | None = None,
     stored_write_targets: tuple[str, ...] = (),
     id_factory: Callable[[], str] = lambda: uuid4().hex,
 ) -> ToolSpec:
@@ -669,7 +670,10 @@ def xss_probe_plan_tool(
         target = _target(url)
         if target is None:
             return review("XSS_INVALID_TARGET", "유효한 HTTP 대상 URL")
-        if target not in trusted_targets:
+        if target not in trusted_targets and not (
+            linked_repeat_safe_target_check is not None
+            and linked_repeat_safe_target_check(target)
+        ):
             return review(
                 "XSS_GET_SIDE_EFFECT_UNKNOWN",
                 "운영자가 반복 조회해도 상태가 바뀌지 않는다고 확인한 정확한 GET 대상",

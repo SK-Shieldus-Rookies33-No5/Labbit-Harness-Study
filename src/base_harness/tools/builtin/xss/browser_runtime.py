@@ -7,6 +7,7 @@ browser networking. No live observer is registered by default.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -14,14 +15,16 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.cookies import SimpleCookie
+from ipaddress import ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
+from base_harness.auth_contract import CapturedCookie
 from base_harness.config import PolicyConfig
 from base_harness.prompts import load_prompt
-from base_harness.redaction import is_sensitive_name
+from base_harness.redaction import is_sensitive_name, mask_url
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
@@ -61,11 +64,20 @@ class BrowserObservationRequest:
     max_requests: int = _MAX_REQUESTS
     network_budget: NetworkRequestBudget | None = field(default=None, repr=False, compare=False)
     auth_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    browser_cookies: tuple[CapturedCookie, ...] = field(default=(), repr=False, compare=False)
     record_blocked_requests: bool = False
     # Stored-GET replay must never turn a queryless display into a query-based write.
     require_queryless_subrequests: bool = False
     # Operator-selected third-party CSS/fonts only; default keeps same-origin scope.
     external_static_origins: tuple[str, ...] = ()
+    # Exact CSS/font URLs learned from this reflected/DOM observation's benign
+    # browser baseline. A probe can use this list but cannot expand it.
+    external_static_urls: tuple[str, ...] = ()
+    baseline_control: bool = False
+    recovery_group_id: str = ""
+    # Stable, opaque worker key. Baseline/probe observations and later templates
+    # in one current-run input-check task share one browser traffic quota.
+    budget_group_id: str = field(default="", repr=False, compare=False)
     # Operator-declared same-origin GET paths with no query or fragment. These
     # are browser subrequests only; the top-level display target remains scoped.
     repeat_safe_read_paths: tuple[str, ...] = ()
@@ -105,18 +117,68 @@ class BrowserObservationResult:
     recovery_versioned_font_paths: tuple[str, ...] = field(
         default=(), repr=False, compare=False
     )
+    recovery_external_static_urls: tuple[str, ...] = field(
+        default=(), repr=False, compare=False
+    )
+    # Full URL hashes preserve baseline/probe comparison without exposing a
+    # third-party query or token in an observation record.
+    blocked_font_url_hashes: tuple[str, ...] = field(
+        default=(), repr=False, compare=False
+    )
 
 
 BrowserObserver = Callable[[BrowserObservationRequest], BrowserObservationResult]
 
 
+def _captured_browser_cookie_items(
+    cookies: tuple[CapturedCookie, ...], target_url: str
+) -> list[dict[str, Any]]:
+    """Replay captured cookies with their original browser send and JS scope."""
+    target = urlsplit(target_url)
+    host = (target.hostname or "").lower()
+    if not host or target.scheme not in {"http", "https"}:
+        raise ValueError("invalid browser cookie target")
+    items: list[dict[str, Any]] = []
+    for cookie in cookies:
+        domain = cookie.domain.lower().lstrip(".")
+        host_only = getattr(cookie, "host_only", not cookie.domain.startswith("."))
+        if not domain or not cookie.path.startswith("/") or cookie.path.startswith("//"):
+            raise ValueError("invalid captured cookie scope")
+        if (host_only and domain != host) or (
+            not host_only and host != domain and not host.endswith("." + domain)
+        ):
+            raise ValueError("captured cookie outside browser target")
+        if cookie.secure and target.scheme != "https":
+            raise ValueError("secure cookie on an HTTP target")
+        item: dict[str, Any] = {
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": domain if host_only else "." + domain,
+            "path": cookie.path,
+            "secure": cookie.secure,
+            "httpOnly": cookie.http_only,
+        }
+        if cookie.same_site in {"Strict", "Lax", "None"}:
+            item["sameSite"] = cookie.same_site
+        if cookie.expires is not None and cookie.expires > 0:
+            item["expires"] = cookie.expires
+        items.append(item)
+    return items
+
+
+def _opaque_browser_budget_group_id(*parts: str) -> str:
+    """Bind a browser quota to trusted run-local identities without exposing URLs."""
+    identity = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
 class NetworkRequestBudgetExceeded(RuntimeError):
-    """An outbound browser request was denied by the shared network budget."""
+    """An outbound browser request was denied by its bounded traffic budget."""
 
     reason_code = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
 
     def __init__(self, budget: NetworkRequestBudget) -> None:
-        snapshot = budget.snapshot()
+        snapshot = budget.exhaustion_snapshot()
         self.limit = snapshot["limit"]
         self.used = snapshot["used"]
         self.denied = snapshot["denied"]
@@ -178,6 +240,12 @@ def normalize_external_static_origin(value: str) -> str:
         raise ValueError("external static origin must be an exact HTTPS origin") from exc
     host = parts.hostname or ""
     labels = host.split(".")
+    try:
+        ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("external static origin must use a DNS host")
     if (
         parts.scheme != "https"
         or not host
@@ -197,6 +265,34 @@ def normalize_external_static_origin(value: str) -> str:
     ):
         raise ValueError("external static origin must be an exact HTTPS origin")
     return f"https://{host.lower()}"
+
+
+def _recoverable_external_static_url(
+    url: str, method: str, resource_type: str, probe_id: str,
+) -> str | None:
+    """Accept one exact, bounded HTTPS CSS/font URL from a benign browser load."""
+    if method != "GET" or resource_type not in {"stylesheet", "font"}:
+        return None
+    try:
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if (
+            len(url) > 2048
+            or not parts.path.startswith("/")
+            or parts.fragment
+            or parts.username is not None
+            or parts.password is not None
+            or normalize_external_static_origin(origin) != origin
+            or _url_contains_probe(url, probe_id)
+            or any(is_sensitive_name(name) for name, _ in parse_qsl(
+                parts.query, keep_blank_values=True
+            ))
+            or mask_url(url) != url
+        ):
+            return None
+    except ValueError:
+        return None
+    return url
 
 
 def _external_request_headers(
@@ -342,12 +438,25 @@ def _browser_block_reason(
                 method == "GET"
                 and resource_type in {"stylesheet", "font"}
                 and not request.require_queryless_subrequests
+                and target in request.external_static_urls
+                and _recoverable_external_static_url(
+                    target, method, resource_type, request.probe_id
+                ) is not None
+            ):
+                return None
+            if (
+                method == "GET"
+                and resource_type in {"stylesheet", "font"}
+                and not request.require_queryless_subrequests
                 and 0 < len(request.external_static_origins) <= 4
                 and target_origin
                 in {
                     _origin(normalize_external_static_origin(origin))
                     for origin in request.external_static_origins
                 }
+                and _recoverable_external_static_url(
+                    target, method, resource_type, request.probe_id
+                ) is not None
             ):
                 return None
             return "other_origin"
@@ -432,7 +541,37 @@ def _browser_route_block_reason(
     return None
 
 
-def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
+def _passive_font_blocks_valid(result: BrowserObservationResult) -> bool:
+    """Only repeated, GET font loads may be ignored in a positive XSS proof."""
+    count = result.blocked_requests
+    return (
+        type(count) is int
+        and count > 0
+        and isinstance(result.blocked_font_url_hashes, tuple)
+        and len(result.blocked_font_url_hashes) == count
+        and all(
+            isinstance(value, str)
+            and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+            for value in result.blocked_font_url_hashes
+        )
+        and result.blocked_resource_types == (("font", count),)
+        and isinstance(result.blocked_reason_counts, tuple)
+        and all(
+            isinstance(item, tuple)
+            and len(item) == 2
+            and item[0] in {"other_origin", "path_not_allowed", "query_not_allowed"}
+            and type(item[1]) is int
+            and item[1] > 0
+            for item in result.blocked_reason_counts
+        )
+        and sum(value for _, value in result.blocked_reason_counts) == count
+    )
+
+
+def _result_valid(
+    result: BrowserObservationResult, max_requests: int,
+    *, allow_passive_font_blocks: bool = False,
+) -> bool:
     if result.observation_complete is not True or result.render_mode not in {
         "html",
         "text",
@@ -441,7 +580,11 @@ def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
         return False
     if not isinstance(result.requests_seen, int) or not 2 <= result.requests_seen <= max_requests:
         return False
-    if type(result.blocked_requests) is not int or result.blocked_requests != 0:
+    if type(result.blocked_requests) is not int or result.blocked_requests < 0:
+        return False
+    if result.blocked_requests and not (
+        allow_passive_font_blocks and _passive_font_blocks_valid(result)
+    ):
         return False
     if (
         not isinstance(result.blocked_request_paths, tuple)
@@ -507,12 +650,19 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         for origin in request.external_static_origins
     ):
         raise ValueError("external static origins must be exact HTTPS origins")
+    if len(request.external_static_urls) > 16 or any(
+        _recoverable_external_static_url(url, "GET", "stylesheet", request.probe_id)
+        is None for url in request.external_static_urls
+    ):
+        raise ValueError("external static URLs must be exact HTTPS CSS/font URLs")
     non_cookie = {
         name: value for name, value in request.auth_headers.items() if name.lower() != "cookie"
     }
     cookie_values = [
         value for name, value in request.auth_headers.items() if name.lower() == "cookie"
     ]
+    if cookie_values and request.browser_cookies:
+        raise ValueError("browser cookies conflict with a raw Cookie header")
     tag = _expected_tag(request.observed_value, request.probe_id)
     snapshot_name = "__harness_before_" + uuid4().hex
     init_script = (
@@ -528,6 +678,8 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
     blocked_paths: list[str] = []
     recovery_static_paths: list[str] = []
     recovery_versioned_font_paths: list[str] = []
+    recovery_external_static_urls: list[str] = []
+    blocked_font_url_hashes: list[str] = []
     observation_window_ms = min(
         _DEFAULT_OBSERVATION_WINDOW_MS,
         max(_MIN_OBSERVATION_WINDOW_MS, int(request.timeout_s * 100)),
@@ -549,7 +701,11 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                 service_workers="block",
                 extra_http_headers=non_cookie,
             )
-            if cookie_values:
+            if request.browser_cookies:
+                context.add_cookies(
+                    _captured_browser_cookie_items(request.browser_cookies, request.display_url)
+                )
+            elif cookie_values:
                 cookies = SimpleCookie()
                 for value in cookie_values:
                     cookies.load(value)
@@ -586,6 +742,17 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                     }:
                         resource_type = "other"
                     blocked_types[resource_type] = blocked_types.get(resource_type, 0) + 1
+                    if (
+                        route.request.method == "GET"
+                        and resource_type == "font"
+                        and reason in {
+                            "other_origin", "path_not_allowed", "query_not_allowed"
+                        }
+                        and not _url_contains_probe(target, request.probe_id)
+                    ):
+                        blocked_font_url_hashes.append(
+                            hashlib.sha256(target.encode("utf-8")).hexdigest()
+                        )
                     path = _diagnostic_path(target, display_origin)
                     if path not in blocked_paths and len(blocked_paths) < 12:
                         blocked_paths.append(path)
@@ -617,6 +784,16 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                             and origin not in blocked_origins
                         ):
                             blocked_origins.append(origin)
+                    if reason == "other_origin" and request.baseline_control:
+                        candidate = _recoverable_external_static_url(
+                            target, route.request.method, resource_type, request.probe_id
+                        )
+                        if (
+                            candidate is not None
+                            and candidate not in recovery_external_static_urls
+                            and len(recovery_external_static_urls) < 16
+                        ):
+                            recovery_external_static_urls.append(candidate)
                     route.abort()
                 else:
                     if _origin(target) != display_origin:
@@ -771,6 +948,8 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         blocked_other_origins=tuple(blocked_origins),
         recovery_static_paths=tuple(recovery_static_paths),
         recovery_versioned_font_paths=tuple(recovery_versioned_font_paths),
+        recovery_external_static_urls=tuple(recovery_external_static_urls),
+        blocked_font_url_hashes=tuple(sorted(blocked_font_url_hashes)),
     )
 
 
@@ -863,6 +1042,11 @@ def xss_browser_observe_tool(
                 if registered_id and auth_store is not None
                 else {}
             )
+            browser_cookies = (
+                auth_store.browser_cookies(registered_id, display_url)
+                if registered_id and auth_store is not None
+                else ()
+            )
         except AuthContextError:
             return ToolOutput("browser auth context unavailable or outside scope", is_error=True)
         if registered_id and not auth_headers:
@@ -885,7 +1069,12 @@ def xss_browser_observe_tool(
             observed_value=nickname,
             policy=policy,
             timeout_s=min(context.timeout_s, 20),
-            auth_headers=auth_headers,
+            auth_headers={
+                name: value for name, value in auth_headers.items()
+                if not browser_cookies or name.lower() != "cookie"
+            },
+            browser_cookies=browser_cookies,
+            budget_group_id=_opaque_browser_budget_group_id(context.run_id),
         )
         try:
             result = observer(observation_request)

@@ -739,6 +739,7 @@ class XssInputCandidate:
     observed_in: tuple[str, ...] = ()
     discovered_by: tuple[str, ...] = ()
     priority_score: int = 0
+    observed_url: str = ""  # Saved HTML link that supplied this input's original value.
     probe_permission_status: str = ""
     get_side_effects_assessed: bool = False
     probe_authorized: bool = False
@@ -768,6 +769,20 @@ class XssCandidateAssessment:
 
 
 @dataclass(frozen=True, slots=True)
+class XssDiscoveryFollowup:
+    """Evidence-backed, read-only GET to revisit a filtered XSS seed page.
+
+    The URL is reconstructed by the harness from a same-worker saved request,
+    never accepted as an authority or a vulnerability verdict from Tool text.
+    """
+
+    url: str
+    parameter: str
+    source_call_id: str
+    reason_code: str = "no_distinct_html_link_input_observed"
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -789,6 +804,7 @@ class IntentExecutionSummary:
     progressed: bool = False
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
     discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
+    discovery_followups: tuple[XssDiscoveryFollowup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

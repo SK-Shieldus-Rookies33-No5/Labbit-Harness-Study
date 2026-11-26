@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
+from base_harness.auth_contract import CapturedCookie
 from base_harness.config import PolicyConfig
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
@@ -204,6 +205,37 @@ def test_verified_fail_reuses_script_shell_and_links_own_goal_evidence() -> None
     assert tool.parameters["properties"]["goal_url"]["const"] == GOAL
     assert "private_session_value" not in json.dumps(result)
     assert "17%27" not in json.dumps(result)
+
+
+def test_captured_cookie_is_passed_to_goal_observer_with_its_scope() -> None:
+    store, observations, args, context = _setup(auth_id="captured-session")
+    auth_store = AuthContextStore()
+    auth_store.register(
+        "captured-session",
+        origin="https://example.invalid",
+        browser_cookies=(CapturedCookie(
+            name="APPSESSID", value="captured_private_session",
+            domain="example.invalid", path="/noticeview.php",
+            secure=True, expires=None, http_only=True, same_site="Lax",
+        ),),
+    )
+    observed = []
+
+    def observer(request: GoalNavigationRequest) -> GoalNavigationResult:
+        observed.append(request)
+        assert request.auth_headers == {}
+        assert len(request.browser_cookies) == 1
+        assert request.browser_cookies[0].path == "/noticeview.php"
+        return GoalNavigationResult("OBSERVED", True, True, True, 200, 6, 0)
+
+    tool = xss_goal_navigation_tool(
+        store, observations, policy=POLICY, goal_url=GOAL,
+        auth_store=auth_store, observer=observer,
+    )
+    result = json.loads(tool.handler(args, context).content)
+    assert len(observed) == 1
+    assert result["status"] == "OBSERVED"
+    assert "captured_private_session" not in json.dumps(result)
 
 
 def test_browser_failure_returns_only_safe_phase_and_type() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, replace
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -37,12 +38,34 @@ from base_harness.types import (
     to_jsonable,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
+from base_harness.xss_workflow import XSS_CANDIDATE_WINDOW_SIZE, xss_candidate_window
 
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 _NONBLANK_TEXT = {"type": "string", "minLength": 1, "pattern": r"\S"}
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
+
+
+def _candidate_target_key(value: str) -> tuple[str, str, int, str] | None:
+    """Bind a selected input to one exact scheme, host, port and path."""
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme not in {"http", "https"}
+            or parts.hostname is None
+            or parts.username is not None
+            or parts.password is not None
+        ):
+            return None
+        port = parts.port
+        if port is None:
+            port = 443 if parts.scheme == "https" else 80
+        if not 1 <= port <= 65535:
+            return None
+        return parts.scheme, parts.hostname.lower(), port, parts.path or "/"
+    except ValueError:
+        return None
 
 
 def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError]) -> Any:
@@ -269,19 +292,19 @@ def build_decision_messages(
     # Keep a bounded, structured inventory separate from prose summaries. These
     # leads come from previous workers and their call IDs are not valid evidence
     # identifiers in a new worker run.
-    ranked_input_candidates = sorted(
-        state.input_candidates,
-        key=lambda item: (-item.priority_score, item.candidate_id),
-    )
-    candidate_limit = 50
+    ranked_input_candidates = xss_candidate_window(spec, state)
+    candidate_limit = XSS_CANDIDATE_WINDOW_SIZE
     input_candidates = [
         {
             "candidate_id": item.candidate_id,
             "method": item.method,
             "url": item.url,
+            "observed_url": item.observed_url,
             "location": item.location,
             "parameter": item.parameter,
             "priority_score": item.priority_score,
+            "observed_in": list(item.observed_in),
+            "discovered_by": list(item.discovered_by),
             "requires_approval": item.requires_approval,
             "get_side_effects_assessed": item.get_side_effects_assessed,
             "probe_authorized": item.probe_authorized,
@@ -315,6 +338,27 @@ def build_decision_messages(
         for candidate in input_candidates
         if candidate["candidate_id"] in latest_assessments
     ]
+    discovery_followups = []
+    seen_followup_urls: set[str] = set()
+    for source in state.summaries:
+        for followup in source.discovery_followups:
+            if followup.url in seen_followup_urls:
+                continue
+            seen_followup_urls.add(followup.url)
+            attempted = any(
+                other.worker_run_id != source.worker_run_id
+                and (other.target == followup.url or followup.url in other.discovered_assets)
+                for other in state.summaries
+            )
+            discovery_followups.append(
+                {
+                    "url": followup.url,
+                    "parameter": followup.parameter,
+                    "reason_code": followup.reason_code,
+                    "source_intent_id": source.intent_id,
+                    "status": "attempted" if attempted else "pending",
+                }
+            )
     prior_summaries = []
     for summary in state.summaries:
         summary_data = _planner_summary(summary)
@@ -356,9 +400,10 @@ def build_decision_messages(
         "prior_summaries": prior_summaries,
         "discovered_assets": to_jsonable(state.assets),
         "input_candidates": input_candidates,
-        "input_candidate_count": len(ranked_input_candidates),
-        "input_candidate_omitted_count": max(0, len(ranked_input_candidates) - candidate_limit),
+        "input_candidate_count": len(state.input_candidates),
+        "input_candidate_omitted_count": max(0, len(state.input_candidates) - candidate_limit),
         "candidate_assessments": candidate_assessments,
+        "discovery_followups": discovery_followups[:10],
         "input_candidate_guidance": (
             "These are ranked XSS investigation leads, not vulnerability findings or probe "
             "authorization. Priority scores rank investigation value, not exploit likelihood. "
@@ -519,7 +564,9 @@ def run_planner_conversation(
             require_decision = True
         try:
             response = complete_phase(
-                model, "planner_decision", messages,
+                model,
+                "planner_decision",
+                messages,
                 [] if require_decision or graph_exhausted else tool_schemas,
             )
             if graph_exhausted:
@@ -552,8 +599,13 @@ def run_planner_conversation(
             for call in response.message.tool_calls:
                 if call.name == "capture_graph" and graph_exhausted:
                     result = _execute_planner_tool(
-                        restricted_executor, call, planner_run_id, evidence_ids, event_sink,
-                        step, skip_reason="already exhausted: no new capture data",
+                        restricted_executor,
+                        call,
+                        planner_run_id,
+                        evidence_ids,
+                        event_sink,
+                        step,
+                        skip_reason="already exhausted: no new capture data",
                     )
                 else:
                     result = ToolResult(
@@ -589,8 +641,13 @@ def run_planner_conversation(
             if call.name == "capture_graph" and graph_exhausted:
                 repeated_graph = True
                 result = _execute_planner_tool(
-                    restricted_executor, call, planner_run_id, evidence_ids, event_sink,
-                    step, skip_reason="already exhausted: no new capture data",
+                    restricted_executor,
+                    call,
+                    planner_run_id,
+                    evidence_ids,
+                    event_sink,
+                    step,
+                    skip_reason="already exhausted: no new capture data",
                 )
             elif graph_key is not None and graph_key == previous_graph_key:
                 repeated_failed_graph = previous_graph_status is not ToolStatus.OK
@@ -875,6 +932,7 @@ def validate_decision_payload(
     if reused:
         raise error_cls(f"intent IDs already used in prior rounds: {', '.join(reused)}")
 
+    candidates_by_id = {candidate.candidate_id: candidate for candidate in state.input_candidates}
     for item in intents:
         expected = {"document_summary": 1, "document_comparison": 2}.get(item.profile_id)
         if item.inputs and expected is None:
@@ -889,10 +947,15 @@ def validate_decision_payload(
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):
             raise error_cls(f"unknown tool in intent {item.id}")
-        if item.candidate_id and item.candidate_id not in {
-            candidate.candidate_id for candidate in state.input_candidates
-        }:
-            raise error_cls(f"unknown input candidate in intent {item.id}: {item.candidate_id}")
+        if item.candidate_id:
+            candidate = candidates_by_id.get(item.candidate_id)
+            if candidate is None:
+                raise error_cls(f"unknown input candidate in intent {item.id}: {item.candidate_id}")
+            if (
+                _candidate_target_key(candidate.url) is None
+                or _candidate_target_key(candidate.url) != _candidate_target_key(item.target)
+            ):
+                raise error_cls(f"candidate target path mismatch in intent {item.id}")
 
     return PlannerDecision(
         round_index=state.round_index + 1 if round_index is None else round_index,

@@ -147,6 +147,11 @@
     .session-field { margin-top: 16px; padding: 14px 17px; border: 1px solid var(--line); border-radius: 9px; background: rgba(9, 18, 27, .66); }
     .session-field label { margin-bottom: 8px; }
     .session-field input { max-width: 360px; }
+    .session-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 11px 0 0; }
+    .session-actions button { min-height: 36px; flex: 0 0 auto; padding: 7px 11px; }
+    .session-status { margin: 10px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+    .session-status.ready { color: var(--accent); }
+    .session-status.failed { color: var(--amber); }
     .xss-activation { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
     .xss-activation[hidden] { display: none; }
     textarea, select, input[type="number"], input[type="password"] {
@@ -185,6 +190,7 @@
     .config-column { display: grid; align-content: start; gap: 22px; }
     .config-column .advanced { margin-top: 0; }
     .check-label { display: flex; align-items: center; gap: 11px; margin-bottom: 0; line-height: 1.45; }
+    .check-label[hidden] { display: none; }
     .check-label input { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--accent-strong); }
     .xss-options textarea { min-height: 64px; }
     .criteria-note { color: #d8bd8b; background: rgba(160, 113, 47, .11); border: 1px solid rgba(243, 197, 124, .18); border-radius: 9px; padding: 11px 12px; }
@@ -291,19 +297,20 @@
             <div class="field"><label for="targets">대상 URL</label><textarea id="targets" required spellcheck="false" placeholder="https://example.test/search?q=test&#10;https://example.test/items"></textarea><div class="hint">한 줄에 하나씩 입력합니다. URL에 비밀번호·토큰을 넣지 마세요.</div></div>
           </div>
           <div class="mode-panel"><div class="mode-head"><label for="scan-mode">점검 모드</label><span id="mode-state" class="mode-state" role="status" aria-live="polite">브라우저 검증 OFF</span></div><select id="scan-mode"><option value="general">일반 점검</option><option value="xss_execution">XSS 실행 검증</option></select><div id="xss-activation" class="xss-activation" hidden>
-            <label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">대상 URL의 반복 GET이 상태를 바꾸지 않음을 확인했습니다</label><div class="hint">기본적으로 대상 URL과 같은 출처의 정적 파일만 제한적으로 읽습니다. 페이지에서 실제 요청한 정적 파일은 최대 2회 자동 재시도합니다.</div>
-            <details id="xss-options" class="advanced xss-options" hidden><summary>브라우저가 읽을 정적 자산</summary>
-              <label class="check-label" for="xss-auto-static-recovery"><input id="xss-auto-static-recovery" type="checkbox" checked>차단된 같은 출처의 정적 파일만 자동 재시도</label>
+            <label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">대상 URL의 반복 GET이 상태를 바꾸지 않음을 확인했습니다</label><div class="hint">화면에서 발견한 다른 경로는 요청할 때 별도로 승인합니다. 페이지에서 실제 요청한 정적 파일을 제한적으로 재시도하며, 외부 CSS·폰트는 기준 화면에서 관찰된 정확한 HTTPS URL만 허용합니다.</div>
+            <details id="xss-options" class="advanced xss-options" hidden><summary>브라우저 검증 설정</summary>
+              <label class="check-label" for="xss-auto-static-recovery"><input id="xss-auto-static-recovery" type="checkbox" checked>차단된 정적 파일과 기준 화면의 외부 CSS·폰트 자동 재시도</label>
+              <label for="xss-browser-requests-per-candidate" class="hint">입력 점검 작업당 브라우저 요청 상한</label><input id="xss-browser-requests-per-candidate" type="number" min="128" max="2000" step="1" value="2000"><div class="hint">한 작업의 기준·프로브 관찰과 정적 자산 재시도를 합산합니다.</div><div id="xss-browser-budget-estimate" class="hint"></div>
               <label for="xss-static-paths" class="hint">같은 출처의 정적 파일 경로 · 한 줄에 하나</label><textarea id="xss-static-paths" spellcheck="false" placeholder="/static/app.js&#10;/static/app.css"></textarea>
               <label for="xss-versioned-fonts" class="hint">버전 쿼리가 있는 폰트 · 정확한 경로와 버전만</label><textarea id="xss-versioned-fonts" spellcheck="false" placeholder="/fonts/fontawesome-webfont.woff2?v=4.7.0"></textarea>
               <label for="xss-external-origins" class="hint">외부 CSS·폰트 출처 · 정확한 HTTPS origin만</label><textarea id="xss-external-origins" spellcheck="false" placeholder="https://fonts.googleapis.com&#10;https://fonts.gstatic.com"></textarea>
-              <div class="hint">필요한 파일만 지정하세요. 차단된 요청은 결과에 표시되며 XSS 실행 판정에는 사용하지 않습니다.</div>
+              <div class="hint">외부 출처에는 로그인 정보를 보내지 않습니다. 이미지·스크립트 등의 차단은 계속 증거 부족으로 처리합니다.</div>
             </details>
           </div></div>
-          <div class="field session-field"><label for="phpsessid">로그인 세션 · PHPSESSID <span class="micro">선택</span></label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="쿠키 값만 입력"><div class="hint">로그인이 필요한 대상은 매 실행마다 값을 입력하세요. 값은 실행 후 지우며 저장하지 않습니다. 비워 두면 익명으로 점검합니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더는 입력하지 마세요.</div></div>
+          <div class="field session-field"><label for="phpsessid">브라우저 로그인 연결 <span class="micro">선택</span></label><div class="hint">전용 창의 주소창에서 평소 로그인 페이지로 이동해 로그인한 뒤, 그 창에서 점검 대상 화면을 열어보세요. 연결하면 점검 대상 출처에 적용되는 쿠키를 이번 실행에만 전달합니다. 권한은 점검 응답으로 판단합니다.</div><label id="session-repeat-safe-label" class="check-label" for="session-repeat-safe"><input id="session-repeat-safe" type="checkbox">점검 대상 URL의 반복 GET이 상태를 바꾸지 않음을 확인했습니다</label><div class="session-actions"><button class="primary" id="session-open" type="button">로그인 창 열기</button><button class="primary" id="session-confirm" type="button" disabled>로그인 완료 · 연결</button><button class="secondary" id="session-cancel" type="button" disabled>연결 취소</button></div><p id="session-status" class="session-status" role="status" aria-live="polite">세션 연결 전 · 비워 두면 익명으로 점검합니다.</p><label for="phpsessid" class="hint">PHPSESSID 직접 입력 · 로그인 창을 사용할 수 없을 때</label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="PHPSESSID 값만 입력"><div class="hint">직접 입력은 매 실행마다 필요하며, 값은 실행 후 지우고 저장하지 않습니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더는 입력하지 마세요.</div></div>
           <details id="run-options" class="advanced run-options"><summary><span>검증 및 실행 설정</span><span class="config-summary-meta">BUDGET / CRITERIA</span></summary>
             <div class="config-body"><div class="config-column">
-          <div class="field"><div class="limits"><div><label for="rounds">최대 라운드</label><input id="rounds" type="number" min="0" max="20" step="1" value="0"><div class="hint">0 = 시간·호출 예산 내 자동</div></div><div><label for="intents">최대 작업 수</label><input id="intents" type="number" min="1" max="50" step="1" value="16"><div class="hint">후보별 워커 작업 상한</div></div><div><label for="steps">총 단계 예산</label><input id="steps" type="number" min="1" max="200" step="1" value="80"><div class="hint">플래너와 워커가 함께 사용</div></div><div><label for="calls">최대 도구 호출</label><input id="calls" type="number" min="1" max="300" step="1" value="60"><div class="hint">예산에 도달하면 종료</div></div></div></div>
+          <div class="field"><div class="limits"><div><label for="rounds">최대 라운드</label><input id="rounds" type="number" min="0" max="20" step="1" value="0"><div class="hint">0 = 시간·호출 예산 내 자동</div></div><div><label for="intents">최대 작업 수</label><input id="intents" type="number" min="1" max="50" step="1" value="32"><div class="hint">후보별 워커 작업 상한</div></div><div><label for="steps">총 단계 예산</label><input id="steps" type="number" min="1" max="200" step="1" value="160"><div class="hint">플래너와 워커가 함께 사용</div></div><div><label for="calls">최대 도구 호출</label><input id="calls" type="number" min="1" max="300" step="1" value="160"><div class="hint">예산에 도달하면 종료</div></div></div></div>
           <details class="advanced"><summary>성공 기준 · 고급 JSON</summary><label for="criteria" class="hint">하네스의 <code>criteria</code> 형식을 입력하세요.</label><textarea id="criteria" spellcheck="false" placeholder='{"rules":[{"artifact":"public_evidence_inventory","kind":"csv","columns":["snapshot_id"],"producer":"evidence_inventory"}]}'></textarea><div class="hint">위 예시는 증거 스냅샷 목록을 필수 산출물로 요구합니다. 목표에 맞는 검증 가능한 산출물 기준을 사용하세요.</div></details>
           </div><p id="criteria-note" class="hint criteria-note">일반 점검은 성공 기준이 비어 있으면 목표 달성을 판정할 수 없습니다. XSS 실행 검증 모드에서는 브라우저 실행 증거가 기본 성공 기준으로 적용됩니다.</p></div>
           </details>
@@ -317,7 +324,7 @@
           <div class="status-top"><h2 id="status-title">실행 상태</h2><span id="badge" class="badge">대기 중</span></div>
           <p id="status-message" class="status-message">목표와 URL을 입력하면 실행 상태가 여기에 표시됩니다.</p>
           <p id="run-id" class="run-id" hidden></p>
-          <div class="stats"><div class="stat"><strong id="round-stat">—</strong><span>진행 라운드</span></div><div class="stat"><strong id="calls-stat">—</strong><span>도구 호출</span></div><div class="stat"><strong id="findings-stat">—</strong><span>발견 항목</span></div></div>
+    <div class="stats"><div class="stat"><strong id="round-stat">—</strong><span>진행 라운드</span></div><div class="stat"><strong id="calls-stat">—</strong><span>도구 호출</span></div><div class="stat"><strong id="findings-stat">—</strong><span>점검 항목</span></div></div>
         </section>
         <section class="panel events-panel" aria-labelledby="events-title"><div class="panel-head"><h2 id="events-title">진행 기록</h2></div><ol id="events" class="events" aria-live="polite"><li class="empty">아직 실행 기록이 없습니다.</li></ol></section>
         <section id="approval-panel" class="panel approval-panel" aria-labelledby="approval-title" aria-live="polite" hidden>
@@ -327,7 +334,7 @@
           <ul id="approval-list" class="approval-list"></ul>
           <div class="approval-actions"><button id="approval-reject" class="secondary" type="button">거절</button><button id="approval-accept" class="primary" type="button">이 요청 승인</button></div>
         </section>
-        <section id="result-panel" class="panel result-panel" aria-labelledby="result-title" hidden><div class="panel-head"><h2 id="result-title">점검 결과</h2></div><p id="outcome" class="outcome"></p><p id="stop-reason" class="result-line"></p><p id="run-error" class="result-line" hidden></p><p id="synthesis" class="result-line"></p><h3 class="finding-title">발견 항목</h3><ul id="finding-list" class="finding-list"></ul></section>
+        <section id="result-panel" class="panel result-panel" aria-labelledby="result-title" hidden><div class="panel-head"><h2 id="result-title">점검 결과</h2></div><p id="outcome" class="outcome"></p><p id="stop-reason" class="result-line"></p><p id="run-error" class="result-line" hidden></p><p id="xss-coverage" class="result-line" hidden></p><p id="synthesis" class="result-line"></p><h3 class="finding-title">입력별 결과</h3><ul id="finding-list" class="finding-list"></ul></section>
       </div>
     </div>
   </main>
@@ -344,6 +351,10 @@
       const openaiKey = $("openai-key");
       const saveOpenaiKey = $("save-openai-key");
       const clearOpenaiKey = $("clear-openai-key");
+      const sessionOpen = $("session-open");
+      const sessionConfirm = $("session-confirm");
+      const sessionCancel = $("session-cancel");
+      const sessionRepeatSafe = $("session-repeat-safe");
       const stages = [...document.querySelectorAll(".stage")];
       const badge = $("badge");
       const events = $("events");
@@ -360,7 +371,21 @@
       let approvalBusy = false;
       let runSessionProvided = false;
       let runXssMode = false;
+      let captureTicket = null;
+      let captureTargets = null;
+      let captureStatus = "idle";
+      let captureBusy = false;
+      let captureInvalidated = false;
+      let capturePollTimer = null;
+      let captureGeneration = 0;
+      let sessionCaptureAvailable = false;
+      let captureCleanupBusy = false;
+      let captureCleanupFailed = false;
+      const captureCleanupKey = "labbit.sessionCaptureCleanupId";
       const providerCatalog = new Map();
+      const xssBrowserTools = new Set([
+        "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic"
+      ]);
 
       function setText(id, value) { $(id).textContent = value == null ? "" : String(value); }
       function setStage(index) {
@@ -374,10 +399,183 @@
       function showError(message) { const el = $("form-error"); el.textContent = message; el.hidden = false; }
       function clearError() { const el = $("form-error"); el.hidden = true; el.textContent = ""; }
       function setBadge(label, kind) { badge.textContent = label; badge.className = "badge" + (kind ? " " + kind : ""); }
-      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; scanMode.disabled = isBusy; xssBrowser.disabled = isBusy; cancel.disabled = !isBusy || !runId; saveOpenaiKey.disabled = isBusy; clearOpenaiKey.disabled = isBusy; }
+      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; scanMode.disabled = isBusy; xssBrowser.disabled = isBusy; cancel.disabled = !isBusy || !runId; saveOpenaiKey.disabled = isBusy; clearOpenaiKey.disabled = isBusy; refreshSessionControls(); }
+      function refreshSessionControls() {
+        const unavailable = start.disabled || captureBusy || captureCleanupBusy;
+        sessionOpen.disabled = unavailable || !sessionCaptureAvailable || Boolean(captureTicket);
+        sessionConfirm.disabled = unavailable || !captureTicket || captureStatus !== "waiting";
+        sessionCancel.disabled = unavailable || (!captureTicket && !captureInvalidated);
+      }
+      function setSessionStatus(message, kind = "") {
+        const status = $("session-status");
+        status.textContent = message;
+        status.className = "session-status" + (kind ? ` ${kind}` : "");
+      }
+      function stopCapturePolling() {
+        if (capturePollTimer !== null) clearInterval(capturePollTimer);
+        capturePollTimer = null;
+      }
+      function rememberCaptureId(id) {
+        try { sessionStorage.setItem(captureCleanupKey, id); } catch { /* Page exit still sends keepalive DELETE. */ }
+      }
+      function forgetCaptureId(id) {
+        try { if (sessionStorage.getItem(captureCleanupKey) === id) sessionStorage.removeItem(captureCleanupKey); }
+        catch { /* Storage may be unavailable in a private browser. */ }
+      }
+      async function cleanupPreviousCapture() {
+        let id;
+        try { id = sessionStorage.getItem(captureCleanupKey); } catch { return true; }
+        if (!id) return true;
+        if (!/^[a-f0-9]{32}$/.test(id)) { forgetCaptureId(id); return true; }
+        captureCleanupBusy = true; refreshSessionControls();
+        try {
+          await request(`/session-captures/${encodeURIComponent(id)}`, { method: "DELETE" });
+          forgetCaptureId(id);
+          captureCleanupFailed = false;
+          return true;
+        } catch (error) {
+          if (["session_capture_unavailable", "not_found"].includes(error.code)) {
+            forgetCaptureId(id);
+            captureCleanupFailed = false;
+            return true;
+          }
+          captureCleanupFailed = true;
+          setSessionStatus("이전 로그인 창 연결을 정리하지 못했습니다. 서버 연결을 확인한 뒤 다시 시도하거나 직접 입력해 주세요.", "failed");
+          return false;
+        } finally { captureCleanupBusy = false; refreshSessionControls(); }
+      }
+      function captureSafeGetConfirmed() {
+        return scanMode.value === "xss_execution" ? xssBrowser.checked : sessionRepeatSafe.checked;
+      }
+      function applyCaptureStatus(snapshot) {
+        const status = snapshot.status;
+        captureStatus = status;
+        const messages = {
+          opening: "전용 로그인 창을 여는 중입니다.",
+          waiting: "전용 창에서 로그인한 뒤 점검 대상 화면을 열고 ‘로그인 완료 · 연결’을 누르세요.",
+          checking: "점검 대상에 적용되는 브라우저 쿠키를 확인 중입니다.",
+          ready: "브라우저 쿠키 확보 · 이번 점검에 한 번 사용합니다. 로그인 권한은 점검 응답으로 확인합니다.",
+          failed: "세션을 확인하지 못했습니다. 다시 로그인하거나 직접 입력해 주세요.",
+          expired: "로그인 연결 시간이 만료됐습니다. 다시 시도해 주세요.",
+          cancelled: "세션 연결을 취소했습니다. 익명으로 점검할 수 있습니다."
+        };
+        const failures = {
+          browser_unavailable: "전용 로그인 창을 열 수 없습니다. 브라우저 설치와 실행 상태를 확인하거나 직접 입력해 주세요.",
+          session_missing: "점검 대상에 적용되는 쿠키가 없습니다. 전용 창에서 대상 화면을 연 뒤 확인해 주세요. 토큰 전용 로그인은 아직 연결할 수 없습니다.",
+          session_invalid: "전용 창의 쿠키를 사용할 수 없습니다. 다시 로그인해 주세요.",
+          login_timeout: "로그인 연결 시간이 만료됐습니다. 다시 시도해 주세요."
+        };
+        setSessionStatus(status === "failed" ? (failures[snapshot.reason_code] || messages.failed)
+          : (messages[status] || "로그인 연결 상태를 확인할 수 없습니다."),
+          status === "ready" ? "ready" : ["failed", "expired"].includes(status) ? "failed" : "");
+        if (["failed", "expired", "cancelled"].includes(status)) {
+          stopCapturePolling();
+          captureTicket = null;
+          captureTargets = null;
+          captureInvalidated = status !== "cancelled";
+        } else if (status === "ready") stopCapturePolling();
+        refreshSessionControls();
+      }
+      async function pollSessionCapture() {
+        const id = captureTicket;
+        if (!id) return;
+        try {
+          const snapshot = await request(`/session-captures/${encodeURIComponent(id)}`);
+          if (captureTicket === id) applyCaptureStatus(snapshot);
+        } catch (error) {
+          if (captureTicket !== id) return;
+          if (error.code === "session_capture_unavailable" || error.code === "not_found") {
+            applyCaptureStatus({ status: "expired" });
+          } else setSessionStatus("세션 연결 상태를 조회하지 못했습니다. 잠시 후 다시 확인합니다.", "failed");
+        }
+      }
+      async function cancelSessionCapture(invalidated = false, changedSetting = "target") {
+        captureGeneration += 1;
+        const id = captureTicket;
+        captureTicket = null;
+        captureTargets = null;
+        captureStatus = "idle";
+        captureInvalidated = invalidated;
+        stopCapturePolling();
+        setSessionStatus(invalidated
+          ? `${changedSetting === "target" ? "대상 URL" : "점검 설정"}이 바뀌어 세션 연결을 해제했습니다. 다시 연결하거나 직접 입력해 주세요.`
+          : "세션 연결을 취소했습니다. 익명으로 점검할 수 있습니다.", invalidated ? "failed" : "");
+        refreshSessionControls();
+        if (!id) return;
+        try {
+          await request(`/session-captures/${encodeURIComponent(id)}`, { method: "DELETE" });
+          forgetCaptureId(id);
+        }
+        catch { /* The capture expires independently; never reuse the old ticket. */ }
+      }
+      async function openSessionCapture() {
+        if (sessionOpen.disabled) return;
+        clearError();
+        try {
+          if (!captureSafeGetConfirmed())
+            throw new Error("로그인 창을 열기 전에 점검 대상 URL의 반복 GET 안전 여부를 확인해 주세요.");
+          if ($("phpsessid").value) throw new Error("직접 입력 값을 지운 뒤 로그인 창을 열어 주세요.");
+          const urls = readUrls();
+          if (new Set(urls.map((url) => new URL(url).origin)).size !== 1)
+            throw new Error("로그인 세션은 동일한 출처의 대상 URL에만 연결할 수 있습니다.");
+          const originalInput = $("targets").value;
+          const generation = captureGeneration;
+          captureBusy = true; refreshSessionControls();
+          if (!await cleanupPreviousCapture()) return;
+          if ($("targets").value !== originalInput || captureGeneration !== generation ||
+              !captureSafeGetConfirmed() || $("phpsessid").value) {
+            captureInvalidated = true;
+            setSessionStatus("대상이나 점검 설정이 바뀌어 로그인 창을 열지 않았습니다. 다시 연결해 주세요.", "failed");
+            return;
+          }
+          setSessionStatus("전용 로그인 창을 준비하는 중입니다.");
+          const snapshot = await request("/session-captures", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: urls[0] })
+          });
+          if (typeof snapshot.capture_id !== "string" || !snapshot.capture_id)
+            throw new Error("세션 연결 응답을 확인할 수 없습니다.");
+          rememberCaptureId(snapshot.capture_id);
+          if ($("targets").value !== originalInput || captureGeneration !== generation ||
+              !captureSafeGetConfirmed() || $("phpsessid").value) {
+            captureInvalidated = true;
+            await request(`/session-captures/${encodeURIComponent(snapshot.capture_id)}`, { method: "DELETE" });
+            forgetCaptureId(snapshot.capture_id);
+            setSessionStatus("대상이나 점검 설정이 바뀌어 세션 연결을 해제했습니다. 다시 연결해 주세요.", "failed");
+            return;
+          }
+          captureTicket = snapshot.capture_id;
+          captureTargets = urls;
+          captureInvalidated = false;
+          applyCaptureStatus(snapshot);
+          if (captureTicket && captureStatus !== "ready")
+            capturePollTimer = setInterval(pollSessionCapture, 1200);
+        } catch (error) {
+          setSessionStatus(error.code === "invalid_session_capture"
+            ? "전용 로그인 창을 준비하지 못했습니다. 대상 주소와 브라우저 실행 상태를 확인하거나 직접 입력해 주세요."
+            : (error.message || "로그인 창 연결에 실패했습니다. 직접 입력을 사용할 수 있습니다."), "failed");
+        } finally { captureBusy = false; refreshSessionControls(); }
+      }
+      async function confirmSessionCapture() {
+        if (sessionConfirm.disabled || !captureTicket) return;
+        const id = captureTicket;
+        captureBusy = true; refreshSessionControls();
+        try {
+          const snapshot = await request(`/session-captures/${encodeURIComponent(id)}/confirm`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+          });
+          if (captureTicket === id) applyCaptureStatus(snapshot);
+          if (captureTicket === id) await pollSessionCapture();
+        } catch (error) {
+          if (captureTicket === id && error.code === "session_capture_unavailable")
+            applyCaptureStatus({ status: "expired" });
+          else setSessionStatus(error.message || "로그인 확인에 실패했습니다. 다시 시도해 주세요.", "failed");
+        } finally { captureBusy = false; refreshSessionControls(); }
+      }
       function refreshMode() {
         const xss = scanMode.value === "xss_execution";
         if (!xss) xssBrowser.checked = false;
+        $("session-repeat-safe-label").hidden = xss;
         $("xss-activation").hidden = !xss;
         $("xss-options").hidden = !xss || !xssBrowser.checked;
         const state = $("mode-state");
@@ -397,6 +595,15 @@
         try {
           const catalog = await request("/providers");
           if (!Array.isArray(catalog.providers)) throw new Error("제공자 목록 형식이 올바르지 않습니다.");
+          const wasAvailable = sessionCaptureAvailable;
+          sessionCaptureAvailable = catalog.session_capture_available === true;
+          if (!sessionCaptureAvailable && !captureTicket) {
+            setSessionStatus("이 서버에서는 전용 로그인 창을 사용할 수 없습니다. PHPSESSID를 직접 입력할 수 있습니다.", "failed");
+          } else if (sessionCaptureAvailable && !wasAvailable && captureStatus === "idle" &&
+                     !captureInvalidated && !captureCleanupFailed) {
+            setSessionStatus("세션 연결 전 · 비워 두면 익명으로 점검합니다.");
+          }
+          refreshSessionControls();
           providerCatalog.clear();
           provider.replaceChildren(new Option("서버 기본 모델", ""));
           for (const choice of catalog.providers) {
@@ -411,6 +618,9 @@
             provider.value = catalog.default_provider;
           showProviderDescription();
         } catch {
+          sessionCaptureAvailable = false;
+          if (!captureTicket) setSessionStatus("서버 상태를 확인하지 못해 전용 로그인 창을 사용할 수 없습니다. 서버 연결을 확인하거나 직접 입력해 주세요.", "failed");
+          refreshSessionControls();
           setText("provider-description", "API 목록을 불러오지 못했습니다. 서버 기본 모델로 계속할 수 있습니다.");
         }
       }
@@ -483,7 +693,12 @@
           throw new Error("하네스 서버에 연결할 수 없습니다. 실행 터미널과 화면 주소를 확인해 주세요.");
         }
         const body = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(body.error?.message || `요청 실패 (HTTP ${response.status})`);
+        if (!response.ok) {
+          const error = new Error(body.error?.message || `요청 실패 (HTTP ${response.status})`);
+          error.code = body.error?.code || "";
+          error.httpStatus = response.status;
+          throw error;
+        }
         return body;
       }
       async function changeOpenaiKey(clear) {
@@ -525,6 +740,15 @@
           throw new Error(`${label}는 ${minimum}~${maximum} 사이의 정수여야 합니다.`);
         return value;
       }
+      function refreshXssBudgetEstimate() {
+        const jobs = Number($("intents").value);
+        const perJob = Number($("xss-browser-requests-per-candidate").value);
+        const valid = Number.isInteger(jobs) && jobs >= 1 && jobs <= 50 &&
+          Number.isInteger(perJob) && perJob >= 128 && perJob <= 2000;
+        setText("xss-browser-budget-estimate", valid
+          ? `실행 전체 공유 상한 2,500회 · 작업별 ${perJob}회 (${jobs}개 작업 기준 최대 ${Math.min(2500, jobs * perJob).toLocaleString("ko-KR")}회).`
+          : "실행 전체 공유 상한 2,500회. 작업 수와 요청 상한을 입력하면 적용 상한을 표시합니다.");
+      }
       function readXssStaticPaths() {
         const lines = $("xss-static-paths").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
         if (lines.length > 64) throw new Error("정적 자산 경로는 최대 64개까지 입력할 수 있습니다.");
@@ -543,7 +767,8 @@
         for (const line of lines) {
           let url;
           try { url = new URL(line); } catch { throw new Error("외부 정적 출처의 URL 형식을 확인해 주세요."); }
-          if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" ||
+          if (url.protocol !== "https:" || /^\d+(?:\.\d+){3}$/.test(url.hostname) ||
+              url.hostname.includes(":") || url.username || url.password || url.pathname !== "/" ||
               url.search || url.hash || targets.has(url.origin))
             throw new Error("외부 정적 출처는 대상과 다른 정확한 HTTPS origin이어야 합니다.");
           origins.push(url.origin);
@@ -627,7 +852,7 @@
         const origins = new Set();
         for (const worker of state?.summaries || []) {
           for (const activity of worker.tool_activities || []) {
-            if (activity.tool_name !== "xss_browser_probe" || activity.status !== "error") continue;
+            if (!xssBrowserTools.has(activity.tool_name) || activity.status !== "error") continue;
             let detail;
             try { detail = JSON.parse(activity.preview); } catch { continue; }
             if (detail.reason_code !== "XSS_BROWSER_BLOCKED_REQUESTS") continue;
@@ -655,6 +880,81 @@
         $("xss-options").open = true;
         return `브라우저 요청 차단: 같은 출처 정적 경로 ${paths.size}개, 외부 정적 출처 ${origins.size}개를 다음 실행 입력란에 제안했습니다. 범위를 확인하고 다시 실행해 주세요.`;
       }
+      function summarizeXssBrowserCoverage(state) {
+        const workers = Array.isArray(state?.summaries) ? state.summaries : [];
+        const candidates = workers.filter((worker) => (worker.tool_activities || []).some(
+          (activity) => activity.tool_name === "xss_probe_plan" || xssBrowserTools.has(activity.tool_name) ||
+            ["xss_verify_reflected", "xss_verify_dom", "xss_verify_stored", "xss_verify_stored_generic"].includes(activity.tool_name)
+        ));
+        if (!candidates.length) {
+          const followups = workers.flatMap((worker) => Array.isArray(worker.discovery_followups)
+            ? worker.discovery_followups : []);
+          const foundInputs = Array.isArray(state?.input_candidates) ? state.input_candidates.length : 0;
+          if (!followups.length && !foundInputs) return { coverage: "입력 탐색에서 검증할 후보를 확보하지 못했습니다.", budget: "" };
+          const attempted = followups.filter((item) => workers.some((worker) =>
+            worker.target === item.url || (worker.discovered_assets || []).includes(item.url)
+          )).length;
+          const coverage = followups.length
+            ? `입력 후보 ${foundInputs}개. 빈 목록의 검색어 완화 조회 ${followups.length}개 제안, ${attempted}개 시도. 브라우저 실행 검증은 아직 수행되지 않았습니다.`
+            : `입력 후보 ${foundInputs}개를 찾았지만 브라우저 실행 검증은 아직 수행되지 않았습니다.`;
+          return { coverage, budget: "" };
+        }
+        let observed = 0;
+        let noBrowserCall = 0;
+        const exhausted = [];
+        let budgetLimit = null;
+        let budgetUsed = null;
+        for (const worker of candidates) {
+          const browserCalls = (worker.tool_activities || []).filter((activity) => xssBrowserTools.has(activity.tool_name));
+          if (browserCalls.some((activity) => activity.status === "ok")) observed += 1;
+          if (!browserCalls.length) noBrowserCall += 1;
+          let workerExhausted = false;
+          for (const activity of browserCalls) {
+            if (activity.status !== "error") continue;
+            let detail;
+            try { detail = JSON.parse(activity.preview); } catch { continue; }
+            if (detail.reason_code !== "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED") continue;
+            workerExhausted = true;
+            if (Number.isSafeInteger(detail.limit) && detail.limit > 0 &&
+                Number.isSafeInteger(detail.used) && detail.used >= 0) {
+              budgetLimit = detail.limit;
+              budgetUsed = detail.used;
+            }
+          }
+          if (workerExhausted) {
+            const id = worker.intent_id || "";
+            const match = /^xss_([a-z][a-z0-9_]{0,39})_verify$/i.exec(id);
+            exhausted.push(match ? match[1] : /^xss_[a-z][a-z0-9_]{0,48}$/i.test(id)
+              ? id.slice(4) : "이름 없는 입력");
+          }
+        }
+        const incomplete = candidates.length - observed;
+        let coverage = `입력 점검 작업 ${candidates.length}개 중 브라우저 도구 정상 응답 ${observed}개, 정상 응답 없음 ${incomplete}개` +
+          (noBrowserCall ? ` (브라우저 미호출 ${noBrowserCall}개)` : "") + ".";
+        const inputCandidates = Array.isArray(state?.input_candidates) ? state.input_candidates : [];
+        const assessments = Array.isArray(state?.candidate_assessments) ? state.candidate_assessments : [];
+        if (inputCandidates.length || assessments.length) {
+          const latest = new Map();
+          for (const row of assessments) {
+            if (row && typeof row.candidate_id === "string" && typeof row.verdict === "string")
+              latest.set(row.candidate_id, row.verdict);
+          }
+          const ids = new Set(inputCandidates.map((row) => row?.candidate_id).filter(Boolean));
+          const counts = { PASS: 0, FAIL: 0, REVIEW: 0 };
+          for (const id of ids) {
+            const verdict = latest.get(id);
+            if (verdict in counts) counts[verdict] += 1;
+          }
+          const untested = [...ids].filter((id) => !latest.has(id)).length;
+          coverage += ` 발견 입력 ${ids.size}개: 취약 ${counts.FAIL}개, 해당 입력에서 안전 렌더링 ${counts.PASS}개, 추가 확인 ${counts.REVIEW}개, 미시도 ${untested}개.`;
+        }
+        const names = exhausted;
+        const label = names.slice(0, 8).join(", ") + (names.length > 8 ? ` 외 ${names.length - 8}개` : "");
+        const budget = names.length
+          ? `브라우저 요청 예산${budgetLimit === null ? "" : ` ${budgetUsed}/${budgetLimit}회`} 소진: ${names.length}개 입력(${label})의 실행 여부를 확인하지 못했습니다.`
+          : "";
+        return { coverage, budget };
+      }
       function renderResult(result, state) {
         setStage(2);
         const outcome = result.objective_outcome || "incomplete";
@@ -662,14 +962,21 @@
         setText("outcome", labels[outcome] || outcome);
         setText("stop-reason", `종료 사유: ${result.stop_reason || "기록 없음"}`);
         const blockerAdvice = suggestBlockedBrowserAssets(state);
+        const xssCoverage = runXssMode ? summarizeXssBrowserCoverage(state) : { coverage: "", budget: "" };
+        setText("xss-coverage", xssCoverage.coverage + (outcome === "incomplete" && runXssMode
+          ? " 개별 입력의 PASS는 전체 경로의 안전 판정이 아닙니다. 탐색하지 못한 경로와 REVIEW는 남아 있을 수 있습니다."
+          : ""));
+        $("xss-coverage").hidden = !xssCoverage.coverage;
         const sessionAdvice = outcome === "incomplete" && runXssMode && !runSessionProvided
-          ? "이번 실행은 PHPSESSID 없이 익명 요청으로 진행했습니다. 로그인이 필요한 대상이면 새 세션 값을 입력하고 재실행하세요."
+          ? "이번 실행은 로그인 세션 없이 익명 요청으로 진행했습니다. 로그인이 필요한 대상이면 세션을 연결하고 재실행하세요."
           : "";
         const failure = result.error === "reviewer_timeout"
           ? "중단 원인: 요청 승인 시간이 만료됐습니다."
           : result.error ? `실패 원인: ${result.error}` : "";
-        setText("run-error", [failure, blockerAdvice, sessionAdvice].filter(Boolean).join(" "));
-        $("run-error").hidden = !failure && !blockerAdvice && !sessionAdvice;
+        const budgetAdvice = outcome === "incomplete" ? xssCoverage.budget : "";
+        setText("run-error", [failure, budgetAdvice, blockerAdvice, sessionAdvice].filter(Boolean).join(" "));
+        $("run-error").hidden = !failure && !budgetAdvice && !blockerAdvice && !sessionAdvice;
+        if (budgetAdvice) setText("status-message", budgetAdvice);
         setText("synthesis", result.final_synthesis || state.final_synthesis || "최종 요약이 없습니다.");
         const list = $("finding-list"); list.replaceChildren();
         const findings = [...(Array.isArray(state.findings) ? state.findings : []), ...(Array.isArray(result.vulnerabilities) ? result.vulnerabilities : [])];
@@ -712,6 +1019,7 @@
       form.addEventListener("submit", async (event) => {
         event.preventDefault(); clearError();
         if (start.disabled) return;
+        let submittedCapture = null;
         try {
           const objective = $("objective").value.trim();
           if (!objective) throw new Error("점검 목표를 입력해 주세요.");
@@ -726,10 +1034,22 @@
           const target_urls = readUrls();
           const phpSession = $("phpsessid").value;
           $("phpsessid").value = "";
+          if (phpSession && captureTicket)
+            throw new Error("로그인 창 연결과 직접 입력 중 한 가지 방법만 선택해 주세요.");
           if (phpSession && !/^[A-Za-z0-9,-]{8,128}$/.test(phpSession))
             throw new Error("PHPSESSID의 값만 입력해 주세요. Cookie 헤더 전체는 사용할 수 없습니다.");
           if (phpSession && new Set(target_urls.map((url) => new URL(url).origin)).size !== 1)
             throw new Error("PHPSESSID를 사용할 때는 대상 URL을 같은 출처로 지정해 주세요.");
+          if (captureInvalidated && !phpSession)
+            throw new Error("대상 URL 변경 또는 세션 만료 후에는 다시 로그인 연결하거나 직접 입력해 주세요. 익명 점검은 ‘연결 취소’를 누르세요.");
+          if (captureTicket && captureStatus !== "ready")
+            throw new Error("로그인 세션 연결이 완료된 뒤 점검을 시작해 주세요.");
+          if (captureTicket && (JSON.stringify(target_urls) !== JSON.stringify(captureTargets) ||
+              new Set(target_urls.map((url) => new URL(url).origin)).size !== 1))
+            throw new Error("로그인 연결 후 대상 URL이 변경됐습니다. 세션을 다시 연결해 주세요.");
+          const selectedCapture = captureTicket;
+          const auth = phpSession ? { type: "phpsessid", value: phpSession }
+            : selectedCapture ? { type: "capture_ticket", id: selectedCapture } : null;
           const max_rounds = readNumber("rounds", 0, 20, "최대 라운드");
           const max_total_intents = readNumber("intents", 1, 50, "최대 작업 수");
           const max_total_steps = readNumber("steps", 1, 200, "총 단계 예산");
@@ -741,6 +1061,7 @@
             xss_browser: "enabled",
             xss_repeat_safe_get: "confirmed",
             xss_auto_static_recovery: $("xss-auto-static-recovery").checked ? "enabled" : "",
+            xss_browser_requests_per_candidate: String(readNumber("xss-browser-requests-per-candidate", 128, 2000, "입력당 브라우저 요청 상한")),
             xss_static_paths: JSON.stringify(readXssStaticPaths()),
             xss_versioned_font_paths: JSON.stringify(readXssVersionedFonts()),
             xss_external_static_origins: JSON.stringify(readXssExternalOrigins(target_urls))
@@ -754,11 +1075,18 @@
           }
           stopPolling(); runId = null; resetView(); setStage(1); setBusy(true);
           setBadge("시작 중", "running"); setText("status-message", "하네스 실행을 준비하고 있습니다.");
+          submittedCapture = selectedCapture;
           const snapshot = await request("/runs", {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ objective, scope: { target_urls }, constraints: { max_rounds, max_total_intents, max_total_steps, max_total_tool_calls }, metadata: xssMetadata, ...(provider_id ? { provider_id } : {}), ...(criteria ? { criteria } : {}), ...(phpSession ? { auth: { type: "phpsessid", value: phpSession } } : {}), background: true })
+            body: JSON.stringify({ objective, scope: { target_urls }, constraints: { max_rounds, max_total_intents, max_total_steps, max_total_tool_calls }, metadata: xssMetadata, ...(provider_id ? { provider_id } : {}), ...(criteria ? { criteria } : {}), ...(auth ? { auth } : {}), background: true })
           });
-          runSessionProvided = Boolean(phpSession);
+          runSessionProvided = Boolean(auth);
+          if (selectedCapture) {
+            stopCapturePolling(); captureTicket = null; captureTargets = null;
+            captureStatus = "idle"; captureInvalidated = false;
+            forgetCaptureId(selectedCapture);
+            setSessionStatus("확보한 브라우저 세션을 이번 점검에 전달했습니다.", "ready");
+          }
           runXssMode = xssMode;
           runId = snapshot.run_id;
           setText("run-id", `Run ID · ${runId}`); $("run-id").hidden = false;
@@ -767,13 +1095,34 @@
           await poll();
           if (!terminalSeen) pollTimer = setInterval(poll, 1500);
         } catch (error) {
-          showError(error.message || "실행을 시작하지 못했습니다.");
+          if (submittedCapture && captureTicket === submittedCapture) {
+            stopCapturePolling(); captureGeneration += 1;
+            captureTicket = null; captureTargets = null; captureStatus = "expired";
+            captureInvalidated = true;
+            setSessionStatus("점검 시작 요청 후 세션 연결을 다시 사용할 수 없습니다. 새 로그인 창으로 연결해 주세요.", "failed");
+            void request(`/session-captures/${encodeURIComponent(submittedCapture)}`, { method: "DELETE" })
+              .then(() => forgetCaptureId(submittedCapture), () => {});
+          }
+          showError(submittedCapture && error.code === "invalid_session"
+            ? "로그인 연결이 만료됐거나 이미 사용됐습니다. 새 로그인 창으로 연결해 주세요."
+            : (error.message || "실행을 시작하지 못했습니다."));
           setBadge("시작 실패", "failed"); setText("status-message", "입력 내용과 서버 상태를 확인해 주세요.");
           setStage(0);
           setBusy(false);
         } finally { $("phpsessid").value = ""; }
       });
-      window.addEventListener("pageshow", () => { $("phpsessid").value = ""; refreshMode(); });
+      window.addEventListener("pageshow", () => { $("phpsessid").value = ""; refreshMode(); refreshSessionControls(); });
+      void cleanupPreviousCapture();
+      window.addEventListener("pagehide", () => {
+        const id = captureTicket;
+        if (!id) return;
+        captureGeneration += 1; captureTicket = null; captureTargets = null;
+        captureStatus = "idle"; captureInvalidated = true; stopCapturePolling();
+        setSessionStatus("화면을 떠나 세션 연결을 해제했습니다. 다시 연결해 주세요.", "failed");
+        void fetch(`/session-captures/${encodeURIComponent(id)}`, {
+          method: "DELETE", cache: "no-store", credentials: "same-origin", keepalive: true
+        }).catch(() => {});
+      });
       approvalAccept.addEventListener("click", () => decideApproval(true));
       approvalReject.addEventListener("click", () => decideApproval(false));
       cancel.addEventListener("click", async () => {
@@ -798,9 +1147,33 @@
       $("criteria").addEventListener("input", () => {
         refreshMode();
       });
-      scanMode.addEventListener("change", refreshMode);
-      xssBrowser.addEventListener("change", refreshMode);
+      sessionOpen.addEventListener("click", openSessionCapture);
+      sessionConfirm.addEventListener("click", confirmSessionCapture);
+      sessionCancel.addEventListener("click", () => { void cancelSessionCapture(false); });
+      $("targets").addEventListener("input", () => {
+        if (captureTicket || captureBusy) void cancelSessionCapture(true);
+      });
+      $("phpsessid").addEventListener("input", () => {
+        if (captureTicket || captureBusy) void cancelSessionCapture(false);
+        if ($("phpsessid").value) captureInvalidated = false;
+      });
+      scanMode.addEventListener("change", () => {
+        if (captureTicket || captureBusy) void cancelSessionCapture(true, "mode");
+        refreshMode();
+      });
+      xssBrowser.addEventListener("change", () => {
+        if (!xssBrowser.checked && (captureTicket || captureBusy)) void cancelSessionCapture(true, "mode");
+        refreshMode();
+      });
+      sessionRepeatSafe.addEventListener("change", () => {
+        if (!sessionRepeatSafe.checked && scanMode.value === "general" && (captureTicket || captureBusy))
+          void cancelSessionCapture(true, "mode");
+      });
+      $("intents").addEventListener("input", refreshXssBudgetEstimate);
+      $("xss-browser-requests-per-candidate").addEventListener("input", refreshXssBudgetEstimate);
       refreshMode();
+      refreshXssBudgetEstimate();
+      refreshSessionControls();
       provider.addEventListener("change", showProviderDescription);
       saveOpenaiKey.addEventListener("click", () => changeOpenaiKey(false));
       clearOpenaiKey.addEventListener("click", () => changeOpenaiKey(true));

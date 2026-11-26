@@ -183,6 +183,29 @@ def test_probe_observation_links_artifact_and_both_get_sources(tmp_path, mode):
     assert "원본 `baseline`" in (tmp_path / "report/probe-report.scan.md").read_text()
 
 
+def test_report_binds_matched_passive_font_blocks_to_browser_result(tmp_path):
+    output = _capture(tmp_path)
+    artifact = json.loads(output.browser_observations_path.read_text())
+    events = [json.loads(line) for line in output.log_path.read_text().splitlines()]
+    browser_result = next(
+        row["data"]
+        for row in events
+        if row["event"] == "tool_result" and row["data"].get("call_id") == "browser"
+    )
+    content = json.loads(browser_result["content"])
+    artifact.update(blocked_requests=2, matched_passive_font_blocks=2)
+    content.update(blocked_requests=2, matched_passive_font_blocks=2)
+    browser_result["content"] = json.dumps(content)
+    output.browser_observations_path.write_text(json.dumps(artifact) + "\n")
+    output.log_path.write_text("".join(json.dumps(row) + "\n" for row in events))
+    assert all(link["status"] == "linked" for link in _browser_links(_report(tmp_path, output)))
+
+    content["matched_passive_font_blocks"] = 1
+    browser_result["content"] = json.dumps(content)
+    output.log_path.write_text("".join(json.dumps(row) + "\n" for row in events))
+    assert all(link["status"] == "unresolved" for link in _browser_links(_report(tmp_path, output)))
+
+
 @pytest.mark.parametrize(
     "fault",
     [

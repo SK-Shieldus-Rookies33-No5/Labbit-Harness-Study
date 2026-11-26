@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from html import escape
 from urllib.parse import urlencode
 
 import pytest
 
 from base_harness.config import PolicyConfig
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
+    NetworkRequestBudgetExceeded,
 )
 from base_harness.tools.builtin.xss.stored_generic import (
     xss_browser_observe_stored_generic_tool,
@@ -146,6 +149,8 @@ def test_generic_path_verdict_and_trusted_write_value(form: bool, executed: bool
     assert not output.is_error
     assert len(seen) == 1
     assert seen[0].observed_value == PAYLOAD
+    assert re.fullmatch(r"[0-9a-f]{64}", seen[0].budget_group_id)
+    assert DISPLAY_URL not in seen[0].budget_group_id
     assert PAYLOAD not in output.content
     result = xss_verify_stored_generic_tool(store, observations).handler(
         _args(browser=False),
@@ -259,3 +264,29 @@ def test_browser_requires_exact_repeat_safe_display_url() -> None:
         ToolContext("run", "browser", frozenset({"baseline", "write", "read"})),
     )
     assert output.is_error
+
+
+def test_stored_browser_budget_error_is_structured_without_observation() -> None:
+    store, observations = _setup()
+    budget = NetworkRequestBudget(0)
+
+    def exhausted(_request: BrowserObservationRequest) -> BrowserObservationResult:
+        assert not budget.reserve("browser")
+        raise NetworkRequestBudgetExceeded(budget)
+
+    browser = xss_browser_observe_stored_generic_tool(
+        store, observations, observer=exhausted, policy=POLICY,
+    )
+    output = browser.handler(
+        _args(browser=True),
+        ToolContext("run", "browser", frozenset({"baseline", "write", "read"})),
+    )
+    assert output.is_error
+    detail = json.loads(output.content)
+    assert detail == {
+        "reason_code": "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED",
+        "limit": 0,
+        "used": 0,
+        "denied": 1,
+    }
+    assert observations.get("run", "browser") is None

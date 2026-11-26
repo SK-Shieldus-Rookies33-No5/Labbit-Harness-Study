@@ -72,6 +72,34 @@ def test_budget_reservations_are_atomic_and_report_only_counts() -> None:
         budget.reserve("private/URL")
 
 
+def test_child_quotas_cannot_overspend_shared_budget_concurrently() -> None:
+    shared = NetworkRequestBudget(2500)
+    children = [NetworkRequestBudget(512, parent=shared) for _ in range(6)]
+
+    def reserve_many(child: NetworkRequestBudget) -> int:
+        return sum(child.reserve("browser") for _ in range(512))
+
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        accepted = list(workers.map(reserve_many, children))
+
+    assert sum(accepted) == shared.used == 2500
+    assert all(child.used <= 512 for child in children)
+    assert shared.denied == sum(child.denied for child in children)
+    assert shared.snapshot()["by_source"] == {"browser": 2500}
+    with pytest.raises(ValueError, match="root budget"):
+        NetworkRequestBudget(1, parent=children[0])
+
+
+def test_child_reports_the_ceiling_that_blocked_its_request() -> None:
+    shared = NetworkRequestBudget(2500)
+    child = NetworkRequestBudget(512, parent=shared)
+    for _ in range(2500):
+        assert shared.reserve("browser")
+    assert not child.reserve("browser")
+    error = NetworkRequestBudgetExceeded(child)
+    assert (error.limit, error.used, error.denied) == (2500, 2500, 1)
+
+
 def test_browser_only_spends_budget_on_allowed_outbound_requests() -> None:
     display_url = "https://site.test/view?item=1"
     budget = NetworkRequestBudget(3)

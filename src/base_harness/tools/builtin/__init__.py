@@ -1,5 +1,7 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
+from collections.abc import Callable
+
 import httpx
 
 from base_harness.config import PolicyConfig, ToolLimits
@@ -101,6 +103,7 @@ def default_tools(
     xss_live_browser: bool = False,
     xss_browser_policy: PolicyConfig | None = None,
     xss_browser_observer: BrowserObserver | None = None,
+    xss_repeat_safe_target_check: Callable[[str], bool] | None = None,
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
@@ -147,6 +150,7 @@ def default_tools(
         xss_surface_map_tool(store),
         xss_probe_plan_tool(
             store,
+            linked_repeat_safe_target_check=xss_repeat_safe_target_check,
             repeat_safe_targets=(
                 xss_browser_policy.repeat_safe_get_targets if xss_browser_policy else ()
             ),
@@ -180,6 +184,7 @@ def default_tools(
                     xss_browser_observer,
                     policy=xss_browser_policy,
                     auth_store=auth_store,
+                    linked_repeat_safe_target_check=xss_repeat_safe_target_check,
                 ),
                 *xss_capability_tools(
                     store,

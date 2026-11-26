@@ -121,6 +121,12 @@ class XssObservationStore:
                     record["render_mode"] = observation["render_mode"]
                 if observation.get("observation_kind") in {"reflected", "dom"}:
                     record["observation_kind"] = observation["observation_kind"]
+                    blocked = observation.get("blocked_requests")
+                    matched = observation.get("matched_passive_font_blocks", 0)
+                    if type(blocked) is int and blocked >= 0:
+                        record["blocked_requests"] = blocked
+                    if type(blocked) is int and type(matched) is int and 0 <= matched <= blocked:
+                        record["matched_passive_font_blocks"] = matched
                     if observation.get("input_location") in {"query", "fragment_query"}:
                         record["input_location"] = observation["input_location"]
                     for field, label in (
