@@ -109,6 +109,13 @@ from base_harness.tools.adapters.skill import SkillDefinition
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.run_archive import run_archive_tools
+from base_harness.tools.builtin.xss.browser_runtime import (
+    STATIC_ASSET_SUFFIXES,
+    BrowserObservationRequest,
+    BrowserObservationResult,
+    BrowserObserver,
+    normalize_external_static_origin,
+)
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
@@ -669,6 +676,7 @@ class Harness:
         proxy_config: ProxyConfig | None = None,
         original_receipt_public_key: bytes | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
+        xss_browser_observer: BrowserObserver | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -688,6 +696,7 @@ class Harness:
         self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
         self._worker_auth_header = worker_auth_header
+        self._xss_browser_observer = xss_browser_observer
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
@@ -819,6 +828,7 @@ class Harness:
                     limits,
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
+                    trusted_xss_verifiers=self._custom_tools is None,
                 )
                 result = loop.run(
                     task,
@@ -1380,8 +1390,14 @@ class Harness:
             raise ValueError(
                 "use_http_proxy / proxy_config requires default tools (tools must be None)"
             )
+        if spec.metadata.get("goal_kind") == "xss_execution" and self._custom_tools is not None:
+            raise ValueError("xss_execution goal requires the built-in verifier tools")
 
         scoped_policy = _scoped_policy(self._config.policy, spec.scope)
+        xss_browser = (
+            _run_xss_browser_configuration(spec, scoped_policy, self._xss_browser_observer)
+            if self._custom_tools is None else None
+        )
 
         def permission_gate(
             requests: tuple[dict[str, Any], ...],
@@ -1494,6 +1510,7 @@ class Harness:
                 scope=spec.scope,
                 candidate_policy=scoped_policy,
                 document_hashes=spec.document_hashes,
+                trusted_xss_verifiers=False,
             )
             return _ResourceScopedEngine(
                 planner=planner,
@@ -1515,6 +1532,7 @@ class Harness:
 
         run_store = TransactionStore()
         run_auth_store = AuthContextStore()
+        run_xss_observations = XssObservationStore()
         if self._worker_auth_header is not None:
             name, value, origin = self._worker_auth_header
             run_auth_store.register("experiment_auth", origin=origin, headers={name: value})
@@ -1531,6 +1549,10 @@ class Harness:
                 auth_store=run_auth_store,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
+                xss_observations=run_xss_observations,
+                xss_live_browser=xss_browser is not None,
+                xss_browser_policy=xss_browser[0] if xss_browser else None,
+                xss_browser_observer=xss_browser[1] if xss_browser else None,
                 file_download_profile=self._config.file_download_profile,
             )
         )
@@ -1562,6 +1584,7 @@ class Harness:
             experiment_auth_name=(
                 self._worker_auth_header[0] if self._worker_auth_header is not None else None
             ),
+            trusted_xss_verifiers=True,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -1799,6 +1822,156 @@ def _scoped_policy(base: PolicyConfig, scope: ScopeSpec) -> PolicyConfig:
     return replace(base, allowed_hosts=allowed_hosts, allowed_paths=allowed_paths)
 
 
+def _run_xss_browser_configuration(
+    spec: ObjectiveSpec,
+    scoped_policy: PolicyConfig,
+    observer: BrowserObserver | None,
+) -> tuple[PolicyConfig, BrowserObserver] | None:
+    """Build a run-local, exact-target browser capability only after operator opt-in."""
+    if spec.metadata.get("xss_browser") != "enabled":
+        return None
+    if spec.metadata.get("xss_repeat_safe_get") != "confirmed":
+        raise PlannerError("xss_browser requires confirmed repeat-safe GET targets")
+    if observer is None:
+        raise PlannerError("xss_browser requires a network-confined observer")
+    if not spec.scope.target_urls:
+        raise PlannerError("xss_browser requires scoped target_urls")
+
+    targets: list[str] = []
+    target_paths: list[str] = []
+    origins: set[tuple[str, str, int]] = set()
+    for raw_url in spec.scope.target_urls:
+        try:
+            parts = urlsplit(raw_url)
+            if (
+                len(raw_url) > 2048
+                or parts.scheme not in {"http", "https"}
+                or not parts.hostname
+                or parts.username is not None
+                or parts.password is not None
+                or "*" in raw_url
+                or any(ord(char) <= 32 or ord(char) == 127 for char in raw_url)
+            ):
+                raise ValueError
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            raise PlannerError("xss_browser has an invalid target URL") from None
+        host = parts.hostname.lower()
+        origin = (parts.scheme, host, port)
+        origins.add(origin)
+        path = parts.path or "/"
+        target = f"{parts.scheme}://{_format_host_port(host, port)}{path}"
+        if scoped_policy.url_scope_error("url", target) is not None:
+            raise PlannerError("xss_browser target is outside configured scope")
+        if target not in targets:
+            targets.append(target)
+        if path not in target_paths:
+            target_paths.append(path)
+    if len(origins) != 1:
+        raise PlannerError("xss_browser target URLs must share one exact origin")
+    scheme, host, port = next(iter(origins))
+    target_origin = f"{scheme}://{_format_host_port(host, port)}"
+
+    def metadata_list(name: str, maximum: int) -> tuple[str, ...]:
+        raw = spec.metadata.get(name, "")
+        if not raw:
+            return ()
+        if len(raw) > 20_000:
+            raise PlannerError(f"{name} is too large")
+        try:
+            values = json.loads(raw)
+        except ValueError:
+            raise PlannerError(f"{name} must be a JSON string list") from None
+        if (
+            type(values) is not list
+            or len(values) > maximum
+            or any(type(value) is not str for value in values)
+        ):
+            raise PlannerError(f"{name} must contain at most {maximum} strings")
+        return tuple(values)
+
+    static_paths: list[str] = []
+    for path in metadata_list("xss_static_paths", 64):
+        if (
+            not 1 <= len(path) <= 256
+            or not path.startswith("/")
+            or "//" in path
+            or any(char in path for char in "?#*%\\;")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in path)
+            or any(segment in {".", ".."} for segment in path.split("/"))
+            or urlsplit(path).path != path
+            or Path(path).suffix.lower() not in STATIC_ASSET_SUFFIXES
+            or scoped_policy.url_scope_error("url", target_origin + path) is not None
+        ):
+            raise PlannerError("xss_static_paths must contain exact in-scope static paths")
+        if path not in static_paths and path not in target_paths:
+            static_paths.append(path)
+
+    versioned_font_paths: list[str] = []
+    for value in metadata_list("xss_versioned_font_paths", 16):
+        try:
+            parts = urlsplit(value)
+            path = parts.path
+            valid = (
+                1 <= len(value) <= 320
+                and path.startswith("/")
+                and "//" not in path
+                and not parts.scheme
+                and not parts.netloc
+                and not parts.fragment
+                and not any(char in path for char in "%*\\;")
+                and not any(ord(char) <= 32 or ord(char) == 127 for char in value)
+                and not any(segment in {".", ".."} for segment in path.split("/"))
+                and Path(path).suffix.lower() in {".woff", ".woff2", ".ttf"}
+                and re.fullmatch(r"v=[0-9]+(?:\.[0-9]+){0,3}", parts.query) is not None
+                and scoped_policy.url_scope_error("url", target_origin + path) is None
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise PlannerError("xss_versioned_font_paths must contain exact versioned font paths")
+        if path not in static_paths and path not in target_paths:
+            static_paths.append(path)
+        if value not in versioned_font_paths:
+            versioned_font_paths.append(value)
+    if len(static_paths) > 64:
+        raise PlannerError("xss_static_paths and versioned fonts exceed 64 paths")
+
+    external_origins: list[str] = []
+    for value in metadata_list("xss_external_static_origins", 4):
+        try:
+            origin = normalize_external_static_origin(value)
+        except ValueError:
+            raise PlannerError("xss_external_static_origins must be exact HTTPS origins") from None
+        if origin != value or (
+            scheme == "https" and port == 443 and origin == f"https://{host}"
+        ):
+            raise PlannerError("xss_external_static_origins must be distinct HTTPS origins")
+        if origin not in external_origins:
+            external_origins.append(origin)
+
+    browser_policy = replace(
+        scoped_policy,
+        allowed_hosts=(_format_host_port(host, port),),
+        allowed_url_paths=tuple((*target_paths, *static_paths)),
+        repeat_safe_get_targets=tuple(targets),
+    )
+
+    def bounded_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
+        return observer(replace(
+            request,
+            policy=browser_policy,
+            external_static_origins=tuple(external_origins),
+            exact_display_or_queryless_get=True,
+            repeat_safe_read_paths=(),
+            repeat_safe_query_paths=(),
+            versioned_font_paths=tuple(versioned_font_paths),
+            record_blocked_requests=True,
+        ))
+
+    return browser_policy, bounded_observer
+
+
 class _CancellableModelClient:
     def __init__(self, inner: ModelClient, cancel_check: Callable[[], bool] | None) -> None:
         self._inner = inner
@@ -2006,6 +2179,7 @@ class _LoopIntentWorker:
         candidate_policy: PolicyConfig | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
+        trusted_xss_verifiers: bool = False,
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -2020,6 +2194,7 @@ class _LoopIntentWorker:
         self._run_dir = run_dir
         self._document_hashes = dict(document_hashes or {})
         self._experiment_auth_name = experiment_auth_name
+        self._trusted_xss_verifiers = trusted_xss_verifiers
 
     def execute_intent(
         self,
@@ -2118,6 +2293,7 @@ class _LoopIntentWorker:
                     profile.loop_limits,
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
+                    trusted_xss_verifiers=self._trusted_xss_verifiers,
                 )
                 result = _mask_worker_result(
                     loop.run(
@@ -2139,6 +2315,7 @@ class _LoopIntentWorker:
                     if result.stop_reason is StopReason.COMPLETED else ""
                 ),
                 findings=(),
+                verified_xss_executions=(),
                 error="document_worker_failed" if result.error else "",
             )
             sink.records.clear()

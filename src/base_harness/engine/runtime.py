@@ -67,7 +67,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.run_db import publication
-from base_harness.settlement import SettlementStore
+from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.types import (
     ActivityRecord,
     DiscoveredAsset,
@@ -854,6 +854,19 @@ class ExplorationEngine:
                 notify_state()
                 break
 
+            if (
+                objective_spec.metadata.get("goal_kind") == "xss_execution"
+                and len(objective_spec.criteria.rules) == 1
+                and objective_spec.criteria.rules[0].producer == "xss_verifier"
+                and verified_xss_rows(
+                    effective_run_id, acc.worker_artifacts, acc.snapshots
+                )
+            ):
+                final_status = RunLifecycleStatus.COMPLETED
+                final_reason = EngineStopReason.VERIFIED_GOAL_ACHIEVED
+                notify_state()
+                break
+
             if round_outcome.progressed:
                 acc.no_progress_rounds = 0
                 acc.last_no_progress_candidates = None
@@ -886,6 +899,7 @@ class ExplorationEngine:
             not in {
                 EngineStopReason.PERMISSION_DENIED,
                 EngineStopReason.PERMISSION_RECOVERY_COMPLETED,
+                EngineStopReason.VERIFIED_GOAL_ACHIEVED,
             }
             and (
                 final_reason is not EngineStopReason.PLANNER_COMPLETED
