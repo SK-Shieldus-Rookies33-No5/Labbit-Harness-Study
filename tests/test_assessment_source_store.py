@@ -5,12 +5,15 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 from test_approval_publication_roundtrip import _build_public_copies
 from test_run_db_cli import snapshot as file_snapshot
 
+from base_harness.report import assessment_input_audit as audit
 from base_harness.report import assessment_source_store as store
 from base_harness.report.assessment_source import AssessmentSourceError, read_assessment_source
 
@@ -216,6 +219,146 @@ def test_parallel_freeze_same_key_has_one_verified_installation(tmp_path, copies
     assert len(set(sources)) == 1
     assert list(private.iterdir()) == [_slot(private)]
     assert file_snapshot(tmp_path) == before
+
+
+_HOLD_DIRECTORY = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("locked", flush=True)
+sys.stdin.read()
+"""
+
+_TRY_FREEZE = """
+import json, sys, time
+from base_harness.report import assessment_source_store as store
+origin, private, raw, wait, *gate = sys.argv[1:]
+store._FREEZE_LOCK_WAIT_SECONDS = float(wait)
+if gate:
+    sys.stdin.readline()
+print("calling", flush=True)
+started = time.monotonic()
+try:
+    fixed = store.freeze_assessment_source(origin, private, **json.loads(raw))
+except Exception as err:
+    result = [str(err), type(err.__cause__).__name__]
+else:
+    result = [fixed.source.snapshot_sha256, fixed.source.decision_id]
+print(json.dumps([result, time.monotonic() - started]))
+"""
+
+
+@contextmanager
+def _directory_holder(private):
+    with subprocess.Popen(
+        [sys.executable, "-c", _HOLD_DIRECTORY, str(private)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "locked"
+            yield holder
+        finally:
+            holder.communicate(timeout=5)
+    assert holder.returncode == 0
+
+
+def _freeze_command(original, private, args, wait, *gate):
+    return [
+        sys.executable, "-c", _TRY_FREEZE, str(original), str(private), json.dumps(args), wait,
+        *gate,
+    ]
+
+
+def _entry_state(directory):
+    return {
+        path.relative_to(directory): (
+            path.stat().st_mode, path.stat().st_mtime_ns,
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in directory.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["empty", "stored-with-audit"])
+def test_freeze_lock_timeout_preserves_storage_and_same_input_retries(tmp_path, copies, installed):
+    paths, first, correction, _ = copies
+    original, private, args = _inputs(tmp_path, paths[1], first.run)
+    if installed:
+        fixed = store.freeze_assessment_source(original, private, **args)
+        binding = audit.AssessmentInputBinding(
+            **args, operator_subject="fixture-operator", authority_ref="fixture-grant",
+            scope_sha256=_hash(b"fixture scope"),
+        )
+        audit._record_assessment_input_audit(
+            private, binding, phase="source_fixed", verify_operator_authority=lambda _: True,
+        )
+    before = _entry_state(tmp_path)
+    original_before = file_snapshot(tmp_path)
+
+    with _directory_holder(private):
+        process = subprocess.run(
+            _freeze_command(original, private, args, "0.2"),
+            capture_output=True, timeout=2, text=True, check=True,
+        )
+        calling, response = process.stdout.splitlines()
+        assert calling == "calling" and not process.stderr
+        outcome, elapsed = json.loads(response)
+        assert outcome == ["plan_unavailable", "BlockingIOError"]
+        assert 0.1 <= elapsed < 1.5
+        assert _entry_state(tmp_path) == before
+
+    replayed = store.freeze_assessment_source(original, private, **args)
+    assert replayed.source.decision_id == correction.decision_id
+    assert replayed.path.read_bytes() == original.read_bytes()
+    assert stat.S_IMODE(private.stat().st_mode) == 0o700
+    assert stat.S_IMODE(replayed.path.parent.stat().st_mode) == 0o700
+    assert {stat.S_IMODE(path.stat().st_mode) for path in replayed.path.parent.iterdir()} == {0o400}
+    if installed:
+        assert replayed == fixed
+        assert _entry_state(tmp_path) == before
+    else:
+        assert list(private.iterdir()) == [_slot(private)]
+        assert file_snapshot(tmp_path) == original_before
+
+
+def test_freeze_short_directory_lock_allows_inflight_install(tmp_path, copies):
+    paths, first, correction, _ = copies
+    original, private, args = _inputs(tmp_path, paths[0], first.run)
+    before = file_snapshot(tmp_path)
+    with subprocess.Popen(
+        _freeze_command(original, private, args, "2", "wait-for-stdin"),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as writer:
+        # Hold the lock before letting the child enter freeze.
+        with _directory_holder(private):
+            writer.stdin.write("\n")
+            writer.stdin.flush()
+            assert writer.stdout.readline().strip() == "calling"
+            with pytest.raises(subprocess.TimeoutExpired):
+                writer.wait(timeout=0.1)
+            assert list(private.iterdir()) == []
+        stdout, stderr = writer.communicate(timeout=4)
+    assert writer.returncode == 0 and not stderr
+    outcome, _ = json.loads(stdout)
+    assert outcome == [args["expected_sha256"], correction.decision_id]
+    assert list(private.iterdir()) == [_slot(private)]
+    assert (_slot(private) / "source.sqlite3").read_bytes() == original.read_bytes()
+    assert file_snapshot(tmp_path) == before
+
+
+def test_freeze_lock_budget_does_not_cap_copy_or_verification(tmp_path, copies, monkeypatch):
+    paths, first, _, _ = copies
+    original, private, args = _inputs(tmp_path, paths[1], first.run)
+    monkeypatch.setattr(store, "_FREEZE_LOCK_WAIT_SECONDS", 0.02)
+    copy = store._copy_source
+
+    def slow_copy(*args):
+        time.sleep(0.04)
+        return copy(*args)
+
+    monkeypatch.setattr(store, "_copy_source", slow_copy)
+    fixed = store.freeze_assessment_source(original, private, **args)
+    assert _hash(fixed.path.read_bytes()) == args["expected_sha256"]
 
 
 _KILL = """

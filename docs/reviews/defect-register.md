@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 07:29 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:36 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1630,3 +1630,31 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 집중 시험 70건, 회귀 1,172건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 29건 통과 및 기존 실패 두 건을 재현했다. 실제 운영자 인증·정책·평가 봉투 및 운영 실행, 잠금에 협력하지 않는 권한 있는 프로세스의 개입, 전원 장애, 다른 SQLite 환경과 전체 스위트는 미검증이다. 사본 고정 연산의 잠금 계약은 별개다. 이 수정의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `bce9834`를 비차단 승인했다. 집중 70건과 회귀 1,172건, 기준 아키텍처 실패 두 건을 재현했다. 실제 프로세스의 flock과 SQLite 경합이 단독 또는 합산 5초에서 종료하고 예산 내에 풀리면 진행함을 확인했다. 승인 저장의 기존 오류 매핑, 감사의 원 기록 시각과 원본, 동일 바이트 결속 교체도 확인했다. 사본 고정의 무기한 flock은 이 검토의 수정 범위 밖이었다.
+
+### 11월 27일 — 평가 원본 사본 고정의 잠금 대기
+
+인수 기준은 소유자 전용 루트 잠금 획득에만 유한한 단조 시계 예산을 쓰고, 초과 시 원인을 보존한 `plan_unavailable`로 같은 입력의 재시도를 허용하는 것이다. 기존 고정 설계에는 대기 수치가 없었다. 같은 비공개 루트를 공유하는 감사의 잠금과 일반 로컬 저장 대기의 5초를 이번 고정 정책의 근거로 택했다. 평가 계획·모델의 예산과 복사·해시·검증에는 적용하지 않는다. 명세의 시간 초과와 원본 검증 오류 구분에 따라 잠금 경합만 일시 오류로 전달하고 기존 원본·접근 제한·결속 오류를 유지한다. 장기 점유 중에는 임시/최종 사본과 감사가 생기지 않으며 기존 슬롯·감사의 바이트·수정 시각과 접근 제한을 보존한다. 단기 점유와 해제 뒤 같은 결속은 정상 설치 또는 재전송을 완료한다.
+
+수정 전 `bce9834`에 새 경합 시험을 실행했다. 별도 프로세스가 잠금을 유지한 빈 루트와 기존 슬롯·실제 감사가 있는 루트 모두에서 고정 호출이 2초 시험 제한을 넘겼다. 단기 점유 해제 대조군은 통과했다. 수정 후 0.2초 시험 예산의 두 장기 경합은 `BlockingIOError`를 원인으로 보존한 `plan_unavailable`로 종료했다. 별도 수동 대조에서도 실제 닫힌 SQLite와 기본값으로 5.00초를 관찰했다. 해제 뒤 같은 입력을 재시도해 선택 결정과 원본 바이트를 대조했다. 짧은 점유에서는 기다리던 호출이 한 슬롯을 설치했다. 복사 지연이 잠금 예산을 넘겨도 해시 대조와 설치가 완료됐다. 경합 전후에 원본, 사본과 기존 감사의 바이트·수정 시각 및 디렉터리·파일 모드가 유지됐다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_source_store.py \
+  -k 'lock_timeout or short_directory' --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_source_store.py \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_source_store.py \
+  tests/test_assessment_source_store.py
+git diff --check
+```
+
+기본값 수동 대조는 `PYTHONPATH=tests .venv/bin/python`에서 고정 시험의 `_directory_holder`와 닫힌 DB 픽스처로 실행했다. Python 3.12.14·SQLite 3.53.1에서 집중 83건, 회귀 1,176건, Ruff와 공백 검사가 통과했다. 아키텍처는 29건 통과와 기준 실패 두 건을 재현했다. 운영 실행·실제 승인 및 상위 평가 설정의 오류 처리, 잠금 비협력 프로세스, 전원 장애, 다른 운영체제·파일시스템의 flock 동작과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.

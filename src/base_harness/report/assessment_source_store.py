@@ -3,7 +3,8 @@
 import hashlib
 import os
 import stat
-from contextlib import contextmanager, suppress
+import time
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -29,6 +30,14 @@ _BINDING = "binding.json"
 _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_FREEZE_LOCK_WAIT_SECONDS = 5.0
+
+
+class AssessmentSourceUnavailable(RuntimeError):
+    code = "plan_unavailable"
+
+    def __init__(self):
+        super().__init__(self.code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +187,7 @@ def _source_binding(key, run_id, revision, expected_sha256):
 
 
 @contextmanager
-def _locked_private_directory(private, *, deadline=None):
+def _locked_private_directory(private, *, deadline):
     with open_directory(private) as root:
         _private_directory(root)
         lock_private_directory(root, deadline)
@@ -189,13 +198,19 @@ def freeze_assessment_source(origin, private_directory, *, key, run_id, revision
     """Install or replay a checked copy in an existing owner-only private directory.
 
     The key binds the archive hash, run and revision. The caller supplies the
-    binding and authenticates any approval separately.
+    binding and authenticates any approval separately. Directory lock
+    contention can raise AssessmentSourceUnavailable for a same-input retry.
     """
     try:
         origin = Path(origin).absolute()
         private = Path(private_directory).absolute()
         name, binding, source_args = _source_binding(key, run_id, revision, expected_sha256)
-        with _locked_private_directory(private) as root:
+        with ExitStack() as stack:
+            deadline = time.monotonic() + _FREEZE_LOCK_WAIT_SECONDS
+            try:
+                root = stack.enter_context(_locked_private_directory(private, deadline=deadline))
+            except BlockingIOError as exc:
+                raise AssessmentSourceUnavailable() from exc
             stored = _store_copy(origin, private, root, name, binding, source_args)
             _same_directory(private, root)
             _private_directory(root)
