@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 13:44 KST (UTC+09:00)
+수정 일시: 2026-11-26 14:29 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -47,6 +47,12 @@
 
 - Python 3.12.14: `.venv/bin/python -m pytest tests/test_planner_round_diagnostics.py tests/test_planner.py tests/test_time_budgets.py tests/test_exports.py tests/test_portable_run.py tests/test_objective_settlement.py tests/test_report.py tests/test_permission_recovery.py tests/test_run_db_cli.py` — 209건 통과. 합성 SQLite의 닫힌 사본에서 시작 2·결정 1, 한도 구분, `failed / planner_error`, 종료 코드 1, 게시 바이트를 확인했다. 마지막 단계의 정상 결정, 소진이 아닌 오류, 기존 재시도에서의 소진, 과거 리비전 보존 및 미관측 값 생략도 대조했다.
 - `.venv/bin/python -m pytest tests/test_architecture.py` — 24건 통과, `run_db`의 기존 `traffic` 의존 1건 실패. `054fb7e`의 소스·아키텍처 테스트만 분리해 같은 실패를 재현했다. 전체 스위트와 실제 공급자는 검증하지 않았다. 운영 DB·대상에는 접근하지 않았고, 독립 구현 검토는 코디네이터가 별도로 수행한다.
+
+### 11월 26일 — PR #4 플래너 단계 한도 정산
+
+- **설계 검토:** Claude Code는 통합 기준 `44115657`과 PR 원안 `69694a33`을 대조해 변경을 요청했다. 수정 설계는 기존 도구 없는 최종 결정 기회와 호출 수를 유지하고, 실제 사용량과 부분 결과만 정산하며, 운영자 정정으로 불완전 라운드를 완료 처리하지 않는 조건으로 승인받았다. 두 조건을 구현에 반영했다.
+- **독립 구현 검토:** Claude Code는 `44115657..bbb64fe`를 검토해 차단 지적 없이 승인했다. 기준 충족과 목표 결과를 구분하고, 정정 거부 뒤 결정·리비전·보고서 바이트가 그대로이며, 분리한 SQLite에서 종료 이벤트, 부분 도구 결과, rev-0/rev-N JSON·Markdown을 복원하는 것을 확인했다. 상태 할당 명시화와 추가 경계 테스트 권고는 비차단 후속이며, 승인받은 구현은 수정하지 않았다.
+- **검증:** Python 3.12.14에서 `.venv/bin/python -m pytest -q tests/test_planner_round_diagnostics.py` 실행 시 수정 전 새 기대값과 3건이 불일치했다. 수정 후 `.venv/bin/python -m pytest -ra tests/test_{planner_round_diagnostics,objective_settlement,portable_run,time_budgets,run_db_cli,exports,report}.py`와 같은 파일 목록으로 134건이 통과했다. Claude Code도 분리한 `bbb64fe` 사본에서 별도 로컬 스텁 회귀 190건 통과를 보고했다. 실제 공급자·대상 및 전체 스위트는 검증하지 않았다. 변경 Python 파일의 Ruff 검사에는 통합 기준에도 있던 `capture_failed` 중복 정의(`F811`)가 남아 있다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
