@@ -23,9 +23,11 @@ _JS_LITERAL = re.compile(
     r"(?P<path>/[A-Za-z0-9_./{}%-]{1,250})(?P=quote)"
 )
 _JS_GET_TEMPLATE = re.compile(
-    r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}-]{1,250})`"
+    r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
 )
-_JS_TEMPLATE_ID = re.compile(r"\$\{[A-Za-z_$][A-Za-z0-9_$]*\}")
+_JS_TEMPLATE_ID = re.compile(
+    r"\$\{[A-Za-z_$][A-Za-z0-9_$]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\}"
+)
 _JS_DYNAMIC_GET = re.compile(
     r"['\"]GET['\"]\s*,\s*(?:`/[^`]{1,250}`|['\"]/[^'\"]{1,250}['\"]\s*\+)"
 )
@@ -86,8 +88,13 @@ def _js_candidates(body: str) -> list[tuple[str, str, str]]:
 def _has_unsupported_js_get(body: str) -> bool:
     for match in _JS_DYNAMIC_GET.finditer(body):
         expression = match.group()
+        template = _JS_GET_TEMPLATE.match(body, match.start())
         if expression.rstrip().endswith("+") or (
-            "${" in expression and _JS_GET_TEMPLATE.match(body, match.start()) is None
+            "${" in expression
+            and (
+                template is None
+                or "${" in _JS_TEMPLATE_ID.sub("", template.group("path"))
+            )
         ):
             return True
     return False

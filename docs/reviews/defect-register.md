@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 16:05 KST (UTC+09:00)
+수정 일시: 2026-11-26 16:28 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -71,6 +71,10 @@
 **추가 독립 검토의 비밀 출처 보정:** 성공한 HTTP 도구 거래는 실제 전송 헤더를 기록하지만, 인증 문맥·세션 요청에서 전송 오류가 나면 초기 헤더만 남을 수 있었다. 실패 거래는 원본 비밀 포괄성이 확인되지 않은 것으로 표시한다. `browser_login`은 HTTP 거래 저장소 밖의 Playwright에서 로그인하므로 입력 비밀번호와 발급된 bearer 토큰을 상위 실행의 비공개 지문에 직접 넣는다. 관찰한 `Set-Cookie` 값도 지문으로 보관하고 관찰·파싱에 실패하면 실행의 경로 공개를 차단한다. 정적 `experiment_auth`, 운영자 PHP 세션 및 프록시 쿠키 인계는 인증 문맥의 중앙 등록 관찰자가 지문에 반영한다. sqlmap은 실제 요청이 발생해도 HAR가 없거나 정제될 수 있으므로 호출 시작부터 포괄성을 미확인으로 처리한다. 이 출처 정책은 구조적으로 식별·관찰한 비밀에 한정되며 Playwright가 받은 모든 응답 본문 비밀의 수집을 주장하지 않는다.
 
 인증 문맥·세션의 전송 실패, 정적 인증 헤더의 첫 캡처 전 등록, Playwright 로그인 비밀번호·토큰·쿠키, 손상된 쿠키 헤더, HAR가 없는 sqlmap 호출을 각각 합성 회귀로 확인했다. `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_api_inventory.py tests/test_http_tools.py tests/test_auth_context_store.py tests/test_browser_login.py -k 'not live_'`와 `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_sqlmap_tool.py -k 'not confirmed_scan and not request_budget and not artifact_ids'`가 통과했다. 실제 대상 재실행, 브라우저 네트워크 이벤트의 실환경 검증과 전체 스위트는 아직 하지 않았다.
+
+**11월 26일 후속 — 함수 호출을 포함한 JavaScript GET 경로 누락:** 독립 Codex 감사는 `bank-idor-bola-a7f5e1c8`의 저장된 JavaScript와 인벤토리 이벤트를 읽기 전용으로 대조했다. 9개의 서로 다른 GET 객체 경로가 단일 인자 함수 호출을 템플릿 보간에 사용했다. `api_inventory`는 단순 식별자 보간만 인식해 해당 객체 경로를 GET 후보로 내보내지 않았고, 5개 인벤토리는 지원하지 않는 동적 GET을 `partial`로 보고했다. JavaScript 출처의 출력 행 410개는 반복 호출을 합산한 수치이며 모두 `UNKNOWN` 또는 `POST`였다. 플래너 후보 추출기는 저장된 동일 출처 JavaScript가 뒷받침하는 GET 객체 경로만 받아들이므로 이 실행의 다른 API 계열은 후보로 승격되지 않았다. 이는 당시 저장된 기록과 `419a68a` 코드의 대조이며 실제 엔드포인트·인가·취약점 확인이 아니다.
+
+수정은 템플릿 안의 단일 인자 식별자 함수 호출을 실행하지 않고 `{object}` 경로 후보로 정규화한다. 복잡한 인자·중첩 호출은 계속 미지원 동적 GET으로 보고하며, 동일 출처 검사·실행별 비밀 지문 필터·저장된 JavaScript 거래 출처 검증은 유지한다. `.venv/bin/python -m pytest -q tests/test_api_inventory.py`에서 37건, `.venv/bin/python -m pytest -q tests/test_planner.py -k bola`에서 1건이 통과했고 변경 Python 파일의 `.venv/bin/ruff check`와 `git diff --check`도 통과했다. 이 회귀는 합성 캡처와 플래너 후보 추출만 검증한다. 함수 본문의 실제 의미, 인증 성공, 후보 실행, 실제 대상 재실행, 전체 API 범위 및 독립 구현 검토는 확인하지 않았다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

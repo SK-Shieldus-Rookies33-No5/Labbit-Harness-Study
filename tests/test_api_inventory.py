@@ -111,6 +111,61 @@ def test_inventory_preserves_get_template_route_suffixes_as_leads():
     }
 
 
+def test_inventory_recognizes_single_argument_get_template_functions():
+    store = TransactionStore()
+    bundle = record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/accounts/${encodeURIComponent(accountId)}`); '
+        'Q("GET", `/api/transfers/${Yi(transferId)}/receipt`); '
+        'Q("GET", `/api/private-marker-123/${Yi(accountId)}`);',
+        "application/javascript",
+    )
+    bundle["request"]["headers"] = [
+        {"name": "Authorization", "value": "Bearer private-marker-123"}
+    ]
+    store.add("worker", bundle)
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    ).content)
+    leads = [row for row in data["endpoints"] if row["method"] == "GET"]
+    assert {row["url"] for row in leads} == {
+        "https://bank.example/api/accounts/{object}",
+        "https://bank.example/api/transfers/{object}/receipt",
+    }
+    assert all(row["sources"] == [
+        {"kind": "javascript", "transaction_id": "bundle"}
+    ] for row in leads)
+    assert data["analysis_status"] == "completed"
+    assert data["issues"] == []
+    assert "private-marker-123" not in json.dumps(data)
+
+
+@pytest.mark.parametrize("expression", [
+    "encodeURIComponent(accountId, otherId)",
+    "encodeURIComponent(accountId + otherId)",
+    "object.encodeURIComponent(accountId)",
+    "Yi(Yi(accountId))",
+])
+def test_inventory_rejects_complex_get_template_expressions(expression):
+    store = TransactionStore()
+    store.add("worker", record(
+        "bundle", "https://bank.example/app.js",
+        f'Q("GET", `/api/accounts/${{{expression}}}`);',
+        "application/javascript",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert not any(
+        row["method"] == "GET" and "{object}" in row["url"]
+        for row in data["endpoints"]
+    )
+    assert data["analysis_status"] == "partial"
+    assert "unsupported dynamic GET route" in " ".join(data["issues"])
+
+
 def test_inventory_marks_unparsed_dynamic_get_route_partial():
     store = TransactionStore()
     store.add("worker", record(
@@ -160,6 +215,36 @@ def test_planner_bola_leads_require_saved_javascript_and_policy_scope():
     assert leads[0].url.endswith("/transactions")
     assert _extract_bola_api_candidates(
         source, {}, PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker"
+    ) == ((), 0)
+
+
+def test_planner_promotes_inventory_function_templates_with_saved_source():
+    store = TransactionStore()
+    bundle = record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/accounts/${encodeURIComponent(accountId)}/transactions`); '
+        'Q("GET", `/api/inquiries/${Yi(inquiryId)}/attachments/download`);',
+        "application/javascript",
+    )
+    store.add("worker", bundle)
+    inventory = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    ).content)
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        [("inventory-call", inventory)], {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert {lead.url for lead in leads} == {
+        "https://bank.example/api/accounts/{object}/transactions",
+        "https://bank.example/api/inquiries/{object}/attachments/download",
+    }
+    assert omitted == 0
+    assert all(lead.source_transaction_id == "bundle" for lead in leads)
+    assert _extract_bola_api_candidates(
+        [("inventory-call", inventory)], {},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
     ) == ((), 0)
 
 
