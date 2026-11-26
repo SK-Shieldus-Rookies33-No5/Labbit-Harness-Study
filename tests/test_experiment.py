@@ -97,6 +97,83 @@ def test_file_download_profile_is_strict_and_round_trips(tmp_path):
         )
 
 
+def test_private_sqlmap_is_explicit_and_target_scoped(tmp_path):
+    scanner = tmp_path / "sqlmap.py"
+    scanner.write_text("# fixture\n")
+    settings = {
+        "executable": "sqlmap.py", "max_requests": 40, "timeout_s": 540,
+        "approval_url": "http://127.0.0.1:9/*", "methods": ["GET", "POST"],
+        "max_calls": 1,
+    }
+    cfg = load_experiment(write(tmp_path, mutated(private_tools={"sqlmap_sqli_scan": settings})))
+    assert cfg.private_sqlmap is not None
+    assert cfg.private_sqlmap.executable == scanner
+    assert cfg.to_dict()["private_tools"]["sqlmap_sqli_scan"]["max_requests"] == 40
+    with pytest.raises(ExperimentError, match="approval was not granted"):
+        run_experiment(cfg, model=object())
+    invalid = dict(settings, approval_url="http://other.test/*")
+    with pytest.raises(ExperimentError, match="approval_url"):
+        load_experiment(write(tmp_path, mutated(private_tools={"sqlmap_sqli_scan": invalid})))
+
+
+def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
+    (tmp_path / "sqlmap.py").write_text("# fixture\n")
+    data = mutated(private_tools={"sqlmap_sqli_scan": {
+        "executable": "sqlmap.py", "approval_url": "http://127.0.0.1:9/*",
+        "methods": ["GET"],
+    }})
+
+    class Model:
+        worker_tools = None
+
+        def complete(self, messages, tools):
+            try:
+                state = json.loads(messages[-1].content)
+            except ValueError:
+                state = None
+            if isinstance(state, dict) and state.get("mode") == "finalize":
+                answer = {"summary": "No scan performed", "objective_outcome": "incomplete"}
+            elif isinstance(state, dict) and state.get("round_index") == 1:
+                answer = {"action": "continue", "summary": "proof", "intents": [{
+                    "id": "proof", "profile_id": "sqli_proof", "intent": "proof",
+                    "task": "inspect available tools", "instructions": "no scan",
+                    "tools": [], "max_steps": 2, "max_tool_calls": 1,
+                }]}
+            elif isinstance(state, dict) and "round_index" in state:
+                answer = {"action": "complete", "summary": "done", "intents": []}
+            else:
+                self.worker_tools = {item["function"]["name"] for item in tools}
+                answer = "done"
+            return ModelResponse(Message("assistant", json.dumps(answer) if isinstance(answer, dict)
+                                         else answer), FinishReason.STOP)
+
+    model = Model()
+    run_experiment(load_experiment(write(tmp_path, data)), model=model,
+                   auto_approve_in_scope=True, capture_model_exchanges=False)
+    assert model.worker_tools == {"sqlmap_sqli_scan"}
+
+
+def test_objective_env_values_reach_model_but_not_effective_config(tmp_path, monkeypatch):
+    data = mutated(objective="Audit {base_url} as {{ENV:TEST_AUDIT_USER}}")
+    cfg = load_experiment(write(tmp_path, data))
+    with pytest.raises(ExperimentError, match="TEST_AUDIT_USER is missing"):
+        run_experiment(cfg, model=object())
+    monkeypatch.setenv("TEST_AUDIT_USER", "private-fixture-user")
+    class Capturing(Scripted):
+        seen_secret = False
+
+        def complete(self, messages, tools):
+            self.seen_secret |= any("private-fixture-user" in item.content for item in messages)
+            return super().complete(messages, tools)
+
+    model = Capturing()
+    result = run_experiment(cfg, model=model, capture_model_exchanges=False)
+    assert model.seen_secret
+    effective = result.effective_config_path.read_text()
+    assert "private-fixture-user" not in effective
+    assert "{{ENV:TEST_AUDIT_USER}}" in effective
+
+
 class Scripted:
     """플래너: 1라운드 intent 1개 → 2라운드 complete. 워커: 도구 없이 텍스트(네트워크 없음)."""
 

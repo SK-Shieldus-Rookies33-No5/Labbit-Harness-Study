@@ -39,7 +39,14 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from base_harness.app import Harness
-from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.config import (
+    Approval,
+    HarnessConfig,
+    LoopLimits,
+    PolicyConfig,
+    ToolLimits,
+    read_experiment_env,
+)
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
@@ -63,6 +70,7 @@ CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 
 EFFECTIVE_CONFIG_NAME = "experiment.effective.json"
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _PLACEHOLDER = "{base_url}"
+_ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
 
 
 class ExperimentError(ConfigError):
@@ -73,6 +81,16 @@ class ExperimentError(ConfigError):
 class TargetConfig:
     base_url: str
     allowed_hosts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateSqlmapConfig:
+    executable: Path
+    max_requests: int
+    timeout_s: float
+    approval_url: str
+    methods: tuple[str, ...]
+    max_calls: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +112,7 @@ class ExperimentConfig:
     provider_file: Path | None
     source: Path  # 읽어 들인 JSON 파일(절대 경로)
     file_download: TraversalProfile | None = None
+    private_sqlmap: PrivateSqlmapConfig | None = None
     required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     criteria: Criteria = dataclasses.field(default_factory=Criteria)
     criteria_declared: bool = False
@@ -141,6 +160,13 @@ class ExperimentConfig:
                 "max_depth": self.file_download.max_depth,
                 "expected_markers": list(self.file_download.expected_markers),
             }
+        if self.private_sqlmap is not None:
+            item = self.private_sqlmap
+            result["private_tools"] = {"sqlmap_sqli_scan": {
+                "executable": str(item.executable), "max_requests": item.max_requests,
+                "timeout_s": item.timeout_s, "approval_url": item.approval_url,
+                "methods": list(item.methods), "max_calls": item.max_calls,
+            }}
         if self.auth_header is not None:
             result["auth_header"] = dataclasses.asdict(self.auth_header)
         return result
@@ -314,6 +340,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "auth_header",
             "required_work",
             "criteria",
+            "private_tools",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -324,6 +351,42 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     objective = r.string(top["objective"], "$.objective")
 
     target = _load_target(r, top["target"])
+    private_sqlmap = None
+    if "private_tools" in top:
+        private = r.obj(top["private_tools"], "$.private_tools",
+                        required=("sqlmap_sqli_scan",))
+        raw_scan = r.obj(
+            private["sqlmap_sqli_scan"], "$.private_tools.sqlmap_sqli_scan",
+            required=("executable", "approval_url", "methods"),
+            optional=("max_requests", "timeout_s", "max_calls"),
+        )
+        prefix = "$.private_tools.sqlmap_sqli_scan"
+        executable = _resolve(base, r.string(raw_scan["executable"], f"{prefix}.executable"))
+        if not executable.is_file() or executable.name != "sqlmap.py":
+            raise r.fail(f"{prefix}.executable", "must point to an existing sqlmap.py")
+        approval_url = r.string(raw_scan["approval_url"], f"{prefix}.approval_url")
+        parsed_approval = urlsplit(approval_url)
+        parsed_target = urlsplit(target.base_url)
+        if (parsed_approval.scheme != parsed_target.scheme
+                or parsed_approval.netloc != parsed_target.netloc
+                or parsed_approval.username or parsed_approval.password
+                or parsed_approval.query or parsed_approval.fragment
+                or "*" in parsed_approval.netloc
+                or not parsed_approval.path.startswith("/")):
+            raise r.fail(f"{prefix}.approval_url", "must stay on target origin without query")
+        methods = r.strings(raw_scan["methods"], f"{prefix}.methods")
+        if len(set(methods)) != len(methods) or set(methods) - {"GET", "POST"}:
+            raise r.fail(f"{prefix}.methods", "only unique GET and POST are supported")
+        private_sqlmap = PrivateSqlmapConfig(
+            executable=executable,
+            max_requests=r.integer(raw_scan.get("max_requests", 40),
+                                   f"{prefix}.max_requests", 1, 100),
+            timeout_s=r.number(raw_scan.get("timeout_s", 540),
+                               f"{prefix}.timeout_s", 0, 600),
+            approval_url=approval_url,
+            methods=methods,
+            max_calls=r.integer(raw_scan.get("max_calls", 1), f"{prefix}.max_calls", 1, 10),
+        )
     auth_header = None
     if "auth_header" in top:
         raw = r.obj(top["auth_header"], "$.auth_header", required=("name", "value_env"))
@@ -469,6 +532,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         provider_file=provider,
         source=source,
         file_download=file_download,
+        private_sqlmap=private_sqlmap,
         auth_header=auth_header,
     )
 
@@ -476,6 +540,18 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
 def _resolve(base: Path, value: str) -> Path:
     p = Path(value).expanduser()
     return p if p.is_absolute() else (base / p).resolve()
+
+
+def _runtime_objective(cfg: ExperimentConfig, base_url: str) -> str:
+    """Resolve named secrets only for the model input, never for the effective config."""
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        value = read_experiment_env(name)
+        if not value:
+            raise ExperimentError(f"{cfg.source}: objective environment variable {name} is missing")
+        return value
+
+    return _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
 
 
 def _load_target(r: _Reader, raw: Any) -> TargetConfig:
@@ -627,7 +703,7 @@ def run_experiment(
 
     worker_auth: tuple[str, str, str] | None = None
     if cfg.auth_header is not None:
-        value = os.environ.get(cfg.auth_header.value_env)
+        value = read_experiment_env(cfg.auth_header.value_env)
         if not value or any(ord(char) < 32 or ord(char) > 126 for char in value):
             raise ExperimentError(
                 f"{cfg.source}: $.auth_header.value_env: environment value is missing or invalid"
@@ -653,6 +729,17 @@ def run_experiment(
         base_config = dataclasses.replace(
             base_config, capture_model_exchanges=capture_model_exchanges
         )
+    objective = _runtime_objective(cfg, cfg.target.base_url.rstrip("/"))
+    sqlmap_approvals = tuple(
+        Approval(
+            approval_ref=f"EXPERIMENT-SQLMAP-{method}", tool="sqlmap_sqli_scan",
+            method=method, url=cfg.private_sqlmap.approval_url,
+            max_calls=cfg.private_sqlmap.max_calls,
+        ) for method in cfg.private_sqlmap.methods
+    ) if cfg.private_sqlmap is not None else ()
+    if (sqlmap_approvals and not auto_approve_in_scope
+            and (permission_reviewer is None or not permission_reviewer(sqlmap_approvals))):
+        raise ExperimentError("private sqlmap approval was not granted")
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
@@ -681,13 +768,21 @@ def run_experiment(
         base_config,
         loop=cfg.loop,
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
-        policy=PolicyConfig(allowed_hosts=hosts),
+        policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
         log_dir=base_dir,
         file_download_profile=cfg.file_download,
     )
-    harness = Harness(harness_config, model=model, worker_auth_header=worker_auth)
+    harness = Harness(
+        harness_config, model=model,
+        private_sqlmap=(
+            (cfg.private_sqlmap.executable, cfg.private_sqlmap.max_requests,
+             cfg.private_sqlmap.timeout_s)
+            if cfg.private_sqlmap is not None else None
+        ),
+        worker_auth_header=worker_auth,
+    )
     spec = ObjectiveSpec(
-        objective=cfg.objective.replace(_PLACEHOLDER, base_url),
+        objective=objective,
         scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
         constraints=cfg.constraints,
         metadata={

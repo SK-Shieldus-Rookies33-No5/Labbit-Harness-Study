@@ -644,7 +644,8 @@ def run_planner_conversation(
                 decision_hint = (
                     "capture_graph returned a valid empty page with no new observations. "
                     "Use the objective and scoped target URLs to plan a worker that gathers "
-                    "baseline evidence. Do not query the empty graph again. "
+                    "baseline evidence, or reviews SQLi source and configuration when "
+                    "appropriate. Do not query the empty graph again. "
                 )
             elif repeated_failed_graph:
                 decision_hint = (

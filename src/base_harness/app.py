@@ -115,7 +115,7 @@ from base_harness.tools.auth import (
     canonical_http_origin,
     validate_php_session_value,
 )
-from base_harness.tools.builtin import XssObservationStore, default_tools
+from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
@@ -605,6 +605,7 @@ def _task_tooling(
     budget: int,
     public: ToolCatalog,
     executor: DefaultToolExecutor,
+    private_sqlmap_tool: ToolSpec | None = None,
 ) -> tuple[ToolCatalog, ToolExecutor]:
     if budget > 0 and profile.private_tools:
         if names or not isinstance(executor, DefaultToolExecutor):
@@ -619,6 +620,11 @@ def _task_tooling(
         catalog = PrivateTextCatalog(tools)
         return catalog, executor.with_catalog(catalog)
     restricted = RestrictedCatalog(public, profile.tools_for(names))
+    if profile.id == "sqli_proof" and budget > 0 and private_sqlmap_tool is not None:
+        combined = ToolRegistry(allow_run_archive=True)
+        combined.register_all(public.get(name) for name in restricted.names())
+        combined.register(private_sqlmap_tool)
+        return combined, executor.with_catalog(combined)
     return restricted, RestrictedExecutor(executor, restricted)
 
 
@@ -683,6 +689,7 @@ class Harness:
         use_http_proxy: bool = False,
         proxy_config: ProxyConfig | None = None,
         original_receipt_public_key: bytes | None = None,
+        private_sqlmap: tuple[Path, int, float] | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
         xss_browser_observer: BrowserObserver | None = None,
     ) -> None:
@@ -701,6 +708,7 @@ class Harness:
         ):
             raise ValueError("reviewer verification requires a 32-byte Ed25519 public key")
         self._original_receipt_public_key = original_receipt_public_key
+        self._private_sqlmap = private_sqlmap
         self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
         self._worker_auth_header = worker_auth_header
@@ -921,7 +929,12 @@ class Harness:
         for task in plan.tasks:
             profile = snapshot.profiles[task.profile_id]
             catalog, executor = _task_tooling(
-                snapshot, profile, task.tools, task.max_tool_calls, self._registry, self._executor
+                snapshot, profile, task.tools, task.max_tool_calls, self._registry, self._executor,
+                (sqlmap_scan_tool(
+                    self._store, executable=self._private_sqlmap[0],
+                    artifact_root=directory / "sqlmap", max_request_cap=self._private_sqlmap[1],
+                    timeout_s=self._private_sqlmap[2],
+                ) if self._private_sqlmap else None),
             )
             output = self._run(
                 task.task,
@@ -1646,6 +1659,11 @@ class Harness:
             run_dir=run_dir,
             scope=spec.scope,
             candidate_policy=scoped_policy,
+            private_sqlmap_tool=(sqlmap_scan_tool(
+                run_store, executable=self._private_sqlmap[0],
+                artifact_root=run_dir / "sqlmap", max_request_cap=self._private_sqlmap[1],
+                timeout_s=self._private_sqlmap[2], auth_store=run_auth_store,
+            ) if self._private_sqlmap else None),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
             experiment_auth_name=(
@@ -2282,6 +2300,7 @@ class _LoopIntentWorker:
         run_dir: Path,
         scope: ScopeSpec | None = None,
         candidate_policy: PolicyConfig | None = None,
+        private_sqlmap_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
@@ -2290,6 +2309,7 @@ class _LoopIntentWorker:
         self._snapshot = snapshot
         self._scope = scope
         self._candidate_policy = candidate_policy
+        self._private_sqlmap_tool = private_sqlmap_tool
         self._model = model
         self._registry = registry
         self._executor = executor
@@ -2338,6 +2358,7 @@ class _LoopIntentWorker:
             intent.max_tool_calls,
             self._registry,
             self._executor,
+            self._private_sqlmap_tool,
         )
         pinned_texts: tuple[str, ...] = ()
         if intent.inputs:
