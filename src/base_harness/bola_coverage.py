@@ -54,6 +54,35 @@ def candidate_attempts(state: ExplorationState) -> dict[str, IntentExecutionSumm
     return attempts
 
 
+def candidate_route_mismatches(state: ExplorationState) -> dict[str, int]:
+    """Count selected leads whose successful verifier captured a different route.
+
+    The mismatch is a coverage blocker, never a BOLA verdict. Count workers rather
+    than verifier calls so one worker cannot consume the retry allowance alone.
+    """
+    summaries = {summary.intent_id: summary for summary in state.summaries}
+    candidates = {candidate.candidate_id: candidate for candidate in state.bola_candidates}
+    counts: dict[str, int] = {}
+    for decision in state.decisions:
+        for intent in decision.intents:
+            candidate = candidates.get(intent.bola_candidate_id)
+            summary = summaries.get(intent.id)
+            if candidate is None or summary is None or candidate_attempted(candidate, summary):
+                continue
+            if any(
+                3 <= len(verification.transaction_ids) <= 4
+                and len(verification.request_urls) == len(verification.transaction_ids)
+                and all(item in summary.transaction_ids for item in verification.transaction_ids)
+                for verification in summary.bola_read_verifications
+            ):
+                counts[candidate.candidate_id] = counts.get(candidate.candidate_id, 0) + 1
+    attempted = candidate_attempts(state)
+    return {
+        candidate_id: count for candidate_id, count in counts.items()
+        if candidate_id not in attempted
+    }
+
+
 def bola_assessment_active(state: ExplorationState, objective: str) -> bool:
     """Activate BOLA coverage only when the run explicitly schedules or requests it."""
     return bool(

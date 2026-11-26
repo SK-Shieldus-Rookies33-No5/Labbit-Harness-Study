@@ -9,7 +9,11 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
-from base_harness.bola_coverage import candidate_attempts, inventory_gaps
+from base_harness.bola_coverage import (
+    candidate_attempts,
+    candidate_route_mismatches,
+    inventory_gaps,
+)
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
@@ -318,6 +322,7 @@ def build_decision_messages(
         if candidate["candidate_id"] in latest_assessments
     ]
     selected_bola = candidate_attempts(state)
+    mismatched_bola = candidate_route_mismatches(state)
     bola_candidates = [
         {
             "candidate_id": candidate.candidate_id,
@@ -329,11 +334,14 @@ def build_decision_messages(
             "source_call_id": candidate.source_call_id,
             "source_transaction_id": candidate.source_transaction_id,
             "status": (
-                "unassessed"
-                if candidate.candidate_id not in selected_bola
-                else "attempted_error"
-                if selected_bola[candidate.candidate_id].tool_error_count
+                "attempted_error"
+                if candidate.candidate_id in selected_bola
+                and selected_bola[candidate.candidate_id].tool_error_count
                 else "attempted"
+                if candidate.candidate_id in selected_bola
+                else "blocked_route_mismatch"
+                if mismatched_bola.get(candidate.candidate_id, 0) >= 2
+                else "unassessed"
             ),
         }
         for candidate in state.bola_candidates[:50]

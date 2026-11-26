@@ -49,6 +49,41 @@ _MAX_BODY_CHARS = 1_000_000
 _MAX_NEXT_FETCHES = 50
 
 
+def _js_q_api_prefix(body: str) -> bool:
+    """Recognize the captured Q request chain before applying its /api normalizer.
+
+    A route suffix or a standalone "/api" literal is not sufficient evidence that a
+    JavaScript template names the URL sent on the wire.
+    """
+    normalizer = re.search(
+        r'function (?P<name>[A-Za-z_$][\w$]*)\(s\)\{const o=s\.startsWith\("/"\)\?s:'
+        r'`/\$\{s\}`;return o==="/api"\|\|o\.startsWith\("/api/"\)\?o:'
+        r'`/api\$\{o\}`\}', body,
+    )
+    if normalizer is None:
+        return False
+    name = re.escape(normalizer.group("name"))
+    builder = re.search(
+        r'function (?P<name>[A-Za-z_$][\w$]*)\(s,o,f=[A-Za-z_$][\w$]*\)'
+        r'\{.{0,500}\$\{' + name + r'\(s\)\}', body,
+    )
+    if builder is None:
+        return False
+    builder_name = re.escape(builder.group("name"))
+    transport = re.search(
+        r'async function (?P<name>[A-Za-z_$][\w$]*)\(s,o,\{'
+        r'.{0,1000}?await [A-Za-z_$][\w$]*\(' + builder_name + r'\(o,f\),'
+        r'[A-Za-z_$][\w$]*\)', body,
+    )
+    if transport is None:
+        return False
+    transport_name = re.escape(transport.group("name"))
+    return re.search(
+        r'async function Q\(s,o,f=\{\}\)\{try\{return await '
+        + transport_name + r'\(s,o,f\)', body,
+    ) is not None
+
+
 class _Scripts(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -79,13 +114,13 @@ def _safe_endpoint(raw: str, base: str, origin: str, secrets: set[str]) -> str |
     return path_url
 
 
-def _js_candidates(body: str) -> list[tuple[str, str, str]]:
+def _js_candidates(body: str) -> list[tuple[str, str, str, bool]]:
     found = []
     for match in _JS_GET_TEMPLATE.finditer(body):
         template = match.group("path")
         path = _JS_TEMPLATE_ID.sub("{object}", template)
         if "${" not in path and "{object}" in path and not _STATIC_SUFFIX.search(path):
-            found.append(("GET", path, "javascript"))
+            found.append(("GET", path, "javascript", True))
     for match in _JS_LITERAL.finditer(body):
         path = match.group("path")
         if path.startswith("//") or _STATIC_SUFFIX.search(path):
@@ -94,7 +129,7 @@ def _js_candidates(body: str) -> list[tuple[str, str, str]]:
         if "${" in path:
             path = path.split("${", 1)[0].rstrip("/")
         if len(path) > 1:
-            found.append((match.group("method") or "UNKNOWN", path, "javascript"))
+            found.append((match.group("method") or "UNKNOWN", path, "javascript", False))
     return found
 
 
@@ -269,14 +304,21 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 candidates = (
                     _js_candidates(body["text"])
                     if types[0] in _JS_TYPES
-                    else _candidates(body["text"], types[0])
+                    else [(*item, False) for item in _candidates(body["text"], types[0])]
                 )
+                q_api_prefix = types[0] in _JS_TYPES and _js_q_api_prefix(body["text"])
                 if types[0] in _JS_TYPES and _has_unsupported_js_get(body["text"]):
                     issues.append("captured JavaScript contains an unsupported dynamic GET route")
             except (ValueError, RecursionError):
                 issues.append("captured document could not be parsed")
                 continue
-            for candidate_method, raw, source in candidates:
+            for candidate_method, raw, source, q_template in candidates:
+                if (
+                    q_api_prefix and q_template and candidate_method == "GET"
+                    and "{object}" in raw
+                    and not (raw == "/api" or raw.startswith("/api/"))
+                ):
+                    raw = "/api" + raw
                 add(candidate_method, raw, source)
 
         ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))

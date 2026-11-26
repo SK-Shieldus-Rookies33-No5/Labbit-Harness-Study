@@ -10,7 +10,7 @@ from base_harness.app import (
     _completed_js_inventories,
     _extract_bola_api_candidates,
 )
-from base_harness.bola_coverage import inventory_gaps
+from base_harness.bola_coverage import candidate_attempted, inventory_gaps
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools import ToolRegistry
 from base_harness.tools.auth import AuthContextStore
@@ -19,7 +19,9 @@ from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic.store import TrafficStore
 from base_harness.types import (
+    BolaApiCandidate,
     BolaJsCapture,
+    BolaReadVerification,
     ExplorationState,
     IntentExecutionSummary,
     IntentTask,
@@ -49,6 +51,74 @@ def record(transaction_id, url, body, media="application/json", status=200):
             "error": None, "timeout": False,
         },
     }
+
+
+def test_inventory_maps_only_q_templates_with_proven_request_helper():
+    helper = (
+        'function T0(s){const o=s.startsWith("/")?s:`/${s}`;return '
+        'o==="/api"||o.startsWith("/api/")?o:`/api${o}`}'
+        'function Yy(s,o,f=A0){return`${Gy(f)}${T0(s)}${o}`}'
+        'async function To(s,o,{query:f}={}){let x;try{x=await C0(Yy(o,f),T)}catch{}}'
+        'async function Q(s,o,f={}){try{return await To(s,o,f)}catch{}}'
+    )
+    store = TransactionStore()
+    store.add("worker", record(
+        "bundle", "https://bank.example/app.js",
+        helper + 'Q("GET", `/accounts/${accountId}`); '
+        'R("GET", `/accounts/${accountId}/other`); '
+        '"GET /accounts/{object}/literal";',
+        "application/javascript",
+    ))
+    output = api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    )
+    endpoints = json.loads(output.content)["endpoints"]
+    by_url = {row["url"]: row for row in endpoints}
+    mapped = by_url["https://bank.example/api/accounts/{object}"]
+    assert {source["transaction_id"] for source in mapped["sources"]} == {"bundle"}
+    assert "https://bank.example/accounts/{object}/other" not in by_url
+    assert "https://bank.example/api/accounts/{object}/literal" not in by_url
+    assert "https://bank.example/accounts/{object}/literal" in by_url
+
+
+def test_inventory_does_not_infer_api_prefix_from_unbound_helper():
+    store = TransactionStore()
+    store.add("worker", record(
+        "bundle", "https://bank.example/app.js",
+        'function T0(s){const o=s.startsWith("/")?s:`/${s}`;return '
+        'o==="/api"||o.startsWith("/api/")?o:`/api${o}`}'
+        'Q("GET", `/accounts/${accountId}`);',
+        "application/javascript",
+    ))
+    output = api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    )
+    urls = {row["url"] for row in json.loads(output.content)["endpoints"]}
+    assert "https://bank.example/accounts/{object}" in urls
+    assert "https://bank.example/api/accounts/{object}" not in urls
+
+
+def test_candidate_attempt_requires_exact_executed_route():
+    candidate = BolaApiCandidate(
+        "lead", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "worker", "inventory", "bundle",
+    )
+    summary = IntentExecutionSummary(
+        "check", "worker", 1, "check", "https://bank.example", StopReason.COMPLETED,
+        "", 1, 1, transaction_ids=("owner", "own", "cross"),
+        bola_read_verifications=(BolaReadVerification(
+            "verify", ("owner", "own", "cross"),
+            tuple(f"https://bank.example/api/accounts/{number}" for number in (1, 2, 1)),
+        ),),
+    )
+    assert candidate_attempted(candidate, summary)
+    unrelated = BolaApiCandidate(
+        "other", "GET", "https://bank.example/proxy/api/accounts/{object}",
+        "javascript", "discover", "worker", "inventory", "bundle",
+    )
+    assert not candidate_attempted(unrelated, summary)
 
 
 def test_inventory_is_registered_and_available_to_bola_profile():

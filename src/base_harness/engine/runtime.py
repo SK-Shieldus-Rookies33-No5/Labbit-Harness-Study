@@ -48,6 +48,7 @@ from uuid import uuid4
 from base_harness.bola_coverage import (
     bola_assessment_active,
     candidate_attempts,
+    candidate_route_mismatches,
     inventory_gaps,
 )
 from base_harness.deadline import (
@@ -531,6 +532,7 @@ class ExplorationEngine:
         permission_round_handled = False
         xss_replans = 0
         bola_replans = 0
+        blocked_bola_decisions = 0
         last_bola_pending: tuple[str, ...] = ()
 
         def capture_failed() -> bool:
@@ -836,6 +838,59 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
                 break
+
+            blocked_routes = {
+                candidate_id for candidate_id, count in
+                candidate_route_mismatches(acc.build_state()).items()
+                if count >= 2
+            }
+            blocked_intents = tuple(
+                intent for intent in decision.intents
+                if intent.bola_candidate_id in blocked_routes
+            )
+            if blocked_intents:
+                active_intents = tuple(
+                    intent for intent in decision.intents
+                    if intent.bola_candidate_id not in blocked_routes
+                )
+                active_ids = {intent.id for intent in active_intents}
+                requests = []
+                request_intents = {}
+                for index, request in enumerate(decision.permission_requests):
+                    ids = tuple(
+                        identifier
+                        for identifier in decision.permission_intents.get(index, ())
+                        if identifier in active_ids
+                    )
+                    if ids:
+                        request_intents[len(requests)] = ids
+                        requests.append(request)
+                decision = replace(
+                    decision, intents=active_intents,
+                    permission_requests=tuple(requests),
+                    permission_intents=request_intents,
+                )
+                for intent in blocked_intents:
+                    acc.skipped_intent_ids.append(intent.id)
+                    acc.add_incomplete(
+                        intent.id, round_index, "bola_candidate_route_mismatch",
+                        "selected route had two successful verifications using different URLs",
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=intent.id,
+                        reason="bola_candidate_route_mismatch",
+                    )
+                if not active_intents:
+                    blocked_bola_decisions += 1
+                    acc.record_decision(decision)
+                    if blocked_bola_decisions >= 2:
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        break
+                    notify_state()
+                    continue
+            blocked_bola_decisions = 0
 
             # Reject an XSS verifier that would be clipped below its complete evidence chain.
             # The preview precedes the permission gate so a one-GET or underbudget proposal
@@ -2196,11 +2251,14 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
 
 def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
     """Read leads selected by an executed worker are attempted; all others remain open."""
-    attempted = candidate_attempts(acc.build_state())
+    state = acc.build_state()
+    attempted = candidate_attempts(state)
+    blocked = candidate_route_mismatches(state)
     return tuple(
         candidate.candidate_id
         for candidate in acc.bola_candidates
         if candidate.candidate_id not in attempted
+        and blocked.get(candidate.candidate_id, 0) < 2
     )
 
 
@@ -2211,14 +2269,20 @@ def _record_bola_omissions(
         return
     existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
     pending = set(_pending_bola_candidates(acc))
+    blocked = candidate_route_mismatches(acc.build_state())
     for candidate in acc.bola_candidates:
-        if candidate.candidate_id not in pending:
+        route_mismatch = blocked.get(candidate.candidate_id, 0) >= 2
+        if candidate.candidate_id not in pending and not route_mismatch:
             continue
         key = (candidate.candidate_id, "bola_candidate_unassessed")
         if key not in existing:
+            reason = (
+                "verified requests used a different route twice"
+                if route_mismatch else blocker
+            )
             acc.add_incomplete(
                 candidate.candidate_id, round_index, key[1],
-                f"{candidate.url}: read route unassessed ({blocker}); "
+                f"{candidate.url}: read route unassessed ({reason}); "
                 "endpoint and authorization unverified",
             )
     for intent_id, worker_id, transaction_id, url in inventory_gaps(

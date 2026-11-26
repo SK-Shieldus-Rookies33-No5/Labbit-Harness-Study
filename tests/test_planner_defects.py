@@ -1127,6 +1127,70 @@ def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue()
     )
 
 
+def test_bola_two_mismatched_review_verifications_block_repeated_route():
+    route = BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/accounts/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    other_route = BolaApiCandidate(
+        "bola_2222222222222222", "GET", "https://bank.example/api/inquiries/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            summary = artifact.summary
+            if intent.id == "discover":
+                summary = replace(
+                    summary, discovered_bola_candidates=(route, other_route)
+                )
+            elif intent.bola_candidate_id:
+                summary = replace(
+                    summary,
+                    transaction_ids=("owner", "own", "cross"),
+                    bola_read_verifications=(BolaReadVerification(
+                        "verify", ("owner", "own", "cross"),
+                        tuple(
+                            f"https://bank.example/api/accounts/{number}"
+                            for number in (1, 2, 1)
+                        ),
+                    ),),
+                )
+            return replace(artifact, summary=summary)
+
+    first = replace(_task("check_first"), bola_candidate_id=route.candidate_id)
+    second = replace(_task("check_second"), bola_candidate_id=route.candidate_id)
+    third = replace(_task("check_third"), bola_candidate_id=route.candidate_id)
+    fourth = replace(_task("check_fourth"), bola_candidate_id=route.candidate_id)
+    fifth = replace(_task("check_fifth"), bola_candidate_id=route.candidate_id)
+    independent = replace(_task("check_inquiries"), bola_candidate_id=other_route.candidate_id)
+    worker = Worker()
+    planner = _FakePlanner([
+        _continue(1, _task("discover")), _continue(2, first),
+        _continue(3, second), _continue(4, third, independent),
+        _continue(5, fourth), _continue(6, fifth),
+        _complete(),
+    ])
+    result, _ = _run(
+        planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA"
+    )
+    assert [intent.id for intent in worker.executed] == [
+        "discover", "check_first", "check_second", "check_inquiries"
+    ]
+    assert {"check_third", "check_fourth", "check_fifth"}.issubset(
+        set(result.skipped_intent_ids)
+    )
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    omission = next(
+        item for item in result.state.incomplete_work
+        if item.intent_id == route.candidate_id
+        and item.reason == "bola_candidate_unassessed"
+    )
+    assert "different route twice" in omission.detail
+    assert result.settlement["assessment"] == "incomplete"
+
+
 def test_bola_planner_revisits_but_new_worker_does_not_close_old_javascript_capture():
     bundle = "https://bank.example/app.js"
 
