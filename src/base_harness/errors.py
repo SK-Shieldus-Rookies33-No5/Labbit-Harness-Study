@@ -33,6 +33,14 @@ class PlanningError(ValueError):
     """계획 또는 결정 생성·검증 실패. `PlannerError`의 공유 기반 예외."""
 
 
+class PlannerError(PlanningError):
+    """The planner failed or proposed an invalid plan; no tasks have started."""
+
+
+class XssWorkflowPlanError(PlannerError):
+    """An XSS verification decision lacks the minimum approved evidence chain."""
+
+
 class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 

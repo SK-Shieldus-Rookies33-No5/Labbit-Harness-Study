@@ -2,7 +2,22 @@
 
 import pytest
 
-from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.auth import (
+    AuthContextError,
+    AuthContextStore,
+    canonical_http_origin,
+    validate_php_session_value,
+)
+
+
+def test_operator_php_session_value_and_origin_normalization():
+    assert validate_php_session_value("abcDEF012345") == "abcDEF012345"
+    assert canonical_http_origin("https://EXAMPLE.test:443/a?q=1") == "https://example.test"
+    for rejected in ("", "short", "abc; Path=/", "PHPSESSID=abcDEF012345", "a\n12345678"):
+        with pytest.raises(AuthContextError, match="Invalid PHPSESSID value") as exc:
+            validate_php_session_value(rejected)
+        if rejected:
+            assert rejected not in str(exc.value)
 
 
 def test_register_and_declare_owned_objects():

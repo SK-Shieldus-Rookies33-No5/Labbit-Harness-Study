@@ -152,6 +152,7 @@
 | 중단 사유 (`stop_reason`) | 목표 결과 (`objective_outcome`) | 종료 코드 |
 |---|---|---|
 | `planner_completed` | 정산에서 필수 기준 충족을 확인하면 `achieved`, 미확인이면 `incomplete` | 0 또는 2 |
+| `verified_goal_achieved` | XSS 실행 목표에서 같은 워커의 검증 도구와 HTTP·브라우저 증거가 정산 기준을 충족하면 `achieved` | 0 |
 | `planner_aborted`, `planner_error`, `worker_failed` | `failed` | 1 |
 | `permission_denied` (policy denial, completed) | existing receipts and required work determine achieved or incomplete | 0 or 2 |
 | `permission_denied` (gate failure, failed) | `failed` | 1 |

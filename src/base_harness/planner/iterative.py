@@ -477,13 +477,29 @@ def run_planner_conversation(
     boundary = uuid4().hex[:16]
     evidence_ids: set[str] = set()
     tool_calls_used = 0
+    previous_graph_key: str | None = None
+    previous_graph_status: ToolStatus | None = None
+    require_decision = max_calls == 0
+    if require_decision:
+        messages.append(
+            Message(
+                "user",
+                "The planner tool-call budget is zero. Return the final JSON decision "
+                "using available evidence or explain why the objective cannot continue.",
+            )
+        )
 
     for step in range(1, max_steps + 1):
         deadline = current_deadline()
         if deadline is not None and deadline.expired():
             raise DeadlineExceeded(f"{deadline.label} deadline exceeded before planner step {step}")
+        if step == max_steps and not require_decision:
+            # A tool call on the final model step would leave no step for the
+            # required JSON decision. Reserve this step even if the graph has
+            # more pages or the model has not used its tool-call allowance.
+            require_decision = True
         try:
-            response = model.complete(messages, tool_schemas)
+            response = model.complete(messages, [] if require_decision else tool_schemas)
         except DeadlineExceeded:
             raise
         except ModelError as exc:
@@ -498,11 +514,63 @@ def run_planner_conversation(
                     f"planner decision did not finish normally: {response.finish_reason}"
                 )
             return response.message.content, step, tool_calls_used
-        if step == max_steps:
-            raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
+        if require_decision:
+            if step == max_steps:
+                raise error_cls(
+                    "planner requested tools when a final decision was required "
+                    "within max_planner_steps_per_round"
+                )
+            # Some model providers still return a tool call after tools=[] was sent.
+            # Close each call with a synthetic result so the next stateless request
+            # has a valid conversation, but never execute it or count it as evidence.
+            messages.append(response.message)
+            for call in response.message.tool_calls:
+                result = ToolResult(
+                    call.id,
+                    call.name,
+                    ToolStatus.SKIPPED,
+                    "Planner tools are unavailable for this round. Return the final "
+                    "JSON decision using the evidence already available.",
+                    synthetic=True,
+                )
+                messages.append(_format_tool_message(call, result, boundary))
+            messages.append(
+                Message(
+                    "user",
+                    "The previous planner tool request was skipped; no tool was executed. "
+                    "Do not request another tool. Output exactly one final JSON decision "
+                    "object for this round, using available evidence or explaining why "
+                    "the objective cannot continue.",
+                )
+            )
+            continue
         messages.append(response.message)
+        repeated_graph = False
+        repeated_failed_graph = False
+        empty_graph = False
         for call in response.message.tool_calls:
-            if tool_calls_used >= max_calls:
+            graph_key = (
+                json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
+                if call.name == "capture_graph" and isinstance(call.arguments, dict)
+                else None
+            )
+            if graph_key is not None and graph_key == previous_graph_key:
+                repeated_failed_graph = previous_graph_status is not ToolStatus.OK
+                result = ToolResult(
+                    call.id,
+                    call.name,
+                    ToolStatus.SKIPPED,
+                    (
+                        "This capture_graph request already failed in this planner round. "
+                        "It was not retried. Return a JSON decision using available evidence "
+                        "without treating the failed graph as an empty graph."
+                        if repeated_failed_graph
+                        else "This capture_graph page was already returned in this planner round. "
+                        "Return a JSON decision using the evidence already available."
+                    ),
+                )
+                repeated_graph = True
+            elif tool_calls_used >= max_calls:
                 result = ToolResult(
                     call.id, call.name, ToolStatus.SKIPPED, "planner tool call budget exhausted"
                 )
@@ -511,7 +579,50 @@ def run_planner_conversation(
                 result = _execute_planner_tool(
                     restricted_executor, call, planner_run_id, evidence_ids, event_sink, step
                 )
+            if graph_key is not None and result.status is not ToolStatus.SKIPPED:
+                previous_graph_key = graph_key
+                previous_graph_status = result.status
+                if result.status is ToolStatus.OK:
+                    try:
+                        graph_page = json.loads(result.content)
+                    except (TypeError, ValueError):
+                        graph_page = None
+                    if (
+                        isinstance(graph_page, dict)
+                        and graph_page.get("edges") == []
+                        and graph_page.get("next_after") == call.arguments.get("after", 0)
+                        and graph_page.get("script_elements_omitted") == 0
+                    ):
+                        empty_graph = True
+            elif graph_key != previous_graph_key:
+                previous_graph_key = None
+                previous_graph_status = None
             messages.append(_format_tool_message(call, result, boundary))
+        if repeated_graph or empty_graph or tool_calls_used >= max_calls:
+            require_decision = True
+            if empty_graph:
+                decision_hint = (
+                    "capture_graph returned a valid empty page with no new observations. "
+                    "Use the objective and scoped target URLs to plan a worker that gathers "
+                    "baseline evidence. Do not query the empty graph again. "
+                )
+            elif repeated_failed_graph:
+                decision_hint = (
+                    "The same failed capture_graph request was skipped. Its failure does not "
+                    "establish that the graph is empty or the target is safe. "
+                )
+            elif tool_calls_used >= max_calls:
+                decision_hint = "The planner tool-call budget is exhausted. "
+            else:
+                decision_hint = "The same capture_graph page was already returned. "
+            messages.append(
+                Message(
+                    "user",
+                    decision_hint
+                    + "No planner tools remain for this round. Return the final JSON decision "
+                    "now; use available evidence or explain why the objective cannot continue.",
+                )
+            )
     raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
 
 

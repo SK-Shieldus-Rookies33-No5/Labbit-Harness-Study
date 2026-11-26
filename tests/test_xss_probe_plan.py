@@ -8,6 +8,7 @@ from html import escape
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from base_harness.tools.builtin.xss.filter_profile import make_calibration
 from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
@@ -22,6 +23,27 @@ from base_harness.types import ToolContext
 MARKER = "MARKER_XSS_2468"
 TARGET = "https://example.invalid:8443/arbitrary/search"
 URL = TARGET + "?view=list&q=" + MARKER + "&lang=ko"
+
+
+def test_probe_plan_schema_exposes_portfolio_limits_and_same_worker_requirement() -> None:
+    tool = xss_probe_plan_tool(TransactionStore())
+    validator = Draft202012Validator(tool.parameters)
+    base = {
+        "mode": "reflected", "marker_call_id": "marker_http",
+        "marker": MARKER, "parameter": "q",
+    }
+    assert validator.is_valid({**base, "max_probes": 3})
+    assert not validator.is_valid({**base, "max_probes": 4})
+    assert validator.is_valid({**base, "payload_portfolio": "expanded", "max_probes": 4})
+    assert not validator.is_valid({
+        **base, "payload_portfolio": "expanded", "max_probes": MAX_EXPANDED_PROBES + 1,
+    })
+    assert validator.is_valid({**base, "mode": "stored", "max_probes": 1})
+    assert not validator.is_valid({**base, "mode": "stored", "max_probes": 2})
+    assert not validator.is_valid({
+        **base, "mode": "stored", "payload_portfolio": "expanded", "max_probes": 1,
+    })
+    assert "same worker run" in tool.description
 
 
 def test_target_normalizes_default_port_and_ipv6() -> None:
@@ -793,6 +815,8 @@ def test_dom_plan_requires_one_fragment_query_marker() -> None:
 def test_foreign_evidence_or_duplicate_query_marker_cannot_plan() -> None:
     foreign, _ = _plan(_record(), run_id="other")
     assert foreign["reason_code"] == "XSS_MARKER_RECORD_MISSING"
+    previous_worker, _ = _plan(_record(), evidence_ids=frozenset())
+    assert previous_worker["reason_code"] == "XSS_MARKER_RECORD_MISSING"
     duplicate, _ = _plan(_record(url=URL + "&q=" + MARKER))
     assert duplicate["reason_code"] == "XSS_MARKER_INPUT_MISMATCH"
 

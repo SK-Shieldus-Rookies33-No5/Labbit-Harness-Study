@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hmac
 import json
 import os
@@ -89,12 +90,33 @@ def keys(master, salt, runs_root):
     return Ed25519PrivateKey.from_private_bytes(material[:32]), AESGCM(material[32:])
 
 
+def regular_fd_path(fd: int, error_code: str) -> Path:
+    """Resolve a regular file descriptor without trusting a caller-supplied path."""
+    try:
+        if sys.platform == "darwin":
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+            if not raw:
+                raise OSError("empty descriptor path")
+            path = Path(os.fsdecode(raw))
+        else:
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if not path.is_absolute():
+            raise OSError("descriptor path is not absolute")
+        path = path.resolve(strict=True)
+        descriptor, target = os.fstat(fd), path.stat()
+        if (descriptor.st_dev, descriptor.st_ino) != (target.st_dev, target.st_ino):
+            raise OSError("descriptor path changed")
+        return path
+    except (OSError, ValueError, UnicodeError):
+        raise VaultError(error_code) from None
+
+
 def reviewer_key(fd, roots):
     if fd < 3:
         raise VaultError("reviewer_key_required")
     info = os.fstat(fd)
     if stat.S_ISREG(info.st_mode):
-        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        path = regular_fd_path(fd, "unsafe_key")
         if (
             info.st_uid != os.geteuid()
             or info.st_mode & 0o077
@@ -158,7 +180,7 @@ def execute(args):
             if sys.stdin.isatty():
                 raise VaultError("original_stream_required")
             if stat.S_ISREG(os.fstat(0).st_mode):
-                supplied_path = Path(os.readlink("/proc/self/fd/0"))
+                supplied_path = regular_fd_path(0, "unsafe_storage")
                 if supplied_path.is_relative_to(runs) or supplied_path.is_relative_to(vault):
                     return {"status": "original_unavailable", "reason": "stored_copy"}
             data = sys.stdin.buffer.read(MAX_BYTES + 1)

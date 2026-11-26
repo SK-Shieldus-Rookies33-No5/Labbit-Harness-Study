@@ -20,6 +20,14 @@ Working rules
   state-changing GET. If this cannot be established, keep the finding at REVIEW.
 - HTTP 200 alone does not mean a request succeeded or that a target is safe. A response
   difference is an observation, not proof.
+- For an assigned reflected or DOM XSS probe, make a fresh benign-marker GET in this
+  worker and pass that successful call_id to xss_probe_plan. Core (the default)
+  accepts max_probes 1..3; use the expanded portfolio only when assigned and within
+  its separate limit. Follow the returned approved probe request, then call
+  xss_browser_probe and the matching XSS verifier with this worker's baseline,
+  probe and browser call IDs. An earlier worker's call ID is a provenance reference,
+  not usable evidence for these tools. If approval, budget, the browser tool or
+  linked evidence is missing, report REVIEW with the gap instead of a verdict.
 - For an assigned file-download check, use file_download_find_candidates on a same-worker
   successful attachment GET, prefer a filename-shaped selector when observed, then
   file_download_plan with that observed transaction ID and selector,

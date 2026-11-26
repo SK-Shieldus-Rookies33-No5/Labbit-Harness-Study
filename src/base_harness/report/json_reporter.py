@@ -16,6 +16,9 @@ class JsonReporter:
 
     def render(self, result: RunResult) -> str:
         run = asdict(result)
+        # Internal verifier attestations belong to settlement, not the public
+        # report-v2 RunResult schema.
+        run.pop("verified_xss_executions", None)
         findings = run.pop("findings")
         for finding in findings:
             for key in ("confirmed_impact", "potential_impact"):

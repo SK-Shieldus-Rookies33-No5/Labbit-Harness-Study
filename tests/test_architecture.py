@@ -21,6 +21,8 @@ SHARED = {
     "run_db",
     "sqlite_snapshot",
     "documents",
+    "auth_contract",
+    "xss_workflow",
 }
 MODULES = [
     "model",

@@ -26,7 +26,7 @@ JOURNAL_BYTES = b"synthetic nonempty rollback journal"
 def _digests(root):
     return {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(root.glob("traffic.sqlite3*"))
+        for p in sorted(root.glob("run.sqlite3*"))
     }
 
 
@@ -85,8 +85,8 @@ def test_journal_created_during_private_wal_copy_is_reported(tmp_path, monkeypat
 
 def test_journal_during_wal_copy_reaches_http_reason(stack, tmp_path, monkeypatch):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
-    journal = root / "traffic.sqlite3-journal"
+    db = root / "run.sqlite3"
+    journal = root / "run.sqlite3-journal"
     private = _private_dir(tmp_path, monkeypatch)
     writer = TrafficStore(db)
     try:
@@ -131,11 +131,11 @@ def test_journal_during_wal_copy_reaches_http_reason(stack, tmp_path, monkeypatc
 
 
 def _make_journal(root):
-    (root / "traffic.sqlite3-journal").write_bytes(JOURNAL_BYTES)
+    (root / "run.sqlite3-journal").write_bytes(JOURNAL_BYTES)
 
 
 def _checkpoint_write(root):
-    with closing(sqlite3.connect(root / "traffic.sqlite3")) as conn, conn:
+    with closing(sqlite3.connect(root / "run.sqlite3")) as conn, conn:
         conn.execute(
             "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,source,"
             "created_at,method,url,status_code,record_json) VALUES "
@@ -154,9 +154,9 @@ def _checkpoint_write(root):
 )
 def test_report_busy_raised_mid_read_keeps_reason(stack, monkeypatch, interfere, expected):
     _, client, root = stack
-    db = root / "traffic.sqlite3"
+    db = root / "run.sqlite3"
     # Precondition: no WAL content, so the report reader uses the sidecar-free snapshot path.
-    wal = root / "traffic.sqlite3-wal"
+    wal = root / "run.sqlite3-wal"
     assert not wal.exists() or wal.stat().st_size == 0
     assert db.exists()
     original = TrafficStore.last_seq
@@ -196,4 +196,4 @@ def test_report_busy_raised_mid_read_keeps_reason(stack, monkeypatch, interfere,
         assert f'"reason": "{reason}"' in persisted and f'"next_action": "{action}"' in persisted
         assert f"저장소 대기 사유: {reason}, 후속 조치: {action}" in markdown
     if interfere is _make_journal:
-        assert (root / "traffic.sqlite3-journal").read_bytes() == JOURNAL_BYTES
+        assert (root / "run.sqlite3-journal").read_bytes() == JOURNAL_BYTES
