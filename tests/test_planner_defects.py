@@ -156,10 +156,10 @@ def _complete() -> PlannerDecision:
     return PlannerDecision(0, PlannerAction.COMPLETE, "done")
 
 
-def _run(planner, worker, constraints: RunConstraints):
+def _run(planner, worker, constraints: RunConstraints, *, objective: str = "Goal"):
     events: list[EngineEvent] = []
     engine = ExplorationEngine(planner, worker)
-    result = engine.run(ObjectiveSpec("Goal", constraints=constraints), on_event=events.append)
+    result = engine.run(ObjectiveSpec(objective, constraints=constraints), on_event=events.append)
     return result, events
 
 
@@ -1087,7 +1087,7 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
         _continue(5, second), _complete(), _complete(),
     ])
     worker = Worker()
-    result, _ = _run(planner, worker, RunConstraints(max_rounds=7))
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA")
     assert [item.id for item in worker.executed] == [
         "discover", "check_transactions", "check_limit"
     ]
@@ -1117,7 +1117,9 @@ def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue()
             )
 
     planner = _FakePlanner([_continue(1, _task("discover")), _complete(), _complete()])
-    result, _ = _run(planner, Worker(), RunConstraints(max_rounds=3))
+    result, _ = _run(
+        planner, Worker(), RunConstraints(max_rounds=3), objective="Check BOLA"
+    )
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
     assert any(
         item.intent_id == route.candidate_id and item.reason == "bola_candidate_unassessed"
@@ -1175,7 +1177,7 @@ def test_bola_budget_stop_records_unassessed_route():
 
     result, _ = _run(
         _FakePlanner([_continue(1, _task("discover"))]), Worker(),
-        RunConstraints(max_rounds=1),
+        RunConstraints(max_rounds=1), objective="Check BOLA",
     )
     omission = next(
         item for item in result.state.incomplete_work
@@ -1196,7 +1198,7 @@ def test_bola_candidate_cap_keeps_terminal_coverage_incomplete():
 
     result, _ = _run(
         _FakePlanner([_continue(1, _task("discover"))]), Worker(),
-        RunConstraints(max_rounds=1),
+        RunConstraints(max_rounds=1), objective="Check BOLA",
     )
     omissions = [
         item for item in result.state.incomplete_work
@@ -1207,6 +1209,36 @@ def test_bola_candidate_cap_keeps_terminal_coverage_incomplete():
     assert result.settlement["assessment"] == "incomplete"
     assert result.settlement["reason"] == "coverage_unfinished"
     assert result.settlement["objective_outcome"] == "incomplete"
+
+
+def test_general_api_inventory_does_not_activate_bola_coverage():
+    route = BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            return replace(
+                artifact,
+                summary=replace(
+                    artifact.summary,
+                    discovered_bola_candidates=(route,),
+                    observed_js_captures=(
+                        BolaJsCapture("bundle", "https://bank.example/app.js"),
+                    ),
+                    bola_candidate_omitted_count=1,
+                ),
+            )
+
+    worker = Worker()
+    planner = _FakePlanner([_continue(1, _task("discover")), _complete()])
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=3))
+    assert [item.id for item in worker.executed] == ["discover"]
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert not any(item.reason.startswith("bola_") for item in result.state.incomplete_work)
+    assert result.settlement["reason"] != "coverage_unfinished"
 
 
 def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_fatal(

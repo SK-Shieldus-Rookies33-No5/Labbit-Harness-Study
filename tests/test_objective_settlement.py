@@ -78,6 +78,17 @@ def test_bola_coverage_omission_prevents_complete_settlement(tmp_path):
     assert decision["unfinished"] == ["bola-candidate-cap:worker"]
 
 
+def test_general_inventory_without_bola_obligation_can_achieve(tmp_path):
+    store = start(tmp_path)
+    send(store, "table", CSV)
+    send(store, "summary", summary())
+    decision = finish(store)
+    assert decision["validations"]["table"] == "valid"
+    assert decision["validations"]["summary"] == "valid"
+    assert decision["assessment"] == "complete"
+    assert decision["objective_outcome"] == "achieved"
+
+
 def test_manager_first_settlement_requires_worker_completion(tmp_path):
     class ReceiptOnly:
         def run(self, spec, *, run_id, settlement_store, **kwargs):

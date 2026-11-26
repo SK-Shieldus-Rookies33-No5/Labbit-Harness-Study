@@ -45,7 +45,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from base_harness.bola_coverage import candidate_attempts, inventory_gaps
+from base_harness.bola_coverage import (
+    bola_assessment_active,
+    candidate_attempts,
+    inventory_gaps,
+)
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
     Clock,
@@ -778,8 +782,14 @@ class ExplorationEngine:
                 break
 
             if decision.action is PlannerAction.COMPLETE:
-                pending = _pending_bola_candidates(acc)
-                inventory_pending = inventory_gaps(acc.build_state(), objective_spec.objective)
+                bola_active = bola_assessment_active(
+                    acc.build_state(), objective_spec.objective
+                )
+                pending = _pending_bola_candidates(acc) if bola_active else ()
+                inventory_pending = (
+                    inventory_gaps(acc.build_state(), objective_spec.objective)
+                    if bola_active else ()
+                )
                 open_work = pending + tuple(
                     f"inventory:{worker_id}:{transaction_id}"
                     for _intent_id, worker_id, transaction_id, _url in inventory_pending
@@ -1149,7 +1159,8 @@ class ExplorationEngine:
                 coverage_unfinished=[
                     w.intent_id
                     for w in final_state.incomplete_work
-                    if w.reason in {
+                    if bola_assessment_active(final_state, objective_spec.objective)
+                    and w.reason in {
                         "bola_candidate_unassessed",
                         "bola_inventory_unfinished",
                         "bola_candidate_limit",
@@ -2159,6 +2170,8 @@ def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
 def _record_bola_omissions(
     acc: Any, spec: ObjectiveSpec, round_index: int, blocker: str
 ) -> None:
+    if not bola_assessment_active(acc.build_state(), spec.objective):
+        return
     existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
     pending = set(_pending_bola_candidates(acc))
     for candidate in acc.bola_candidates:

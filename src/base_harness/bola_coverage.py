@@ -54,16 +54,28 @@ def candidate_attempts(state: ExplorationState) -> dict[str, IntentExecutionSumm
     return attempts
 
 
+def bola_assessment_active(state: ExplorationState, objective: str) -> bool:
+    """Activate BOLA coverage only when the run explicitly schedules or requests it."""
+    return bool(
+        re.search(r"(?<![A-Za-z0-9])(?:BOLA|IDOR)(?![A-Za-z0-9])", objective, re.I)
+        or any(
+            intent.profile_id == "bola_idor"
+            for decision in state.decisions
+            for intent in decision.intents
+        )
+        or any(
+            activity.tool_name.startswith("bola_")
+            for summary in state.summaries
+            for activity in summary.tool_activities
+        )
+    )
+
+
 def inventory_gaps(
     state: ExplorationState, objective: str
 ) -> tuple[tuple[str, str, str, str], ...]:
     """A successful JavaScript fetch is a discovery lead until inventoried in that worker."""
-    requested = "bola" in objective.lower() or "idor" in objective.lower() or any(
-        intent.profile_id == "bola_idor"
-        for decision in state.decisions
-        for intent in decision.intents
-    )
-    if not requested:
+    if not bola_assessment_active(state, objective):
         return ()
     gaps: list[tuple[str, str, str, str]] = []
     for summary in state.summaries:
