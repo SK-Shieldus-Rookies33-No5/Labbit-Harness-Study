@@ -1249,6 +1249,7 @@ def test_repeated_unindexed_bola_inventories_stop_incomplete():
                 artifact,
                 summary=replace(
                     artifact.summary,
+                    final_text="",
                     bola_inventory_secret_blocked=True,
                     observed_js_captures=(
                         BolaJsCapture("bundle", "https://bank.example/app.js"),
@@ -1269,6 +1270,78 @@ def test_repeated_unindexed_bola_inventories_stop_incomplete():
         item.reason == "bola_inventory_secret_blocked" for item in result.state.incomplete_work
     )
     assert result.settlement["assessment"] == "incomplete"
+
+
+def test_blocked_bola_inventories_do_not_hide_independent_round_progress():
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            if intent.id == "independent":
+                return artifact
+            return replace(
+                artifact,
+                summary=replace(
+                    artifact.summary,
+                    final_text="",
+                    bola_inventory_secret_blocked=True,
+                ),
+            )
+
+    worker = Worker()
+    planner = _FakePlanner([
+        _continue(1, _task("inventory_1")),
+        _continue(2, _task("independent"), _task("inventory_2"), _task("inventory_3")),
+        _complete(),
+    ])
+    result, _ = _run(
+        planner, worker, RunConstraints(max_rounds=4, max_concurrency=1),
+        objective="Check BOLA",
+    )
+    assert [item.id for item in worker.executed] == [
+        "inventory_1", "independent", "inventory_2", "inventory_3",
+    ]
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert not any(
+        item.reason == "bola_inventory_secret_blocked" for item in result.state.incomplete_work
+    )
+
+
+def test_blocked_inventory_leaves_other_observed_bola_candidate_attemptable():
+    route = BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            if intent.id == "discover":
+                return replace(
+                    artifact,
+                    summary=replace(artifact.summary, discovered_bola_candidates=(route,)),
+                )
+            return replace(
+                artifact,
+                summary=replace(
+                    artifact.summary, final_text="", bola_inventory_secret_blocked=True,
+                ),
+            )
+
+    worker = Worker()
+    planner = _FakePlanner([
+        _continue(1, _task("discover")),
+        _continue(2, _task("inventory_1")),
+        _continue(3, _task("inventory_2")),
+        _continue(4, _task("try_other_candidate")),
+    ])
+    result, _ = _run(
+        planner, worker, RunConstraints(max_rounds=4, max_no_progress_rounds=4),
+        objective="Check BOLA",
+    )
+    assert [item.id for item in worker.executed] == [
+        "discover", "inventory_1", "inventory_2", "try_other_candidate",
+    ]
+    assert result.stop_reason is EngineStopReason.MAX_ROUNDS
 
 
 def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_fatal(

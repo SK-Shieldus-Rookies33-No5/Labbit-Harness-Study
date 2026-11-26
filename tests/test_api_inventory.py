@@ -575,6 +575,43 @@ def test_inventory_withholds_when_durable_capture_was_not_secret_indexed(tmp_pat
         sink.close()
 
 
+def test_inventory_withholds_proxy_injected_auth_missing_from_tool_record(tmp_path):
+    sink = TrafficStore(tmp_path / "traffic.sqlite3")
+    try:
+        store = TransactionStore(durable_sink=sink)
+        store.bind_worker("first", "main", "authenticated-read")
+        proxied = record("proxied", "https://bank.example/api/me", "{}")
+        proxied["request"]["headers"] = [
+            {"name": "Authorization", "value": "Bearer proxy-only-secret"}
+        ]
+        sink.append(
+            run_id="main", intent_id="authenticated-read", worker_run_id="first",
+            record=proxied, source="proxy", context_scope="first",
+        )
+        tool_record = record("proxied", "https://bank.example/api/me", "{}")
+        tool_record["request"]["auth_context_id"] = "ctx-1"
+        store.add("first", tool_record)
+        assert store.run_secret_index_state("first") == (False, 1)
+        store.discard("first")
+        store.bind_worker("second", "main", "inventory")
+        store.add("second", record(
+            "current", "https://bank.example/app.js",
+            'Q("GET", `/api/proxy-only-secret/${accountId}`);'
+            'Q("GET", `/api/accounts/${accountId}`);',
+            "application/javascript",
+        ))
+        data = json.loads(api_inventory_tool(store).handler(
+            {"origin": "https://bank.example"},
+            ToolContext("second", "inventory", frozenset({"current"})),
+        ).content)
+        assert data["endpoints"] == []
+        assert data["analysis_status"] == "partial"
+        assert "run-wide secret coverage is incomplete" in " ".join(data["issues"])
+        assert "proxy-only-secret" not in json.dumps(data)
+    finally:
+        sink.close()
+
+
 def test_inventory_result_limit_keeps_safe_candidates_when_captures_are_complete():
     store = TransactionStore()
     store.add("worker", record(

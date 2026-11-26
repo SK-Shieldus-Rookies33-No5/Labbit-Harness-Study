@@ -1067,12 +1067,20 @@ class ExplorationEngine:
                 notify_state()
                 break
 
+            recent_inventory_summaries = [
+                summary
+                for summary in acc.summaries
+                if summary.round_index in {round_index - 1, round_index}
+            ]
             if (
                 bola_assessment_active(acc.build_state(), objective_spec.objective)
-                and len(acc.summaries) >= 2
+                and not round_outcome.progressed
+                and not _pending_bola_candidates(acc)
+                and {summary.round_index for summary in recent_inventory_summaries}
+                == {round_index - 1, round_index}
                 and all(
-                    summary.bola_inventory_secret_blocked
-                    for summary in acc.summaries[-2:]
+                    summary.bola_inventory_secret_blocked and not summary.progressed
+                    for summary in recent_inventory_summaries
                 )
             ):
                 acc.add_incomplete(

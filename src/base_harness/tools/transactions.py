@@ -262,6 +262,7 @@ class TransactionStore:
             if transaction_id in self._runs.get(run_id, {}):
                 raise ValueError(f"duplicate transaction_id in run {run_id!r}: {transaction_id!r}")
             sink = self._durable_sink
+            already_proxied = False
             if sink is not None:
                 binding = self._worker_bindings.get(run_id)
                 if binding is not None:
@@ -272,7 +273,6 @@ class TransactionStore:
                     durable_intent_id = str(record.get("intent_id") or "")
                     durable_worker_run_id = str(record.get("worker_run_id") or run_id)
 
-                already_proxied = False
                 get_fn = getattr(sink, "get", None)
                 if callable(get_fn):
                     existing = get_fn(
@@ -299,6 +299,11 @@ class TransactionStore:
                 index = _RunSecretIndex()
                 self._run_secret_indices[parent_run_id] = index
             index.add(record)
+            if already_proxied:
+                # The proxy captured the actual wire request first. This tool record
+                # can lack proxy-visible credentials, including injected auth headers.
+                # Its fingerprint count must never certify that proxy capture.
+                index.complete = False
             first_worker, multiple = self._run_capture_workers.get(parent_run_id, (run_id, False))
             self._run_capture_workers[parent_run_id] = (
                 first_worker, multiple or first_worker != run_id
