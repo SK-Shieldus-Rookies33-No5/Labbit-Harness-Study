@@ -536,7 +536,10 @@ def load_revision_view(
                     raise RevisionReadError(404, "revision_not_found")
                 meta = metas[revision]
                 return _view(
-                    archive.report(run_id, "json", revision, limit=input_limit or MAX_REPORT)
+                    archive.report(
+                        run_id, "json", revision, limit=input_limit or MAX_REPORT,
+                        validate_traffic=True,
+                    )
                     if legacy_dir is None
                     else _archive_bytes(legacy_dir, run_dir, meta, input_limit),
                     meta,

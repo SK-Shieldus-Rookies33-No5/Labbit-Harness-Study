@@ -18,8 +18,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from base_harness.errors import RunStoreUnreadable
+from base_harness.errors import RevisionReadError, RunStoreUnreadable, TrafficSchemaError
 from base_harness.sqlite_snapshot import copy_wal_snapshot
+from base_harness.traffic.store import validate_approval_traffic_schema
 
 NAME = "run.sqlite3"
 VERSION = 1
@@ -27,6 +28,13 @@ MAX_REPORT = 32 << 20
 MAX_EVENT = 1 << 20
 MAX_BACKUP = 4 << 30
 _PUBLICATION = ContextVar("archive_publication", default=None)
+
+
+def validate_revision_traffic_schema(db):
+    try:
+        validate_approval_traffic_schema(db)
+    except TrafficSchemaError as exc:
+        raise RevisionReadError(422, "revision_unreadable") from exc
 
 
 # Retrospective review is deliberately independent of RunDB.connect and the
@@ -395,10 +403,13 @@ class RunDBReviewReader:
             except sqlite3.Error:
                 self._check(operation, deadline)
                 raise ReviewFailure("unavailable") from None
+            except TrafficSchemaError:
+                raise ReviewFailure("unavailable") from None
 
     def _validate(self, db, operation):
         if operation == "capture":
-            _review_traffic_schema(db)
+            if not validate_approval_traffic_schema(db):
+                _review_traffic_schema(db)
         elif operation == "events":
             _review_integer_key(db, "public_events", "seq")
         elif operation == "revisions":
@@ -455,6 +466,8 @@ class RunDBReviewReader:
                 refs = selection.refs(operation)
                 if refs:
                     self._validate(db, operation)
+                elif operation == "capture" and operation in selection.operations:
+                    validate_approval_traffic_schema(db)
                 for ref in refs:
                     self._check(None, deadline)
                     self._item(db, operation, ref)
@@ -501,6 +514,8 @@ class RunDBReviewReader:
             else:
                 if refs:
                     self._validate(db, operation)
+                elif operation == "capture":
+                    validate_approval_traffic_schema(db)
                 content = self._page(db, operation, refs, start, limit, cap, deadline)
         with self.guard.delivery(operation):
             self._check(operation, deadline)
@@ -1028,6 +1043,8 @@ class RunDB:
             db.execute("BEGIN")
             self.identity(db, run)
             head, start, end = db.execute("SELECT head,started_at,ended_at FROM archive").fetchone()
+            if head is not None:
+                validate_revision_traffic_schema(db)
             (last,) = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
             status = outcome = stop = missing = reason = None
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
@@ -1058,7 +1075,10 @@ class RunDB:
 
     def traffic(self, run, worker, transaction):
         with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
+            validate_approval_traffic_schema(db)
             row = db.execute(
                 "SELECT record_json FROM traffic_entries WHERE run_id=? AND "
                 "worker_run_id=? AND transaction_id=?",
@@ -1078,7 +1098,10 @@ class RunDB:
         ):
             raise ValueError("invalid capture graph cursor or limit")
         with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
+            validate_approval_traffic_schema(db)
             rows = []
             if db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='traffic_entries'"
@@ -1168,10 +1191,12 @@ class RunDB:
                 for row in db.execute("SELECT body FROM public_revalidation ORDER BY rowid")
             ]
 
-    def report(self, run, fmt, revision=None, *, limit=MAX_REPORT):
+    def report(self, run, fmt, revision=None, *, limit=MAX_REPORT, validate_traffic=False):
         if fmt not in ("json", "markdown"):
             raise ValueError("unknown public report format")
         with self.connect() as db:
+            if validate_traffic and not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
             row = db.execute(
                 f"SELECT length({fmt}), CASE WHEN length({fmt})<=? THEN {fmt} END "
@@ -1182,6 +1207,8 @@ class RunDB:
                 raise KeyError("report revision not published")
             if row[1] is None:
                 raise ValueError("report exceeds read limit")
+            if validate_traffic:
+                validate_revision_traffic_schema(db)
             return row[1]
 
     def result(self, run, *, revision=None):
@@ -1230,6 +1257,7 @@ class RunDB:
                 raise KeyError("report revision not published")
             if row[0] is None:
                 raise ValueError("report exceeds read limit")
+            validate_revision_traffic_schema(db)
             doc = json.loads(row[0])
             ref = (doc.get("settlement") or {}).get("id")
             decision = db.execute(

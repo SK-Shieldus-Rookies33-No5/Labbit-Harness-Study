@@ -33,6 +33,7 @@ from base_harness.types import freeze_mapping
 
 TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
 TRAFFIC_DB_USER_VERSION = 1
+APPROVAL_WORKFLOW_VERSION = "approval-workflow-v1"
 RECORD_SCHEMA_VERSION = "base-harness-tx-1"
 TIMING_DEFINITION = (
     "요청 전송 시작부터 응답 본문 수신 완료(또는 수신 상한 도달)까지의 클라이언트 측 시간. "
@@ -40,6 +41,7 @@ TIMING_DEFINITION = (
 )
 
 _DEFAULT_MAX_SEARCH_LIMIT = 500
+_TRAFFIC_KEY = ("run_id", "worker_run_id", "transaction_id")
 _EXPECTED_COLUMNS = frozenset(
     {
         "seq",
@@ -217,6 +219,95 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
     db.execute(f"PRAGMA main.user_version = {TRAFFIC_DB_USER_VERSION}")
 
 
+def _verify_traffic_schema(db: sqlite3.Connection, version: int) -> dict:
+    meta = db.execute(
+        "SELECT value FROM main.traffic_meta WHERE key='schema_version'"
+    ).fetchone()
+    columns = {row[1]: row for row in db.execute("PRAGMA main.table_info(traffic_entries)")}
+    if (
+        version != TRAFFIC_DB_USER_VERSION
+        or meta != (TRAFFIC_DB_SCHEMA_VERSION,)
+        or not _EXPECTED_COLUMNS.issubset(columns)
+    ):
+        raise TrafficSchemaError("incompatible traffic store schema")
+    return columns
+
+
+def _has_seq_primary_key(columns: dict, indexes: list) -> bool:
+    primary_key = [(row[1], row[2].upper()) for row in columns.values() if row[5]]
+    # INTEGER PRIMARY KEY DESC creates a separate PK index and is not a rowid alias.
+    return primary_key == [("seq", "INTEGER")] and not any(row[3] == "pk" for row in indexes)
+
+
+def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
+    """Validate the approval traffic component in the caller's existing read snapshot."""
+    if db.execute(
+        "SELECT count(*) FROM main.sqlite_schema WHERE type='table' "
+        "AND name IN ('archive', 'runs')"
+    ).fetchone() != (2,):
+        return False
+    archive_columns = {row[1] for row in db.execute("PRAGMA main.table_info(archive)")}
+    runs_columns = {row[1] for row in db.execute("PRAGMA main.table_info(runs)")}
+    if not {"singleton", "run"} <= archive_columns or not {"run", "version"} <= runs_columns:
+        return False
+    if not db.execute(
+        "SELECT 1 FROM main.archive AS a JOIN main.runs AS r ON r.run=a.run COLLATE BINARY "
+        "WHERE a.singleton=1 AND r.version=? COLLATE BINARY LIMIT 1",
+        (APPROVAL_WORKFLOW_VERSION,),
+    ).fetchone():
+        return False
+
+    try:
+        tables = {
+            row[1] for row in db.execute("PRAGMA main.table_list")
+            if row[2] == "table"
+        }
+        if not {"traffic_entries", "traffic_meta", "capture_script_elements"} <= tables:
+            raise TrafficSchemaError("approval archive is missing required traffic tables")
+
+        meta = {row[1]: row for row in db.execute("PRAGMA main.table_info(traffic_meta)")}
+        if (
+            not {"key", "value"} <= meta.keys()
+            or [(row[1], row[2].upper()) for row in meta.values() if row[5]] != [("key", "TEXT")]
+            or meta["value"][2].upper() != "TEXT"
+            or not meta["value"][3]
+        ):
+            raise TrafficSchemaError("incompatible approval traffic metadata schema")
+        (version,) = db.execute("PRAGMA main.user_version").fetchone()
+        columns = _verify_traffic_schema(db, version)
+        indexes = db.execute("PRAGMA main.index_list(traffic_entries)").fetchall()
+        if not _has_seq_primary_key(columns, indexes):
+            raise TrafficSchemaError("incompatible approval traffic sequence key")
+        if not all(columns[column][3] for column in _TRAFFIC_KEY) or not any(
+            tuple(row[2] for row in db.execute(
+                "SELECT * FROM pragma_index_info(?, 'main') ORDER BY seqno", (index[1],)
+            )) == _TRAFFIC_KEY
+            for index in indexes if index[2] and not index[4]
+        ):
+            raise TrafficSchemaError("incompatible approval traffic composite key")
+
+        scripts = {
+            row[1]: row
+            for row in db.execute("PRAGMA main.table_info(capture_script_elements)")
+        }
+        if (
+            not _has_seq_primary_key(
+                scripts, db.execute("PRAGMA main.index_list(capture_script_elements)").fetchall()
+            )
+            or "nodes" not in scripts
+            or scripts["nodes"][2].upper() != "TEXT"
+            or not scripts["nodes"][3]
+        ):
+            raise TrafficSchemaError("incompatible approval capture_script_elements schema")
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT,
+        ):
+            raise
+        raise TrafficSchemaError("invalid approval traffic schema") from exc
+    return True
+
+
 class TrafficStore:
     """Thread-safe SQLite durable store for masked, correlated, bounded HTTP traffic."""
 
@@ -310,6 +401,8 @@ class TrafficStore:
         try:
             if read_only and not memory:
                 self._conn.execute("BEGIN")
+                if validate_approval_traffic_schema(self._conn):
+                    return
                 version = self._conn.execute("PRAGMA user_version").fetchone()[0]
                 if version == 0 and self._conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE name='archive'"
@@ -325,18 +418,7 @@ class TrafficStore:
                     self._snapshot_stat = None
                     self._connect(":memory:",read_only=False,memory=True)
                     return
-                meta = self._conn.execute(
-                    "SELECT value FROM traffic_meta WHERE key='schema_version'"
-                ).fetchone()
-                columns = {
-                    row[1] for row in self._conn.execute("PRAGMA table_info(traffic_entries)")
-                }
-                if (
-                    version != TRAFFIC_DB_USER_VERSION
-                    or meta != (TRAFFIC_DB_SCHEMA_VERSION,)
-                    or not _EXPECTED_COLUMNS.issubset(columns)
-                ):
-                    raise TrafficSchemaError("incompatible traffic store schema")
+                _verify_traffic_schema(self._conn, version)
             else:
                 self._init_and_verify_schema()
         except Exception as exc:

@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 23:32 KST (UTC+09:00)
+수정 일시: 2026-11-26 23:42 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -218,3 +218,26 @@ Claude 독립 구현 검토(task_de6e5c554250)는 b246d79를 승인했다. 별�
 - **11월 25일 — 연결 상한 테스트의 순서 경합.** 서버는 응답 전송 뒤 핸들러가 끝날 때 연결 슬롯을 반환한다. 경로·마스킹 검사는 기본 서버에서 실행하고, 상한 검사는 별도 서버에서 유휴 연결의 슬롯 점유를 확인한 뒤 두 번째 연결을 연다. 수정된 테스트를 `uv run --offline python`에서 매번 새 임시 디렉터리로 직접 200회 호출했다. 실패는 0회였고, 매회 상한 1에서 503 `too_many_connections`, 상한 2에서 200을 확인했다.
 
 새 사건은 해당 주제의 끝에 추가한다. **어떤 버전에서 누가 무엇을 관찰했는지**, 수정 후 **어떤 조건에서 무엇을 다시 확인했는지**를 구분한다. 원인을 아직 모르면 증상만 남기고, 후속 검증이 생기면 원래 기록에 연결한다.
+
+### 11월 26일 — 닫힌 승인 공개 아카이브의 거래 스키마 읽기 검증
+
+설계 `3d81594`와 `6ae6359`, 구현 기준 `4f101e3`를 적용한다. 공개 저장 계층은 동일한 읽기 스냅샷의 `main.archive.run`에 귀속되는 `main.runs.version`으로 승인 DB를 식별한다. 인수 기준은 다음과 같다. [공개 거래 설계](../engineering/settlement-publication-design.md#승인-공개-거래-스키마)
+
+- 정상 빈 승인 거래 표는 0건으로 읽는다. 닫힌 DB를 원래 폴더와 분리한 뒤 고정한 보고서 원문과 공개 거래 참조·행을 대조한다.
+- 승인 DB의 거래 버전, 필수 표·열, 순번 기본키, 거래 키의 `NOT NULL` 및 비부분 복합 고유 키가 잘못되면 직접 조회는 `TrafficSchemaError`, 도구는 `unavailable`, 구조 조회는 `revision_unreadable`을 반환한다. 거래가 없을 때도 검사를 실행한다.
+- 허용·거부 뒤 원본 DB와 사이드카의 바이트 및 디렉터리 내용을 대조한다. 명시 v2, 버전 열 없는 DB와 보고서 전용 DB의 기존 읽기 결과와 오류를 대조한다. [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+거래 저장 계층의 기존 버전·필수 열 검사를 공유하고 승인 모드에서만 구조 검사를 확장했다. 거래 검색과 단건 조회, 공개 그래프 및 아카이브 도구가 결과를 내기 전에 같은 연결의 스냅샷에서 검사한다. 상세·회고·결과·게시 헤드 요약은 스키마 오류를 `revision_unreadable`로 전달한다. 원문 내보내기는 기존 BLOB 읽기를 사용한다. 닫힌 DB를 조회하는 캡처 도구는 분리 아카이브의 기존 연결 경로에서 사이드카 생성 없이 읽었다. [거래 저장 계층](../../src/base_harness/traffic/store.py) · [공개 아카이브](../../src/base_harness/run_db.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite를 닫고 원래 디렉터리에서 옮겨 검증했다. 정상 빈 거래의 단건 조회와 검색, 고정 거래 키·공개 행·보고서 원문·공급 참조, 스키마 손상 거부, 기존 롤백 저널의 바이트 보존을 관찰했다. TEMP·ATTACH의 동명 객체는 `main` 판별을 바꾸지 않았다. HTTP 매핑은 소켓을 열지 않고 처리기를 호출해 정상 200과 손상 500 `traffic_store_unreadable`을 확인했다. 승인 규칙셋의 식별과 거래 검증을 시험하도록 리비전 본문에는 기존 조회기가 해석하는 형식을 사용했다. [합성 조회 시험](../../tests/test_approval_traffic_read.py)
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_traffic.py tests/test_run_db_snapshot.py \
+  tests/test_run_archive_tools.py tests/test_capture_graph.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_retrospective_cli.py tests/test_portable_run.py \
+  tests/test_traffic_audit_wait_reasons.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py
+```
+
+새 사례 29건이 통과했다. 기준 소스를 별도 디렉터리에 풀어 새 검증 함수의 직접 시험 두 건을 제외하고 실행했을 때 23건 실패, 4건 통과였다. 위 명령은 200건 통과와 기존 실패 한 건을 기록했다. `test_report_busy_raised_mid_read_keeps_reason[journal]`은 기준에서도 기대한 200 대신 동일한 503 응답을 재현했다. 그 사례만 제외한 재실행에서 200건이 통과했다. 변경 파일의 Ruff 검사에는 `retrospective_accounting.py`에서 기준과 동일한 기존 지적 아홉 건이 남았다. `git diff --check`는 통과했다. 승인 게시·재개·평가 가져오기, 승인 모드의 리비전 본문 계약과 전체 스위트는 후속 검증 범위다. 독립 구현 검토를 기다린다.

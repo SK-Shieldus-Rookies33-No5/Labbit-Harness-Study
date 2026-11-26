@@ -12,7 +12,7 @@ from pathlib import Path
 
 from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output, sanitize_output_text
-from base_harness.run_db import MAX_EVENT, MAX_REPORT, VERSION
+from base_harness.run_db import MAX_EVENT, MAX_REPORT, VERSION, validate_revision_traffic_schema
 from base_harness.types import ObjectiveOutcome, ToolStatus, Verdict
 
 from .exporter import EXPORT_SCHEMA_VERSION
@@ -91,7 +91,9 @@ def _one(rows: sqlite3.Cursor) -> tuple | None:
     return row
 
 
-def _read_report(db: sqlite3.Connection, run_id: str, revision: int) -> _Report | None:
+def _read_report(
+    db: sqlite3.Connection, run_id: str, revision: int, *, validate_traffic: bool = False,
+) -> _Report | None:
     row = _one(db.execute(
         "SELECT length(CAST(json AS BLOB)), "
         "CASE WHEN length(CAST(json AS BLOB))<=? AND typeof(json)='blob' THEN json END, "
@@ -106,6 +108,8 @@ def _read_report(db: sqlite3.Connection, run_id: str, revision: int) -> _Report 
         raise RevisionReadError(413, "export_too_large")
     if not isinstance(data, bytes) or not isinstance(raw_meta, bytes):
         raise _query_error()
+    if validate_traffic:
+        validate_revision_traffic_schema(db)
     doc, meta = _decode_json(data), _decode_json(raw_meta)
     _validate_revision_identity(doc, run_id, revision)
     if (
@@ -236,7 +240,7 @@ def _read_inputs(path: Path, run_id: str, revision: int) -> tuple[_Report, _Repo
                 raise RevisionReadError(409, "revision_identity_mismatch")
             if type(identity[1]) is not int or identity[1] != VERSION:
                 raise RevisionReadError(422, "revision_schema_unsupported")
-            evaluated = _read_report(db, run_id, revision)
+            evaluated = _read_report(db, run_id, revision, validate_traffic=True)
             if evaluated is None:
                 raise RevisionReadError(404, "revision_not_found")
             baseline = _read_report(db, run_id, 0) if revision else evaluated

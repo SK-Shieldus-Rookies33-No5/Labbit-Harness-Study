@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_bytes
 
+from base_harness.errors import RevisionReadError
 from base_harness.run_db import (
     REVIEW_OPERATIONS,
     ReviewArchive,
@@ -257,7 +258,6 @@ def main(argv=None):
             command.add_argument("--revision", type=_integer(0, 9999), required=True)
     args = parser.parse_args(argv)
     if args.command == "retrospective":
-        from base_harness.errors import RevisionReadError
         from base_harness.report.retrospective_accounting import load_retrospective_accounting
 
         try:
@@ -334,6 +334,8 @@ def main(argv=None):
             sys.stdout.buffer.write(data)
             return 0
         print(json.dumps(result, allow_nan=False))
+    except RevisionReadError as error:
+        parser.exit(1, f"run-db: {error.code}\n")
     except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         parser.exit(1, "run-db: cannot read public archive\n")
     return 0

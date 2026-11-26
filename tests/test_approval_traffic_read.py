@@ -1,0 +1,366 @@
+"""Approval traffic schema checks on closed, detached SQLite archives."""
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
+from base_harness.app import Harness, ReportReviewCoordinator, ReviewInvocation
+from base_harness.config import HarnessConfig
+from base_harness.errors import (
+    RevisionReadError,
+    TrafficReadWait,
+    TrafficSchemaError,
+    TrafficStoreBusy,
+)
+from base_harness.model import ScriptedClient
+from base_harness.report.retrospective_accounting import load_retrospective_accounting
+from base_harness.report.revision_view import load_revision_view
+from base_harness.run_db import ReviewArchive, ReviewFailure, ReviewSelection, RunDB
+from base_harness.run_db_cli import main as run_db_main
+from base_harness.server.api import _HttpApiError, _RunHttpHandler
+from base_harness.tools.builtin.run_archive import run_archive_tools
+from base_harness.traffic import TrafficStore
+from base_harness.traffic.store import (
+    TrafficNotConfigured,
+    prepare_traffic_schema,
+)
+
+RUN, WORKER, TX = "synthetic", "worker", "receipt"
+RECORD = {"transaction_id": TX, "response": {"status": 200}}
+MARKDOWN = b"# Synthetic report\n"
+
+
+def closed_archive(tmp_path, *, mode="approval-workflow-v1", populated=False, damage=""):
+    original = tmp_path / "original"
+    original.mkdir()
+    archive = RunDB(original / "run.sqlite3")
+    archive.initialize(RUN)
+    with closing(sqlite3.connect(archive.path)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        if mode is None:
+            db.execute("CREATE TABLE runs(run TEXT PRIMARY KEY, current TEXT, criteria TEXT)")
+            db.execute("INSERT INTO runs(run) VALUES (?)", (RUN,))
+        else:
+            db.execute(
+                "CREATE TABLE runs(run TEXT PRIMARY KEY, current TEXT, criteria TEXT, version TEXT)"
+            )
+            db.execute("INSERT INTO runs(run,version) VALUES (?,?)", (RUN, mode))
+        db.execute("CREATE TABLE decisions(id TEXT PRIMARY KEY, run TEXT, body TEXT)")
+        if damage != "report-only":
+            prepare_traffic_schema(db)
+        if populated:
+            db.execute(
+                "INSERT INTO traffic_entries(run_id,worker_run_id,transaction_id,source,"
+                "created_at,status_code,record_json) VALUES (?,?,?,'proxy','',200,?)",
+                (RUN, WORKER, TX, json.dumps(RECORD)),
+            )
+        if damage and damage != "report-only":
+            db.executescript(damage)
+
+    # Use the existing report format to exercise its reader with only the stored
+    # ruleset and traffic schema changed.
+    report = json.dumps({
+        "schema_version": "base-harness-export-1",
+        "run_id": RUN,
+        "state": {"run_id": RUN},
+        "vulnerabilities": [],
+        "evidence_snapshots": [],
+        "reviewed_evidence_supply": {"traffic": [{"id": TX, "worker_run_id": WORKER}]
+                                     if populated else []},
+    }).encode() + b"\n"
+    archive.publish(RUN, 0, {"revision": 0, "run_id": RUN}, report, MARKDOWN, previous=None)
+    detached = tmp_path / "detached"
+    detached.mkdir()
+    path = archive.path.rename(detached / archive.path.name)
+    assert not list(original.iterdir())
+    assert set(detached.iterdir()) == {path}
+    return RunDB(path), report
+
+
+def file_bytes(path):
+    return {item.name: item.read_bytes() for item in path.parent.iterdir()}
+
+
+def traffic_entries(archive):
+    with TrafficStore(archive.path, read_only=True) as store:
+        return store.search(run_id=RUN)
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_approval_traffic_reads_detached_bytes_and_refs(tmp_path, populated):
+    archive, report = closed_archive(tmp_path, populated=populated)
+    before = file_bytes(archive.path)
+
+    with TrafficStore(archive.path, read_only=True) as store:
+        rows = store.search(run_id=RUN)
+        match = store.get(run_id=RUN, worker_run_id=WORKER, transaction_id=TX)
+    assert [(row.seq, row.run_id, row.worker_run_id, row.transaction_id) for row in rows] == (
+        [(1, RUN, WORKER, TX)] if populated else []
+    )
+    if populated:
+        assert match == rows[0]
+        assert match.record == RECORD
+        assert archive.traffic(RUN, WORKER, TX) == RECORD
+    else:
+        assert match is None
+        with pytest.raises(KeyError, match="unknown public traffic record"):
+            archive.traffic(RUN, WORKER, TX)
+    graph = archive.capture_graph(RUN)
+    assert [edge["provenance"]["transaction_id"] for edge in graph["edges"]] == (
+        [TX] if populated else []
+    )
+    capture, _, graph_tool = run_archive_tools(archive.path, RUN)
+    output = capture.handler({}, None)
+    assert not output.is_error
+    assert json.loads(output.content) == {
+        "status": "ok",
+        "observations": [{"seq": 1, "status_code": 200}] if populated else [],
+        "next_cursor": None,
+    }
+    output = graph_tool.handler({}, None)
+    assert not output.is_error
+    assert json.loads(output.content)["edges"] == graph["edges"]
+    assert archive.report(RUN, "json", 0) == report
+    assert archive.report(RUN, "markdown", 0) == MARKDOWN
+    assert archive.summary(RUN)["latest_revision"] == 0
+    detail = load_revision_view(archive.path.parent, RUN, 0, None, False)
+    assert detail["report"]["reviewed_evidence_supply"]["traffic"] == (
+        [{"id": TX, "worker_run_id": WORKER}] if populated else []
+    )
+    assert file_bytes(archive.path) == before
+
+
+# Keep the same columns while mutating the sequence and composite keys separately.
+_REPLACE_ENTRIES = """
+DROP TABLE traffic_entries;
+CREATE TABLE traffic_entries(
+ seq {seq}, run_id TEXT NOT NULL, intent_id TEXT NOT NULL,
+ worker_run_id TEXT NOT NULL, transaction_id TEXT {nullability}, source TEXT NOT NULL,
+ created_at TEXT NOT NULL, method TEXT NOT NULL, url TEXT NOT NULL,
+ status_code INTEGER, record_json TEXT NOT NULL
+);
+{index}
+"""
+_SEQ_KEY = "INTEGER PRIMARY KEY AUTOINCREMENT"
+_UNIQUE_KEY = (
+    "CREATE UNIQUE INDEX traffic_key ON traffic_entries(run_id,worker_run_id,transaction_id)"
+)
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param("report-only", id="all-tables-missing"),
+    pytest.param("PRAGMA user_version = 0", id="file-version"),
+    pytest.param("DELETE FROM traffic_meta", id="missing-schema-version"),
+    pytest.param("UPDATE traffic_meta SET value='unsupported'", id="schema-version"),
+    pytest.param(
+        "DROP TABLE traffic_meta; CREATE TABLE traffic_meta(key TEXT, value TEXT);"
+        "INSERT INTO traffic_meta VALUES('schema_version','base-harness-traffic-sqlite-1');",
+        id="meta-key",
+    ),
+    pytest.param("DROP TABLE traffic_entries", id="missing-entries"),
+    pytest.param("ALTER TABLE traffic_entries DROP COLUMN method", id="missing-column"),
+    pytest.param(_REPLACE_ENTRIES.format(
+        seq="INTEGER PRIMARY KEY DESC", nullability="NOT NULL", index=_UNIQUE_KEY,
+    ), id="non-rowid-sequence-primary-key"),
+    pytest.param(_REPLACE_ENTRIES.format(
+        seq=_SEQ_KEY, nullability="NOT NULL", index="",
+    ), id="missing-unique"),
+    pytest.param(_REPLACE_ENTRIES.format(
+        seq=_SEQ_KEY,
+        nullability="NOT NULL",
+        index="CREATE UNIQUE INDEX wrong_order ON "
+              "traffic_entries(worker_run_id,run_id,transaction_id)",
+    ), id="key-order"),
+    pytest.param(_REPLACE_ENTRIES.format(
+        seq=_SEQ_KEY,
+        nullability="NOT NULL",
+        index="CREATE UNIQUE INDEX partial_key ON "
+              "traffic_entries(run_id,worker_run_id,transaction_id)"
+              " WHERE source='proxy'",
+    ), id="partial-key"),
+    pytest.param(_REPLACE_ENTRIES.format(
+        seq=_SEQ_KEY, nullability="", index=_UNIQUE_KEY,
+    ), id="nullable-key"),
+    pytest.param("DROP TABLE capture_script_elements", id="missing-script-table"),
+    pytest.param(
+        "ALTER TABLE capture_script_elements RENAME COLUMN nodes TO body", id="script-column",
+    ),
+    pytest.param(
+        "DROP TABLE capture_script_elements;"
+        "CREATE TABLE capture_script_elements(seq INT PRIMARY KEY, nodes TEXT NOT NULL)",
+        id="script-key",
+    ),
+])
+def test_approval_traffic_rejects_invalid_schema_in_empty_archive(tmp_path, damage):
+    archive, report = closed_archive(tmp_path, damage=damage)
+    before = file_bytes(archive.path)
+
+    for read in (
+        lambda: traffic_entries(archive),
+        lambda: archive.traffic(RUN, WORKER, TX),
+        lambda: archive.capture_graph(RUN),
+    ):
+        with pytest.raises(TrafficSchemaError):
+            read()
+        assert file_bytes(archive.path) == before
+
+    capture, _, graph = run_archive_tools(archive.path, RUN)
+    for tool in (capture, graph):
+        output = tool.handler({}, None)
+        assert output.is_error
+        assert json.loads(output.content)["status"] == "unavailable"
+        assert file_bytes(archive.path) == before
+
+    for read in (
+        lambda: load_revision_view(archive.path.parent, RUN, 0, None, False),
+        lambda: load_retrospective_accounting(archive.path, RUN, 0),
+        lambda: archive.result(RUN),
+        lambda: archive.summary(RUN),
+    ):
+        with pytest.raises(RevisionReadError) as exc:
+            read()
+        assert (exc.value.status, exc.value.code) == (422, "revision_unreadable")
+        assert isinstance(exc.value.__cause__, TrafficSchemaError)
+        assert file_bytes(archive.path) == before
+    assert archive.report(RUN, "json", 0) == report
+    assert archive.report(RUN, "markdown", 0) == MARKDOWN
+    assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize("mode", ["csv-summary-v2", None])
+def test_non_approval_traffic_keeps_legacy_schema_checks(tmp_path, mode):
+    archive, report = closed_archive(
+        tmp_path, mode=mode, populated=True,
+        damage=(
+            "DROP TABLE capture_script_elements;"
+            "INSERT INTO runs(run,version) VALUES('another-run','approval-workflow-v1');"
+            if mode else "DROP TABLE capture_script_elements"
+        ),
+    )
+    before = file_bytes(archive.path)
+    assert [row.transaction_id for row in traffic_entries(archive)] == [TX]
+    assert archive.traffic(RUN, WORKER, TX) == RECORD
+    assert len(archive.capture_graph(RUN)["edges"]) == 1
+    assert run_archive_tools(archive.path, RUN)[0].handler({}, None).is_error is False
+    assert archive.report(RUN, "json", 0) == report
+    assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize("mode", ["csv-summary-v2", None])
+def test_legacy_report_only_traffic_keeps_empty_or_missing_results(tmp_path, mode):
+    archive, _ = closed_archive(tmp_path, mode=mode, damage="report-only")
+    before = file_bytes(archive.path)
+    with pytest.raises(TrafficNotConfigured):
+        traffic_entries(archive)
+    with pytest.raises(sqlite3.OperationalError, match="no such table: traffic_entries"):
+        archive.traffic(RUN, WORKER, TX)
+    assert archive.capture_graph(RUN) == {"edges": [], "next_after": 0}
+    assert json.loads(run_archive_tools(archive.path, RUN)[0].handler({}, None).content) == {
+        "status": "ok", "observations": [], "next_cursor": None,
+    }
+    assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize("damage", ["", "DROP TABLE capture_script_elements"])
+def test_scoped_capture_checks_empty_approval_schema(tmp_path, damage):
+    archive, _ = closed_archive(tmp_path, damage=damage)
+    before = file_bytes(archive.path)
+    invocation = ReviewInvocation(RUN, "reviewer")
+    coordinator = ReportReviewCoordinator(lambda *args: True)
+    pin = ReviewArchive(archive.path, RUN, mode="backup")
+    selection = ReviewSelection(frozenset({"capture"}))
+    try:
+        if damage:
+            with pytest.raises(ReviewFailure, match="unavailable"):
+                coordinator.issue(pin, invocation, selection)
+        else:
+            key = coordinator.issue(pin, invocation, selection)
+            reader = coordinator.verify(key, invocation)
+            assert json.loads(reader.read("capture", deadline=time.monotonic() + 2, cap=200)) == {
+                "status": "ok", "observations": [], "next_cursor": None,
+            }
+            coordinator.retire(key)
+    finally:
+        pin.close()
+    assert file_bytes(archive.path) == before
+
+
+def test_approval_traffic_preserves_existing_rollback_journal(tmp_path):
+    archive, _ = closed_archive(tmp_path)
+    journal = archive.path.with_name(archive.path.name + "-journal")
+    journal.write_bytes(b"synthetic nonempty rollback journal")
+    before = file_bytes(archive.path)
+    for read in (lambda: traffic_entries(archive), lambda: archive.capture_graph(RUN)):
+        with pytest.raises(TrafficStoreBusy) as exc:
+            read()
+        assert exc.value.reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+        assert file_bytes(archive.path) == before
+
+
+def test_approval_traffic_schema_failure_reaches_cli_summary(tmp_path, capsys):
+    archive, _ = closed_archive(tmp_path, damage="DROP TABLE capture_script_elements")
+    before = file_bytes(archive.path)
+    with pytest.raises(SystemExit) as exc:
+        run_db_main(["summary", str(archive.path)])
+    assert exc.value.code == 1
+    assert capsys.readouterr() == ("", "run-db: revision_unreadable\n")
+    assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize("damage", ["", "DROP TABLE traffic_meta"])
+def test_approval_traffic_schema_maps_to_http_without_network(tmp_path, damage):
+    archive, _ = closed_archive(tmp_path, damage=damage)
+    before = file_bytes(archive.path)
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=ScriptedClient([]))
+    handler = object.__new__(_RunHttpHandler)
+    handler.server = SimpleNamespace(manager=SimpleNamespace(
+        search_traffic_page=lambda run, **filters: harness.search_traffic_page(
+            run, archive.path, **filters,
+        ),
+    ))
+    responses = []
+    handler._send_json = lambda status, payload: responses.append((status, payload))
+    if damage:
+        with pytest.raises(_HttpApiError) as exc:
+            handler._handle_search_traffic(RUN, {})
+        assert (exc.value.status, exc.value.code) == (500, "traffic_store_unreadable")
+        assert not responses
+    else:
+        handler._handle_search_traffic(RUN, {})
+        [(status, payload)] = responses
+        assert status == 200
+        assert payload["entries"] == []
+        assert payload["search"]["storage"] == "available"
+    assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize("damage", ["", "DROP TABLE capture_script_elements"])
+def test_approval_schema_checks_main_instead_of_temp_or_attached_tables(tmp_path, damage):
+    from base_harness.traffic.store import validate_approval_traffic_schema
+
+    archive, _ = closed_archive(tmp_path, damage=damage)
+    before = file_bytes(archive.path)
+    uri = archive.path.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("ATTACH ':memory:' AS other")
+        db.executescript(
+            "CREATE TEMP TABLE runs(run TEXT PRIMARY KEY, version TEXT);"
+            "INSERT INTO temp.runs VALUES('synthetic','csv-summary-v2');"
+            "CREATE TEMP TABLE traffic_meta(key TEXT, value TEXT);"
+            "INSERT INTO temp.traffic_meta VALUES('schema_version','invalid');"
+            "CREATE TABLE other.capture_script_elements"
+            "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL);"
+            "BEGIN;"
+        )
+        if damage:
+            with pytest.raises(TrafficSchemaError):
+                validate_approval_traffic_schema(db)
+        else:
+            assert validate_approval_traffic_schema(db)
+        assert db.in_transaction
+    assert file_bytes(archive.path) == before

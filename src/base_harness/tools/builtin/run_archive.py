@@ -8,6 +8,7 @@ from threading import Lock
 
 from base_harness.capture_generation import capture_generation
 from base_harness.run_db import RunDB, review_summary
+from base_harness.traffic.store import validate_approval_traffic_schema
 from base_harness.types import EngineEventType, ToolOutput, ToolSpec
 
 _PAGE = {
@@ -24,6 +25,8 @@ def _page(db, run_id: str, operation: str, limit: int, cursor: str | None) -> di
     after = int(cursor) if cursor is not None else (-1 if operation == "revisions" else 0)
     if after >= 2**63:
         raise ValueError("invalid cursor")
+    if operation == "capture":
+        validate_approval_traffic_schema(db)
     if not db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)
     ).fetchone():
@@ -76,13 +79,17 @@ def _summary(db, run_id: str) -> dict:
 def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
     """Bind fixed read projections to the host-selected run, never to model input."""
     archive = RunDB(path, live=True)
+    capture_archive = RunDB(path)
     graph_generation = capture_generation(path)
     graph_lock = Lock()
     exhausted_generation: int | None = None
 
     def read(operation: str, arguments: dict) -> ToolOutput:
         try:
-            with archive.connect() as db:
+            reader = capture_archive if operation == "capture" else archive
+            with reader.connect() as db:
+                if operation == "capture" and not db.in_transaction:
+                    db.execute("BEGIN")
                 archive.identity(db, run_id)
                 result = (_summary(db, run_id) if operation == "summary" else
                           _page(db, run_id, operation, arguments.get("limit", 25),
@@ -114,7 +121,7 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
                     "reason": "no_new_capture_data", "edges": [], "next_after": after,
                     "script_elements_omitted": 0,
                 }, separators=(",", ":")), synthetic=True)
-            page = archive.capture_graph(run_id, after=after, limit=limit)
+            page = capture_archive.capture_graph(run_id, after=after, limit=limit)
             if (not page["edges"] and page["next_after"] == after
                     and graph_generation.current() == generation):
                 exhausted_generation = generation
