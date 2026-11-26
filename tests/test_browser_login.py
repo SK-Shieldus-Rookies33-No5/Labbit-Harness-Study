@@ -62,6 +62,10 @@ def _install_fake_playwright(
     post_during_fill: bool = False,
     routes: list | None = None,
     response_set_cookie: str | None = None,
+    post_response_status: int | None = None,
+    wait_for_token: bool = True,
+    storage_key_present: bool = False,
+    token_field_present: bool = False,
 ):
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
@@ -150,13 +154,24 @@ def _install_fake_playwright(
                     return
                 handler = self._route_holder.get("route")
                 if perform_post and handler is not None:
-                    handler(FakeRoute("POST", post_url))
+                    route = FakeRoute("POST", post_url)
+                    handler(route)
                     response_handler = self._route_holder.get("response")
-                    if response_handler is not None and response_set_cookie is not None:
+                    if (
+                        not route.aborted and response_handler is not None
+                        and (response_set_cookie is not None or post_response_status is not None)
+                    ):
                         class FakeResponse:
+                            request = FakeRequest("POST", post_url)
+                            status = (
+                                post_response_status if post_response_status is not None else 200
+                            )
+
                             def header_values(self, name):
                                 assert name == "set-cookie"
-                                return [response_set_cookie]
+                                return (
+                                    [response_set_cookie] if response_set_cookie is not None else []
+                                )
 
                         response_handler(FakeResponse())
 
@@ -181,9 +196,15 @@ def _install_fake_playwright(
             )
 
         def wait_for_function(self, script: str, *, arg=None, timeout: int = 0) -> None:
-            pass
+            if not wait_for_token:
+                raise TimeoutError("simulated session storage timeout")
 
         def evaluate(self, script: str, arg=None):
+            if "Object.prototype.hasOwnProperty.call" in script:
+                return {
+                    "key_present": storage_key_present,
+                    "field_present": token_field_present,
+                }
             if on_evaluate is not None:
                 on_evaluate()
             return token
@@ -268,7 +289,9 @@ def test_browser_login_grants_local_access_for_approved_companion(monkeypatch) -
 
 def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None:
     store = AuthContextStore()
-    monkeypatch.setattr(module, "_browser_login", lambda args, policy, timeout: "private-token")
+    monkeypatch.setattr(
+        module, "_browser_login", lambda args, policy, timeout, **kwargs: "private-token"
+    )
     tool = module.browser_login_tool(store, POLICY)
     args = {"url": LOGIN, "context_id": "test", "method": "POST"}
     output = tool.handler(args, ToolContext("run", "call"))
@@ -375,7 +398,7 @@ def test_browser_login_blocks_post_triggered_by_password_fill(monkeypatch) -> No
 
 
 def test_browser_login_reports_failure_stage_without_leaking_exception_text(monkeypatch) -> None:
-    def missing_dependency(args, policy, timeout):
+    def missing_dependency(args, policy, timeout, **kwargs):
         raise module.BrowserLoginError("dependency", "Playwright is not installed")
 
     monkeypatch.setattr(module, "_browser_login", missing_dependency)
@@ -384,7 +407,7 @@ def test_browser_login_reports_failure_stage_without_leaking_exception_text(monk
     assert output.is_error
     assert "dependency: Playwright is not installed" in output.content
 
-    def unsafe_exception(args, policy, timeout):
+    def unsafe_exception(args, policy, timeout, **kwargs):
         raise RuntimeError("password=private-secret")
 
     monkeypatch.setattr(module, "_browser_login", unsafe_exception)
@@ -536,6 +559,45 @@ def test_browser_login_marks_unparseable_set_cookie_as_unattested(monkeypatch):
     ).handler(_base_args(), ToolContext("login-worker", "call"))
     assert not output.is_error
     assert transactions.run_secret_index_state("login-worker") == (False, 0)
+
+
+@pytest.mark.parametrize(
+    ("perform_post", "post_status", "key_present", "field_present", "expected_count"),
+    [
+        (False, None, False, False, 0),
+        (True, 401, False, False, 1),
+        (True, 200, False, False, 1),
+        (True, 200, True, False, 1),
+        (True, 200, True, True, 1),
+    ],
+)
+def test_browser_login_timeout_emits_only_bounded_diagnostic(
+    monkeypatch, perform_post, post_status, key_present, field_present, expected_count,
+):
+    _install_fake_playwright(
+        monkeypatch, perform_post=perform_post,
+        post_response_status=post_status, wait_for_token=False,
+        storage_key_present=key_present, token_field_present=field_present,
+        response_set_cookie="sid=private-cookie-token; Path=/; HttpOnly",
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY, TransactionStore()).handler(
+        _base_args(), ToolContext("run", "call", timeout_s=30),
+    )
+    assert output.is_error
+    assert "Browser login failed at session_token: TimeoutError" in output.content
+    diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["approved_login_post_count"] == expected_count
+    assert diagnostic["login_post_response_status"] == post_status
+    assert diagnostic["session_storage_key_present"] is key_present
+    assert diagnostic["token_field_present"] is field_present
+    assert diagnostic["timeout_type"] == "TimeoutError"
+    assert type(diagnostic["stage_durations_ms"]["session_token_wait"]) is int
+    assert "super-secret-password" not in output.content
+    assert "jwt-secret-token" not in output.content
+    assert "private-cookie-token" not in output.content
+    assert "accessToken" not in output.content
+    assert not auth.exists("run-test")
 
 
 class _LocalServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

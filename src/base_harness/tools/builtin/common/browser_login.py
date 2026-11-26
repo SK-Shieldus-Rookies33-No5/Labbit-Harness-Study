@@ -24,6 +24,36 @@ class BrowserLoginError(RuntimeError):
         super().__init__(reason)
 
 
+_DIAGNOSTIC_STAGES = frozenset({
+    "browser_launch", "browser_context", "page_navigation", "login_form_activation",
+    "login_user_input", "login_password_input", "login_submit", "session_token_wait",
+    "session_token_read",
+})
+
+
+def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError) -> dict[str, Any]:
+    """Project only bounded status, timing and presence signals into public tool output."""
+    timings = diagnostic.get("stage_durations_ms", {})
+    cause = type(error.__cause__).__name__ if error.__cause__ is not None else ""
+    return {
+        "approved_login_post_count": min(2, max(0, int(diagnostic.get("approved_post_count", 0)))),
+        "login_post_response_status": diagnostic.get("login_post_response_status")
+        if type(diagnostic.get("login_post_response_status")) is int
+        and 100 <= diagnostic["login_post_response_status"] <= 599
+        else None,
+        "session_storage_key_present": diagnostic.get("session_storage_key_present")
+        if type(diagnostic.get("session_storage_key_present")) is bool else None,
+        "token_field_present": diagnostic.get("token_field_present")
+        if type(diagnostic.get("token_field_present")) is bool else None,
+        "stage_durations_ms": {
+            key: min(600_000, max(0, value))
+            for key, value in timings.items()
+            if key in _DIAGNOSTIC_STAGES and type(value) is int
+        },
+        "timeout_type": cause if cause == "TimeoutError" else None,
+    }
+
+
 def _at_stage(stage: str, action: Callable[[], Any]) -> Any:
     try:
         return action()
@@ -31,6 +61,31 @@ def _at_stage(stage: str, action: Callable[[], Any]) -> Any:
         raise
     except Exception as exc:
         raise BrowserLoginError(stage, type(exc).__name__) from exc
+
+
+def _probe_session_storage_presence(
+    page: Any, key: str, field: str
+) -> tuple[bool | None, bool | None]:
+    """Return booleans only; the browser never sends storage contents to Python."""
+    try:
+        result = page.evaluate(
+            "([key, field]) => { const raw = sessionStorage.getItem(key); "
+            "if (raw === null) return {key_present: false, field_present: false}; "
+            "try { const value = JSON.parse(raw); return {key_present: true, "
+            "field_present: value !== null && typeof value === 'object' && "
+            "Object.prototype.hasOwnProperty.call(value, field)}; "
+            "} catch { return {key_present: true, field_present: false}; } }",
+            [key, field],
+        )
+    except Exception:
+        return None, None
+    if not isinstance(result, dict):
+        return None, None
+    key_present = result.get("key_present")
+    field_present = result.get("field_present")
+    if type(key_present) is not bool or type(field_present) is not bool:
+        return None, None
+    return key_present, field_present
 
 
 def _describe_element_state(locator: Any) -> str:
@@ -128,6 +183,7 @@ def _browser_login(
     policy: PolicyConfig,
     timeout_s: float,
     on_set_cookie: Callable[[str | None], None] | None = None,
+    diagnostic: dict[str, Any] | None = None,
 ) -> str:
     try:
         from playwright.sync_api import sync_playwright
@@ -150,6 +206,17 @@ def _browser_login(
             "input_validation", "login endpoint must not contain query or fragment"
         )
     deadline = time.monotonic() + max(1, timeout_s - 2)
+    diagnostic = diagnostic if diagnostic is not None else {}
+    durations = diagnostic.setdefault("stage_durations_ms", {})
+    counts = {"requests": 0, "writes": 0, "approved_posts": 0, "submit_started": False}
+    diagnostic["approved_post_count"] = 0
+
+    def timed(stage: str, action: Callable[[], Any]) -> Any:
+        started = time.monotonic()
+        try:
+            return action()
+        finally:
+            durations[stage] = max(0, int((time.monotonic() - started) * 1000))
 
     def remaining_ms() -> int:
         remaining = int((deadline - time.monotonic()) * 1000)
@@ -159,37 +226,55 @@ def _browser_login(
 
     with sync_playwright() as playwright:
         try:
-            browser = playwright.chromium.launch(headless=True, channel="chrome")
+            browser = timed(
+                "browser_launch",
+                lambda: playwright.chromium.launch(headless=True, channel="chrome"),
+            )
         except Exception as chrome_error:
             if not Path(playwright.chromium.executable_path).exists():
                 raise BrowserLoginError(
                     "browser_launch", "Chrome or Playwright Chromium unavailable"
                 ) from chrome_error
-            browser = _at_stage(
-                "browser_launch", lambda: playwright.chromium.launch(headless=True)
+            browser = timed(
+                "browser_launch",
+                lambda: _at_stage(
+                    "browser_launch", lambda: playwright.chromium.launch(headless=True)
+                ),
             )
         try:
-            context = _at_stage(
-                "browser_context", lambda: browser.new_context(service_workers="block")
+            context = timed(
+                "browser_context",
+                lambda: _at_stage(
+                    "browser_context", lambda: browser.new_context(service_workers="block")
+                ),
             )
-            if on_set_cookie is not None:
-                def observe_response(response: Any) -> None:
+            def observe_response(response: Any) -> None:
+                try:
+                    request = response.request
+                    if (
+                        counts["approved_posts"] > 0
+                        and request.method == "POST" and request.url == login_url
+                        and type(response.status) is int
+                    ):
+                        diagnostic["login_post_response_status"] = response.status
+                except Exception:
+                    pass
+                if on_set_cookie is not None:
                     try:
                         for value in response.header_values("set-cookie"):
                             on_set_cookie(value)
                     except Exception:
                         on_set_cookie(None)
 
-                try:
-                    context.on("response", observe_response)
-                except Exception:
+            try:
+                context.on("response", observe_response)
+            except Exception:
+                if on_set_cookie is not None:
                     on_set_cookie(None)
             _at_stage(
                 "browser_permissions",
                 lambda: grant_scoped_loopback_access(context, policy, origin),
             )
-            counts = {"requests": 0, "writes": 0, "submit_started": False}
-
             def route_request(route: Any) -> None:
                 request = route.request
                 counts["requests"] += 1
@@ -207,6 +292,9 @@ def _browser_login(
                 ):
                     route.abort()
                 else:
+                    if request.method == "POST":
+                        counts["approved_posts"] += 1
+                        diagnostic["approved_post_count"] = counts["approved_posts"]
                     route.continue_()
 
             _at_stage("request_routing", lambda: context.route("**/*", route_request))
@@ -216,10 +304,15 @@ def _browser_login(
                 "websocket_routing",
                 lambda: context.route_web_socket("**/*", lambda socket: socket.close()),
             )
-            page = _at_stage("browser_context", context.new_page)
-            _at_stage(
+            page = timed("browser_context", lambda: _at_stage("browser_context", context.new_page))
+            timed(
                 "page_navigation",
-                lambda: page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms()),
+                lambda: _at_stage(
+                    "page_navigation",
+                    lambda: page.goto(
+                        page_url, wait_until="domcontentloaded", timeout=remaining_ms()
+                    ),
+                ),
             )
             try:
                 current_origin = _origin(page.url)
@@ -229,41 +322,57 @@ def _browser_login(
                 raise BrowserLoginError("origin_check", "login page left approved origin")
             activation_selector = args.get("form_activation_selector")
             if activation_selector:
-                _form_stage(
+                timed("login_form_activation", lambda: _form_stage(
                     page,
                     "login_form_activation",
                     activation_selector,
                     lambda locator: locator.click(timeout=remaining_ms()),
-                )
-            _form_stage(
+                ))
+            timed("login_user_input", lambda: _form_stage(
                 page,
                 "login_user_input",
                 args["user_selector"],
                 lambda locator: locator.fill(args["user_id"], timeout=remaining_ms()),
-            )
-            _form_stage(
+            ))
+            timed("login_password_input", lambda: _form_stage(
                 page,
                 "login_password_input",
                 args["password_selector"],
                 lambda locator: locator.fill(args["password"], timeout=remaining_ms()),
-            )
+            ))
             submit = _validated_submit(page, args)
             counts["submit_started"] = True
-            _at_stage("login_submit", lambda: submit.click(timeout=remaining_ms()))
+            timed("login_submit", lambda: _at_stage(
+                "login_submit", lambda: submit.click(timeout=remaining_ms())
+            ))
             storage_key = args["storage_key"]
             token_field = args["token_field"]
-            _at_stage("session_token", lambda: page.wait_for_function(
-                "([key, field]) => { try { const value = JSON.parse(sessionStorage.getItem(key)); "
-                "return typeof value?.[field] === 'string' && value[field].length > 0; "
-                "} catch { return false; } }",
-                arg=[storage_key, token_field],
-                timeout=remaining_ms(),
+            try:
+                timed("session_token_wait", lambda: _at_stage(
+                    "session_token", lambda: page.wait_for_function(
+                        "([key, field]) => { try { const value = "
+                        "JSON.parse(sessionStorage.getItem(key)); "
+                        "return typeof value?.[field] === 'string' && value[field].length > 0; "
+                        "} catch { return false; } }",
+                        arg=[storage_key, token_field],
+                        timeout=remaining_ms(),
+                    ),
+                ))
+            except BrowserLoginError:
+                if time.monotonic() < deadline - 1:
+                    key_present, field_present = _probe_session_storage_presence(
+                        page, storage_key, token_field
+                    )
+                    diagnostic["session_storage_key_present"] = key_present
+                    diagnostic["token_field_present"] = field_present
+                raise
+            token = timed("session_token_read", lambda: _at_stage(
+                "session_token", lambda: page.evaluate(
+                    "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
+                    [storage_key, token_field],
+                ),
             ))
-            token = _at_stage("session_token", lambda: page.evaluate(
-                "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
-                [storage_key, token_field],
-            ))
-            if counts["writes"] != 1:
+            if counts["writes"] != 1 or counts["approved_posts"] != 1:
                 raise BrowserLoginError(
                     "session_verification",
                     "login did not perform exactly one approved POST",
@@ -290,6 +399,7 @@ def browser_login_tool(
         context_id = f"{context.run_id}-{args['context_id']}"
         if auth_store.exists(context_id):
             return ToolOutput("Authentication context already exists", is_error=True)
+        diagnostic: dict[str, Any] = {}
         if transaction_store is not None:
             transaction_store.register_run_secrets(context.run_id, args["password"])
 
@@ -313,13 +423,11 @@ def browser_login_tool(
             except (TypeError, ValueError, RecursionError, UnicodeError):
                 transaction_store.mark_run_secret_coverage_incomplete(context.run_id)
         try:
-            if transaction_store is None:
-                token = _browser_login(args, policy, context.timeout_s or 30)
-            else:
-                token = _browser_login(
-                    args, policy, context.timeout_s or 30,
-                    on_set_cookie=observe_cookie_header,
-                )
+            token = _browser_login(
+                args, policy, context.timeout_s or 30,
+                on_set_cookie=observe_cookie_header if transaction_store is not None else None,
+                diagnostic=diagnostic,
+            )
             if transaction_store is not None:
                 transaction_store.register_run_secrets(context.run_id, token)
             _at_stage(
@@ -333,13 +441,16 @@ def browser_login_tool(
         except BrowserLoginError as exc:
             return ToolOutput(
                 f"Browser login failed at {exc.stage}: {exc}; "
-                "no authentication context was registered",
+                "no authentication context was registered; diagnostic: "
+                + json.dumps(_safe_login_diagnostic(diagnostic, exc), sort_keys=True),
                 is_error=True,
             )
         except Exception as exc:
+            error = BrowserLoginError("unexpected_error", type(exc).__name__)
             return ToolOutput(
                 f"Browser login failed at unexpected_error: {type(exc).__name__}; "
-                "no authentication context was registered",
+                "no authentication context was registered; diagnostic: "
+                + json.dumps(_safe_login_diagnostic(diagnostic, error), sort_keys=True),
                 is_error=True,
             )
         return ToolOutput(json.dumps({"authenticated": True, "auth_context_id": context_id}))
