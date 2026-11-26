@@ -1,8 +1,12 @@
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +16,12 @@ from base_harness.approval_candidate import (
     ApprovalPublicationCandidate,
     validate_approval_publication_candidate,
 )
+from base_harness.approval_candidate_store import (
+    ApprovalCandidatePreparation,
+    restore_initial_approval_candidate,
+    store_initial_approval_candidate,
+)
+from base_harness.approval_initialization import ApprovalInitializationStore
 from base_harness.run_db import MAX_EVENT, MAX_REPORT
 
 _RUN = "fixed-run"
@@ -235,3 +245,225 @@ def _damage(candidate, case):
     if case == "metadata_priority":
         return replace(candidate, markdown_blob=markdown, cutoff=4)
     return _rewrite(candidate, markdown=markdown, cutoff=4 if case == "projection_priority" else 3)
+
+
+def _preparation(candidate, registration_event, generation):
+    return ApprovalCandidatePreparation(
+        run=candidate.run, registration_event_id=registration_event,
+        registration_generation=generation, event_id="fixed-final-review",
+        state_version=5, input_sha256=_sha(b"fixed review input"), renderer_version="test-renderer",
+        cutoff=candidate.cutoff, frozen_supply=candidate.frozen_supply,
+        traffic_rows=candidate.traffic_rows,
+    )
+
+
+def _private_layout(root, candidate, *, registered=True):
+    private_dir, public_dir = root / "private", root / "public"
+    private_dir.mkdir(mode=0o700)
+    public_dir.mkdir()
+    path = public_dir / "run.sqlite3"
+    store = ApprovalInitializationStore(private_dir, public_dir)
+    args = {
+        "run": candidate.run, "operation_key": "register", "public_path": path,
+        "private_criteria": {"goal": "fixed private criteria"},
+        "policy_snapshot": {"version": "fixed policy"},
+        "public_objective": json.loads(candidate.criteria),
+    }
+    result = store.acquire(**args)
+    if registered:
+        assert store._initialize_public(**args).state == "resume_validation_required"
+        result = store.complete_registration(**args)
+        assert result.state == "registered"
+    preparation = _preparation(candidate, result.event_id, result.generation)
+    return store, preparation, private_dir / "approval-workflow.sqlite3", public_dir
+
+
+def _entries(directory):
+    return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+
+def test_candidate_store_replays_and_restores_fixed_bytes(tmp_path):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(public_dir)
+    with (
+        closing(sqlite3.connect(private_path)) as db,
+        pytest.raises(ValueError, match="active private transaction"),
+    ):
+        store_initial_approval_candidate(db, preparation, candidate)
+    with store._transaction() as db:
+        assert restore_initial_approval_candidate(db, _RUN) is None
+        held = store_initial_approval_candidate(db, preparation, candidate)
+        assert held.preparation_id == _sha(_raw([
+            _VERSION, "candidate-prepare", _RUN, candidate.criteria_hash, preparation.cutoff,
+            preparation.state_version, preparation.event_id, preparation.input_sha256,
+            preparation.renderer_version,
+        ]))
+        assert store_initial_approval_candidate(db, preparation, candidate) == held
+        with closing(sqlite3.connect(private_path)) as concurrent:
+            assert concurrent.execute("SELECT count(*) FROM approval_candidates").fetchone() == (0,)
+    with store._transaction() as db:
+        assert store_initial_approval_candidate(db, preparation, candidate) == held
+        assert db.execute("SELECT count(*) FROM approval_candidates").fetchone() == (1,)
+        assert db.execute("SELECT state FROM approval_runs").fetchone() == ("registered",)
+        assert db.execute("SELECT * FROM approval_audit").fetchall() == []
+        assert db.execute("SELECT kind FROM approval_db_operations").fetchall() == [("initialize",)]
+    assert _entries(public_dir) == before
+
+    copy_dir = tmp_path / "restored"
+    copy_dir.mkdir()
+    restored_path = copy_dir / private_path.name
+    restored_path.write_bytes(private_path.read_bytes())
+    private_path.parent.rename(tmp_path / "parked-private")
+    public_dir.rename(tmp_path / "parked-public")
+    copy_bytes = _entries(copy_dir)
+    with closing(sqlite3.connect(restored_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        with pytest.raises(ValueError, match="active private transaction"):
+            restore_initial_approval_candidate(db, _RUN)
+        db.execute("BEGIN")
+        restored = restore_initial_approval_candidate(db, _RUN)
+        assert restored == held
+        saved = restored.candidate
+        assert (saved.json_blob, saved.markdown_blob, saved.metadata) == (
+            candidate.json_blob, candidate.markdown_blob, candidate.metadata,
+        )
+        assert (saved.decision_body, saved.frozen_supply, saved.traffic_rows) == (
+            candidate.decision_body, candidate.frozen_supply, candidate.traffic_rows,
+        )
+    assert _entries(copy_dir) == copy_bytes
+
+
+def test_candidate_store_obeys_caller_rollback(tmp_path):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    with pytest.raises(RuntimeError, match="synthetic caller failure"), store._transaction() as db:
+        store_initial_approval_candidate(db, preparation, candidate)
+        assert restore_initial_approval_candidate(db, _RUN).candidate == candidate
+        raise RuntimeError("synthetic caller failure")
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+    with store._transaction() as db:
+        assert restore_initial_approval_candidate(db, _RUN) is None
+
+
+@pytest.mark.parametrize("case", ["event", "input", "renderer", "state", "bytes"])
+def test_candidate_store_conflict_preserves_original_candidate(tmp_path, case):
+    original = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, original)
+    with store._transaction() as db:
+        stored = store_initial_approval_candidate(db, preparation, original)
+    candidate = original
+    if case == "bytes":
+        candidate = _rewrite(original, markdown=original.markdown_blob + b"\n")
+    else:
+        context = {
+            "event": {"event_id": "other-event"}, "input": {"input_sha256": _sha(b"other")},
+            "renderer": {"renderer_version": "other"}, "state": {"state_version": 6},
+        }
+        preparation = replace(preparation, **context[case])
+    before = _entries(private_path.parent), _entries(public_dir)
+    with store._transaction() as db:
+        with pytest.raises(ApprovalCandidateError, match="^decision_conflict$"):
+            store_initial_approval_candidate(db, preparation, candidate)
+        assert restore_initial_approval_candidate(db, _RUN) == stored
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("unregistered", _PROJECTION), ("registration", _PROJECTION), ("generation", _PROJECTION),
+    ("cutoff", _PROJECTION), ("supply", _PROJECTION), ("rows", _PROJECTION),
+    ("criteria", _PROJECTION), ("markdown", _MARKDOWN), ("absent_candidate", _PROJECTION),
+])
+def test_candidate_store_rejection_has_no_partial_rows(tmp_path, case, code):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(
+        tmp_path, candidate, registered=case != "unregistered",
+    )
+    if case in ("registration", "generation", "cutoff", "supply", "rows"):
+        overrides = {
+            "registration": {"registration_event_id": "other-event"},
+            "generation": {"registration_generation": 9},
+            "cutoff": {"cutoff": 9}, "supply": {"frozen_supply": b"{}"},
+            "rows": {"traffic_rows": ()},
+        }
+        preparation = replace(preparation, **overrides[case])
+    elif case == "criteria":
+        candidate = replace(candidate, criteria=b"{}", criteria_hash=_sha(b"{}"))
+    elif case == "markdown":
+        candidate = _rewrite(candidate, markdown=b"missing anchors")
+    elif case == "absent_candidate":
+        candidate = None
+    before = _entries(private_path.parent), _entries(public_dir)
+    with store._transaction() as db:
+        with pytest.raises(ApprovalCandidateError) as caught:
+            store_initial_approval_candidate(db, preparation, candidate)
+        assert caught.value.code == code
+        assert db.in_transaction
+        assert restore_initial_approval_candidate(db, _RUN) is None
+        assert db.execute("SELECT count(*) FROM approval_audit").fetchone() == (0,)
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+
+
+@pytest.mark.parametrize("commit", [False, True], ids=["before-commit", "after-commit"])
+def test_candidate_store_process_exit_and_replay(tmp_path, commit):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    source = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_approval_candidate import _fixture, _preparation
+from base_harness.approval_candidate_store import store_initial_approval_candidate
+from base_harness.approval_initialization import ApprovalInitializationStore
+store = ApprovalInitializationStore(Path(sys.argv[2]), Path(sys.argv[3]))
+candidate = _fixture()
+preparation = _preparation(candidate, sys.argv[4], int(sys.argv[5]))
+with store._transaction() as db:
+    db.execute("PRAGMA cache_size=1")
+    store_initial_approval_candidate(db, preparation, candidate)
+    if sys.argv[6] == "before":
+        os._exit(86)
+os._exit(86)
+"""
+    before = _entries(public_dir)
+    result = subprocess.run([
+        sys.executable, "-c", source, os.fspath(Path(__file__).resolve().parent),
+        os.fspath(private_path.parent), os.fspath(public_dir),
+        preparation.registration_event_id, str(preparation.registration_generation),
+        "after" if commit else "before",
+    ], check=False, timeout=10)
+    assert result.returncode == 86
+    with store._transaction() as db:
+        previous = restore_initial_approval_candidate(db, _RUN)
+        assert (previous is not None) == commit
+        restored = store_initial_approval_candidate(db, preparation, candidate)
+        if commit:
+            assert previous == restored
+        assert restored.candidate == candidate
+        assert db.execute("SELECT count(*) FROM approval_candidates").fetchone() == (1,)
+        assert db.execute("SELECT * FROM approval_audit").fetchall() == []
+    assert _entries(public_dir) == before
+
+
+def test_candidate_schema_migrates_v3_and_restore_checks_saved_bytes(tmp_path):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(public_dir)
+    with closing(sqlite3.connect(private_path)) as db, db:
+        db.execute("DROP TABLE approval_candidates")
+        db.execute("PRAGMA user_version=3")
+    with store._transaction() as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert restore_initial_approval_candidate(db, _RUN) is None
+        store_initial_approval_candidate(db, preparation, candidate)
+    with closing(sqlite3.connect(private_path)) as db, db:
+        changed = _rewrite(candidate, markdown=candidate.markdown_blob + b"\n")
+        db.execute("UPDATE approval_candidates SET markdown_blob=?,metadata=?", (
+            changed.markdown_blob, changed.metadata,
+        ))
+    damaged = _entries(private_path.parent)
+    with closing(sqlite3.connect(private_path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        with pytest.raises(ApprovalCandidateError, match=f"^{_PROJECTION}$"):
+            restore_initial_approval_candidate(db, _RUN)
+    assert (_entries(private_path.parent), _entries(public_dir)) == (damaged, before)

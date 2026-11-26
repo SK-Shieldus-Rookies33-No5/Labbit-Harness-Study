@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:04 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:13 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -809,3 +809,28 @@ git diff --check
 ```
 
 다른 SQLite 빌드·파일시스템, 여러 OS 프로세스 사이의 실제 동시 보고서 생성, 전체 스위트, 운영 실행과 이번 수정본의 독립 Claude 재검토는 미검증이다.
+
+Claude는 `3860b93`을 승인했다. 독립 검토는 기존 4스레드 보고서 시험을 120회 실행하고 다중 프로세스 합성 게시 600건과 읽기 경로의 일시 오류 4건을 관찰했다. 게시의 완료 결과와 동시 조회의 일시 오류는 별도의 관찰이다.
+
+### 11월 27일 — 승인 불변 최초 후보의 비공개 저장과 복원
+
+인수 기준은 현재 완료된 등록과 고정 공개 기준을 확인하고, 호출자가 활성 비공개 쓰기 트랜잭션에서 확보한 사건·상태 버전·입력 해시·렌더러·마감·공급과 검증된 최초 후보를 한 행에 결속하는 것이다. 같은 사건·입력·바이트의 재전송은 보관된 후보를 반환하고, 다른 사건이나 입력은 기존 후보를 바꾸지 않는다. 검증 거부나 커밋 전 중단은 후보 행을 남기지 않는다. 닫힌 사본이나 일관 백업을 분리한 뒤 보고서·결정·메타데이터·참조·거래 원문을 외부 고정 입력과 대조한다. 현재 비공개 DB는 등록까지만 기록하므로 최종 검토·마감 권위를 호출자가 같은 쓰기 경계에서 확보해야 한다. 저장 연산은 상태 전이·감사·예약·공개 쓰기를 생성하지 않는다. 기존 비공개 스키마 버전과 후보 검증 및 초기화 복원 시험을 확인했다. [내부 후보 확정](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `3860b93`에 비공개 스키마 4와 최초 후보 저장·복원 연산을 추가했다. 기존 스키마 1–3은 저장소의 비공개 쓰기 트랜잭션에서 마이그레이션한다. 최초 후보 검증과 삽입은 호출자가 연 같은 트랜잭션에 참여하며 커밋은 호출자가 한다. 사건 권위와 실제 최종 검토·접수 이력은 현재 스키마에 없으므로 호출자가 쓰기 잠금을 얻고 고정한 값을 전달하는 것이 전제다. 준비 ID는 설계식으로 파생하며 체크섬과 기존 검증기로 복원 바이트 및 등록 귀속을 확인한다. 체크섬은 비공개 파일의 진위를 증명하는 서명이 아니다. [후보 저장](../../src/base_harness/approval_candidate_store.py) · [비공개 스키마](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 후보 검증·저장 시험 51건과 관련 회귀 664건이 통과했다. 합성 로컬 SQLite에서 같은 사건과 바이트의 재전송, 사건·버전·렌더러·입력·바이트 충돌, 검증 오류, 등록 불일치, 호출자 롤백과 강제 프로세스 종료를 비교했다. 커밋 전 종료는 후보 0건이며 커밋 후는 동일 후보 한 건을 복원했다. 닫힌 비공개 DB를 분리하고 원래 공개·비공개 경로를 치운 뒤 고정 JSON·Markdown·메타데이터·결정·공급과 비정규 JSON 표기를 포함한 거래 원문을 대조했다. 공개 DB 바이트, 비공개 등록, 기존 감사·등록 사건이 바뀌지 않았다. 손상된 사본은 거부했고 Ruff와 `git diff --check`가 통과했다. [합성 저장 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider tests/test_approval_candidate.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_candidate_store.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py
+git diff --check
+```
+
+실제 최종 검토·승인 원본과 권위 있는 마감 상태, 실패 감사와 상태 전이 연결, 정정 후보, 공개 게시·예약·운영 실행 및 라이브 비공개 백업은 후속이다. 다른 SQLite 환경·전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.

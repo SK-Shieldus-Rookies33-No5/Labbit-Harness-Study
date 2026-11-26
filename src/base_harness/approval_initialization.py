@@ -35,13 +35,24 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 3
+_PRIVATE_VERSION = 4
 _REGISTRATION_COLUMN = "ALTER TABLE approval_runs ADD COLUMN registration_event_id TEXT"
 _RESUME_COLUMNS = (
     "ALTER TABLE approval_db_operations ADD COLUMN resume_registration_event_id TEXT",
     "ALTER TABLE approval_db_operations ADD COLUMN resume_result TEXT "
     "CHECK (resume_result IN ('unpublished_validated', 'published_validation_required'))",
 )
+_CANDIDATE_SCHEMA = """CREATE TABLE approval_candidates (
+    run TEXT PRIMARY KEY REFERENCES approval_runs(run),
+    registration_event_id TEXT NOT NULL, registration_generation INTEGER NOT NULL,
+    preparation_id TEXT NOT NULL, event_id TEXT NOT NULL, state_version INTEGER NOT NULL,
+    input_sha256 TEXT NOT NULL, renderer_version TEXT NOT NULL, cutoff INTEGER NOT NULL,
+    decision_id TEXT NOT NULL, criteria BLOB NOT NULL, criteria_hash TEXT NOT NULL,
+    frozen_supply BLOB NOT NULL, traffic_rows BLOB NOT NULL, decision_body BLOB NOT NULL,
+    metadata BLOB NOT NULL, json_blob BLOB NOT NULL, markdown_blob BLOB NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    FOREIGN KEY (run, registration_event_id) REFERENCES approval_db_operations(run, event_id)
+) STRICT"""
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -190,7 +201,8 @@ class ApprovalInitializationStore:
             with closing(sqlite3.connect(source)) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
-                for statement in (*_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS):
+                statements = (*_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS, _CANDIDATE_SCHEMA)
+                for statement in statements:
                     db.execute(statement)
                 db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
                 db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
@@ -222,9 +234,12 @@ class ApprovalInitializationStore:
                 (version,) = db.execute("PRAGMA user_version").fetchone()
                 if version == 1:
                     db.execute(_REGISTRATION_COLUMN)
-                if version < _PRIVATE_VERSION:
+                if version < 3:
                     for statement in _RESUME_COLUMNS:
                         db.execute(statement)
+                if version < 4:
+                    db.execute(_CANDIDATE_SCHEMA)
+                if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db
 
@@ -250,7 +265,7 @@ class ApprovalInitializationStore:
         if (
             not header.startswith(b"SQLite format 3\0")
             or int.from_bytes(header[68:72], "big") != _APPLICATION_ID
-            or int.from_bytes(header[60:64], "big") not in (1, 2, _PRIVATE_VERSION)
+            or not 1 <= int.from_bytes(header[60:64], "big") <= _PRIVATE_VERSION
         ):
             raise ValueError("unrecognized private approval database file")
 
@@ -411,6 +426,13 @@ class ApprovalInitializationStore:
         if stored[6:8] != ("registered", registration_event):
             raise ValueError("pre-publication resume requires the current completed registration")
         owner = stored[8]
+        ApprovalInitializationStore._check_registration_event(
+            db, run, registration_event, registration_generation, owner,
+        )
+        return stored[8:]
+
+    @staticmethod
+    def _check_registration_event(db, run, registration_event, registration_generation, owner):
         operations = db.execute(
             "SELECT r.generation,r.error_code,r.owner_event_id,o.generation "
             "FROM approval_db_operations AS r JOIN approval_db_operations AS o "
@@ -424,7 +446,6 @@ class ApprovalInitializationStore:
             or owner != _public_db_event_id(run, "initialize", operations[3])
         ):
             raise ValueError("registered initialization event or owner is inconsistent")
-        return stored[8:]
 
     @staticmethod
     def _resume_operation(db, run, key, registration_event, owner):
