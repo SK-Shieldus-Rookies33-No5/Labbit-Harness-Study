@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from base_harness.errors import RevisionReadError, RunStoreUnreadable, TrafficSchemaError
+from base_harness.settlement import SETTLEMENT_SCHEMA_STATEMENTS
 from base_harness.sqlite_snapshot import copy_wal_snapshot
 from base_harness.traffic.store import validate_approval_traffic_schema
 
@@ -574,16 +575,17 @@ def publication(path):
             _PUBLICATION.reset(token)
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS archive(
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS main.archive(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), run TEXT NOT NULL, version INTEGER NOT NULL,
- head INTEGER, started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS public_reports(
- revision INTEGER PRIMARY KEY, meta TEXT NOT NULL, json BLOB NOT NULL, markdown BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS public_events(seq INTEGER PRIMARY KEY, intent TEXT NOT NULL,
- event TEXT NOT NULL, body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS public_revalidation(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-"""
+ head INTEGER, started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '')""",
+    """CREATE TABLE IF NOT EXISTS main.public_reports(
+ revision INTEGER PRIMARY KEY, meta TEXT NOT NULL, json BLOB NOT NULL, markdown BLOB NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS main.public_events(seq INTEGER PRIMARY KEY, intent TEXT NOT NULL,
+ event TEXT NOT NULL, body TEXT NOT NULL)""",
+    "CREATE TABLE IF NOT EXISTS main.public_revalidation(id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+)
+SCHEMA = "\n" + ";\n".join(_SCHEMA_STATEMENTS) + ";\n"
 _PUBLIC_TABLES = frozenset(
     {
         "archive",
@@ -848,6 +850,23 @@ class RunDB:
                 "INSERT OR IGNORE INTO archive(singleton,run,version) VALUES(1,?,?)", (run, VERSION)
             )
             self.identity(db, run)
+
+    @staticmethod
+    def prepare_public_schema(db: sqlite3.Connection) -> None:
+        """Prepare empty main archive and settlement tables on a caller-owned connection.
+
+        The caller verifies file ownership before opening SQLite, checks WAL,
+        acquires BEGIN IMMEDIATE, and owns commit and rollback. This method
+        only prepares DDL and leaves the transaction active.
+        """
+        if not db.in_transaction:
+            raise RuntimeError("public schema preparation requires an active write transaction")
+        if db.execute("PRAGMA main.user_version").fetchone() != (0,) or db.execute(
+            "SELECT 1 FROM main.sqlite_schema LIMIT 1"
+        ).fetchone() is not None:
+            raise ValueError("public schema preparation requires an empty main database")
+        for statement in (*_SCHEMA_STATEMENTS, *SETTLEMENT_SCHEMA_STATEMENTS):
+            db.execute(statement)
 
     @staticmethod
     def _check_tables(db):

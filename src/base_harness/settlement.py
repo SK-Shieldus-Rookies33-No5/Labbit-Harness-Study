@@ -260,16 +260,20 @@ def evaluate(criteria, receipts):
     )
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS runs(run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT
- NOT NULL, version TEXT NOT NULL, cutoff INTEGER, current TEXT);
-CREATE TABLE IF NOT EXISTS receipts(seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
+SETTLEMENT_SCHEMA_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS main.runs(run TEXT PRIMARY KEY, criteria TEXT NOT NULL, "
+    """criteria_hash TEXT
+ NOT NULL, version TEXT NOT NULL, cutoff INTEGER, current TEXT)""",
+    "CREATE TABLE IF NOT EXISTS main.receipts("
+    """seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
  origin TEXT, attempt TEXT, claimed TEXT, completed INTEGER, data BLOB, disposition TEXT,
- PRIMARY KEY(run,seq));
-CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
- body TEXT NOT NULL, UNIQUE(run,parent));
-CREATE TABLE IF NOT EXISTS alerts(run TEXT, decision TEXT, detail TEXT);
-"""
+ PRIMARY KEY(run,seq))""",
+    "CREATE TABLE IF NOT EXISTS main.decisions("
+    """id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
+ body TEXT NOT NULL, UNIQUE(run,parent))""",
+    "CREATE TABLE IF NOT EXISTS main.alerts(run TEXT, decision TEXT, detail TEXT)",
+)
+_SCHEMA = "\n" + ";\n".join(SETTLEMENT_SCHEMA_STATEMENTS) + ";\n"
 
 
 class IntegrityError(ValueError):

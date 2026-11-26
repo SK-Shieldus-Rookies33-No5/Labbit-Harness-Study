@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 23:56 KST (UTC+09:00)
+수정 일시: 2026-11-27 00:01 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -285,3 +285,24 @@ git diff --check
 수정 후 88건 통과. 정상 승인 및 v2 파일에서 실행 ID 조회 직후 별도 쓰기 연결이 DB 버전과 리비전 1의 본문을 커밋했다. 운영자용 `run-db export`와 `RunDB`는 원래 폴더를 제거한 뒤 단독 사본에서 두 리비전의 보고서 원문을 게시 입력과 일치하게 읽었다. 공개 공급 참조와 거래 키를 대조했고, 보고서 전용 v2에서는 `TrafficNotConfigured`를 확인했다. 잘못된 승인 스키마, 미등록 테이블, 동기화 실패는 대상에 파일을 남기지 않았다. 보고 CLI의 손상 DB 거부 뒤 출력 폴더가 비었다. `RunDB.backup()`은 같은 대상에 대한 재요청을 `FileExistsError`로 거부하고 기존 백업의 바이트를 보존했다. Ruff와 `git diff --check`도 통과했다. 합성 로컬 SQLite 경로를 검증했다. 전체 스위트, 라이브 자동화, 플래너·캡처 실행 및 대상 검증은 범위 밖이다. [백업 시험](../../tests/test_approval_traffic_read.py)
 
 Claude 독립 구현 검토(`task_181d256d1626`)는 `53ca652` 위의 미커밋 소스·테스트 차이 `ee2e00c143daceed3ae96591d6d25ac3db4ed519`를 승인했다. 위 명령의 88건 통과와 기준의 5건 실패·5건 통과를 재현했다. 검증기만 별도 연결에서 실행하는 변이에서는 승인 백업 스냅샷 시험 두 건이 실패했다. 검토 의견에 따라 보고 CLI 링크와 `FileExistsError` 설명을 고쳤다. `fsync` 오류 뒤 링크 제거도 실패하면 링크 제거 오류가 먼저 전달된다. 이중 오류는 이번 검증 범위 밖이다. 거래를 포함한 명시 v2 사례는 부수 테이블이 없는 변형이다. 전체 거래 스키마를 가진 기존 아카이브의 복원은 별도 스냅샷 테스트에서 확인했다. [기존 스냅샷 시험](../../tests/test_run_db_snapshot.py)
+
+### 11월 27일 — 승인 공개 초기화의 아카이브·정산 DDL 선행 단위
+
+구현 기준은 `12dff13`, 공통 설계 승인 기준은 `3d81594`다. 공개 파일 생성에는 비공개 `approval_runs`의 내구성 있는 초기화 사건·소유 기록과 단일 생성 권한, 기존 정산·게시·거래 쓰기 차단이 필요하다. 기준에는 이 경계가 없다. 이번 단위에서 RunDB는 호출자 연결에 공개 아카이브 및 정산 DDL을 준비한다. 생성 호출자는 배포 관리 디렉터리의 정규 경로에서 배타적 생성을 수행하고, SQLite 접근 전 초기화 사건·경로·장치·inode 귀속과 사이드카를 검사해야 한다. 승인 실행기는 실행 ID, `approval-workflow-v1`, 마스킹한 공개 `objective`의 정규 UTF-8 바이트와 그 SHA-256을 비공개에 고정한다. 공개 저장은 그 값으로만 실행 행을 만들고 헤드·현재 결정·마감은 SQL `NULL`로 둔다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [승인 실행 생성](../engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출)
+
+인수 기준은 호출자가 WAL을 확인하고 `BEGIN IMMEDIATE`를 연 하나의 연결에서 빈 `main`에 아카이브·정산 DDL을 거래 DDL 및 기준 행과 함께 커밋하거나 함께 롤백할 수 있는 것이다. 호출 전후에 다른 연결로 커밋 가시성을 확인한다. 기존 카탈로그 또는 0이 아닌 SQLite 버전, 트랜잭션 없는 호출은 DDL을 준비하기 전에 거부한다. 새 DDL 경계는 파일을 직접 열지 않으며 거래·실행 행과 공개 헤드를 기록하지 않는다. 초기화만 커밋한 닫힌 파일과 백업에서 고정 기준과 미게시 상태를 대조한다. 기존 기본 v2의 닫힌 DB와 백업은 보고서 BLOB·거래 키를 입력에 대조하고, 지연 거래 준비도 검증한다. [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+`RunDB.prepare_public_schema()`는 기존 아카이브·정산 DDL 정의를 재사용해 한 문장씩 `main`에 실행한다. `Connection.in_transaction`은 트랜잭션의 존재를 확인한다. `BEGIN IMMEDIATE` 획득과 WAL 확인은 호출자의 책임이다. 합성 테스트가 승인 실행 행을 직접 준비한 뒤 거래 저장 계층의 `prepare_traffic_schema()`를 호출했다. 다른 연결은 커밋 전 카탈로그와 버전을 초기값으로 읽었고, 커밋 뒤에는 실행 ID와 거래 버전을 읽었다. 마지막 거래 버전 쓰기를 SQLite authorizer로 거부했을 때, 닫힌 DB를 옮겨 읽어 공개 및 거래 DDL과 버전이 롤백됐고 파일 헤더의 WAL 설정은 남았음을 확인했다. 기존 v2 카탈로그, 뷰만 있는 DB, 버전만 기록된 DB를 거부한 뒤 파일과 사이드카 바이트가 같았다. [준비 연산](../../src/base_harness/run_db.py#L855) · [합성 SQLite 테스트](../../tests/test_public_run_schema.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. 구현 전 동일한 신규 모듈 6건은 준비 연산 부재로 실패했다. 구현 후 아래 172건과 Ruff, `git diff --check`가 통과했다. 추가로 `git archive 12dff13 src`와 변경 소스를 각각 `PYTHONPATH`로 지정한 별도 Python 프로세스에서 같은 실행 ID, 빈 v2 기준, 리비전 0 메타데이터와 두 보고서 바이트를 저장했다. 두 닫힌 SQLite 파일 전체가 같았으며 SHA-256은 `deeb6d69bbcdb3c9326f50afa7efe7b48041bbafafa6dbbf98ebb911d3bfbb11`이었다.
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_traffic.py \
+  tests/test_objective_settlement.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/run_db.py src/base_harness/settlement.py tests/test_public_run_schema.py
+git diff --check
+```
+
+이 검증은 합성 로컬 SQLite에 한정한다. 후속 단위는 비공개 초기화 사건과 파일 소유 기록, 일반 쓰기 차단, 실제 승인 생성·재개를 구현하고 검증해야 한다. 전체 스위트와 독립 구현 검토는 이번 기록에 포함되지 않는다.
