@@ -8,6 +8,7 @@ import pytest
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.sqli.sqlmap import _finding, _ScanResult, sqlmap_scan_tool
 from base_harness.tools.transactions import TransactionStore, resolve_pointer
 from base_harness.types import ToolCall, ToolContext, ToolStatus, Verdict
@@ -97,6 +98,34 @@ def test_tool_is_generic_active_scan_with_no_time_technique(tmp_path):
     assert tool.url_params == ("url",)
     assert tool.path_params == ("ca_bundle",)
     assert tool.parameters["properties"]["technique"]["enum"] == ["boolean", "error"]
+
+
+def test_auth_context_is_injected_without_model_supplied_secret(tmp_path, monkeypatch):
+    import base_harness.tools.builtin.sqli.sqlmap as module
+
+    auth = AuthContextStore()
+    auth.register("ctx", origin="http://127.0.0.1:9",
+                  headers={"Authorization": "Bearer private-token"})
+    seen = {}
+
+    class Captured(Exception):
+        pass
+
+    def capture(arguments, *_args, **_kwargs):
+        seen.update(arguments)
+        raise Captured
+
+    monkeypatch.setattr(module, "_run_scan", capture)
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=tmp_path / "sqlmap.py",
+        artifact_root=tmp_path / "artifacts", auth_store=auth,
+    )
+    args = {**ARGS, "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            "auth_context_id": "ctx"}
+    with pytest.raises(Captured):
+        tool.handler(args, ToolContext("run", "scan"))
+    assert seen["headers"]["Authorization"] == "Bearer private-token"
+    assert "auth_context_id" not in seen
 
 
 def test_policy_requires_exact_approval_even_for_get(tmp_path):

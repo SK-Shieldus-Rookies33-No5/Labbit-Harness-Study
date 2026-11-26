@@ -6,6 +6,8 @@
 CLI:
     run-plan check experiments/local-baseline.json
     run-plan run   experiments/local-baseline.json [--provider-file P]
+    run-plan propose-criteria SOURCE --output PROPOSAL
+    run-plan adopt-criteria SOURCE PROPOSAL --output NEW_CONFIG
 
 원칙
   * 입력 전용: 설정 JSON은 실험을 *서술*만 한다. 산출물은 `output.dir`(기본 runs/…) 아래에 쓴다.
@@ -28,6 +30,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,13 +39,20 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from base_harness.app import Harness
-from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.config import (
+    Approval,
+    HarnessConfig,
+    LoopLimits,
+    PolicyConfig,
+    ToolLimits,
+    read_experiment_env,
+)
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
-from base_harness.settlement import Criteria
+from base_harness.settlement import Criteria, digest
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
@@ -60,6 +70,7 @@ CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 
 EFFECTIVE_CONFIG_NAME = "experiment.effective.json"
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _PLACEHOLDER = "{base_url}"
+_ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
 
 
 class ExperimentError(ConfigError):
@@ -70,6 +81,16 @@ class ExperimentError(ConfigError):
 class TargetConfig:
     base_url: str
     allowed_hosts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateSqlmapConfig:
+    executable: Path
+    max_requests: int
+    timeout_s: float
+    approval_url: str
+    methods: tuple[str, ...]
+    max_calls: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +112,10 @@ class ExperimentConfig:
     provider_file: Path | None
     source: Path  # 읽어 들인 JSON 파일(절대 경로)
     file_download: TraversalProfile | None = None
+    private_sqlmap: PrivateSqlmapConfig | None = None
     required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     criteria: Criteria = dataclasses.field(default_factory=Criteria)
+    criteria_declared: bool = False
     auth_header: AuthHeaderDeclaration | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -137,6 +160,13 @@ class ExperimentConfig:
                 "max_depth": self.file_download.max_depth,
                 "expected_markers": list(self.file_download.expected_markers),
             }
+        if self.private_sqlmap is not None:
+            item = self.private_sqlmap
+            result["private_tools"] = {"sqlmap_sqli_scan": {
+                "executable": str(item.executable), "max_requests": item.max_requests,
+                "timeout_s": item.timeout_s, "approval_url": item.approval_url,
+                "methods": list(item.methods), "max_calls": item.max_calls,
+            }}
         if self.auth_header is not None:
             result["auth_header"] = dataclasses.asdict(self.auth_header)
         return result
@@ -282,10 +312,17 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     except (OSError, UnicodeDecodeError) as exc:
         raise ExperimentError(f"{source}: cannot read experiment file: {exc}") from None
     source = source.resolve()
+    return _validate_experiment(source, _parse_experiment_json(source, text))
+
+
+def _parse_experiment_json(source: Path, text: str) -> Any:
     try:
-        data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
     except ValueError as exc:  # JSONDecodeError 포함
         raise ExperimentError(f"{source}: invalid JSON: {exc}") from None
+
+
+def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     r = _Reader(source)
     base = source.parent
 
@@ -303,6 +340,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
             "auth_header",
             "required_work",
             "criteria",
+            "private_tools",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -313,6 +351,42 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     objective = r.string(top["objective"], "$.objective")
 
     target = _load_target(r, top["target"])
+    private_sqlmap = None
+    if "private_tools" in top:
+        private = r.obj(top["private_tools"], "$.private_tools",
+                        required=("sqlmap_sqli_scan",))
+        raw_scan = r.obj(
+            private["sqlmap_sqli_scan"], "$.private_tools.sqlmap_sqli_scan",
+            required=("executable", "approval_url", "methods"),
+            optional=("max_requests", "timeout_s", "max_calls"),
+        )
+        prefix = "$.private_tools.sqlmap_sqli_scan"
+        executable = _resolve(base, r.string(raw_scan["executable"], f"{prefix}.executable"))
+        if not executable.is_file() or executable.name != "sqlmap.py":
+            raise r.fail(f"{prefix}.executable", "must point to an existing sqlmap.py")
+        approval_url = r.string(raw_scan["approval_url"], f"{prefix}.approval_url")
+        parsed_approval = urlsplit(approval_url)
+        parsed_target = urlsplit(target.base_url)
+        if (parsed_approval.scheme != parsed_target.scheme
+                or parsed_approval.netloc != parsed_target.netloc
+                or parsed_approval.username or parsed_approval.password
+                or parsed_approval.query or parsed_approval.fragment
+                or "*" in parsed_approval.netloc
+                or not parsed_approval.path.startswith("/")):
+            raise r.fail(f"{prefix}.approval_url", "must stay on target origin without query")
+        methods = r.strings(raw_scan["methods"], f"{prefix}.methods")
+        if len(set(methods)) != len(methods) or set(methods) - {"GET", "POST"}:
+            raise r.fail(f"{prefix}.methods", "only unique GET and POST are supported")
+        private_sqlmap = PrivateSqlmapConfig(
+            executable=executable,
+            max_requests=r.integer(raw_scan.get("max_requests", 40),
+                                   f"{prefix}.max_requests", 1, 100),
+            timeout_s=r.number(raw_scan.get("timeout_s", 540),
+                               f"{prefix}.timeout_s", 0, 600),
+            approval_url=approval_url,
+            methods=methods,
+            max_calls=r.integer(raw_scan.get("max_calls", 1), f"{prefix}.max_calls", 1, 10),
+        )
     auth_header = None
     if "auth_header" in top:
         raw = r.obj(top["auth_header"], "$.auth_header", required=("name", "value_env"))
@@ -448,6 +522,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         objective=objective,
         required_work=required_work,
         criteria=criteria,
+        criteria_declared="criteria" in top,
         target=target,
         constraints=constraints,
         loop=loop,
@@ -457,6 +532,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         provider_file=provider,
         source=source,
         file_download=file_download,
+        private_sqlmap=private_sqlmap,
         auth_header=auth_header,
     )
 
@@ -464,6 +540,18 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
 def _resolve(base: Path, value: str) -> Path:
     p = Path(value).expanduser()
     return p if p.is_absolute() else (base / p).resolve()
+
+
+def _runtime_objective(cfg: ExperimentConfig, base_url: str) -> str:
+    """Resolve named secrets only for the model input, never for the effective config."""
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        value = read_experiment_env(name)
+        if not value:
+            raise ExperimentError(f"{cfg.source}: objective environment variable {name} is missing")
+        return value
+
+    return _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
 
 
 def _load_target(r: _Reader, raw: Any) -> TargetConfig:
@@ -602,12 +690,20 @@ def run_experiment(
     모델은 provider JSON(`HarnessConfig.from_env(provider_file=...)`)에서만 온다. 모든 설정·
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
+    auto_criteria = (
+        auto_approve_in_scope
+        and not cfg.criteria_declared
+        and not cfg.criteria.rules
+        and cfg.objective == _INVENTORY_OBJECTIVE
+    )
+    if auto_criteria:
+        cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
     worker_auth: tuple[str, str, str] | None = None
     if cfg.auth_header is not None:
-        value = os.environ.get(cfg.auth_header.value_env)
+        value = read_experiment_env(cfg.auth_header.value_env)
         if not value or any(ord(char) < 32 or ord(char) > 126 for char in value):
             raise ExperimentError(
                 f"{cfg.source}: $.auth_header.value_env: environment value is missing or invalid"
@@ -633,11 +729,24 @@ def run_experiment(
         base_config = dataclasses.replace(
             base_config, capture_model_exchanges=capture_model_exchanges
         )
+    objective = _runtime_objective(cfg, cfg.target.base_url.rstrip("/"))
+    sqlmap_approvals = tuple(
+        Approval(
+            approval_ref=f"EXPERIMENT-SQLMAP-{method}", tool="sqlmap_sqli_scan",
+            method=method, url=cfg.private_sqlmap.approval_url,
+            max_calls=cfg.private_sqlmap.max_calls,
+        ) for method in cfg.private_sqlmap.methods
+    ) if cfg.private_sqlmap is not None else ()
+    if (sqlmap_approvals and not auto_approve_in_scope
+            and (permission_reviewer is None or not permission_reviewer(sqlmap_approvals))):
+        raise ExperimentError("private sqlmap approval was not granted")
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
     if auto_approve_in_scope:
         record["permission_approval"] = "auto_in_scope"
+        if auto_criteria:
+            record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
     elif permission_reviewer is not None:
         record["permission_approval"] = "interactive"
     else:
@@ -659,17 +768,29 @@ def run_experiment(
         base_config,
         loop=cfg.loop,
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
-        policy=PolicyConfig(allowed_hosts=hosts),
+        policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
         log_dir=base_dir,
         file_download_profile=cfg.file_download,
     )
-    harness = Harness(harness_config, model=model, worker_auth_header=worker_auth)
+    harness = Harness(
+        harness_config, model=model,
+        private_sqlmap=(
+            (cfg.private_sqlmap.executable, cfg.private_sqlmap.max_requests,
+             cfg.private_sqlmap.timeout_s)
+            if cfg.private_sqlmap is not None else None
+        ),
+        worker_auth_header=worker_auth,
+    )
     spec = ObjectiveSpec(
-        objective=cfg.objective.replace(_PLACEHOLDER, base_url),
+        objective=objective,
         scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
         constraints=cfg.constraints,
         metadata={
             "experiment": cfg.name,
+            **(
+                {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
+                if auto_criteria else {}
+            ),
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
         },
@@ -704,6 +825,99 @@ def run_experiment(
         manager.shutdown()
 
 
+# --------------------------------------------------------------------------- Reporting criteria
+_INVENTORY_OBJECTIVE = "Produce a nonempty inventory of evidence snapshot IDs for this run."
+
+
+def _inventory_criteria() -> dict[str, Any]:
+    return {
+        "rules": [
+            {
+                "artifact": "evidence_inventory",
+                "kind": "csv",
+                "required": True,
+                "allow_empty": False,
+                "columns": ["snapshot_id"],
+                "producer": "evidence_inventory",
+            }
+        ],
+    }
+
+
+def _write_new_json(output: Path, data: bytes) -> None:
+    # Publish only a complete file. link() fails atomically for any existing destination.
+    with tempfile.NamedTemporaryFile(dir=output.parent) as temporary:
+        temporary.write(data)
+        temporary.flush()
+        os.link(temporary.name, output)
+
+
+def _criteria_error(code: str, message: str) -> int:
+    print(f"{code}: {message}", file=sys.stderr)
+    return CONFIG_ERROR_EXIT
+
+
+def _draft_or_adopt_criteria(config: Path, output: Path, proposal: Path | None) -> int:
+    try:
+        source = config.expanduser().resolve()
+        raw = source.read_bytes()
+        data = _parse_experiment_json(source, raw.decode("utf-8"))
+        cfg = _validate_experiment(source, data)
+    except (OSError, ConfigError, ValueError, OverflowError, RuntimeError) as exc:
+        return _criteria_error("invalid_config", str(exc))
+
+    if "criteria" in data:
+        return _criteria_error("criteria_already_present", "the source has explicit criteria")
+    if cfg.objective != _INVENTORY_OBJECTIVE:
+        return _criteria_error(
+            "unrepresentable", f"supported objective: {_INVENTORY_OBJECTIVE}"
+        )
+
+    criteria = _inventory_criteria()
+    draft = {
+        "schema_version": "criteria-proposal-1",
+        "template": "evidence-inventory-v1",
+        "source_sha256": digest(raw),
+        "objective": cfg.objective,
+        "scope": (
+            "Requires at least one snapshot ID from this run. "
+            "Snapshot content, coverage and findings are outside this criterion."
+        ),
+        "criteria": criteria,
+    }
+    payload = (json.dumps(draft, indent=2) + "\n").encode("utf-8")
+    status = "proposed"
+    if proposal is not None:
+        try:
+            with proposal.expanduser().open("rb") as stream:
+                matches = stream.read(len(payload) + 1) == payload
+        except (OSError, RuntimeError) as exc:
+            return _criteria_error("invalid_proposal", str(exc))
+        if not matches:
+            return _criteria_error(
+                "invalid_proposal", "the proposal differs from a fresh draft for this source"
+            )
+        payload = (json.dumps({**data, "criteria": criteria}, indent=2) + "\n").encode("utf-8")
+        status = "adopted"
+
+    try:
+        output = output.expanduser()
+        directory = output.parent.resolve()
+        if proposal is not None and directory != source.parent:
+            return _criteria_error("invalid_output", "use the source config's directory")
+        output = directory / output.name
+    except (OSError, RuntimeError) as exc:
+        return _criteria_error("invalid_output", str(exc))
+    try:
+        _write_new_json(output, payload)
+    except FileExistsError:
+        return _criteria_error("output_exists", str(output))
+    except OSError as exc:
+        return _criteria_error("output_error", str(exc))
+    print(f"{status}: {output}")
+    return 0
+
+
 # --------------------------------------------------------------------------- CLI
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -712,6 +926,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="Read a settled run without starting any work")
     status.add_argument("run_dir", type=Path)
+    propose = sub.add_parser("propose-criteria", help="Draft offline structural reporting criteria")
+    adopt = sub.add_parser(
+        "adopt-criteria", help="Copy reviewed criteria to a new experiment config"
+    )
+    for command in (propose, adopt):
+        command.add_argument("config", type=Path, metavar="SOURCE")
+        command.add_argument("--output", type=Path, required=True)
+    adopt.add_argument("proposal", type=Path, metavar="PROPOSAL")
     for name, help_ in (
         ("check", "검증하고 유효 설정만 출력(모델·네트워크·서버 없음)"),
         ("run", "live 실험을 실행(provider 필요)"),
@@ -735,6 +957,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command in ("propose-criteria", "adopt-criteria"):
+        try:
+            return _draft_or_adopt_criteria(
+                args.config, args.output, getattr(args, "proposal", None)
+            )
+        except KeyboardInterrupt:
+            print("interrupted: criteria preparation cancelled", file=sys.stderr)
+            return 130
     if args.command == "status":
         try:
             directory = args.run_dir.resolve()

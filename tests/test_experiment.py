@@ -97,6 +97,83 @@ def test_file_download_profile_is_strict_and_round_trips(tmp_path):
         )
 
 
+def test_private_sqlmap_is_explicit_and_target_scoped(tmp_path):
+    scanner = tmp_path / "sqlmap.py"
+    scanner.write_text("# fixture\n")
+    settings = {
+        "executable": "sqlmap.py", "max_requests": 40, "timeout_s": 540,
+        "approval_url": "http://127.0.0.1:9/*", "methods": ["GET", "POST"],
+        "max_calls": 1,
+    }
+    cfg = load_experiment(write(tmp_path, mutated(private_tools={"sqlmap_sqli_scan": settings})))
+    assert cfg.private_sqlmap is not None
+    assert cfg.private_sqlmap.executable == scanner
+    assert cfg.to_dict()["private_tools"]["sqlmap_sqli_scan"]["max_requests"] == 40
+    with pytest.raises(ExperimentError, match="approval was not granted"):
+        run_experiment(cfg, model=object())
+    invalid = dict(settings, approval_url="http://other.test/*")
+    with pytest.raises(ExperimentError, match="approval_url"):
+        load_experiment(write(tmp_path, mutated(private_tools={"sqlmap_sqli_scan": invalid})))
+
+
+def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
+    (tmp_path / "sqlmap.py").write_text("# fixture\n")
+    data = mutated(private_tools={"sqlmap_sqli_scan": {
+        "executable": "sqlmap.py", "approval_url": "http://127.0.0.1:9/*",
+        "methods": ["GET"],
+    }})
+
+    class Model:
+        worker_tools = None
+
+        def complete(self, messages, tools):
+            try:
+                state = json.loads(messages[-1].content)
+            except ValueError:
+                state = None
+            if isinstance(state, dict) and state.get("mode") == "finalize":
+                answer = {"summary": "No scan performed", "objective_outcome": "incomplete"}
+            elif isinstance(state, dict) and state.get("round_index") == 1:
+                answer = {"action": "continue", "summary": "proof", "intents": [{
+                    "id": "proof", "profile_id": "sqli_proof", "intent": "proof",
+                    "task": "inspect available tools", "instructions": "no scan",
+                    "tools": [], "max_steps": 2, "max_tool_calls": 1,
+                }]}
+            elif isinstance(state, dict) and "round_index" in state:
+                answer = {"action": "complete", "summary": "done", "intents": []}
+            else:
+                self.worker_tools = {item["function"]["name"] for item in tools}
+                answer = "done"
+            return ModelResponse(Message("assistant", json.dumps(answer) if isinstance(answer, dict)
+                                         else answer), FinishReason.STOP)
+
+    model = Model()
+    run_experiment(load_experiment(write(tmp_path, data)), model=model,
+                   auto_approve_in_scope=True, capture_model_exchanges=False)
+    assert model.worker_tools == {"sqlmap_sqli_scan"}
+
+
+def test_objective_env_values_reach_model_but_not_effective_config(tmp_path, monkeypatch):
+    data = mutated(objective="Audit {base_url} as {{ENV:TEST_AUDIT_USER}}")
+    cfg = load_experiment(write(tmp_path, data))
+    with pytest.raises(ExperimentError, match="TEST_AUDIT_USER is missing"):
+        run_experiment(cfg, model=object())
+    monkeypatch.setenv("TEST_AUDIT_USER", "private-fixture-user")
+    class Capturing(Scripted):
+        seen_secret = False
+
+        def complete(self, messages, tools):
+            self.seen_secret |= any("private-fixture-user" in item.content for item in messages)
+            return super().complete(messages, tools)
+
+    model = Capturing()
+    result = run_experiment(cfg, model=model, capture_model_exchanges=False)
+    assert model.seen_secret
+    effective = result.effective_config_path.read_text()
+    assert "private-fixture-user" not in effective
+    assert "{{ENV:TEST_AUDIT_USER}}" in effective
+
+
 class Scripted:
     """플래너: 1라운드 intent 1개 → 2라운드 complete. 워커: 도구 없이 텍스트(네트워크 없음)."""
 
@@ -564,6 +641,62 @@ def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeyp
     assert data["run_id"] == result.run_id and data["output"]["dir"].endswith("override")
     assert data["provider_selection"]["source"] == "config"
     assert not (tmp_path / "out").exists()  # out_dir 인자가 output.dir 을 덮어쓴다
+
+
+def test_auto_approve_adopts_supported_criteria_before_run(tmp_path):
+    objective = "Produce a nonempty inventory of evidence snapshot IDs for this run."
+    cfg = load_experiment(write(tmp_path, mutated(objective=objective)))
+    original = cfg.source.read_bytes()
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), auto_approve_in_scope=True
+    )
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert record["criteria_approval"] == "auto_proposed:evidence-inventory-v1"
+    assert record["criteria"]["rules"][0]["artifact"] == "evidence_inventory"
+    archived = RunDB(result.run_dir / "run.sqlite3")
+    decision = archived.outcome(result.run_id)
+    assert decision["reason"] == "required_evidence_unverified"
+    assert decision["validations"] == {"evidence_inventory": "invalid"}
+    report = json.loads(archived.report(result.run_id, "json"))
+    assert report["objective"]["metadata"]["criteria_approval"] == record["criteria_approval"]
+    assert cfg.criteria.rules == ()
+    assert cfg.source.read_bytes() == original
+
+
+def test_supported_criteria_remain_unset_without_auto_approve(tmp_path):
+    objective = "Produce a nonempty inventory of evidence snapshot IDs for this run."
+    cfg = load_experiment(write(tmp_path, mutated(objective=objective)))
+    result = run_experiment(cfg, capture_model_exchanges=False, model=Scripted())
+    decision = RunDB(result.run_dir / "run.sqlite3").outcome(result.run_id)
+    assert decision["reason"] == "criteria_unspecified"
+
+
+@pytest.mark.parametrize("objective,criteria", [
+    ("Audit {base_url}/", None),
+    ("Produce a nonempty inventory of evidence snapshot IDs for this run.", {}),
+    ("Produce a nonempty inventory of evidence snapshot IDs for this run.", {"rules": []}),
+    ("Produce a nonempty inventory of evidence snapshot IDs for this run.", {
+        "rules": [{"artifact": "operator_receipt", "kind": "csv", "columns": ["item"]}]
+    }),
+])
+def test_auto_approve_does_not_replace_unsupported_or_explicit_criteria(
+    tmp_path, objective, criteria
+):
+    data = mutated(objective=objective)
+    if criteria is not None:
+        data["criteria"] = criteria
+    cfg = load_experiment(write(tmp_path, data))
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), auto_approve_in_scope=True
+    )
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert "criteria_approval" not in record
+    if criteria and criteria.get("rules"):
+        assert record["criteria"]["rules"][0]["artifact"] == "operator_receipt"
+    assert result.settlement["reason"] == (
+        "required_evidence_unverified" if criteria and criteria.get("rules")
+        else "criteria_unspecified"
+    )
 
 
 def test_auth_header_is_declarative_across_rounds(tmp_path, monkeypatch):

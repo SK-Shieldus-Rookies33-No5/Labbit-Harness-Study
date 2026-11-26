@@ -534,6 +534,15 @@ class ExplorationEngine:
             final_error = ModelExchangeCaptureError.code
             return True
 
+        def capture_failed() -> bool:
+            nonlocal final_status, final_reason, final_error
+            if self._model_capture is None or not self._model_capture.failed:
+                return False
+            final_status = RunLifecycleStatus.FAILED
+            final_reason = EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+            final_error = ModelExchangeCaptureError.code
+            return True
+
         def handle_cancel() -> None:
             nonlocal final_status, final_reason, final_error, cancel_emitted
             final_status = RunLifecycleStatus.CANCELLED
@@ -581,7 +590,6 @@ class ExplorationEngine:
                 self._model_capture.prepare()
             except ModelExchangeCaptureError:
                 capture_failed()
-
         rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
         for round_index in rounds:
             if capture_failed():

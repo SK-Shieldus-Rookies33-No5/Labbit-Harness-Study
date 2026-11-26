@@ -45,6 +45,9 @@ from .iterative import (
 )
 
 
+_MAX_DECISION_ATTEMPTS = 3
+
+
 @dataclass(frozen=True, slots=True)
 class PlannerLimits:
     max_tasks: int = 4
@@ -253,7 +256,7 @@ class Planner:
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
-        for attempt in range(1, 3):
+        for attempt in range(1, _MAX_DECISION_ATTEMPTS + 1):
             steps_left = normalized_spec.constraints.max_planner_steps_per_round - planner_steps
             if steps_left < 1:
                 break
@@ -312,7 +315,7 @@ class Planner:
                 )
             except PlannerError as exc:
                 decision_outcome(self._model, "invalid", "rejected")
-                can_retry = attempt == 1 and (
+                can_retry = attempt < _MAX_DECISION_ATTEMPTS and (
                     planner_steps < normalized_spec.constraints.max_planner_steps_per_round
                 )
                 if event_sink is not None:

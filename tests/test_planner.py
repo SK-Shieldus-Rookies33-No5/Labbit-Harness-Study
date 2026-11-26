@@ -430,6 +430,28 @@ def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
     assert len(errors) == 1
     assert errors[0]["data"]["retrying"] is True
 
+    three_attempt_model = ScriptedClient([decision("used"), decision("used"), decision("new")])
+    three_attempt_log = MemoryEventLog("r1")
+    three_steps = ObjectiveSpec("check", constraints=RunConstraints(max_planner_steps_per_round=3))
+    result = Planner(three_attempt_model, registry).decide(
+        three_steps, state, event_sink=three_attempt_log
+    )
+    assert result.intents[0].id == "new"
+    assert result.planner_steps == 3
+    assert len(three_attempt_model.calls) == 3
+    assert [event["data"]["retrying"] for event in three_attempt_log.of_type(EventType.MODEL_ERROR)] == [
+        True, True
+    ]
+
+    exhausted_model = ScriptedClient([decision("used")] * 4)
+    exhausted_log = MemoryEventLog("r1")
+    with pytest.raises(PlannerError, match="intent IDs already used"):
+        Planner(exhausted_model, registry).decide(three_steps, state, event_sink=exhausted_log)
+    assert len(exhausted_model.calls) == 3
+    assert [event["data"]["retrying"] for event in exhausted_log.of_type(EventType.MODEL_ERROR)] == [
+        True, True, False
+    ]
+
     one_step_log = MemoryEventLog("r1")
     one_step = ObjectiveSpec("check", constraints=RunConstraints(max_planner_steps_per_round=1))
     with pytest.raises(PlannerError, match="intent IDs already used"):

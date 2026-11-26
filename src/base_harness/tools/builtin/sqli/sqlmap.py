@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import SCHEMA_VERSION, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
@@ -45,6 +46,7 @@ def sqlmap_scan_tool(
     *,
     executable: Path,
     artifact_root: Path,
+    auth_store: AuthContextStore | None = None,
     max_request_cap: int = 100,
     timeout_s: float = 600,
 ) -> ToolSpec:
@@ -54,14 +56,22 @@ def sqlmap_scan_tool(
         raise ValueError("max_request_cap must be positive")
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        _validate_arguments(arguments, urlsplit(arguments["url"]))
+        scan_arguments = {k: v for k, v in arguments.items() if k != "auth_context_id"}
+        if "auth_context_id" in arguments:
+            if auth_store is None:
+                return ToolOutput("auth context is unavailable", is_error=True)
+            scan_arguments["headers"] = auth_store.inject(
+                arguments["auth_context_id"], arguments["url"],
+                dict(arguments.get("headers", {})),
+            )
+        _validate_arguments(scan_arguments, urlsplit(arguments["url"]))
         directory = _artifact_directory(artifact_root, context.run_id, context.call_id)
         if directory.exists():
             return ToolOutput(f"artifact directory already exists: {directory}", is_error=True)
         directory.mkdir(parents=True)
         request_limit = min(arguments["max_requests"], max_request_cap)
         result = _run_scan(
-            arguments,
+            scan_arguments,
             context,
             executable=executable,
             directory=directory,
@@ -106,6 +116,7 @@ def sqlmap_scan_tool(
                     },
                     "default": {},
                 },
+                "auth_context_id": {"type": "string", "minLength": 1},
                 "body": {"type": "string", "default": ""},
                 "parameter": {
                     "type": "string",

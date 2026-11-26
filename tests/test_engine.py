@@ -403,7 +403,7 @@ def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path
             return _calls(("source-read", "read", {"target": "sql-construction"}))
         return _text("Reviewed SQL query construction")
 
-    harness = Harness(HarnessConfig(log_dir=tmp_path), model=_CallableClient(model_fn),
+    harness = Harness(HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False), model=_CallableClient(model_fn),
                       tools=_basic_tools(executed))
     result = harness.run_iterative(ObjectiveSpec(
         "Investigate SQLi paths", constraints=RunConstraints(max_rounds=2, planner_tools=("capture_graph",))
