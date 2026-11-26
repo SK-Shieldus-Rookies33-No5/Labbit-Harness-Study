@@ -1088,7 +1088,7 @@ class RunDB:
                 raise KeyError("unknown public traffic record")
             return json.loads(row[0])
 
-    def capture_graph(self, run, *, after=0, limit=50):
+    def capture_graph(self, run, *, after=0, limit=50, private_read=False):
         """Page observed public response provenance without copying response bodies."""
         if (
             type(after) is not int
@@ -1097,7 +1097,7 @@ class RunDB:
             or not 1 <= limit <= 100
         ):
             raise ValueError("invalid capture graph cursor or limit")
-        with self.connect() as db:
+        with self.connect(private_read=private_read) as db:
             if not db.in_transaction:
                 db.execute("BEGIN")
             self.identity(db, run)

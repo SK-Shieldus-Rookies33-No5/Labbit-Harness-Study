@@ -114,7 +114,7 @@ def test_approval_traffic_reads_detached_bytes_and_refs(tmp_path, populated):
     assert [edge["provenance"]["transaction_id"] for edge in graph["edges"]] == (
         [TX] if populated else []
     )
-    capture, _, graph_tool = run_archive_tools(archive.path, RUN)
+    capture, query, graph_tool = run_archive_tools(archive.path, RUN, live=False)
     output = capture.handler({}, None)
     assert not output.is_error
     assert json.loads(output.content) == {
@@ -125,6 +125,11 @@ def test_approval_traffic_reads_detached_bytes_and_refs(tmp_path, populated):
     output = graph_tool.handler({}, None)
     assert not output.is_error
     assert json.loads(output.content)["edges"] == graph["edges"]
+    output = query.handler({"query": "revisions"}, None)
+    assert not output.is_error
+    assert json.loads(output.content) == {
+        "status": "ok", "revisions": [{"revision": 0}], "next_cursor": None,
+    }
     assert archive.report(RUN, "json", 0) == report
     assert archive.report(RUN, "markdown", 0) == MARKDOWN
     assert archive.summary(RUN)["latest_revision"] == 0
@@ -133,6 +138,26 @@ def test_approval_traffic_reads_detached_bytes_and_refs(tmp_path, populated):
         [{"id": TX, "worker_run_id": WORKER}] if populated else []
     )
     assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize("damage", ["", "DROP TABLE capture_script_elements"])
+def test_closed_archive_tools_preserve_checkpointed_sidecars(tmp_path, damage):
+    archive, _ = closed_archive(tmp_path, damage=damage)
+    archive.path.with_name(archive.path.name + "-wal").touch()
+    archive.path.with_name(archive.path.name + "-shm").write_bytes(b"synthetic retained sidecar")
+    before = file_bytes(archive.path)
+
+    capture, _, graph = run_archive_tools(archive.path, RUN, live=False)
+    for tool, field in ((capture, "observations"), (graph, "edges")):
+        output = tool.handler({}, None)
+        page = json.loads(output.content)
+        assert output.is_error == bool(damage)
+        if damage:
+            assert page["status"] == "unavailable"
+        else:
+            assert page["status"] == "ok"
+            assert page[field] == []
+        assert file_bytes(archive.path) == before
 
 
 # Keep the same columns while mutating the sequence and composite keys separately.
@@ -209,7 +234,7 @@ def test_approval_traffic_rejects_invalid_schema_in_empty_archive(tmp_path, dama
             read()
         assert file_bytes(archive.path) == before
 
-    capture, _, graph = run_archive_tools(archive.path, RUN)
+    capture, _, graph = run_archive_tools(archive.path, RUN, live=False)
     for tool in (capture, graph):
         output = tool.handler({}, None)
         assert output.is_error
@@ -246,7 +271,7 @@ def test_non_approval_traffic_keeps_legacy_schema_checks(tmp_path, mode):
     assert [row.transaction_id for row in traffic_entries(archive)] == [TX]
     assert archive.traffic(RUN, WORKER, TX) == RECORD
     assert len(archive.capture_graph(RUN)["edges"]) == 1
-    assert run_archive_tools(archive.path, RUN)[0].handler({}, None).is_error is False
+    assert run_archive_tools(archive.path, RUN, live=False)[0].handler({}, None).is_error is False
     assert archive.report(RUN, "json", 0) == report
     assert file_bytes(archive.path) == before
 
@@ -260,7 +285,8 @@ def test_legacy_report_only_traffic_keeps_empty_or_missing_results(tmp_path, mod
     with pytest.raises(sqlite3.OperationalError, match="no such table: traffic_entries"):
         archive.traffic(RUN, WORKER, TX)
     assert archive.capture_graph(RUN) == {"edges": [], "next_after": 0}
-    assert json.loads(run_archive_tools(archive.path, RUN)[0].handler({}, None).content) == {
+    capture, _, _ = run_archive_tools(archive.path, RUN, live=False)
+    assert json.loads(capture.handler({}, None).content) == {
         "status": "ok", "observations": [], "next_cursor": None,
     }
     assert file_bytes(archive.path) == before

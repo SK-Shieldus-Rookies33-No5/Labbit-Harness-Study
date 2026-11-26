@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 23:42 KST (UTC+09:00)
+수정 일시: 2026-11-26 23:48 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -241,3 +241,23 @@ uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
 ```
 
 새 사례 29건이 통과했다. 기준 소스를 별도 디렉터리에 풀어 새 검증 함수의 직접 시험 두 건을 제외하고 실행했을 때 23건 실패, 4건 통과였다. 위 명령은 200건 통과와 기존 실패 한 건을 기록했다. `test_report_busy_raised_mid_read_keeps_reason[journal]`은 기준에서도 기대한 200 대신 동일한 503 응답을 재현했다. 그 사례만 제외한 재실행에서 200건이 통과했다. 변경 파일의 Ruff 검사에는 `retrospective_accounting.py`에서 기준과 동일한 기존 지적 아홉 건이 남았다. `git diff --check`는 통과했다. 승인 게시·재개·평가 가져오기, 승인 모드의 리비전 본문 계약과 전체 스위트는 후속 검증 범위다. 독립 구현 검토를 기다린다.
+
+**후속 — 실행 중과 분리 아카이브의 연결 선택.** Claude 독립 구현 검토(task_3c37270ec80c)는 `0c2badc`를 차단했다. 기준 `4f101e3`에서 실행 중 캡처 조회 도구는 `RunDB(live=True)`로 SQLite의 WAL 읽기 잠금을 사용했다. `0c2badc`는 거래 도구를 별도 `RunDB`로 열어 사이드카가 부재할 때 불변 스냅샷을 택했고, 읽기 중 체크포인트가 본체를 바꾸면 정상 조회를 `unavailable`로 반환할 수 있었다.
+
+- 실행 중 호출자는 기존 라이브 연결을 사용한다. 읽기 스냅샷을 연 뒤 독립 SQLite 연결에서 쓰기를 커밋하고 체크포인트를 시도해도 거래 목록과 그래프가 고정 입력의 결과를 반환한다.
+- 닫힌 DB의 호출자는 읽기 모드를 명시한다. 원래 위치와 분리한 DB에서 정상·거부 결과를 확인하고 기존 사이드카의 바이트와 디렉터리 내용도 대조한다.
+
+도구 등록의 기본값은 `live=True`다. 실행 중 플래너와 워커의 기존 등록은 같은 라이브 연결을 사용한다. 분리 DB의 호출자가 등록 시 `live=False`를 지정하면 거래 목록·그래프·리비전 목록은 기존 사설 스냅샷 연결에서 읽는다. 연결 모드는 호출자가 정한다. [도구 등록](../../src/base_harness/tools/builtin/run_archive.py) · [아카이브 연결](../../src/base_harness/run_db.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 로컬 합성 DB로 확인했다. 동기화한 두 사례에서 읽기 연결이 실행 ID를 조회한 직후 쓰기 연결이 변경을 커밋하고 `wal_checkpoint(TRUNCATE)`를 시도했다. 기준 `4f101e3`에서는 두 도구가 고정 거래를 반환했다. 수정 전 `0c2badc`에서는 두 도구가 `unavailable`을 반환했다. 수정 후 두 도구 모두 고정 거래를 반환했고, 조회 종료 후 커밋 내용과 체크포인트 완료를 확인했다. 분리한 정상 DB는 0건을 반환했고, 손상 DB는 `unavailable`을 반환했다. 읽기 전후 본체와 합성 잔여 WAL·SHM의 바이트, 디렉터리 항목이 같았다. [라이브 경합 시험](../../tests/test_run_archive_tools.py) · [분리 DB 시험](../../tests/test_approval_traffic_read.py)
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_run_archive_tools.py tests/test_capture_graph.py \
+  tests/test_capture_graph_review.py tests/test_traffic.py tests/test_run_db_snapshot.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_retrospective_cli.py tests/test_portable_run.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py
+```
+
+200건 통과. 변경한 Python 파일의 Ruff 검사와 `git diff --check`도 통과했다. 전체 스위트와 실제 네트워크는 검증 범위 밖이다. 이 수정은 Claude의 재검토를 기다린다.
