@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 01:35 KST (UTC+09:00)
+수정 일시: 2026-11-27 01:46 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -515,3 +515,27 @@ git diff --check
 ```
 
 등록 저장소의 비공개 잠금은 같은 접근 경계를 이용하는 호출을 직렬화한다. 최종 공개 파일 검사와 비공개 커밋 사이에서 저장소 경계를 우회하는 작성자의 동시 변경까지 두 DB에 걸쳐 원자적으로 막지는 않는다. 다른 파일시스템·SQLite 빌드, 전원 손실, 전체 스위트와 수정본의 독립 Claude 검토는 미검증이다. 실제 실행기·대상·제공자 연결과 경로 노출은 이 단위에서 다루지 않았다.
+
+Claude는 `25904b4`를 비차단 승인했다. 최종 공개 이름 대조를 토큰·WAL·롤백 저널 확인 뒤로 옮기면 이름 교체를 확인하는 구간을 줄일 수 있다는 비차단 의견을 남겼다. 저장소 밖 변경과 비공개 커밋 사이의 두 DB 원자성은 이 순서로 보장할 수 없다.
+
+### 11월 27일 — 등록 뒤 최초 게시 전의 별도 읽기 전용 재개
+
+인수 기준은 초기화 완료의 과거 결과 재전송과 별도로, 현재 등록 사건·세대·고정 입력·파일 소유를 확인한 뒤 새 재개 작업을 비공개에 커밋하는 것이다. 작업별 재개 사건은 `resume` 종류의 세대를 사용한다. 등록 전 비공개 사본이나 등록 이후 더 오래된 공개 사본은 빈 정상 재개로 통과할 수 없다. 현재 파일의 원본 WAL·공개 초기화 값·아카이브와 거래 스키마·미게시 포인터와 행은 한 공개 읽기 스냅샷에서 대조한다. 미연결 리비전과 결정은 기존 오류를 유지한다. 기존 리비전을 가리키는 헤드는 게시 상태의 별도 검증이 필요함을 반환하며 미게시 성공이나 확정 손상 감사로 기록하지 않는다. 일시 경합은 같은 작업을 미결로 유지하고 안정된 거부만 재개 사건에 한 번 감사한다. 원본 DB·사이드카 및 비공개 실행·등록·초기화 이력을 보존한다. 기존 강제 중단·감사·WAL 바이트·분리 복원 시험을 대조했다. [승인 재개 계약](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+구현 기준은 `25904b4`다. `resume_before_publication()`은 현재 등록을 참조하는 별도 작업 키의 `resume` 사건을 먼저 저장한다. 두 번째 비공개 쓰기 경계에서 등록과 예약을 다시 대조하고 기존 공개 읽기 스냅샷을 사용한다. `unpublished_validated`는 미게시 스키마·포인터·행 검증을 마친 경우다. 귀속·기준·WAL을 통과한 헤드가 리비전 행을 가리키면 `published_validation_required`다. 이 결과에는 게시된 결정·후보·보고서에 대한 판정이 포함되지 않는다. 과거 확정 결과는 같은 키로 재전송하고, 현재 검사는 새 키로 시작한다. 비공개 SQLite v3에는 재개 사건이 참조한 등록과 재개 결과를 담는 두 열이 추가되며 v1과 v2를 잠금 안에서 갱신한다. 최종 토큰 검사 도중 파일 이름이 교체되는 시험에서 경로 확인을 마지막에 수행하면 등록을 롤백하는 것을 확인했다. [저장소](../../src/base_harness/approval_initialization.py) · [저장 경계](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. `git archive 25904b4 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 16건 실패였다. 수정 후 관련 365건과 Ruff·`git diff --check`가 통과했다. 등록 전 비공개 SQLite 백업과 현재 공개 커밋의 조합은 공개 검사 전에 중단됐다. 현재 비공개 등록 옆에 동일 inode로 되돌린 초기화 전 공개 파일은 미게시 성공 대신 재개 사건 한 건으로 거부됐다. 두 번째 초기화 세대를 등록하고 이전 사건이나 다른 고정 입력으로 호출하면 새 재개 사건이 생기지 않았다. WAL 경합 뒤 동일 재개 키가 성공했고, 정상·일시 대기·게시 분기에서 공개 파일과 기존 감사가 보존됐다. 지속적 손상은 재개 사건의 감사 한 건에 귀속됐다. 등록 완료 재전송의 이벤트와 결과는 동일했다. [합성 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py \
+  -k 'test_registered_resume or test_registration_rechecks_public_name'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+이미 게시된 결과의 정합성 대조와 예약 복구, 바이트가 같은 백업 사이의 시간순서 추론, 최종 이름 검사 뒤 저장소 밖 변경, 전원 손실 및 다른 SQLite 빌드·파일시스템과 전체 스위트는 미검증이다. 실행기·대상·제공자 연동과 경로 노출은 별개이고, 수정본의 독립 Claude 검토가 남아 있다.

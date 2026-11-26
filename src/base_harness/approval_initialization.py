@@ -28,8 +28,13 @@ from base_harness.traffic.store import (
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 2
+_PRIVATE_VERSION = 3
 _REGISTRATION_COLUMN = "ALTER TABLE approval_runs ADD COLUMN registration_event_id TEXT"
+_RESUME_COLUMNS = (
+    "ALTER TABLE approval_db_operations ADD COLUMN resume_registration_event_id TEXT",
+    "ALTER TABLE approval_db_operations ADD COLUMN resume_result TEXT "
+    "CHECK (resume_result IN ('unpublished_validated', 'published_validation_required'))",
+)
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -70,6 +75,18 @@ class InitializationResult:
     generation: int
     state: Literal["empty", "resume_validation_required", "registered", "rejected"]
     error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class ResumeResult:
+    event_id: str
+    generation: int
+    state: Literal["unpublished_validated", "published_validation_required", "rejected"]
+    error_code: str | None = None
+
+
+def _public_db_event_id(run, kind, generation):
+    return identity([APPROVAL_WORKFLOW_VERSION, "public-db-operation", run, kind, generation])
 
 
 class _PublicPathMismatch(Exception):
@@ -160,9 +177,8 @@ class ApprovalInitializationStore:
             with closing(sqlite3.connect(source)) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
-                for statement in _SCHEMA:
+                for statement in (*_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS):
                     db.execute(statement)
-                db.execute(_REGISTRATION_COLUMN)
                 db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
                 db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
             os.link(source, path)
@@ -190,8 +206,12 @@ class ApprovalInitializationStore:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("PRAGMA user_version").fetchone() == (1,):
+                (version,) = db.execute("PRAGMA user_version").fetchone()
+                if version == 1:
                     db.execute(_REGISTRATION_COLUMN)
+                if version < _PRIVATE_VERSION:
+                    for statement in _RESUME_COLUMNS:
+                        db.execute(statement)
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db
 
@@ -217,7 +237,7 @@ class ApprovalInitializationStore:
         if (
             not header.startswith(b"SQLite format 3\0")
             or int.from_bytes(header[68:72], "big") != _APPLICATION_ID
-            or int.from_bytes(header[60:64], "big") not in (1, _PRIVATE_VERSION)
+            or int.from_bytes(header[60:64], "big") not in (1, 2, _PRIVATE_VERSION)
         ):
             raise ValueError("unrecognized private approval database file")
 
@@ -301,6 +321,138 @@ class ApprovalInitializationStore:
             complete=True,
         )
 
+    def resume_before_publication(
+        self,
+        *,
+        run: str,
+        operation_key: str,
+        registration_event_id: str,
+        registration_generation: int,
+        public_path: Path,
+        private_criteria: object,
+        policy_snapshot: object,
+        public_objective: object,
+    ) -> ResumeResult:
+        """Verify a registered run for an independent pre-publication resume event."""
+        path, frozen = self._frozen_inputs(
+            run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
+        )
+        if (
+            type(registration_generation) is not int
+            or registration_generation < 1
+            or registration_event_id != _public_db_event_id(
+                run, "initialize", registration_generation,
+            )
+        ):
+            raise ValueError("invalid registration event or generation")
+        generation, event_id = self._register_resume(
+            run, operation_key, frozen, registration_event_id, registration_generation,
+        )
+        with self._transaction() as db:
+            owner, device, inode, token = self._registered_owner(
+                db, run, frozen, registration_event_id, registration_generation,
+            )
+            operation = self._resume_operation(db, run, operation_key, registration_event_id, owner)
+            if operation is None or operation[:2] != (generation, event_id):
+                raise ValueError("resume event changed after reservation")
+            _, _, error, result = operation
+            if error is not None:
+                return ResumeResult(event_id, generation, "rejected", error)
+            if result is not None:
+                return ResumeResult(event_id, generation, result)
+            try:
+                with (
+                    _directory(path.parent, public=True) as directory,
+                    _owned_public_file(directory, path, (device, inode), token) as fd,
+                    _inspect_owned_public(
+                        directory, path, fd, token, _sidecars(directory, path.name),
+                        run, *frozen[3:5], defer_published=True,
+                    ) as (state, _, _),
+                ):
+                    if state == "empty":
+                        raise _PublicPathMismatch
+            except _PublicPathMismatch as exc:
+                self._record_rejection(db, run, event_id, exc.code)
+                return ResumeResult(event_id, generation, "rejected", exc.code)
+            result = (
+                "unpublished_validated" if state == "resume_validation_required" else state
+            )
+            updated = db.execute(
+                "UPDATE approval_db_operations SET resume_result=? WHERE run=? AND event_id=? "
+                "AND error_code IS NULL AND resume_result IS NULL",
+                (result, run, event_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("resume result changed before commit")
+            return ResumeResult(event_id, generation, result)
+
+    @staticmethod
+    def _registered_owner(db, run, frozen, registration_event, registration_generation):
+        stored = db.execute(
+            "SELECT version, private_criteria, policy_snapshot, public_criteria, "
+            "public_criteria_hash, public_path, state, registration_event_id, "
+            "owner_event_id, device, inode, owner_token FROM approval_runs WHERE run=?", (run,),
+        ).fetchone()
+        if stored is None or stored[:6] != frozen:
+            raise ValueError("initialization inputs differ from the recorded run")
+        if stored[6:8] != ("registered", registration_event):
+            raise ValueError("pre-publication resume requires the current completed registration")
+        owner = stored[8]
+        operations = db.execute(
+            "SELECT r.generation,r.error_code,r.owner_event_id,o.generation "
+            "FROM approval_db_operations AS r JOIN approval_db_operations AS o "
+            "ON o.run=r.run AND o.event_id=r.owner_event_id AND o.owner_event_id=o.event_id "
+            "WHERE r.run=? AND r.event_id=? AND r.kind='initialize' AND o.kind='initialize'",
+            (run, registration_event),
+        ).fetchone()
+        if (
+            operations is None
+            or operations[:3] != (registration_generation, None, owner)
+            or owner != _public_db_event_id(run, "initialize", operations[3])
+        ):
+            raise ValueError("registered initialization event or owner is inconsistent")
+        return stored[8:]
+
+    @staticmethod
+    def _resume_operation(db, run, key, registration_event, owner):
+        row = db.execute(
+            "SELECT generation,event_id,error_code,resume_result,resume_registration_event_id, "
+            "owner_event_id FROM approval_db_operations "
+            "WHERE run=? AND kind='resume' AND operation_key=?", (run, key),
+        ).fetchone()
+        if row is None:
+            return None
+        if (
+            row[4:] != (registration_event, owner)
+            or row[1] != _public_db_event_id(run, "resume", row[0])
+            or (row[2] is not None and row[3] is not None)
+        ):
+            raise ValueError("resume event does not match the current registration")
+        return row[:4]
+
+    def _register_resume(self, run, key, frozen, registration_event, registration_generation):
+        with self._transaction() as db:
+            owner, _, _, _ = self._registered_owner(
+                db, run, frozen, registration_event, registration_generation,
+            )
+            existing = self._resume_operation(db, run, key, registration_event, owner)
+            if existing is not None:
+                return existing[:2]
+            generation, pending = db.execute(
+                "SELECT coalesce(max(generation), 0)+1, "
+                "count(*) FILTER (WHERE error_code IS NULL AND resume_result IS NULL) "
+                "FROM approval_db_operations WHERE run=? AND kind='resume'", (run,),
+            ).fetchone()
+            if pending:
+                raise ValueError("retry the pending resume with its original operation key")
+            event_id = _public_db_event_id(run, "resume", generation)
+            db.execute(
+                "INSERT INTO approval_db_operations (run,kind,operation_key,generation,event_id, "
+                "owner_event_id,resume_registration_event_id) VALUES (?,'resume',?,?,?,?,?)",
+                (run, key, generation, event_id, owner, registration_event),
+            )
+            return generation, event_id
+
     def _use_owned_reservation(
         self, run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
         *, complete,
@@ -379,12 +531,15 @@ class ApprovalInitializationStore:
         )
 
     @staticmethod
-    def _reject(db, run, event_id, generation, code):
+    def _record_rejection(db, run, event_id, code):
         db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, code))
         db.execute(
             "UPDATE approval_db_operations SET error_code=? WHERE run=? AND event_id=?",
             (code, run, event_id),
         )
+
+    def _reject(self, db, run, event_id, generation, code):
+        self._record_rejection(db, run, event_id, code)
         return InitializationResult(event_id, generation, "rejected", code)
 
     def _register(self, run: str, key: str, frozen: tuple) -> tuple[int, str]:
@@ -410,8 +565,7 @@ class ApprovalInitializationStore:
             ).fetchone()
             if pending:
                 raise ValueError("retry the pending initialization with its original operation key")
-            event_id = identity([APPROVAL_WORKFLOW_VERSION, "public-db-operation",
-                                 run, "initialize", generation])
+            event_id = _public_db_event_id(run, "initialize", generation)
             if stored is None:
                 db.execute(
                     "INSERT INTO approval_runs (run, version, private_criteria, policy_snapshot, "
@@ -519,7 +673,9 @@ def _wal_version(directory, name):
 
 
 @contextmanager
-def _inspect_owned_public(directory, path, fd, token, sidecars, run, criteria, criteria_hash):
+def _inspect_owned_public(
+    directory, path, fd, token, sidecars, run, criteria, criteria_hash, *, defer_published=False,
+):
     info = os.fstat(fd)
     wal = _wal_version(directory, path.name)
     _check_public_entry(directory, path, info, sidecars)
@@ -532,16 +688,21 @@ def _inspect_owned_public(directory, path, fd, token, sidecars, run, criteria, c
                 raise _PublicPathMismatch
             state = "empty"
         else:
-            state = _inspect_public(path, run, criteria, criteria_hash, wal_header, wal)
+            state = _inspect_public(
+                path, run, criteria, criteria_hash, wal_header, wal,
+                defer_published=defer_published,
+            )
         yield state, info, wal_header
     finally:
         # A change during inspection invalidates even an apparent mismatch. In
         # particular a writer can append committed WAL frames to the same inode.
-        _check_public_entry(directory, path, info, sidecars)
-        if _wal_version(directory, path.name) != wal:
-            raise TrafficStoreBusy("public WAL changed during initialization inspection")
-        _check_owner_token(fd, token)
-        check_rollback_journal(path)
+        try:
+            _check_owner_token(fd, token)
+            check_rollback_journal(path)
+            if _wal_version(directory, path.name) != wal:
+                raise TrafficStoreBusy("public WAL changed during initialization inspection")
+        finally:
+            _check_public_entry(directory, path, info, sidecars)
 
 
 def _complete_owned_registration(
@@ -630,13 +791,14 @@ def _initialize_owned_public(directory, path, fd, token, run, version, criteria,
 
 
 def _check_public_entry(directory, path, info, sidecars):
+    current_sidecars = _sidecars(directory, path.name)
     with _directory(path.parent, public=True) as current:
         if _file_id(os.fstat(current)) != _file_id(os.fstat(directory)):
             raise _PublicPathMismatch
     entry = _entry(directory, path.name)
     if entry is None or not _regular(entry) or _file_id(entry) != _file_id(info):
         raise _PublicPathMismatch
-    if (entry.st_ctime_ns, entry.st_size, _sidecars(directory, path.name)) != (
+    if (entry.st_ctime_ns, entry.st_size, current_sidecars) != (
         info.st_ctime_ns, info.st_size, sidecars,
     ):
         raise TrafficStoreBusy("public initialization file changed during inspection")
@@ -653,9 +815,10 @@ def _baseline_tables():
         ))
 
 
-def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash):
+def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, defer_published):
     RunDB.identity(db, run)
     archive = db.execute("SELECT singleton,head,started_at,ended_at FROM main.archive").fetchall()
+    published = False
     if len(archive) == 1:
         head = archive[0][1]
         if head is None:
@@ -665,17 +828,25 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash):
             "SELECT 1 FROM main.public_reports WHERE revision=?", (head,),
         ).fetchone() is None:
             raise _PublicRevisionMismatch
-    if archive != [(1, None, "", "")]:
+        else:
+            published = defer_published
+    if not published and archive != [(1, None, "", "")]:
+        raise _PublicPathMismatch
+    rows = db.execute(
+        "SELECT run,version,CAST(criteria AS BLOB),criteria_hash,current,cutoff FROM main.runs",
+    ).fetchall()
+    if len(rows) != 1 or rows[0][:4] != (run, APPROVAL_WORKFLOW_VERSION, criteria, criteria_hash):
+        raise _PublicPathMismatch
+    if published:
+        # This establishes only that the current archive requires published-state
+        # reconciliation. The decision, report, and private candidate are not checked here.
+        return "published_validation_required"
+    if rows[0][4:] != (None, None):
         raise _PublicPathMismatch
     RunDB._check_tables(db)
     if not _baseline_tables().issubset(catalog) or any(
         kind in ("trigger", "view") for kind, _, _ in catalog
     ):
-        raise _PublicPathMismatch
-    rows = db.execute(
-        "SELECT run,version,CAST(criteria AS BLOB),criteria_hash,current,cutoff FROM main.runs",
-    ).fetchall()
-    if rows != [(run, APPROVAL_WORKFLOW_VERSION, criteria, criteria_hash, None, None)]:
         raise _PublicPathMismatch
     if not validate_approval_traffic_schema(db):
         raise _PublicPathMismatch
@@ -685,9 +856,10 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash):
     ):
         if db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone():
             raise _PublicPathMismatch
+    return "resume_validation_required"
 
 
-def _inspect_public(path, run, criteria, criteria_hash, wal_header, wal):
+def _inspect_public(path, run, criteria, criteria_hash, wal_header, wal, *, defer_published):
     with tempfile.TemporaryDirectory(prefix="approval-public-") as directory:
         if wal is not None and wal[1]:
             uri = copy_wal_snapshot(path, Path(f"{path}-wal"), Path(directory) / path.name)
@@ -703,8 +875,9 @@ def _inspect_public(path, run, criteria, criteria_hash, wal_header, wal):
                     return "empty"
                 if not wal_header:
                     raise _PublicPathMismatch
-                _validate_committed_baseline(db, catalog, run, criteria, criteria_hash)
-                return "resume_validation_required"
+                return _validate_committed_baseline(
+                    db, catalog, run, criteria, criteria_hash, defer_published=defer_published,
+                )
         except ValueError as exc:
             raise _PublicPathMismatch from exc
         except sqlite3.Error as exc:

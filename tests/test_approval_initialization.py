@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -67,8 +68,8 @@ def _query(private, sql):
         return db.execute(sql).fetchall()
 
 
-def _event(run, generation):
-    payload = f'["approval-workflow-v1","public-db-operation","{run}","initialize",{generation}]'
+def _event(run, generation, kind="initialize"):
+    payload = f'["approval-workflow-v1","public-db-operation","{run}","{kind}",{generation}]'
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -1386,9 +1387,9 @@ def test_registration_serializes_same_key_and_checks_public_once(layout, monkeyp
     checks = []
     barrier = Barrier(2)
 
-    def counted(*args):
+    def counted(*args, **kwargs):
         checks.append("public inspection")
-        return inspect(*args)
+        return inspect(*args, **kwargs)
 
     def worker():
         barrier.wait(timeout=5)
@@ -1493,9 +1494,310 @@ def test_registration_upgrades_existing_private_v1_reservation(layout):
         columns = {row[1] for row in db.execute("PRAGMA table_info(approval_runs)")}
         if "registration_event_id" in columns:
             db.execute("ALTER TABLE approval_runs DROP COLUMN registration_event_id")
+        operation_columns = {
+            row[1] for row in db.execute("PRAGMA table_info(approval_db_operations)")
+        }
+        for column in ("resume_result", "resume_registration_event_id"):
+            if column in operation_columns:
+                db.execute(f"ALTER TABLE approval_db_operations DROP COLUMN {column}")
         db.execute("PRAGMA user_version=1")
     result = _complete_registration(layout)
     assert (result.event_id, result.state) == (owner, "registered")
-    assert _query(private, "PRAGMA user_version") == [(2,)]
+    assert _query(private, "PRAGMA user_version") == [(3,)]
     assert _registration(private) == [("registered", owner)]
     assert _entries(public) == before
+
+
+def _resume_registered(layout, **overrides):
+    private, public = layout
+    args = _arguments(layout, {
+        "operation_key": "resume-key",
+        "registration_event_id": _event("run-1", 1),
+        "registration_generation": 1,
+    } | overrides)
+    return ApprovalInitializationStore(private, public).resume_before_publication(**args)
+
+
+def _registered_run(layout):
+    _acquire(layout)
+    assert _initialize(layout).state == "resume_validation_required"
+    result = _complete_registration(layout)
+    assert result.state == "registered"
+    return result
+
+
+def _resume_rows(private):
+    return _query(
+        private, "SELECT generation,event_id,error_code,resume_registration_event_id,"
+        "resume_result FROM approval_db_operations WHERE kind='resume' ORDER BY generation",
+    )
+
+
+def test_registered_resume_distinguishes_new_check_from_historical_replay(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    committed = _entries(public)
+    event = _event("run-1", 1, "resume")
+    inspect = initialization._inspect_public
+    observations = []
+
+    def check_reservation(*args, **kwargs):
+        observations.append(_resume_rows(private))
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(initialization, "_inspect_public", check_reservation)
+    result = _resume_registered(layout)
+    assert (result.event_id, result.generation, result.state) == (event, 1, "unpublished_validated")
+    assert observations == [[(1, event, None, registered.event_id, None)]]
+    assert _entries(public) == committed
+    assert _registration(private) == [("registered", registered.event_id)]
+    assert _query(private, "SELECT * FROM approval_audit") == []
+    assert _resume_rows(private) == [(1, event, None, registered.event_id, "unpublished_validated")]
+
+    path.rename(public / "displaced.sqlite3")
+    path.write_bytes(b"replacement")
+    replaced, private_before = _entries(public), _entries(private)
+    assert _complete_registration(layout) == registered
+    assert _resume_registered(layout) == result
+    assert _entries(private) == private_before
+    denied = _resume_registered(layout, operation_key="fresh-resume")
+    assert (denied.event_id, denied.generation, denied.error_code) == (
+        _event("run-1", 2, "resume"), 2, _MISMATCH,
+    )
+    assert _entries(public) == replaced
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+        (denied.event_id, _MISMATCH),
+    ]
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("missing", _MISMATCH), ("token", _MISMATCH), ("nonwal", _MISMATCH),
+    ("criteria", _MISMATCH), ("traffic", _MISMATCH), ("decision", _MISMATCH),
+    ("orphan_revision", "publication_metadata_invalid"),
+    ("missing_head_revision", "publication_metadata_invalid"),
+])
+def test_registered_resume_rejects_current_damage_without_rewriting_original(layout, case, error):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    if case == "missing":
+        path.rename(public.parent / "missing.sqlite3")
+    elif case == "token":
+        os.setxattr(path, initialization._OWNER_ATTRIBUTE, b"other token")
+    else:
+        changes = {
+            "nonwal": "PRAGMA journal_mode=DELETE",
+            "criteria": "UPDATE runs SET criteria_hash='different'",
+            "traffic": "INSERT INTO capture_script_elements VALUES(1,'[]')",
+            "decision": "INSERT INTO decisions VALUES('orphan','run-1','','{}')",
+            "orphan_revision": "INSERT INTO public_reports VALUES (0,'{}',x'7b7d',x'23')",
+            "missing_head_revision": "UPDATE archive SET head=0",
+        }
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute(changes[case]).fetchall()
+    before = _entries(public)
+    frozen = _query(private, "SELECT * FROM approval_runs")
+    result = _resume_registered(layout)
+    event = _event("run-1", 1, "resume")
+    assert (result.event_id, result.state, result.error_code) == (event, "rejected", error)
+    assert _resume_registered(layout) == result
+    assert _complete_registration(layout) == registered
+    assert _entries(public) == before
+    assert _query(private, "SELECT * FROM approval_runs") == frozen
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(event, error)]
+    assert _resume_rows(private) == [(1, event, error, registered.event_id, None)]
+
+
+def test_registered_resume_defers_existing_publication_without_corruption_audit(layout):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    decision = {"id": "decision-0", "run": "run-1", "criteria_hash": _HASH, "cutoff": 1}
+    report = json.dumps({
+        "schema_version": "base-harness-approval-workflow-rev-1",
+        "run_id": "run-1", "settlement": decision,
+    }).encode() + b"\n"
+    markdown = b"# Fixed first revision\n"
+    meta = json.dumps({
+        "schema_version": 2, "run_id": "run-1", "revision": 0, "decision_id": decision["id"],
+        "json_sha256": hashlib.sha256(report).hexdigest(),
+        "markdown_sha256": hashlib.sha256(markdown).hexdigest(),
+    })
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO decisions VALUES ('decision-0','run-1','',?)", (
+            json.dumps(decision),
+        ))
+        writer.execute("UPDATE runs SET current='decision-0',cutoff=1")
+        writer.execute("INSERT INTO public_reports VALUES (0,?,?,?)", (meta, report, markdown))
+        writer.execute("UPDATE archive SET head=0,ended_at='fixed-end'")
+    before = _entries(public)
+    result = _resume_registered(layout)
+    assert result.state == "published_validation_required" and result.error_code is None
+    assert _resume_registered(layout) == result
+    assert _complete_registration(layout) == registered
+    assert _query(private, "SELECT * FROM approval_audit") == []
+    assert RunDB(path).report("run-1", "json", 0) == report
+    assert RunDB(path).report("run-1", "markdown", 0) == markdown
+    assert _entries(public) == before
+
+
+def test_registered_resume_rejects_mismatched_backup_times(layout):
+    private, public = layout
+    path = public / "run.sqlite3"
+    earlier_private = private.with_name("earlier-private")
+    earlier_private.mkdir(mode=0o700)
+    _acquire(layout)
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    earlier_public = path.read_bytes()
+    assert _initialize(layout).state == "resume_validation_required"
+    backup = earlier_private / "approval-workflow.sqlite3"
+    with closing(sqlite3.connect(private / backup.name)) as db, closing(
+        sqlite3.connect(backup),
+    ) as copy:
+        db.backup(copy)
+    backup.chmod(0o600)
+    assert _complete_registration(layout).state == "registered"
+    current = _entries(public)
+    earlier = _entries(earlier_private)
+    with pytest.raises(ValueError, match="current completed registration"):
+        _resume_registered((earlier_private, public))
+    assert _entries(earlier_private) == earlier
+    assert _entries(public) == current
+    assert _resume_rows(earlier_private) == []
+
+    inode = path.stat().st_ino
+    path.write_bytes(earlier_public)
+    assert path.stat().st_ino == inode
+    stale = _entries(public)
+    result = _resume_registered(layout)
+    assert result.error_code == _MISMATCH
+    assert _entries(public) == stale
+    assert _registration(private) == [("registered", _event("run-1", 1))]
+
+
+def test_registered_resume_requires_current_generation_and_fixed_inputs(layout):
+    private, public = layout
+    path = public / "run.sqlite3"
+    _acquire(layout)
+    sidecar = Path(f"{path}-wal")
+    sidecar.write_bytes(b"foreign sidecar")
+    assert _acquire(layout).state == "rejected"
+    sidecar.rename(public.parent / "displaced-wal")
+    key = {"operation_key": "second-initialization"}
+    _acquire(layout, **key)
+    _initialize(layout, **key)
+    registered = _complete_registration(layout, **key)
+    before, private_before = _entries(public), _entries(private)
+    with pytest.raises(ValueError, match="current completed registration"):
+        _resume_registered(layout)
+    with pytest.raises(ValueError, match="invalid registration event or generation"):
+        _resume_registered(layout, registration_event_id=registered.event_id)
+    actual = {"registration_event_id": registered.event_id, "registration_generation": 2}
+    with pytest.raises(ValueError, match="inputs differ"):
+        _resume_registered(layout, **actual, policy_snapshot={"different": True})
+    assert _entries(private) == private_before
+    result = _resume_registered(layout, **actual)
+    assert (result.generation, result.state) == (1, "unpublished_validated")
+    assert _entries(public) == before
+    assert _resume_rows(private) == [
+        (1, result.event_id, None, registered.event_id, "unpublished_validated"),
+    ]
+
+
+def test_registered_resume_rejects_inconsistent_private_generation(layout):
+    private, public = layout
+    _registered_run(layout)
+    before = _entries(public)
+    with closing(sqlite3.connect(private / "approval-workflow.sqlite3")) as db, db:
+        db.execute("UPDATE approval_db_operations SET generation=7 WHERE kind='initialize'")
+    private_before = _entries(private)
+    with pytest.raises(ValueError, match="event or owner is inconsistent"):
+        _resume_registered(layout)
+    assert _entries(private) == private_before
+    assert _entries(public) == before
+
+
+def test_registered_resume_preserves_completed_registration_in_private_v2(layout):
+    private, public = layout
+    registered = _registered_run(layout)
+    before = _entries(public)
+    with closing(sqlite3.connect(private / "approval-workflow.sqlite3")) as db, db:
+        operation_columns = {
+            row[1] for row in db.execute("PRAGMA table_info(approval_db_operations)")
+        }
+        for column in ("resume_result", "resume_registration_event_id"):
+            if column in operation_columns:
+                db.execute(f"ALTER TABLE approval_db_operations DROP COLUMN {column}")
+        db.execute("PRAGMA user_version=2")
+    assert _resume_registered(layout).state == "unpublished_validated"
+    assert _query(private, "PRAGMA user_version") == [(3,)]
+    assert _complete_registration(layout) == registered
+    assert _entries(public) == before
+
+
+def test_registered_resume_retries_after_wal_contention(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    event = _event("run-1", 1, "resume")
+    copy_snapshot = initialization.copy_wal_snapshot
+    observed = []
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute("UPDATE runs SET criteria='{}'")
+
+        def repair_after_copy(*args):
+            uri = copy_snapshot(*args)
+            with writer:
+                writer.execute("UPDATE runs SET criteria=?", (_CRITERIA.decode(),))
+            observed.append(_entries(public))
+            return uri
+
+        with monkeypatch.context() as patch:
+            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
+            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+                _resume_registered(layout)
+        assert _entries(public) == observed[0]
+        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
+        with pytest.raises(ValueError, match="original operation key"):
+            _resume_registered(layout, operation_key="another-resume")
+        result = _resume_registered(layout)
+        assert (result.event_id, result.generation, result.state) == (
+            event, 1, "unpublished_validated",
+        )
+        assert _entries(public) == observed[0]
+        assert _query(private, "SELECT * FROM approval_audit") == []
+
+
+def test_registration_rechecks_public_name_after_final_token_check(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    reservation = _acquire(layout)
+    _initialize(layout)
+    check_token = initialization._check_owner_token
+    original = path.read_bytes()
+    count = 0
+
+    def replace_on_final_check(fd, token):
+        nonlocal count
+        check_token(fd, token)
+        count += 1
+        if count == 2:
+            path.rename(public / "displaced.sqlite3")
+            path.write_bytes(b"replacement")
+
+    monkeypatch.setattr(initialization, "_check_owner_token", replace_on_final_check)
+    result = _complete_registration(layout)
+    assert (result.event_id, result.state, result.error_code) == (
+        reservation.event_id, "rejected", _MISMATCH,
+    )
+    assert _registration(private) == [("pre_registration", None)]
+    assert path.read_bytes() == b"replacement"
+    assert (public / "displaced.sqlite3").read_bytes() == original
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+        (reservation.event_id, _MISMATCH),
+    ]
