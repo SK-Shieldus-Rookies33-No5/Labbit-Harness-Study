@@ -861,10 +861,12 @@ class RunDB:
         """
         if not db.in_transaction:
             raise RuntimeError("public schema preparation requires an active write transaction")
-        if db.execute("PRAGMA main.user_version").fetchone() != (0,) or db.execute(
-            "SELECT 1 FROM main.sqlite_schema LIMIT 1"
-        ).fetchone() is not None:
-            raise ValueError("public schema preparation requires an empty main database")
+        with closing(db.cursor()) as cursor:
+            cursor.row_factory = None
+            if cursor.execute("PRAGMA main.user_version").fetchone()[0] != 0 or cursor.execute(
+                "SELECT 1 FROM main.sqlite_schema LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("public schema preparation requires an empty main database")
         for statement in (*_SCHEMA_STATEMENTS, *SETTLEMENT_SCHEMA_STATEMENTS):
             db.execute(statement)
 

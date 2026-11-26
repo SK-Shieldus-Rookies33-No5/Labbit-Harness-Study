@@ -137,3 +137,15 @@ def test_public_schema_requires_callers_transaction(tmp_path):
             RunDB.prepare_public_schema(db)
         assert not db.in_transaction
     assert path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("factory", [sqlite3.Row, lambda cursor, row: {"value": row[0]}])
+def test_prepare_public_schema_preserves_caller_row_factory(factory):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = factory
+        db.execute("BEGIN IMMEDIATE")
+        RunDB.prepare_public_schema(db)
+        assert db.row_factory is factory
+        assert db.in_transaction
+        db.rollback()
+        assert db.execute("SELECT name FROM main.sqlite_schema").fetchall() == []
