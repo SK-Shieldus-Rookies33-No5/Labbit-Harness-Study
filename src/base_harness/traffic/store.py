@@ -102,7 +102,7 @@ class TrafficEntry:
 
 
 def prepare_traffic_schema(db: sqlite3.Connection) -> None:
-    """Prepare traffic tables and versions within the caller's write transaction.
+    """Prepare traffic tables and versions in main within the caller's write transaction.
 
     The caller acquires the write lock (e.g. BEGIN IMMEDIATE) and owns the
     connection, journal configuration, commit, and rollback.
@@ -110,7 +110,7 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
     if not db.in_transaction:
         raise RuntimeError("traffic schema preparation requires an active write transaction")
 
-    user_version_row = db.execute("PRAGMA user_version").fetchone()
+    user_version_row = db.execute("PRAGMA main.user_version").fetchone()
     user_version = int(user_version_row[0]) if user_version_row else 0
     if user_version not in (0, TRAFFIC_DB_USER_VERSION):
         raise TrafficSchemaError(
@@ -121,7 +121,7 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
     tables = {
         row[0]
         for row in db.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table'"
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table'"
         ).fetchall()
     }
     has_meta = "traffic_meta" in tables
@@ -134,7 +134,7 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
 
     if has_meta:
         version_row = db.execute(
-            "SELECT value FROM traffic_meta WHERE key = 'schema_version'"
+            "SELECT value FROM main.traffic_meta WHERE key = 'schema_version'"
         ).fetchone()
         if version_row is None:
             if has_entries:
@@ -149,7 +149,7 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
 
     db.execute(
         """
-        CREATE TABLE IF NOT EXISTS traffic_meta (
+        CREATE TABLE IF NOT EXISTS main.traffic_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         )
@@ -157,7 +157,7 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
     )
     db.execute(
         """
-        CREATE TABLE IF NOT EXISTS traffic_entries (
+        CREATE TABLE IF NOT EXISTS main.traffic_entries (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             run_id TEXT NOT NULL,
             intent_id TEXT NOT NULL DEFAULT '',
@@ -175,7 +175,7 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
     )
     columns = {
         row[1]
-        for row in db.execute("PRAGMA table_info(traffic_entries)").fetchall()
+        for row in db.execute("PRAGMA main.table_info(traffic_entries)").fetchall()
     }
     if not _EXPECTED_COLUMNS.issubset(columns):
         missing = sorted(_EXPECTED_COLUMNS - columns)
@@ -183,37 +183,38 @@ def prepare_traffic_schema(db: sqlite3.Connection) -> None:
             f"traffic_entries table is missing required columns: {missing}"
         )
     db.execute(
-        "CREATE TABLE IF NOT EXISTS capture_script_elements "
+        "CREATE TABLE IF NOT EXISTS main.capture_script_elements "
         "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
     )
+    # SQLite resolves the indexed table in the schema named on the index.
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_seq "
         "ON traffic_entries (run_id, seq)"
     )
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_traffic_run_intent_seq "
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_intent_seq "
         "ON traffic_entries (run_id, intent_id, seq)"
     )
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_traffic_run_worker_seq "
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_worker_seq "
         "ON traffic_entries (run_id, worker_run_id, seq)"
     )
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_traffic_run_tx "
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_tx "
         "ON traffic_entries (run_id, transaction_id, seq)"
     )
     db.execute(
-        "CREATE INDEX IF NOT EXISTS idx_traffic_run_source_seq "
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_source_seq "
         "ON traffic_entries (run_id, source, seq)"
     )
     db.execute(
         """
-        INSERT OR IGNORE INTO traffic_meta (key, value)
+        INSERT OR IGNORE INTO main.traffic_meta (key, value)
         VALUES ('schema_version', ?)
         """,
         (TRAFFIC_DB_SCHEMA_VERSION,),
     )
-    db.execute(f"PRAGMA user_version = {TRAFFIC_DB_USER_VERSION}")
+    db.execute(f"PRAGMA main.user_version = {TRAFFIC_DB_USER_VERSION}")
 
 
 class TrafficStore:

@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 23:27 KST (UTC+09:00)
+수정 일시: 2026-11-26 23:30 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -191,6 +191,23 @@ uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
 ```
 
 39건 통과. 구현 전 같은 옵션으로 처음 두 모듈을 실행했을 때는 새 루틴이 없어 4건 실패, 기존 호환 사례를 포함해 22건 통과했다. 별도 시험 프로세스에서 루틴 반환 직전에 커밋을 주입했을 때 트랜잭션 경계 시험의 정상 준비 두 사례가 `in_transaction` 단언에서 실패했고, 거부 사례는 통과했다. Ruff는 기준 커밋에도 있는 `tests/test_traffic.py`의 기존 E501 한 건을 보고했다. 승인 초기화 호출자와 재개·게시 검증, 실제 네트워크 및 전체 스위트는 이번 단위의 검증 범위 밖이다. 독립 Claude 구현 검토(task_832579378b17)는 72f68f0을 승인했고 같은 명령으로 39건 통과를 재현했다. 비차단 관찰로 다른 연결이 쓰기 잠금을 보유한 user_version=42 DB에서는 기존의 즉시 미지원 버전 오류 대신 약 5초 후 잠금 오류가 발생했다(같은 TrafficSchemaError). TEMP traffic_meta가 main 테이블을 가리는 연결에서는 main의 버전 행이 비는 사례가 있었다. 호출자의 BEGIN IMMEDIATE 보장과 main 스키마 귀속은 후속 검증 대상이다.
+
+**후속 — 거래 스키마의 `main` 귀속.** 기준은 Claude가 검토한 구현 `72f68f0`과 그 관찰을 남긴 `5998d20`이다. 저장 계층의 인수 기준은 다음과 같다.
+
+- 실제 SQLite 연결에서 TEMP 및 ATTACH에 동명 객체가 있어도 호출자의 `main`에만 거래 테이블·인덱스와 버전 값을 준비한다. `main`의 잘못된 버전은 TEMP의 정상 버전으로 가릴 수 없다.
+- 별도 연결로 커밋 전의 비가시성을 검사한다. 호출자가 커밋하면 닫힌 DB를 별도 위치에서 다시 열어 고정 행과 버전을 읽고, 롤백하면 선행 실행 행과 거래 스키마가 함께 사라진다. 두 경우 모두 TEMP와 ATTACH의 스키마·행·버전 값을 대조한다.
+- 잠금은 호출자가 `BEGIN IMMEDIATE`로 얻는다. 기존 쓰기 열기가 잠금 경합을 `TrafficSchemaError`로 전달하고, 기존 v2 보고서 및 거래를 분리한 DB에서 읽는 계약을 검증한다.
+
+`prepare_traffic_schema()`의 카탈로그·버전·필수 열 검사와 테이블·인덱스 DDL, 메타 행 기록을 `main`으로 지정했다. SQLite에서는 인덱스 이름에 붙인 스키마가 대상 테이블의 스키마도 정한다. 현행 호출자인 `TrafficStore._init_and_verify_schema()`는 저널 설정 뒤 `BEGIN IMMEDIATE`로 들어가 준비와 커밋·롤백을 맡는다. 지연 쓰기의 첫 `append()`도 쓰기 연결을 열면서 이 경로를 거치며, 거래 행을 추가할 때 별도 `BEGIN IMMEDIATE`를 얻는다. [저장 계층](../../src/base_harness/traffic/store.py) · [거래 시험](../../tests/test_traffic.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 로컬 DB로 검증했다. `72f68f0`의 소스를 별도 임시 디렉터리에 풀어 `PYTHONPATH`로 지정하고 현재 `tests/test_traffic.py`를 `-k 'schema_preparation or writable_open_requires_lock'`로 실행했다. 7건이 실패하고 5건이 통과했다. TEMP 메타만 있으면 `main`의 버전 행이 비었고, TEMP 거래 표까지 있으면 필수 열 검사에 실패했다. 잘못된 `main` 메타와 정상 TEMP 메타를 함께 둔 경우 거부가 누락됐다.
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_traffic.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py
+```
+
+수정 후 47건이 통과했다. 별도 연결에서 커밋 전 실행 행과 DDL이 보이지 않았고, SQLite authorizer로 마지막 버전 기록을 거부한 경우를 포함해 롤백 뒤 닫힌 DB를 옮겨 선행 실행 행과 거래 스키마가 사라진 것을 확인했다. 커밋 뒤에는 같은 방식으로 고정 행과 버전을 확인했다. TEMP와 ATTACH의 카탈로그·데이터·버전 및 닫힌 ATTACH 파일 바이트가 같았다. 다른 연결이 `BEGIN IMMEDIATE`를 보유하면 쓰기 열기는 SQLite `SQLITE_BUSY`를 원인으로 갖는 `TrafficSchemaError`를 반환했다. 잠금 해제 뒤에는 미지원 `user_version=42`를 거부했고 두 거부 뒤 DB 바이트를 보존했다. 버전을 복구한 DB는 다시 열렸다. 기존 v2 시험에서 분리한 DB의 보고서 바이트와 거래 증거를 대조했다. Ruff는 저장 모듈 검사에 통과했고 테스트 모듈에서는 기준에도 있던 E501 한 건을 보고했다. 전체 스위트와 후속 승인 호출자·재개·게시 경로는 실행 범위 밖이다. 이 수정의 독립 구현 검토는 Claude가 맡는다.
 
 ## 6. 테스트 자체의 결함과 재현 조건
 
