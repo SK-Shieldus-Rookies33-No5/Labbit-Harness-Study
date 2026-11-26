@@ -369,4 +369,26 @@ def test_sdk_routes_to_responses_endpoint_without_network() -> None:
     ):
         assert OpenAICompatClient(ModelConfig(), client=sdk).complete([], []).message.content
     assert seen[0].url.path == "/v1/responses"
-    assert json.loads(seen[0].content)["max_output_tokens"] == 2048
+    assert "max_output_tokens" not in json.loads(seen[0].content)
+
+
+def test_sdk_sends_explicit_output_limit_without_network() -> None:
+    seen: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=response(text()).model_dump(mode="json"))
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(transport)) as http_client,
+        openai.OpenAI(
+            api_key="test-only",
+            base_url="https://provider.example.invalid/v1",
+            http_client=http_client,
+            max_retries=0,
+        ) as sdk,
+    ):
+        assert OpenAICompatClient(
+            ModelConfig(max_output_tokens=8192), client=sdk
+        ).complete([], []).message.content
+    assert json.loads(seen[0].content)["max_output_tokens"] == 8192

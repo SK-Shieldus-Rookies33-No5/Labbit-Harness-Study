@@ -66,7 +66,7 @@ class ModelConfig:
     api_key: str = field(default="lm-studio", repr=False)
     timeout_s: float = 600.0
     temperature: float = 0.0
-    max_output_tokens: int = 2048
+    max_output_tokens: int | None = None  # 미지정 시 provider/model 기본값 사용
     reasoning_effort: str = "none"  # 빈 문자열이면 요청에 넣지 않는다
     max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
@@ -367,8 +367,10 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
         temperature=_provider_number(
             document, where, "temperature", defaults.temperature, minimum=0.0, inclusive=True
         ),
-        max_output_tokens=_provider_integer(
-            document, where, "max_output_tokens", defaults.max_output_tokens, minimum=1
+        max_output_tokens=(
+            _provider_integer(document, where, "max_output_tokens", 1, minimum=1)
+            if "max_output_tokens" in document
+            else None
         ),
         reasoning_effort=reasoning_effort,
         max_retries=_provider_integer(
