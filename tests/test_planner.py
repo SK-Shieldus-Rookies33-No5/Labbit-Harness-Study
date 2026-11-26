@@ -8,6 +8,7 @@ import pytest
 from base_harness.app import Harness
 from base_harness.audit import MemoryEventLog, read_events
 from base_harness.config import HarnessConfig, LoopLimits
+from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
 from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
 from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, PlannerLimits
@@ -26,7 +27,9 @@ from base_harness.types import (
     RunConstraints,
     StopReason,
     ToolCall,
+    ToolResult,
     ToolSpec,
+    ToolStatus,
 )
 
 
@@ -434,3 +437,362 @@ def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
             one_step, state, event_sink=one_step_log
         )
     assert one_step_log.of_type(EventType.MODEL_ERROR)[0]["data"]["retrying"] is False
+
+
+def test_repeated_capture_graph_requires_tool_free_decision_without_extra_budget():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
+    )
+    executed: list[dict[str, int] | None] = []
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            executed.append(call.arguments)
+            return ToolResult(
+                call.id,
+                call.name,
+                ToolStatus.OK,
+                '{"edges":[{"id":"edge"}],"next_after":1,"script_elements_omitted":0}',
+            )
+
+    def graph_call(call_id: str, after: int = 0) -> ModelResponse:
+        return ModelResponse(
+            Message(
+                "assistant",
+                tool_calls=(ToolCall(call_id, "capture_graph", {"after": after, "limit": 5}),),
+            ),
+            FinishReason.TOOL_CALLS,
+        )
+
+    decision = text('{"action":"complete","summary":"No more work","intents":[]}')
+    spec = ObjectiveSpec(
+        "Inspect input",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=3,
+            max_planner_tool_calls_per_round=2,
+        ),
+    )
+    model = ScriptedClient([graph_call("g1"), graph_call("g2"), decision])
+    log = MemoryEventLog("r1")
+    result = Planner(model, registry).decide(spec, executor=Executor(), event_sink=log)
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (3, 1)
+    assert executed == [{"after": 0, "limit": 5}]
+    assert model.calls[2][1] == []
+    assert "same capture_graph page" in model.calls[2][0][-1].content
+    assert len(log.of_type(EventType.TOOL_CALL)) == 1
+
+    different = ScriptedClient([graph_call("g3"), graph_call("g4", after=1), decision])
+    executed.clear()
+    different_spec = replace(
+        spec,
+        constraints=replace(spec.constraints, max_planner_tool_calls_per_round=3),
+    )
+    result = Planner(different, registry).decide(different_spec, executor=Executor())
+    assert (result.planner_steps, result.planner_tool_calls) == (3, 2)
+    assert executed == [{"after": 0, "limit": 5}, {"after": 1, "limit": 5}]
+    assert different.calls[1][1]  # Distinct graph pages remain available before the final step.
+    assert different.calls[2][1] == []  # The final step is reserved for a decision.
+
+    two_steps = replace(
+        spec,
+        constraints=replace(spec.constraints, max_planner_steps_per_round=2),
+    )
+    exhausted = ScriptedClient([graph_call("g5"), graph_call("g6")])
+    executed.clear()
+    with pytest.raises(PlannerError, match="max_planner_steps_per_round"):
+        Planner(exhausted, registry).decide(two_steps, executor=Executor())
+    assert len(exhausted.calls) == 2
+    assert executed == [{"after": 0, "limit": 5}]
+    assert exhausted.calls[1][1] == []
+
+
+def test_failed_capture_graph_repeat_is_skipped_and_followed_by_decision():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
+    )
+    executed: list[dict[str, int] | None] = []
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            executed.append(call.arguments)
+            return ToolResult(call.id, call.name, ToolStatus.ERROR, '{"status":"unavailable"}')
+
+    def graph_call(call_id: str, after: int = 0) -> ModelResponse:
+        return ModelResponse(
+            Message(
+                "assistant",
+                tool_calls=(ToolCall(call_id, "capture_graph", {"after": after, "limit": 5}),),
+            ),
+            FinishReason.TOOL_CALLS,
+        )
+
+    model = ScriptedClient(
+        [
+            graph_call("failed"),
+            graph_call("repeated"),
+            text('{"action":"complete","summary":"Graph unavailable","intents":[]}'),
+        ]
+    )
+    spec = ObjectiveSpec(
+        "Inspect target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=4,
+            max_planner_tool_calls_per_round=3,
+        ),
+    )
+    log = MemoryEventLog("r1")
+    result = Planner(model, registry).decide(spec, executor=Executor(), event_sink=log)
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (3, 1)
+    assert executed == [{"after": 0, "limit": 5}]
+    assert model.calls[2][1] == []
+    assert "failed capture_graph request was skipped" in model.calls[2][0][-1].content
+    assert any(
+        message.role == "tool"
+        and message.tool_call_id == "repeated"
+        and "status=skipped" in message.content
+        and "without treating the failed graph as an empty graph" in message.content
+        for message in model.calls[2][0]
+    )
+    assert len(log.of_type(EventType.TOOL_CALL)) == 1
+
+
+def test_planner_tool_budget_exhaustion_forces_decision_before_step_limit():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
+    )
+    executed: list[str] = []
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            executed.append(call.id)
+            return ToolResult(
+                call.id,
+                call.name,
+                ToolStatus.OK,
+                '{"edges":[{"id":"edge"}],"next_after":1,"script_elements_omitted":0}',
+            )
+
+    graph_call = ModelResponse(
+        Message(
+            "assistant",
+            tool_calls=(ToolCall("page", "capture_graph", {"after": 0, "limit": 5}),),
+        ),
+        FinishReason.TOOL_CALLS,
+    )
+    model = ScriptedClient(
+        [graph_call, text('{"action":"complete","summary":"Done","intents":[]}')]
+    )
+    spec = ObjectiveSpec(
+        "Inspect target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=4,
+            max_planner_tool_calls_per_round=1,
+        ),
+    )
+    result = Planner(model, registry).decide(spec, executor=Executor())
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (2, 1)
+    assert executed == ["page"]
+    assert model.calls[1][1] == []
+    assert "tool-call budget is exhausted" in model.calls[1][0][-1].content
+
+
+def test_empty_capture_graph_bootstraps_worker_decision_within_existing_budget():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [
+            ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: ""),
+            ToolSpec("read", "Read target", {"type": "object"}, lambda _a, _c: ""),
+        ]
+    )
+    executed: list[dict[str, int]] = []
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            executed.append(call.arguments)
+            return ToolResult(
+                call.id,
+                call.name,
+                ToolStatus.OK,
+                '{"edges":[],"next_after":0,"script_elements_omitted":0}',
+            )
+
+    graph_call = ModelResponse(
+        Message(
+            "assistant",
+            tool_calls=(ToolCall("empty", "capture_graph", {"after": 0, "limit": 5}),),
+        ),
+        FinishReason.TOOL_CALLS,
+    )
+    worker_decision = text(
+        json.dumps(
+            {
+                "action": "continue",
+                "summary": "Inspect seed target",
+                "intents": [task(id="baseline", intent="Collect baseline", tools=["read"])],
+            }
+        )
+    )
+    spec = ObjectiveSpec(
+        "Inspect the scoped target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=2,
+            max_planner_tool_calls_per_round=1,
+        ),
+    )
+    model = ScriptedClient([graph_call, worker_decision])
+    result = Planner(model, registry).decide(spec, executor=Executor())
+
+    assert result.action is PlannerAction.CONTINUE
+    assert result.intents[0].id == "baseline"
+    assert (result.planner_steps, result.planner_tool_calls) == (2, 1)
+    assert executed == [{"after": 0, "limit": 5}]
+    assert model.calls[1][1] == []
+    assert "valid empty page" in model.calls[1][0][-1].content
+    assert "plan a worker" in model.calls[1][0][-1].content
+
+    one_step = replace(
+        spec,
+        constraints=replace(spec.constraints, max_planner_steps_per_round=1),
+    )
+    one_step_model = ScriptedClient([graph_call])
+    executed.clear()
+    with pytest.raises(PlannerError, match="max_planner_steps_per_round"):
+        Planner(one_step_model, registry).decide(one_step, executor=Executor())
+    assert executed == []
+
+
+def test_capture_graph_empty_followup_stray_call_recovers_without_execution():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
+    )
+    executed: list[str] = []
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            executed.append(call.id)
+            if call.arguments["after"] == 0:
+                page = '{"edges":[{"id":"edge-1"}],"next_after":1,"script_elements_omitted":0}'
+            else:
+                page = '{"edges":[],"next_after":1,"script_elements_omitted":0}'
+            return ToolResult(
+                call.id,
+                call.name,
+                ToolStatus.OK,
+                page,
+            )
+
+    def graph_call(call_id: str, after: int) -> ModelResponse:
+        return ModelResponse(
+            Message(
+                "assistant",
+                tool_calls=(ToolCall(call_id, "capture_graph", {"after": after, "limit": 5}),),
+            ),
+            FinishReason.TOOL_CALLS,
+        )
+
+    model = ScriptedClient(
+        [
+            graph_call("page1", 0),
+            graph_call("empty", 1),
+            graph_call("stray", 1),
+            text('{"action":"complete","summary":"No more work","intents":[]}'),
+        ]
+    )
+    spec = ObjectiveSpec(
+        "Inspect one target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=4,
+            max_planner_tool_calls_per_round=2,
+        ),
+    )
+    events = MemoryEventLog("r1")
+    result = Planner(model, registry).decide(spec, executor=Executor(), event_sink=events)
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (4, 2)
+    assert executed == ["page1", "empty"]
+    assert model.calls[1][1]  # A nonempty graph page can be followed by another page.
+    assert model.calls[2][1] == model.calls[3][1] == []
+    recovery_messages = model.calls[3][0]
+    assert any(
+        message.role == "tool"
+        and message.tool_call_id == "stray"
+        and "status=skipped" in message.content
+        for message in recovery_messages
+    )
+    assert len(events.of_type(EventType.TOOL_CALL)) == 2
+
+
+def test_empty_capture_graph_recovery_respects_step_and_time_limits():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
+    )
+    executed: list[str] = []
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            executed.append(call.id)
+            return ToolResult(
+                call.id,
+                call.name,
+                ToolStatus.OK,
+                '{"edges":[],"next_after":0,"script_elements_omitted":0}',
+            )
+
+    def graph_call(call_id: str) -> ModelResponse:
+        return ModelResponse(
+            Message(
+                "assistant",
+                tool_calls=(ToolCall(call_id, "capture_graph", {"after": 0, "limit": 5}),),
+            ),
+            FinishReason.TOOL_CALLS,
+        )
+
+    spec = ObjectiveSpec(
+        "Inspect one target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=3,
+            max_planner_tool_calls_per_round=1,
+        ),
+    )
+    repeated = ScriptedClient([graph_call("empty"), graph_call("stray1"), graph_call("stray2")])
+    with pytest.raises(PlannerError, match="max_planner_steps_per_round"):
+        Planner(repeated, registry).decide(spec, executor=Executor())
+    assert len(repeated.calls) == 3
+    assert all(tools == [] for _messages, tools in repeated.calls[1:])
+    assert executed == ["empty"]
+
+    now = [0.0]
+
+    class ExpiringClient(ScriptedClient):
+        def complete(self, messages, tools):
+            response = super().complete(messages, tools)
+            if len(self.calls) == 2:
+                now[0] = 10.0
+            return response
+
+    expired = ExpiringClient([graph_call("empty2"), graph_call("stray3")])
+    with (
+        deadline_scope(Deadline(10.0, clock=lambda: now[0], label="planner")),
+        pytest.raises(DeadlineExceeded, match="before planner step 3"),
+    ):
+        Planner(expired, registry).decide(spec, executor=Executor())
+    assert len(expired.calls) == 2
+    assert executed == ["empty", "empty2"]
