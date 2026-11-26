@@ -1,6 +1,7 @@
 """Private reservation records for an approval run's initial publication."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -30,7 +31,7 @@ _COLUMNS = (
     "generation,process_id,boot_id,reserved_ns,expires_ns,state"
 )
 _SELECT = (
-    f"SELECT {_COLUMNS},EXISTS(SELECT 1 FROM main.approval_publication_recoveries AS h "
+    f"SELECT {_COLUMNS},r.published,EXISTS(SELECT 1 FROM main.approval_publication_recoveries AS h "
     "WHERE h.run=r.run AND h.generation=r.generation AND h.request_key=r.request_key) "
     "FROM main.approval_publication_reservations AS r WHERE run=?"
 )
@@ -63,6 +64,7 @@ class InitialPublicationReservation:
     expires_ns: int
     state: Literal["pending", "resolved"]
     requires_confirmation: bool = False
+    published: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +72,7 @@ class InitialPublicationReservationResult:
     reservation: InitialPublicationReservation
     status: Literal[
         "recorded", "replayed", "pending", "recovery_required", "resolved",
-        "confirmation_required", "owner_unconfirmed",
+        "confirmation_required", "owner_unconfirmed", "published",
     ]
 
 
@@ -78,6 +80,13 @@ class InitialPublicationReservationResult:
 class InitialPublicationConfirmation:
     reservation: InitialPublicationReservation
     state: Literal["matching_publication", "unpublished", "rejected"]
+    error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InitialPublicationFinalization:
+    reservation: InitialPublicationReservation
+    state: Literal["published", "unpublished", "rejected"]
     error_code: str | None = None
 
 
@@ -94,7 +103,8 @@ def _candidate_binding(db, run):
 
 def _decode_reservation(row, binding):
     value = InitialPublicationReservation(
-        *row[:-1], requires_confirmation=bool(row[-1]) and row[-2] == "pending",
+        *row[:-2], requires_confirmation=bool(row[-1]) and row[-3] == "pending",
+        published=bool(row[-2]),
     )
     if (
         (value.preparation_id, value.decision_id) != binding
@@ -104,6 +114,7 @@ def _decode_reservation(row, binding):
         or value.generation < 1 or value.attempt_id == value.audit_event_id
         or value.reserved_ns < 0 or value.expires_ns - value.reserved_ns != _LEASE_NS
         or value.state not in ("pending", "resolved")
+        or (value.published and (value.state != "resolved" or not row[-1]))
     ):
         raise ApprovalCandidateError(_MISMATCH)
     return value
@@ -124,6 +135,8 @@ def _clock_value(clock_ns):
 
 
 def _existing_result(existing, request, clock_ns):
+    if existing.published:
+        return InitialPublicationReservationResult(existing, "published")
     if existing.state == "resolved":
         return InitialPublicationReservationResult(existing, "resolved")
     if existing.boot_id != request.boot_id:
@@ -176,6 +189,8 @@ def reserve_initial_approval_publication(
         raise ApprovalCandidateError(_MISMATCH)
     row = db.execute(f"{_SELECT} AND request_key=?", (request.run, request.request_key)).fetchone()
     if row is None:
+        if db.execute(f"{_SELECT} AND published=1", (request.run,)).fetchone() is not None:
+            raise ApprovalCandidateError("publication_conflict")
         row = db.execute(f"{_SELECT} AND state='pending'", (request.run,)).fetchone()
     if row is not None:
         return _existing_result(_decode_reservation(row, binding), request, clock_ns)
@@ -296,40 +311,88 @@ def confirm_initial_approval_publication(
 ) -> InitialPublicationConfirmation:
     """Observe a recovered attempt's public result without resolving its reservation.
 
-    The caller supplies its actual process and boot identity. A later resolution
-    must still validate the observation's reservation and generation.
+    The caller supplies its actual process and boot identity. An expired lease
+    needs a takeover with a new generation before another confirmation.
     """
     with store._transaction(create=False) as db:
-        row = db.execute(
-            f"{_SELECT} AND request_key=?", (expected.run, expected.request_key),
-        ).fetchone()
-        stored = restore_initial_approval_candidate(db, expected.run)
-        if row is None or stored is None:
-            raise ApprovalCandidateError(_MISMATCH)
-        candidate = stored.candidate
-        current = _decode_reservation(row, (stored.preparation_id, candidate.decision_id))
-        if (
-            current != expected or not current.requires_confirmation
-            or (current.process_id, current.boot_id) != (process_id, boot_id)
-        ):
+        current, candidate = _confirmation_inputs(db, expected, process_id, boot_id)
+        if current != expected or not current.requires_confirmation:
             raise ApprovalCandidateError("publication_conflict")
-        started = _clock_value(clock_ns)
-        _check_confirmation_clock(current, started, current.reserved_ns)
+        return _confirm_under_lock(store, db, current, candidate, clock_ns)
 
-        try:
-            observed = _observe_publication(store, db, candidate)
-        except _PublicPathMismatch as exc:
-            result = InitialPublicationConfirmation(current, "rejected", exc.code)
-        else:
+
+def _confirmation_inputs(db, expected, process_id, boot_id):
+    row = db.execute(
+        f"{_SELECT} AND request_key=?", (expected.run, expected.request_key),
+    ).fetchone()
+    stored = restore_initial_approval_candidate(db, expected.run)
+    if row is None or stored is None:
+        raise ApprovalCandidateError(_MISMATCH)
+    current = _decode_reservation(row, (stored.preparation_id, stored.candidate.decision_id))
+    if (current.process_id, current.boot_id) != (process_id, boot_id):
+        raise ApprovalCandidateError("publication_conflict")
+    return current, stored.candidate
+
+
+def _confirm_under_lock(store, db, current, candidate, clock_ns, *, finalize=False):
+    started = _clock_value(clock_ns)
+    _check_confirmation_clock(current, started, current.reserved_ns)
+    wrote_success = False
+    try:
+        with _observe_publication(store, db, candidate) as observed:
             state = (
                 "matching_publication"
                 if observed == "published_validation_required" else "unpublished"
             )
+            if finalize and state == "matching_publication":
+                _record_publication_success(db, current)
+                wrote_success = True
             result = InitialPublicationConfirmation(current, state)
-        _check_confirmation_clock(current, _clock_value(clock_ns), started)
+    except _PublicPathMismatch as exc:
+        # The public snapshot's final file checks also run after yielding.
+        if wrote_success:
+            db.rollback()
+        result = InitialPublicationConfirmation(current, "rejected", exc.code)
+    _check_confirmation_clock(current, _clock_value(clock_ns), started)
     return result
 
 
+def finalize_initial_approval_publication(
+    store: ApprovalInitializationStore, expected: InitialPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+) -> InitialPublicationFinalization:
+    """Resolve a recovered attempt after fresh verification under its private write lock."""
+    with store._transaction(create=False) as db:
+        current, candidate = _confirmation_inputs(db, expected, process_id, boot_id)
+        if current.published:
+            prior = replace(current, state="pending", requires_confirmation=True, published=False)
+            if expected not in (current, prior):
+                raise ApprovalCandidateError("publication_conflict")
+            return InitialPublicationFinalization(current, "published")
+        if current != expected or not current.requires_confirmation:
+            raise ApprovalCandidateError("publication_conflict")
+        observed = _confirm_under_lock(store, db, current, candidate, clock_ns, finalize=True)
+        if observed.state == "matching_publication":
+            finished = replace(
+                current, state="resolved", requires_confirmation=False, published=True,
+            )
+            return InitialPublicationFinalization(finished, "published")
+        return InitialPublicationFinalization(current, observed.state, observed.error_code)
+
+
+def _record_publication_success(db, current):
+    changed = db.execute(
+        "UPDATE main.approval_publication_reservations SET state='resolved',published=1 "
+        "WHERE run=? AND request_key=? AND generation=? AND process_id=? AND boot_id=? "
+        "AND attempt_id=? AND audit_event_id=? AND state='pending' AND published=0",
+        (current.run, current.request_key, current.generation, current.process_id, current.boot_id,
+         current.attempt_id, current.audit_event_id),
+    )
+    if changed.rowcount != 1:
+        raise ApprovalCandidateError("publication_conflict")
+
+
+@contextmanager
 def _observe_publication(store, db, candidate):
     raw_path, device, inode, token = db.execute(
         "SELECT public_path,device,inode,owner_token FROM main.approval_runs WHERE run=?",
@@ -352,4 +415,4 @@ def _observe_publication(store, db, candidate):
     ):
         if state not in ("resume_validation_required", "published_validation_required"):
             raise _PublicPathMismatch
-    return state
+        yield state

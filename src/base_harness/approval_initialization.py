@@ -36,7 +36,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 7
+_PRIVATE_VERSION = 8
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -88,6 +88,12 @@ _PUBLICATION_RECOVERY_SCHEMA = """CREATE TABLE approval_publication_recoveries (
     UNIQUE (run, previous_generation), UNIQUE (run, generation),
     FOREIGN KEY (run, request_key) REFERENCES approval_publication_reservations(run, request_key)
 ) STRICT"""
+_PUBLICATION_SUCCESS_SCHEMA = (
+    "ALTER TABLE approval_publication_reservations ADD COLUMN published INTEGER NOT NULL DEFAULT 0 "
+    "CHECK (published IN (0,1) AND (published=0 OR state='resolved'))",
+    "CREATE UNIQUE INDEX approval_one_published_initial "
+    "ON approval_publication_reservations(run) WHERE published=1",
+)
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -256,6 +262,7 @@ class ApprovalInitializationStore:
                     *_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS,
                     _CANDIDATE_SCHEMA, _CANDIDATE_FAILURE_SCHEMA, *_PUBLICATION_RESERVATION_SCHEMA,
                     _PUBLICATION_RECOVERY_SCHEMA,
+                    *_PUBLICATION_SUCCESS_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -303,6 +310,9 @@ class ApprovalInitializationStore:
                         db.execute(statement)
                 if version < 7:
                     db.execute(_PUBLICATION_RECOVERY_SCHEMA)
+                if version < 8:
+                    for statement in _PUBLICATION_SUCCESS_SCHEMA:
+                        db.execute(statement)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db

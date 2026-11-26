@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:46 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:54 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -963,3 +963,31 @@ git diff --check
 ```
 
 예약 해소·감사 저장, 정정의 비공개 요청 대응, 게시 성공 뒤 새 최초 예약 차단, 실제 쓰기 권한과 운영 연동은 후속이다. 전체 스위트, 다른 SQLite 환경과 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `515aaf6`을 비차단 승인했다. 만료된 임대로 같은 `expected`를 다시 제출해도 임대는 회복되지 않으며, 호출자는 소유 확인을 거쳐 재인수한 뒤 새 세대로 확인해야 한다.
+
+### 11월 27일 — 검증된 최초 게시 성공의 비공개 확정
+
+인수 기준은 현재 미결 확인 대기의 후보·시도/감사 ID·세대·소유자·부팅·기한과 같은 트랜잭션에서 새로 검증한 공개 리비전 0이 일치할 때만 성공을 저장하는 것이다. 기존 성공의 동일 재전송은 보관된 결과를 반환하고 새 최초 예약을 차단한다. 미게시·불일치·일시 경합·기한 또는 세대 변경은 성공을 남기지 않는다. 성공 기록에는 실패 감사가 추가되지 않으며 기존 감사와 등록·후보·공개 원문을 보존한다. 합성 SQLite로 경쟁 확정, 커밋 전후 중단, 분리 복원과 재전송을 확인한다. 실제 정산 상태 및 공개 쓰기 권한은 이 단계에서 생성하지 않는다. [예약 복구와 감사](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+기준은 `515aaf6`이다. 기존 비공개 잠금, 예약·후보 복원, 공개 파일 검증과 기한 확인을 재사용했다. 확정 함수는 호출자의 이전 공개 관찰을 입력으로 받지 않는다. 공개 파일의 최종 검사까지 같은 비공개 트랜잭션을 유지하고, 기한 재확인 뒤에만 변경을 커밋한다. 스키마 8은 검증된 최초 성공과 기존 해소 상태를 구분한다. 같은 요청의 확정 재전송은 기존 성공을 반환한다. SQLite 부분 고유 인덱스로 실행당 성공 한 건을 제한하고 예약 진입점에서 새 최초를 차단한다. [비공개 확정 경계](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 11건과 관련 회귀 739건이 통과했다. 정상 최초·정정 후 최초, 미게시·공개 손상·다른 정상 최초, 만료와 이전 세대를 대조했다. 비공개 성공을 쓰는 중 경쟁자가 공개 WAL 또는 inode를 바꿨을 때 성공이 롤백됐다. 두 작성자의 동시 확정, 커밋 전후 별도 프로세스 중단, 분리 사본의 동일 결과와 새 최초 차단을 확인했다. 기존 감사·등록·후보·공개 파일 바이트를 보존했다. Ruff와 `git diff --check`가 통과했다. [합성 SQLite 시험](../../tests/test_approval_publication_finalization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_finalization.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 정산 상태 전이, 미게시·실패 결과 확정, 공개 쓰기와 권한·운영 연결은 후속이다. 정상 쓰기 상대는 기존 비공개 잠금 순서를 준수해야 하며 두 DB의 커밋 원자성은 보장하지 않는다. 다른 SQLite 환경, 전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.

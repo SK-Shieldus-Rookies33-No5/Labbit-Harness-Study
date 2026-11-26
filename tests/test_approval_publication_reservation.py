@@ -171,13 +171,13 @@ def test_initial_reservation_schema_migrates_and_retains_generation_history(tmp_
         db.execute("PRAGMA user_version=5")
     before = _entries(public)
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA user_version").fetchone() == (8,)
         first = reserve_initial_approval_publication(db, request, clock_ns=lambda: _NOW).reservation
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
                 "INSERT INTO approval_publication_reservations "
                 "SELECT run,'other',preparation_id,decision_id,kind,revision,'a','b',2,"
-                "process_id,boot_id,reserved_ns,expires_ns,state "
+                "process_id,boot_id,reserved_ns,expires_ns,state,published "
                 "FROM approval_publication_reservations",
             )
         # Seed retained history to exercise allocation. The reservation API only inserts pending.
@@ -405,6 +405,8 @@ def test_reservation_takeover_interruption_then_detached_restore(tmp_path, commi
     # A genuine v6 reservation has no takeover history table.
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE approval_publication_recoveries")
+        db.execute("DROP INDEX approval_one_published_initial")
+        db.execute("ALTER TABLE approval_publication_reservations DROP COLUMN published")
         db.execute("PRAGMA user_version=6")
     before = _entries(public)
     program = """
@@ -431,7 +433,7 @@ os._exit(86)
     ], check=False, timeout=10, cwd=Path(__file__).resolve().parents[1])
     assert result.returncode == 86
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA user_version").fetchone() == (8,)
         prior = restore_initial_publication_reservation(db, request.run, request.request_key)
         assert (prior.generation, prior.requires_confirmation) == ((2, True) if committed
                                                                    else (1, False))

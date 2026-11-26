@@ -458,7 +458,7 @@ def test_candidate_schema_migrates_v3_and_restore_checks_saved_bytes(tmp_path):
         db.execute("DROP TABLE approval_candidates")
         db.execute("PRAGMA user_version=3")
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA user_version").fetchone() == (8,)
         assert restore_initial_approval_candidate(db, _RUN) is None
         store_initial_approval_candidate(db, preparation, candidate)
     with closing(sqlite3.connect(private_path)) as db, db:
@@ -553,7 +553,7 @@ def test_preparation_failure_separates_events_inputs_and_codes(tmp_path):
     assert len({original.preparation_id, changed_event.preparation_id,
                 changed_input.preparation_id}) == 3
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA user_version").fetchone() == (8,)
         assert _failure_rows(db) == {
             (row.run, row.preparation_id, row.event_id, row.code)
             for row in (original, same_preparation, changed_event, changed_input)
