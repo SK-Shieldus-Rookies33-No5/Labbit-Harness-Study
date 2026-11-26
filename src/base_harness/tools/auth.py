@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
 from threading import RLock
@@ -24,6 +25,18 @@ _FORBIDDEN = {"host", "content-length", "transfer-encoding", "connection"}
 _SECRET = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
 
 
+def _credential_values(headers: dict[str, str], cookies: httpx.Cookies) -> tuple[str, ...]:
+    values: list[str] = []
+    for name, value in headers.items():
+        if name.lower() not in _SECRET and not is_sensitive_name(name):
+            continue
+        values.append(value)
+        if value.lower().startswith(("bearer ", "basic ")):
+            values.append(value.partition(" ")[2].strip())
+    values.extend(cookie.value for cookie in cookies.jar)
+    return tuple(dict.fromkeys(value for value in values if value))
+
+
 @dataclass(slots=True)
 class _AuthContext:
     origin: str
@@ -41,9 +54,12 @@ def _origin(url: str) -> str:
 class AuthContextStore:
     """Harness 인스턴스가 소유하는 메모리 전용 인증 컨텍스트 저장소."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, secret_observer: Callable[[tuple[str, ...]], None] | None = None
+    ) -> None:
         self._lock = RLock()
         self._contexts: dict[str, _AuthContext] = {}
+        self._secret_observer = secret_observer
 
     def register(
         self,
@@ -90,6 +106,8 @@ class AuthContextStore:
         with self._lock:
             if context_id in self._contexts:
                 raise AuthContextError("Duplicate auth context")
+            if self._secret_observer is not None:
+                self._secret_observer(_credential_values(normalized, cookies))
             self._contexts[context_id] = _AuthContext(
                 canonical,
                 normalized,
@@ -188,6 +206,8 @@ class AuthContextStore:
             if _origin(url) != context.origin or response.request.url != httpx.URL(url):
                 raise AuthContextError("Response origin or request URL mismatch")
             context.cookies.extract_cookies(response)
+            if self._secret_observer is not None:
+                self._secret_observer(_credential_values(context.headers, context.cookies))
 
     def metadata(self, context_id: str) -> dict[str, object]:
         context = self._get(context_id)

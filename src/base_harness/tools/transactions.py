@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_bytes
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 from base_harness.redaction import (
     MASK,
@@ -54,20 +54,22 @@ class _RunSecretIndex:
     def add(self, record: Record) -> None:
         self.capture_count += 1
         try:
-            secrets = harvest_record_secrets((record,), min_length=4)
-            if (
-                len(self.fingerprints) + len(secrets) > _MAX_INDEXED_SECRETS
-                or len(self.lengths | {len(secret) for secret in secrets})
-                > _MAX_INDEXED_SECRET_LENGTHS
-            ):
-                self.complete = False
-                return
-            for secret in secrets:
-                encoded = secret.encode("utf-8")
-                self.fingerprints.add((len(secret), hmac.digest(self.key, encoded, "sha256")))
-                self.lengths.add(len(secret))
+            self.add_values(harvest_record_secrets((record,), min_length=4))
         except (TypeError, ValueError, RecursionError, UnicodeError):
             self.complete = False
+
+    def add_values(self, secrets: tuple[str, ...]) -> None:
+        if (
+            len(self.fingerprints) + len(secrets) > _MAX_INDEXED_SECRETS
+            or len(self.lengths | {len(secret) for secret in secrets})
+            > _MAX_INDEXED_SECRET_LENGTHS
+        ):
+            self.complete = False
+            return
+        for secret in secrets:
+            encoded = secret.encode("utf-8")
+            self.fingerprints.add((len(secret), hmac.digest(self.key, encoded, "sha256")))
+            self.lengths.add(len(secret))
 
     def contains(self, decoded_path: str) -> bool:
         for length in self.lengths:
@@ -229,6 +231,33 @@ class TransactionStore:
             self._run_secret_indices.pop(run_id, None)
             self._run_capture_workers.pop(run_id, None)
 
+    def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
+        """Fingerprint browser-login credentials without retaining raw values or adding captures."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                index = _RunSecretIndex()
+                self._run_secret_indices[run_id] = index
+            try:
+                if any(not isinstance(secret, str) or not secret for secret in secrets):
+                    raise ValueError("run secret must be a nonempty string")
+                index.add_values(secrets)
+            except (TypeError, ValueError, RecursionError, UnicodeError):
+                index.complete = False
+
+    def mark_run_secret_coverage_incomplete(self, worker_run_id: str) -> None:
+        """Fail closed when a producer cannot attest its raw credential-bearing data."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                index = _RunSecretIndex()
+                self._run_secret_indices[run_id] = index
+            index.complete = False
+
     def cookie_run_id(self, worker_run_id: str) -> str:
         """Resolve a worker to its planner run for explicit cookie sessions."""
         with self._lock:
@@ -250,12 +279,20 @@ class TransactionStore:
         finally:
             self.unbind_worker(worker_run_id)
 
-    def add(self, run_id: str, record: Record) -> None:
+    def add(
+        self,
+        run_id: str,
+        record: Record,
+        *,
+        secret_capture_provenance: Literal["raw", "sanitized", "unattested"] = "raw",
+    ) -> None:
         with self._lock:
             if REFERENCE_KEY in record:
                 raise ValueError("'reference' provenance is written by code only, not by captures")
             if not isinstance(run_id, str) or not run_id.strip():
                 raise ValueError("run_id must be a nonempty string")
+            if secret_capture_provenance not in {"raw", "sanitized", "unattested"}:
+                raise ValueError("invalid secret capture provenance")
             transaction_id = record["transaction_id"]
             if not isinstance(transaction_id, str) or not transaction_id.strip():
                 raise ValueError("transaction_id must be a nonempty string")
@@ -299,10 +336,10 @@ class TransactionStore:
                 index = _RunSecretIndex()
                 self._run_secret_indices[parent_run_id] = index
             index.add(record)
-            if already_proxied:
+            if already_proxied or secret_capture_provenance != "raw":
                 # The proxy captured the actual wire request first. This tool record
                 # can lack proxy-visible credentials, including injected auth headers.
-                # Its fingerprint count must never certify that proxy capture.
+                # Sanitized and unattested records also cannot certify raw secrets.
                 index.complete = False
             first_worker, multiple = self._run_capture_workers.get(parent_run_id, (run_id, False))
             self._run_capture_workers[parent_run_id] = (

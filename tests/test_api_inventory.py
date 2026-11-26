@@ -2,6 +2,7 @@
 
 import json
 
+import httpx
 import pytest
 
 from base_harness.app import (
@@ -12,7 +13,8 @@ from base_harness.app import (
 from base_harness.bola_coverage import inventory_gaps
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools import ToolRegistry
-from base_harness.tools.builtin import default_tools
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin import default_tools, http_tools
 from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic.store import TrafficStore
@@ -610,6 +612,162 @@ def test_inventory_withholds_proxy_injected_auth_missing_from_tool_record(tmp_pa
         assert "proxy-only-secret" not in json.dumps(data)
     finally:
         sink.close()
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "secret"),
+    [
+        ("Authorization", "Bearer static-token-123", "static-token-123"),
+        ("Cookie", "PHPSESSID=operator-session-123", "operator-session-123"),
+    ],
+)
+def test_inventory_filters_static_auth_registered_before_first_capture(header, value, secret):
+    store = TransactionStore()
+    auth = AuthContextStore(
+        secret_observer=lambda values: store.register_run_secrets("main", *values)
+    )
+    auth.register(
+        "experiment_auth", origin="https://bank.example",
+        headers={header: value},
+    )
+    store.bind_worker("later", "main", "inventory")
+    store.add("later", record(
+        "bundle", "https://bank.example/app.js",
+        f'Q("GET", `/api/{secret}/${{accountId}}`);'
+        'Q("GET", `/api/accounts/${accountId}`);',
+        "application/javascript",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("later", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert [item["url"] for item in data["endpoints"]] == [
+        "https://bank.example/api/accounts/{object}"
+    ]
+    assert secret not in json.dumps(data)
+
+
+def test_inventory_withholds_after_failed_auth_context_request():
+    store = TransactionStore()
+    store.bind_worker("first", "main", "authenticated-read")
+    auth = AuthContextStore()
+    auth.register(
+        "ctx", origin="https://bank.example",
+        headers={"Authorization": "Bearer failed-request-token"},
+    )
+
+    def fail(request):
+        assert request.headers["Authorization"] == "Bearer failed-request-token"
+        raise httpx.ReadTimeout("synthetic timeout", request=request)
+
+    request_tool = next(
+        item for item in http_tools(
+            store, ToolLimits(), transport=httpx.MockTransport(fail), auth_store=auth
+        ) if item.name == "http_request"
+    )
+    failed = request_tool.handler(
+        {"url": "https://bank.example/api/me", "auth_context_id": "ctx"},
+        ToolContext("first", "failed"),
+    )
+    assert failed.is_error
+    assert store.run_secret_index_state("first") == (False, 1)
+    store.discard("first")
+    store.bind_worker("second", "main", "inventory")
+    store.add("second", record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/failed-request-token/${accountId}`);',
+        "application/javascript",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("second", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert data["endpoints"] == []
+    assert data["analysis_status"] == "partial"
+    assert "failed-request-token" not in json.dumps(data)
+
+
+def test_inventory_keeps_safe_routes_after_successful_authenticated_http_capture():
+    store = TransactionStore()
+    store.bind_worker("first", "main", "authenticated-read")
+    auth = AuthContextStore()
+    auth.register(
+        "ctx", origin="https://bank.example",
+        headers={"Authorization": "Bearer successful-token-123"},
+    )
+
+    def respond(request):
+        assert request.headers["Authorization"] == "Bearer successful-token-123"
+        return httpx.Response(200, json={"ok": True})
+
+    request_tool = next(
+        item for item in http_tools(
+            store, ToolLimits(), transport=httpx.MockTransport(respond), auth_store=auth
+        ) if item.name == "http_request"
+    )
+    output = request_tool.handler(
+        {"url": "https://bank.example/api/me", "auth_context_id": "ctx"},
+        ToolContext("first", "baseline"),
+    )
+    assert not output.is_error
+    assert store.run_secret_index_state("first") == (True, 1)
+    store.discard("first")
+    store.bind_worker("second", "main", "inventory")
+    store.add("second", record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/successful-token-123/${accountId}`);'
+        'Q("GET", `/api/accounts/${accountId}`);',
+        "application/javascript",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("second", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert [item["url"] for item in data["endpoints"]] == [
+        "https://bank.example/api/accounts/{object}"
+    ]
+    assert data["analysis_status"] == "completed"
+    assert "successful-token-123" not in json.dumps(data)
+
+
+def test_inventory_withholds_after_failed_cookie_session_request():
+    store = TransactionStore()
+    store.bind_worker("first", "main", "session-read")
+
+    def respond(request):
+        if request.url.path == "/login":
+            return httpx.Response(200, headers={"Set-Cookie": "sid=session-token-123; Path=/"})
+        assert request.headers["Cookie"] == "sid=session-token-123"
+        raise httpx.ReadTimeout("synthetic timeout", request=request)
+
+    request_tool = next(
+        item for item in http_tools(
+            store, ToolLimits(), transport=httpx.MockTransport(respond)
+        ) if item.name == "http_request"
+    )
+    request_tool.handler(
+        {"url": "https://bank.example/login", "session_id": "account"},
+        ToolContext("first", "login"),
+    )
+    failed = request_tool.handler(
+        {"url": "https://bank.example/api/me", "session_id": "account"},
+        ToolContext("first", "failed"),
+    )
+    assert failed.is_error
+    assert store.run_secret_index_state("first") == (False, 2)
+    store.discard("first")
+    store.bind_worker("second", "main", "inventory")
+    store.add("second", record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", `/api/session-token-123/${accountId}`);',
+        "application/javascript",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("second", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert data["endpoints"] == []
+    assert "session-token-123" not in json.dumps(data)
 
 
 def test_inventory_result_limit_keeps_safe_candidates_when_captures_are_complete():

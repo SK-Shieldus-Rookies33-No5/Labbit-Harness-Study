@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.config import PolicyConfig
 from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
@@ -121,7 +123,12 @@ def _allowed_request(
     return method == "POST" and target == login_url
 
 
-def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -> str:
+def _browser_login(
+    args: dict[str, Any],
+    policy: PolicyConfig,
+    timeout_s: float,
+    on_set_cookie: Callable[[str | None], None] | None = None,
+) -> str:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -165,6 +172,18 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
             context = _at_stage(
                 "browser_context", lambda: browser.new_context(service_workers="block")
             )
+            if on_set_cookie is not None:
+                def observe_response(response: Any) -> None:
+                    try:
+                        for value in response.header_values("set-cookie"):
+                            on_set_cookie(value)
+                    except Exception:
+                        on_set_cookie(None)
+
+                try:
+                    context.on("response", observe_response)
+                except Exception:
+                    on_set_cookie(None)
             _at_stage(
                 "browser_permissions",
                 lambda: grant_scoped_loopback_access(context, policy, origin),
@@ -260,15 +279,49 @@ def _browser_login(args: dict[str, Any], policy: PolicyConfig, timeout_s: float)
             browser.close()
 
 
-def browser_login_tool(auth_store: AuthContextStore, policy: PolicyConfig) -> ToolSpec:
+def browser_login_tool(
+    auth_store: AuthContextStore,
+    policy: PolicyConfig,
+    transaction_store: TransactionStore | None = None,
+) -> ToolSpec:
     """Register a browser UI login with one approved POST and run-local token handoff."""
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         context_id = f"{context.run_id}-{args['context_id']}"
         if auth_store.exists(context_id):
             return ToolOutput("Authentication context already exists", is_error=True)
+        if transaction_store is not None:
+            transaction_store.register_run_secrets(context.run_id, args["password"])
+
+        def observe_cookie_header(raw: str | None) -> None:
+            if transaction_store is None:
+                return
+            try:
+                parsed = SimpleCookie()
+                if raw is None:
+                    raise ValueError("cookie header unavailable")
+                parsed.load(raw)
+                values = tuple(
+                    value
+                    for morsel in parsed.values()
+                    for value in (morsel.value, morsel.coded_value)
+                    if value
+                )
+                if not values:
+                    raise ValueError("cookie header could not be parsed")
+                transaction_store.register_run_secrets(context.run_id, *values)
+            except (TypeError, ValueError, RecursionError, UnicodeError):
+                transaction_store.mark_run_secret_coverage_incomplete(context.run_id)
         try:
-            token = _browser_login(args, policy, context.timeout_s or 30)
+            if transaction_store is None:
+                token = _browser_login(args, policy, context.timeout_s or 30)
+            else:
+                token = _browser_login(
+                    args, policy, context.timeout_s or 30,
+                    on_set_cookie=observe_cookie_header,
+                )
+            if transaction_store is not None:
+                transaction_store.register_run_secrets(context.run_id, token)
             _at_stage(
                 "auth_registration",
                 lambda: auth_store.register(

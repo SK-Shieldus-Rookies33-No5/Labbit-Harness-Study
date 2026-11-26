@@ -119,7 +119,7 @@ def default_tools(
             network_budget=xss_network_budget,
         ),
         *(
-            [browser_login_tool(auth_store, browser_login_policy)]
+            [browser_login_tool(auth_store, browser_login_policy, store)]
             if auth_store is not None and browser_login_policy is not None
             else []
         ),

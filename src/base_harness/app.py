@@ -1565,6 +1565,11 @@ class Harness:
 
         if self._custom_tools is not None:
             run_store = self._store
+
+            def close_custom_resources() -> None:
+                run_store.cookie_sessions.discard(run_dir.name)
+                run_store.clear_run_secret_index(run_dir.name)
+
             run_registry = ToolRegistry(allow_run_archive=True)
             run_registry.register_all(self._custom_tools)
             run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
@@ -1609,11 +1614,15 @@ class Harness:
                 permission_approval_mode=permission_approval_mode,
                 revalidator=revalidator,
                 exporter=exporter,
-                on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
+                on_open_resources=lambda: close_custom_resources,
             )
 
         run_store = TransactionStore()
-        run_auth_store = AuthContextStore()
+        run_auth_store = AuthContextStore(
+            secret_observer=lambda values: run_store.register_run_secrets(
+                run_dir.name, *values
+            )
+        )
         run_xss_observations = XssObservationStore()
         if self._worker_auth_header is not None:
             name, value, origin = self._worker_auth_header

@@ -272,7 +272,14 @@ def _capture(
             auth_store=auth_store,
             network_budget=network_budget,
         )
-        store.add(context.run_id, record)
+        credentialed = "auth_context_id" in arguments or "session_id" in arguments
+        attested = record["response"] is not None and record["execution"]["error"] is None
+        store.add(
+            context.run_id, record,
+            secret_capture_provenance=(
+                "unattested" if credentialed and not attested else "raw"
+            ),
+        )
     finally:
         with _active_lock:
             _active_calls.discard(key)

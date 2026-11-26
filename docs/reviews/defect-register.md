@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 15:53 KST (UTC+09:00)
+수정 일시: 2026-11-26 16:05 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -67,6 +67,10 @@
 후속 수정은 원본 캡처를 추가할 때 상위 실행별 비공개 HMAC 키로 구조적으로 식별한 비밀 값의 길이와 지문만 저장한다. 새 워커가 실제로 수집한 경로의 디코딩된 부분 문자열을 지문과 비교해 일치하는 경로를 내보내지 않는다. 영구 저장소의 캡처 수가 인덱스 수와 다르거나 인덱스가 불완전하면 모든 경로를 보류한다. 독립 Codex 검토에서 프록시가 먼저 저장한 실제 인증 헤더가 도구 기록에는 없을 수 있다는 반례를 찾아, 캡처 수가 같아도 프록시 선저장 거래가 있으면 인덱스를 불완전으로 처리했다. BOLA 실행에서 이 차단 상태가 두 연속 라운드 모두 인벤토리만 수행하고 진전이 없으며 다른 미점검 후보도 없으면 `bola_inventory_secret_blocked`와 미완료 판정으로 종료한다. 실행 종료 시 키와 지문을 지운다. 이전 워커의 원본 거래나 비밀 값은 후속 워커에 전달하지 않는다.
 
 합성 회귀에서 이전 워커의 비밀과 두 번째 워커의 JavaScript에 있는 안전 경로·비밀 포함 경로를 함께 넣어 안전 경로만 반환되는지 확인했다. 인덱스에 없는 영구 프록시 캡처와 인증 문맥의 실제 프록시 헤더가 도구 기록에 빠진 사례에서는 모든 경로가 보류됐다. 독립 작업의 새 증거나 다른 관찰 후보가 있으면 차단 인벤토리 때문에 이를 중도 종료하지 않는지 확인했다. `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_api_inventory.py tests/test_planner_defects.py -k 'inventory or bola or general_api_inventory'`는 35건, 같은 환경의 `tests/test_cross_worker_traffic.py`는 25건 통과했다. `tests/test_traffic_integration.py`의 5건은 샌드박스의 루프백 소켓 바인딩 금지로 실패했으며 대상 API를 호출한 결과가 아니다. 후속 실제 대상 재실행과 전체 스위트는 아직 검증되지 않았다.
+
+**추가 독립 검토의 비밀 출처 보정:** 성공한 HTTP 도구 거래는 실제 전송 헤더를 기록하지만, 인증 문맥·세션 요청에서 전송 오류가 나면 초기 헤더만 남을 수 있었다. 실패 거래는 원본 비밀 포괄성이 확인되지 않은 것으로 표시한다. `browser_login`은 HTTP 거래 저장소 밖의 Playwright에서 로그인하므로 입력 비밀번호와 발급된 bearer 토큰을 상위 실행의 비공개 지문에 직접 넣는다. 관찰한 `Set-Cookie` 값도 지문으로 보관하고 관찰·파싱에 실패하면 실행의 경로 공개를 차단한다. 정적 `experiment_auth`, 운영자 PHP 세션 및 프록시 쿠키 인계는 인증 문맥의 중앙 등록 관찰자가 지문에 반영한다. sqlmap은 실제 요청이 발생해도 HAR가 없거나 정제될 수 있으므로 호출 시작부터 포괄성을 미확인으로 처리한다. 이 출처 정책은 구조적으로 식별·관찰한 비밀에 한정되며 Playwright가 받은 모든 응답 본문 비밀의 수집을 주장하지 않는다.
+
+인증 문맥·세션의 전송 실패, 정적 인증 헤더의 첫 캡처 전 등록, Playwright 로그인 비밀번호·토큰·쿠키, 손상된 쿠키 헤더, HAR가 없는 sqlmap 호출을 각각 합성 회귀로 확인했다. `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_api_inventory.py tests/test_http_tools.py tests/test_auth_context_store.py tests/test_browser_login.py -k 'not live_'`와 `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_sqlmap_tool.py -k 'not confirmed_scan and not request_budget and not artifact_ids'`가 통과했다. 실제 대상 재실행, 브라우저 네트워크 이벤트의 실환경 검증과 전체 스위트는 아직 하지 않았다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

@@ -61,6 +61,7 @@ def _install_fake_playwright(
     unrelated_form_selectors: set[str] | tuple[str, ...] = (),
     post_during_fill: bool = False,
     routes: list | None = None,
+    response_set_cookie: str | None = None,
 ):
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
@@ -150,6 +151,14 @@ def _install_fake_playwright(
                 handler = self._route_holder.get("route")
                 if perform_post and handler is not None:
                     handler(FakeRoute("POST", post_url))
+                    response_handler = self._route_holder.get("response")
+                    if response_handler is not None and response_set_cookie is not None:
+                        class FakeResponse:
+                            def header_values(self, name):
+                                assert name == "set-cookie"
+                                return [response_set_cookie]
+
+                        response_handler(FakeResponse())
 
             def do_fill() -> None:
                 if is_missing():
@@ -187,6 +196,10 @@ def _install_fake_playwright(
 
         def route(self, pattern: str, handler) -> None:
             self._route_holder["route"] = handler
+
+        def on(self, event: str, handler) -> None:
+            assert event == "response"
+            self._route_holder["response"] = handler
 
         def grant_permissions(self, permissions: list[str], *, origin: str) -> None:
             if grants is not None:
@@ -491,6 +504,38 @@ def test_browser_login_reports_auth_registration_stage(monkeypatch) -> None:
     assert "Browser login failed at auth_registration: AuthContextError" in output.content
     assert "jwt-secret-token" not in output.content
     assert not store.exists("run-test")
+
+
+def test_browser_login_indexes_password_token_and_set_cookie_for_parent_run(monkeypatch):
+    _install_fake_playwright(
+        monkeypatch, token="jwt-secret-token",
+        response_set_cookie="sid=browser-cookie-123; Path=/; HttpOnly",
+    )
+    transactions = TransactionStore()
+    transactions.bind_worker("login-worker", "main", "login")
+    auth = AuthContextStore()
+    tool = module.browser_login_tool(auth, POLICY, transactions)
+    output = tool.handler(_base_args(), ToolContext("login-worker", "call"))
+    assert not output.is_error
+    assert transactions.run_secret_index_state("login-worker") == (True, 0)
+    transactions.discard("login-worker")
+    transactions.bind_worker("later-worker", "main", "inventory")
+    for secret in ("super-secret-password", "jwt-secret-token", "browser-cookie-123"):
+        assert transactions.candidate_contains_run_secret(
+            "later-worker", f"/api/{secret}/accounts"
+        ) is True
+        assert secret not in output.content
+
+
+def test_browser_login_marks_unparseable_set_cookie_as_unattested(monkeypatch):
+    _install_fake_playwright(monkeypatch, response_set_cookie="malformed-cookie")
+    transactions = TransactionStore()
+    transactions.bind_worker("login-worker", "main", "login")
+    output = module.browser_login_tool(
+        AuthContextStore(), POLICY, transactions
+    ).handler(_base_args(), ToolContext("login-worker", "call"))
+    assert not output.is_error
+    assert transactions.run_secret_index_state("login-worker") == (False, 0)
 
 
 class _LocalServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

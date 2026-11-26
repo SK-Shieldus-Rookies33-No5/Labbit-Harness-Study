@@ -56,6 +56,9 @@ def sqlmap_scan_tool(
         raise ValueError("max_request_cap must be positive")
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        # The gateway may send traffic even if the HAR is absent or unparsable.
+        # Sanitized artifacts cannot attest every raw credential-bearing request.
+        store.mark_run_secret_coverage_incomplete(context.run_id)
         scan_arguments = {k: v for k, v in arguments.items() if k != "auth_context_id"}
         if "auth_context_id" in arguments:
             if auth_store is None:
@@ -884,7 +887,7 @@ def _import_har(
                 "timeout": False,
             },
         }
-        store.add(context.run_id, record)
+        store.add(context.run_id, record, secret_capture_provenance="sanitized")
         records.append(record)
     return records
 
