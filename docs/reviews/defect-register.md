@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 07:51 KST (UTC+09:00)
+수정 일시: 2026-11-27 08:01 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1709,3 +1709,30 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 집중 107건, 회귀 1,200건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 기준 실패 두 건과 29건 통과를 재현했다. 실제 운영자의 승인·원본 권위 검증, 사본 전체에 대한 자원 귀속 제공, 치환·패턴 해석, 비밀 마스킹 및 공개 투영, 평가 실행과 다른 SQLite 환경 및 전체 스위트는 미검증이다. 이 변경의 독립 Claude 검토가 남았다.
+
+Claude는 `fb39a5c`를 비차단 승인했다. 집중 107건, 회귀 1,200건과 기준 아키텍처 실패 두 건을 재현했다. 범위 밖·혼합 사본 제외는 공급 누락으로 표시하지 않으므로 반환 사본만으로 범위 제외와 원본의 빈 집합을 구분할 수 없다. 원본 승인 범위 밖 요청 점은 교집합에 남지 않는다. 범위 권위·치환 해석과 사본 전체의 자원 귀속은 호출자 전제이며, 선택기는 키·해시 결속과 교집합 포함을 검사한다.
+
+### 11월 27일 — 범위 선택 이후의 평가 증거 마스킹과 공개 사본
+
+인수 기준은 선택된 증거만 수집·투영하고 원본 및 기존 감사를 보존하는 것이다. 공개 사본에는 기존 인용 키와 안전한 근거 데이터 및 그 최종 정규 바이트의 SHA-256을 둔다. 거래 검색용 필드는 같은 마스킹 기록에서 도출한다. 호출자가 확인한 최소 8자 선언값과 선택한 거래에서 구조적으로 수집한 최소 4자 값을 비공개로 검사한다. 구조화 자격증명은 길이와 무관하게 제거하고 원값·명세의 인코딩 변형은 파싱 키·값과 최종 직렬화 및 거래 검색값에서 검사한다. 안전한 투영이 불가능하거나 한도를 넘긴 사본은 제외하며 기존 부분 공급을 보존한다. 입력 등록 오류는 고정 코드로 거부하고 원값이나 경로를 응답에 넣지 않는다. 반복 투영에서 같은 키·사본 바이트·해시를 확인한다.
+
+기준 `fb39a5c`에는 이 메모리 투영 연산이 없었다. v2 합성 SQLite를 고정해 비공개 감사와 함께 별도 폴더로 복사한 뒤 기존 범위 선택 진입점으로 읽었다. 선택 밖 거래와 양쪽 범위에 걸친 요약은 추가하지 않았다. 짧은 구조화 자격증명, 네 글자 구조화 수집값, 선언값과 Basic 합성값을 넣고 보관한 정규 마스킹 바이트·SHA-256·검색값에 대조했다. Base64·퍼센트 인코딩·폼 쿼리 공백·JSON 이스케이프 및 키에 남은 값은 해당 사본과 함께 제외됐다. URL 경로와 일반 문자열의 리터럴 `+`는 유지됐다. 사본 크기 초과와 256/257건 분기, 기존 부분 공급 및 선언 오류의 고정 코드를 확인했다. 반복 투영은 같은 결과를 반환했고 공개 원본·고정 사본·기존 감사의 바이트와 수정 시각이 유지됐다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_source.py tests/test_assessment_source_store.py \
+  tests/test_assessment_input_audit.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_projection.py \
+  tests/test_assessment_projection.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 122건, 회귀 1,215건, Ruff와 공백 검사가 통과했다. 아키텍처는 기준 실패 두 건과 29건 통과를 재현했다. 미등록 자유 텍스트, 명세 밖 인코딩 및 구조화 필드 밖 1~3자 값의 비노출은 보증 범위 밖이다. 실제 승인과 자격증명, 등록부 영속화, 평가 DB·공개 봉투·수신증·보고서, 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
