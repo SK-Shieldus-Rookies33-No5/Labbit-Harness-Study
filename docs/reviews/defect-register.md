@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 13:18 KST (UTC+09:00)
+수정 일시: 2026-11-26 14:29 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -47,6 +47,12 @@
 
 - Python 3.12.14: `.venv/bin/python -m pytest tests/test_planner_round_diagnostics.py tests/test_planner.py tests/test_time_budgets.py tests/test_exports.py tests/test_portable_run.py tests/test_objective_settlement.py tests/test_report.py tests/test_permission_recovery.py tests/test_run_db_cli.py` — 209건 통과. 합성 SQLite의 닫힌 사본에서 시작 2·결정 1, 한도 구분, `failed / planner_error`, 종료 코드 1, 게시 바이트를 확인했다. 마지막 단계의 정상 결정, 소진이 아닌 오류, 기존 재시도에서의 소진, 과거 리비전 보존 및 미관측 값 생략도 대조했다.
 - `.venv/bin/python -m pytest tests/test_architecture.py` — 24건 통과, `run_db`의 기존 `traffic` 의존 1건 실패. `054fb7e`의 소스·아키텍처 테스트만 분리해 같은 실패를 재현했다. 전체 스위트와 실제 공급자는 검증하지 않았다. 운영 DB·대상에는 접근하지 않았고, 독립 구현 검토는 코디네이터가 별도로 수행한다.
+
+### 11월 26일 — PR #4 플래너 단계 한도 정산
+
+- **설계 검토:** Claude Code는 통합 기준 `44115657`과 PR 원안 `69694a33`을 대조해 변경을 요청했다. 수정 설계는 기존 도구 없는 최종 결정 기회와 호출 수를 유지하고, 실제 사용량과 부분 결과만 정산하며, 운영자 정정으로 불완전 라운드를 완료 처리하지 않는 조건으로 승인받았다. 두 조건을 구현에 반영했다.
+- **독립 구현 검토:** Claude Code는 `44115657..bbb64fe`를 검토해 차단 지적 없이 승인했다. 기준 충족과 목표 결과를 구분하고, 정정 거부 뒤 결정·리비전·보고서 바이트가 그대로이며, 분리한 SQLite에서 종료 이벤트, 부분 도구 결과, rev-0/rev-N JSON·Markdown을 복원하는 것을 확인했다. 상태 할당 명시화와 추가 경계 테스트 권고는 비차단 후속이며, 승인받은 구현은 수정하지 않았다.
+- **검증:** Python 3.12.14에서 `.venv/bin/python -m pytest -q tests/test_planner_round_diagnostics.py` 실행 시 수정 전 새 기대값과 3건이 불일치했다. 수정 후 `.venv/bin/python -m pytest -ra tests/test_{planner_round_diagnostics,objective_settlement,portable_run,time_budgets,run_db_cli,exports,report}.py`와 같은 파일 목록으로 134건이 통과했다. Claude Code도 분리한 `bbb64fe` 사본에서 별도 로컬 스텁 회귀 190건 통과를 보고했다. 실제 공급자·대상 및 전체 스위트는 검증하지 않았다. 변경 Python 파일의 Ruff 검사에는 통합 기준에도 있던 `capture_failed` 중복 정의(`F811`)가 남아 있다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
@@ -95,6 +101,22 @@
 플래너·워커 문구에는 할당 전 프로필 계약 확인과 불일치 시 동일 프로필 재할당 금지를 추가했다(`fc9d432`; `test_sqli_profile_contract_and_endpoint_sample_rules_present` 통과). **검증기 코드의 적용성 분류와 수정 후 실제 모델 동작은 미검증**이다. 설계 인수 기준은 `items`·앱 오류 사례를 별도 `PROFILE_CONTRACT_MISMATCH` REVIEW로 기록하고, 기존 `rows`+고정 SQLite 오류 사례의 FAIL 및 정상 거부 사례의 제한적 PASS를 보존하는 것이다. 다른 기법의 FAIL은 자체 계획·원본 거래 또는 출처가 검증되는 서버 측 실행 근거로 입증해야 한다.
 
 목표 정산 문제도 독립적이다. 이 실험의 `criteria.rules`는 빈 배열이어서 게시 판정은 `criteria_unspecified`/`incomplete`였다. Claude의 설계 검토는 인증 상태와 결정형 SQLi 검증 결과를 모델 설명이 아닌 실행 증거에서 생산하는 기준 확장을 제안했다. 다만 후보 하나의 PASS/FAIL만으로 전체 인증 범위가 완료됐다고 판정하지 않도록, 관찰된 후보와 미검사 범위의 종료 조건을 먼저 정해야 한다. 공유 생산자·열거형을 바꾸는 구현은 계약 변경 절차와 별도 구현 검토가 필요하다.
+
+### 11월 26일 오후 — `profile_id` 누락이 `general`로 조용히 기본값 처리되어 SQLi 과제에서 스킬과 sqlmap 도구가 빠진다
+
+기준 `3b5c4e6`. 실실행 `bank-sqli-6cc02b90`의 플래너 결정 원문과 워커 요청 본문을 대조했다(`private/model_exchanges.sqlite3`). SQLi 과제 6개 중 3개(keyword·faqs·final)는 `profile_id="sqli_proof"`를 위임해 워커 시스템 프롬프트에 `skills/sqli-prove/SKILL.md`가 첨부되고 `sqlmap_sqli_scan`이 도구로 제시됐다(76 attempts). 나머지 4개(clean·nonempty_baseline·sqlmap·record_review)는 결정 JSON에서 `profile_id`가 빠져 파서 기본값 `general`로 실행됐고(`src/base_harness/planner/iterative.py:846`) 스킬이 첨부되지 않았다.
+
+- `sqli_notices_sqlmap` 과제는 이름이 "SQLi proof via sqlmap_sqli_scan"이고 플래너 자신이 지시에 "You are a sqli_proof-profile worker"라 썼으면서 프로필을 위임하지 않았다. 도구 스냅샷은 `http_request`·`report_finding`뿐이었고, `sqlmap_sqli_scan`은 `sqli_proof` 워커에만 결합되므로(`src/base_harness/app.py:623`) 해당 의도에는 도구 자체가 존재하지 않았다. sqlmap 미호출은 모델 선택이 아니라 도구 부재다. 제시됐던 3개 의도(76 attempts)에서의 0회 호출은 별건 미결이다.
+- `blind_sqli_plan`·`blind_sqli_verify`는 375 attempts 어느 도구 목록에도 등장하지 않았다. 프로필 허용 집합에는 있으나(`profiles/workers/sqli_proof.json`) 스냅샷은 플래너가 지정한 도구 이름 ∩ 프로필 허용 집합이고(`worker_profiles.py:43–46`) 플래너가 한 번도 요청하지 않았다. `tools: []` 위임은 이 경로에서 허용 집합 전체를 주지 않는다(빈 목록이 그대로 필터를 통과한다).
+- 프롬프트 로드 계약 자체는 유지됐다: 워커 요청 351건 전부에 `tools/sqli` 4블록이 포함됐고, 플래너 결정 23건 전부에 `planner/sqli_guidance.md`가 포함됐다(finalize 미포함은 설계상 고정).
+
+수정 범위: 플래너 SQLi 지침에 "라이브 SQLi 과제는 `profile_id` 위임 + 필요 도구 이름을 함께 지정해야 하며, 누락 시 general로 실행돼 스킬과 sqlmap 결합이 빠진다. Boolean blind 경로는 blind 도구 이름을 tools에 포함한다"를 추가하고 회귀 테스트로 고정했다(`ed30ef5`, `test_prompts.py::test_live_sqli_tasks_delegate_profile_and_name_blind_tools`,Codex 워커 작성·코디네이터 재검증: 수정 전 실패·수정 후 통과, `test_prompts.py` 32건 통과). `profile_id` 누락 기본값 자체를 바꾸는 코드 수정은 계약 변경 절차가 필요하므로 이번 범위가 아니다.
+
+| 미수정·미검증 항목 | 내용 |
+|---|---|
+| 기본값 general 유지 | 파서가 누락 시 `general`로 기본값 처리하는 동작은 계속된다. 경고·거부 여부는 계약 변경 항목이다. |
+| 제시 3건의 sqlmap 0회 원인 | 76 attempts에 제시됐지만 호출 0회. 모델 판단 근거 기록은 없다. |
+| blind 도구 미요청 원인 | 플래너가 blind 도구 이름을 지정한 사례가 없다. 프롬프트 지침 부재인지 모델 선택인지 미확인이다. |
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 

@@ -510,6 +510,8 @@ class SettlementStore:
                 )
 
     def settle(self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=()):
+        from base_harness.types import EngineStopReason
+
         if status not in ("completed", "cancelled", "failed"):
             raise ValueError("terminal status required")
         with self._tx() as db:
@@ -539,11 +541,14 @@ class SettlementStore:
                     ),
                     unfinished=sorted(set(unfinished) | set(coverage_unfinished)),
                 )
-            outcome = (
-                status
-                if status != "completed"
-                else ("achieved" if body["assessment"] == "complete" else "incomplete")
-            )
+            outcome = status
+            if status == "completed":
+                outcome = (
+                    "achieved"
+                    if body["assessment"] == "complete"
+                    and stop_reason != EngineStopReason.PLANNER_ROUND_BUDGET
+                    else "incomplete"
+                )
             body.update(
                 id=key,
                 run=run,
@@ -615,6 +620,7 @@ class SettlementStore:
         ):
             raise ValueError("correction requires a reason and assessment")
         from base_harness.redaction import sanitize_output_text
+        from base_harness.types import EngineStopReason
 
         reason = sanitize_output_text(reason.strip())
         if len(reason.encode()) > 4096:
@@ -634,6 +640,11 @@ class SettlementStore:
             )
             if assessment == "complete" and body.get("unfinished"):
                 raise ValueError("cannot mark unfinished mandatory work complete")
+            if (
+                assessment == "complete"
+                and body["stop_reason"] == EngineStopReason.PLANNER_ROUND_BUDGET
+            ):
+                raise ValueError("cannot mark an unfinished planner round complete")
             body.update(id=key, parent=parent, reason=reason, assessment=assessment)
             if body["status"] == "completed":
                 body["objective_outcome"] = "achieved" if assessment == "complete" else "incomplete"

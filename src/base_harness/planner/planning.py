@@ -10,7 +10,12 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
-from base_harness.errors import ModelError, PlannerError, XssWorkflowPlanError
+from base_harness.errors import (
+    ModelError,
+    PlannerError,
+    PlannerRoundBudgetExhausted,
+    XssWorkflowPlanError,
+)
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     EventSink,
@@ -43,7 +48,6 @@ from .iterative import (
     run_planner_conversation,
     validate_decision_payload,
 )
-
 
 _MAX_DECISION_ATTEMPTS = 3
 
@@ -283,6 +287,9 @@ class Planner:
                     error_cls=PlannerError,
                 )
             except PlannerError as exc:
+                if isinstance(exc, PlannerRoundBudgetExhausted):
+                    exc.steps += planner_steps
+                    exc.tool_calls += planner_tool_calls
                 if previous_error is None:
                     raise
                 if event_sink is not None:

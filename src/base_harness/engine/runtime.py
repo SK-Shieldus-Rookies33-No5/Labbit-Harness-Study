@@ -721,15 +721,19 @@ class ExplorationEngine:
                     )
                     notify_state()
                 else:
-                    final_status = RunLifecycleStatus.FAILED
-                    final_reason = EngineStopReason.PLANNER_ERROR
-                    final_error = str(payload) or type(payload).__name__
                     exhaustion = (
                         payload.__cause__
                         if type(payload) is PlannerError  # existing validation-retry wrapper
                         else payload
                     )
                     if isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                        final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
+                        acc.record_planner_cost(exhaustion.steps, exhaustion.tool_calls)
+                        acc.add_incomplete(
+                            f"planner-round-{round_index}", round_index, "budget",
+                            f"{exhaustion.steps} planner steps, "
+                            f"{exhaustion.tool_calls} tool calls; {payload}",
+                        )
                         configured_limit = constraints.max_planner_steps_per_round
                         effective_limit = round_spec.constraints.max_planner_steps_per_round
                         planner_failure = PlannerRoundFailure(
@@ -743,6 +747,11 @@ class ExplorationEngine:
                                 else PlannerRoundLimitSource.REMAINING_RUN_STEPS
                             ),
                         )
+                        notify_state()
+                    else:
+                        final_status = RunLifecycleStatus.FAILED
+                        final_reason = EngineStopReason.PLANNER_ERROR
+                        final_error = str(payload) or type(payload).__name__
                 break
             decision = payload
             if self._model_capture is not None:
@@ -1092,6 +1101,7 @@ class ExplorationEngine:
                 EngineStopReason.PERMISSION_DENIED,
                 EngineStopReason.PERMISSION_RECOVERY_COMPLETED,
                 EngineStopReason.VERIFIED_GOAL_ACHIEVED,
+                EngineStopReason.PLANNER_ROUND_BUDGET,
             }
             and (
                 final_reason is not EngineStopReason.PLANNER_COMPLETED
@@ -1143,7 +1153,7 @@ class ExplorationEngine:
             rounds_started=rounds_started,
             rounds_decided=len(acc.decisions),
             planner_failure=(
-                planner_failure if final_reason is EngineStopReason.PLANNER_ERROR else None
+                planner_failure if final_reason is EngineStopReason.PLANNER_ROUND_BUDGET else None
             ),
         )
         with publication(settlement_store.path):
