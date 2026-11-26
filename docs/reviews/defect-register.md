@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 07:43 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:51 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1684,3 +1684,28 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 집중 94건, 회귀 1,187건, Ruff와 공백 검사가 통과했다. 아키텍처는 기준 실패 두 건과 29건 통과를 재현했다. 구 코드로 버전 2 감사 DB를 여는 하위 호환은 제공하지 않는다. 상위 설정 처리기의 사실 확정·사건 ID 보관·취소 종료 코드 적용·실제 권위 확인과 평가 실행은 미연결이다. 전원 장애, 외부 잠금 비협력 쓰기, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `7a372b6`을 비차단 승인했다. 집중 94건, 회귀 1,187건과 기준 아키텍처 실패 두 건을 재현했다. 설정 감사는 사건 ID·결과·사유·시각만 저장하며 주체와 권위 참조는 남기지 않는다. 콜백의 명시적 `True`가 저장 경계의 권위 확인이며 사실 확정·무작위 사건 ID·취소 종료 코드 130은 호출자 전제다. 계획 검토 결과인 `plan_rejected`는 이 단계에서 제외된다. 커밋 직전 종료가 핫 저널을 남기면 다음 쓰기가 복구할 때까지 읽기 전용 감사자는 `plan_unavailable`을 받는다.
+
+### 11월 27일 — 고정 평가 원본의 범위 교집합
+
+인수 기준은 고정 파일 해시·실행·선택 리비전을 먼저 검증하고, 같은 결속의 독립 원본 범위 기록과 요청 범위에서 명시한 구체 자원의 교집합만 선택하는 것이다. 공개 기록의 정합성은 원본 범위의 권위를 증명할 수 없으므로 호출자가 권위 있는 기록과 치환 결과 및 증거의 자원 귀속을 제공해야 한다. 자원 귀속은 선택 리비전의 종류·ID·워커·정규 해시에 결속한다. 범위 기록 결손·잘못된 결속·귀속 충돌은 `assessment_source_invalid`다. 범위 밖 또는 범위가 섞인 사본은 선택하지 않는다. 귀속이 없는 증거는 인용할 수 없고 해당 종류는 누락으로 남기며, 원본의 부분 공급 표시는 보존한다. 명세에 별도 거부가 없는 명시적 빈 교집합은 빈 선택으로 기록하고 평가 가능성이나 권한을 선언하지 않는다. 고정된 데이터의 선택만 수행하고 원본과 기존 감사 보존을 검증한다.
+
+닫힌 승인 본체와 일관 백업을 각각 고정해 별도 폴더에서 리비전 0과 1을 선택했다. 합성 원본 범위와 요청 범위는 요청 경로·파일에만 교차했다. 원본에만 있는 거래와 요청에만 있는 자원이 섞인 요약을 제외했고 나머지 바이트·해시·결정 ID를 게시 시 보관한 값과 대조했다. 서로소 또는 명시적 빈 범위는 빈 선택을 반환했다. 귀속 결손은 기존 부분 공급과 함께 표시됐고, 종류·ID·워커·해시의 충돌과 결속 불일치, 범위 자체의 결손 및 선택 리비전 손상은 빈 요청에서도 거부됐다. v2 과거 리비전의 검증과 부분 공급도 확인했다. 공개 원본, 고정 사본과 기존 비공개 감사의 바이트 및 수정 시각을 보존했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_assessment_input_audit.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_scope.py tests/test_assessment_source.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 107건, 회귀 1,200건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 기준 실패 두 건과 29건 통과를 재현했다. 실제 운영자의 승인·원본 권위 검증, 사본 전체에 대한 자원 귀속 제공, 치환·패턴 해석, 비밀 마스킹 및 공개 투영, 평가 실행과 다른 SQLite 환경 및 전체 스위트는 미검증이다. 이 변경의 독립 Claude 검토가 남았다.

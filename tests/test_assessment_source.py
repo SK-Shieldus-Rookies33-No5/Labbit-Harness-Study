@@ -3,7 +3,7 @@ import json
 import shutil
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 from test_approval_publication_roundtrip import _build_public_copies
@@ -11,8 +11,16 @@ from test_approval_revision_view import _fixed_item_candidate
 from test_retrospective_accounting import RUN, decision, report, snapshot, with_worker
 from test_run_db_cli import snapshot as directory_snapshot
 
+from base_harness.report import assessment_input_audit as audit
 from base_harness.report import assessment_source
+from base_harness.report.assessment_scope import (
+    AssessmentEvidenceScope,
+    AssessmentScopePoint,
+    AssessmentSourceScope,
+    select_assessment_source,
+)
 from base_harness.report.assessment_source import AssessmentSourceError, read_assessment_source
+from base_harness.report.assessment_source_store import freeze_assessment_source
 from base_harness.run_db import RunDB
 from base_harness.settlement import Criteria, SettlementStore
 from base_harness.traffic.store import prepare_traffic_schema
@@ -374,3 +382,169 @@ def test_v2_unavailable_traffic_preserves_remaining_selected_evidence(tmp_path):
     assert result.omitted_kinds == ("traffic",)
     assert [item.kind for item in result.evidence] == ["snapshot", "worker_summary"]
     assert directory_snapshot(tmp_path) == before
+
+
+_ALLOWED = AssessmentScopePoint("a.example.test:443", "/requested")
+_ORIGIN_ONLY = AssessmentScopePoint("a.example.test:443", "/other")
+_REQUEST_ONLY = AssessmentScopePoint("b.example.test:443", "/requested")
+_FILE = AssessmentScopePoint(None, "/fixture/log.txt")
+
+
+def _approved_scope(candidate, revision, sha256):
+    supply = json.loads(candidate.frozen_supply)
+    first, second = supply["traffic"]["items"]
+    snapshot_item, = supply["snapshot"]["items"]
+    summary, = supply["worker_summary"]["items"]
+    scopes = (
+        ("traffic", first, {_ALLOWED}), ("traffic", second, {_ORIGIN_ONLY}),
+        ("snapshot", snapshot_item, {_FILE}),
+        ("worker_summary", summary, {_ALLOWED, _REQUEST_ONLY}),
+    )
+    return AssessmentSourceScope(
+        candidate.run, revision, sha256, frozenset({_ALLOWED, _ORIGIN_ONLY, _FILE}),
+        tuple(
+            AssessmentEvidenceScope(kind, row["id"], row["worker_run_id"], row["sha256"],
+                                    frozenset(points))
+            for kind, row, points in scopes
+        ),
+    )
+
+
+def _select(path, scope, requested):
+    return select_assessment_source(
+        path, run_id=scope.run_id, revision=scope.revision, expected_sha256=scope.snapshot_sha256,
+        approved_scope=scope, requested_scope=requested,
+    )
+
+
+def test_scope_selection_from_frozen_approval_preserves_source_and_audit(approved, tmp_path):
+    paths, first, _, second_id, request = approved
+    fixture_supply = json.loads(first.frozen_supply)
+    traffic, _ = fixture_supply["traffic"]["items"]
+    snapshot_item, = fixture_supply["snapshot"]["items"]
+    row, = [row for row in first.traffic_rows if row.transaction_id == traffic["id"]]
+    expected_bytes = [_canonical(json.loads(row.record_json)), _canonical(snapshot_item["data"])]
+    for copy_index, original in enumerate(paths):
+        private = tmp_path / f"private-{copy_index}"
+        private.mkdir(mode=0o700)
+        public_before = directory_snapshot(original.parent)
+        sha = _sha(public_before[original.name][0])
+        fixed = []
+        for revision in (0, 1):
+            source_copy = freeze_assessment_source(
+                original, private, key=str(revision), run_id=first.run, revision=revision,
+                expected_sha256=sha,
+            )
+            fixed.append(source_copy)
+        binding = audit.AssessmentInputBinding(
+            "0", first.run, 0, sha, "fixture-operator", "fixture-grant", _sha(b"fixture scope"),
+        )
+        audit._record_assessment_input_audit(
+            private, binding, phase="source_fixed", verify_operator_authority=lambda _: True,
+        )
+        restored = tmp_path / f"restored-{copy_index}"
+        private.rename(restored)
+        protected = [directory_snapshot(folder) for folder in sorted(restored.iterdir())]
+        for revision, decision_id in ((0, first.decision_id), (1, second_id)):
+            path = restored / fixed[revision].path.relative_to(private)
+            scope = _approved_scope(first, revision, sha)
+            result = _select(path, scope, frozenset({_ALLOWED, _REQUEST_ONLY, _FILE}))
+            assert result.points == frozenset({_ALLOWED, _FILE})
+            assert result.source.decision_id == decision_id
+            assert result.source.omitted_kinds == ("snapshot",)
+            assert [(entry.kind, entry.id) for entry in result.source.evidence] == [
+                ("traffic", traffic["id"]), ("snapshot", snapshot_item["id"]),
+            ]
+            assert [(entry.data, entry.sha256) for entry in result.source.evidence] == [
+                (data, _sha(data)) for data in expected_bytes
+            ]
+            assert all(request.nonce not in entry.data for entry in result.source.evidence)
+        assert [directory_snapshot(folder) for folder in sorted(restored.iterdir())] == protected
+        assert directory_snapshot(original.parent) == public_before
+
+
+def test_scope_empty_intersection_is_empty_and_unknown_attribution_is_omitted(approved):
+    copies, first, *_ = approved
+    path = copies[0]
+    before = directory_snapshot(path.parent)
+    scope = _approved_scope(first, 0, _sha(before[path.name][0]))
+    for requested in (frozenset(), frozenset({_REQUEST_ONLY})):
+        empty = _select(path, scope, requested)
+        assert not empty.points and not empty.source.evidence
+        assert empty.source.omitted_kinds == ("snapshot",)
+    no_approved_points = _select(path, replace(scope, points=frozenset()), frozenset({_ALLOWED}))
+    assert not no_approved_points.points and not no_approved_points.source.evidence
+
+    missing = replace(scope, evidence=scope.evidence[:-1])
+    result = _select(path, missing, frozenset({_ALLOWED}))
+    assert [(row.kind, row.id) for row in result.source.evidence] == [("traffic", "tx-1")]
+    assert result.source.omitted_kinds == ("snapshot", "worker_summary")
+    assert directory_snapshot(path.parent) == before
+
+
+@pytest.mark.parametrize("damage", [
+    "no-approved-scope", "no-request-scope", "run", "revision", "file-hash",
+    "foreign-worker", "wrong-evidence-hash", "duplicate", "empty-binding", "unknown-key",
+])
+def test_scope_rejects_malformed_or_misbound_authority_even_with_empty_selection(approved, damage):
+    copies, first, *_ = approved
+    path = copies[0]
+    before = directory_snapshot(path.parent)
+    sha = _sha(before[path.name][0])
+    scope = _approved_scope(first, 0, sha)
+    requested = frozenset()
+    row, *other = scope.evidence
+    if damage == "no-approved-scope":
+        scope = None
+    elif damage == "no-request-scope":
+        requested = None
+    elif damage == "run":
+        scope = replace(scope, run_id="other")
+    elif damage == "revision":
+        scope = replace(scope, revision=1)
+    elif damage == "file-hash":
+        scope = replace(scope, snapshot_sha256="b" * 64)
+    elif damage == "duplicate":
+        scope = replace(scope, evidence=(*scope.evidence, row))
+    else:
+        changes = {
+            "foreign-worker": {"worker_run_id": "other"},
+            "wrong-evidence-hash": {"sha256": "b" * 64},
+            "empty-binding": {"points": frozenset()},
+            "unknown-key": {"id": "other"},
+        }
+        scope = replace(scope, evidence=(replace(row, **changes[damage]), *other))
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+        select_assessment_source(
+            path, run_id=first.run, revision=0, expected_sha256=sha,
+            approved_scope=scope, requested_scope=requested,
+        )
+    assert directory_snapshot(path.parent) == before
+
+
+def test_scope_checks_fixed_v2_selected_revision_and_structural_damage(tmp_path):
+    path = tmp_path / "source.db"
+    first, _, traffic = _v2_case(path)
+    _v2_case(path, revision=1, completed=False, explicit=True)
+    fixed_traffic = _canonical(traffic)
+    before = directory_snapshot(tmp_path)
+    sha = _sha(before[path.name][0])
+    scope = AssessmentSourceScope(
+        RUN, 0, sha, frozenset({_ALLOWED}),
+        (AssessmentEvidenceScope("traffic", "public-tx", "worker-a", _sha(fixed_traffic),
+                                 frozenset({_ALLOWED})),),
+    )
+    result = _select(path, scope, frozenset({_ALLOWED}))
+    assert (result.source.decision_id, result.source.unfinished) == (first["id"], ())
+    entry, = result.source.evidence
+    assert (entry.data, entry.sha256) == (fixed_traffic, _sha(fixed_traffic))
+    assert result.source.omitted_kinds == ("traffic", "snapshot", "worker_summary")
+    assert directory_snapshot(tmp_path) == before
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM decisions WHERE parent=''")
+    damaged = directory_snapshot(tmp_path)
+    scope = replace(scope, snapshot_sha256=_sha(damaged[path.name][0]))
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+        _select(path, scope, frozenset())
+    assert directory_snapshot(tmp_path) == damaged
