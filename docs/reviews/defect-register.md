@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 04:35 KST (UTC+09:00)
+수정 일시: 2026-11-27 04:43 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1123,3 +1123,34 @@ git diff --check
 ```
 
 실제 운영자의 인증·권한, 권위 있는 정산 원본, 정정의 첫 예약·요청 감사 및 공개 쓰기, 대상·실행기 연결, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `55cceb9`를 조건부 승인했다. 동일 고정 비공개 메모를 JSON의 새 필드, Markdown 본문, 메타데이터에 추가하고 해당 해시를 갱신해도 비공개 저장과 복원에서 통과했다.
+
+### 11월 27일 — 정정 후보의 비공개 메모 투영 차단
+
+인수 기준은 실제 공개 부모의 JSON·Markdown·메타데이터로부터 정정의 허용 변경만 대조하는 것이다. 결정과 승인된 정정 정보, 리비전·생성 시각·파생 판정 필드를 갱신하고, 나머지 내용은 부모의 공개 값을 보존한다. 새 Markdown 정정 영역에는 정해진 공개 필드만 둔다. 해시가 일치해도 새 임의 내용은 거부하고, 부모에 이미 공개된 같은 문자열 및 정상 인코딩은 허용한다. 저장·복원·동일 요청 재전송으로 수락되지 않은 후보가 넘어가지 않아야 한다. 과거 후보의 검증 근거가 부족하면 원 행을 보존하고 안전한 부모 증거로 재검증한다. 공개 쓰기·예약은 후속이다.
+
+부모의 실제 세 공개 원문을 보관하고 저장·복원·재전송에서 허용 변경을 검증한다. JSON과 메타데이터는 구조를 대조하며 Markdown은 상속 본문과 지정 헤더 및 공개 정정 필드를 대조한다. 이 방식은 부모의 기존 공개 확장, UTF-8과 JSON 이스케이프, Markdown의 CRLF와 LF를 유지한다. 비공개 스키마 10에서 만든 후보는 원래 행을 유지하며 실제 공개 부모를 다시 대조한 같은 요청만 검증 근거를 보강할 수 있다. 이미 새 스키마에 있는 행도 후보·부모 투영을 다시 검사한다.
+
+기준 `55cceb9`에서는 고정 메모를 넣고 해시를 다시 계산한 거부 시험 6건이 모두 실패했다. 수정 후 JSON UTF-8·이스케이프, Markdown 본문·문자 참조, 메타데이터 확장·시각 구분자 유출을 거부했다. 짧은 메모와 기존 공개 문구 대조군은 허용했다. 구 행의 거부·정상 재검증, 해시를 다시 계산한 신 스키마 행의 복원·재전송 거부 및 원본 바이트 보존도 확인했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 13건을 포함한 관련 시험 843건과 Ruff를 통과했다.
+
+```sh
+baseline_dir=$(mktemp -d)
+git archive 55cceb9 src | tar -x -C "$baseline_dir"
+PYTHONPATH="$baseline_dir/src" .venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_projection.py -k rehashed_leak
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_correction_store,approval_initialization,report/publication_markdown}.py \
+  tests/test_approval_{correction_projection,correction_store,candidate,initialization,publication_finalization,publication_reservation}.py
+git diff --check
+```
+
+이미 공개된 과거 리비전의 수정, 모든 가능한 바이트 은닉 기법, 공개 정정 쓰기·예약, 운영 연동, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 변경의 Claude 독립 재검토는 대기 중이다.

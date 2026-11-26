@@ -99,7 +99,7 @@ def test_initial_finalization_replays_and_blocks_new_reservations(tmp_path, corr
     assert _finalize(store, lease, lambda: lease.expires_ns) == result
     assert _finalize(store, result.reservation, lambda: lease.expires_ns) == result
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (10,)
+        assert db.execute("PRAGMA user_version").fetchone() == (11,)
         assert _protected_rows(db, lease.run) == before
         assert reserve_initial_approval_publication(
             db, _request(lease), clock_ns=lambda: lease.expires_ns,

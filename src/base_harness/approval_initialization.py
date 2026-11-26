@@ -37,7 +37,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 10
+_PRIVATE_VERSION = 11
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -76,6 +76,10 @@ _CORRECTION_SCHEMA = """CREATE TABLE approval_corrections (
     PRIMARY KEY (run, request_id),
     FOREIGN KEY (run, registration_event_id) REFERENCES approval_db_operations(run, event_id)
 ) STRICT"""
+_CORRECTION_PARENT_ARTIFACTS = (
+    "ALTER TABLE approval_corrections ADD COLUMN parent_metadata BLOB",
+    "ALTER TABLE approval_corrections ADD COLUMN parent_markdown BLOB",
+)
 _PUBLICATION_RESERVATION_SCHEMA = (
     """CREATE TABLE approval_publication_reservations (
         run TEXT NOT NULL REFERENCES approval_candidates(run), request_key TEXT NOT NULL,
@@ -319,6 +323,7 @@ class ApprovalInitializationStore:
                     *_PUBLICATION_SUCCESS_SCHEMA,
                     *_PUBLICATION_FAILURE_SCHEMA,
                     _CORRECTION_SCHEMA,
+                    *_CORRECTION_PARENT_ARTIFACTS,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -378,6 +383,9 @@ class ApprovalInitializationStore:
                         db.execute(statement)
                 if version < 10:
                     db.execute(_CORRECTION_SCHEMA)
+                if version < 11:
+                    for statement in _CORRECTION_PARENT_ARTIFACTS:
+                        db.execute(statement)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db
