@@ -532,14 +532,20 @@ def run_planner_conversation(
             # has a valid conversation, but never execute it or count it as evidence.
             messages.append(response.message)
             for call in response.message.tool_calls:
-                result = ToolResult(
-                    call.id,
-                    call.name,
-                    ToolStatus.SKIPPED,
-                    "Planner tools are unavailable for this round. Return the final "
-                    "JSON decision using the evidence already available.",
-                    synthetic=True,
-                )
+                if call.name == "capture_graph" and graph_exhausted:
+                    result = _execute_planner_tool(
+                        restricted_executor, call, planner_run_id, evidence_ids, event_sink,
+                        step, skip_reason="already exhausted: no new capture data",
+                    )
+                else:
+                    result = ToolResult(
+                        call.id,
+                        call.name,
+                        ToolStatus.SKIPPED,
+                        "Planner tools are unavailable for this round. Return the final "
+                        "JSON decision using the evidence already available.",
+                        synthetic=True,
+                    )
                 messages.append(_format_tool_message(call, result, boundary))
             messages.append(
                 Message(
