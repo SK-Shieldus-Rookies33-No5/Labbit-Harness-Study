@@ -1,7 +1,7 @@
 # Artex 활동·마스킹 트래픽과 인텐트 그래프 설계
 
 작성 일시: 2026-11-26 16:35 KST (UTC+09:00)
-수정 일시: 2026-11-26 17:15 KST (UTC+09:00)
+수정 일시: 2026-11-26 17:20 KST (UTC+09:00)
 
 변경 기준은 `research/artex-ui-integration`의 `112ccda`다. Artex 표시는 `556495c52ce724f02858b02d0efd61af93dcac1b`의 `SessionsTab`, `TrafficPage`, `GraphTab`, `ExplorationGraph`에서 읽기 부분을 가져온다. 원본 경로·blob·실제 변경·고지는 [NOTICE](../../web/NOTICE.md)에 기록한다. 생산자는 실행 관리자와 마스킹 트래픽 저장소다. 조회 전용 Python이 실행별 DB를 열고 Next는 같은 출처 화면에 정해진 조회만 전달한다.
 
@@ -74,3 +74,5 @@
 
 - Claude Code가 `9f933e3` 구현에 변경을 요청했다. 작업 `task_9f39b7cf3c4b`, 회신 `msg_568f1a47b9ca`, 필수 1건이다. `traffic/search.py`의 `run_db` 의존으로 `test_traffic_and_redaction_respect_architecture_boundaries`가 실패했다. 호출자가 DB 파일 경로를 확정하도록 옮긴 뒤 같은 시험을 통과했고, 회귀 묶음에 `test_traffic.py`를 추가했다. 전체 시험의 기존 실패 두 건인 `test_server_full_lifecycle_events_artifacts_and_exports`와 `test_report_busy_raised_mid_read_keeps_reason[journal]`은 검토자가 기준 `112ccda`에서도 재현했다.
 - 첫 구현 검토는 합성 SQLite 및 루프백에서 스트림 중 손상 행, 35초 제한, 16 MiB 상한, 9번째 연결의 429와 `Retry-After: 1`을 관찰했다. 코디네이터는 8개 연결 중 하나가 닫힌 뒤 슬롯이 재사용되는 것과, 모델 모듈 및 외부 연결을 감시하면서 실제 분리 보관본의 활동·SSE·상태·트래픽 응답 200을 별도로 확인했다.
+- Claude Code가 보강 커밋 `a2a44047729c6c3b0eb4966f5329a3e731bfc04e`의 통합 구현을 **승인, 필수 지적 0건**으로 판정했다. Orca 작업 `task_9443e2f00391`, 실행 `ctx_fb22f0668c3a`, 회신 `msg_31e48ab798d3`이다. 동일 커밋 사본에서 정적 빌드, Node 21건, 의존 경계, Orca 브라우저 2·3·4단계와 `ruff`·공백 검사를 재검증했다. 코디네이터의 비루프백 소켓 및 DNS 차단 환경과 검토자의 별도 사본에서 전체 Python 시험은 각각 2,440건 통과, 기존 실패 2건이었다. 롤백 저널 사례는 보고서 POST에서 기대 200 대신 `503 rollback_journal_present`를 낸다. 두 실패는 `112ccda` 사본에서도 재현했다.
+- 비필수 관찰 두 건을 남긴다. 헤더 뒤 제어 서버의 SSE 예외는 스트림을 닫으며 원인 로그를 남기지 않는다. 브라우저 연결 해제 직후 Python 슬롯 정리가 Next보다 늦으면 새 요청이 잠시 429를 받을 수 있다. 독립 실행 중인 CLI의 메모리와 라이브 데이터는 이 보관 조회 구성의 지원 범위 밖이다.
