@@ -81,18 +81,21 @@ def _decode_candidate_report(candidate):
     meta, document = _decode_publication(
         candidate.run, candidate.revision, raw_meta, candidate.json_blob, candidate.markdown_blob,
     )
+    if meta["decision_id"] != candidate.decision_id:
+        raise ApprovalCandidateError("publication_metadata_invalid")
+    _validate_report_timestamp(meta, document)
+    return document
+
+
+def _validate_report_timestamp(meta, document):
     generated_at = document.get("generated_at")
-    if (
-        meta["decision_id"] != candidate.decision_id
-        or not isinstance(generated_at, str) or meta.get("created_at") != generated_at
-    ):
+    if not isinstance(generated_at, str) or meta.get("created_at") != generated_at:
         raise ApprovalCandidateError("publication_metadata_invalid")
     try:
         if datetime.fromisoformat(generated_at).utcoffset() != timedelta(0):
             raise ValueError
     except ValueError as exc:
         raise ApprovalCandidateError("publication_metadata_invalid") from exc
-    return document
 
 
 def _validate_inline_supply(supply, kind, run):
@@ -130,13 +133,10 @@ def _validate_inline_supply(supply, kind, run):
     return len(keys)
 
 
-def _validate_supply(candidate, document):
-    if not isinstance(candidate.frozen_supply, bytes):
-        raise _PublicPathMismatch
-    supply = _decode_json(candidate.frozen_supply)
+def _supply_references(supply, run):
     if (
-        supply.keys() != {"traffic", "snapshot", "worker_summary"}
-        or not _json_equal(supply, document.get("reviewed_evidence_supply"))
+        not isinstance(supply, dict)
+        or supply.keys() != {"traffic", "snapshot", "worker_summary"}
         or len(canonical(supply).encode()) > 5 << 20
         or not isinstance(supply["traffic"], dict)
         or supply["traffic"].keys() != {"status", "items"}
@@ -144,11 +144,23 @@ def _validate_supply(candidate, document):
         raise _PublicPathMismatch
     references = _traffic_references(supply)
     count = len(references) + sum(
-        _validate_inline_supply(supply[kind], kind, candidate.run)
-        for kind in ("snapshot", "worker_summary")
+        _validate_inline_supply(supply[kind], kind, run) for kind in ("snapshot", "worker_summary")
     )
-    if count > _TRAFFIC_SUPPLY_LIMIT or not isinstance(candidate.traffic_rows, tuple):
+    if count > _TRAFFIC_SUPPLY_LIMIT:
         raise _PublicPathMismatch
+    return references
+
+
+def _validate_supply(candidate, document):
+    if not isinstance(candidate.frozen_supply, bytes):
+        raise _PublicPathMismatch
+    supply = _decode_json(candidate.frozen_supply)
+    if (
+        not _json_equal(supply, document.get("reviewed_evidence_supply"))
+        or not isinstance(candidate.traffic_rows, tuple)
+    ):
+        raise _PublicPathMismatch
+    references = _supply_references(supply, candidate.run)
     rows = []
     for row in candidate.traffic_rows:
         if (

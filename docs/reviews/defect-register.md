@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 06:08 KST (UTC+09:00)
+수정 일시: 2026-11-27 06:18 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1384,7 +1384,7 @@ Claude는 `18b5ccb`를 독립 검토해 비차단 승인했다. 관련 943건 �
 git diff --check
 ```
 
-같은 통합 시험을 별도 `--basetemp`로 실행한 뒤 사본의 `load_revision_view(directory, "fixed-run", revision, None, True)`를 Python에서 호출했다. 실제 승인 보고서 봉투는 리비전 0·1 모두 HTTP 상태에 대응하는 오류 `422 / revision_schema_unsupported`로 거부됐다. 원문 저장 조회를 통과한 사본이며 구조화 상세 조회와 이 버전 검사를 공유하는 평가 가져오기는 남은 계약이다. 평가 가져오기 자체는 이번에 실행하지 않았다.
+같은 통합 시험을 별도 `--basetemp`로 실행한 뒤 사본의 `load_revision_view(directory, "fixed-run", revision, None, True)`를 Python에서 호출했다. 실제 승인 보고서 봉투는 리비전 0·1 모두 HTTP 상태에 대응하는 오류 `422 / revision_schema_unsupported`로 거부됐다. 원문 저장 조회를 통과한 사본이며 구조화 상세 조회는 남은 계약이었다. 평가 가져오기는 별개 계약이며 당시 활성 구현이나 이 버전 검사와의 공유 관계가 확인되지 않았다.
 
 승인 설계 대비 남은 계약과 의존 순서
 
@@ -1393,3 +1393,30 @@ git diff --check
 3. 공개 읽기 쪽은 원문 조회와 별도로 실제 승인 봉투·리비전·참조를 구조화 상세 조회와 평가 가져오기에 연결한다. 이 작업은 비공개 권위 저장과 병행할 수 있다. 운영 게시와 종료 연결은 비공개 권위와 복구 계약에 의존한다. [승인 설계](../engineering/settlement-approval-design.md)
 
 실제 권한·정산·실행 및 제공자 호출, 서로 다른 백업 시점의 통합 복구, 다른 SQLite 환경과 전체 스위트는 이번 시험 범위 밖이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `15880b5`를 비차단 승인했다. 닫힌 본체와 WAL 백업을 원본 경로 없이 열어 두 리비전의 보고서 BLOB과 거래·스냅샷·워커 요약 인용의 SHA-256을 독립 재계산했다. 메모 원문·이스케이프, nonce 원시 바이트·hex 및 주체 표식 부재도 확인했다. 기존 시험의 공급 값 비교에는 해시 재계산이 빠져 있었으며, 두 사본의 구조화 상세 조회는 422로 재현됐다. 내부 게시 함수와 합성 정산 전제의 범위는 유지한다.
+
+### 11월 27일 — 승인 이력 스키마 2와 구조화 리비전 조회
+
+기준 `15880b5`에서 두 분리 사본의 리비전 0과 1을 각각 `load_revision_view`로 열어 모두 `422 revision_schema_unsupported`를 재현했다. 인수 기준은 등록 규칙셋으로 승인 봉투와 이력 스키마 2를 선택하는 것이다. 목록은 등록 메타데이터와 헤드를 검증한다. 상세·항목은 한 읽기 스냅샷에서 선택 번호의 두 보고서, 실행·결정·기준·마감 및 공개 참조를 검증하고 정정이면 최초 부모와 연결을 확인한다. 이전 리비전의 판정에는 현재 결정 포인터를 사용하지 않는다. 두 분리 사본의 허용 사례와 봉투·해시·결정·참조·부모 손상을 대조하고 입력에서 인용 해시를 독립 계산한다. v2 원문·구조화·회고 계약과 원본을 보존한다. 평가 가져오기와 운영 경로는 별도 단위다.
+
+`load_revision_view`의 SQLite 분기는 등록 규칙셋으로 승인 경로를 선택한다. 목록 응답은 이력 스키마 2와 등록 행의 결정 ID·두 해시를 내며 BLOB을 읽지 않는다. 상세는 읽기 스냅샷에서 선택 행의 봉투, 원문 두 해시와 표시, 결정·마감, 항목·인용 공급, 선택 거래, 직전 부모를 대조한다. 현재 결정 포인터는 선택 번호가 헤드일 때 사용한다. 등록된 결정 ID 중복은 거부하고, 정정에만 속하는 해시·본문·포인터·행 결손이 있어도 독립적으로 유효한 최초 번호는 읽을 수 있다.
+
+닫힌 본체와 WAL 백업의 리비전 0·1에서 목록·상세와 기존 원문 바이트를 확인했다. 입력 보관본의 거래와 내장 사본을 정규 JSON으로 별도 인코딩해 세 종류의 인용 해시를 검산했다. 빈 이력·항목 조회, 재해시한 손상 봉투·Markdown, 등록 소유·기준·마감, 결정·부모 결손, 중복 ID와 거래 스키마 오류를 확인했다. 별도 쓰기의 WAL 변경과 비어 있지 않은 롤백 저널을 대조했으며 조회는 공개 사본·사이드카를 변경하지 않았다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_revision_read,run_db,approval_candidate,approval_initialization}.py \
+  src/base_harness/report/revision_view.py \
+  tests/test_{approval_revision_view,approval_publication_roundtrip,approval_traffic_read}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 관련 회귀 1,029건과 Ruff가 통과했다. 위 pytest에 `tests/test_architecture.py`를 추가한 실행에서는 1,057건 통과와 기존 실패 2건을 관찰했다. `git archive 15880b5 src tests/test_architecture.py`를 임시 디렉터리에 풀고 같은 pytest 옵션으로 기준 시험을 실행해 두 실패를 재현했다. 기존 `tools/builtin/run_archive.py → traffic`과 `run_db.py → traffic, report` 의존 검사다.
+
+이 단위는 승인 구조화 목록·상세·항목 및 기존 v2 회귀를 다뤘다. 평가 가져오기와 승인 회고·추적 내보내기·CLI 목록 전환, 실제 권한과 운영 실행, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.

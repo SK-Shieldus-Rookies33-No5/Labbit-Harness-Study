@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -26,6 +27,7 @@ from base_harness.approval_publication_reservation import (
     reserve_initial_approval_publication,
     restore_initial_publication_reservation,
 )
+from base_harness.report.revision_view import load_revision_view
 from base_harness.run_db import RunDB
 from base_harness.traffic import TrafficStore
 
@@ -35,6 +37,16 @@ def _assert_detached_archive(path, initial, correction, request):
     assert set(before) == {path.name}
     archive = RunDB(path)
     candidates = (initial, correction)
+    manifest = load_revision_view(path.parent, initial.run, None, None, False)
+    assert manifest["schema_version"] == 2
+    assert [
+        (row["revision"], row["decision_id"], row["json_sha256"], row["markdown_sha256"])
+        for row in manifest["revisions"]
+    ] == [
+        (c.revision, c.decision_id, hashlib.sha256(c.json_blob).hexdigest(),
+         hashlib.sha256(c.markdown_blob).hexdigest())
+        for c in candidates
+    ]
     assert archive.run_id() == initial.run
     assert archive.history(initial.run) == [json.loads(c.metadata) for c in candidates]
     assert archive.outcome(initial.run) == json.loads(correction.decision_body)
@@ -45,7 +57,29 @@ def _assert_detached_archive(path, initial, correction, request):
         assert markdown == candidate.markdown_blob
         document = json.loads(report)
         assert document["settlement"] == json.loads(candidate.decision_body)
-        assert document["reviewed_evidence_supply"] == json.loads(candidate.frozen_supply)
+        detail = load_revision_view(path.parent, initial.run, candidate.revision, None, False)
+        assert detail["revision"] == detail["decision_revision"] == candidate.revision
+        assert detail["settlement"] == json.loads(candidate.decision_body)
+        assert detail["metadata"] == json.loads(candidate.metadata)
+        assert detail["items"] == detail["settlement"]["work_items"]
+        supply = document["reviewed_evidence_supply"]
+        recorded_traffic = {
+            (row.transaction_id, row.worker_run_id): json.loads(row.record_json)
+            for row in candidate.traffic_rows
+        }
+        fixed_supply = json.loads(candidate.frozen_supply)
+        for kind, group in supply.items():
+            for index, ref in enumerate(group["items"]):
+                fixed = fixed_supply[kind]["items"][index]
+                assert (ref["id"], ref["worker_run_id"]) == (fixed["id"], fixed["worker_run_id"])
+                data = (
+                    recorded_traffic[ref["id"], ref["worker_run_id"]]
+                    if kind == "traffic" else fixed["data"]
+                )
+                encoded = json.dumps(
+                    data, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                ).encode()
+                assert hashlib.sha256(encoded).hexdigest() == ref["sha256"]
     assert archive.report(initial.run, "json") == correction.json_blob
 
     with archive.connect() as db:
@@ -76,7 +110,7 @@ def _assert_detached_archive(path, initial, correction, request):
     assert _entries(path.parent) == before
 
 
-def test_initial_and_correction_restore_from_closed_archive_and_live_backup(tmp_path):
+def _build_public_copies(tmp_path):
     initial = _candidate_with_two_rows()
     store, preparation, private, public = _private_layout(tmp_path, initial)
     request = ApprovalCorrectionRequest(
@@ -176,5 +210,10 @@ def test_initial_and_correction_restore_from_closed_archive_and_live_backup(tmp_
     private.parent.rename(tmp_path / "parked-private")
     assert not public.exists() and not private.parent.exists()
 
-    for restored in (closed_copy, backup):
+    return (closed_copy, backup), initial, correction, request
+
+
+def test_initial_and_correction_restore_from_closed_archive_and_live_backup(tmp_path):
+    copies, initial, correction, request = _build_public_copies(tmp_path)
+    for restored in copies:
         _assert_detached_archive(restored, initial, correction, request)

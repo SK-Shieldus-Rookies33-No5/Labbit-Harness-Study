@@ -29,6 +29,8 @@ from base_harness.traffic.store import (
 )
 from base_harness.types import EngineStopReason
 
+APPROVAL_REPORT_SCHEMA = "base-harness-approval-workflow-rev-1"
+
 _APPROVAL_STOPS = frozenset(reason.value for reason in EngineStopReason)
 _APPROVAL_FAILURE_STOPS = frozenset({
     "planner_error", "planner_aborted", "worker_failed", "model_exchange_capture_failed",
@@ -1161,6 +1163,11 @@ def _decode_publication(run, revision, raw_meta, json_blob, markdown_blob):
         document = _decode_json(json_blob)
     except RevisionReadError as exc:
         raise _PublicRevisionMismatch from exc
+    _validate_publication_documents(run, revision, meta, document, json_blob, markdown_blob)
+    return meta, document
+
+
+def _validate_publication_documents(run, revision, meta, document, json_blob, markdown_blob):
     decision_id = meta.get("decision_id")
     embedded = document.get("settlement")
     if (
@@ -1169,11 +1176,10 @@ def _decode_publication(run, revision, raw_meta, json_blob, markdown_blob):
         or not isinstance(decision_id, str) or not decision_id
         or digest(json_blob) != meta.get("json_sha256")
         or digest(markdown_blob) != meta.get("markdown_sha256")
-        or document.get("schema_version") != "base-harness-approval-workflow-rev-1"
+        or document.get("schema_version") != APPROVAL_REPORT_SCHEMA
         or not isinstance(embedded, dict) or embedded.get("id") != decision_id
     ):
         raise _PublicRevisionMismatch
-    return meta, document
 
 
 def _read_decision(db, run, decision_id):
@@ -1419,7 +1425,7 @@ def _validate_published_references(db, run, document):
     _validate_traffic_rows(run, references, rows)
 
 
-def _validate_traffic_rows(run, references, rows):
+def _validate_traffic_rows(run, references, rows, *, check_record_identity=False):
     from base_harness.report.revision_view import _decode_json
 
     if len(rows) != len(references):
@@ -1433,7 +1439,11 @@ def _validate_traffic_rows(run, references, rows):
             record = _decode_json(data)
         except RevisionReadError as exc:
             raise _PublicPathMismatch from exc
-        if identity(record) != expected:
+        if identity(record) != expected or (check_record_identity and any(
+            record.get(key, value) != value for key, value in (
+                ("run_id", run), ("transaction_id", transaction), ("worker_run_id", worker),
+            )
+        )):
             raise _PublicPathMismatch
 
 

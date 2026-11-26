@@ -517,6 +517,11 @@ def load_revision_view(
             archive = RunDB(archive_path or run_dir / NAME)
             legacy_dir = None
             if archive.path.exists():
+                approval_view = archive._approval_revision_view(
+                    run_id, revision, item_id, loaded, input_limit,
+                )
+                if approval_view is not None:
+                    return approval_view
                 history = {
                     "run_id": archive.run_id(),
                     "schema_version": REPORT_HISTORY_SCHEMA_VERSION,

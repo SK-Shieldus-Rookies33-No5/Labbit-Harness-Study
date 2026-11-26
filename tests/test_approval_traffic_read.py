@@ -482,10 +482,10 @@ def test_approval_traffic_reads_detached_bytes_and_refs(tmp_path, populated):
     assert archive.report(RUN, "json", 0) == report
     assert archive.report(RUN, "markdown", 0) == MARKDOWN
     assert archive.summary(RUN)["latest_revision"] == 0
-    detail = load_revision_view(archive.path.parent, RUN, 0, None, False)
-    assert detail["report"]["reviewed_evidence_supply"]["traffic"] == (
-        [{"id": TX, "worker_run_id": WORKER}] if populated else []
-    )
+    # This fixture declares approval storage but has a legacy report envelope.
+    with pytest.raises(RevisionReadError) as exc:
+        load_revision_view(archive.path.parent, RUN, 0, None, False)
+    assert (exc.value.status, exc.value.code) == (422, "revision_schema_unsupported")
     assert file_bytes(archive.path) == before
 
 

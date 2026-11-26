@@ -1155,6 +1155,22 @@ class RunDB:
             previous=None,
         )
 
+    def _approval_revision_view(self, run, revision, item_id, loaded, limit):
+        """Read an approval view, or defer to the historical reader for legacy rulesets."""
+        from base_harness.settlement import VERSION as V2_RULESET
+
+        from .approval_revision_read import read_approval_revision_view, sqlite_revision_ruleset
+
+        with self.connect(private_read=True) as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            ruleset = sqlite_revision_ruleset(db)
+            if ruleset == APPROVAL_WORKFLOW_VERSION:
+                return read_approval_revision_view(db, run, revision, item_id, loaded, limit)
+            if ruleset not in (None, V2_RULESET):
+                raise RevisionReadError(422, "revision_schema_unsupported")
+        return None
+
     def history(self, run):
         with self.connect() as db:
             self.identity(db, run)
