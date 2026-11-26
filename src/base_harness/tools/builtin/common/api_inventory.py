@@ -22,9 +22,18 @@ _JS_LITERAL = re.compile(
     r"(?P<quote>['\"`])(?:(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) )?"
     r"(?P<path>/[A-Za-z0-9_./{}%-]{1,250})(?P=quote)"
 )
-_JS_GET_CALL = (
-    r"(?<![A-Za-z0-9_$])[A-Za-z_$][A-Za-z0-9_$]{0,63}\s{0,16}\(\s{0,16}"
+# The captured bank bundle uses Q for its request helper (including GET and POST).
+# A generic call target also matches Array(...) and JavaScript control constructs.
+_JS_GET_CALL = r"(?<![A-Za-z0-9_$.])Q\s{0,16}\(\s{0,16}"
+_JS_ANY_CALL = (
+    r"(?<![A-Za-z0-9_$.])(?P<callee>[A-Za-z_$][A-Za-z0-9_$]{0,63})"
+    r"\s{0,16}\(\s{0,16}"
 )
+_JS_NON_REQUEST_CALLS = {
+    "Array", "BigInt", "Boolean", "Date", "Function", "Map", "Number", "Object",
+    "Promise", "RegExp", "Set", "String", "Symbol", "for", "if", "switch", "while",
+    "with",
+}
 _JS_GET_TEMPLATE = re.compile(
     _JS_GET_CALL + r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
 )
@@ -32,7 +41,7 @@ _JS_TEMPLATE_ID = re.compile(
     r"\$\{[A-Za-z_$][A-Za-z0-9_$]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\}"
 )
 _JS_DYNAMIC_GET = re.compile(
-    _JS_GET_CALL
+    _JS_ANY_CALL
     + r"['\"]GET['\"]\s*,\s*(?:`/[^`]{1,250}`|['\"]/[^'\"]{1,250}['\"]\s*\+)"
 )
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
@@ -91,6 +100,8 @@ def _js_candidates(body: str) -> list[tuple[str, str, str]]:
 
 def _has_unsupported_js_get(body: str) -> bool:
     for match in _JS_DYNAMIC_GET.finditer(body):
+        if match.group("callee") in _JS_NON_REQUEST_CALLS:
+            continue
         expression = match.group()
         template = _JS_GET_TEMPLATE.match(body, match.start())
         if expression.rstrip().endswith("+") or (
@@ -304,8 +315,8 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 "API specifications may be missing.",
                 "JavaScript strings and declared paths are candidates until requested "
                 "and verified.",
-                "Dynamic JavaScript GET routes outside simple template literals are "
-                "unassessed; API coverage is not guaranteed.",
+                "JavaScript GET templates outside the supported Q(...) request-call "
+                "shape are unassessed; API coverage is not guaranteed.",
             ],
         }
         return ToolOutput(json.dumps(output, ensure_ascii=False))

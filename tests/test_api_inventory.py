@@ -144,6 +144,9 @@ def test_inventory_recognizes_single_argument_get_template_functions():
 @pytest.mark.parametrize("source", [
     'const labels = ["GET", `/api/accounts/${Yi(accountId)}`];',
     'const labels = ("GET", `/api/accounts/${encodeURIComponent(accountId)}`);',
+    'const labels = Array("GET", `/api/accounts/${Yi(accountId)}`);',
+    'if ("GET", `/api/accounts/${Yi(accountId)}`) { labels = true; }',
+    'other.Q("GET", `/api/accounts/${Yi(accountId)}`);',
 ])
 def test_inventory_does_not_promote_unrelated_get_literal_pairs(source):
     store = TransactionStore()
@@ -162,6 +165,22 @@ def test_inventory_does_not_promote_unrelated_get_literal_pairs(source):
         [("inventory-call", data)], {"bundle": bundle},
         PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
     ) == ((), 0)
+
+
+def test_inventory_marks_unknown_get_call_target_unassessed():
+    store = TransactionStore()
+    store.add("worker", record(
+        "bundle", "https://bank.example/app.js",
+        'R("GET", `/api/accounts/${Yi(accountId)}`);',
+        "application/javascript",
+    ))
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert not any(row["method"] == "GET" for row in data["endpoints"])
+    assert data["analysis_status"] == "partial"
+    assert "unsupported dynamic GET route" in " ".join(data["issues"])
 
 
 @pytest.mark.parametrize("expression", [
