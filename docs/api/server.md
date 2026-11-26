@@ -1,6 +1,6 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-26 16:43 KST (UTC+09:00)
+수정 일시: 2026-11-26 16:48 KST (UTC+09:00)
 
 현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
@@ -137,12 +137,12 @@ Searches masked durable traffic strictly scoped to `run_id` via `RunManager.sear
 
 ### 조회 전용 보관 서버의 활동·상태 계약
 
-`python -m base_harness.read_runs` 및 Next 조회 게이트는 실행별 `/events`, `/events/stream`, `/state`, `/traffic`의 GET을 허용한다. 이 조립은 독립 보관 파일을 읽으므로 곁파일이 있는 DB의 네 경로는 모두 `503 traffic_store_busy`를 반환한다. 실행 ID를 찾을 수 없으면 `404 run_not_found`다. 게시 전 닫힌 DB의 `/events`와 저장된 트래픽 조회는 가능하다. `/state`와 `/events/stream`은 게시 스냅샷이 필요하며 이때 `409 run_not_finished`를 반환한다. 입력과 HTTP 경계의 규칙은 [4단계 인수 조건](../engineering/artex-ui-stage4.md#설계와-인수-조건)에 정리했다.
+`python -m base_harness.read_runs` 및 Next 조회 게이트는 실행별 `/events`, `/events/stream`, `/state`, `/traffic`의 GET을 허용한다. 실행 ID를 찾을 수 없으면 `404 run_not_found`다. 독립 보관 파일에 WAL·SHM·저널이 있으면 네 경로에서 `503 traffic_store_busy`를 반환하며 곁파일 링크도 열지 않는다. `--out-dir` 아래 게시 전 닫힌 DB의 이벤트 페이지와 트래픽은 읽을 수 있다. 상세·상태·SSE는 같은 트랜잭션에서 게시 head가 비어 있으면 `409 run_not_finished`, 게시 행·판정·식별자 등 손상이 있으면 500 조회 오류다. 입력과 HTTP 경계의 규칙은 [4단계 인수 조건](../engineering/artex-ui-stage4.md#설계와-인수-조건)에 정리했다.
 
 - `/events`는 `after_seq`, `limit`만 받는다. `Accept: text/event-stream`을 보내거나 이벤트 경로에 `Last-Event-ID`를 보내면 `400 invalid_query_param`이다. 페이지의 `events[]` 및 SSE 기록 프레임의 JSON은 `seq`, `ts`, `run_id`, `event`, `round_index`, `intent_id`, `worker_run_id`만 담는다. 읽기 전용의 상태·활동 응답은 자유 텍스트 내용을 제공하지 않는다.
-- `/events/stream`은 `after_seq`만 사용하며 보관 사본의 마지막 이벤트 번호를 넘으면 `400 invalid_query_param`이다. 이벤트는 동일한 `id`와 `seq`를 사용한다. `stream_end`의 JSON은 `run_id`, `status`, `last_seq`, `reason`, `stream_timeout`의 JSON은 `run_id`, `next_cursor`, `reason`이다. 이벤트를 배수한 뒤 종료한다. 독립 조회 프로세스는 CLI 생산자의 메모리 상태를 구독하지 않는다. 읽기 전용 스트림의 연결 한도는 `429 too_many_streams`로 알린다.
+- `/events/stream`은 `after_seq`만 사용하며 보관 사본의 마지막 이벤트 번호를 넘으면 `400 invalid_query_param`이다. 이벤트는 동일한 `id`와 `seq`를 사용한다. `stream_end`의 JSON은 `run_id`, `status`, `last_seq`, `reason`, `stream_timeout`의 JSON은 `run_id`, `next_cursor`, `reason`이다. `status`는 당시 수명주기다. 이벤트 배수 뒤 종료하며 독립 조회 프로세스는 CLI 생산자의 메모리 상태를 구독하지 않는다. 헤더를 보낸 뒤 사본 조회가 실패하면 종료 프레임 없이 연결을 닫는다. 읽기 전용 스트림의 연결 한도는 `429 too_many_streams`로 알린다.
 - `/state`는 `run_id`, `nodes[{node_id,kind}]`, `edges[{source_id,target_id,relation}]`, `summaries[{intent_id,worker_run_id,round_index,stop_reason}]`만 담는다. 목표·인텐트 사이에 보존된 `scheduled` 간선을 제공한다. 상태가 남지 않은 옛 기록의 배열은 비어 있을 수 있다.
-- `/traffic`은 `limit`, `offset`, `as_of_seq`, `text_query`만 받는다. 숫자형 인자는 정규 십진수, `limit`은 1–500, 그 밖의 숫자형 인자는 0–9,007,199,254,740,991이다. `text_query`는 공백만 있는 값과 제어 문자를 거부하며 UTF-8 200자까지 허용한다. `search.as_of_seq`를 후속 페이지에 사용한다.
+- `/traffic`은 `limit`, `offset`, `as_of_seq`, `text_query`만 받는다. 숫자형 인자는 정규 십진수, `limit`은 1–500, 그 밖의 숫자형 인자는 0–9,007,199,254,740,991이다. `text_query`는 UTF-8 폼 디코딩 후 유니코드 코드 포인트 1–200개다. 유니코드 공백만 있는 값, C0·DEL·C1 및 잘못된 UTF-8을 거부한다. `search.as_of_seq`를 후속 페이지에 사용한다.
 
 ### `POST /runs/{run_id}/report`
 Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
