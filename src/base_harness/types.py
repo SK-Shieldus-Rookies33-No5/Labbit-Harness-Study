@@ -792,6 +792,14 @@ class BolaReadVerification:
 
 
 @dataclass(frozen=True, slots=True)
+class BolaJsCapture:
+    """Saved JavaScript source identified within one worker's transaction store."""
+
+    transaction_id: str
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -814,9 +822,10 @@ class IntentExecutionSummary:
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
     discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
     discovered_bola_candidates: tuple[BolaApiCandidate, ...] = ()
-    observed_js_captures: tuple[str, ...] = ()
+    observed_js_captures: tuple[BolaJsCapture, ...] = ()
     completed_js_inventories: tuple[str, ...] = ()
     bola_read_verifications: tuple[BolaReadVerification, ...] = ()
+    bola_candidate_omitted_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

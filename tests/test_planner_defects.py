@@ -25,6 +25,7 @@ from base_harness.report.exporter import (
 from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.types import (
     BolaApiCandidate,
+    BolaJsCapture,
     BolaReadVerification,
     EngineEvent,
     EngineEventType,
@@ -1124,7 +1125,7 @@ def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue()
     )
 
 
-def test_bola_planner_revisits_uninventoried_javascript_capture():
+def test_bola_planner_revisits_but_new_worker_does_not_close_old_javascript_capture():
     bundle = "https://bank.example/app.js"
 
     class Worker(_FakeWorker):
@@ -1139,8 +1140,8 @@ def test_bola_planner_revisits_uninventoried_javascript_capture():
                     artifact.summary,
                     transaction_ids=("bundle",),
                     tool_activities=tuple(activities),
-                    observed_js_captures=(bundle,),
-                    completed_js_inventories=(bundle,) if intent.id == "inventory" else (),
+                    observed_js_captures=(BolaJsCapture("bundle", bundle),),
+                    completed_js_inventories=("bundle",) if intent.id == "inventory" else (),
                 ),
             )
 
@@ -1153,7 +1154,7 @@ def test_bola_planner_revisits_uninventoried_javascript_capture():
     result = engine.run(ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_rounds=4)))
     assert [intent.id for intent in worker.executed] == ["fetch", "inventory"]
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
-    assert not any(
+    assert any(
         item.reason == "bola_inventory_unfinished" for item in result.state.incomplete_work
     )
 
@@ -1182,6 +1183,30 @@ def test_bola_budget_stop_records_unassessed_route():
     )
     assert omission.intent_id == route.candidate_id
     assert "max_rounds" in omission.detail
+
+
+def test_bola_candidate_cap_keeps_terminal_coverage_incomplete():
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            return replace(
+                artifact,
+                summary=replace(artifact.summary, bola_candidate_omitted_count=1),
+            )
+
+    result, _ = _run(
+        _FakePlanner([_continue(1, _task("discover"))]), Worker(),
+        RunConstraints(max_rounds=1),
+    )
+    omissions = [
+        item for item in result.state.incomplete_work
+        if item.reason == "bola_candidate_limit"
+    ]
+    assert len(omissions) == 1
+    assert "1 distinct" in omissions[0].detail
+    assert result.settlement["assessment"] == "incomplete"
+    assert result.settlement["reason"] == "coverage_unfinished"
+    assert result.settlement["objective_outcome"] == "incomplete"
 
 
 def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_fatal(

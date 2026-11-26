@@ -13,8 +13,8 @@ from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
 
 from base_harness.app import _write_engine_reports
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
-from base_harness.run_plan import main
 from base_harness.run_db import NAME, RunDB
+from base_harness.run_plan import main
 from base_harness.server.api import (
     _parse_start_run,
     _RunHttpHandler,
@@ -60,6 +60,22 @@ def start(tmp_path, criteria=CRITERIA):
 
 def finish(store, status="completed"):
     return store.settle("job", status, "planner_completed" if status == "completed" else status)
+
+
+def test_bola_coverage_omission_prevents_complete_settlement(tmp_path):
+    store = start(tmp_path)
+    send(store, "table", CSV)
+    send(store, "summary", summary())
+    decision = store.settle(
+        "job", "completed", "planner_completed",
+        coverage_unfinished=("bola-candidate-cap:worker",),
+    )
+    assert decision["validations"]["table"] == "valid"
+    assert decision["validations"]["summary"] == "valid"
+    assert decision["assessment"] == "incomplete"
+    assert decision["reason"] == "coverage_unfinished"
+    assert decision["objective_outcome"] == "incomplete"
+    assert decision["unfinished"] == ["bola-candidate-cap:worker"]
 
 
 def test_manager_first_settlement_requires_worker_completion(tmp_path):

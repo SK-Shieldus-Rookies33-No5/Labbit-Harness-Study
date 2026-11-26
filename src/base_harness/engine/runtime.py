@@ -781,7 +781,8 @@ class ExplorationEngine:
                 pending = _pending_bola_candidates(acc)
                 inventory_pending = inventory_gaps(acc.build_state(), objective_spec.objective)
                 open_work = pending + tuple(
-                    f"inventory:{intent_id}:{url}" for intent_id, url in inventory_pending
+                    f"inventory:{worker_id}:{transaction_id}"
+                    for _intent_id, worker_id, transaction_id, _url in inventory_pending
                 )
                 progress_signature = open_work + tuple(
                     f"attempt:{intent.bola_candidate_id}:{intent.id}"
@@ -1144,6 +1145,15 @@ class ExplorationEngine:
                     w.intent_id
                     for w in final_state.incomplete_work
                     if w.reason == "required_work_unfinished"
+                ],
+                coverage_unfinished=[
+                    w.intent_id
+                    for w in final_state.incomplete_work
+                    if w.reason in {
+                        "bola_candidate_unassessed",
+                        "bola_inventory_unfinished",
+                        "bola_candidate_limit",
+                    }
                 ],
             )
             result = replace(result, settlement=decision)
@@ -2161,12 +2171,24 @@ def _record_bola_omissions(
                 f"{candidate.url}: read route unassessed ({blocker}); "
                 "endpoint and authorization unverified",
             )
-    for intent_id, url in inventory_gaps(acc.build_state(), spec.objective):
-        key = (intent_id, "bola_inventory_unfinished")
+    for intent_id, worker_id, transaction_id, url in inventory_gaps(
+        acc.build_state(), spec.objective
+    ):
+        key = (f"{worker_id}:{transaction_id}", "bola_inventory_unfinished")
         if key not in existing:
             acc.add_incomplete(
-                intent_id, round_index, key[1],
-                f"{url}: JavaScript capture not inventoried ({blocker})",
+                key[0], round_index, key[1],
+                f"{url}: JavaScript capture from {intent_id} not inventoried ({blocker})",
+            )
+    for summary in acc.summaries:
+        if summary.bola_candidate_omitted_count <= 0:
+            continue
+        key = (f"bola-candidate-cap:{summary.worker_run_id}", "bola_candidate_limit")
+        if key not in existing:
+            acc.add_incomplete(
+                key[0], round_index, key[1],
+                f"{summary.bola_candidate_omitted_count} distinct observed GET route leads "
+                f"omitted by the 50-candidate limit ({blocker})",
             )
 
 

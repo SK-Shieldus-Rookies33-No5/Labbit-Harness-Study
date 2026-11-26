@@ -509,7 +509,7 @@ class SettlementStore:
                     data=data,
                 )
 
-    def settle(self, run, status, stop_reason, *, unfinished=()):
+    def settle(self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=()):
         if status not in ("completed", "cancelled", "failed"):
             raise ValueError("terminal status required")
         with self._tx() as db:
@@ -531,11 +531,13 @@ class SettlementStore:
                 (run, cutoff),
             )
             body = evaluate(Criteria.parse(json.loads(frozen)), rows)
-            if unfinished:
+            if unfinished or coverage_unfinished:
                 body.update(
                     assessment="incomplete",
-                    reason="required_work_unfinished",
-                    unfinished=sorted(set(unfinished)),
+                    reason=(
+                        "required_work_unfinished" if unfinished else "coverage_unfinished"
+                    ),
+                    unfinished=sorted(set(unfinished) | set(coverage_unfinished)),
                 )
             outcome = (
                 status

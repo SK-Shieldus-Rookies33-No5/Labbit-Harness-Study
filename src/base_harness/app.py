@@ -132,6 +132,7 @@ from base_harness.types import (
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
     BolaApiCandidate,
+    BolaJsCapture,
     BolaReadVerification,
     CitedObservation,
     EngineEvent,
@@ -2678,17 +2679,19 @@ def _extract_bola_api_candidates(
     policy: PolicyConfig | None,
     intent: IntentTask,
     worker_run_id: str,
-) -> tuple[BolaApiCandidate, ...]:
+) -> tuple[tuple[BolaApiCandidate, ...], int]:
     """Keep bounded read route leads only when a saved capture backs inventory provenance."""
     if policy is None:
-        return ()
+        return (), 0
     found: dict[str, BolaApiCandidate] = {}
+    seen: set[str] = set()
+    omitted = 0
     for call_id, document in inventories[:10]:
         rows = document.get("endpoints")
         if not call_id or not isinstance(rows, list) or len(rows) > 500:
             continue
         for row in rows:
-            if len(found) >= 50 or not isinstance(row, dict) or row.get("method") != "GET":
+            if not isinstance(row, dict) or row.get("method") != "GET":
                 continue
             url = row.get("url")
             try:
@@ -2746,21 +2749,23 @@ def _extract_bola_api_candidates(
                 candidate_id = "bola_" + hashlib.sha256(
                     ("GET\x00" + url).encode("utf-8")
                 ).hexdigest()[:16]
-                found.setdefault(
-                    candidate_id,
-                    BolaApiCandidate(
-                        candidate_id=candidate_id,
-                        method="GET",
-                        url=url,
-                        source_kind="javascript",
-                        source_intent_id=intent.id,
-                        source_worker_run_id=worker_run_id,
-                        source_call_id=call_id,
-                        source_transaction_id=transaction_id,
-                    ),
-                )
+                if candidate_id not in seen:
+                    seen.add(candidate_id)
+                    if len(found) < 50:
+                        found[candidate_id] = BolaApiCandidate(
+                            candidate_id=candidate_id,
+                            method="GET",
+                            url=url,
+                            source_kind="javascript",
+                            source_intent_id=intent.id,
+                            source_worker_run_id=worker_run_id,
+                            source_call_id=call_id,
+                            source_transaction_id=transaction_id,
+                        )
+                    else:
+                        omitted += 1
                 break
-    return tuple(found.values())
+    return tuple(found.values()), omitted
 
 
 def _captured_js_url(record: dict[str, Any]) -> str | None:
@@ -2808,8 +2813,8 @@ def _completed_js_inventories(
         ):
             continue
         for transaction_id in ids:
-            if url := _captured_js_url(masked_transactions[transaction_id]):
-                completed.add(url)
+            if _captured_js_url(masked_transactions[transaction_id]):
+                completed.add(transaction_id)
     return tuple(sorted(completed))
 
 
@@ -2938,12 +2943,14 @@ def _summarize_worker(
             add_asset(finding.target.strip())
 
     candidates = _extract_xss_input_candidates(surface_maps, masked_transactions, candidate_policy)
-    bola_candidates = _extract_bola_api_candidates(
+    bola_candidates, bola_candidate_omitted_count = _extract_bola_api_candidates(
         api_inventories, masked_transactions, candidate_policy, intent, worker_run_id
     )
-    observed_js_captures = tuple(sorted({
-        url for tx in masked_transactions.values() if (url := _captured_js_url(tx))
-    }))
+    observed_js_captures = tuple(
+        BolaJsCapture(transaction_id, url)
+        for transaction_id, tx in sorted(masked_transactions.items())
+        if (url := _captured_js_url(tx))
+    )
     completed_js_inventories = _completed_js_inventories(
         api_inventories, masked_transactions
     )
@@ -2987,6 +2994,7 @@ def _summarize_worker(
         observed_js_captures=observed_js_captures,
         completed_js_inventories=completed_js_inventories,
         bola_read_verifications=bola_read_verifications,
+        bola_candidate_omitted_count=bola_candidate_omitted_count,
         error=result.error,
         progressed=progressed,
     )

@@ -54,7 +54,9 @@ def candidate_attempts(state: ExplorationState) -> dict[str, IntentExecutionSumm
     return attempts
 
 
-def inventory_gaps(state: ExplorationState, objective: str) -> tuple[tuple[str, str], ...]:
+def inventory_gaps(
+    state: ExplorationState, objective: str
+) -> tuple[tuple[str, str, str, str], ...]:
     """A successful JavaScript fetch is a discovery lead until inventoried in that worker."""
     requested = "bola" in objective.lower() or "idor" in objective.lower() or any(
         intent.profile_id == "bola_idor"
@@ -63,16 +65,13 @@ def inventory_gaps(state: ExplorationState, objective: str) -> tuple[tuple[str, 
     )
     if not requested:
         return ()
-    gaps: list[tuple[str, str]] = []
-    inventoried_urls = {
-        url
-        for summary in state.summaries
-        for url in summary.completed_js_inventories
-    }
+    gaps: list[tuple[str, str, str, str]] = []
     for summary in state.summaries:
-        for url in summary.observed_js_captures:
-            if url not in inventoried_urls:
-                gaps.append((summary.intent_id, url))
-                if len(gaps) >= 10:
-                    return tuple(gaps)
+        completed = set(summary.completed_js_inventories)
+        for capture in summary.observed_js_captures:
+            if capture.transaction_id not in completed:
+                gaps.append((
+                    summary.intent_id, summary.worker_run_id,
+                    capture.transaction_id, capture.url,
+                ))
     return tuple(gaps)

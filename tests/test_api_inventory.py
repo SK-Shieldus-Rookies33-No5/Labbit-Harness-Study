@@ -17,6 +17,7 @@ from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic.store import TrafficStore
 from base_harness.types import (
+    BolaJsCapture,
     ExplorationState,
     IntentExecutionSummary,
     IntentTask,
@@ -148,15 +149,16 @@ def test_planner_bola_leads_require_saved_javascript_and_policy_scope():
     }
     intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
     source = [("inventory-call", inventory)]
-    leads = _extract_bola_api_candidates(
+    leads, omitted = _extract_bola_api_candidates(
         source, {"bundle": bundle}, PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker"
     )
     assert len(leads) == 1
+    assert omitted == 0
     assert leads[0].source_transaction_id == "bundle"
     assert leads[0].url.endswith("/transactions")
     assert _extract_bola_api_candidates(
         source, {}, PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker"
-    ) == ()
+    ) == ((), 0)
 
 
 def test_partial_inventory_does_not_close_saved_javascript_gap():
@@ -175,19 +177,76 @@ def test_partial_inventory_does_not_close_saved_javascript_gap():
     }
     assert _completed_js_inventories(
         [("inventory", complete)], {"bundle": bundle}
-    ) == ("https://bank.example/app.js",)
+    ) == ("bundle",)
     assert _completed_js_inventories([("inventory", complete)], {}) == ()
     summary = IntentExecutionSummary(
         "fetch", "worker", 1, "BOLA", "https://bank.example/app.js",
         StopReason.COMPLETED, "", 1, 1,
-        observed_js_captures=("https://bank.example/app.js",),
+        observed_js_captures=(BolaJsCapture("bundle", "https://bank.example/app.js"),),
         completed_js_inventories=_completed_js_inventories(
             [("inventory", incomplete)], {"bundle": bundle}
         ),
     )
     assert inventory_gaps(
         ExplorationState("run", summaries=(summary,)), "Check BOLA"
-    ) == (("fetch", "https://bank.example/app.js"),)
+    ) == (("fetch", "worker", "bundle", "https://bank.example/app.js"),)
+
+
+def test_js_inventory_closure_is_bound_to_worker_and_transaction_not_url():
+    first = record("v1", "https://bank.example/app.js?v=1", 'const route="/api/first"',
+                   "application/javascript")
+    second = record("v2", "https://bank.example/app.js?v=2", 'const route="/api/second"',
+                    "application/javascript")
+    complete = {
+        "analysis_status": "completed", "truncated": False, "issues": [],
+        "examined_transaction_ids": ["v1"], "transactions_examined": 1,
+    }
+    assert _completed_js_inventories(
+        [("inventory", complete)], {"v1": first, "v2": second}
+    ) == ("v1",)
+    one = IntentExecutionSummary(
+        "one", "worker-1", 1, "BOLA", "", StopReason.COMPLETED, "", 1, 1,
+        observed_js_captures=(
+            BolaJsCapture("v1", "https://bank.example/app.js"),
+            BolaJsCapture("v2", "https://bank.example/app.js"),
+        ),
+        completed_js_inventories=("v1",),
+    )
+    two = IntentExecutionSummary(
+        "two", "worker-2", 2, "BOLA", "", StopReason.COMPLETED, "", 1, 1,
+        observed_js_captures=(BolaJsCapture("v1", "https://bank.example/app.js"),),
+        completed_js_inventories=("v1",),
+    )
+    assert inventory_gaps(ExplorationState("run", summaries=(one, two)), "Check BOLA") == (
+        ("one", "worker-1", "v2", "https://bank.example/app.js"),
+    )
+    without_first = IntentExecutionSummary(
+        "one", "worker-1", 1, "BOLA", "", StopReason.COMPLETED, "", 1, 1,
+        observed_js_captures=(BolaJsCapture("v1", "https://bank.example/app.js"),),
+    )
+    assert inventory_gaps(
+        ExplorationState("run", summaries=(without_first, two)), "Check BOLA"
+    ) == (("one", "worker-1", "v1", "https://bank.example/app.js"),)
+
+
+def test_bola_candidate_cap_reports_51st_distinct_route():
+    bundle = record("bundle", "https://bank.example/app.js", "", "application/javascript")
+    inventory = {"endpoints": [
+        {
+            "method": "GET",
+            "url": f"https://bank.example/api/accounts/{{object}}/field{index}",
+            "sources": [{"kind": "javascript", "transaction_id": "bundle"}],
+        }
+        for index in range(51)
+    ]}
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        [("inventory", inventory)], {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert len(leads) == 50
+    assert len({lead.candidate_id for lead in leads}) == 50
+    assert omitted == 1
 
 
 def test_bola_verification_summary_binds_exact_transactions_and_result():

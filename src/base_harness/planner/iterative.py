@@ -338,6 +338,7 @@ def build_decision_messages(
         }
         for candidate in state.bola_candidates[:50]
     ]
+    bola_js_gaps = inventory_gaps(state, spec.objective)
     prior_summaries = []
     for summary in state.summaries:
         summary_data = _planner_summary(summary)
@@ -384,17 +385,27 @@ def build_decision_messages(
         "candidate_assessments": candidate_assessments,
         "bola_candidates": bola_candidates,
         "bola_candidate_count": len(state.bola_candidates),
+        "bola_candidate_omitted_count": sum(
+            summary.bola_candidate_omitted_count for summary in state.summaries
+        ),
         "bola_inventory_gaps": [
-            {"source_intent_id": intent_id, "url": url}
-            for intent_id, url in inventory_gaps(state, spec.objective)
+            {
+                "source_intent_id": intent_id,
+                "source_worker_run_id": worker_id,
+                "source_transaction_id": transaction_id,
+                "url": url,
+            }
+            for intent_id, worker_id, transaction_id, url in bola_js_gaps[:50]
         ],
+        "bola_inventory_gap_omitted_count": max(0, len(bola_js_gaps) - 50),
         "bola_candidate_guidance": (
             "These are source-backed JavaScript GET route leads, not confirmed endpoints, "
             "ownership evidence, or HTTP approval. Assess distinct in-scope routes while "
             "budget permits; select one lead using bola_candidate_id. One failed case must "
             "not end coverage of other leads. A new worker must collect fresh authentication "
             "and HTTP evidence. If a lead cannot be assessed, explain the specific blocker "
-            "in the terminal summary. Never infer concrete IDs from route templates."
+            "in the terminal summary. An omitted candidate count means coverage is incomplete. "
+            "Never infer concrete IDs from route templates."
         ),
         "input_candidate_guidance": (
             "These are ranked XSS investigation leads, not vulnerability findings or probe "
