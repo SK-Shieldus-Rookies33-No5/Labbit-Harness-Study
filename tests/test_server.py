@@ -201,11 +201,12 @@ def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
             assert "text/html" in ui.headers["content-type"]
             assert "Content-Security-Policy" in ui.headers
             assert "img-src 'self'" in ui.headers["Content-Security-Policy"]
-            assert 'src="/ui/logo.png"' in ui.text
-            logo = client.get("/ui/logo.png")
-            assert logo.status_code == 200
-            assert logo.headers["content-type"] == "image/png"
-            assert logo.content.startswith(b"\x89PNG\r\n\x1a\n")
+            for image_name in ("labbit-logo.png", "labbit-mascot.png"):
+                assert f'src="{image_name}"' in ui.text
+                image = client.get(f"/{image_name}")
+                assert image.status_code == 200
+                assert image.headers["content-type"] == "image/png"
+                assert image.content.startswith(b"\x89PNG\r\n\x1a\n")
             assert "objective" in ui.text
             assert 'id="phpsessid" type="password"' in ui.text
             assert 'id="xss-browser" type="checkbox"' in ui.text

@@ -932,7 +932,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 self._send_ui()
                 return
 
-            if parsed.path == "/ui/logo.png":
+            if parsed.path in {"/labbit-logo.png", "/labbit-mascot.png"}:
                 if method != "GET":
                     raise _HttpApiError(
                         HTTPStatus.METHOD_NOT_ALLOWED,
@@ -941,7 +941,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                         headers={"Allow": "GET"},
                     )
                 self._require_query(query)
-                self._send_ui_logo()
+                filename = "labbit-logo.png" if parsed.path == "/labbit-logo.png" else "labbit-mascot.png"
+                self._send_ui_image(filename)
                 return
 
             if parsed.path == "/providers":
@@ -1189,10 +1190,10 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
 
-    def _send_ui_logo(self) -> None:
+    def _send_ui_image(self, filename: str) -> None:
         if not _is_loopback_host(self.server.config.host):
             raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
-        body = Path(__file__).with_name("labbit-logo.png").read_bytes()
+        body = Path(__file__).with_name(filename).read_bytes()
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "image/png")
