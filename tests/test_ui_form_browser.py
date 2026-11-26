@@ -1,0 +1,151 @@
+"""Check the local XSS form's real browser submission without starting a scan."""
+
+from __future__ import annotations
+
+import json
+from urllib.parse import urlsplit
+
+import pytest
+
+from base_harness.app import Harness
+from base_harness.config import HarnessConfig, PolicyConfig
+from base_harness.model import ScriptedClient
+from base_harness.server import LocalRunServer, ServerConfig
+
+
+def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    manager = Harness(
+        HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=("example.test",))),
+        model=ScriptedClient([]),
+    ).create_manager(out_dir=tmp_path)
+    try:
+        with (
+            LocalRunServer(manager, ServerConfig()) as server,
+            sync_api.sync_playwright() as playwright,
+        ):
+            try:
+                browser = playwright.chromium.launch(headless=True)
+            except sync_api.Error as exc:
+                if "Executable doesn't exist" in str(exc):
+                    pytest.skip("local Chromium is not installed")
+                raise
+            try:
+                context = browser.new_context(service_workers="block")
+                page = context.new_page()
+                submitted: list[dict] = []
+                external: list[str] = []
+                origin = urlsplit(server.url).netloc
+                snapshot = {
+                    "run_id": "local-ui-smoke", "status": "completed",
+                    "is_terminal": True, "objective_outcome": "incomplete",
+                    "stop_reason": "planner_completed", "round_index": 1,
+                    "tool_calls_used": 0, "findings_count": 0,
+                }
+
+                def route_request(route):
+                    request = route.request
+                    parsed = urlsplit(request.url)
+                    if parsed.netloc != origin:
+                        external.append(request.url)
+                        route.abort()
+                        return
+                    path = parsed.path
+                    if path == "/providers":
+                        response = {
+                            "providers": [
+                                {"id": "openai", "label": "OpenAI API", "model": "gpt-6.2-sol",
+                                 "kind": "cloud", "available": True},
+                                {"id": "local", "label": "Local model", "model": "local-test",
+                                 "kind": "local", "available": True},
+                                {"id": "offline", "label": "Offline model", "model": "offline-test",
+                                 "kind": "local", "available": False},
+                            ],
+                            "default_provider": "openai",
+                        }
+                        status = 200
+                    elif path == "/runs" and request.method == "POST":
+                        submitted.append(request.post_data_json)
+                        response = snapshot
+                        status = 201
+                    elif path == "/runs/local-ui-smoke":
+                        response = snapshot
+                        status = 200
+                    elif path == "/runs/local-ui-smoke/events":
+                        response = {"events": [], "next_cursor": 0, "has_more": False}
+                        status = 200
+                    elif path == "/runs/local-ui-smoke/result":
+                        response = {
+                            "objective_outcome": "incomplete",
+                            "stop_reason": "planner_completed",
+                            "final_synthesis": "Local UI smoke test completed",
+                            "vulnerabilities": [],
+                        }
+                        status = 200
+                    elif path == "/runs/local-ui-smoke/state":
+                        response = {"findings": []}
+                        status = 200
+                    else:
+                        route.continue_()
+                        return
+                    route.fulfill(
+                        status=status, content_type="application/json",
+                        body=json.dumps(response),
+                    )
+
+                page.route("**/*", route_request)
+                assert page.goto(f"{server.url}/ui").status == 200
+                assert page.locator("#provider").input_value() == "openai"
+                assert page.locator('#provider option[value="offline"]').is_disabled()
+                page.select_option("#provider", "local")
+                page.fill("#objective", "Confirm reflected XSS execution")
+                page.fill("#targets", "https://example.test/search?q=hello")
+                page.locator("#run-options > summary").click()
+                page.fill("#phpsessid", "LocalSession2468")
+                page.check("#xss-browser")
+                page.locator("#xss-options summary").click()
+                page.fill("#xss-static-paths", "/assets/site.js")
+                page.fill("#xss-versioned-fonts", "/fonts/site.woff2?v=1.2")
+                page.fill("#xss-external-origins", "https://fonts.googleapis.com")
+                page.click("#start")
+
+                page.locator("#result-panel").wait_for(state="visible", timeout=5000)
+                assert (
+                    page.locator('.stage[aria-current="step"]').get_attribute("data-stage")
+                    == "2"
+                )
+                assert page.locator("#badge").inner_text() == "미완료"
+                assert "planner_completed" in page.locator("#stop-reason").inner_text()
+                assert page.locator("#phpsessid").input_value() == ""
+                assert len(submitted) == 1
+                body = submitted[0]
+                assert body["scope"] == {
+                    "target_urls": ["https://example.test/search?q=hello"]
+                }
+                assert body["provider_id"] == "local"
+                assert body["auth"] == {
+                    "type": "phpsessid", "value": "LocalSession2468"
+                }
+                assert body["constraints"] == {
+                    "max_rounds": 0, "max_total_intents": 16,
+                    "max_total_steps": 80, "max_total_tool_calls": 60,
+                }
+                assert body["metadata"]["goal_kind"] == "xss_execution"
+                assert body["metadata"]["xss_browser"] == "enabled"
+                assert body["metadata"]["xss_repeat_safe_get"] == "confirmed"
+                assert json.loads(body["metadata"]["xss_static_paths"]) == [
+                    "/assets/site.js"
+                ]
+                assert json.loads(body["metadata"]["xss_versioned_font_paths"]) == [
+                    "/fonts/site.woff2?v=1.2"
+                ]
+                assert json.loads(body["metadata"]["xss_external_static_origins"]) == [
+                    "https://fonts.googleapis.com"
+                ]
+                assert body["background"] is True
+                assert not external
+                context.close()
+            finally:
+                browser.close()
+    finally:
+        manager.shutdown(wait=True)

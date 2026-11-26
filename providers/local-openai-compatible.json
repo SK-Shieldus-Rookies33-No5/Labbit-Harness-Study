@@ -1,0 +1,12 @@
+{
+  "schema_version": "provider-1",
+  "base_url": "http://127.0.0.1:1234/v1",
+  "model": "local-model",
+  "api_key_env": "LOCAL_LLM_API_KEY",
+  "timeout_s": 600,
+  "max_output_tokens": 8192,
+  "reasoning": {
+    "effort": "none"
+  },
+  "max_retries": 1
+}

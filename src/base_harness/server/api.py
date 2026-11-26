@@ -15,7 +15,7 @@ import stat
 import threading
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +23,14 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
+from base_harness.auth_contract import (
+    OPERATOR_PHP_AUTH_CONTEXT_ID,
+    AuthContextError,
+    canonical_http_origin,
+    validate_php_session_value,
+)
 from base_harness.engine import RunManager
 from base_harness.errors import (
     EngineError,
@@ -60,7 +67,11 @@ from base_harness.types import (
     to_jsonable,
 )
 
+from .approval import LocalApprovalBroker
+
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PROVIDER_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,39}\Z")
+_RUN_PROVIDER_METADATA_KEY = "_ui_provider_id"
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -98,6 +109,7 @@ class RunManagerProtocol(Protocol):
         run_id: str | None = None,
         out_dir: Path | None = None,
         background: bool = False,
+        engine_setup: Callable[[Any], None] | None = None,
     ) -> RunSnapshot: ...
 
     def list_runs(self, *, status: RunLifecycleStatus | None = None) -> tuple[RunSnapshot, ...]: ...
@@ -123,6 +135,42 @@ class RunManagerProtocol(Protocol):
 
 class ServerError(HarnessError):
     """Raised on local HTTP server configuration or lifecycle violations."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderChoice:
+    """Non-secret provider details exposed by the local UI API."""
+
+    id: str
+    label: str
+    description: str = ""
+    available: bool = True
+    model: str = ""
+    kind: str = "configured"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not _PROVIDER_ID_RE.fullmatch(self.id):
+            raise ValueError("provider id must be a short lowercase identifier")
+        for field_name, limit in (("label", 80), ("description", 160), ("model", 120)):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or len(value) > limit or any(
+                ord(char) < 32 for char in value
+            ):
+                raise ValueError(f"invalid provider {field_name}")
+        if not self.label.strip() or type(self.available) is not bool:
+            raise ValueError("provider label and availability are required")
+        if not isinstance(self.kind, str) or not _PROVIDER_ID_RE.fullmatch(self.kind):
+            raise ValueError("provider kind must be a short lowercase identifier")
+
+    def public(self) -> dict[str, str | bool]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "description": self.description,
+            "available": self.available,
+            "model": self.model,
+            "kind": self.kind,
+        }
 
 
 class _HttpApiError(Exception):
@@ -225,6 +273,10 @@ def _serialize_snapshot(snap: RunSnapshot) -> dict[str, Any]:
 def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     payload = _sanitize_json(result, strip_paths=True)
     assert isinstance(payload, dict)
+    # Verifier attestations are internal settlement provenance, not public run data.
+    for artifact in payload.get("worker_artifacts", {}).values():
+        if isinstance(artifact, dict) and isinstance(artifact.get("result"), dict):
+            artifact["result"].pop("verified_xss_executions", None)
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code
@@ -732,11 +784,19 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         config: ServerConfig,
         exporter: RunExporter | None,
         stop_event: threading.Event,
+        approval_broker: LocalApprovalBroker | None = None,
+        providers: tuple[ProviderChoice, ...] = (),
+        default_provider_id: str = "default",
+        provider_switching_enabled: bool = False,
     ) -> None:
         self.manager = manager
         self.config = config
         self.exporter = exporter
         self.stop_event = stop_event
+        self.approval_broker = approval_broker
+        self.providers = providers
+        self.default_provider_id = default_provider_id
+        self.provider_switching_enabled = provider_switching_enabled
         self.connection_sem = threading.BoundedSemaphore(config.max_concurrent_connections)
         self.stream_sem = threading.BoundedSemaphore(config.max_concurrent_streams)
         self._active_lock = threading.Lock()
@@ -850,6 +910,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         self.close_connection = True
         try:
+            self._require_local_browser_origin(method)
             parsed = urlsplit(self.path)
             raw_segs = [s for s in parsed.path.split("/") if s]
             segs = [unquote(s) for s in raw_segs]
@@ -858,6 +919,62 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     HTTPStatus.FORBIDDEN, "invalid_path", "path traversal is forbidden"
                 )
             query = parse_qs(parsed.query, keep_blank_values=True)
+
+            if parsed.path == "/ui":
+                if method != "GET":
+                    raise _HttpApiError(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        "method_not_allowed",
+                        "GET required",
+                        headers={"Allow": "GET"},
+                    )
+                self._require_query(query)
+                self._send_ui()
+                return
+
+            if parsed.path == "/providers":
+                if method != "GET":
+                    raise _HttpApiError(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        "method_not_allowed",
+                        "GET required",
+                        headers={"Allow": "GET"},
+                    )
+                self._require_query(query)
+                if not _is_loopback_host(self.server.config.host):
+                    raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+                self._send_json(HTTPStatus.OK, {
+                    "providers": [choice.public() for choice in self.server.providers],
+                    "default_provider": self.server.default_provider_id,
+                })
+                return
+
+            if segs == ["approvals", "pending"] and self.server.approval_broker is not None:
+                if method != "GET":
+                    raise _HttpApiError(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        "method_not_allowed",
+                        "GET required",
+                        headers={"Allow": "GET"},
+                    )
+                self._handle_pending_approval(query)
+                return
+
+            if (
+                len(segs) == 3
+                and segs[0] == "approvals"
+                and segs[2] == "decision"
+                and self.server.approval_broker is not None
+            ):
+                if method != "POST":
+                    raise _HttpApiError(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        "method_not_allowed",
+                        "POST required",
+                        headers={"Allow": "POST"},
+                    )
+                self._handle_approval_decision(segs[1], query)
+                return
 
             if segs == ["runs"]:
                 if method == "POST":
@@ -984,6 +1101,81 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
             )
 
+    def _require_local_browser_origin(self, method: str) -> None:
+        """Reject browser requests addressed to a foreign Host or Origin on loopback."""
+        if not _is_loopback_host(self.server.config.host):
+            return
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or any(char.isspace() for char in hosts[0]):
+            raise _HttpApiError(HTTPStatus.FORBIDDEN, "invalid_host", "invalid local Host")
+        try:
+            target = urlsplit(f"//{hosts[0]}")
+            host = target.hostname
+            port = target.port
+        except ValueError:
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "invalid_host", "invalid local Host"
+            ) from None
+        if (
+            not host
+            or not _is_loopback_host(host)
+            or (port is not None and port != self.server.server_address[1])
+            or target.username is not None
+            or target.password is not None
+            or target.path
+            or target.query
+            or target.fragment
+        ):
+            raise _HttpApiError(HTTPStatus.FORBIDDEN, "invalid_host", "invalid local Host")
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            if self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+                raise _HttpApiError(
+                    HTTPStatus.FORBIDDEN, "invalid_origin", "cross-site request denied"
+                )
+            origins = self.headers.get_all("Origin", [])
+            if len(origins) > 1:
+                raise _HttpApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "invalid Origin")
+            if origins:
+                try:
+                    origin = urlsplit(origins[0])
+                    same_origin = (
+                        origin.scheme == "http"
+                        and origin.hostname == host
+                        and origin.port == self.server.server_address[1]
+                        and not origin.path
+                        and not origin.query
+                        and not origin.fragment
+                        and origin.username is None
+                        and origin.password is None
+                    )
+                except ValueError:
+                    same_origin = False
+                if not same_origin:
+                    raise _HttpApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "invalid Origin")
+
+    def _send_ui(self) -> None:
+        if not _is_loopback_host(self.server.config.host):
+            raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        body = Path(__file__).with_name("ui.html").read_bytes()
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            )
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
     def _require_query(
         self, query: dict[str, list[str]], allowed: set[str] | frozenset[str] = frozenset()
     ) -> None:
@@ -1079,6 +1271,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
     def _handle_start_run(self, query: dict[str, list[str]]) -> None:
         self._require_query(query)
         payload = self._require_json_object()
+        raw_provider_id = payload.pop("provider_id", self.server.default_provider_id)
+        if not isinstance(raw_provider_id, str) or not _PROVIDER_ID_RE.fullmatch(
+            raw_provider_id
+        ):
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_provider", "invalid provider id")
+        choice = next(
+            (item for item in self.server.providers if item.id == raw_provider_id), None
+        )
+        if choice is None:
+            raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_provider", "unknown provider id")
+        if not choice.available:
+            raise _HttpApiError(
+                HTTPStatus.CONFLICT, "provider_unavailable", "selected provider is unavailable"
+            )
+        auth_absent = object()
+        raw_auth = payload.pop("auth", auth_absent)
         raw_documents = payload.pop("documents", None)
         documents = None
         if raw_documents is not None:
@@ -1100,14 +1308,121 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 )
             documents = {key: value.encode("utf-8") for key, value in raw_documents.items()}
         spec, run_id, background = _parse_start_run(payload)
+        if _RUN_PROVIDER_METADATA_KEY in spec.metadata:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_provider", "reserved provider metadata"
+            )
+        if self.server.provider_switching_enabled:
+            spec = replace(
+                spec,
+                metadata={**spec.metadata, _RUN_PROVIDER_METADATA_KEY: choice.id},
+            )
+        broker = self.server.approval_broker
+        if broker is not None and not background:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_run_mode",
+                "local approval requires a background run",
+            )
+        if broker is not None and run_id is None:
+            run_id = uuid4().hex
+        auth_setup: Callable[[Any], None] | None = None
+        if raw_auth is not auth_absent:
+            if (
+                not isinstance(raw_auth, dict)
+                or set(raw_auth) != {"type", "value"}
+                or raw_auth["type"] != "phpsessid"
+            ):
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session input"
+                )
+            try:
+                session_value = validate_php_session_value(raw_auth["value"])
+            except AuthContextError:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session input"
+                ) from None
+            if not spec.scope.target_urls or "auth_context_id" in spec.metadata:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session scope"
+                )
+            origins: set[str] = set()
+            for url in spec.scope.target_urls:
+                try:
+                    origins.add(canonical_http_origin(url))
+                except AuthContextError:
+                    raise _HttpApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session scope"
+                    ) from None
+            if len(origins) != 1:
+                raise _HttpApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_session", "invalid PHP session scope"
+                )
+            origin = origins.pop()
+            guidance = (
+                f"An operator PHP session is available for {origin} as "
+                f"auth_context_id '{OPERATOR_PHP_AUTH_CONTEXT_ID}'. "
+                "Use this ID for same-origin authenticated HTTP and XSS tool calls."
+            )
+            spec = replace(
+                spec,
+                scope=replace(
+                    spec.scope,
+                    notes="\n".join(filter(None, (spec.scope.notes, guidance))),
+                ),
+            )
+
+            def auth_setup(engine: Any) -> None:
+                engine.register_operator_php_session(origin=origin, value=session_value)
+
+        engine_setup: Callable[[Any], None] | None = None
+        if broker is not None or auth_setup is not None:
+
+            def engine_setup(engine: Any) -> None:
+                if broker is not None and run_id is not None:
+                    broker.bind_current_run(run_id)
+                if auth_setup is not None:
+                    auth_setup(engine)
+
         self._require_not_shutting_down()
         snap = self.server.manager.start_run(
             spec,
             run_id=run_id,
             background=background,
             **({"documents": documents} if documents is not None else {}),
+            **({"engine_setup": engine_setup} if engine_setup is not None else {}),
         )
         self._send_json(HTTPStatus.CREATED, _serialize_snapshot(snap))
+
+    def _handle_pending_approval(self, query: dict[str, list[str]]) -> None:
+        self._require_query(query)
+        broker = self.server.approval_broker
+        assert broker is not None
+        self._send_json(HTTPStatus.OK, {"pending": broker.snapshot()})
+
+    def _handle_approval_decision(
+        self, approval_id: str, query: dict[str, list[str]]
+    ) -> None:
+        self._require_query(query)
+        broker = self.server.approval_broker
+        assert broker is not None
+        if not re.fullmatch(r"[0-9a-f]{32}", approval_id):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_approval", "invalid approval id"
+            )
+        payload = self._require_json_object()
+        if set(payload) != {"approved"} or type(payload["approved"]) is not bool:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_approval", "approved must be a boolean"
+            )
+        self._require_not_shutting_down()
+        if not broker.decide(approval_id, approved=payload["approved"]):
+            raise _HttpApiError(
+                HTTPStatus.CONFLICT, "approval_unavailable", "approval is no longer pending"
+            )
+        self._send_json(
+            HTTPStatus.OK, {"id": approval_id, "approved": payload["approved"]}
+        )
 
     def _handle_list_runs(self, query: dict[str, list[str]]) -> None:
         self._require_query(query, {"status"})
@@ -1140,6 +1455,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             )
         self._require_not_shutting_down()
         snap = self.server.manager.cancel_run(run_id, reason=reason.strip())
+        if self.server.approval_broker is not None:
+            self.server.approval_broker.reject_pending(run_id=run_id)
         self._send_json(HTTPStatus.OK, _serialize_snapshot(snap))
 
     def _handle_get_result(self, run_id: str, query: dict[str, list[str]]) -> None:
@@ -1948,19 +2265,43 @@ class LocalRunServer:
         *,
         exporter: RunExporter | None = None,
         owns_manager: bool | None = None,
+        approval_broker: LocalApprovalBroker | None = None,
+        providers: Sequence[ProviderChoice] | None = None,
+        default_provider_id: str | None = None,
     ) -> None:
         if not isinstance(manager, (RunManager, RunManagerProtocol)):
             raise TypeError("manager must satisfy RunManagerProtocol")
         if exporter is not None and not isinstance(exporter, RunExporter):
             raise TypeError("exporter must satisfy RunExporter")
         cfg = config if config is not None else ServerConfig()
+        if approval_broker is not None and not _is_loopback_host(cfg.host):
+            raise ValueError("local approval broker requires a loopback server")
         if owns_manager is not None:
             if type(owns_manager) is not bool:
                 raise ValueError("owns_manager must be a boolean")
             cfg = replace(cfg, owns_manager=owns_manager)
+        choices = (
+            tuple(providers)
+            if providers is not None
+            else (ProviderChoice("default", "기본 API", "서버의 기본 모델"),)
+        )
+        if not choices or any(not isinstance(item, ProviderChoice) for item in choices):
+            raise ValueError("providers must contain ProviderChoice entries")
+        if len({item.id for item in choices}) != len(choices):
+            raise ValueError("provider IDs must be unique")
+        selected = default_provider_id or next(
+            (item.id for item in choices if item.available), choices[0].id
+        )
+        default_choice = next((item for item in choices if item.id == selected), None)
+        if default_choice is None or not default_choice.available:
+            raise ValueError("default provider must be registered and available")
         self._manager = manager
         self._config = cfg
         self._exporter = exporter
+        self._approval_broker = approval_broker
+        self._providers = choices
+        self._default_provider_id = selected
+        self._provider_switching_enabled = providers is not None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._httpd: _BoundedHTTPServer | None = None
@@ -2007,6 +2348,10 @@ class LocalRunServer:
                 config=self._config,
                 exporter=self._exporter,
                 stop_event=self._stop_event,
+                approval_broker=self._approval_broker,
+                providers=self._providers,
+                default_provider_id=self._default_provider_id,
+                provider_switching_enabled=self._provider_switching_enabled,
             )
             thread = threading.Thread(
                 target=httpd.serve_forever,
@@ -2032,6 +2377,8 @@ class LocalRunServer:
             if run_mgr_shutdown:
                 self._manager_shut_down = True
         deadline = time.monotonic() + max(0.0, wait_s)
+        if self._approval_broker is not None:
+            self._approval_broker.close()
         if httpd is not None:
             try:
                 httpd.shutdown()
@@ -2061,6 +2408,7 @@ class LocalRunServer:
 __all__ = [
     "MASK",
     "LocalRunServer",
+    "ProviderChoice",
     "RunManagerProtocol",
     "ServerConfig",
     "ServerError",

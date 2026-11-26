@@ -1,6 +1,6 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-24 17:27 KST (UTC+09:00)
+수정 일시: 2026-11-25 16:00 KST (UTC+09:00)
 
 현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
@@ -23,6 +23,7 @@ Both components reuse shared contracts (`base_harness.types`, `base_harness.prot
 > **Localhost single-user trust scope (no authentication):** `LocalRunServer` implements **no authentication, bearer tokens, or multi-tenant authorization**. It assumes a single trusted local user on the loopback interface.
 
 - **Loopback bind default:** `ServerConfig.host` defaults to `"127.0.0.1"`. Non-loopback bind addresses (`0.0.0.0`, `::`, LAN/public IPs, external hostnames) are rejected with `ValueError` unless `allow_non_loopback=True` is explicitly set.
+- **Local UI request boundary:** On a loopback bind, the server requires a loopback `Host`, rejects a mismatched port, and rejects cross-site mutation requests (`Origin` mismatch or `Sec-Fetch-Site: cross-site`). The built-in `/ui` page is served only on a loopback bind and uses the same-origin run API.
 - **No arbitrary path reads:** Request payloads cannot supply `out_dir`, `path`, `file`, or `log_dir`. Query parameters containing path overrides on `/artifacts` or `/exports/*` are rejected with `400 Bad Request`, and `..` traversal segments are rejected with `403 Forbidden`.
 - **Safe artifact & export serving:** `GET /runs/{run_id}/artifacts` strips `out_dir`, `events_path`, `log_path`, and `transactions_path`, returning only basenames and API download paths. Export serving validates that the artifact is a regular non-symlink file inside the run's `out_dir`, is not a raw `.events.jsonl` / `.transactions.jsonl` / `.log` file, and for ZIP archives contains only safe relative POSIX members with no symlink attributes.
 - **Secret redaction:** Served snapshots, results, state, events, exports, and error messages mask `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key` / `X-*-Token` headers, `Bearer`/`Basic` tokens, URL userinfo, sensitive query parameters, and sensitive JSON fields (`[masked]`), while stripping host filesystem paths from errors and JSON exports.
@@ -51,6 +52,17 @@ Default bounds in `ServerConfig`:
 | `max_export_bytes` | `10_485_760` | Maximum export payload size served over HTTP |
 
 ## HTTP API Reference
+
+### `GET /ui`
+Serves the single-page local run control panel. It starts and cancels runs through the existing JSON API, then reads snapshots, events, state, and results. The page does not hold credentials or a separate scanner engine. Launch it with `examples/05_local_ui/run_ui.py` and a selected model provider. The launcher defaults to loopback target hosts; additional target hosts must be explicitly allowlisted when starting the launcher. Target URLs in a run's `scope.target_urls` narrow the seed set and hosts, but do not by themselves restrict paths on an allowed host. Set `HARNESS_ALLOWED_URL_PATHS` in the local policy environment if the scan must stay within specific URL paths.
+
+The panel displays lifecycle status and `objective_outcome` separately. `completed` means execution ended, not that the objective was achieved; without declared settlement `criteria`, the latter remains `incomplete`. The general Harness run does not register the program-owned live-browser XSS observation tools used by the dedicated XSS URL examples.
+
+When the local UI launcher supplies an approval broker, the panel displays each planner-proposed HTTP request batch before execution. The operator approves or rejects the displayed tool, method, URL, and maximum call count. A missing response expires and denies the batch. Host, path, and method policy checks remain in force after approval. The broker is memory-only and is closed with the UI server.
+
+### `GET /approvals/pending`, `POST /approvals/{id}/decision`
+
+Available only when `LocalRunServer` has an approval broker. `GET` returns `{"pending": null}` or one pending `{id, run_id, requests}` record. Each request contains `tool`, `method`, `url`, and `max_calls`; it never contains session credentials. `POST` accepts exactly `{"approved": true|false}` for the matching pending ID. The same-origin loopback request boundary also applies to decisions. A response for an expired or different pending ID is rejected.
 
 ### `POST /runs`
 Starts an iterative run via `RunManager.start_run`. Requires `Content-Type: application/json`, bounded body, and no duplicate JSON keys.

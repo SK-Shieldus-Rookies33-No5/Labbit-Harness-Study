@@ -9,7 +9,7 @@
 |---|---|
 | `src/base_harness/` | 워커 CLI `run-worker`, 실행 명세 CLI `run-plan`, 하네스 라이브러리 |
 | [experiments/](experiments/README.md) | 플래너와 워커가 수행할 실행 명세 JSON (`run-plan` 입력) |
-| [examples/](examples/README.md) | 한국어 매뉴얼, 단계별 사용법 스크립트 (`01_http_tools` … `04_reporting`), XSS URL 점검 실행기, CLI 입력 `scan-plan.json` |
+| [examples/](examples/README.md) | 한국어 매뉴얼, 단계별 사용법 스크립트 (`01_http_tools` … `05_local_ui`), XSS URL 점검 실행기, CLI 입력 `scan-plan.json` |
 | [approvals/](approvals/) | 파일 방식 승인의 형식 예시 (`app.py` 자동 탐색은 파일 없이 시작 가능) |
 | `providers/` | 모델 설정 `provider-1` JSON (비밀값 없음, `api_key_env`는 환경 변수 **이름**) |
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
@@ -45,6 +45,8 @@ uv run python app.py experiments/local-baseline.json  # 루트 진입점으로 l
 uv run python app.py experiments/local-baseline.json --auto-approve-in-scope
                                                            # allowed_hosts 내 권한 요청 자동 승인
 uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"               # 단일 CLI 실행 (결과는 runs/)
+PYTHONPATH=src .venv/bin/python examples/05_local_ui/run_ui.py \
+    --provider-file providers/basalt.json                                      # 로컬 점검 화면
 ```
 
 학습용 단계별 스크립트(HTTP 도구 → 프록시 증거 → planner 라운드 → 보고서 내보내기)는
@@ -153,6 +155,12 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 2. 환경 변수 `LLM_PROVIDER_FILE`
 3. 둘 다 없으면 오류로 종료한다. 암묵적 기본 provider는 없다.
 
+예외적으로 `examples/05_local_ui/run_ui.py`는 화면에서 실행별 API를 고를 수 있도록
+저장소의 provider 목록을 등록하고, 설정된 첫 API를 기본으로 표시한다. 이 선택은
+`HarnessConfig.from_env()`나 다른 CLI의 provider 선택 규칙을 변경하지 않는다.
+로컬 예시(`providers/local-openai-compatible.json`)는 LM Studio 등 OpenAI 호환 서버가
+실행 중이어야 하며, 실제 서버의 모델 ID로 `model` 값을 수정해야 한다.
+
 **상대 경로**는 `.env` 위치가 아니라 프로세스의 현재 작업 디렉터리(CWD) 기준으로 해석한다.
 
 **비밀값 해석**: API 키는 `env[api_key_env]`에서만 읽으며 비었거나 없으면 실행하지
@@ -243,7 +251,7 @@ tests/            모듈별 test_<module>.py
 
 ## 의존 규칙
 
-1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
+1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools`, `xss_workflow` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
 2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 공유 모듈만 import한다. **서로를 import하지 않는다.**
    예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
 3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.

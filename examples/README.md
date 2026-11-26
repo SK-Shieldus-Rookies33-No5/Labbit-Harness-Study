@@ -1,7 +1,7 @@
 # 예제 사용자 매뉴얼
 
-이 폴더는 하네스의 공개 API를 **짧은 사용법 스크립트 4개**로 보여 줍니다. 스크립트는 로컬 데모 서버를
-띄우지 않고, 가짜 모델도 쓰지 않습니다. **직접 지정한 대상(`--target`)에 실제 API를 호출**합니다.
+이 폴더는 하네스의 공개 API와 로컬 UI 실행을 **사용법 예제 5개**로 보여 줍니다. 점검 예제는 가짜 모델을
+쓰지 않으며, **직접 지정한 대상에 실제 API를 호출**합니다. 5단계는 로컬 제어 화면을 띄웁니다.
 
 > **권한 안내**: `--target`에는 점검 권한이 있는 대상만 지정하세요. 권한 확인은 전적으로 사용자 책임입니다.
 > 스크립트는 지정한 호스트만 `allowed_hosts`로 허용하며, 외부 대상은 기본값에 없습니다.
@@ -23,6 +23,7 @@ uv sync     # 의존성 설치
 | 2 | `02_proxy_evidence/proxy_evidence.py` | 포워드 프록시 캡처 → 영구 검색 → 증거 스냅샷 | 권한 있는 **http://** URL |
 | 3 | `03_planner/planner_rounds.py` | 반복 플래너 실행, 예산, 종료 코드 | 대상 URL + provider JSON + API 키 환경 변수 |
 | 4 | `04_reporting/reporter_workflow.py` | 끝난 실행에서 검색 → 바인딩 → 리비전 → 내보내기 | 기존 run 폴더(예: 3단계 산출물) |
+| 5 | `05_local_ui/run_ui.py` | 로컬 웹 화면에서 목표·URL·API 선택 → 플래너/워커 반복 실행과 결과 확인 | 로컬 모델 서버 또는 API 키 환경 변수 |
 
 각 스크립트는 `examples/` 안의 다른 모듈을 import하지 않는 독립 파일입니다.
 
@@ -139,6 +140,55 @@ uv run python examples/04_reporting/reporter_workflow.py --run-dir runs/examples
 산출물(`--out-dir`, 기본 `<run-dir>/reporting-example`): `run-report.md`, `run-report.json`,
 `run.vulnerabilities.csv`, `run.evidence.zip`(`manifest.json`, 취약점·증거 JSON), `revisions/`.
 **입력 run 폴더는 수정하지 않습니다.** 복원은 보고에 필요한 부분만이라 라운드 상태 등은 담기지 않습니다.
+
+---
+
+## 5단계 — 로컬 점검 화면
+
+아래 명령으로 LABBIT 화면을 시작하고, 실행마다 화면의 API 목록에서 공급자를 선택합니다.
+OpenAI·Basalt 등 외부 API는 해당 provider JSON의 `api_key_env`가 가리키는 환경 변수에
+키가 있을 때만 선택할 수 있습니다. 키와 API 주소는 브라우저로 전송하지 않습니다.
+로컬 LM Studio 예시는 `providers/local-openai-compatible.json`에 있으며, 실제 로컬 서버에서
+사용하는 모델 ID로 `model` 값을 바꾸고 서버를 실행해야 합니다. 목록의 '사용 가능'은
+설정 상태를 뜻하며 모델 서버와의 연결을 미리 확인한 결과는 아닙니다.
+`ui.html` 파일을 직접 열면(`file://`) 서버 API가 없으므로 `Failed to fetch`가 납니다.
+`--use-proxy`를 붙이면 워커 HTTP 도구의 트래픽을 실행별 하네스 프록시로 기록합니다. 이 옵션은
+기존 브라우저의 로그인 쿠키를 가져오지 않습니다. 로그인된 PHP 실습 대상은 UI의 선택형
+`PHPSESSID 값` 칸에 **값만** 입력할 수 있습니다. 전체 `Cookie:` 헤더나 다른 쿠키는 입력하지 마세요.
+입력값은 한 실행의 단일 origin에만 연결되고, 화면 입력란은 제출 시 비워집니다. 쿠키 값은 모델의
+목표/메타데이터·실행 기록에 넣지 않으며 실행 종료 시 인증 컨텍스트를 지웁니다. 여러 origin을 한 번에
+점검할 때는 이 칸을 사용할 수 없습니다. PHPSESSID를 자동으로 XSS 점검에 연결하려면
+`examples/check_xss_auto.py`의 전용 브라우저 로그인·프록시 캡처 흐름을 사용하세요.
+
+```bash
+PYTHONPATH=src .venv/bin/python examples/05_local_ui/run_ui.py \
+    --allowed-host lab.example:8443
+```
+
+처음 선택할 API는 `--provider-file providers/<name>.json` 또는 `LLM_PROVIDER_FILE`로
+지정할 수 있습니다. 추가 OpenAI 호환 API는 `--provider custom=providers/custom.json`처럼
+등록합니다. 화면에서는 서버에 등록된 공급자만 선택할 수 있고, 각 실행을 시작하기 전에
+공급자를 바꿀 수 있습니다. 기존 CLI와 달리 이 UI 실행기에는 번들 로컬 API 예시가 있습니다.
+화면은 `127.0.0.1`의 임의 포트에 열립니다. 대상이 로컬 외부 호스트이면 `--allowed-host lab.example:8443`을
+반복해 추가하세요. 실제 점검 URL과 목표, 라운드·작업 수·총 단계·도구 호출 상한은 화면에서 입력합니다. 실행을 취소할 수 있고,
+현재 라운드·도구 호출·이벤트와 최종 `objective_outcome`·`stop_reason`을 확인할 수 있습니다.
+플래너가 HTTP 요청을 계획하면 화면에 도구·메서드·대상 경로·최대 호출 횟수가 표시됩니다. 해당 요청을
+검토해 승인하거나 거절해야 실행이 이어집니다. 응답하지 않으면 제한 시간이 지난 뒤 거절됩니다.
+
+입력 URL은 탐색의 시작점이며, 호스트 안의 모든 경로를 자동으로 제한하지 않습니다. 특정 URL 경로만
+허용하려면 로컬 `HARNESS_ALLOWED_URL_PATHS` 정책을 별도로 지정하세요. 모델·도구 사용량은 화면의 예산과
+`RunConstraints` 기본 시간 상한으로 제한됩니다. 일반 점검에서 성공 기준 `criteria`가 없으면 엔진이
+완료돼도 목표 결과는 `incomplete`입니다. 화면의 고급 JSON 칸에 검증 가능한 산출물 기준을 넣어야
+`achieved`가 가능합니다. XSS 브라우저 실행 검증을 선택하면 하네스가 검증 도구의 실행 증거를 기본
+기준으로 추가합니다. 같은 워커의 HTTP·브라우저 증거로 `XSS_BROWSER_EXECUTION`이 확인된 `FAIL`만
+목표 달성으로 처리하며, `PASS`나 `REVIEW`는 이 실행 목표를 달성한 것으로 표시하지 않습니다.
+이 화면의 승인은 표시된 요청 묶음에만 적용되며, 하네스의 허용 호스트·경로·메서드 정책도 계속 적용됩니다.
+XSS 브라우저 실행 검증은 화면에서 별도로 선택합니다. 선택은 입력한 대상 GET이 반복 조회해도 상태를
+바꾸지 않는다는 확인을 뜻합니다. 브라우저는 해당 대상 경로와 화면에서 지정한 정적 파일 경로만
+읽습니다. 버전 쿼리가 붙은 폰트는 `/fonts/file.woff2?v=4.7.0`처럼 정확한 경로를 별도 칸에
+입력합니다. 외부 CSS·폰트가 필요하면 정확한 HTTPS origin을 최대 4개 입력할 수 있습니다.
+차단된 자산이나 검증 증거가 남으면 결과는 `REVIEW`이며, 이 경우 허용 경로를 검토해 다시 실행하세요.
+기존 `check_xss_url.py`와 `explore_xss_url.py`는 전용 CLI 점검에도 사용할 수 있습니다.
 
 ---
 

@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>LABBIT · Local Console</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+      font-synthesis: none;
+      --bg: #080c12;
+      --panel: #101822;
+      --panel-deep: #0b121b;
+      --panel-raised: #17232f;
+      --line: #293846;
+      --line-soft: #1b2935;
+      --text: #f0f6f8;
+      --muted: #a2b4c0;
+      --quiet: #748998;
+      --accent: #94f2d1;
+      --accent-strong: #60d9b4;
+      --blue: #9bbcff;
+      --amber: #f3c57c;
+      --red: #ff9a9f;
+      color: var(--text);
+      background: var(--bg);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-width: 320px;
+      min-height: 100vh;
+      background:
+        radial-gradient(ellipse 52% 32% at 50% -9%, rgba(52, 118, 131, .18), transparent 75%),
+        radial-gradient(ellipse 48% 36% at 95% 90%, rgba(41, 67, 112, .09), transparent 80%),
+        var(--bg);
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      opacity: .22;
+      background-image: radial-gradient(rgba(139, 181, 195, .21) .6px, transparent .7px);
+      background-size: 24px 24px;
+      mask-image: linear-gradient(to bottom, black, transparent 64%);
+    }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: .48; }
+    ::selection { background: rgba(154, 235, 197, .3); color: white; }
+    .shell { width: min(1008px, calc(100% - 64px)); margin: 0 auto; padding: 0 0 80px; }
+    .topline {
+      min-height: 74px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 20px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .brand { display: inline-flex; align-items: center; gap: 12px; color: var(--text); font-size: 18px; font-weight: 840; letter-spacing: .095em; }
+    .mark {
+      display: inline-grid;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      border: 1px solid rgba(154, 235, 197, .48);
+      border-radius: 9px;
+      color: var(--accent);
+      background: linear-gradient(135deg, rgba(154, 235, 197, .17), rgba(85, 142, 169, .04));
+      box-shadow: inset 0 1px rgba(255, 255, 255, .09), 0 0 24px rgba(105, 213, 167, .12);
+      font-size: 21px;
+      line-height: 1;
+    }
+    .local {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: #c5d5df;
+      border: 1px solid var(--line);
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: rgba(20, 33, 44, .72);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .08em;
+    }
+    .local::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-strong); box-shadow: 0 0 12px var(--accent-strong); }
+    .top-controls { display: flex; align-items: center; gap: 12px; }
+    .provider-switch { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .provider-switch label { margin: 0; color: var(--quiet); font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .1em; }
+    .provider-switch select { width: 194px; min-height: 35px; padding: 6px 27px 6px 11px; border-radius: 8px; font-size: 11px; background-position: calc(100% - 15px) 14px, calc(100% - 10px) 14px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+    .hero { margin: 39px 0 26px; }
+    .eyebrow { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 780; letter-spacing: .18em; }
+    h1 { margin: 11px 0 5px; font-size: clamp(42px, 5vw, 58px); line-height: 1; font-weight: 760; letter-spacing: -.065em; }
+    .hero p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
+    .stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 17px; border: 1px solid var(--line); border-radius: 11px; overflow: hidden; background: rgba(12, 20, 29, .88); }
+    .stage { position: relative; display: flex; align-items: center; gap: 12px; padding: 13px 17px; min-width: 0; color: var(--quiet); font-size: 11px; font-weight: 720; letter-spacing: .08em; }
+    .stage + .stage { border-left: 1px solid var(--line-soft); }
+    .stage-index { color: #7898a8; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+    .stage.active { color: var(--text); background: linear-gradient(90deg, rgba(96, 217, 180, .13), rgba(96, 217, 180, .015)); }
+    .stage.active::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 2px; background: var(--accent); }
+    .stage.active .stage-index, .stage.done .stage-index { color: var(--accent); }
+    .stage.done { color: #9cbaaf; }
+    .layout { display: grid; gap: 19px; align-items: start; }
+    .panel {
+      position: relative;
+      min-width: 0;
+      overflow: hidden;
+      background: linear-gradient(160deg, rgba(25, 37, 49, .92), rgba(14, 22, 31, .96) 62%);
+      border: 1px solid var(--line);
+      border-radius: 13px;
+      box-shadow: 0 17px 50px rgba(0, 0, 0, .2), inset 0 1px rgba(255, 255, 255, .025);
+    }
+    .form-panel { padding: 25px 29px 22px; }
+    .form-panel::before, .status-panel::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 2px;
+      background: linear-gradient(90deg, var(--accent), rgba(141, 187, 255, .45) 58%, transparent);
+      opacity: .82;
+    }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 21px; }
+    h2 { margin: 0; font-size: 16px; font-weight: 730; letter-spacing: -.015em; }
+    .micro { color: var(--quiet); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; font-weight: 650; letter-spacing: .07em; }
+    label { display: block; margin-bottom: 9px; color: #d7e3e9; font-size: 12px; font-weight: 720; letter-spacing: .012em; }
+    .field + .field { margin-top: 21px; }
+    .primary-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+    .primary-fields .field + .field, .config-grid .field + .field { margin-top: 0; }
+    .primary-fields textarea { min-height: 118px; }
+    .primary-fields .hint { max-width: 38ch; }
+    textarea, select, input[type="number"], input[type="password"] {
+      width: 100%;
+      color: var(--text);
+      border: 1px solid #314352;
+      border-radius: 9px;
+      background: #0b141d;
+      outline: none;
+      transition: border-color .16s, box-shadow .16s, background .16s;
+    }
+    textarea { resize: vertical; min-height: 96px; padding: 12px 13px; line-height: 1.55; }
+    #targets { min-height: 118px; }
+    select, input[type="number"], input[type="password"] { min-height: 43px; padding: 10px 12px; }
+    select { padding-right: 32px; appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 19px) 18px, calc(100% - 14px) 18px; background-size: 5px 5px; background-repeat: no-repeat; }
+    select option { background: #101a24; color: var(--text); }
+    textarea::placeholder, input::placeholder { color: #788b9e; opacity: 1; }
+    textarea:focus, input:focus, select:focus { border-color: var(--accent-strong); box-shadow: 0 0 0 3px rgba(105, 213, 167, .13); background-color: #101c25; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .hint { color: var(--quiet); font-size: 11px; line-height: 1.55; margin-top: 7px; }
+    .hint code, .advanced code { color: #b5ddff; }
+    .limits { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+    .advanced { margin-top: 21px; border: 1px solid var(--line); border-radius: 9px; padding: 13px 14px; background: rgba(9, 18, 27, .66); }
+    .advanced summary { cursor: pointer; color: #c7d9e6; font-weight: 680; font-size: 12px; }
+    .advanced textarea { min-height: 86px; margin-top: 12px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .advanced[hidden] { display: none; }
+    .run-options { margin-top: 22px; padding: 0; }
+    .run-options > summary { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 15px 17px; list-style: none; }
+    .run-options > summary::-webkit-details-marker { display: none; }
+    .run-options > summary::after { content: "+"; margin-left: auto; color: var(--accent); font: 18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .run-options[open] > summary::after { content: "−"; }
+    .run-options[open] > summary { border-bottom: 1px solid var(--line-soft); }
+    .config-summary-meta { color: var(--quiet); font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .07em; }
+    .config-body { padding: 20px 19px 18px; }
+    .config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px; }
+    .config-column { display: grid; align-content: start; gap: 22px; }
+    .config-column .advanced { margin-top: 0; }
+    .check-label { display: flex; align-items: center; gap: 11px; margin-bottom: 0; line-height: 1.45; }
+    .check-label input { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--accent-strong); }
+    .xss-options textarea { min-height: 64px; }
+    .criteria-note { color: #d8bd8b; background: rgba(160, 113, 47, .11); border: 1px solid rgba(243, 197, 124, .18); border-radius: 9px; padding: 11px 12px; }
+    .actions { display: flex; gap: 10px; margin-top: 21px; }
+    .primary, .secondary { min-height: 44px; border-radius: 9px; border: 1px solid transparent; padding: 10px 18px; font-weight: 780; font-size: 12px; transition: background .16s, border-color .16s, transform .16s; }
+    .primary { flex: 1; color: #0b1b19; background: var(--accent); box-shadow: 0 7px 20px rgba(105, 213, 167, .12); }
+    .primary:hover:not(:disabled) { background: #b8f8d8; transform: translateY(-1px); }
+    .secondary { color: #f5b6b9; background: rgba(208, 85, 95, .07); border-color: rgba(255, 154, 159, .24); }
+    .secondary:hover:not(:disabled) { background: rgba(208, 85, 95, .14); }
+    .note { margin: 19px 0 0; padding-top: 15px; border-top: 1px solid var(--line-soft); font-size: 11px; line-height: 1.6; color: var(--quiet); }
+    .right { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 18px; align-items: start; scroll-margin-top: 28px; }
+    .status-panel, .approval-panel, .events-panel, .result-panel { padding: 25px 27px; }
+    .status-panel, .events-panel { min-height: 236px; }
+    .approval-panel { grid-column: 1 / -1; scroll-margin-top: 28px; }
+    .result-panel { grid-column: 1 / -1; }
+    .approval-panel { border-color: rgba(243, 197, 124, .4); background: linear-gradient(150deg, #272316, #171c21); }
+    .approval-panel[hidden] { display: none; }
+    .approval-intro { color: #d5c2a4; margin: 0 0 12px; font-size: 12px; line-height: 1.6; }
+    .approval-list { list-style: none; padding: 0; margin: 0; }
+    .approval-list li { padding: 11px 12px; background: rgba(12, 19, 24, .68); border: 1px solid rgba(243, 197, 124, .2); border-radius: 9px; font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+    .approval-list li + li { margin-top: 8px; }
+    .approval-list strong { display: block; color: var(--amber); margin-bottom: 3px; }
+    .approval-actions { display: flex; gap: 9px; margin-top: 15px; }
+    .approval-actions button { flex: 1; }
+    .status-top { display: flex; justify-content: space-between; align-items: start; gap: 14px; }
+    .badge { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 7px 11px; background: #23303b; color: #c2d0da; font-size: 11px; font-weight: 740; white-space: nowrap; }
+    .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .badge.running { color: #9dc9ff; background: rgba(92, 152, 217, .14); }
+    .badge.achieved { color: #a1edc6; background: rgba(84, 185, 131, .14); }
+    .badge.incomplete, .badge.failed, .badge.cancelled { color: #ffc1a2; background: rgba(219, 123, 87, .12); }
+    .status-message { color: var(--muted); margin: 14px 0 0; line-height: 1.6; font-size: 12px; }
+    .run-id { color: var(--quiet); margin: 10px 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; overflow-wrap: anywhere; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; margin-top: 22px; }
+    .stat { background: rgba(7, 15, 23, .74); border: 1px solid var(--line-soft); border-radius: 9px; padding: 12px 13px; }
+    .stat strong { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 24px; font-weight: 650; color: #e6f9f1; line-height: 1.15; }
+    .stat span { display: block; margin-top: 5px; font-size: 10px; color: var(--quiet); }
+    .events { margin: 0; padding: 0; list-style: none; max-height: 360px; overflow: auto; }
+    .events li { position: relative; border-top: 1px solid var(--line-soft); padding: 12px 0 12px 21px; }
+    .events li:first-child { border-top: 0; }
+    .event-name { display: flex; gap: 8px; align-items: center; color: #d8e7ed; font-weight: 700; font-size: 12px; }
+    .event-name::before { content: ""; position: absolute; left: 1px; top: 18px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-strong); box-shadow: 0 0 0 4px rgba(105, 213, 167, .09); }
+    .event-meta { display: block; color: var(--quiet); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; margin: 4px 0 0; overflow-wrap: anywhere; }
+    .event-data { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 6px 0 0; overflow-wrap: anywhere; }
+    .empty { color: var(--quiet); font-size: 12px; line-height: 1.6; padding: 8px 0; }
+    .events li.empty { padding-left: 0; }
+    .result-panel[hidden] { display: none; }
+    .outcome { font-size: 18px; font-weight: 780; color: var(--accent); margin: 0 0 15px; }
+    .result-line { margin: 8px 0; color: var(--muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+    .finding-title { font-size: 11px; font-weight: 740; letter-spacing: .04em; color: #d6e5eb; margin: 22px 0 9px; }
+    .finding-list { margin: 0; padding-left: 19px; color: #c1d2dc; line-height: 1.7; font-size: 12px; }
+    .finding-list li + li { margin-top: 6px; }
+    .error { color: #ffc3c5; background: rgba(179, 64, 79, .13); border: 1px solid rgba(255, 154, 159, .25); border-radius: 9px; padding: 10px 12px; margin-top: 16px; font-size: 12px; line-height: 1.5; }
+    .error[hidden] { display: none; }
+    @media (max-width: 800px) { .primary-fields, .config-grid, .right { grid-template-columns: 1fr; } .hero { margin-top: 34px; } }
+    @media (max-width: 560px) {
+      .shell { width: calc(100% - 26px); padding-bottom: 42px; }
+      .topline { min-height: 68px; }
+      .brand { font-size: 16px; }
+      .hero { margin: 29px 0 23px; }
+      h1 { font-size: 48px; }
+      .form-panel, .status-panel, .approval-panel, .events-panel, .result-panel { padding: 19px; }
+      .limits { gap: 10px; }
+      .actions { flex-wrap: wrap; }
+      .primary, .secondary { flex: 1 1 120px; }
+    }
+    /* Desktop console masthead and input surface */
+    .hero { position: relative; isolation: isolate; overflow: hidden; margin: 20px 0 18px; padding: 30px 32px; border: 1px solid #324944; border-radius: 14px; background: linear-gradient(105deg,#142822,#0d1a1b 52%,#10282b); }
+    .hero h1 { margin: 0 0 8px; line-height: .98; letter-spacing: -.055em; }
+    .signal { position: absolute; z-index: -1; inset: 0 0 0 42%; overflow: hidden; background-image: radial-gradient(#70998b66 1px,transparent 1px); background-size: 14px 14px; mask-image: linear-gradient(90deg, transparent,black 32%); }
+    .signal::before { content: ""; position: absolute; width: 135%; height: 270%; top: -96%; right: -22%; transform: rotate(-19deg); background: repeating-radial-gradient(ellipse at center,transparent 0 9px,#9ae2c866 10px,transparent 11px 17px); }
+    .stages { border: 0; background: transparent; gap: 10px; border-radius: 0; }
+    .stage, .stage + .stage { padding: 10px 0; border: 0; border-bottom: 1px solid var(--line); }
+    .stage.active { color: var(--accent); background: none; border-color: var(--accent); }
+    .stage.active::before { display: none; }
+    .panel { background: linear-gradient(130deg,#17212b,#101821 72%); }
+    .form-panel::before, .status-panel::before { display: none; }
+    .primary-fields label { font-size: 14px; }
+    .primary-fields textarea { background-color: #0a1118; }
+    .primary-fields .hint { max-width: none; }
+    .actions { justify-content: flex-end; align-items: center; }
+    .actions .primary { order: 2; flex: 0 0 auto; min-width: 142px; }
+    .actions .primary::after { content: " →"; }
+    .actions .secondary { flex: 0 0 auto; }
+    .status-panel, .events-panel { min-height: 188px; }
+    .stats { border-top: 1px solid var(--line); padding-top: 16px; }
+    .stat { background: transparent; border: 0; border-radius: 0; padding: 0 12px; }
+    .stat:first-child { padding-left: 0; }
+    .stat + .stat { border-left: 1px solid var(--line); }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="topline"><div class="brand"><span class="mark" aria-hidden="true">◉</span><span>LABBIT</span></div><div class="top-controls"><span class="local">LOCAL CONSOLE</span><div class="provider-switch"><label for="provider">MODEL</label><select id="provider" form="run-form" aria-describedby="provider-description"><option value="">서버 기본 모델</option></select><span id="provider-description" class="sr-only" aria-live="polite">사용할 API 연결을 불러오는 중입니다.</span></div></div></div>
+    <header class="hero">
+      <div class="signal" aria-hidden="true"></div>
+      <h1>INPUT</h1>
+      <p>대상과 점검 목표를 입력하세요.</p>
+    </header>
+    <nav class="stages" aria-label="점검 단계">
+      <div class="stage active" data-stage="0" aria-current="step"><span class="stage-index">01</span><span>INPUT</span></div>
+      <div class="stage" data-stage="1"><span class="stage-index">02</span><span>EXECUTION</span></div>
+      <div class="stage" data-stage="2"><span class="stage-index">03</span><span>EVIDENCE</span></div>
+    </nav>
+    <div class="layout">
+      <section class="panel form-panel" aria-labelledby="form-title">
+        <div class="panel-head"><h2 id="form-title">점검 설정</h2></div>
+        <form id="run-form" autocomplete="off">
+          <div class="primary-fields">
+            <div class="field"><label for="objective">목표</label><textarea id="objective" required maxlength="2000" placeholder="이번 점검에서 확인할 내용을 적어주세요"></textarea><div class="hint">확인할 결과와 종료 기준을 적어주세요.</div></div>
+            <div class="field"><label for="targets">대상 URL</label><textarea id="targets" required spellcheck="false" placeholder="https://example.test/search?q=test&#10;https://example.test/items"></textarea><div class="hint">한 줄에 하나씩 입력합니다. URL에 비밀번호·토큰을 넣지 마세요.</div></div>
+          </div>
+          <details id="run-options" class="advanced run-options"><summary><span>검증 및 실행 설정</span><span class="config-summary-meta">SESSION / BROWSER / BUDGET</span></summary>
+            <div class="config-body"><div class="config-grid"><div class="config-column">
+          <div class="field"><label for="phpsessid">PHPSESSID <span class="micro">선택</span></label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="쿠키 값만 입력"><div class="hint">로그인이 필요한 대상에 사용합니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더를 제외한 값만 입력하세요. 같은 출처의 대상 URL에만 적용됩니다.</div></div>
+          <div class="field"><label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">XSS 브라우저 실행 검증 사용</label><div class="hint">입력한 대상 URL의 GET을 여러 번 조회해도 상태가 바뀌지 않음을 확인한 경우에만 선택하세요. 브라우저는 입력한 대상과 허용된 정적 자산만 읽습니다.</div>
+            <details id="xss-options" class="advanced xss-options" hidden><summary>브라우저가 읽을 정적 자산</summary>
+              <label for="xss-static-paths" class="hint">같은 출처의 정적 파일 경로 · 한 줄에 하나</label><textarea id="xss-static-paths" spellcheck="false" placeholder="/static/app.js&#10;/static/app.css"></textarea>
+              <label for="xss-versioned-fonts" class="hint">버전 쿼리가 있는 폰트 · 정확한 경로와 버전만</label><textarea id="xss-versioned-fonts" spellcheck="false" placeholder="/fonts/fontawesome-webfont.woff2?v=4.7.0"></textarea>
+              <label for="xss-external-origins" class="hint">외부 CSS·폰트 출처 · 정확한 HTTPS origin만</label><textarea id="xss-external-origins" spellcheck="false" placeholder="https://fonts.googleapis.com&#10;https://fonts.gstatic.com"></textarea>
+              <div class="hint">필요한 파일만 지정하세요. 차단된 요청은 결과에 표시되며 XSS 실행 판정에는 사용하지 않습니다.</div>
+            </details>
+          </div>
+          </div><div class="config-column">
+          <div class="field"><div class="limits"><div><label for="rounds">최대 라운드</label><input id="rounds" type="number" min="0" max="20" step="1" value="0"><div class="hint">0 = 시간·호출 예산 내 자동</div></div><div><label for="intents">최대 작업 수</label><input id="intents" type="number" min="1" max="50" step="1" value="16"><div class="hint">후보별 워커 작업 상한</div></div><div><label for="steps">총 단계 예산</label><input id="steps" type="number" min="1" max="200" step="1" value="80"><div class="hint">플래너와 워커가 함께 사용</div></div><div><label for="calls">최대 도구 호출</label><input id="calls" type="number" min="1" max="300" step="1" value="60"><div class="hint">예산에 도달하면 종료</div></div></div></div>
+          <details class="advanced"><summary>성공 기준 · 고급 JSON</summary><label for="criteria" class="hint">하네스의 <code>criteria</code> 형식을 입력하세요.</label><textarea id="criteria" spellcheck="false" placeholder='{"rules":[{"artifact":"public_evidence_inventory","kind":"csv","columns":["snapshot_id"],"producer":"evidence_inventory"}]}'></textarea><div class="hint">위 예시는 증거 스냅샷 목록을 필수 산출물로 요구합니다. 목표에 맞는 검증 가능한 산출물 기준을 사용하세요.</div></details>
+          </div></div><p id="criteria-note" class="hint criteria-note">일반 점검은 성공 기준이 비어 있으면 목표 달성을 판정할 수 없습니다. XSS 브라우저 검증을 선택하면 검증 도구의 실행 증거가 기본 성공 기준으로 적용됩니다.</p></div>
+          </details>
+          <div class="actions"><button class="primary" id="start" type="submit">점검 시작</button><button class="secondary" id="cancel" type="button" disabled>실행 취소</button></div>
+          <div id="form-error" class="error" role="alert" hidden></div>
+        </form>
+        <p class="note">입력한 URL에서 점검을 시작합니다. 허용 호스트 안에서 조사할 경로와 승인 범위는 서버 설정을 따릅니다.</p>
+      </section>
+      <div class="right">
+        <section class="panel status-panel" aria-labelledby="status-title">
+          <div class="status-top"><h2 id="status-title">실행 상태</h2><span id="badge" class="badge">대기 중</span></div>
+          <p id="status-message" class="status-message">목표와 URL을 입력하면 실행 상태가 여기에 표시됩니다.</p>
+          <p id="run-id" class="run-id" hidden></p>
+          <div class="stats"><div class="stat"><strong id="round-stat">—</strong><span>진행 라운드</span></div><div class="stat"><strong id="calls-stat">—</strong><span>도구 호출</span></div><div class="stat"><strong id="findings-stat">—</strong><span>발견 항목</span></div></div>
+        </section>
+        <section class="panel events-panel" aria-labelledby="events-title"><div class="panel-head"><h2 id="events-title">진행 기록</h2></div><ol id="events" class="events" aria-live="polite"><li class="empty">아직 실행 기록이 없습니다.</li></ol></section>
+        <section id="approval-panel" class="panel approval-panel" aria-labelledby="approval-title" aria-live="polite" hidden>
+          <div class="panel-head"><h2 id="approval-title">요청 승인 대기</h2><span class="micro">직접 확인</span></div>
+          <p class="approval-intro">하네스가 아래 범위의 요청을 실행하려고 합니다. 대상·메서드·횟수를 확인한 뒤 결정하세요.</p>
+          <ul id="approval-list" class="approval-list"></ul>
+          <div class="approval-actions"><button id="approval-reject" class="secondary" type="button">거절</button><button id="approval-accept" class="primary" type="button">이 요청 승인</button></div>
+        </section>
+        <section id="result-panel" class="panel result-panel" aria-labelledby="result-title" hidden><div class="panel-head"><h2 id="result-title">점검 결과</h2></div><p id="outcome" class="outcome"></p><p id="stop-reason" class="result-line"></p><p id="run-error" class="result-line" hidden></p><p id="synthesis" class="result-line"></p><h3 class="finding-title">발견 항목</h3><ul id="finding-list" class="finding-list"></ul></section>
+      </div>
+    </div>
+  </main>
+  <script>
+    (() => {
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const form = $("run-form");
+      const start = $("start");
+      const cancel = $("cancel");
+      const provider = $("provider");
+      const stages = [...document.querySelectorAll(".stage")];
+      const badge = $("badge");
+      const events = $("events");
+      const approvalPanel = $("approval-panel");
+      const approvalList = $("approval-list");
+      const approvalAccept = $("approval-accept");
+      const approvalReject = $("approval-reject");
+      let runId = null;
+      let cursor = 0;
+      let pollTimer = null;
+      let polling = false;
+      let terminalSeen = false;
+      let pendingApprovalId = null;
+      let approvalBusy = false;
+      const providerCatalog = new Map();
+
+      function setText(id, value) { $(id).textContent = value == null ? "" : String(value); }
+      function setStage(index) {
+        for (const [position, stage] of stages.entries()) {
+          stage.classList.toggle("active", position === index);
+          stage.classList.toggle("done", position < index);
+          if (position === index) stage.setAttribute("aria-current", "step");
+          else stage.removeAttribute("aria-current");
+        }
+      }
+      function showError(message) { const el = $("form-error"); el.textContent = message; el.hidden = false; }
+      function clearError() { const el = $("form-error"); el.hidden = true; el.textContent = ""; }
+      function setBadge(label, kind) { badge.textContent = label; badge.className = "badge" + (kind ? " " + kind : ""); }
+      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; cancel.disabled = !isBusy || !runId; }
+      function showProviderDescription() {
+        const choice = providerCatalog.get(provider.value);
+        const description = choice
+          ? (choice.description || [choice.kind, choice.model].filter(Boolean).join(" · "))
+          : "서버에서 설정한 기본 모델을 사용합니다.";
+        setText("provider-description", description);
+        provider.title = description;
+      }
+      async function loadProviders() {
+        try {
+          const catalog = await request("/providers");
+          if (!Array.isArray(catalog.providers)) throw new Error("제공자 목록 형식이 올바르지 않습니다.");
+          providerCatalog.clear();
+          provider.replaceChildren(new Option("서버 기본 모델", ""));
+          for (const choice of catalog.providers) {
+            if (!choice || typeof choice.id !== "string" || !choice.id ||
+                typeof choice.label !== "string" || !choice.label) continue;
+            providerCatalog.set(choice.id, choice);
+            const option = new Option(choice.label + (choice.available ? "" : " · 설정 필요"), choice.id);
+            option.disabled = choice.available !== true;
+            provider.append(option);
+          }
+          if (providerCatalog.get(catalog.default_provider)?.available === true)
+            provider.value = catalog.default_provider;
+          showProviderDescription();
+        } catch {
+          setText("provider-description", "API 목록을 불러오지 못했습니다. 서버 기본 모델로 계속할 수 있습니다.");
+        }
+      }
+      function stopPolling() { if (pollTimer !== null) clearInterval(pollTimer); pollTimer = null; }
+      function renderApproval(pending) {
+        if (!pending || pending.run_id !== runId || typeof pending.id !== "string" || !Array.isArray(pending.requests)) {
+          pendingApprovalId = null;
+          approvalList.replaceChildren();
+          approvalPanel.hidden = true;
+          approvalBusy = false;
+          return;
+        }
+        if (pendingApprovalId === pending.id) {
+          setBadge("승인 대기", "running");
+          setText("status-message", "요청 범위를 확인하고 승인 또는 거절해 주세요.");
+          return;
+        }
+        pendingApprovalId = pending.id;
+        approvalBusy = false;
+        approvalAccept.disabled = false;
+        approvalReject.disabled = false;
+        approvalList.replaceChildren();
+        for (const item of pending.requests) {
+          const row = document.createElement("li");
+          const heading = document.createElement("strong");
+          heading.textContent = `${item.method || "?"} · ${item.tool || "도구"} · 최대 ${item.max_calls ?? "?"}회`;
+          const target = document.createElement("span");
+          target.textContent = String(item.url || "대상 주소 없음");
+          row.append(heading, target);
+          approvalList.append(row);
+        }
+        approvalPanel.hidden = false;
+        setBadge("승인 대기", "running");
+        setText("status-message", "요청 범위를 확인하고 승인 또는 거절해 주세요.");
+        approvalPanel.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      async function decideApproval(approved) {
+        const approvalId = pendingApprovalId;
+        const activeRunId = runId;
+        if (!approvalId || !activeRunId || terminalSeen || approvalBusy) return;
+        approvalBusy = true;
+        approvalAccept.disabled = true;
+        approvalReject.disabled = true;
+        try {
+          await request(`/approvals/${encodeURIComponent(approvalId)}/decision`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ approved })
+          });
+          if (runId !== activeRunId) return;
+          renderApproval(null);
+          await poll();
+        } catch (error) {
+          showError(error.message || "승인 응답을 처리하지 못했습니다.");
+          approvalBusy = false;
+          approvalAccept.disabled = false;
+          approvalReject.disabled = false;
+        }
+      }
+      async function request(path, options) {
+        let response;
+        try {
+          response = await fetch(path, { cache: "no-store", credentials: "same-origin", ...options });
+        } catch {
+          throw new Error("하네스 서버에 연결할 수 없습니다. 실행 터미널과 화면 주소를 확인해 주세요.");
+        }
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body.error?.message || `요청 실패 (HTTP ${response.status})`);
+        return body;
+      }
+      function readUrls() {
+        const lines = $("targets").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (!lines.length || lines.length > 12) throw new Error("대상 URL을 1~12개 입력해 주세요.");
+        return [...new Set(lines.map((line) => {
+          let url;
+          try { url = new URL(line); } catch { throw new Error(`URL 형식을 확인해 주세요: ${line.slice(0, 80)}`); }
+          if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password)
+            throw new Error("대상 URL은 사용자 정보가 없는 http 또는 https 주소여야 합니다.");
+          return url.href;
+        }))];
+      }
+      function readNumber(id, minimum, maximum, label) {
+        const value = Number($(id).value);
+        if (!Number.isInteger(value) || value < minimum || value > maximum)
+          throw new Error(`${label}는 ${minimum}~${maximum} 사이의 정수여야 합니다.`);
+        return value;
+      }
+      function readXssStaticPaths() {
+        const lines = $("xss-static-paths").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (lines.length > 64) throw new Error("정적 자산 경로는 최대 64개까지 입력할 수 있습니다.");
+        for (const path of lines) {
+          if (!path.startsWith("/") || path.startsWith("//") || /[?#\\\s]/.test(path) ||
+              path.split("/").includes(".."))
+            throw new Error("정적 자산은 쿼리 없는 절대 경로로 입력해 주세요.");
+        }
+        return [...new Set(lines)];
+      }
+      function readXssExternalOrigins(targetUrls) {
+        const lines = $("xss-external-origins").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (lines.length > 4) throw new Error("외부 정적 출처는 최대 4개까지 입력할 수 있습니다.");
+        const targets = new Set(targetUrls.map((url) => new URL(url).origin));
+        const origins = [];
+        for (const line of lines) {
+          let url;
+          try { url = new URL(line); } catch { throw new Error("외부 정적 출처의 URL 형식을 확인해 주세요."); }
+          if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" ||
+              url.search || url.hash || targets.has(url.origin))
+            throw new Error("외부 정적 출처는 대상과 다른 정확한 HTTPS origin이어야 합니다.");
+          origins.push(url.origin);
+        }
+        return [...new Set(origins)];
+      }
+      function readXssVersionedFonts() {
+        const lines = $("xss-versioned-fonts").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (lines.length > 16) throw new Error("버전 쿼리가 있는 폰트는 최대 16개까지 입력할 수 있습니다.");
+        for (const path of lines) {
+          if (!/^\/(?!\/)[^?#\\%;\s]+\.(?:woff2?|ttf)\?v=[0-9]+(?:\.[0-9]+){0,3}$/.test(path) ||
+              path.includes("//") ||
+              path.split("?")[0].split("/").some((segment) => segment === "." || segment === ".."))
+            throw new Error("폰트는 /경로/파일.woff2?v=4.7.0처럼 정확한 경로와 버전으로 입력해 주세요.");
+        }
+        return [...new Set(lines)];
+      }
+      function resetView() {
+        cursor = 0;
+        terminalSeen = false;
+        setStage(0);
+        renderApproval(null);
+        events.replaceChildren();
+        $("result-panel").hidden = true;
+        $("run-id").hidden = true;
+        setText("run-id", "");
+        setText("round-stat", "0"); setText("calls-stat", "0"); setText("findings-stat", "0");
+      }
+      function appendEvent(item) {
+        const row = document.createElement("li");
+        const name = document.createElement("span"); name.className = "event-name";
+        name.textContent = item.event || "event";
+        const meta = document.createElement("span"); meta.className = "event-meta";
+        meta.textContent = `#${item.seq ?? "?"} · ${item.ts || ""}${item.round_index ? ` · 라운드 ${item.round_index}` : ""}`;
+        row.append(name, meta);
+        if (item.data && Object.keys(item.data).length) {
+          const detail = document.createElement("p"); detail.className = "event-data";
+          const raw = JSON.stringify(item.data);
+          detail.textContent = raw.length > 480 ? raw.slice(0, 480) + "…" : raw;
+          row.append(detail);
+        }
+        events.append(row);
+        while (events.children.length > 120) events.firstElementChild.remove();
+        events.scrollTop = events.scrollHeight;
+      }
+      async function refreshEvents(id) {
+        for (let pageCount = 0; pageCount < 4; pageCount++) {
+          const page = await request(`/runs/${encodeURIComponent(id)}/events?after_seq=${cursor}&limit=100`);
+          for (const item of page.events || []) appendEvent(item);
+          cursor = Number(page.next_cursor) || cursor;
+          if (!page.has_more) break;
+        }
+      }
+      function renderSnapshot(snapshot) {
+        setText("round-stat", snapshot.round_index ?? 0);
+        setText("calls-stat", snapshot.tool_calls_used ?? 0);
+        setText("findings-stat", snapshot.findings_count ?? 0);
+        const terminal = Boolean(snapshot.is_terminal);
+        if (terminal) {
+          terminalSeen = true;
+          const outcome = snapshot.objective_outcome || "incomplete";
+          const labels = { achieved: "목표 달성", incomplete: "미완료", failed: "실패", cancelled: "취소됨" };
+          setBadge(labels[outcome] || outcome, outcome);
+          setText("status-message", snapshot.error || "실행이 종료되었습니다. 아래 결과와 종료 사유를 확인하세요.");
+          setBusy(false);
+        } else {
+          setBadge(snapshot.status === "cancel_requested" ? "취소 중" : "진행 중", "running");
+          setText("status-message", "플래너가 작업을 정하고 워커가 도구를 실행하고 있습니다.");
+        }
+        return terminal;
+      }
+      function describeFinding(item) {
+        if (typeof item === "string") return item;
+        if (!item || typeof item !== "object") return String(item);
+        return [item.title || item.check || item.vulnerability_type || item.type || item.status || "발견 항목", item.target || item.url || "", item.verdict || ""].filter(Boolean).join(" · ");
+      }
+      function renderResult(result, state) {
+        setStage(2);
+        const outcome = result.objective_outcome || "incomplete";
+        const labels = { achieved: "목표 달성", incomplete: "목표 미완료", failed: "실행 실패", cancelled: "실행 취소" };
+        setText("outcome", labels[outcome] || outcome);
+        setText("stop-reason", `종료 사유: ${result.stop_reason || "기록 없음"}`);
+        setText("run-error", result.error ? `실패 원인: ${result.error}` : "");
+        $("run-error").hidden = !result.error;
+        setText("synthesis", result.final_synthesis || state.final_synthesis || "최종 요약이 없습니다.");
+        const list = $("finding-list"); list.replaceChildren();
+        const findings = [...(Array.isArray(state.findings) ? state.findings : []), ...(Array.isArray(result.vulnerabilities) ? result.vulnerabilities : [])];
+        if (!findings.length) {
+          const li = document.createElement("li"); li.textContent = "기록된 발견 항목이 없습니다."; list.append(li);
+        } else {
+          for (const item of findings.slice(0, 30)) { const li = document.createElement("li"); li.textContent = describeFinding(item); list.append(li); }
+          if (findings.length > 30) { const li = document.createElement("li"); li.textContent = `그 외 ${findings.length - 30}개 항목`; list.append(li); }
+        }
+        $("result-panel").hidden = false;
+      }
+      async function poll() {
+        if (!runId || polling) return;
+        polling = true;
+        const id = runId;
+        try {
+          const snapshot = await request(`/runs/${encodeURIComponent(id)}`);
+          if (runId !== id) return;
+          await refreshEvents(id);
+          if (runId !== id) return;
+          if (renderSnapshot(snapshot)) {
+            renderApproval(null);
+            stopPolling();
+            const [result, state] = await Promise.all([
+              request(`/runs/${encodeURIComponent(id)}/result`),
+              request(`/runs/${encodeURIComponent(id)}/state`)
+            ]);
+            if (runId === id) renderResult(result, state);
+          } else {
+            const approval = await request("/approvals/pending");
+            if (runId === id) renderApproval(approval.pending);
+          }
+        } catch (error) {
+          showError(error.message || "상태를 불러오지 못했습니다. 다시 시도해 주세요.");
+          stopPolling();
+          setBusy(false);
+          setBadge("연결 오류", "failed");
+        } finally { polling = false; }
+      }
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault(); clearError();
+        if (start.disabled) return;
+        try {
+          const objective = $("objective").value.trim();
+          if (!objective) throw new Error("점검 목표를 입력해 주세요.");
+          const provider_id = provider.value;
+          if (provider_id && providerCatalog.get(provider_id)?.available !== true)
+            throw new Error("사용 가능한 API 제공자를 선택해 주세요.");
+          const target_urls = readUrls();
+          const phpSession = $("phpsessid").value;
+          $("phpsessid").value = "";
+          if (phpSession && !/^[A-Za-z0-9,-]{8,128}$/.test(phpSession))
+            throw new Error("PHPSESSID의 값만 입력해 주세요. Cookie 헤더 전체는 사용할 수 없습니다.");
+          if (phpSession && new Set(target_urls.map((url) => new URL(url).origin)).size !== 1)
+            throw new Error("PHPSESSID를 사용할 때는 대상 URL을 같은 출처로 지정해 주세요.");
+          const max_rounds = readNumber("rounds", 0, 20, "최대 라운드");
+          const max_total_intents = readNumber("intents", 1, 50, "최대 작업 수");
+          const max_total_steps = readNumber("steps", 1, 200, "총 단계 예산");
+          const max_total_tool_calls = readNumber("calls", 1, 300, "최대 도구 호출");
+          const xssBrowser = $("xss-browser").checked;
+          if (xssBrowser && new Set(target_urls.map((url) => new URL(url).origin)).size !== 1)
+            throw new Error("XSS 브라우저 검증에는 같은 출처의 대상 URL만 입력해 주세요.");
+          const xssMetadata = xssBrowser ? {
+            goal_kind: "xss_execution",
+            xss_browser: "enabled",
+            xss_repeat_safe_get: "confirmed",
+            xss_static_paths: JSON.stringify(readXssStaticPaths()),
+            xss_versioned_font_paths: JSON.stringify(readXssVersionedFonts()),
+            xss_external_static_origins: JSON.stringify(readXssExternalOrigins(target_urls))
+          } : {};
+          const rawCriteria = $("criteria").value.trim();
+          let criteria;
+          if (rawCriteria) {
+            try { criteria = JSON.parse(rawCriteria); } catch { throw new Error("성공 기준에 올바른 JSON을 입력해 주세요."); }
+            if (!criteria || typeof criteria !== "object" || Array.isArray(criteria))
+              throw new Error("성공 기준은 JSON 객체여야 합니다.");
+          }
+          stopPolling(); runId = null; resetView(); setStage(1); setBusy(true);
+          setBadge("시작 중", "running"); setText("status-message", "하네스 실행을 준비하고 있습니다.");
+          const snapshot = await request("/runs", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ objective, scope: { target_urls }, constraints: { max_rounds, max_total_intents, max_total_steps, max_total_tool_calls }, metadata: xssMetadata, ...(provider_id ? { provider_id } : {}), ...(criteria ? { criteria } : {}), ...(phpSession ? { auth: { type: "phpsessid", value: phpSession } } : {}), background: true })
+          });
+          runId = snapshot.run_id;
+          setText("run-id", `Run ID · ${runId}`); $("run-id").hidden = false;
+          setBusy(true); renderSnapshot(snapshot);
+          $("status-title").scrollIntoView({ behavior: "smooth", block: "start" });
+          await poll();
+          if (!terminalSeen) pollTimer = setInterval(poll, 1500);
+        } catch (error) {
+          showError(error.message || "실행을 시작하지 못했습니다.");
+          setBadge("시작 실패", "failed"); setText("status-message", "입력 내용과 서버 상태를 확인해 주세요.");
+          setStage(0);
+          setBusy(false);
+        } finally { $("phpsessid").value = ""; }
+      });
+      window.addEventListener("pageshow", () => { $("phpsessid").value = ""; });
+      approvalAccept.addEventListener("click", () => decideApproval(true));
+      approvalReject.addEventListener("click", () => decideApproval(false));
+      cancel.addEventListener("click", async () => {
+        if (!runId) return;
+        clearError(); cancel.disabled = true;
+        try {
+          if (pendingApprovalId) {
+            try { await request(`/approvals/${encodeURIComponent(pendingApprovalId)}/decision`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ approved: false })
+            }); } catch { /* The approval may already have expired; cancel the run anyway. */ }
+            renderApproval(null);
+          }
+          await request(`/runs/${encodeURIComponent(runId)}/cancel`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ reason: "cancelled from local UI" })
+          });
+          setBadge("취소 중", "running");
+          await poll();
+        } catch (error) { showError(error.message || "취소 요청에 실패했습니다."); cancel.disabled = false; }
+      });
+      $("criteria").addEventListener("input", () => {
+        $("criteria-note").hidden = Boolean($("criteria").value.trim()) || $("xss-browser").checked;
+      });
+      $("xss-browser").addEventListener("change", () => {
+        $("xss-options").hidden = !$("xss-browser").checked;
+        $("criteria-note").hidden = Boolean($("criteria").value.trim()) || $("xss-browser").checked;
+      });
+      provider.addEventListener("change", showProviderDescription);
+      if (location.protocol === "file:") {
+        setBadge("서버 연결 필요", "failed");
+        setText("status-message", "이 HTML 파일을 직접 열어 하네스 서버에 연결되지 않았습니다.");
+        setText("provider-description", "API 선택은 실행 중인 서버에서 사용할 수 있습니다.");
+        showError("저장소 터미널에서 examples/05_local_ui/run_ui.py를 실행한 뒤, 출력된 http://127.0.0.1:포트/ui 주소를 여세요.");
+        start.disabled = true;
+      } else loadProviders();
+    })();
+  </script>
+</body>
+</html>

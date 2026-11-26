@@ -189,6 +189,96 @@ def _parse_sse_frames(raw_text: str) -> list[dict[str, str]]:
     return frames
 
 
+def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
+    harness = _make_http_harness(tmp_path, _finding_flow_model())
+    manager = harness.create_manager()
+    try:
+        with LocalRunServer(manager, ServerConfig()) as server, httpx.Client(
+            base_url=server.url, trust_env=False, timeout=5.0
+        ) as client:
+            ui = client.get("/ui")
+            assert ui.status_code == 200
+            assert "text/html" in ui.headers["content-type"]
+            assert "Content-Security-Policy" in ui.headers
+            assert "objective" in ui.text
+            assert 'id="phpsessid" type="password"' in ui.text
+            assert 'id="xss-browser" type="checkbox"' in ui.text
+            assert 'id="xss-static-paths"' in ui.text
+            assert 'id="xss-versioned-fonts"' in ui.text
+            assert 'id="xss-external-origins"' in ui.text
+            assert 'goal_kind: "xss_execution"' in ui.text
+            assert 'xss_repeat_safe_get: "confirmed"' in ui.text
+            assert 'id="steps" type="number" min="1" max="200" step="1" value="80"' in ui.text
+            assert 'id="intents" type="number" min="1" max="50" step="1" value="16"' in ui.text
+            assert 'readNumber("steps", 1, 200, "총 단계 예산")' in ui.text
+            assert (
+                'constraints: { max_rounds, max_total_intents, max_total_steps, '
+                'max_total_tool_calls }'
+            ) in ui.text
+            assert client.get("/ui", headers={"Host": "attacker.example"}).status_code == 403
+            assert client.post(
+                "/runs",
+                json={"objective": "check"},
+                headers={"Origin": "http://attacker.example"},
+            ).status_code == 403
+            assert client.post(
+                "/runs",
+                json={"objective": "check"},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            ).status_code == 403
+            session_payload = {
+                "objective": "check",
+                "scope": {"target_urls": ["http://127.0.0.1:18081/items"]},
+                "auth": {"type": "phpsessid", "value": "test-session-123"},
+            }
+            blocked = client.post(
+                "/runs",
+                json=session_payload,
+                headers={"Origin": "http://attacker.example"},
+            )
+            assert blocked.status_code == 403
+            assert "test-session-123" not in blocked.text
+            invalid = client.post(
+                "/runs",
+                json={
+                    **session_payload,
+                    "auth": {"type": "phpsessid", "value": "PHPSESSID=test-session-123"},
+                },
+            )
+            assert invalid.status_code == 400
+            assert invalid.json()["error"]["code"] == "invalid_session"
+            assert "test-session-123" not in invalid.text
+            mixed = client.post(
+                "/runs",
+                json={
+                    **session_payload,
+                    "scope": {
+                        "target_urls": [
+                            "http://127.0.0.1:18081/items",
+                            "http://localhost:18081/items",
+                        ]
+                    },
+                },
+            )
+            assert mixed.status_code == 400
+            assert mixed.json()["error"]["code"] == "invalid_session"
+            assert "test-session-123" not in mixed.text
+            missing_target = client.post(
+                "/runs",
+                json={**session_payload, "scope": {"target_urls": []}},
+            )
+            assert missing_target.status_code == 400
+            assert missing_target.json()["error"]["code"] == "invalid_session"
+            conflicting_id = client.post(
+                "/runs",
+                json={**session_payload, "metadata": {"auth_context_id": "other"}},
+            )
+            assert conflicting_id.status_code == 400
+            assert conflicting_id.json()["error"]["code"] == "invalid_session"
+    finally:
+        manager.shutdown()
+
+
 def test_server_full_lifecycle_events_artifacts_and_exports(tmp_path: Path):
     harness = _make_http_harness(tmp_path, _finding_flow_model())
     manager = harness.create_manager(exporter=DefaultRunExporter())
