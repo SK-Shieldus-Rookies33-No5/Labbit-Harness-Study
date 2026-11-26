@@ -125,7 +125,7 @@ def _decode_reservation(row, binding):
         or value.generation < 1 or value.attempt_id == value.audit_event_id
         or value.reserved_ns < 0 or value.expires_ns - value.reserved_ns != _LEASE_NS
         or value.state not in ("pending", "resolved")
-        or (value.published and (value.state != "resolved" or not recovered))
+        or (value.published and value.state != "resolved")
         or (resolution is not None and (
             resolution not in ("unpublished", "rejected")
             or value.state != "resolved" or value.published or not recovered
@@ -338,7 +338,7 @@ def confirm_initial_approval_publication(
     needs a takeover with a new generation before another confirmation.
     """
     with store._transaction(create=False) as db:
-        current, candidate = _confirmation_inputs(db, expected, process_id, boot_id)
+        current, candidate, _ = _confirmation_inputs(db, expected, process_id, boot_id)
         if current != expected or not current.requires_confirmation:
             raise ApprovalCandidateError("publication_conflict")
         return _confirm_under_lock(store, db, current, candidate, clock_ns)
@@ -354,10 +354,13 @@ def _confirmation_inputs(db, expected, process_id, boot_id):
     current = _decode_reservation(row, (stored.preparation_id, stored.candidate.decision_id))
     if (current.process_id, current.boot_id) != (process_id, boot_id):
         raise ApprovalCandidateError("publication_conflict")
-    return current, stored.candidate
+    return current, stored.candidate, bool(row[-2])
 
 
-def _confirm_under_lock(store, db, current, candidate, clock_ns, *, finalize=False):
+def _confirm_under_lock(
+    store, db, current, candidate, clock_ns,
+    *, mode: Literal["observe", "success", "recovery"] = "observe",
+):
     started = _clock_value(clock_ns)
     _check_confirmation_clock(current, started, current.reserved_ns)
     staged = False
@@ -370,14 +373,14 @@ def _confirm_under_lock(store, db, current, candidate, clock_ns, *, finalize=Fal
             else:
                 state, code = "unpublished", None
             updated = current
-            if finalize:
-                if state == "matching_publication":
-                    _record_publication_success(db, current)
-                    updated = replace(current, published=True)
-                else:
-                    _record_publication_resolution(db, current, state, code)
-                    updated = replace(current, resolution=state, failure_code=code)
-                staged = True
+            if state == "matching_publication" and mode != "observe":
+                _record_publication_success(db, current)
+                updated = replace(current, published=True)
+            elif state != "matching_publication" and mode == "recovery":
+                _record_publication_resolution(db, current, state, code)
+                updated = replace(current, resolution=state, failure_code=code)
+            staged = updated is not current
+            if staged:
                 updated = replace(updated, state="resolved", requires_confirmation=False)
             result = InitialPublicationConfirmation(updated, state, code)
     except _PublicPathMismatch as exc:
@@ -400,23 +403,33 @@ def finalize_initial_approval_publication(
     A rejected result with a pending reservation is still unconfirmed.
     """
     with store._transaction(create=False) as db:
-        current, candidate = _confirmation_inputs(db, expected, process_id, boot_id)
-        if current.published or current.resolution is not None:
-            prior = replace(
-                current, state="pending", requires_confirmation=True, published=False,
-                resolution=None, failure_code=None,
-            )
-            if expected not in (current, prior):
-                raise ApprovalCandidateError("publication_conflict")
-            return InitialPublicationFinalization(
-                current, "published" if current.published else current.resolution,
-                current.failure_code,
-            )
-        if current != expected or not current.requires_confirmation:
+        return _finalize_initial_under_lock(
+            store, db, expected, process_id, boot_id, clock_ns, recovery=True,
+        )
+
+
+def _finalize_initial_under_lock(store, db, expected, process_id, boot_id, clock_ns, *, recovery):
+    current, candidate, recovered = _confirmation_inputs(db, expected, process_id, boot_id)
+    if recovered != recovery:
+        raise ApprovalCandidateError("publication_conflict")
+    if current.published or current.resolution is not None:
+        prior = replace(
+            current, state="pending", requires_confirmation=recovered, published=False,
+            resolution=None, failure_code=None,
+        )
+        if expected not in (current, prior):
             raise ApprovalCandidateError("publication_conflict")
-        observed = _confirm_under_lock(store, db, current, candidate, clock_ns, finalize=True)
-        state = "published" if observed.state == "matching_publication" else observed.state
-        return InitialPublicationFinalization(observed.reservation, state, observed.error_code)
+        return InitialPublicationFinalization(
+            current, "published" if current.published else current.resolution,
+            current.failure_code,
+        )
+    if current != expected or current.state != "pending":
+        raise ApprovalCandidateError("publication_conflict")
+    observed = _confirm_under_lock(
+        store, db, current, candidate, clock_ns, mode="recovery" if recovery else "success",
+    )
+    state = "published" if observed.state == "matching_publication" else observed.state
+    return InitialPublicationFinalization(observed.reservation, state, observed.error_code)
 
 
 def _record_publication_success(db, current):

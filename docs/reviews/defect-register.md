@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 04:13 KST (UTC+09:00)
+수정 일시: 2026-11-27 04:20 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1046,3 +1046,28 @@ git diff --check
 ```
 
 권위 있는 정산 확정 연결, 성공·실패 이후의 비공개 상태 및 감사 연동, 정정·종료 이벤트 게시, 운영 권한·대상·제공자 연결, 두 DB 사이의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 구현은 독립 Claude 검토 대기 상태다.
+
+Claude는 `3a0c41c`를 비차단 승인했다. 독립 검토는 다중 프로세스 호출, 커밋 경계 중단 및 원래 저장소와 분리한 복원을 합성 SQLite에서 확인했다.
+
+### 11월 27일 — 현재 소유자의 최초 게시 성공 확정
+
+인수 기준은 공개 게시 또는 같은 후보 재전송 뒤 별도 비공개 쓰기 트랜잭션에서 등록·고정 후보·시도와 감사 ID·현재 소유자·부팅·세대·기한을 확인하는 것이다. 공개 반환 객체 대신 새 안정 스냅샷을 확인해 같은 최초 후보만 성공으로 확정한다. 미게시·손상·파일 변경·WAL 경합·만료·인수에는 새 성공·실패 감사가 없어야 한다. 이미 완료한 같은 사건은 과거 저장 결과를 재전송한다. 현재 소유자의 성공 전용 처리와 인수자의 복구 결과 확정을 각각 확인한다. 공개 응답 유실과 비공개 커밋 전후 강제 중단, 동시 재전송에서 같은 예약·공개 원문과 감사 보존을 합성 SQLite로 대조한다. [예약과 감사 복구](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+현재 소유자 확정은 기존 공개 트랜잭션 범위가 끝난 뒤 새로운 비공개 쓰기 트랜잭션에 들어간다. 기존 확정기와 같은 공개 읽기 검증 및 조건부 상태 저장을 사용하고, 예약의 인수 이력으로 현재 소유자와 인수자 경계를 구분한다. 비공개 스키마 9의 `resolved/published`를 재사용했다. 실패 확정과 실패 감사 추가는 인수 복구 경계에 유지했다.
+
+새 최초 게시와 공개 재전송 뒤의 동시 호출, 동일 사건의 과거 결과 반환, 공개 커밋 직후 응답 유실, 비공개 커밋 전후 강제 종료와 분리 복원을 확인했다. 임대 만료·세대 인수·다른 식별자·SQLite 잠금·파일 교체·메타데이터 불일치·검사 중 WAL 변경에서는 성공이나 실패 감사가 추가되지 않았다. 공개 결정·보고서·거래 바이트와 비공개 후보·등록·기존 감사를 보존했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 11건을 포함한 관련 시험 795건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_publication,approval_publication_reservation}.py \
+  tests/test_approval_publication_completion.py
+git diff --check
+```
+
+권위 있는 정산 전이, 실제 프로세스·호스트의 소유 확인, 정정·종료 이벤트 및 운영 실행 연결, 두 DB의 커밋 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.

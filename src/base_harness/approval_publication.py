@@ -21,10 +21,12 @@ from base_harness.approval_initialization import (
     _validate_public_snapshot,
 )
 from base_harness.approval_publication_reservation import (
+    InitialPublicationFinalization,
     InitialPublicationReservation,
     _check_confirmation_clock,
     _clock_value,
     _confirmation_inputs,
+    _finalize_initial_under_lock,
     _public_file_binding,
 )
 from base_harness.errors import TrafficStoreBusy
@@ -77,8 +79,9 @@ def _publish_initial_approval(
 
     The caller checks authoritative settlement in this private transaction and
     supplies its actual process, boot and monotonic clock. The reservation and
-    candidate must already be durable. The caller owns private result/audit
-    handling after rollback or commit. A candidate/reservation is data only.
+    candidate must already be durable. After leaving this scope the caller
+    can confirm success with _finalize_current_initial_approval. The caller
+    owns failure handling. A candidate/reservation is data only.
     """
     active = _PRIVATE_WRITE.get()
     if (
@@ -87,7 +90,7 @@ def _publish_initial_approval(
     ):
         raise ValueError("initial publication requires an unchanged private write transaction")
     _, _, deadline, _ = active
-    current, candidate = _confirmation_inputs(db, expected, process_id, boot_id)
+    current, candidate, _ = _confirmation_inputs(db, expected, process_id, boot_id)
     if current != expected or current.state != "pending":
         raise ApprovalCandidateError("publication_conflict")
     started = _clock_value(clock_ns)
@@ -107,6 +110,22 @@ def _publish_initial_approval(
     return _InitialPublication(
         candidate.run, candidate.revision, candidate.decision_id, candidate.metadata, replayed,
     )
+
+
+def _finalize_current_initial_approval(
+    store: ApprovalInitializationStore, expected: InitialPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+) -> InitialPublicationFinalization:
+    """Confirm the original owner's public commit after leaving the publication scope.
+
+    Call after publication or replay, including when its response was lost.
+    Only a fresh match can resolve a pending reservation. A non-match leaves
+    it pending for recovery. A completed replay returns the historical result.
+    """
+    with _initial_publication_transaction(store) as db:
+        return _finalize_initial_under_lock(
+            store, db, expected, process_id, boot_id, clock_ns, recovery=False,
+        )
 
 
 def _commit_initial_publication(
