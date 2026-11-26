@@ -15,7 +15,7 @@
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
 | `runs/` | 생성되는 산출물 (git 비추적) |
 | `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
-| [web/](docs/engineering/artex-ui-stage2.md#사용-방법) | 로컬 공개 실행 목록·상세를 보는 Next 앱 |
+| [web/](docs/artex-ui.md) | 로컬 실행 목록·보고서·활동·마스킹 트래픽·인텐트 그래프를 보는 Next 앱 |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/runtime/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/runtime/planner.md), [traffic](docs/api/traffic.md), [reporter](docs/api/reporter.md), [server](docs/api/server.md), [adapters](docs/runtime/adapters.md), [backend-example](docs/api/backend-example.md), [day4-integration-contract](docs/engineering/day4-integration-contract.md) |
@@ -32,8 +32,8 @@ uv run python app.py check experiments/local-baseline.json # 루트 진입점으
 ```
 
 게시된 실행 기록을 조회할 때는 `uv run run-read-server --out-dir <실험-출력-루트>`로
-루프백 조회 API를 시작할 수 있다. 모델 설정은 필요하지 않다. 공개 API와 Next 기동
-방법은 [조회 진입점 사용법](docs/engineering/artex-readonly-stage1.md#실행-방법)에 있다.
+루프백 조회 API를 시작할 수 있다. 모델 설정은 필요하지 않다. Next 기동과 화면별
+조회 방법은 [Artex 실행 조회 UI 사용법](docs/artex-ui.md)에 있다.
 
 모델이 필요한 실행(선택)의 준비물:
 

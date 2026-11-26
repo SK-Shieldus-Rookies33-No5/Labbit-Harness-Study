@@ -1,12 +1,13 @@
 # 문서 안내
 작성 일시: 2026-11-23 14:22 KST (UTC+09:00)
-수정 일시: 2026-11-25 11:42 KST (UTC+09:00)
+수정 일시: 2026-11-26 18:55 KST (UTC+09:00)
 
 ## 현재 동작과 API
 
 | 알고 싶은 내용 | 먼저 읽을 문서 |
 |---|---|
 | 실행을 시작하고 결과를 조회하는 방법 | [서버 API](api/server.md) · [백엔드 예제](api/backend-example.md) |
+| 브라우저에서 보고서·활동·마스킹 트래픽·인텐트 그래프 조회 | [Artex 실행 조회 UI 사용법](artex-ui.md) |
 | 플래너가 작업을 배정하고 실행을 멈추는 조건 | [플래너](runtime/planner.md) · [실행 한도](runtime/execution-limits.md) · [워커 프로필](runtime/general-worker-profile.md) |
 | 거래를 기록하고 보고서에서 검증하는 주체 | [트래픽 저장소](api/traffic.md) · [보고서](api/reporter.md) |
 | 플래너가 문서 요약·비교를 위임하는 방법, JSON으로 워커 전용 도구 추가 | [프로필 선택과 실행 권한](runtime/general-worker-profile.md#플래너의-선택과-워커의-실행-권한) |
