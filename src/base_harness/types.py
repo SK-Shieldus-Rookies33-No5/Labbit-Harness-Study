@@ -783,6 +783,15 @@ class BolaApiCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class BolaReadVerification:
+    """Successful same-worker verifier call bound to its exact saved GET transactions."""
+
+    call_id: str
+    transaction_ids: tuple[str, ...]
+    request_urls: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -805,6 +814,9 @@ class IntentExecutionSummary:
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
     discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
     discovered_bola_candidates: tuple[BolaApiCandidate, ...] = ()
+    observed_js_captures: tuple[str, ...] = ()
+    completed_js_inventories: tuple[str, ...] = ()
+    bola_read_verifications: tuple[BolaReadVerification, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

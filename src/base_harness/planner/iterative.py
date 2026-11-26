@@ -931,6 +931,12 @@ def validate_decision_payload(
             candidate.candidate_id for candidate in state.input_candidates
         }:
             raise error_cls(f"unknown input candidate in intent {item.id}: {item.candidate_id}")
+        if item.bola_candidate_id and item.bola_candidate_id not in {
+            candidate.candidate_id for candidate in state.bola_candidates
+        }:
+            raise error_cls(
+                f"unknown BOLA candidate in intent {item.id}: {item.bola_candidate_id}"
+            )
 
     return PlannerDecision(
         round_index=state.round_index + 1 if round_index is None else round_index,

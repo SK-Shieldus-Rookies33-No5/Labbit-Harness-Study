@@ -132,6 +132,7 @@ from base_harness.types import (
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
     BolaApiCandidate,
+    BolaReadVerification,
     CitedObservation,
     EngineEvent,
     EngineRunResult,
@@ -2762,6 +2763,110 @@ def _extract_bola_api_candidates(
     return tuple(found.values())
 
 
+def _captured_js_url(record: dict[str, Any]) -> str | None:
+    if not _xss_source_record_usable(record):
+        return None
+    response = record.get("response") or {}
+    media_types = [
+        str(header.get("value", "")).split(";", 1)[0].strip().lower()
+        for header in response.get("headers") or []
+        if isinstance(header, dict) and str(header.get("name", "")).lower() == "content-type"
+    ]
+    if len(media_types) != 1 or media_types[0] not in {
+        "application/javascript", "text/javascript", "application/x-javascript"
+    }:
+        return None
+    raw_url = (record.get("request") or {}).get("url")
+    if not isinstance(raw_url, str):
+        return None
+    try:
+        parts = urlsplit(raw_url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            return None
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except ValueError:
+        return None
+    return url if mask_text(url) == url else None
+
+
+def _completed_js_inventories(
+    inventories: Sequence[tuple[str, dict[str, Any]]],
+    masked_transactions: dict[str, dict[str, Any]],
+) -> tuple[str, ...]:
+    completed: set[str] = set()
+    for _call_id, document in inventories[:10]:
+        ids = document.get("examined_transaction_ids")
+        if (
+            document.get("analysis_status") != "completed"
+            or document.get("truncated") is not False
+            or document.get("issues") != []
+            or not isinstance(ids, list)
+            or len(ids) > 500
+            or len(ids) != document.get("transactions_examined")
+            or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            continue
+        for transaction_id in ids:
+            if url := _captured_js_url(masked_transactions[transaction_id]):
+                completed.add(url)
+    return tuple(sorted(completed))
+
+
+def _bola_read_verifications(
+    records: Sequence[dict[str, Any]],
+    masked_transactions: dict[str, dict[str, Any]],
+) -> tuple[BolaReadVerification, ...]:
+    calls: dict[str, dict[str, Any]] = {}
+    results: set[str] = set()
+    findings: set[str] = set()
+    for record in records:
+        data = record.get("data") or {}
+        call_id = str(data.get("call_id", ""))
+        if (
+            record.get("event") == EventType.TOOL_CALL.value
+            and data.get("name") == "bola_verify_case"
+        ):
+            args = data.get("arguments")
+            if isinstance(args, dict):
+                calls[call_id] = args
+        elif (
+            record.get("event") == EventType.TOOL_RESULT.value
+            and data.get("name") == "bola_verify_case"
+            and data.get("status") == ToolStatus.OK.value
+            and data.get("synthetic") is not True
+            and data.get("truncated") is False
+        ):
+            results.add(call_id)
+        elif record.get("event") == EventType.FINDING.value:
+            finding = data.get("finding") or {}
+            if isinstance(finding, dict) and finding.get("check") == "bola":
+                findings.add(call_id)
+    verified: list[BolaReadVerification] = []
+    for call_id, args in calls.items():
+        ids = args.get("transaction_ids")
+        if (
+            call_id not in results
+            or call_id not in findings
+            or args.get("operation") != "read"
+            or not isinstance(ids, list)
+            or len(ids) not in {3, 4}
+            or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            continue
+        urls: list[str] = []
+        for transaction_id in ids:
+            request = (masked_transactions[transaction_id].get("request") or {})
+            url = request.get("url")
+            if request.get("method") != "GET" or not isinstance(url, str):
+                break
+            urls.append(url)
+        if len(urls) == len(ids):
+            verified.append(BolaReadVerification(call_id, tuple(ids), tuple(urls)))
+    return tuple(verified)
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -2836,6 +2941,13 @@ def _summarize_worker(
     bola_candidates = _extract_bola_api_candidates(
         api_inventories, masked_transactions, candidate_policy, intent, worker_run_id
     )
+    observed_js_captures = tuple(sorted({
+        url for tx in masked_transactions.values() if (url := _captured_js_url(tx))
+    }))
+    completed_js_inventories = _completed_js_inventories(
+        api_inventories, masked_transactions
+    )
+    bola_read_verifications = _bola_read_verifications(records, masked_transactions)
     candidates = tuple(
         replace(
             item,
@@ -2872,6 +2984,9 @@ def _summarize_worker(
         discovered_assets=tuple(discovered_assets),
         discovered_input_candidates=candidates,
         discovered_bola_candidates=bola_candidates,
+        observed_js_captures=observed_js_captures,
+        completed_js_inventories=completed_js_inventories,
+        bola_read_verifications=bola_read_verifications,
         error=result.error,
         progressed=progressed,
     )

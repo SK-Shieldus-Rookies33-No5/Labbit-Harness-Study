@@ -783,10 +783,17 @@ class ExplorationEngine:
                 open_work = pending + tuple(
                     f"inventory:{intent_id}:{url}" for intent_id, url in inventory_pending
                 )
+                progress_signature = open_work + tuple(
+                    f"attempt:{intent.bola_candidate_id}:{intent.id}"
+                    for prior in acc.decisions
+                    for intent in prior.intents
+                    if intent.bola_candidate_id
+                    and any(summary.intent_id == intent.id for summary in acc.summaries)
+                )
                 can_replan = (
                     open_work
                     and bola_replans < 10
-                    and (not last_bola_pending or open_work != last_bola_pending)
+                    and (not last_bola_pending or progress_signature != last_bola_pending)
                     and (constraints.max_rounds == 0 or round_index < constraints.max_rounds)
                     and constraints.max_total_intents - acc.intents_executed > 0
                     and work_step_limit - acc.steps_used > 1
@@ -795,7 +802,7 @@ class ExplorationEngine:
                 )
                 if can_replan:
                     bola_replans += 1
-                    last_bola_pending = open_work
+                    last_bola_pending = progress_signature
                     acc.record_decision(replace(decision, action=PlannerAction.CONTINUE))
                     notify_state()
                     continue

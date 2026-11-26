@@ -84,7 +84,8 @@ def bola_plan_tool(auth_store: AuthContextStore) -> ToolSpec:
         try:
             owner = args["owner_context_id"]
             requester = args["requester_context_id"]
-            if not auth_store.distinct(owner, requester):
+            credential_relation = auth_store.credential_relation(owner, requester)
+            if credential_relation == "same":
                 raise ValueError("owner and requester credentials must be distinct")
             owner_origin = auth_store.metadata(owner)["origin"]
             requester_origin = auth_store.metadata(requester)["origin"]
@@ -170,6 +171,9 @@ def bola_plan_tool(auth_store: AuthContextStore) -> ToolSpec:
         result = {
             "profile": "two-principal-object-access",
             "operation": args["operation"],
+            "principal_attestation": (
+                "unverified" if credential_relation == "unverified" else "registered_distinct"
+            ),
             "steps": steps,
             "instructions": (
                 "Execute in order using the common HTTP tools. Record all transaction IDs. "

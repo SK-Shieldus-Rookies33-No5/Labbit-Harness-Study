@@ -25,6 +25,7 @@ from base_harness.report.exporter import (
 from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.types import (
     BolaApiCandidate,
+    BolaReadVerification,
     EngineEvent,
     EngineEventType,
     EngineStopReason,
@@ -1065,6 +1066,15 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
                         ),
                     ),
                     tool_error_count=1 if intent.id == "check_transactions" else 0,
+                    bola_read_verifications=(
+                        BolaReadVerification(
+                            "verify", ("owner", "own", "cross"),
+                            tuple(
+                                route.url.replace("{object}", str(index))
+                                for index in range(3)
+                            ),
+                        ),
+                    ) if intent.id == "check_limit" else (),
                 )
             return replace(artifact, summary=summary)
 
@@ -1073,10 +1083,10 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
     planner = _FakePlanner([
         _continue(1, _task("discover")), _complete(),
         _continue(3, first), _complete(),
-        _continue(5, second), _complete(),
+        _continue(5, second), _complete(), _complete(),
     ])
     worker = Worker()
-    result, _ = _run(planner, worker, RunConstraints(max_rounds=6))
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=7))
     assert [item.id for item in worker.executed] == [
         "discover", "check_transactions", "check_limit"
     ]
@@ -1084,9 +1094,11 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
         route.candidate_id for route in routes
     ]
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
-    assert not any(
-        item.reason == "bola_candidate_unassessed" for item in result.state.incomplete_work
-    )
+    omissions = {
+        item.intent_id for item in result.state.incomplete_work
+        if item.reason == "bola_candidate_unassessed"
+    }
+    assert omissions == {routes[0].candidate_id}
 
 
 def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue():
@@ -1127,6 +1139,8 @@ def test_bola_planner_revisits_uninventoried_javascript_capture():
                     artifact.summary,
                     transaction_ids=("bundle",),
                     tool_activities=tuple(activities),
+                    observed_js_captures=(bundle,),
+                    completed_js_inventories=(bundle,) if intent.id == "inventory" else (),
                 ),
             )
 

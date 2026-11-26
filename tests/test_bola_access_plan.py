@@ -72,6 +72,21 @@ def test_read_plan_uses_two_principals_and_common_http():
         assert Draft202012Validator(common[step["tool"]].parameters).is_valid(step["arguments"])
 
 
+def test_browser_login_tokens_without_trusted_principals_can_be_planned():
+    auth = AuthContextStore()
+    auth.register("owner", origin="https://site.test", headers={"Authorization": "Bearer owner"})
+    auth.register(
+        "requester", origin="https://site.test", headers={"Authorization": "Bearer requester"}
+    )
+    output = _plan(auth)
+    assert not output.is_error and output.synthetic and not output.findings
+    document = json.loads(output.content)
+    assert document["principal_attestation"] == "unverified"
+    assert [step["label"] for step in document["steps"]] == [
+        "owner_baseline", "requester_own_baseline", "cross_user_read"
+    ]
+
+
 def test_write_plan_requires_approval_and_includes_restoration():
     auth = _auth()
     output = _plan(

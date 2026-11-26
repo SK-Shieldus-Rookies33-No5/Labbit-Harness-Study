@@ -4,14 +4,25 @@ import json
 
 import pytest
 
-from base_harness.app import _extract_bola_api_candidates
+from base_harness.app import (
+    _bola_read_verifications,
+    _completed_js_inventories,
+    _extract_bola_api_candidates,
+)
+from base_harness.bola_coverage import inventory_gaps
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic.store import TrafficStore
-from base_harness.types import IntentTask, ToolContext
+from base_harness.types import (
+    ExplorationState,
+    IntentExecutionSummary,
+    IntentTask,
+    StopReason,
+    ToolContext,
+)
 from base_harness.worker_profiles import select_profile
 
 
@@ -97,6 +108,23 @@ def test_inventory_preserves_get_template_route_suffixes_as_leads():
     }
 
 
+def test_inventory_marks_unparsed_dynamic_get_route_partial():
+    store = TransactionStore()
+    store.add("worker", record(
+        "bundle", "https://bank.example/app.js",
+        'Q("GET", "/api/accounts/" + accountId + "/transactions")',
+        "application/javascript",
+    ))
+    output = api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    )
+    data = json.loads(output.content)
+    assert data["analysis_status"] == "partial"
+    assert "unsupported dynamic GET route" in " ".join(data["issues"])
+    assert all("{object}" not in row["url"] for row in data["endpoints"])
+
+
 def test_planner_bola_leads_require_saved_javascript_and_policy_scope():
     bundle = record(
         "bundle", "https://bank.example/app.js",
@@ -129,6 +157,65 @@ def test_planner_bola_leads_require_saved_javascript_and_policy_scope():
     assert _extract_bola_api_candidates(
         source, {}, PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker"
     ) == ()
+
+
+def test_partial_inventory_does_not_close_saved_javascript_gap():
+    bundle = record(
+        "bundle", "https://bank.example/app.js", 'Q("GET", "/api/accounts")',
+        "application/javascript",
+    )
+    incomplete = {
+        "analysis_status": "partial", "truncated": False,
+        "issues": ["endpoint candidates withheld because earlier raw secrets are unavailable"],
+        "examined_transaction_ids": ["bundle"], "transactions_examined": 1,
+    }
+    assert _completed_js_inventories([("inventory", incomplete)], {"bundle": bundle}) == ()
+    complete = {
+        **incomplete, "analysis_status": "completed", "issues": [],
+    }
+    assert _completed_js_inventories(
+        [("inventory", complete)], {"bundle": bundle}
+    ) == ("https://bank.example/app.js",)
+    assert _completed_js_inventories([("inventory", complete)], {}) == ()
+    summary = IntentExecutionSummary(
+        "fetch", "worker", 1, "BOLA", "https://bank.example/app.js",
+        StopReason.COMPLETED, "", 1, 1,
+        observed_js_captures=("https://bank.example/app.js",),
+        completed_js_inventories=_completed_js_inventories(
+            [("inventory", incomplete)], {"bundle": bundle}
+        ),
+    )
+    assert inventory_gaps(
+        ExplorationState("run", summaries=(summary,)), "Check BOLA"
+    ) == (("fetch", "https://bank.example/app.js"),)
+
+
+def test_bola_verification_summary_binds_exact_transactions_and_result():
+    transactions = {
+        key: record(key, f"https://bank.example/api/accounts/{account}", "{}")
+        for key, account in (("owner", 1), ("own", 2), ("cross", 1))
+    }
+    events = [
+        {"event": "tool_call", "data": {
+            "name": "bola_verify_case", "call_id": "verify",
+            "arguments": {"operation": "read", "transaction_ids": ["owner", "own", "cross"]},
+        }},
+        {"event": "tool_result", "data": {
+            "name": "bola_verify_case", "call_id": "verify", "status": "ok",
+            "synthetic": False, "truncated": False,
+        }},
+        {"event": "finding", "data": {
+            "call_id": "verify", "finding": {"check": "bola", "verdict": "REVIEW"},
+        }},
+    ]
+    verified = _bola_read_verifications(events, transactions)
+    assert len(verified) == 1
+    assert verified[0].transaction_ids == ("owner", "own", "cross")
+    events[1]["data"]["status"] = "error"
+    assert _bola_read_verifications(events, transactions) == ()
+    events[1]["data"]["status"] = "ok"
+    events[0]["data"]["arguments"]["transaction_ids"][2] = "other"
+    assert _bola_read_verifications(events, transactions) == ()
 
 
 def test_inventory_excludes_redacted_earlier_worker_captures(tmp_path):

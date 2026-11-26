@@ -26,6 +26,9 @@ _JS_GET_TEMPLATE = re.compile(
     r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}-]{1,250})`"
 )
 _JS_TEMPLATE_ID = re.compile(r"\$\{[A-Za-z_$][A-Za-z0-9_$]*\}")
+_JS_DYNAMIC_GET = re.compile(
+    r"['\"]GET['\"]\s*,\s*(?:`/[^`]{1,250}`|['\"]/[^'\"]{1,250}['\"]\s*\+)"
+)
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
 _MAX_BODY_CHARS = 1_000_000
 _MAX_NEXT_FETCHES = 50
@@ -78,6 +81,16 @@ def _js_candidates(body: str) -> list[tuple[str, str, str]]:
         if len(path) > 1:
             found.append((match.group("method") or "UNKNOWN", path, "javascript"))
     return found
+
+
+def _has_unsupported_js_get(body: str) -> bool:
+    for match in _JS_DYNAMIC_GET.finditer(body):
+        expression = match.group()
+        if expression.rstrip().endswith("+") or (
+            "${" in expression and _JS_GET_TEMPLATE.match(body, match.start()) is None
+        ):
+            return True
+    return False
 
 
 def api_inventory_tool(store: TransactionStore) -> ToolSpec:
@@ -225,6 +238,8 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                     if types[0] in _JS_TYPES
                     else _candidates(body["text"], types[0])
                 )
+                if types[0] in _JS_TYPES and _has_unsupported_js_get(body["text"]):
+                    issues.append("captured JavaScript contains an unsupported dynamic GET route")
             except (ValueError, RecursionError):
                 issues.append("captured document could not be parsed")
                 continue
@@ -244,6 +259,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "origin": origin,
             "endpoints": ordered[:max_results],
             "transactions_examined": len(records),
+            "examined_transaction_ids": [transaction_id for transaction_id, _ in records],
             "source_counts": source_counts,
             "next_fetches": [
                 {"method": "GET", "url": url, "reason": "referenced JavaScript not yet captured"}
@@ -265,6 +281,8 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 "API specifications may be missing.",
                 "JavaScript strings and declared paths are candidates until requested "
                 "and verified.",
+                "Dynamic JavaScript GET routes outside simple template literals are "
+                "unassessed; API coverage is not guaranteed.",
             ],
         }
         return ToolOutput(json.dumps(output, ensure_ascii=False))

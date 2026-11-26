@@ -3,56 +3,38 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from base_harness.types import (
     BolaApiCandidate,
     ExplorationState,
     IntentExecutionSummary,
-    ToolStatus,
 )
 
 
-def _javascript_target(url: str) -> str | None:
-    try:
-        parts = urlsplit(url)
-        if (
-            parts.scheme not in {"http", "https"}
-            or not parts.netloc
-            or parts.username is not None
-            or parts.password is not None
-            or not parts.path.lower().endswith(".js")
-        ):
-            return None
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-    except ValueError:
-        return None
-
-
 def candidate_attempted(candidate: BolaApiCandidate, summary: IntentExecutionSummary) -> bool:
-    """Require same-worker route traffic and a verifier attempt, including tool errors."""
+    """Require a successful verifier result bound to the exact saved route traffic."""
     template = urlsplit(candidate.url)
     route = re.escape(template.path).replace(r"\{object\}", r"[^/]+")
-    matched = 0
-    for activity in summary.tool_activities:
-        if activity.tool_name not in {"http_request", "http_send"}:
+    for verification in summary.bola_read_verifications:
+        if not 3 <= len(verification.transaction_ids) <= 4:
+            continue
+        if len(verification.request_urls) != len(verification.transaction_ids):
+            continue
+        if any(item not in summary.transaction_ids for item in verification.transaction_ids):
             continue
         try:
-            target = urlsplit(activity.target)
+            urls = [urlsplit(url) for url in verification.request_urls]
         except ValueError:
             continue
-        if (
-            target.scheme == template.scheme
-            and target.netloc == template.netloc
-            and re.fullmatch(route, target.path) is not None
-            and activity.status is ToolStatus.OK
+        if all(
+            url.scheme == template.scheme
+            and url.netloc == template.netloc
+            and re.fullmatch(route, url.path) is not None
+            for url in urls
         ):
-            matched += 1
-    return (
-        matched >= 3
-        and len(summary.transaction_ids) >= 3
-        and any(activity.tool_name == "bola_verify_case" for activity in summary.tool_activities)
-    )
+            return True
+    return False
 
 
 def candidate_attempts(state: ExplorationState) -> dict[str, IntentExecutionSummary]:
@@ -83,33 +65,14 @@ def inventory_gaps(state: ExplorationState, objective: str) -> tuple[tuple[str, 
         return ()
     gaps: list[tuple[str, str]] = []
     inventoried_urls = {
-        normalized
+        url
         for summary in state.summaries
-        if any(
-            item.tool_name == "api_inventory" and item.status is ToolStatus.OK
-            for item in summary.tool_activities
-        )
-        for activity in summary.tool_activities
-        if activity.tool_name in {"http_request", "http_send"}
-        and activity.status is ToolStatus.OK
-        if (normalized := _javascript_target(activity.target)) is not None
+        for url in summary.completed_js_inventories
     }
     for summary in state.summaries:
-        inventoried = any(
-            activity.tool_name == "api_inventory" and activity.status is ToolStatus.OK
-            for activity in summary.tool_activities
-        )
-        if inventoried or not summary.transaction_ids:
-            continue
-        for activity in summary.tool_activities:
-            normalized = _javascript_target(activity.target)
-            if (
-                activity.tool_name in {"http_request", "http_send"}
-                and activity.status is ToolStatus.OK
-                and normalized is not None
-                and normalized not in inventoried_urls
-            ):
-                gaps.append((summary.intent_id, normalized))
+        for url in summary.observed_js_captures:
+            if url not in inventoried_urls:
+                gaps.append((summary.intent_id, url))
                 if len(gaps) >= 10:
                     return tuple(gaps)
     return tuple(gaps)

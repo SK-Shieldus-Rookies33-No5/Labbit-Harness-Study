@@ -15,6 +15,7 @@ from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, Plann
 from base_harness.planner.iterative import build_decision_messages, compute_budgets
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
+    BolaApiCandidate,
     EventType,
     ExplorationState,
     FinishReason,
@@ -131,6 +132,31 @@ def test_worker_budget_floor_prevents_underallocated_tool_intent():
     )
     assert decision.intents[0].max_steps == 40
     assert decision.intents[0].max_tool_calls == 60
+
+
+def test_bola_candidate_selection_must_name_observed_ledger_entry():
+    candidate = BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "worker", "inventory", "bundle",
+    )
+    base = {
+        "action": "continue", "summary": "assess observed route",
+        "intents": [task(
+            intent="assess BOLA route", tools=[],
+            bola_candidate_id="bola_2222222222222222",
+        )],
+    }
+    with pytest.raises(PlannerError, match="unknown BOLA candidate"):
+        planner().parse_decision(
+            ObjectiveSpec("Check BOLA"), json.dumps(base),
+            ExplorationState("run", bola_candidates=(candidate,)),
+        )
+    base["intents"][0]["bola_candidate_id"] = candidate.candidate_id
+    decision = planner().parse_decision(
+        ObjectiveSpec("Check BOLA"), json.dumps(base),
+        ExplorationState("run", bola_candidates=(candidate,)),
+    )
+    assert decision.intents[0].bola_candidate_id == candidate.candidate_id
 
 
 def test_plan_runs_different_isolated_loops_and_preserves_artifacts(tmp_path):
@@ -439,7 +465,10 @@ def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
     assert result.intents[0].id == "new"
     assert result.planner_steps == 3
     assert len(three_attempt_model.calls) == 3
-    assert [event["data"]["retrying"] for event in three_attempt_log.of_type(EventType.MODEL_ERROR)] == [
+    assert [
+        event["data"]["retrying"]
+        for event in three_attempt_log.of_type(EventType.MODEL_ERROR)
+    ] == [
         True, True
     ]
 
@@ -448,7 +477,10 @@ def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
     with pytest.raises(PlannerError, match="intent IDs already used"):
         Planner(exhausted_model, registry).decide(three_steps, state, event_sink=exhausted_log)
     assert len(exhausted_model.calls) == 3
-    assert [event["data"]["retrying"] for event in exhausted_log.of_type(EventType.MODEL_ERROR)] == [
+    assert [
+        event["data"]["retrying"]
+        for event in exhausted_log.of_type(EventType.MODEL_ERROR)
+    ] == [
         True, True, False
     ]
 
