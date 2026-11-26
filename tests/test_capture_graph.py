@@ -176,3 +176,72 @@ def test_planner_graph_empty_first_page_is_a_success(tmp_path):
         "status": "ok", "is_error": False, "edges": [], "next_after": 0,
         "script_elements_omitted": 0,
     }
+
+
+def test_planner_graph_pages_large_run_without_losing_responses(tmp_path):
+    archive = RunDB(tmp_path / "large.sqlite3")
+    run_id = "r" * 32
+    archive.initialize(run_id)
+    with TrafficStore(archive.path) as traffic:
+        for number in range(4):
+            traffic.append(
+                run_id=run_id, worker_run_id="w" * 32, source="proxy",
+                record={"transaction_id": f"tx-{number}-" + "t" * 32,
+                        "response": {
+                            "status": 200,
+                            "headers": [{"name": "Content-Type", "value": "text/html"}],
+                            "body": {"state": "captured", "text": "<script></script>" * 11},
+                        }},
+            )
+
+    graph = run_archive_tools(archive.path, run_id)[2]
+    after = 0
+    observed = []
+    omitted = 0
+    while after < 4:
+        result = graph.handler({"after": after}, None)
+        assert not result.is_error
+        assert len(result.content) <= 12_000
+        page = json.loads(result.content)
+        assert after < page["next_after"] <= 4
+        if after == 0:
+            assert page["next_after"] < 4
+        observed.extend(edge["provenance"]["transaction_id"] for edge in page["edges"]
+                        if edge["relation"] == "observed_response")
+        omitted += page["script_elements_omitted"]
+        after = page["next_after"]
+
+    assert observed == [f"tx-{number}-" + "t" * 32 for number in range(4)]
+    assert omitted == 12
+
+
+def test_planner_graph_reduces_scripts_for_one_oversized_response(tmp_path):
+    archive = RunDB(tmp_path / "one-large.sqlite3")
+    archive.initialize("run")
+    with TrafficStore(archive.path) as traffic:
+        traffic.append(
+            run_id="run", worker_run_id="worker", source="proxy",
+            record={"transaction_id": "tx", "response": {
+                "status": 200,
+                "headers": [{"name": "Content-Type", "value": "text/html"}],
+                "body": {"state": "captured", "text": "<script></script>" * 12},
+            }},
+        )
+    with archive.connect(write=True) as db:
+        db.execute(
+            "UPDATE capture_script_elements SET nodes=? WHERE seq=1",
+            (json.dumps([{"kind": "inline", "line": n, "column": 0,
+                          "metadata": "x" * 2_000} for n in range(12)]),),
+        )
+
+    graph = run_archive_tools(archive.path, "run")[2]
+    result = graph.handler({}, None)
+    assert not result.is_error
+    assert len(result.content) <= 12_000
+    page = json.loads(result.content)
+    assert page["next_after"] == 1
+    assert [edge["relation"] for edge in page["edges"]].count("observed_response") == 1
+    kept = [edge for edge in page["edges"]
+            if edge["relation"] == "contains_script_element"]
+    assert 0 < len(kept) < 8
+    assert page["script_elements_omitted"] == 12 - len(kept)

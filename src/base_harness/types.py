@@ -286,7 +286,8 @@ class RunResult:
     usage: Mapping[str, int] = dc_field(default_factory=dict)
     error: str = ""
     log_path: str = ""  # 이벤트 로그 파일 경로(있을 때)
-    # Internal provenance from a deterministic XSS verifier, not model prose.
+    # Internal provenance from a deterministic XSS verifier. This is not a
+    # model-authored finding or a public report field.
     verified_xss_executions: tuple[VerifiedXssExecution, ...] = ()
 
 
@@ -648,7 +649,10 @@ class ObjectiveSpec:
             if existing is not None and existing != proof_rule:
                 raise ValueError("xss_execution goal conflicts with its verifier criterion")
             if existing is None:
-                criteria = Criteria(rules=(*criteria.rules, proof_rule), selection=criteria.selection)
+                criteria = Criteria(
+                    rules=(*criteria.rules, proof_rule),
+                    selection=criteria.selection,
+                )
         object.__setattr__(self, "criteria", criteria)
         if not isinstance(self.document_hashes, Mapping) or any(
             not isinstance(k, str)
@@ -1089,6 +1093,7 @@ class ObjectiveOutcome(StrEnum):
 class EngineStopReason(StrEnum):
     PLANNER_COMPLETED = "planner_completed"
     VERIFIED_GOAL_ACHIEVED = "verified_goal_achieved"
+    XSS_REVIEW = "xss_review"  # XSS evidence chain could not be planned within approval/budget
     PLANNER_ABORTED = "planner_aborted"
     MAX_ROUNDS = "max_rounds"
     MAX_TOTAL_INTENTS = "max_total_intents"

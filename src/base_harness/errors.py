@@ -45,6 +45,10 @@ class PlannerRoundBudgetExhausted(PlannerError):
         self.attempt_limit = attempt_limit
 
 
+class XssWorkflowPlanError(PlannerError):
+    """An XSS verification decision lacks the minimum approved evidence chain."""
+
+
 class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 

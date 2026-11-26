@@ -106,7 +106,13 @@ from base_harness.settlement import SettlementStore
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.adapters.skill import SkillDefinition
-from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.auth import (
+    OPERATOR_PHP_AUTH_CONTEXT_ID,
+    AuthContextError,
+    AuthContextStore,
+    canonical_http_origin,
+    validate_php_session_value,
+)
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
@@ -1655,6 +1661,10 @@ class Harness:
             exporter=exporter,
             default_planner_tools=("capture_graph",),
             on_open_resources=open_resources,
+            operator_auth_store=run_auth_store,
+            operator_auth_origins=frozenset(
+                canonical_http_origin(url) for url in spec.scope.target_urls
+            ),
         )
 
 
@@ -1687,6 +1697,8 @@ class _ResourceScopedEngine(ExplorationEngine):
         ]
         | None = None,
         on_open_resources: Callable[[], Callable[[], None]],
+        operator_auth_store: AuthContextStore | None = None,
+        operator_auth_origins: frozenset[str] = frozenset(),
         document_reader: Callable[[str, str], str] | None = None,
         permission_approval_mode: str = "interactive",
     ) -> None:
@@ -1704,6 +1716,29 @@ class _ResourceScopedEngine(ExplorationEngine):
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
+        self._operator_auth_store = operator_auth_store
+        self._operator_auth_origins = operator_auth_origins
+
+    def register_operator_php_session(self, *, origin: str, value: str) -> str:
+        """Install one origin-bound PHP session in this run's memory-only auth store."""
+        parts = urlsplit(origin)
+        if parts.path not in {"", "/"} or parts.query or parts.fragment:
+            raise AuthContextError("Operator PHP session requires a bare origin")
+        canonical_origin = canonical_http_origin(origin)
+        if (
+            self._operator_auth_store is None
+            or canonical_origin not in self._operator_auth_origins
+            or not isinstance(self._worker, _LoopIntentWorker)
+        ):
+            raise AuthContextError("Operator PHP session is unavailable for this run and origin")
+        session_value = validate_php_session_value(value)
+        self._operator_auth_store.register(
+            OPERATOR_PHP_AUTH_CONTEXT_ID,
+            origin=canonical_origin,
+            headers={"Cookie": f"PHPSESSID={session_value}"},
+        )
+        self._worker.enable_operator_php_session(canonical_origin)
+        return OPERATOR_PHP_AUTH_CONTEXT_ID
 
     def run(self, spec: ObjectiveSpec | str, **kwargs: Any) -> EngineRunResult:
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
@@ -1713,11 +1748,15 @@ class _ResourceScopedEngine(ExplorationEngine):
                 constraints=replace(objective_spec.constraints,
                                     planner_tools=self._default_planner_tools),
             )
-        close_resources = self._on_open_resources()
         try:
-            return super().run(objective_spec, **kwargs)
+            close_resources = self._on_open_resources()
+            try:
+                return super().run(objective_spec, **kwargs)
+            finally:
+                close_resources()
         finally:
-            close_resources()
+            if self._operator_auth_store is not None:
+                self._operator_auth_store.clear()
 
 
 def _parse_scope_host(entry: str) -> tuple[str, int | None]:
@@ -2195,6 +2234,16 @@ class _LoopIntentWorker:
         self._document_hashes = dict(document_hashes or {})
         self._experiment_auth_name = experiment_auth_name
         self._trusted_xss_verifiers = trusted_xss_verifiers
+
+    def enable_operator_php_session(self, origin: str) -> None:
+        """Tell workers the non-secret context ID without exposing the session value."""
+        self._system_prompt += (
+            "\n\nAn operator supplied a PHP session for the exact origin "
+            f"{json.dumps(origin)}. Use auth_context_id "
+            f"{OPERATOR_PHP_AUTH_CONTEXT_ID!r} on same-origin HTTP and XSS tool requests. "
+            "Never place the Cookie header or its value in tool arguments or reports. "
+            "Do not use this auth context for other origins."
+        )
 
     def execute_intent(
         self,

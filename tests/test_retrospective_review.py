@@ -553,6 +553,7 @@ def test_general_catalog_planner_and_server_have_no_review_route(monkeypatch):
     handler = object.__new__(api._RunHttpHandler)
     responses = []
     handler._send_error_json = lambda status, *args, **kwargs: responses.append(int(status))
+    handler._require_local_browser_origin = lambda _method: None
     for name in ("capture_explorer", "run_db_read", "reporting_audit", "review/issue"):
         handler.path = f"/runs/{RUN}/{name}"
         handler._dispatch("POST")

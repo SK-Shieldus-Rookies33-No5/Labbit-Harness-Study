@@ -98,26 +98,44 @@ def run_archive_tools(path: Path, run_id: str) -> tuple[ToolSpec, ...]:
             if type(limit) is not int or not 1 <= limit <= 5:
                 raise ValueError("invalid limit")
             page = archive.capture_graph(run_id, after=after, limit=limit)
-            # A single HTML response can contain 64 indexed script elements.
-            # Keep the planner result bounded while preserving each response's provenance.
-            counts: dict[int, int] = {}
-            edges = []
-            omitted = 0
-            for edge in page["edges"]:
-                if edge["relation"] == "contains_script_element":
-                    seq = edge["seq"]
-                    counts[seq] = counts.get(seq, 0) + 1
-                    if counts[seq] > 8:
-                        omitted += 1
-                        continue
-                edges.append(edge)
-            output = json.dumps({"status": "ok", "is_error": False,
-                                 "edges": edges, "next_after": page["next_after"],
-                                 "script_elements_omitted": omitted},
-                                ensure_ascii=True, separators=(",", ":"))
-            if len(output) > 12_000:
-                raise ValueError("graph page too large")
-            return ToolOutput(output)
+            # Keep a complete prefix of responses so next_after always points to
+            # the last response actually returned. Reduce the response count
+            # before omitting more script elements from a single response.
+            response_seqs = [edge["seq"] for edge in page["edges"]
+                             if edge["relation"] == "observed_response"]
+            for count in range(len(response_seqs), 0, -1):
+                last_seq = response_seqs[count - 1]
+                response_edges = [edge for edge in page["edges"]
+                                  if edge["seq"] <= last_seq]
+                script_caps = range(8, -1, -1) if count == 1 else (8,)
+                for script_cap in script_caps:
+                    script_counts: dict[int, int] = {}
+                    edges = []
+                    omitted = 0
+                    for edge in response_edges:
+                        if edge["relation"] == "contains_script_element":
+                            seq = edge["seq"]
+                            script_counts[seq] = script_counts.get(seq, 0) + 1
+                            if script_counts[seq] > script_cap:
+                                omitted += 1
+                                continue
+                        edges.append(edge)
+                    output = json.dumps(
+                        {"status": "ok", "is_error": False,
+                         "edges": edges, "next_after": last_seq,
+                         "script_elements_omitted": omitted},
+                        ensure_ascii=True, separators=(",", ":"),
+                    )
+                    if len(output) <= 12_000:
+                        return ToolOutput(output)
+            if not response_seqs:
+                return ToolOutput(json.dumps(
+                    {"status": "ok", "is_error": False,
+                     "edges": [], "next_after": page["next_after"],
+                     "script_elements_omitted": 0},
+                    ensure_ascii=True, separators=(",", ":"),
+                ))
+            raise ValueError("graph response provenance exceeds size limit")
         except Exception:
             return ToolOutput('{"status":"unavailable","is_error":true}', is_error=True)
 
