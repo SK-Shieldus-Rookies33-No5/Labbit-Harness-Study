@@ -838,16 +838,16 @@ def _sha256_text(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _published_head(db, run, head):
+def _published_revision(db, run, revision):
     from base_harness.report.revision_view import _decode_json
 
-    if type(head) is not int or not 0 <= head <= 9999:
+    if type(revision) is not int or not 0 <= revision <= 9999:
         raise _PublicRevisionMismatch
     row = db.execute(
         "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
         "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
         "CASE WHEN typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END "
-        "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, MAX_REPORT, head),
+        "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, MAX_REPORT, revision),
     ).fetchone()
     if row is None or None in row:
         raise _PublicRevisionMismatch
@@ -861,7 +861,7 @@ def _published_head(db, run, head):
     embedded = document.get("settlement")
     if (
         any(record.get("run_id") != run or type(record.get("revision")) is not int
-            or record["revision"] != head for record in (meta, document))
+            or record["revision"] != revision for record in (meta, document))
         or not isinstance(decision_id, str) or not decision_id
         or digest(json_blob) != meta.get("json_sha256")
         or digest(markdown_blob) != meta.get("markdown_sha256")
@@ -917,39 +917,9 @@ def _validate_decision_outcome(decision, corrected):
         raise _PublicPathMismatch
 
 
-def _validate_initial_cutoff(db, run, cutoff):
-    from base_harness.report.revision_view import _decode_json
-
-    row = db.execute(
-        "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END "
-        "FROM main.public_reports WHERE revision=0", (MAX_EVENT,),
-    ).fetchone()
-    if row is None or row[0] is None:
-        raise _PublicPathMismatch
-    try:
-        meta = _decode_json(row[0])
-    except RevisionReadError as exc:
-        raise _PublicPathMismatch from exc
-    first_id = meta.get("decision_id")
-    if (
-        not isinstance(first_id, str) or not first_id or meta.get("run_id") != run
-        or type(meta.get("revision")) is not int or meta["revision"] != 0
-    ):
-        raise _PublicPathMismatch
-    parent, first = _read_decision(db, run, first_id)
-    if parent != "" or first.get("id") != first_id or first.get("run") != run or (
-        type(first.get("cutoff")) is not int or first["cutoff"] != cutoff
-    ):
-        raise _PublicPathMismatch
-
-
-def _validate_published_decision(
-    db, run, head, criteria_hash, current, cutoff, decision_id, embedded,
-):
+def _validate_published_decision(db, run, revision, criteria_hash, cutoff, decision_id, embedded):
     from base_harness.report.revision_view import _json_equal
 
-    if current != decision_id or type(cutoff) is not int or cutoff < 0:
-        raise _PublicPathMismatch
     parent, decision = _read_decision(db, run, decision_id)
     try:
         matches = _json_equal(decision, embedded)
@@ -964,7 +934,7 @@ def _validate_published_decision(
     ):
         raise _PublicPathMismatch
 
-    corrected = head != 0
+    corrected = revision != 0
     _validate_decision_outcome(decision, corrected)
     if corrected:
         correction = decision.get("correction")
@@ -977,7 +947,6 @@ def _validate_published_decision(
         ):
             raise _PublicPathMismatch
         inputs = ["correction", run, parent, request_id]
-        _validate_initial_cutoff(db, run, cutoff)
     else:
         if parent != "" or decision.get("correction") is not None:
             raise _PublicPathMismatch
@@ -986,6 +955,58 @@ def _validate_published_decision(
             decision["deadline_phase"],
         ]
     if identity([APPROVAL_WORKFLOW_VERSION, *inputs]) != decision_id:
+        raise _PublicPathMismatch
+    return parent
+
+
+def _validate_correction_link(parent_id, parent_document, child_document):
+    from base_harness.report.revision_view import _json_equal
+
+    parent = parent_document["settlement"]
+    child = child_document["settlement"]
+    if parent["id"] != parent_id or parent["objective_outcome"] != "achieved":
+        raise _PublicPathMismatch
+    # Each decision's baseline fields are already bound to the same runs row.
+    preserved = ("status", "stop_reason", "deadline_phase", "reason", "reasons",
+                 "work_items", "unfinished")
+    before = {key: parent[key] for key in preserved if key in parent}
+    after = {key: child[key] for key in preserved if key in child}
+    try:
+        matches = _json_equal(before, after) and _json_equal(
+            parent_document.get("reviewed_evidence_supply"),
+            child_document.get("reviewed_evidence_supply"),
+        )
+    except RecursionError as exc:
+        raise _PublicPathMismatch from exc
+    if not matches:
+        raise _PublicPathMismatch
+
+
+def _validate_published_history(db, run, head, criteria_hash, current, cutoff, published):
+    bounds = db.execute(
+        "SELECT count(*),min(revision),max(revision) FROM main.public_reports",
+    ).fetchone()
+    if bounds != (head + 1, 0, head):
+        raise _PublicRevisionMismatch
+
+    decision_id, document = published
+    # Report errors precede the projections of either decision in this link.
+    previous = _published_revision(db, run, head - 1) if head else None
+    if current != decision_id or type(cutoff) is not int or cutoff < 0:
+        raise _PublicPathMismatch
+    parent_id = _validate_published_decision(
+        db, run, head, criteria_hash, cutoff, decision_id, document["settlement"],
+    )
+    for revision in range(head - 1, -1, -1):
+        decision_id, parent_document = previous
+        next_parent_id = _validate_published_decision(
+            db, run, revision, criteria_hash, cutoff, decision_id, parent_document["settlement"],
+        )
+        _validate_correction_link(parent_id, parent_document, document)
+        document, parent_id = parent_document, next_parent_id
+        previous = _published_revision(db, run, revision - 1) if revision else None
+
+    if db.execute("SELECT count(*) FROM main.decisions").fetchone() != (head + 1,):
         raise _PublicPathMismatch
 
 
@@ -1046,7 +1067,7 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
             if db.execute("SELECT 1 FROM main.public_reports LIMIT 1").fetchone():
                 raise _PublicRevisionMismatch
         elif defer_published:
-            published = _published_head(db, run, head)
+            published = _published_revision(db, run, head)
         elif db.execute(
             "SELECT 1 FROM main.public_reports WHERE revision=?", (head,),
         ).fetchone() is None:
@@ -1060,12 +1081,9 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
         raise _PublicPathMismatch
     _validate_public_schema(db, catalog)
     if published is not None:
-        decision_id, document = published
         current, cutoff = rows[0][4:]
-        _validate_published_decision(
-            db, run, head, criteria_hash, current, cutoff, decision_id, document["settlement"],
-        )
-        _validate_published_references(db, run, document)
+        _validate_published_history(db, run, head, criteria_hash, current, cutoff, published)
+        _validate_published_references(db, run, published[1])
         return "published_validation_required"
     if rows[0][4:] != (None, None):
         raise _PublicPathMismatch

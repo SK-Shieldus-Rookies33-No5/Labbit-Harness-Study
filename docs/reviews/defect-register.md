@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:10 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:17 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -611,3 +611,26 @@ git diff --check
 ```
 
 회고 파일 Ruff 실행에서는 기존 줄 길이 지적을 제외했다. 직전 리비전에 대한 실제 부모 연결과 전체 부모 이력, 비헤드 BLOB과 결정의 전체 내용, 항목별 판정 근거와 공개 증거 투영, 비공개 후보·예약 및 실행기·대상·제공자 연결은 미검증이다. 라이브 백업 복원, 다른 SQLite 빌드·파일시스템, 전체 스위트와 수정본의 독립 Claude 검토도 미검증이다.
+
+Claude는 `6912b59`를 비차단 승인했다. 그 단계는 정정 ID 식과 최초 마감만 확인하므로 직전 결정에 실제로 연결되지 않은 부모 ID를 사용해 정정 ID를 다시 계산하거나, 비달성 부모에 정정을 이어 붙여도 통과할 수 있었다. 비헤드의 보고서 원문과 결정 본문 전체도 검사하지 않았다.
+
+### 11월 27일 — 승인 정정의 부모 연결과 공개 리비전 이력
+
+인수 기준은 같은 읽기 전용 재개 스냅샷에서 헤드부터 리비전 0까지 연속된 보고서의 메타데이터·두 BLOB 해시와 같은 실행의 결정 본문을 기존 경계로 확인하는 것이다. 최초의 부모는 빈 문자열이며 각 정정은 직전 리비전에서 실제 게시한 달성 결정만 강등할 수 있다. 정정 단계에서는 부모의 종료 사실·마감·사유·항목 결정과 고정 공급을 보존한다. 승인 최초와 한 번의 정정은 허용하며, 강등한 부모에는 재정정할 수 없다. v2 조회 및 바이트 호환을 보존한다. 결손 리비전과 보고서 해시 오류는 메타데이터 오류, 결손 결정·부모 연결·비달성 부모·불변 투영 위반은 투영 오류를 따른다. 허용 원문과 손상 대조군, 분리 복원, 동일 키 재전송과 단일 감사, WAL 경합 후 재시도, 원본 파일 보존을 실제 합성 SQLite에서 비교한다. 관련 헤드·비헤드·WAL 시험과 기존 저장 테스트 전략을 확인했다. 일부 공개 정합성 검사를 통과한 뒤에도 `published_validation_required`를 유지한다. [승인 정정 계약](../engineering/settlement-approval-design.md#결정-id와-운영자-정정) · [이력 계약](../engineering/settlement-lookup-design.md#게시-경계와-읽기-스냅샷)
+
+기준은 `6912b59`다. 이전 최초 마감 전용 조회를 리비전별 보고서·본문 검증으로 대체했다. 정정 식이 맞아도 바로 앞에 실제 게시된 결정과 부모 ID가 다르거나 그 부모가 이미 미달성이면 거부한다. 결정·공급에 기록된 보존 필드를 대조하며 이력에 연결되지 않은 결정도 거부한다. 헤드 메타데이터에 적용하던 우선순위를 보존하고, 각 연결에서는 필요한 보고서의 메타데이터·해시 오류가 결정 투영 오류보다 우선한다. 앞선 연결이 이미 결정 투영 오류로 확정되면 더 오래된 본문을 읽지 않는다. [저장 검증](../../src/base_harness/approval_initialization.py)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 6912b59 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 집중 시험을 실행하면 14건 실패·6건 통과였다. 수정 뒤 집중 시험 20건과 관련 회귀 467건이 통과했다. 정상 최초와 최초 뒤 한 번의 정정은 각각 분리한 닫힌 파일에서도 등록할 때 보관한 두 형식과 결정 본문을 유지했다. 결손·가짜 부모, 비달성 부모, 두 번째 강등, 리비전 공백·추가 행, 과거 해시·본문 및 변경한 바이트에 맞춰 해시를 다시 기록한 보존 필드 위반을 거부했다. 고정 거부는 같은 키에서 원본을 보존하고 감사 한 건에 결속했다. WAL 사본 생성 뒤 경쟁 연결이 과거 보고서를 복구한 경우에는 미결 사건을 남겼고 같은 키 재시도에서 감사 추가 없이 부분 검증을 통과했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k published_history
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+정정 권한·메모 원문, 항목별 투영의 유효성, 비공개 후보·게시 예약, 승인 원본 대조와 실행기·대상·제공자 연결은 미검증이다. 라이브 백업 복원, 다른 SQLite 빌드·파일시스템, 전체 스위트와 수정본의 독립 Claude 검토도 미검증이다.
