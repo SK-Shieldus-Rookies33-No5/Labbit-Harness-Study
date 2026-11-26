@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:13 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:20 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -834,3 +834,29 @@ git diff --check
 ```
 
 실제 최종 검토·승인 원본과 권위 있는 마감 상태, 실패 감사와 상태 전이 연결, 정정 후보, 공개 게시·예약·운영 실행 및 라이브 비공개 백업은 후속이다. 다른 SQLite 환경·전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `ee19fcb`를 비차단 승인했다. 후보 체크섬은 저장 중 바이트 손상을 발견하기 위한 일관성 검사다. 원문과 체크섬을 함께 바꿀 수 있는 작성자에 대한 인증이나 최종 사건의 권위를 제공하지 않는다.
+
+### 11월 27일 — 후보 준비 롤백 이후의 비공개 실패 감사
+
+인수 기준은 실패한 준비 트랜잭션을 닫은 뒤 기존 보호된 비공개 쓰기 경계에서 승인 등록·세대와 고정 기준 해시를 대조하고 실행·준비 ID·최종 사건 ID·고정 오류만 기록하는 것이다. 저장과 같은 준비 ID 식을 재사용하며 같은 `(run, preparation_id, code)`는 한 행이다. 고정 입력·사건 또는 코드가 다르면 계약의 별도 행으로 남긴다. 일시적 저장 오류는 확정 감사로 바꾸지 않는다. 감사 커밋 전 강제 종료 뒤에는 같은 키로 기록할 수 있고, 커밋 후 종료 뒤에는 원 행을 재사용한다. 준비가 실패한 원 트랜잭션, 확정 후보·등록·기존 감사·공개 파일의 보존을 합성 SQLite에서 대조한다. 호출자가 실제 사건과 고정 입력을 확인하고 이미 롤백했다는 전제를 적용하며 최종 검토·전이·예약은 이 저장 경계에 포함되지 않는다. [내부 후보 확정 계약](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `ee19fcb`의 후보 저장은 호출자의 롤백 이후 감사가 없었다. 스키마 5는 준비 실패 행을 별도 표에 기록한다. 기존 초기화·재개 감사는 공개 DB 작업 사건만 참조하므로 해당 표에 최종 검토 사건이나 준비 사건을 만들어 넣지 않는다. 같은 보호된 비공개 쓰기 트랜잭션·등록 확인·준비 ID 식을 재사용한다. 호출자는 실패한 트랜잭션을 종료한 뒤 확인된 맥락과 고정 `ApprovalCandidateError`를 전달한다. 이미 열린 관리 트랜잭션의 재진입은 거부한다. 저장 중의 잠금·다른 SQLite 오류는 호출자에게 전달한다. [저장 경계](../../src/base_harness/approval_candidate_store.py) · [비공개 스키마](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 6건과 관련 회귀 670건이 통과했다. 실제 Markdown 검증 실패로 준비 트랜잭션을 롤백한 뒤 별도 감사가 한 건만 남는지 확인했다. 입력·사건·오류가 달라지면 분리되며, 별도 프로세스가 잡은 쓰기 잠금은 `SQLITE_BUSY`로 전달되어 행이 생기지 않았다. 잠금 해제 후 같은 키로 한 건을 기록했다. 감사 커밋 전 강제 종료에서는 행이 없었고, 커밋 직후 응답 없이 종료한 경우에는 원 행을 재사용했다. 후보·등록·기존 감사와 공개 DB 바이트를 보존했으며, 없는 비공개 DB에 감사 파일을 생성하지 않았다. Ruff와 `git diff --check`가 통과했다. [합성 SQLite 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py -k preparation_failure
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_candidate_store.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 최종 검토·마감과 상태 전이, 준비 실패의 운영 재개 경로, 공개 예약·게시 및 운영 실행은 후속이다. 저장 장치 I/O 장애 주입, 다른 SQLite 환경·전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.

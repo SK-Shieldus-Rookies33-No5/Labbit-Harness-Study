@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import tempfile
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -35,7 +36,10 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 4
+_PRIVATE_VERSION = 5
+_ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
+    "active_approval_private_writes", default=frozenset(),
+)
 _REGISTRATION_COLUMN = "ALTER TABLE approval_runs ADD COLUMN registration_event_id TEXT"
 _RESUME_COLUMNS = (
     "ALTER TABLE approval_db_operations ADD COLUMN resume_registration_event_id TEXT",
@@ -52,6 +56,11 @@ _CANDIDATE_SCHEMA = """CREATE TABLE approval_candidates (
     metadata BLOB NOT NULL, json_blob BLOB NOT NULL, markdown_blob BLOB NOT NULL,
     payload_sha256 TEXT NOT NULL,
     FOREIGN KEY (run, registration_event_id) REFERENCES approval_db_operations(run, event_id)
+) STRICT"""
+_CANDIDATE_FAILURE_SCHEMA = """CREATE TABLE approval_candidate_failures (
+    run TEXT NOT NULL REFERENCES approval_runs(run), preparation_id TEXT NOT NULL,
+    event_id TEXT NOT NULL, code TEXT NOT NULL,
+    PRIMARY KEY (run, preparation_id, code)
 ) STRICT"""
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
@@ -131,6 +140,18 @@ def _absolute(path: Path) -> Path:
 
 
 @contextmanager
+def _private_transaction_scope(path):
+    active = _ACTIVE_PRIVATE_WRITES.get()
+    if path in active:
+        raise ValueError("close the active private approval transaction first")
+    token = _ACTIVE_PRIVATE_WRITES.set(active | {path})
+    try:
+        yield
+    finally:
+        _ACTIVE_PRIVATE_WRITES.reset(token)
+
+
+@contextmanager
 def _directory(path: Path, *, public: bool = False):
     # Walk from the root so an intermediate symlink cannot redirect the operation.
     fd = os.open(path.anchor, _DIRECTORY_FLAGS)
@@ -201,7 +222,10 @@ class ApprovalInitializationStore:
             with closing(sqlite3.connect(source)) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
-                statements = (*_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS, _CANDIDATE_SCHEMA)
+                statements = (
+                    *_SCHEMA, _REGISTRATION_COLUMN, *_RESUME_COLUMNS,
+                    _CANDIDATE_SCHEMA, _CANDIDATE_FAILURE_SCHEMA,
+                )
                 for statement in statements:
                     db.execute(statement)
                 db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
@@ -211,9 +235,9 @@ class ApprovalInitializationStore:
             os.fsync(directory)
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, create=True):
         path = self._private / _PRIVATE_DB
-        with _directory(self._private) as directory:
+        with _private_transaction_scope(path), _directory(self._private) as directory:
             info = os.fstat(directory)
             if info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise ValueError("private approval directory must be access restricted")
@@ -224,6 +248,8 @@ class ApprovalInitializationStore:
             if _entry(directory, _PRIVATE_DB) is None:
                 if any(_entry(directory, _PRIVATE_DB + s) for s in _SIDECARS):
                     raise ValueError("orphan private approval database sidecar")
+                if not create:
+                    raise FileNotFoundError(path)
                 self._install(directory, path)
             self._check_private_file(directory)
             with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
@@ -239,6 +265,8 @@ class ApprovalInitializationStore:
                         db.execute(statement)
                 if version < 4:
                     db.execute(_CANDIDATE_SCHEMA)
+                if version < 5:
+                    db.execute(_CANDIDATE_FAILURE_SCHEMA)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db

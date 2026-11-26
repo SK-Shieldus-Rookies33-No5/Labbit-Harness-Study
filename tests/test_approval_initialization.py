@@ -1508,6 +1508,7 @@ def test_registration_upgrades_existing_private_v1_reservation(layout):
     assert _initialize(layout).state == "resume_validation_required"
     before = _entries(public)
     with closing(sqlite3.connect(private / "approval-workflow.sqlite3")) as db, db:
+        db.execute("DROP TABLE IF EXISTS approval_candidate_failures")
         db.execute("DROP TABLE IF EXISTS approval_candidates")
         columns = {row[1] for row in db.execute("PRAGMA table_info(approval_runs)")}
         if "registration_event_id" in columns:
@@ -1521,7 +1522,7 @@ def test_registration_upgrades_existing_private_v1_reservation(layout):
         db.execute("PRAGMA user_version=1")
     result = _complete_registration(layout)
     assert (result.event_id, result.state) == (owner, "registered")
-    assert _query(private, "PRAGMA user_version") == [(4,)]
+    assert _query(private, "PRAGMA user_version") == [(5,)]
     assert _registration(private) == [("registered", owner)]
     assert _entries(public) == before
 
@@ -3124,10 +3125,11 @@ def test_registered_resume_preserves_completed_registration_in_private_v2(layout
         for column in ("resume_result", "resume_registration_event_id"):
             if column in operation_columns:
                 db.execute(f"ALTER TABLE approval_db_operations DROP COLUMN {column}")
+        db.execute("DROP TABLE IF EXISTS approval_candidate_failures")
         db.execute("DROP TABLE IF EXISTS approval_candidates")
         db.execute("PRAGMA user_version=2")
     assert _resume_registered(layout).state == "unpublished_validated"
-    assert _query(private, "PRAGMA user_version") == [(4,)]
+    assert _query(private, "PRAGMA user_version") == [(5,)]
     assert _complete_registration(layout) == registered
     assert _entries(public) == before
 

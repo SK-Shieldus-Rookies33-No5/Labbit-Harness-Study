@@ -18,6 +18,7 @@ from base_harness.approval_candidate import (
 )
 from base_harness.approval_candidate_store import (
     ApprovalCandidatePreparation,
+    record_initial_approval_candidate_failure,
     restore_initial_approval_candidate,
     store_initial_approval_candidate,
 )
@@ -450,10 +451,11 @@ def test_candidate_schema_migrates_v3_and_restore_checks_saved_bytes(tmp_path):
     store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
     before = _entries(public_dir)
     with closing(sqlite3.connect(private_path)) as db, db:
+        db.execute("DROP TABLE approval_candidate_failures")
         db.execute("DROP TABLE approval_candidates")
         db.execute("PRAGMA user_version=3")
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
         assert restore_initial_approval_candidate(db, _RUN) is None
         store_initial_approval_candidate(db, preparation, candidate)
     with closing(sqlite3.connect(private_path)) as db, db:
@@ -467,3 +469,195 @@ def test_candidate_schema_migrates_v3_and_restore_checks_saved_bytes(tmp_path):
         with pytest.raises(ApprovalCandidateError, match=f"^{_PROJECTION}$"):
             restore_initial_approval_candidate(db, _RUN)
     assert (_entries(private_path.parent), _entries(public_dir)) == (damaged, before)
+
+
+def _record_failure(store, preparation, candidate, code=_MARKDOWN):
+    return record_initial_approval_candidate_failure(
+        store, preparation, criteria_hash=candidate.criteria_hash,
+        error=ApprovalCandidateError(code),
+    )
+
+
+def _failure_rows(db):
+    return set(db.execute(
+        "SELECT run,preparation_id,event_id,code FROM approval_candidate_failures",
+    ))
+
+
+def test_preparation_failure_audit_after_rollback_and_same_key_replay(tmp_path):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    with (
+        pytest.raises(ApprovalCandidateError, match=f"^{_MARKDOWN}$") as failed,
+        store._transaction() as db,
+    ):
+        db.execute("UPDATE approval_runs SET policy_snapshot=?", (b"rolled back fixture",))
+        with pytest.raises(ValueError, match="close the active private"):
+            _record_failure(store, preparation, candidate)
+        rejected = _rewrite(candidate, markdown=b"no anchors")
+        store_initial_approval_candidate(db, preparation, rejected)
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+    recorded = record_initial_approval_candidate_failure(
+        store, preparation, criteria_hash=candidate.criteria_hash, error=failed.value,
+    )
+    expected_id = _sha(_raw([
+        _VERSION, "candidate-prepare", _RUN, candidate.criteria_hash, preparation.cutoff,
+        preparation.state_version, preparation.event_id, preparation.input_sha256,
+        preparation.renderer_version,
+    ]))
+    assert (recorded.run, recorded.preparation_id, recorded.event_id, recorded.code) == (
+        _RUN, expected_id, preparation.event_id, _MARKDOWN,
+    )
+    frozen = _entries(private_path.parent)
+    assert _record_failure(store, preparation, candidate) == recorded
+    assert _entries(private_path.parent) == frozen
+    with store._transaction() as db:
+        assert _failure_rows(db) == {(_RUN, expected_id, preparation.event_id, _MARKDOWN)}
+        assert restore_initial_approval_candidate(db, _RUN) is None
+        assert db.execute("SELECT state,policy_snapshot FROM approval_runs").fetchone() == (
+            "registered", b'{"version":"fixed policy"}',
+        )
+        assert db.execute("SELECT * FROM approval_audit").fetchall() == []
+        assert db.execute("SELECT kind FROM approval_db_operations").fetchall() == [("initialize",)]
+    assert _entries(public_dir) == before[1]
+
+
+def test_preparation_failure_separates_events_inputs_and_codes(tmp_path):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    with store._transaction() as db:
+        committed = store_initial_approval_candidate(db, preparation, candidate)
+        db.execute("INSERT INTO approval_audit VALUES (?,?,'existing')", (
+            _RUN, preparation.registration_event_id,
+        ))
+    # Downgrade to the genuine v4 schema and keep the current candidate and audit.
+    with closing(sqlite3.connect(private_path)) as db, db:
+        db.execute("DROP TABLE approval_candidate_failures")
+        db.execute("PRAGMA user_version=4")
+    before = _entries(public_dir)
+    original = _record_failure(store, preparation, candidate)
+    same_preparation = _record_failure(store, preparation, candidate, _METADATA)
+    changed_event = _record_failure(
+        store, replace(preparation, event_id="other-event"), candidate,
+    )
+    changed_input = _record_failure(
+        store, replace(preparation, input_sha256=_sha(b"other input")), candidate,
+    )
+    assert original.preparation_id == same_preparation.preparation_id == committed.preparation_id
+    assert len({original.preparation_id, changed_event.preparation_id,
+                changed_input.preparation_id}) == 3
+    with store._transaction() as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
+        assert _failure_rows(db) == {
+            (row.run, row.preparation_id, row.event_id, row.code)
+            for row in (original, same_preparation, changed_event, changed_input)
+        }
+        assert restore_initial_approval_candidate(db, _RUN) == committed
+        assert db.execute("SELECT event_id,code FROM approval_audit").fetchall() == [
+            (preparation.registration_event_id, "existing"),
+        ]
+    assert _entries(public_dir) == before
+
+
+def test_preparation_failure_rejects_unfixed_error_and_registration(tmp_path):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    with pytest.raises(ValueError, match="expected a fixed approval preparation error"):
+        _record_failure(store, preparation, candidate, "publication_busy")
+    with pytest.raises(ApprovalCandidateError, match=f"^{_PROJECTION}$"):
+        _record_failure(store, replace(preparation, registration_generation=2), candidate)
+    with pytest.raises(ApprovalCandidateError, match=f"^{_PROJECTION}$"):
+        _record_failure(store, preparation, replace(candidate, criteria_hash=_sha(b"other")))
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+    missing = tmp_path / "missing-private"
+    missing.mkdir(mode=0o700)
+    with pytest.raises(FileNotFoundError):
+        _record_failure(ApprovalInitializationStore(missing, public_dir), preparation, candidate)
+    assert _entries(missing) == {}
+
+
+def test_preparation_failure_propagates_sqlite_contention_then_replays(tmp_path, monkeypatch):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    locker = subprocess.Popen([
+        sys.executable, "-c",
+        "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); "
+        "db.execute('BEGIN IMMEDIATE'); print('locked', flush=True); "
+        "sys.stdin.read(); db.rollback()",
+        os.fspath(private_path),
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    real_connect = sqlite3.connect
+
+    def without_wait(*args, **kwargs):
+        kwargs["timeout"] = 0
+        return real_connect(*args, **kwargs)
+
+    try:
+        assert locker.stdout.readline() == b"locked\n"
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", without_wait)
+            with pytest.raises(sqlite3.OperationalError) as busy:
+                _record_failure(store, preparation, candidate)
+            assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert (_entries(private_path.parent), _entries(public_dir)) == before
+    finally:
+        locker.communicate(timeout=10)
+    recorded = _record_failure(store, preparation, candidate)
+    assert _record_failure(store, preparation, candidate) == recorded
+    with store._transaction() as db:
+        assert _failure_rows(db) == {
+            (_RUN, recorded.preparation_id, preparation.event_id, _MARKDOWN),
+        }
+        assert restore_initial_approval_candidate(db, _RUN) is None
+    assert _entries(public_dir) == before[1]
+
+
+@pytest.mark.parametrize("commit", [False, True], ids=["before-commit", "after-commit"])
+def test_preparation_failure_process_exit_around_audit_commit(tmp_path, commit):
+    candidate = _fixture()
+    store, preparation, private_path, public_dir = _private_layout(tmp_path, candidate)
+    source = """
+import os, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_approval_candidate import _fixture, _preparation, _record_failure
+from base_harness.approval_initialization import ApprovalInitializationStore
+
+class Interrupted(sqlite3.Connection):
+    def __exit__(self, kind, value, traceback):
+        if kind is None and sys.argv[6] == "before":
+            os._exit(86)
+        result = super().__exit__(kind, value, traceback)
+        if kind is None:
+            os._exit(86)
+        return result
+
+connect = sqlite3.connect
+sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=Interrupted, **kwargs)
+store = ApprovalInitializationStore(Path(sys.argv[2]), Path(sys.argv[3]))
+candidate = _fixture()
+preparation = _preparation(candidate, sys.argv[4], int(sys.argv[5]))
+_record_failure(store, preparation, candidate)
+"""
+    before = _entries(public_dir)
+    result = subprocess.run([
+        sys.executable, "-c", source, os.fspath(Path(__file__).resolve().parent),
+        os.fspath(private_path.parent), os.fspath(public_dir),
+        preparation.registration_event_id, str(preparation.registration_generation),
+        "after" if commit else "before",
+    ], check=False, timeout=10)
+    assert result.returncode == 86
+    with store._transaction() as db:
+        assert len(_failure_rows(db)) == int(commit)
+        assert restore_initial_approval_candidate(db, _RUN) is None
+    recorded = _record_failure(store, preparation, candidate)
+    assert _record_failure(store, preparation, candidate) == recorded
+    with store._transaction() as db:
+        assert _failure_rows(db) == {
+            (_RUN, recorded.preparation_id, preparation.event_id, _MARKDOWN),
+        }
+        assert db.execute("SELECT * FROM approval_audit").fetchall() == []
+    assert _entries(public_dir) == before

@@ -20,6 +20,10 @@ from base_harness.settlement import canonical, digest, identity
 from base_harness.traffic.store import APPROVAL_WORKFLOW_VERSION
 
 _MISMATCH = "publication_projection_mismatch"
+_PREPARATION_FAILURES = frozenset({
+    _MISMATCH, "decision_conflict", "publication_revision_limit", "publication_report_too_large",
+    "publication_metadata_invalid", "publication_markdown_invalid",
+})
 _CONTEXT = (
     "run", "registration_event_id", "registration_generation", "event_id", "state_version",
     "input_sha256", "renderer_version",
@@ -59,6 +63,14 @@ class StoredApprovalCandidate:
     candidate: ApprovalPublicationCandidate
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalCandidateFailure:
+    run: str
+    preparation_id: str
+    event_id: str
+    code: str
+
+
 def _require_private_transaction(db):
     if not db.in_transaction:
         raise ValueError("approval candidate storage requires an active private transaction")
@@ -69,7 +81,7 @@ def _require_private_transaction(db):
         raise ValueError("approval candidate storage requires the current private schema")
 
 
-def _check_binding(db, preparation, candidate):
+def _registered_preparation(db, preparation):
     if (
         type(preparation.registration_generation) is not int
         or preparation.registration_generation < 1
@@ -80,7 +92,31 @@ def _check_binding(db, preparation, candidate):
             preparation.run, preparation.registration_event_id, preparation.event_id,
             preparation.renderer_version,
         ))
-        or candidate.run != preparation.run
+    ):
+        raise ApprovalCandidateError(_MISMATCH)
+    row = db.execute(
+        "SELECT version,public_criteria,public_criteria_hash,state,registration_event_id,"
+        "owner_event_id FROM main.approval_runs WHERE run=?", (preparation.run,),
+    ).fetchone()
+    if (
+        row is None or row[0] != APPROVAL_WORKFLOW_VERSION
+        or row[3:5] != ("registered", preparation.registration_event_id)
+        or digest(row[1]) != row[2]
+    ):
+        raise ApprovalCandidateError(_MISMATCH)
+    try:
+        ApprovalInitializationStore._check_registration_event(
+            db, preparation.run, preparation.registration_event_id,
+            preparation.registration_generation, row[5],
+        )
+    except ValueError as exc:
+        raise ApprovalCandidateError(_MISMATCH) from exc
+    return row[1:3]
+
+
+def _check_binding(db, preparation, candidate):
+    if (
+        candidate.run != preparation.run
         or type(candidate.revision) is not int or candidate.revision != 0
         or candidate.previous_revision is not None or candidate.parent_id != ""
         or type(candidate.cutoff) is not int or candidate.cutoff != preparation.cutoff
@@ -94,29 +130,14 @@ def _check_binding(db, preparation, candidate):
             or (row.status_code is not None and type(row.status_code) is not int)
             for row in preparation.traffic_rows
         )
+        or (candidate.criteria, candidate.criteria_hash) != _registered_preparation(db, preparation)
     ):
         raise ApprovalCandidateError(_MISMATCH)
-    row = db.execute(
-        "SELECT version,public_criteria,public_criteria_hash,state,registration_event_id,"
-        "owner_event_id FROM main.approval_runs WHERE run=?", (preparation.run,),
-    ).fetchone()
-    if row is None or row[:5] != (
-        APPROVAL_WORKFLOW_VERSION, candidate.criteria, candidate.criteria_hash,
-        "registered", preparation.registration_event_id,
-    ):
-        raise ApprovalCandidateError(_MISMATCH)
-    try:
-        ApprovalInitializationStore._check_registration_event(
-            db, preparation.run, preparation.registration_event_id,
-            preparation.registration_generation, row[5],
-        )
-    except ValueError as exc:
-        raise ApprovalCandidateError(_MISMATCH) from exc
 
 
-def _preparation_id(preparation, candidate):
+def _preparation_id(preparation, criteria_hash):
     return identity([
-        APPROVAL_WORKFLOW_VERSION, "candidate-prepare", preparation.run, candidate.criteria_hash,
+        APPROVAL_WORKFLOW_VERSION, "candidate-prepare", preparation.run, criteria_hash,
         preparation.cutoff, preparation.state_version, preparation.event_id,
         preparation.input_sha256, preparation.renderer_version,
     ])
@@ -163,7 +184,7 @@ def _restore(db, row):
         **{key: values[key] for key in _ARTIFACTS},
     )
     _check_binding(db, preparation, candidate)
-    preparation_id = _preparation_id(preparation, candidate)
+    preparation_id = _preparation_id(preparation, candidate.criteria_hash)
     if preparation_id != values["preparation_id"]:
         raise ApprovalCandidateError(_MISMATCH)
     validate_approval_publication_candidate(candidate)
@@ -199,7 +220,7 @@ def store_initial_approval_candidate(
     if existing is not None:
         return existing
 
-    preparation_id = _preparation_id(preparation, candidate)
+    preparation_id = _preparation_id(preparation, candidate.criteria_hash)
     values = {
         **{key: getattr(preparation, key) for key in _CONTEXT},
         **{key: getattr(candidate, key) for key in _ARTIFACTS},
@@ -209,3 +230,35 @@ def store_initial_approval_candidate(
     values["payload_sha256"] = _payload_hash(values)
     db.execute(_INSERT, tuple(values[key] for key in _COLUMNS))
     return StoredApprovalCandidate(preparation_id, preparation, candidate)
+
+
+def record_initial_approval_candidate_failure(
+    store: ApprovalInitializationStore, preparation: ApprovalCandidatePreparation,
+    *, criteria_hash: str, error: ApprovalCandidateError,
+) -> ApprovalCandidateFailure:
+    """Record a fixed preparation failure after the caller has rolled back and exited.
+
+    The caller carries the registered criteria hash and authoritative preparation
+    context from the failed transaction. Store errors propagate for a later retry.
+    """
+    if not isinstance(error, ApprovalCandidateError) or error.code not in _PREPARATION_FAILURES:
+        raise ValueError("expected a fixed approval preparation error")
+    code = error.code
+    with store._transaction(create=False) as db:
+        _, saved_hash = _registered_preparation(db, preparation)
+        if criteria_hash != saved_hash:
+            raise ApprovalCandidateError(_MISMATCH)
+        preparation_id = _preparation_id(preparation, saved_hash)
+        key = (preparation.run, preparation_id, code)
+        db.execute(
+            "INSERT INTO main.approval_candidate_failures(run,preparation_id,code,event_id) "
+            "VALUES (?,?,?,?) ON CONFLICT (run,preparation_id,code) DO NOTHING",
+            (*key, preparation.event_id),
+        )
+        recorded = db.execute(
+            "SELECT event_id FROM main.approval_candidate_failures "
+            "WHERE run=? AND preparation_id=? AND code=?", key,
+        ).fetchone()
+        if recorded != (preparation.event_id,):
+            raise ApprovalCandidateError(_MISMATCH)
+    return ApprovalCandidateFailure(preparation.run, preparation_id, preparation.event_id, code)
