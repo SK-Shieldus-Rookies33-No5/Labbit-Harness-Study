@@ -1,4 +1,5 @@
 # Model-driven task planner
+수정 일시: 2026-11-26 11:50 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -82,7 +83,9 @@ revised application is reviewed. Approval of that revised batch allows the origi
 pending tasks and their dependents to resume in the same run. The runner asks for `y`
 or `r` to request a revision; `--auto-approve-in-scope`
 accepts valid requests automatically. Both paths reject requests outside
-`target.allowed_hosts`. Live model/provider paths were not verified in the
+`target.allowed_hosts`. For a supported objective without explicit `criteria`,
+the same flag also adopts the fixed reporting criteria proposal before the run.
+The effective config and public report record that adoption. Live model/provider paths were not verified in the
 2026-11-17 maintenance.
 
 The private `.permission-review.jsonl` in a managed run records the original
