@@ -30,6 +30,7 @@ from base_harness.approval_publication_reservation import (
     _expires_at,
     _has_text,
     _inspect_reserved_public,
+    _matches_rolled_back_state,
     _new_attempt_ids,
     _next_generation,
     _pending_reservation_status,
@@ -359,10 +360,7 @@ def _finalize_correction_under_lock(
     if recovered != recovery:
         raise ApprovalCandidateError("publication_conflict")
     if current.resolution is not None:
-        pending = replace(
-            current, resolution=None, failure_code=None, requires_confirmation=recovered,
-        )
-        if expected not in (current, pending):
+        if not _matches_finalized_correction(current, expected, recovered):
             raise ApprovalCandidateError("publication_conflict")
         return CorrectionPublicationFinalization(
             current, current.resolution, current.failure_code,
@@ -375,6 +373,13 @@ def _finalize_correction_under_lock(
     )
     state = "published" if observed.state == "matching_publication" else observed.state
     return CorrectionPublicationFinalization(observed.reservation, state, observed.error_code)
+
+
+def _matches_finalized_correction(current, expected, recovered):
+    pending = replace(
+        current, resolution=None, failure_code=None, requires_confirmation=recovered,
+    )
+    return expected in (current, pending)
 
 
 def _confirmation_inputs(db, expected, process_id, boot_id):
@@ -391,6 +396,7 @@ def _confirmation_inputs(db, expected, process_id, boot_id):
 def _confirm_correction_locked(
     store, db, current, candidate, parent, clock_ns,
     *, mode: Literal["observe", "success", "recovery"] = "observe",
+    rolled_back: tuple[str, bool] | None = None,
 ):
     started = _clock_value(clock_ns)
     _check_confirmation_clock(current, started, current.reserved_ns)
@@ -417,6 +423,9 @@ def _confirm_correction_locked(
                 updated = replace(
                     current, requires_confirmation=False, resolution=resolution, failure_code=code,
                 )
+            elif rolled_back is not None and _matches_rolled_back_state(state, code, rolled_back):
+                _record_publication_audit(db, current, rolled_back[0], correction=True)
+                staged = True
             result = CorrectionPublicationConfirmation(updated, state, code)
     except (_PublicPathMismatch, FileNotFoundError, NotADirectoryError) as exc:
         if staged:

@@ -13,11 +13,13 @@ from base_harness.approval_correction_reservation import (
 from base_harness.approval_initialization import ApprovalInitializationStore, _PublicPathMismatch
 from base_harness.approval_publication import (
     _ApprovalPublication,
+    _confirm_public_rollback,
     _initial_publication_transaction,
     _publication_deadline,
     _publication_result,
     _publication_state,
     _reserved_publication_writer,
+    _RolledBackPublication,
     _stage_decision,
 )
 from base_harness.approval_publication_reservation import (
@@ -53,9 +55,13 @@ def _publish_approval_correction(
     The caller can finalize success after leaving this private write scope.
     """
     deadline = _publication_deadline(store, db, "correction")
-    current, candidate, parent, _ = corrections._confirmation_inputs(
+    current, candidate, parent, recovered = corrections._confirmation_inputs(
         db, expected, process_id, boot_id,
     )
+    if current.resolution == "published" and not recovered and (
+        corrections._matches_finalized_correction(current, expected, recovered)
+    ):
+        return _publication_result(candidate, replayed=True)
     if current != expected or current.requires_confirmation or current.resolution is not None:
         raise ApprovalCandidateError("publication_conflict")
     started = _clock_value(clock_ns)
@@ -65,12 +71,53 @@ def _publish_approval_correction(
     with _reserved_publication_writer(
         store, db, current, started, clock_ns, deadline, guard_wal=True,
     ) as public_db:
-        replayed = _correction_state(public_db, candidate, parent) == "matching_publication"
+        with _confirm_public_rollback(public_db, during_staging=False):
+            replayed = _correction_state(public_db, candidate, parent) == "matching_publication"
         if not replayed:
-            _stage_correction(public_db, candidate)
-            if _correction_state(public_db, candidate, parent) != "matching_publication":
-                raise _PublicPathMismatch
+            with _confirm_public_rollback(public_db, during_staging=True):
+                _stage_correction(public_db, candidate)
+                if _correction_state(public_db, candidate, parent) != "matching_publication":
+                    raise _PublicPathMismatch
     return _publication_result(candidate, replayed=replayed)
+
+
+def _publish_approval_correction_with_failure_audit(
+    store: ApprovalInitializationStore, expected: CorrectionPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+    check_settlement: Callable[[sqlite3.Connection], None],
+) -> _ApprovalPublication:
+    """Run the authorized write and audit only an actual, confirmed public rollback."""
+    with _correction_publication_transaction(store) as db:
+        check_settlement(db)
+        try:
+            return _publish_approval_correction(
+                store, db, expected, process_id=process_id, boot_id=boot_id, clock_ns=clock_ns,
+            )
+        except _RolledBackPublication as error:
+            failure = error
+
+    try:
+        with _correction_publication_transaction(store) as db:
+            current, candidate, parent, recovered = corrections._confirmation_inputs(
+                db, expected, process_id, boot_id,
+            )
+            if recovered:
+                raise ApprovalCandidateError("publication_conflict")
+            if current.resolution == "published" and corrections._matches_finalized_correction(
+                current, expected, recovered,
+            ):
+                return _publication_result(candidate, replayed=True)
+            if current != expected or current.resolution is not None:
+                raise ApprovalCandidateError("publication_conflict")
+            observed = corrections._confirm_correction_locked(
+                store, db, current, candidate, parent, clock_ns, mode="success",
+                rolled_back=(failure.code, failure.during_staging),
+            )
+            if observed.state == "matching_publication":
+                return _publication_result(candidate, replayed=True)
+    except Exception as audit_error:
+        raise audit_error from failure
+    raise failure
 
 
 def _finalize_current_approval_correction(
