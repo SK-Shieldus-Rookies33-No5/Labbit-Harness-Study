@@ -1522,12 +1522,13 @@ def test_registration_upgrades_existing_private_v1_reservation(layout):
             if column in operation_columns:
                 db.execute(f"ALTER TABLE approval_db_operations DROP COLUMN {column}")
         db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_recoveries")
         db.execute("DROP TABLE approval_correction_reservations")
         db.execute("DROP TABLE approval_corrections")
         db.execute("PRAGMA user_version=1")
     result = _complete_registration(layout)
     assert (result.event_id, result.state) == (owner, "registered")
-    assert _query(private, "PRAGMA user_version") == [(12,)]
+    assert _query(private, "PRAGMA user_version") == [(13,)]
     assert _registration(private) == [("registered", owner)]
     assert _entries(public) == before
 
@@ -3135,11 +3136,12 @@ def test_registered_resume_preserves_completed_registration_in_private_v2(layout
         db.execute("DROP TABLE IF EXISTS approval_candidate_failures")
         db.execute("DROP TABLE IF EXISTS approval_candidates")
         db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_recoveries")
         db.execute("DROP TABLE approval_correction_reservations")
         db.execute("DROP TABLE approval_corrections")
         db.execute("PRAGMA user_version=2")
     assert _resume_registered(layout).state == "unpublished_validated"
-    assert _query(private, "PRAGMA user_version") == [(12,)]
+    assert _query(private, "PRAGMA user_version") == [(13,)]
     assert _complete_registration(layout) == registered
     assert _entries(public) == before
 

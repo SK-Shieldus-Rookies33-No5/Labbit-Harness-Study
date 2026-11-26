@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 04:51 KST (UTC+09:00)
+수정 일시: 2026-11-27 04:57 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1181,3 +1181,31 @@ git diff --check
 ```
 
 실제 운영자 인증·권한, 정정 거부 감사와 예약 인수·해소, 공개 정정 쓰기와 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `9bdd621`을 승인했다. `UNIQUE(run)`이 보호하는 미결 정정 예약은 해소되기 전까지 같은 실행의 다른 정정 요청을 대기시킨다. 만료나 부팅 변경만으로 새 요청이 예약되지는 않는다.
+
+### 11월 27일 — 만료·이전 부팅의 정정 예약 인수
+
+인수 기준은 기존 미결 예약과 검증된 후보·요청 감사가 일치하고, 같은 부팅의 유효 임대를 보호하며, 이전 소유자가 쓸 수 없음을 호출자가 확인하는 것이다. 인수는 같은 요청·부모·후보·시도 및 감사 ID를 보존하고 새로운 소유자·세대·임대와 공개 확인 대기만 기록한다. 인수 키 재전송은 같은 입력과 아직 현재인 인수 세대로 제한한다. 오래된 세대·다른 요청은 예약을 덮지 않는다. 동시 인수, 커밋 전후 중단과 분리 복원에서 기록 원자성·공개 원본·기존 감사를 확인한다. 공개 상태 확인·해소 및 실제 권한은 별도 단계다.
+
+비공개 스키마 13은 소유 이전과 인수 이력·공개 확인 대기 표식을 한 저장점으로 기록한다. 최초 예약과 같은 임대 및 세대 계산을 재사용했다. 인수 키에는 원 예약 입력의 지문이 연결되며 대기 표식은 현재 세대의 인수 이력과 함께 검증된다. 미결 행은 유지하므로 `UNIQUE(run)`의 대기 계약이 계속 적용된다.
+
+같은 부팅 만료 직전·정확한 만료 시각·다른 부팅, 이전 소유 확인 실패, 다중 요청의 동일·상이 인수 키와 오래된 세대, 인수 이력 누락을 대조했다. 인수 이력 저장 실패는 소유 변경을 롤백했고 커밋 전후 강제 종료와 분리 복원에서는 한 세대만 남았다. 비공개 후보·등록·요청 감사와 공개 DB 바이트는 보존됐다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 12건을 포함한 관련 시험 867건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_recovery.py tests/test_approval_correction_reservation.py \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation}.py \
+  tests/test_approval_{candidate,initialization,publication_reservation,publication_finalization,correction_store,correction_projection,correction_recovery}.py
+git diff --check
+```
+
+실제 이전 소유자의 쓰기 불가 검증과 권한, 성공·미게시·실패 해소 뒤의 새 요청, 공개 쓰기와 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.

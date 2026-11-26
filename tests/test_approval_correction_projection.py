@@ -136,6 +136,7 @@ def _model_legacy_row(private, candidate):
              _payload_hash(values, keys)),
         )
         db.execute("DROP TABLE approval_correction_request_audit")
+        db.execute("DROP TABLE approval_correction_recoveries")
         db.execute("DROP TABLE approval_correction_reservations")
         db.execute("ALTER TABLE approval_corrections DROP COLUMN parent_metadata")
         db.execute("ALTER TABLE approval_corrections DROP COLUMN parent_markdown")

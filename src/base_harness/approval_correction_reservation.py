@@ -1,7 +1,7 @@
 """Prepare the request, audit and first reservation in one private transaction."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from typing import Literal
 
 from base_harness.approval_candidate import ApprovalCandidateError, ApprovalPublicationCandidate
@@ -20,6 +20,8 @@ from base_harness.approval_publication_reservation import (
     _has_text,
     _new_attempt_ids,
     _next_generation,
+    _pending_reservation_status,
+    _renew_pending_reservation,
 )
 from base_harness.errors import TrafficStoreBusy
 from base_harness.settlement import identity
@@ -49,12 +51,16 @@ class CorrectionPublicationReservation:
     reserved_ns: int
     expires_ns: int
     request_audit_event_id: str
+    requires_confirmation: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class CorrectionPublicationReservationResult:
     reservation: CorrectionPublicationReservation
-    status: Literal["recorded", "replayed", "pending", "recovery_required"]
+    status: Literal[
+        "recorded", "replayed", "pending", "recovery_required",
+        "owner_unconfirmed", "confirmation_required",
+    ]
 
 
 def _request_audit_event(run, request_id):
@@ -76,14 +82,19 @@ def _binding(db, run, request_id):
 def _stored_reservation(db, run, request_id):
     columns = ", ".join(f"r.{column}" for column in _COLUMNS)
     return db.execute(
-        f"SELECT {columns}, a.event_id FROM main.approval_correction_reservations AS r "
+        f"SELECT {columns}, a.event_id, r.requires_confirmation, "
+        "EXISTS(SELECT 1 FROM main.approval_correction_recoveries AS h "
+        "WHERE h.run=r.run AND h.request_id=r.request_id AND h.generation=r.generation "
+        "AND h.process_id=r.process_id AND h.boot_id=r.boot_id) "
+        "FROM main.approval_correction_reservations AS r "
         "LEFT JOIN main.approval_correction_request_audit AS a USING (run,request_id) "
         "WHERE r.run=? AND r.request_id=?", (run, request_id),
     ).fetchone()
 
 
 def _decode_reservation(row, stored, fingerprint):
-    reservation = CorrectionPublicationReservation(*row)
+    marker, recorded = row[-2:]
+    reservation = CorrectionPublicationReservation(*row[:-2], requires_confirmation=bool(marker))
     candidate = stored.candidate
     if (
         reservation.candidate_sha256 != fingerprint
@@ -96,6 +107,7 @@ def _decode_reservation(row, stored, fingerprint):
                          reservation.attempt_id, reservation.audit_event_id)
         or reservation.attempt_id == reservation.audit_event_id
         or reservation.expires_ns - reservation.reserved_ns != _LEASE_NS
+        or marker != recorded
     ):
         raise ApprovalCandidateError(_MISMATCH)
     return reservation
@@ -116,15 +128,7 @@ def _reserve_first_correction(store, db, run, request_id, process_id, boot_id, c
     row = _stored_reservation(db, run, request_id)
     if row is not None:
         reservation = _decode_reservation(row, stored, fingerprint)
-        if boot_id != reservation.boot_id:
-            return CorrectionPublicationReservationResult(reservation, "recovery_required")
-        now = _clock_value(clock_ns)
-        if now < reservation.reserved_ns:
-            raise ValueError("publication reservation clock went backwards on the same boot")
-        if now >= reservation.expires_ns:
-            status = "recovery_required"
-        else:
-            status = "replayed" if process_id == reservation.process_id else "pending"
+        status = _pending_reservation_status(reservation, process_id, boot_id, clock_ns)
         return CorrectionPublicationReservationResult(reservation, status)
 
     if db.execute(
@@ -183,3 +187,74 @@ def prepare_approval_correction_publication(
         raise
     db.execute("RELEASE approval_prepare_correction")
     return result
+
+
+def take_over_approval_correction_reservation(
+    db, expected: CorrectionPublicationReservation, *, recovery_key: str, process_id: str,
+    boot_id: str, clock_ns: Callable[[], int],
+    confirm_previous_owner_cannot_write: Callable[[CorrectionPublicationReservation], bool],
+) -> CorrectionPublicationReservationResult:
+    """Fence a previous owner and retain the attempt for public confirmation.
+
+    The caller holds the private write lock and verifies the old owner cannot
+    write, including source-host quiescence on a different host. The returned
+    reservation still requires confirmation and carries no public write access.
+    """
+    _require_private_transaction(db)
+    if not _has_text(recovery_key, process_id, boot_id):
+        raise ValueError("publication recovery requires fixed identifiers")
+    current = restore_approval_correction_reservation(db, expected.run, expected.request_id)
+    if current is None or (
+        current.candidate_sha256, current.attempt_id, current.audit_event_id,
+    ) != (expected.candidate_sha256, expected.attempt_id, expected.audit_event_id):
+        raise ApprovalCandidateError("publication_conflict")
+
+    previous_sha256 = identity(astuple(expected))
+    prior = db.execute(
+        "SELECT request_id,previous_generation,generation,process_id,boot_id,expected_sha256 "
+        "FROM main.approval_correction_recoveries WHERE run=? AND recovery_key=?",
+        (expected.run, recovery_key),
+    ).fetchone()
+    if prior is not None:
+        if prior != (expected.request_id, expected.generation, current.generation, process_id,
+                     boot_id, previous_sha256):
+            raise ApprovalCandidateError("publication_conflict")
+        return CorrectionPublicationReservationResult(
+            current, _pending_reservation_status(current, process_id, boot_id, clock_ns),
+        )
+    if current != expected:
+        raise ApprovalCandidateError("publication_conflict")
+    updated, status = _renew_pending_reservation(
+        db, current, process_id, boot_id, clock_ns, confirm_previous_owner_cannot_write,
+    )
+    if status == "confirmation_required":
+        _record_correction_takeover(db, current, updated, recovery_key, previous_sha256)
+    return CorrectionPublicationReservationResult(updated, status)
+
+
+def _record_correction_takeover(db, current, updated, recovery_key, previous_sha256):
+    db.execute("SAVEPOINT approval_correction_takeover")
+    try:
+        change = db.execute(
+            "UPDATE main.approval_correction_reservations SET generation=?,process_id=?,boot_id=?,"
+            "reserved_ns=?,expires_ns=?,requires_confirmation=1 "
+            "WHERE run=? AND request_id=? AND generation=? AND process_id=? AND boot_id=?",
+            (updated.generation, updated.process_id, updated.boot_id, updated.reserved_ns,
+             updated.expires_ns, current.run, current.request_id, current.generation,
+             current.process_id, current.boot_id),
+        )
+        if change.rowcount != 1:
+            raise ApprovalCandidateError("publication_conflict")
+        db.execute(
+            "INSERT INTO main.approval_correction_recoveries "
+            "(run,recovery_key,request_id,previous_generation,generation,process_id,boot_id,"
+            "expected_sha256) VALUES (?,?,?,?,?,?,?,?)",
+            (current.run, recovery_key, current.request_id, current.generation, updated.generation,
+             updated.process_id, updated.boot_id, previous_sha256),
+        )
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK TO approval_correction_takeover")
+            db.execute("RELEASE approval_correction_takeover")
+        raise
+    db.execute("RELEASE approval_correction_takeover")

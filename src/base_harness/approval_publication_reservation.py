@@ -155,17 +155,24 @@ def _existing_result(existing, request, clock_ns):
         return InitialPublicationReservationResult(existing, "published")
     if existing.state == "resolved":
         return InitialPublicationReservationResult(existing, existing.resolution or "resolved")
-    if existing.boot_id != request.boot_id:
-        return InitialPublicationReservationResult(existing, "recovery_required")
+    status = _pending_reservation_status(
+        existing, request.process_id, request.boot_id, clock_ns,
+        same_request=existing.request_key == request.request_key,
+    )
+    return InitialPublicationReservationResult(existing, status)
+
+
+def _pending_reservation_status(existing, process_id, boot_id, clock_ns, *, same_request=True):
+    if existing.boot_id != boot_id:
+        return "recovery_required"
     now = _clock_value(clock_ns)
     if now < existing.reserved_ns:
         raise ValueError("publication reservation clock went backwards on the same boot")
     if now >= existing.expires_ns:
-        return InitialPublicationReservationResult(existing, "recovery_required")
-    if existing.request_key == request.request_key and existing.process_id == request.process_id:
-        status = "confirmation_required" if existing.requires_confirmation else "replayed"
-        return InitialPublicationReservationResult(existing, status)
-    return InitialPublicationReservationResult(existing, "pending")
+        return "recovery_required"
+    if same_request and existing.process_id == process_id:
+        return "confirmation_required" if existing.requires_confirmation else "replayed"
+    return "pending"
 
 
 def _next_generation(db, run):
@@ -284,14 +291,23 @@ def take_over_initial_publication_reservation(
     if current != expected:
         raise ApprovalCandidateError("publication_conflict")
 
+    updated, status = _renew_pending_reservation(
+        db, current, process_id, boot_id, clock_ns, confirm_previous_owner_cannot_write,
+    )
+    if status == "confirmation_required":
+        _record_takeover(db, current, updated, recovery_key)
+    return InitialPublicationReservationResult(updated, status)
+
+
+def _renew_pending_reservation(db, current, process_id, boot_id, clock_ns, confirm_previous):
     now = _clock_value(clock_ns)
     if boot_id == current.boot_id and now < current.expires_ns:
-        return InitialPublicationReservationResult(current, "pending")
+        return current, "pending"
     if (
         (process_id, boot_id) == (current.process_id, current.boot_id)
-        or confirm_previous_owner_cannot_write(current) is not True
+        or confirm_previous(current) is not True
     ):
-        return InitialPublicationReservationResult(current, "owner_unconfirmed")
+        return current, "owner_unconfirmed"
     _require_private_transaction(db)
     reserved_at = _clock_value(clock_ns)
     if reserved_at < now:
@@ -301,8 +317,7 @@ def take_over_initial_publication_reservation(
         boot_id=boot_id, reserved_ns=reserved_at, expires_ns=_expires_at(reserved_at),
         requires_confirmation=True,
     )
-    _record_takeover(db, current, updated, recovery_key)
-    return InitialPublicationReservationResult(updated, "confirmation_required")
+    return updated, "confirmation_required"
 
 
 def _record_takeover(db, current, updated, recovery_key):
