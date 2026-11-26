@@ -153,9 +153,9 @@ def _history_view(db, run, loaded):
 
 
 def _report(db, run, revision, limit):
-    raw_meta, json_blob, markdown_blob = _publication_blobs(db, revision, structured_read=True)
-    if limit and len(json_blob) > limit:
-        raise RevisionReadError(413, "export_too_large")
+    raw_meta, json_blob, markdown_blob = _publication_blobs(
+        db, revision, structured_read=True, input_limit=limit,
+    )
     document = _decode_json(json_blob)
     if document.get("schema_version") != APPROVAL_REPORT_SCHEMA:
         raise RevisionReadError(422, "revision_schema_unsupported")
@@ -234,7 +234,8 @@ def read_verified_approval_revision(db, run, revision, *, limit=None, require_ba
         )
         _validate_selected_supply(db, run, document)
         for number in range(revision - 1, -1, -1):
-            previous = _report(db, run, number, limit)
+            # Only the selected JSON is an export input. Ancestors use storage limits.
+            previous = _report(db, run, number, None)
             next_parent = _validate_selected_decision(
                 db, run, number, criteria, criteria_hash, cutoff, previous,
             )
@@ -245,7 +246,7 @@ def read_verified_approval_revision(db, run, revision, *, limit=None, require_ba
     return meta, selected, document
 
 
-def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
+def read_approval_revision_view(db, run, revision, item_id, loaded, limit, *, expand_items=False):
     if revision is None:
         return _history_view(db, run, loaded)
 
@@ -256,7 +257,7 @@ def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
         items = [item for item in items if item["id"] == item_id]
         if not items:
             raise RevisionReadError(404, "revision_item_not_found")
-    return {
+    result = {
         "schema_version": APPROVAL_REPORT_SCHEMA,
         "run_id": run,
         "revision": revision,
@@ -266,3 +267,10 @@ def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
         "settlement": sanitize_output(settlement),
         "items": sanitize_output(items),
     }
+    if expand_items and item_id is None:
+        # These are the verified public copies and references. Rewriting them would
+        # break the stored canonical hashes used to verify trace members.
+        result.update({key: document[key] for key in (
+            "work_records", "work_record_refs", "reviewed_evidence_supply",
+        )})
+    return result

@@ -552,6 +552,7 @@ def load_revision_view(
                     if ruleset == APPROVAL_WORKFLOW_VERSION:
                         return read_approval_revision_view(
                             db, run_id, revision, item_id, loaded, input_limit,
+                            expand_items=expand_items,
                         )
                 history = {
                     "run_id": archive.run_id(),
