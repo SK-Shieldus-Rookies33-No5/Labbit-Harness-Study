@@ -28,6 +28,8 @@ from base_harness.traffic.store import (
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
+_PRIVATE_VERSION = 2
+_REGISTRATION_COLUMN = "ALTER TABLE approval_runs ADD COLUMN registration_event_id TEXT"
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -66,7 +68,7 @@ _SCHEMA = (
 class InitializationResult:
     event_id: str
     generation: int
-    state: Literal["empty", "resume_validation_required", "rejected"]
+    state: Literal["empty", "resume_validation_required", "registered", "rejected"]
     error_code: str | None = None
 
 
@@ -160,8 +162,9 @@ class ApprovalInitializationStore:
                 db.execute("BEGIN IMMEDIATE")
                 for statement in _SCHEMA:
                     db.execute(statement)
+                db.execute(_REGISTRATION_COLUMN)
                 db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
-                db.execute("PRAGMA user_version=1")
+                db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
             os.link(source, path)
             source.unlink()
             os.fsync(directory)
@@ -187,6 +190,9 @@ class ApprovalInitializationStore:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA user_version").fetchone() == (1,):
+                    db.execute(_REGISTRATION_COLUMN)
+                    db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
                 yield db
 
     @staticmethod
@@ -211,7 +217,7 @@ class ApprovalInitializationStore:
         if (
             not header.startswith(b"SQLite format 3\0")
             or int.from_bytes(header[68:72], "big") != _APPLICATION_ID
-            or int.from_bytes(header[60:64], "big") != 1
+            or int.from_bytes(header[60:64], "big") not in (1, _PRIVATE_VERSION)
         ):
             raise ValueError("unrecognized private approval database file")
 
@@ -231,12 +237,20 @@ class ApprovalInitializationStore:
         )
         generation, event_id = self._register(run, operation_key, frozen)
         with self._transaction() as db:
-            error = db.execute(
-                "SELECT error_code FROM approval_db_operations WHERE run=? AND event_id=?",
+            state, registration_event, error, owner, operation_owner = db.execute(
+                "SELECT r.state,r.registration_event_id,o.error_code, "
+                "r.owner_event_id,o.owner_event_id "
+                "FROM approval_runs AS r JOIN approval_db_operations AS o USING (run) "
+                "WHERE r.run=? AND o.event_id=?",
                 (run, event_id),
-            ).fetchone()[0]
-            if error is not None:
-                return InitializationResult(event_id, generation, "rejected", error)
+            ).fetchone()
+            if state == "registered" and error is None and (
+                owner is None or owner != operation_owner
+            ):
+                raise ValueError("inconsistent initialization ownership")
+            replay = self._recorded_result(state, registration_event, event_id, generation, error)
+            if replay is not None:
+                return replay
             try:
                 with _directory(path.parent, public=True) as directory:
                     state, owner_event = self._acquire_file(
@@ -266,6 +280,31 @@ class ApprovalInitializationStore:
         A replay validates the committed baseline without reopening it for
         writes. The caller keeps the path private until registration completes.
         """
+        return self._use_owned_reservation(
+            run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
+            complete=False,
+        )
+
+    def complete_registration(
+        self,
+        *,
+        run: str,
+        operation_key: str,
+        public_path: Path,
+        private_criteria: object,
+        policy_snapshot: object,
+        public_objective: object,
+    ) -> InitializationResult:
+        """Complete an owned initialization after verifying its public commit."""
+        return self._use_owned_reservation(
+            run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
+            complete=True,
+        )
+
+    def _use_owned_reservation(
+        self, run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
+        *, complete,
+    ):
         path, frozen = self._frozen_inputs(
             run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
         )
@@ -273,7 +312,7 @@ class ApprovalInitializationStore:
             stored = db.execute(
                 "SELECT version, private_criteria, policy_snapshot, public_criteria, "
                 "public_criteria_hash, public_path, state, owner_event_id, device, inode, "
-                "owner_token FROM approval_runs WHERE run=?", (run,),
+                "owner_token, registration_event_id FROM approval_runs WHERE run=?", (run,),
             ).fetchone()
             if stored is None or stored[:6] != frozen:
                 raise ValueError("initialization inputs differ from the recorded run")
@@ -285,23 +324,43 @@ class ApprovalInitializationStore:
             if operation is None:
                 raise ValueError("initialization requires a recorded reservation")
             generation, event_id, error, operation_owner = operation
-            if error is not None:
-                return InitializationResult(event_id, generation, "rejected", error)
-            state, owner_event, device, inode, token = stored[6:]
-            if state != "pre_registration" or owner_event is None or owner_event != operation_owner:
+            state, owner_event, device, inode, token, registration_event = stored[6:]
+            if error is None and (owner_event is None or owner_event != operation_owner):
                 raise ValueError("initialization requires a pending owned reservation")
+            replay = self._recorded_result(state, registration_event, event_id, generation, error)
+            if replay is not None:
+                return replay
             version, _, _, criteria, criteria_hash, _ = stored[:6]
             try:
                 with (
                     _directory(path.parent, public=True) as directory,
                     _owned_public_file(directory, path, (device, inode), token) as fd,
                 ):
+                    if complete:
+                        result_state = _complete_owned_registration(
+                            db, directory, path, fd, token, run, criteria, criteria_hash,
+                            event_id, owner_event,
+                        )
+                        # Keep the verified file descriptor open through the
+                        # private commit. The private lock serializes the store.
+                        db.commit()
+                        return InitializationResult(event_id, generation, result_state)
                     _initialize_owned_public(
                         directory, path, fd, token, run, version, criteria, criteria_hash,
                     )
             except _PublicPathMismatch as exc:
                 return self._reject(db, run, event_id, generation, exc.code)
             return InitializationResult(event_id, generation, "resume_validation_required")
+
+    @staticmethod
+    def _recorded_result(state, registration_event, event_id, generation, error):
+        if error is not None:
+            return InitializationResult(event_id, generation, "rejected", error)
+        if state == "registered" and registration_event == event_id:
+            return InitializationResult(event_id, generation, "registered")
+        if state != "pre_registration" or registration_event is not None:
+            raise ValueError("inconsistent initialization registration")
+        return None
 
     def _frozen_inputs(
         self, run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
@@ -332,9 +391,10 @@ class ApprovalInitializationStore:
         with self._transaction() as db:
             stored = db.execute(
                 "SELECT version, private_criteria, policy_snapshot, public_criteria, "
-                "public_criteria_hash, public_path FROM approval_runs WHERE run=?", (run,),
+                "public_criteria_hash, public_path, state, registration_event_id "
+                "FROM approval_runs WHERE run=?", (run,),
             ).fetchone()
-            if stored is not None and stored != frozen:
+            if stored is not None and stored[:6] != frozen:
                 raise ValueError("initialization inputs differ from the recorded run")
             existing = db.execute(
                 "SELECT generation, event_id FROM approval_db_operations "
@@ -342,6 +402,8 @@ class ApprovalInitializationStore:
             ).fetchone()
             if existing is not None:
                 return existing
+            if stored is not None and stored[6:] != ("pre_registration", None):
+                raise ValueError("run is already registered")
             generation, pending = db.execute(
                 "SELECT coalesce(max(generation), 0)+1, count(*) FILTER (WHERE error_code IS NULL) "
                 "FROM approval_db_operations WHERE run=? AND kind='initialize'", (run,),
@@ -408,10 +470,12 @@ class ApprovalInitializationStore:
 
         if owner_event is None:
             raise _PublicPathMismatch
-        with _owned_public_file(directory, path, (device, inode), token) as fd:
-            state, _, _ = _inspect_owned_public(
+        with (
+            _owned_public_file(directory, path, (device, inode), token) as fd,
+            _inspect_owned_public(
                 directory, path, fd, token, sidecars, run, criteria, criteria_hash,
-            )
+            ) as (state, _, _),
+        ):
             return state, owner_event
 
 
@@ -454,6 +518,7 @@ def _wal_version(directory, name):
     return None if info is None else (_file_id(info), info.st_size, info.st_ctime_ns)
 
 
+@contextmanager
 def _inspect_owned_public(directory, path, fd, token, sidecars, run, criteria, criteria_hash):
     info = os.fstat(fd)
     wal = _wal_version(directory, path.name)
@@ -468,6 +533,7 @@ def _inspect_owned_public(directory, path, fd, token, sidecars, run, criteria, c
             state = "empty"
         else:
             state = _inspect_public(path, run, criteria, criteria_hash, wal_header, wal)
+        yield state, info, wal_header
     finally:
         # A change during inspection invalidates even an apparent mismatch. In
         # particular a writer can append committed WAL frames to the same inode.
@@ -476,18 +542,45 @@ def _inspect_owned_public(directory, path, fd, token, sidecars, run, criteria, c
             raise TrafficStoreBusy("public WAL changed during initialization inspection")
         _check_owner_token(fd, token)
         check_rollback_journal(path)
-    return state, info, wal_header
+
+
+def _complete_owned_registration(
+    db, directory, path, fd, token, run, criteria, criteria_hash, event_id, owner_event,
+):
+    sidecars = _sidecars(directory, path.name)
+    db.execute("SAVEPOINT approval_registration")
+    try:
+        with _inspect_owned_public(
+            directory, path, fd, token, sidecars, run, criteria, criteria_hash,
+        ) as (state, _, _):
+            if state == "resume_validation_required":
+                updated = db.execute(
+                    "UPDATE approval_runs SET state='registered', registration_event_id=? "
+                    "WHERE run=? AND state='pre_registration' AND registration_event_id IS NULL "
+                    "AND owner_event_id=?", (event_id, run, owner_event),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("initialization registration changed")
+                state = "registered"
+    except _PublicPathMismatch:
+        # A final ownership check can fail after the private update. Restore
+        # the pending state before the caller records a definitive rejection.
+        db.execute("ROLLBACK TO approval_registration")
+        db.execute("RELEASE approval_registration")
+        raise
+    db.execute("RELEASE approval_registration")
+    return state
 
 
 def _initialize_owned_public(directory, path, fd, token, run, version, criteria, criteria_hash):
     sidecars = _sidecars(directory, path.name)
-    state, info, wal_header = _inspect_owned_public(
+    with _inspect_owned_public(
         directory, path, fd, token, sidecars, run, criteria, criteria_hash,
-    )
-    if state == "resume_validation_required":
-        return
-    if "-journal" in sidecars or (sidecars and not wal_header):
-        raise _PublicPathMismatch
+    ) as (state, info, wal_header):
+        if state == "resume_validation_required":
+            return
+        if "-journal" in sidecars or (sidecars and not wal_header):
+            raise _PublicPathMismatch
 
     # SQLite opens by name. Keep the verified fd until SQLite closes and check
     # that the name still matches before journal changes and before committing.

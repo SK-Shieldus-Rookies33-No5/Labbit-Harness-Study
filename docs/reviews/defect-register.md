@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 01:24 KST (UTC+09:00)
+수정 일시: 2026-11-27 01:35 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -491,3 +491,27 @@ git diff --check
 ```
 
 등록 완료·경로 공개·이미 게시된 실행의 재개는 후속 단위다. 현재 공개 파일에 초기화 흔적이 전혀 없으면 기존 미완료 생성 경계를 사용한다. 독립 Claude 검토, 전원 손실, 다른 파일시스템·SQLite 빌드, 경로 전체의 동시 교체와 전체 스위트는 미검증이다.
+
+Claude는 `911bb41`을 비차단 승인했다. 호환되는 추가 인덱스는 허용된다. WAL과 아카이브 귀속을 통과한 뒤 미연결 리비전은 기준·결정·거래 검사의 불일치보다 먼저 `publication_metadata_invalid`가 된다. 등록 전 공개 커밋을 관찰했다는 비공개 표식이 없어 초기화 흔적이 전부 소실된 동일 소유 파일은 아직 공개 초기화를 하지 않은 파일과 구분할 수 없다. 세 관찰의 기존 판별 동작을 유지한다.
+
+### 11월 27일 — 공개 초기화 검증 뒤 비공개 등록 완료
+
+인수 기준은 현재 작업 키의 고정 입력과 예약 사건, 소유 경로·장치·inode·토큰 및 공개 초기화 스냅샷을 다시 대조한 뒤에만 비공개 등록 상태와 완료 사건을 같은 커밋에 기록하는 것이다. 공개 커밋이 아직 없으면 미결 상태를 보존한다. 안정된 불일치는 같은 사건에 거부 결과와 감사 한 건을 기록하고 일시 경합은 결과를 확정하지 않는다. 동일 키 재전송은 거부나 등록 완료 결과를 공개에 다시 접근하지 않고 읽으며, 동시 호출이 등록을 중복 커밋하지 않는다. 두 DB의 커밋 전후 중단에서 공개 원본 바이트와 비공개 상태·감사를 대조한다. 등록은 저장소 내부 결과이며 운영 실행과 경로 노출은 별도다. 기존 초기화·재개·감사 중단 시험을 확인했다. [승인 생성 및 감사 계약](../engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출) · [기존 계약 조사](../engineering/test-contract-audit.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `911bb41`이다. 신규 저장 진입점 `ApprovalInitializationStore.complete_registration()`은 이미 예약한 초기화 작업 키와 그 입력을 받는다. 공개 초기화 커밋이 없으면 `empty`이며, 공개 초기화 호출을 이어갈 수 있다. 커밋이 있으면 기존 읽기 전용 스냅샷을 사용하고 비공개 쓰기 잠금에서 `registered`와 `registration_event_id`를 같은 행에 조건부로 기록한다. 공개 경로·토큰·본체·WAL을 비공개 갱신 직후 다시 대조한다. 마지막 귀속 검사가 실패하면 세이브포인트로 등록 갱신을 되돌린 뒤 원래 사건의 거부와 감사를 커밋한다. 경합이면 비공개 트랜잭션 전체를 롤백한다. 성공 뒤에는 같은 키가 비공개 결과를 읽고 다른 키로 새 초기화를 시작할 수 없다. 원 소유 사건과 최초 사건은 유지된다. 기존 비공개 SQLite v1은 잠금에서 nullable 완료 사건 열을 추가해 v2로 갱신한다. 공개 SQLite 스키마와 바이트는 재등록으로 바뀌지 않는다. [등록 코드](../../src/base_harness/approval_initialization.py) · [승인 등록 설계](../engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 실행했다. `git archive 911bb41 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 새 진입점 부재로 13건이 실패했다. 수정 후 관련 349건과 Ruff, `git diff --check`가 통과했다. 공개 커밋 전·후와 비공개 커밋 전·후에 자식 프로세스를 종료했고, 올바른 등록 재전송의 공개 파일·WAL·SHM과 감사 부재를 대조했다. 완료 뒤 비공개 파일을 분리하고 원 공개 경로를 옮겨도 같은 키의 확정 결과가 같았다. 동시 호출 두 건은 공개를 한 번 검사하고 같은 사건의 결과를 반환했다. 등록 갱신 직후의 본체 교체는 거부 감사 한 건을 남겼고, 같은 inode의 WAL 변경은 비공개 전체 바이트를 보존하며 미결로 남겨 동일 키로 복구했다. 두 번째 세대가 완료되면 첫 사건의 거부·감사와 원 소유 기록이 함께 보존됐다. [합성 등록 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py \
+  -k 'test_registration or test_public_initializer_retries_same_event_after_process_exit'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+등록 저장소의 비공개 잠금은 같은 접근 경계를 이용하는 호출을 직렬화한다. 최종 공개 파일 검사와 비공개 커밋 사이에서 저장소 경계를 우회하는 작성자의 동시 변경까지 두 DB에 걸쳐 원자적으로 막지는 않는다. 다른 파일시스템·SQLite 빌드, 전원 손실, 전체 스위트와 수정본의 독립 Claude 검토는 미검증이다. 실제 실행기·대상·제공자 연결과 경로 노출은 이 단위에서 다루지 않았다.

@@ -54,6 +54,13 @@ def _initialize(layout, **overrides):
     )
 
 
+def _complete_registration(layout, **overrides):
+    private, public = layout
+    return ApprovalInitializationStore(private, public).complete_registration(
+        **_arguments(layout, overrides),
+    )
+
+
 def _query(private, sql):
     path = private / "approval-workflow.sqlite3"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -75,7 +82,7 @@ def _entries(directory):
     }
 
 
-def _assert_pending(private, *, owner=None):
+def _assert_reservation(private, *, owner=None):
     event_id = _event("run-1", 1)
     assert _query(
         private, "SELECT operation_key,generation,event_id,error_code,owner_event_id "
@@ -218,7 +225,7 @@ def test_unavailable_public_directory_retries_with_the_same_event(layout, failur
         _acquire(layout)
     assert error.value.errno == failure
     event_id = _event("run-1", 1)
-    _assert_pending(private, owner=event_id if owned else None)
+    _assert_reservation(private, owner=event_id if owned else None)
     assert _entries(parked) == before
     if failure == errno.ENOTDIR:
         assert public.read_bytes() == b"foreign path component"
@@ -232,7 +239,7 @@ def test_unavailable_public_directory_retries_with_the_same_event(layout, failur
         assert _entries(public) == before
     else:
         assert path.read_bytes() == b""
-    _assert_pending(private, owner=event_id)
+    _assert_reservation(private, owner=event_id)
 
 
 @pytest.mark.parametrize("failure", [errno.EOPNOTSUPP, errno.EIO])
@@ -252,7 +259,7 @@ def test_failed_owner_attribute_write_leaves_no_public_entry_and_allows_retry(
         with pytest.raises(OSError) as error:
             _acquire(layout)
     assert error.value.errno == failure
-    _assert_pending(private)
+    _assert_reservation(private)
     assert _entries(public) == before
     with pytest.raises(ValueError, match="original operation key"):
         _acquire(layout, operation_key="new-key")
@@ -261,7 +268,7 @@ def test_failed_owner_attribute_write_leaves_no_public_entry_and_allows_retry(
     assert path.read_bytes() == b""
     assert len(os.getxattr(path, initialization._OWNER_ATTRIBUTE)) == 16
     assert _acquire(layout) == result
-    _assert_pending(private, owner=result.event_id)
+    _assert_reservation(private, owner=result.event_id)
 
 
 @pytest.mark.parametrize("failure", [errno.EOPNOTSUPP, errno.EIO])
@@ -284,7 +291,7 @@ def test_failed_owner_attribute_read_preserves_owned_sqlite_and_allows_retry(
         with pytest.raises(OSError) as error:
             _acquire(layout)
     assert error.value.errno == failure
-    _assert_pending(private, owner=first.event_id)
+    _assert_reservation(private, owner=first.event_id)
     assert _entries(public) == before
     assert _acquire(layout) == first
     assert _entries(public) == before
@@ -408,7 +415,7 @@ def test_creation_io_failure_preserves_pending_event_for_retry(layout, step, mon
             patch.setattr(os, "link", link_file)
         with pytest.raises(OSError, match="injected"):
             _acquire(layout)
-    _assert_pending(private)
+    _assert_reservation(private)
     assert _entries(public) == before
     result = _acquire(layout)
     assert (result.event_id, result.state) == (_event("run-1", 1), "empty")
@@ -494,13 +501,13 @@ def test_process_exit_preserves_publication_boundary(layout, phase, monkeypatch)
             process.join()
         assert process.exitcode == 81
 
-    _assert_pending(private)
+    _assert_reservation(private)
     before = _entries(public)
     if phase == "before_public_link":
         assert before == {}
         found = _acquire(layout)
         assert (found.event_id, found.state) == (_event("run-1", 1), "empty")
-        _assert_pending(private, owner=found.event_id)
+        _assert_reservation(private, owner=found.event_id)
         assert (public / "run.sqlite3").read_bytes() == b""
         return
 
@@ -635,7 +642,7 @@ def test_owned_public_baseline_commits_together_and_reopens_detached(layout, mon
     assert begin < next(i for i, sql in enumerate(statements) if "CREATE TABLE" in sql)
     assert path.stat().st_ino == inode
     assert os.getxattr(path, initialization._OWNER_ATTRIBUTE) == token
-    _assert_pending(private, owner=reservation.event_id)
+    _assert_reservation(private, owner=reservation.event_id)
     assert _query(private, "SELECT state FROM approval_runs") == [("pre_registration",)]
     before = _entries(public)
     assert _initialize(layout) == result
@@ -688,7 +695,7 @@ def test_public_initialization_rechecks_frozen_inputs(layout, case, monkeypatch)
         with pytest.raises(ValueError, match="recorded reservation"):
             _initialize(layout, operation_key="other-key")
     assert _entries(public) == before
-    _assert_pending(private, owner=first.event_id)
+    _assert_reservation(private, owner=first.event_id)
     assert _initialize(layout).state == "resume_validation_required"
 
 
@@ -805,7 +812,7 @@ def test_public_initialization_storage_failure_then_retry(layout, failure, monke
         with closing(real_connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             assert db.execute("SELECT name FROM main.sqlite_schema").fetchall() == []
             assert db.execute("PRAGMA main.user_version").fetchone() == (0,)
-    _assert_pending(private, owner=event_id)
+    _assert_reservation(private, owner=event_id)
     result = _initialize(layout)
     assert (result.event_id, result.state) == (event_id, "resume_validation_required")
 
@@ -842,7 +849,7 @@ def test_public_initializer_needs_immediate_lock_and_can_retry(layout, monkeypat
                 _initialize(layout)
         assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
         assert _entries(public) == before
-        _assert_pending(private, owner=owner)
+        _assert_reservation(private, owner=owner)
     finally:
         release.set()
         child.join(timeout=10)
@@ -888,7 +895,7 @@ def test_public_initializer_retries_same_event_after_process_exit(layout, phase,
             child.join()
         assert child.exitcode == 81
 
-    _assert_pending(private, owner=event_id)
+    _assert_reservation(private, owner=event_id)
     before = _entries(public)
     assert path.read_bytes()[18:20] == b"\x02\x02"
     if phase == "after_commit":
@@ -901,12 +908,17 @@ def test_public_initializer_retries_same_event_after_process_exit(layout, phase,
         monkeypatch.setattr(sqlite3, "connect", no_write_open)
     else:
         assert _acquire(layout).state == "empty"
+        assert _complete_registration(layout).state == "empty"
         assert _entries(public) == before
     result = _initialize(layout)
     assert (result.event_id, result.state) == (event_id, "resume_validation_required")
     if phase == "after_commit":
         assert _entries(public) == before
-    _assert_pending(private, owner=event_id)
+    _assert_reservation(private, owner=event_id)
+    before_registration = _entries(public)
+    registered = _complete_registration(layout)
+    assert (registered.event_id, registered.state) == (event_id, "registered")
+    assert _entries(public) == before_registration
 
 
 def _exit_at_wal_progress(db, step):
@@ -1023,7 +1035,7 @@ def test_owned_rollback_residue_is_busy_and_preserved(layout, size):
             operation(layout)
         assert error.value.reason == TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
         assert _entries(public) == before
-        _assert_pending(private, owner=owner)
+        _assert_reservation(private, owner=owner)
     # The test knows who produced the residue and acts as the store owner.
     # The initializer itself leaves it in place because it has no proof of this.
     moved = journal.rename(public.parent / journal.name)
@@ -1053,7 +1065,7 @@ def test_owned_file_does_not_authorize_replaced_or_linked_journal(layout, kind):
         with pytest.raises(TrafficStoreBusy) as error:
             _initialize(layout)
         assert error.value.reason == TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
-        _assert_pending(private, owner=owner)
+        _assert_reservation(private, owner=owner)
     else:
         assert _initialize(layout).error_code == _MISMATCH
         assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
@@ -1088,7 +1100,7 @@ def test_wal_transition_rechecks_sidecars_after_memory_mode(layout, monkeypatch)
     assert error.value.reason == TrafficReadWait.SNAPSHOT_UNAVAILABLE
     assert path.read_bytes() == b""
     assert journal.read_bytes() == b"foreign journal"
-    _assert_pending(private, owner=owner)
+    _assert_reservation(private, owner=owner)
 
 
 @pytest.mark.parametrize("operation", [_acquire, _initialize])
@@ -1235,3 +1247,255 @@ def test_resume_rechecks_owner_token_on_committed_file(layout, operation):
     assert _entries(public) == before
     assert os.getxattr(path, initialization._OWNER_ATTRIBUTE) == b"unrelated owner"
     assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
+
+
+def _registration(private):
+    return _query(private, "SELECT state,registration_event_id FROM approval_runs")
+
+
+def test_registration_requires_public_commit_and_replays_without_io(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _complete_registration(layout).state == "empty"
+    assert path.read_bytes() == b""
+    assert _registration(private) == [("pre_registration", None)]
+    assert _initialize(layout).state == "resume_validation_required"
+    before = _entries(public)
+    real_connect = sqlite3.connect
+
+    def connect_read_only(database, *args, **kwargs):
+        assert database != path.as_uri() + "?mode=rw"
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect_read_only)
+    result = _complete_registration(layout)
+    assert (result.event_id, result.generation, result.state) == (owner, 1, "registered")
+    assert _entries(public) == before
+    assert _registration(private) == [("registered", owner)]
+    _assert_reservation(private, owner=owner)  # Same reserved event, owner, and empty audit.
+    private_before = _entries(private)
+
+    def no_public_io(*args):
+        pytest.fail("finalized registration touched the public file")
+
+    monkeypatch.setattr(initialization, "_owned_public_file", no_public_io)
+    assert _acquire(layout) == _initialize(layout) == _complete_registration(layout) == result
+    with pytest.raises(ValueError, match="inputs differ"):
+        _complete_registration(layout, private_criteria={"different": True})
+    with pytest.raises(ValueError, match="recorded reservation"):
+        _complete_registration(layout, operation_key="unrelated")
+    with pytest.raises(ValueError, match="already registered"):
+        _acquire(layout, operation_key="unrelated")
+    assert _entries(private) == private_before
+    assert _entries(public) == before
+    restored = private.rename(private.with_name("restored-private"))
+    public.rename(public.with_name("detached-public"))
+    assert _complete_registration((restored, public)) == result
+    assert _entries(restored) == private_before
+
+
+def test_registration_records_current_event_and_preserves_original_owner(layout):
+    private, public = layout
+    path = public / "run.sqlite3"
+    first = _acquire(layout).event_id
+    sidecar = Path(f"{path}-wal")
+    sidecar.write_bytes(b"unexpected original sidecar")
+    denied = _acquire(layout)
+    assert (denied.event_id, denied.error_code) == (first, _MISMATCH)
+    sidecar.rename(public.parent / "displaced-wal")
+    key = "second-key"
+    second = _acquire(layout, operation_key=key).event_id
+    assert _initialize(layout, operation_key=key).state == "resume_validation_required"
+    before = _entries(public)
+    completed = _complete_registration(layout, operation_key=key)
+    assert (completed.event_id, completed.generation, completed.state) == (second, 2, "registered")
+    assert _complete_registration(layout) == denied
+    assert _complete_registration(layout, operation_key=key) == completed
+    assert _query(
+        private, "SELECT initialization_event_id,owner_event_id,registration_event_id "
+        "FROM approval_runs",
+    ) == [(first, first, second)]
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(first, _MISMATCH)]
+    assert _entries(public) == before
+
+
+@pytest.mark.parametrize(("sql", "error"), [
+    ("DELETE FROM traffic_meta", _MISMATCH),
+    ("INSERT INTO public_reports VALUES (0,'{}',x'7b7d',x'23')", "publication_metadata_invalid"),
+])
+def test_registration_fails_closed_on_stable_public_damage(layout, sql, error):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(sql)
+    before = _entries(public)
+    result = _complete_registration(layout)
+    assert (result.event_id, result.state, result.error_code) == (owner, "rejected", error)
+    assert _registration(private) == [("pre_registration", None)]
+    after = _entries(private)
+    assert _complete_registration(layout) == _initialize(layout) == _acquire(layout) == result
+    assert _entries(private) == after
+    assert _entries(public) == before
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, error)]
+
+
+@pytest.mark.parametrize("phase", ["before_private_commit", "after_private_commit"])
+def test_registration_survives_process_exit_on_private_commit(layout, monkeypatch, phase):
+    private, public = layout
+    private_path = private / "approval-workflow.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    before = _entries(public)
+    real_connect = sqlite3.connect
+
+    class ExitConnection(sqlite3.Connection):
+        def commit(self):
+            if phase == "after_private_commit":
+                super().commit()
+            os._exit(81)
+
+    def connect(database, *args, **kwargs):
+        if database == private_path.as_uri() + "?mode=rw":
+            kwargs["factory"] = ExitConnection
+        return real_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect)
+        _run_until_process_exit(lambda: _complete_registration(layout))
+    expected = (
+        ("registered", owner) if phase == "after_private_commit" else ("pre_registration", None)
+    )
+    assert _registration(private) == [expected]
+    _assert_reservation(private, owner=owner)
+    assert _entries(public) == before
+    result = _complete_registration(layout)
+    assert (result.event_id, result.state) == (owner, "registered")
+    assert _registration(private) == [("registered", owner)]
+    assert _entries(public) == before
+
+
+def test_registration_serializes_same_key_and_checks_public_once(layout, monkeypatch):
+    private, public = layout
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    before = _entries(public)
+    inspect = initialization._inspect_public
+    checks = []
+    barrier = Barrier(2)
+
+    def counted(*args):
+        checks.append("public inspection")
+        return inspect(*args)
+
+    def worker():
+        barrier.wait(timeout=5)
+        return _complete_registration(layout)
+
+    monkeypatch.setattr(initialization, "_inspect_public", counted)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(worker) for _ in range(2)]
+        first, second = [future.result(timeout=10) for future in pending]
+    assert checks == ["public inspection"]
+    assert first == second
+    assert (first.event_id, first.state) == (owner, "registered")
+    assert _registration(private) == [("registered", owner)]
+    _assert_reservation(private, owner=owner)
+    assert _entries(public) == before
+
+
+def test_registration_checks_pending_file_again_after_private_update(layout, monkeypatch):
+    private, public = layout
+    private_path = private / "approval-workflow.sqlite3"
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    original = path.read_bytes()
+    real_connect = sqlite3.connect
+
+    class ReplaceAfterUpdate(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if sql.startswith("UPDATE approval_runs SET state='registered'"):
+                path.rename(public / "original.sqlite3")
+                path.write_bytes(b"replacement")
+            return cursor
+
+    def connect(database, *args, **kwargs):
+        if database == private_path.as_uri() + "?mode=rw":
+            kwargs["factory"] = ReplaceAfterUpdate
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    found = _complete_registration(layout)
+    assert (found.event_id, found.state, found.error_code) == (owner, "rejected", _MISMATCH)
+    assert _registration(private) == [("pre_registration", None)]
+    assert (public / "original.sqlite3").read_bytes() == original
+    assert path.read_bytes() == b"replacement"
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
+
+
+def test_registration_retries_same_key_after_wal_changes_at_private_update(layout, monkeypatch):
+    private, public = layout
+    private_path = private / "approval-workflow.sqlite3"
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    private_before = _entries(private)
+    real_connect = sqlite3.connect
+    observed = []
+    with closing(real_connect(path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE INDEX compatible_events_index ON public_events(event)")
+        wal = path.name + "-wal"
+        wal_inode = _entries(public)[wal][0]
+
+        class AppendAfterUpdate(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = super().execute(sql, parameters)
+                if sql.startswith("UPDATE approval_runs SET state='registered'"):
+                    with writer:
+                        writer.execute("UPDATE runs SET cutoff=7")
+                    observed.append(_entries(public))
+                return cursor
+
+        def connect(database, *args, **kwargs):
+            if database == private_path.as_uri() + "?mode=rw":
+                kwargs["factory"] = AppendAfterUpdate
+            return real_connect(database, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", connect)
+            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+                _complete_registration(layout)
+        assert observed[0][wal][0] == wal_inode
+        assert _entries(public) == observed[0]
+        assert _entries(private) == private_before
+        assert _registration(private) == [("pre_registration", None)]
+        with writer:
+            writer.execute("UPDATE runs SET cutoff=NULL")
+        before_retry = _entries(public)
+        result = _complete_registration(layout)
+        assert (result.event_id, result.state) == (owner, "registered")
+        assert _entries(public) == before_retry
+    assert _registration(private) == [("registered", owner)]
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+
+def test_registration_upgrades_existing_private_v1_reservation(layout):
+    private, public = layout
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    before = _entries(public)
+    with closing(sqlite3.connect(private / "approval-workflow.sqlite3")) as db, db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(approval_runs)")}
+        if "registration_event_id" in columns:
+            db.execute("ALTER TABLE approval_runs DROP COLUMN registration_event_id")
+        db.execute("PRAGMA user_version=1")
+    result = _complete_registration(layout)
+    assert (result.event_id, result.state) == (owner, "registered")
+    assert _query(private, "PRAGMA user_version") == [(2,)]
+    assert _registration(private) == [("registered", owner)]
+    assert _entries(public) == before
