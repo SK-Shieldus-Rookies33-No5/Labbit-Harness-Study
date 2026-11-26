@@ -36,7 +36,7 @@ _APPROVAL_FAILURE_STOPS = frozenset({
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
-_PRIVATE_VERSION = 8
+_PRIVATE_VERSION = 9
 _ACTIVE_PRIVATE_WRITES: ContextVar[frozenset[Path]] = ContextVar(
     "active_approval_private_writes", default=frozenset(),
 )
@@ -93,6 +93,27 @@ _PUBLICATION_SUCCESS_SCHEMA = (
     "CHECK (published IN (0,1) AND (published=0 OR state='resolved'))",
     "CREATE UNIQUE INDEX approval_one_published_initial "
     "ON approval_publication_reservations(run) WHERE published=1",
+)
+_PUBLICATION_FAILURE_SCHEMA = (
+    "ALTER TABLE approval_publication_reservations ADD COLUMN resolution TEXT "
+    "CHECK (resolution IS NULL OR (state='resolved' AND published=0 "
+    "AND resolution IN ('unpublished','rejected')))",
+    "CREATE UNIQUE INDEX approval_publication_audit_binding "
+    "ON approval_publication_reservations(run,audit_event_id,attempt_id)",
+    "ALTER TABLE approval_audit RENAME TO approval_previous_audit",
+    # An audit row belongs to either an initialization/resume event or a reserved attempt.
+    """CREATE TABLE approval_audit (
+        run TEXT NOT NULL, event_id TEXT NOT NULL, code TEXT NOT NULL, attempt_id TEXT,
+        operation_event_id TEXT GENERATED ALWAYS AS
+            (CASE WHEN attempt_id IS NULL THEN event_id END) VIRTUAL,
+        PRIMARY KEY (run, event_id),
+        FOREIGN KEY (run, operation_event_id) REFERENCES approval_db_operations(run, event_id),
+        FOREIGN KEY (run, event_id, attempt_id)
+            REFERENCES approval_publication_reservations(run, audit_event_id, attempt_id)
+    ) STRICT""",
+    "INSERT INTO approval_audit(run,event_id,code) "
+    "SELECT run,event_id,code FROM approval_previous_audit ORDER BY rowid",
+    "DROP TABLE approval_previous_audit",
 )
 _OWNER_ATTRIBUTE = "user.base_harness_approval_owner"
 _SIDECARS = ("-journal", "-wal", "-shm")
@@ -263,6 +284,7 @@ class ApprovalInitializationStore:
                     _CANDIDATE_SCHEMA, _CANDIDATE_FAILURE_SCHEMA, *_PUBLICATION_RESERVATION_SCHEMA,
                     _PUBLICATION_RECOVERY_SCHEMA,
                     *_PUBLICATION_SUCCESS_SCHEMA,
+                    *_PUBLICATION_FAILURE_SCHEMA,
                 )
                 for statement in statements:
                     db.execute(statement)
@@ -312,6 +334,9 @@ class ApprovalInitializationStore:
                     db.execute(_PUBLICATION_RECOVERY_SCHEMA)
                 if version < 8:
                     for statement in _PUBLICATION_SUCCESS_SCHEMA:
+                        db.execute(statement)
+                if version < 9:
+                    for statement in _PUBLICATION_FAILURE_SCHEMA:
                         db.execute(statement)
                 if version < _PRIVATE_VERSION:
                     db.execute(f"PRAGMA user_version={_PRIVATE_VERSION}")
@@ -640,7 +665,9 @@ class ApprovalInitializationStore:
 
     @staticmethod
     def _record_rejection(db, run, event_id, code):
-        db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, code))
+        db.execute(
+            "INSERT INTO approval_audit(run,event_id,code) VALUES (?,?,?)", (run, event_id, code),
+        )
         db.execute(
             "UPDATE approval_db_operations SET error_code=? WHERE run=? AND event_id=?",
             (code, run, event_id),
@@ -783,7 +810,7 @@ def _wal_version(directory, name):
 @contextmanager
 def _inspect_owned_public(
     directory, path, fd, token, sidecars, run, criteria, criteria_hash, *, defer_published=False,
-    candidate=None,
+    candidate=None, capture_mismatch=False,
 ):
     info = os.fstat(fd)
     wal = _wal_version(directory, path.name)
@@ -797,10 +824,15 @@ def _inspect_owned_public(
                 raise _PublicPathMismatch
             state = "empty"
         else:
-            state = _inspect_public(
-                path, run, criteria, criteria_hash, wal_header, wal,
-                defer_published=defer_published, candidate=candidate,
-            )
+            try:
+                state = _inspect_public(
+                    path, run, criteria, criteria_hash, wal_header, wal,
+                    defer_published=defer_published, candidate=candidate,
+                )
+            except _PublicPathMismatch as exc:
+                if not capture_mismatch:
+                    raise
+                state = exc
         yield state, info, wal_header
     finally:
         # A change during inspection invalidates even an apparent mismatch. In

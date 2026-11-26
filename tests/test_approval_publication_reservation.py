@@ -18,6 +18,7 @@ from base_harness.approval_candidate_store import (
 )
 from base_harness.approval_publication_reservation import (
     InitialPublicationRequest,
+    finalize_initial_approval_publication,
     reserve_initial_approval_publication,
     restore_initial_publication_reservation,
     take_over_initial_publication_reservation,
@@ -171,24 +172,29 @@ def test_initial_reservation_schema_migrates_and_retains_generation_history(tmp_
         db.execute("PRAGMA user_version=5")
     before = _entries(public)
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (8,)
+        assert db.execute("PRAGMA user_version").fetchone() == (9,)
         first = reserve_initial_approval_publication(db, request, clock_ns=lambda: _NOW).reservation
         with pytest.raises(sqlite3.IntegrityError):
             db.execute(
                 "INSERT INTO approval_publication_reservations "
                 "SELECT run,'other',preparation_id,decision_id,kind,revision,'a','b',2,"
-                "process_id,boot_id,reserved_ns,expires_ns,state,published "
+                "process_id,boot_id,reserved_ns,expires_ns,state,published,resolution "
                 "FROM approval_publication_reservations",
             )
-        # Seed retained history to exercise allocation. The reservation API only inserts pending.
-        db.execute("UPDATE approval_publication_reservations SET state='resolved'")
+        recovered = _take_over(db, first).reservation
+    finished = finalize_initial_approval_publication(
+        store, recovered, process_id=recovered.process_id, boot_id=recovered.boot_id,
+        clock_ns=lambda: _EXPIRES,
+    )
+    assert finished.state == "unpublished"
+    with store._transaction() as db:
         other = replace(request, request_key="other")
         newer = reserve_initial_approval_publication(db, other, clock_ns=lambda: _EXPIRES)
-        assert (newer.status, newer.reservation.generation) == ("recorded", 2)
+        assert (newer.status, newer.reservation.generation) == ("recorded", 3)
         assert newer.reservation.attempt_id != first.attempt_id
         assert newer.reservation.audit_event_id != first.audit_event_id
         old = reserve_initial_approval_publication(db, request, clock_ns=lambda: _EXPIRES)
-        assert (old.status, old.reservation) == ("resolved", replace(first, state="resolved"))
+        assert (old.status, old.reservation) == ("unpublished", finished.reservation)
         _assert_preserved(db, request.run, candidate)
     assert _entries(public) == before
 
@@ -405,6 +411,8 @@ def test_reservation_takeover_interruption_then_detached_restore(tmp_path, commi
     # A genuine v6 reservation has no takeover history table.
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE approval_publication_recoveries")
+        db.execute("DROP INDEX approval_publication_audit_binding")
+        db.execute("ALTER TABLE approval_publication_reservations DROP COLUMN resolution")
         db.execute("DROP INDEX approval_one_published_initial")
         db.execute("ALTER TABLE approval_publication_reservations DROP COLUMN published")
         db.execute("PRAGMA user_version=6")
@@ -433,7 +441,7 @@ os._exit(86)
     ], check=False, timeout=10, cwd=Path(__file__).resolve().parents[1])
     assert result.returncode == 86
     with store._transaction() as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (8,)
+        assert db.execute("PRAGMA user_version").fetchone() == (9,)
         prior = restore_initial_publication_reservation(db, request.run, request.request_key)
         assert (prior.generation, prior.requires_confirmation) == ((2, True) if committed
                                                                    else (1, False))

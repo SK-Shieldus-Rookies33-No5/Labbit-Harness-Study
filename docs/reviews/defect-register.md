@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:54 KST (UTC+09:00)
+수정 일시: 2026-11-27 04:02 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -991,3 +991,31 @@ git diff --check
 ```
 
 권위 있는 정산 상태 전이, 미게시·실패 결과 확정, 공개 쓰기와 권한·운영 연결은 후속이다. 정상 쓰기 상대는 기존 비공개 잠금 순서를 준수해야 하며 두 DB의 커밋 원자성은 보장하지 않는다. 다른 SQLite 환경, 전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `343e742`를 비차단 승인했다. 동일 성공 요청에서 반환하는 값은 당시 확인 후 커밋한 과거 결과다. 현재 공개 파일을 다시 검증한 응답이라는 의미는 없다.
+
+### 11월 27일 — 인수 예약의 미게시·안정 실패 확정
+
+인수 기준은 같은 비공개 잠금의 현재 소유자·부팅·세대·기한과 새 안정 공개 스냅샷으로 확정 결과를 결정하는 것이다. 유효한 빈 기준은 미커밋 중단으로 확정해 같은 고정 후보의 명시적 새 요청에만 다음 세대와 새 시도·감사 쌍을 할당할 수 있다. 안정된 경합·손상의 고정 코드는 예약된 시도·감사 쌍에 한 건 저장하고 새 최초 쓰기를 차단한다. 기존 감사와 모순되는 재기록은 원 감사와 예약을 보존한다. 일시 잠금·WAL 변화·소유 확인 불가·만료·낡은 세대 및 검사 뒤 바뀐 공개 파일에는 결과를 확정하지 않는다. 과거 실패 관찰만으로 새 성공을 덮을 수 없다. 합성 SQLite로 재전송·경쟁·커밋 전후 중단·분리 복원과 후보·등록·공개 원본 보존을 확인한다. [예약 복구 명세](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+스키마 9에서 미게시 확정과 안정 실패를 구분한다. 게시 실패는 기존 비공개 `approval_audit`에 예약의 실행·시도·감사 ID를 연결해 기록한다. 이전 초기화·재개 감사 행과 사건 외래 키를 이행 시 보존한다. 기존 코드와 모순되는 감사 재기록은 충돌을 반환한다. 같은 입력의 확정 재전송은 당시 결과를 반환하며 공개 스냅샷을 다시 보지 않는다. 결과를 알 수 없는 구 스키마의 종료 예약은 새 최초 시도의 근거로 사용하지 않는다.
+
+기준 `343e742` 소스에 새 분리 복원 시험을 실행하면 기존 거부가 저장되지 않아 분리된 공개 경로를 다시 열다 실패한다. 수정 후 동시 호출과 분리 복원에서 같은 오류와 감사 한 건을 재전송한다. 커밋 직전 강제 종료에서는 예약 변경과 감사가 함께 롤백됐고 직후에는 둘 다 복원됐다. 빈 기준 확인 뒤 정상 커밋이 생긴 경우에는 성공으로 확정했고, 검사 도중 WAL에 정상 커밋이 추가되면 일시 오류로 롤백한 뒤 같은 세대의 재시도에서 성공했다. 고정 코드 네 가지, 기존 감사 보존, 미게시 뒤 신세대, 만료·구세대·외부 SQLite 잠금, 원본 DB·사이드카 바이트 및 고정 후보·등록 보존도 확인했다. Python 3.12.14 및 SQLite 3.53.1의 로컬 합성 입력에서 관련 시험 758건 통과.
+
+```sh
+baseline_dir=$(mktemp -d)
+git archive 343e742 src | tar -x -C "$baseline_dir"
+PYTHONPATH="$baseline_dir/src" .venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  'tests/test_approval_publication_finalization.py::test_initial_finalization_serializes_and_replays_from_detached_private_db[rejected]'
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_{initialization,publication_reservation}.py \
+  tests/test_approval_{initialization,candidate,publication_reservation,publication_finalization}.py
+git diff --check
+```
+
+권위 있는 정산 상태 전이, 실제 게시기·정정기의 공개 쓰기와 감사 연결, 호출자의 이전 소유자 쓰기 차단, 두 DB 사이 원자성, 다른 SQLite 환경과 전체 테스트 스위트는 이번 검증 범위 밖이다. 이 변경의 독립 Claude 검토는 대기 중이다.
