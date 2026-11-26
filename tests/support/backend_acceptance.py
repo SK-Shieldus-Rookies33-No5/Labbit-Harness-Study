@@ -1235,6 +1235,7 @@ def run_offline_acceptance(out_dir: Path, *, run_id: str | None = None) -> dict[
     effective_run_id = run_id or f"backend_offline_{uuid4().hex[:8]}"
     with SyntheticBackendServer() as fixture:
         config = HarnessConfig(
+            capture_model_exchanges=False,
             log_dir=out_dir,
             policy=PolicyConfig(allowed_hosts=(fixture.authority,)),
         )

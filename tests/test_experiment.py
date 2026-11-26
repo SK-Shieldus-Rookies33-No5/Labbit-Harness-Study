@@ -149,7 +149,7 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
 
     model = Model()
     run_experiment(load_experiment(write(tmp_path, data)), model=model,
-                   auto_approve_in_scope=True)
+                   auto_approve_in_scope=True, capture_model_exchanges=False)
     assert model.worker_tools == {"sqlmap_sqli_scan"}
 
 
@@ -167,7 +167,7 @@ def test_objective_env_values_reach_model_but_not_effective_config(tmp_path, mon
             return super().complete(messages, tools)
 
     model = Capturing()
-    result = run_experiment(cfg, model=model)
+    result = run_experiment(cfg, model=model, capture_model_exchanges=False)
     assert model.seen_secret
     effective = result.effective_config_path.read_text()
     assert "private-fixture-user" not in effective
@@ -266,7 +266,10 @@ def test_planner_permission_is_reviewed_before_worker(tmp_path):
     model = PermissionScripted("http://127.0.0.1:9/*")
     requests = []
     run_experiment(
-        cfg, model=model, permission_reviewer=lambda items: requests.extend(items) or True
+        cfg,
+        capture_model_exchanges=False,
+        model=model,
+        permission_reviewer=lambda items: requests.extend(items) or True,
     )
     assert len(requests) == 1
     assert requests[0].url == "http://127.0.0.1:9/*"
@@ -278,7 +281,10 @@ def test_planner_permission_cannot_expand_allowed_hosts(tmp_path):
     model = PermissionScripted("http://other.test/*")
     requests = []
     result = run_experiment(
-        cfg, model=model, permission_reviewer=lambda items: requests.extend(items) or True
+        cfg,
+        capture_model_exchanges=False,
+        model=model,
+        permission_reviewer=lambda items: requests.extend(items) or True,
     )
     assert not requests
     assert model.worker_calls == 0
@@ -288,7 +294,9 @@ def test_planner_permission_cannot_expand_allowed_hosts(tmp_path):
 def test_denied_planner_permission_does_not_start_worker(tmp_path):
     cfg = load_experiment(write(tmp_path, BASE))
     model = PermissionScripted("http://127.0.0.1:9/*")
-    result = run_experiment(cfg, model=model, permission_reviewer=lambda items: False)
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=model, permission_reviewer=lambda items: False
+    )
     assert model.worker_calls == 0
     assert result.status == "completed"
 
@@ -298,7 +306,10 @@ def test_invalid_query_permission_is_revised_reviewed_and_resumed(tmp_path):
     model = PermissionScripted("http://127.0.0.1:9/*?token=PRIVATE_MARKER")
     reviewed = []
     result = run_experiment(
-        cfg, model=model, permission_reviewer=lambda items: reviewed.extend(items) or True
+        cfg,
+        capture_model_exchanges=False,
+        model=model,
+        permission_reviewer=lambda items: reviewed.extend(items) or True,
     )
     assert model.worker_calls == 1
     assert [item.url for item in reviewed] == ["http://127.0.0.1:9/*"]
@@ -322,7 +333,9 @@ def test_reviewer_requests_one_revision_then_approves_same_task(tmp_path):
         seen.append((items, details))
         return "request_revision" if len(seen) == 1 else True
 
-    result = run_experiment(cfg, model=model, permission_reviewer=reviewer)
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=model, permission_reviewer=reviewer
+    )
     assert result.stop_reason == "permission_recovery_completed"
     assert model.worker_calls == 1
     assert len(seen) == 2
@@ -369,7 +382,10 @@ def test_shipped_run_path_resumes_A_B_C_with_pinned_documents(tmp_path):
         return True
 
     result = run_experiment(
-        cfg, model=model, permission_reviewer=reviewer,
+        cfg,
+        capture_model_exchanges=False,
+        model=model,
+        permission_reviewer=reviewer,
         documents={"before": b"private-before", "after": b"private-after"},
     )
     assert result.stop_reason == "permission_recovery_completed"
@@ -386,7 +402,9 @@ def test_shipped_run_path_resumes_A_B_C_with_pinned_documents(tmp_path):
 def test_auto_mode_records_revised_approval_mode(tmp_path):
     cfg = load_experiment(write(tmp_path, BASE))
     model = PermissionScripted("http://127.0.0.1:9/*?token=PRIVATE_MARKER")
-    result = run_experiment(cfg, model=model, auto_approve_in_scope=True)
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=model, auto_approve_in_scope=True
+    )
     assert result.stop_reason == "permission_recovery_completed"
     approvals = [event["data"] for event in RunDB(Path(result.events_path)).events(result.run_id)
                  if event["event"] == "permission_decision" and event["data"].get("approved")]
@@ -403,7 +421,9 @@ def test_auto_mode_records_revised_approval_mode(tmp_path):
 def test_auto_approve_flag_respects_allowed_hosts(tmp_path, request_url, starts_worker):
     cfg = load_experiment(write(tmp_path, BASE))
     model = PermissionScripted(request_url)
-    result = run_experiment(cfg, model=model, auto_approve_in_scope=True)
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=model, auto_approve_in_scope=True
+    )
     assert (model.worker_calls == 1) is starts_worker
     record = json.loads(result.effective_config_path.read_text("utf-8"))
     assert record["permission_approval"] == "auto_in_scope"
@@ -438,7 +458,7 @@ def test_run_cli_pins_document_argument(tmp_path, monkeypatch):
 
     def run_with_model(cfg, **kwargs):
         received.append(kwargs.get("documents"))
-        return run_experiment(cfg, model=Scripted(), **kwargs)
+        return run_experiment(cfg, capture_model_exchanges=False, model=Scripted(), **kwargs)
 
     monkeypatch.setattr(exp, "run_experiment", run_with_model)
     exp.main(["run", str(config), "--document", f"before={document}"])
@@ -609,7 +629,9 @@ def test_provider_precedence_cli_over_config_over_env(tmp_path, monkeypatch):
 def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "super-secret-key-value")
     cfg = load_experiment(write(tmp_path, BASE))
-    result = run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "override")
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "override"
+    )
     assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE and result.exit_code == 2
     assert result.settlement["reason"] == "criteria_unspecified"
     assert result.run_dir == (tmp_path / "override" / result.run_id).resolve()
@@ -640,7 +662,9 @@ def test_auth_header_is_declarative_across_rounds(tmp_path, monkeypatch):
                 rounds.append((payload["round_index"], payload["metadata"]))
             return super().complete(messages, tools)
 
-    result = run_experiment(cfg, model=Observer(), out_dir=tmp_path / "o")
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Observer(), out_dir=tmp_path / "o"
+    )
     text = result.effective_config_path.read_text()
     assert json.loads(text)["auth_header"] == declaration
     assert "canary-value-never-transmitted" not in text
@@ -706,7 +730,9 @@ def test_worker_uses_declared_auth_header_without_exposing_value(tmp_path, monke
                     return ModelResponse(Message("assistant", "done"), FinishReason.STOP)
                 return super().complete(messages, tools)
 
-        result = run_experiment(cfg, model=AuthWorker(), out_dir=tmp_path / "out")
+        result = run_experiment(
+            cfg, capture_model_exchanges=False, model=AuthWorker(), out_dir=tmp_path / "out"
+        )
         assert seen == [secret]
         assert secret not in result.effective_config_path.read_text()
         assert secret.encode() not in Path(result.events_path).read_bytes()
@@ -723,7 +749,7 @@ def test_auth_header_requires_environment_value_before_run(tmp_path, monkeypatch
     )))
     monkeypatch.delenv("LAB_AUTH_HEADER", raising=False)
     with pytest.raises(ExperimentError, match="auth_header.value_env"):
-        run_experiment(cfg, model=Scripted())
+        run_experiment(cfg, capture_model_exchanges=False, model=Scripted())
     assert not (tmp_path / "out").exists()
 
 
@@ -731,7 +757,9 @@ def test_incomplete_outcome_maps_to_exit_code(tmp_path):
     cfg = load_experiment(
         write(tmp_path, mutated(budgets={"max_rounds": 1, "max_intents_per_round": 1}))
     )
-    result = run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "o")
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "o"
+    )
     assert result.objective_outcome is not ObjectiveOutcome.ACHIEVED
     assert result.exit_code != 0
 
@@ -743,7 +771,9 @@ def test_run_cli_reports_settled_outcome_on_step_limit(
     config = write(tmp_path, mutated(budgets={"max_total_steps": 3}))
 
     def run_with_model(cfg, **kwargs):
-        return run_experiment(cfg, model=Scripted(assessment=assessment), **kwargs)
+        return run_experiment(
+            cfg, capture_model_exchanges=False, model=Scripted(assessment=assessment), **kwargs
+        )
 
     monkeypatch.setattr(exp, "run_experiment", run_with_model)
     assert exp.main(["run", str(config)]) == exit_code

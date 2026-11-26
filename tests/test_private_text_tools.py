@@ -419,9 +419,9 @@ def test_iterative_snapshot_and_concurrent_isolation(extension, tmp_path, invoke
             return text("Done.")
 
     planner = PlannerModel([decision(task(PROFILE), task("general")), decision()])
-    result = Harness(HarnessConfig(log_dir=tmp_path), model=Workers(), tools=[]).run_iterative(
-        "compare", planner_model=planner
-    )
+    result = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path), model=Workers(), tools=[]
+    ).run_iterative("compare", planner_model=planner)
     for profile_id, status in [(PROFILE, ToolStatus.OK), ("general", ToolStatus.BLOCKED)]:
         artifact = result.worker_artifacts[profile_id]
         assert artifact.summary.tool_activities[0].status == status

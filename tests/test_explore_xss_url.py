@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import partial
 from html import escape
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,12 @@ HTML = (
     '<html><a href="/noticeview.php?board_id=17&pageIndex=1">notice</a>'
     "</html>"
 )
+
+
+@pytest.fixture
+def in_process_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = partial(check_url.HarnessConfig, capture_model_exchanges=False)
+    monkeypatch.setattr(check_url, "HarnessConfig", config)
 
 
 def _surface() -> dict:
@@ -590,6 +597,7 @@ def test_expanded_all_uses_catalog_size_without_candidate_product_rejection(
     assert summary["candidates"][0]["coverage_complete"] is True
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_real_harness_breadth_then_depth_skips_first_template(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:

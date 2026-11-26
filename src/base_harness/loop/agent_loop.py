@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
-from base_harness.errors import ModelError
+from base_harness.errors import ModelError, ModelExchangeCaptureError
 from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
 from base_harness.protocols import (
     EventSink,
@@ -125,6 +125,10 @@ class AgentLoop:
             state.steps = step
             try:
                 response = self._request(state)
+            except ModelExchangeCaptureError as exc:
+                state.error = exc.code
+                reason = StopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+                break
             except ModelError as exc:
                 state.error = str(exc)
                 self._sink.emit(

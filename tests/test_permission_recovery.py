@@ -341,7 +341,9 @@ def test_pinned_comparison_uses_registered_bytes_at_actual_text_tool(tmp_path, m
 
     # Use the real worker wiring while keeping the planner decision deterministic.
     model = Model()
-    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=[])
+    harness = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path), model=model, tools=[]
+    )
     manager = harness.create_manager(out_dir=tmp_path)
     manager._factory = lambda spec, directory: replace_planner(
         harness._build_engine(spec, directory, planner_model=None, revalidator=None, exporter=None),

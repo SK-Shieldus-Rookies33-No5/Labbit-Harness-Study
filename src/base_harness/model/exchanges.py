@@ -1,0 +1,400 @@
+"""Run-local, private records of model API exchanges."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import sqlite3
+import stat
+from collections.abc import Sequence
+from contextlib import closing, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
+from typing import Any
+from uuid import uuid4
+
+from base_harness.errors import ModelExchangeCaptureError
+from base_harness.model.scripted import ScriptedClient
+from base_harness.protocols import ModelClient
+from base_harness.types import Message, ModelResponse, to_jsonable
+
+_DB_NAME = "model_exchanges.sqlite3"
+_SCHEMA = """
+    CREATE TABLE attempts (
+        seq INTEGER PRIMARY KEY,
+        logical_call_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        phase TEXT NOT NULL,
+        request_body BLOB NOT NULL,
+        request_bytes INTEGER NOT NULL,
+        request_redactions TEXT NOT NULL,
+        offered_tools INTEGER,
+        response_state TEXT NOT NULL DEFAULT 'pending',
+        http_status INTEGER,
+        content_encoding TEXT,
+        response_bytes INTEGER,
+        response_wire_bytes INTEGER,
+        response_encoding_observation TEXT,
+        response_body BLOB,
+        response_redactions TEXT,
+        provider_status TEXT,
+        provider_finish_reason TEXT,
+        provider_incomplete_reason TEXT,
+        provider_tool_calls INTEGER,
+        normalized_response BLOB,
+        normalized_redactions TEXT,
+        normalized_finish_reason TEXT,
+        normalized_tool_calls INTEGER,
+        decision_validation TEXT,
+        disposition TEXT,
+        UNIQUE (logical_call_id, attempt)
+    )
+"""
+
+
+def _private_file(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise OSError("invalid private audit file")
+
+
+def _check_directory(path: Path) -> None:
+    mode = path.lstat().st_mode
+    if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
+        raise OSError("invalid private audit directory")
+
+
+def _connect(path: Path, mode: str) -> sqlite3.Connection:
+    _check_directory(path.parent)
+    _private_file(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        with suppress(FileNotFoundError):
+            _private_file(path.with_name(path.name + suffix))
+    return sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=2)
+
+
+def _json_object(body: bytes) -> dict:
+    try:
+        value = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+class ExchangeCapture:
+    """Serialize writes and latch the first failure for every caller on the run."""
+
+    def __init__(self, run_dir: Path) -> None:
+        self._path = run_dir.absolute() / "private" / _DB_NAME
+        self._lock = Lock()
+        self._failed = False
+        self._ready = False
+        self._keys: set[str] = set()
+        self._decisions: dict[int, tuple[object, LogicalCall]] = {}
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return tuple(sorted(self._keys, key=len, reverse=True))
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    def fail(self) -> None:
+        self._failed = True
+        raise ModelExchangeCaptureError() from None
+
+    def check(self) -> None:
+        if self._failed:
+            raise ModelExchangeCaptureError()
+
+    def prepare(self) -> None:
+        with self._lock:
+            self.check()
+            if self._ready:
+                return
+            try:
+                self._path.parent.parent.mkdir(parents=True, exist_ok=True)
+                self._path.parent.mkdir(mode=0o700, exist_ok=True)
+                _check_directory(self._path.parent)
+                try:
+                    fd = os.open(self._path, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600)
+                except FileExistsError:
+                    new = False
+                else:
+                    os.close(fd)
+                    new = True
+                with closing(_connect(self._path, "rw")) as db, db:
+                    if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+                        raise sqlite3.OperationalError("audit requires WAL")
+                    db.execute("PRAGMA synchronous=FULL")
+                    if new:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute(_SCHEMA)
+                        db.execute("PRAGMA user_version=1")
+                    elif db.execute("PRAGMA user_version").fetchone() != (1,):
+                        raise sqlite3.DatabaseError("unknown exchange schema")
+                    db.execute(
+                        "SELECT decision_validation, disposition, response_encoding_observation "
+                        "FROM attempts LIMIT 0"
+                    )
+                self._ready = True
+            except (OSError, sqlite3.Error):
+                self.fail()
+
+    def write(self, sql: str, values: tuple) -> None:
+        self.prepare()
+        with self._lock:
+            self.check()
+            try:
+                with closing(_connect(self._path, "rw")) as db, db:
+                    db.execute("PRAGMA synchronous=FULL")
+                    if db.execute(sql, values).rowcount != 1:
+                        raise sqlite3.DatabaseError("missing attempt")
+            except (OSError, sqlite3.Error, OverflowError):
+                self.fail()
+
+    def await_decision(self, decision: object, call: LogicalCall) -> None:
+        with self._lock:
+            self._decisions[id(decision)] = (decision, call)
+
+    def accept_decision(self, decision: object) -> None:
+        with self._lock:
+            pending = self._decisions.pop(id(decision), None)
+        if pending is not None:
+            pending[1].outcome("valid", "accepted")
+
+    @staticmethod
+    def supports(model: ModelClient) -> bool:
+        from base_harness.model.openai_compat import OpenAICompatClient
+
+        return type(model) is ScriptedClient or (
+            type(model) is OpenAICompatClient and model.can_capture_exchanges
+        )
+
+    @staticmethod
+    def bind(model: ModelClient, capture: ExchangeCapture | None) -> ModelClient:
+        if capture is None or type(model) is ScriptedClient:
+            return model
+        if not ExchangeCapture.supports(model):
+            capture._failed = True
+        elif model.exchange_api_key:
+            capture._keys.add(model.exchange_api_key)
+        return _AuditedModel(model, capture)
+
+    @classmethod
+    def for_models(
+        cls, enabled: bool, run_dir: Path, *models: ModelClient
+    ) -> ExchangeCapture | None:
+        if enabled and any(type(model) is not ScriptedClient for model in models):
+            return cls(run_dir)
+        return None
+
+
+def _redact(body: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
+    if not keys:
+        return body, "[]"
+    # The key may appear verbatim or escaped one or more times inside a JSON string.
+    patterns = []
+    for key in keys:
+        patterns.append(re.escape(key.encode()))
+        for depth in range(1, 4):
+            character_patterns = []
+            for char in key:
+                plain = char
+                hex_units = char.encode("utf-16-be").hex()
+                escaped = "".join("\\u" + hex_units[i : i + 4] for i in range(0, len(hex_units), 4))
+                for _ in range(depth):
+                    plain = json.dumps(plain, ensure_ascii=False)[1:-1]
+                for _ in range(depth - 1):
+                    escaped = json.dumps(escaped)[1:-1]
+                # Hexadecimal digits in JSON escapes are case-insensitive.
+                escape_pattern = re.sub(
+                    rb"[a-f]",
+                    lambda m: b"[" + m[0] + m[0].upper() + b"]",
+                    re.escape(escaped.encode()),
+                )
+                character_patterns.append(
+                    b"(?:" + re.escape(plain.encode()) + b"|" + escape_pattern + b")"
+                )
+            patterns.append(b"".join(character_patterns))
+    pattern = re.compile(b"|".join(patterns))
+    positions = []
+
+    def replace(match: re.Match[bytes]) -> bytes:
+        positions.append({"offset": match.start(), "length": len(match[0])})
+        return b"[redacted]"
+
+    return pattern.sub(replace, body), json.dumps(positions)
+
+
+@dataclass
+class LogicalCall:
+    capture: ExchangeCapture
+    phase: str
+    id: str
+    attempt: int = 0
+
+    def request(self, body: bytes) -> None:
+        safe, positions = _redact(body, self.capture.keys)
+        tools = _json_object(body).get("tools", [])
+        self.attempt += 1
+        self.capture.write(
+            "INSERT INTO attempts (logical_call_id, attempt, phase, request_body, "
+            "request_bytes, request_redactions, offered_tools) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.id,
+                self.attempt,
+                self.phase,
+                safe,
+                len(body),
+                positions,
+                len(tools) if isinstance(tools, list) else None,
+            ),
+        )
+
+    def response(
+        self,
+        state: str,
+        status: int | None = None,
+        encoding: str | None = None,
+        body: bytes | None = None,
+        observed_bytes: int | None = None,
+        wire_bytes: int | None = None,
+        encoding_observation: str | None = None,
+    ) -> None:
+        safe, positions = _redact(body, self.capture.keys) if body is not None else (None, None)
+        if encoding is not None:
+            encoding = _redact(encoding.encode(), self.capture.keys)[0].decode()
+        obj = _json_object(safe) if safe is not None else {}
+        provider_status = obj.get("status")
+        reason = obj.get("finish_reason")
+        incomplete = obj.get("incomplete_details")
+        incomplete_reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
+        output = obj.get("output")
+        self.capture.write(
+            "UPDATE attempts SET response_state=?, http_status=?, content_encoding=?, "
+            "response_bytes=?, response_wire_bytes=?, response_encoding_observation=?, "
+            "response_body=?, response_redactions=?, "
+            "provider_status=?, "
+            "provider_finish_reason=?, provider_incomplete_reason=?, provider_tool_calls=? "
+            "WHERE logical_call_id=? AND attempt=?",
+            (
+                state,
+                status,
+                encoding,
+                len(body) if body is not None else observed_bytes,
+                wire_bytes,
+                encoding_observation,
+                safe,
+                positions,
+                provider_status if isinstance(provider_status, str) else None,
+                reason if isinstance(reason, str) else None,
+                incomplete_reason if isinstance(incomplete_reason, str) else None,
+                sum(
+                    isinstance(item, dict) and item.get("type") == "function_call"
+                    for item in output
+                )
+                if isinstance(output, list)
+                else None,
+                self.id,
+                self.attempt,
+            ),
+        )
+
+    def normalized(self, result: ModelResponse) -> None:
+        if not self.attempt:
+            self.capture.fail()
+        payload = json.dumps(to_jsonable(result), ensure_ascii=False).encode()
+        safe, positions = _redact(payload, self.capture.keys)
+        self.capture.write(
+            "UPDATE attempts SET normalized_response=?, normalized_redactions=?, "
+            "normalized_finish_reason=?, normalized_tool_calls=? "
+            "WHERE logical_call_id=? AND attempt=? "
+            "AND response_state='received' AND response_body IS NOT NULL",
+            (
+                safe,
+                positions,
+                result.finish_reason.value,
+                len(result.message.tool_calls),
+                self.id,
+                self.attempt,
+            ),
+        )
+
+    def outcome(self, validation: str, disposition: str) -> None:
+        if self.attempt:
+            self.capture.write(
+                "UPDATE attempts SET decision_validation=?, disposition=? "
+                "WHERE logical_call_id=? AND attempt=?",
+                (validation, disposition, self.id, self.attempt),
+            )
+
+
+active_call: ContextVar[LogicalCall | None] = ContextVar("model_exchange", default=None)
+_decision_call: ContextVar[LogicalCall | None] = ContextVar("model_exchange_decision", default=None)
+
+
+class _AuditedModel:
+    def __init__(self, model, capture: ExchangeCapture) -> None:
+        self._model = model
+        self._capture = capture
+
+    def complete(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> ModelResponse:
+        return self.complete_phase("worker", messages, tools)
+
+    def complete_phase(
+        self, phase: str, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> ModelResponse:
+        self._capture.prepare()
+        call = LogicalCall(self._capture, phase, uuid4().hex)
+        context = active_call.set(call)
+        try:
+            _decision_call.set(None)
+            result = self._model.complete(messages, tools)
+            try:
+                call.normalized(result)
+            except (ValueError, TypeError, RecursionError):
+                self._capture.fail()
+            if phase.startswith("planner_"):
+                _decision_call.set(call)
+            return result
+        finally:
+            active_call.reset(context)
+
+    def decision_outcome(
+        self, validation: str, disposition: str, *, pending: object | None = None
+    ) -> None:
+        call = _decision_call.get()
+        if call is not None and call.capture is self._capture:
+            _decision_call.set(None)
+            call.outcome(validation, disposition)
+            if pending is not None:
+                call.capture.await_decision(pending, call)
+
+
+def read_exchanges(run_dir: Path) -> list[dict]:
+    """Read one committed SQLite snapshot. Represent all body bytes losslessly."""
+    with closing(_connect(run_dir / "private" / _DB_NAME, "ro")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        if db.execute("PRAGMA user_version").fetchone() != (1,):
+            raise sqlite3.DatabaseError("unknown exchange schema")
+        db.row_factory = sqlite3.Row
+        records = []
+        for row in db.execute("SELECT * FROM attempts ORDER BY seq"):
+            record = dict(row)
+            for field in ("request_body", "response_body", "normalized_response"):
+                body = record[field]
+                record[field] = None if body is None else base64.b64encode(body).decode("ascii")
+            for field in ("request_redactions", "response_redactions", "normalized_redactions"):
+                if record[field] is not None:
+                    record[field] = json.loads(record[field])
+            records.append(record)
+        return records

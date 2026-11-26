@@ -665,6 +665,7 @@ def run_experiment(
     cfg: ExperimentConfig,
     *,
     model: ModelClient | None = None,  # 테스트 전용 주입 지점(문서화하지 않는 비공개 용도)
+    capture_model_exchanges: bool | None = None,
     out_dir: str | Path | None = None,
     provider_file: str | Path | None = None,
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
@@ -703,6 +704,10 @@ def run_experiment(
     base_config = (
         HarnessConfig() if model is not None else HarnessConfig.from_env(provider_file=chosen)
     )
+    if capture_model_exchanges is not None:
+        base_config = dataclasses.replace(
+            base_config, capture_model_exchanges=capture_model_exchanges
+        )
     objective = _runtime_objective(cfg, cfg.target.base_url.rstrip("/"))
     sqlmap_approvals = tuple(
         Approval(

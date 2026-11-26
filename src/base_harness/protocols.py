@@ -48,6 +48,48 @@ class ModelClient(Protocol):
 
 
 @runtime_checkable
+class AuditedModelClient(ModelClient, Protocol):
+    """Optional model instrumentation supplied by the assembly layer."""
+
+    def complete_phase(
+        self, phase: str, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> ModelResponse: ...
+
+    def decision_outcome(
+        self, validation: str, disposition: str, *, pending: object | None = None
+    ) -> None: ...
+
+
+def complete_phase(
+    model: ModelClient, phase: str, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+) -> ModelResponse:
+    if isinstance(model, AuditedModelClient):
+        return model.complete_phase(phase, messages, tools)
+    return model.complete(messages, tools)
+
+
+def decision_outcome(
+    model: ModelClient, validation: str, disposition: str, *, pending: object | None = None
+) -> None:
+    if isinstance(model, AuditedModelClient):
+        model.decision_outcome(validation, disposition, pending=pending)
+
+
+class RunModelAudit(Protocol):
+    """Run-level audit lifecycle exposed to the engine."""
+
+    @property
+    def failed(self) -> bool: ...
+
+    @property
+    def keys(self) -> tuple[str, ...]: ...
+
+    def prepare(self) -> None: ...
+
+    def accept_decision(self, decision: PlannerDecision) -> None: ...
+
+
+@runtime_checkable
 class ToolCatalog(Protocol):
     """등록된 도구의 조회 전용 뷰. Tool Registry가 구현한다.
 
