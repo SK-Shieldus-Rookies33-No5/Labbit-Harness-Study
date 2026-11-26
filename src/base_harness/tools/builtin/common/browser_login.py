@@ -46,6 +46,9 @@ def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError)
         if type(diagnostic.get("session_storage_key_present")) is bool else None,
         "token_field_present": diagnostic.get("token_field_present")
         if type(diagnostic.get("token_field_present")) is bool else None,
+        "storage_candidate_count": diagnostic.get("storage_candidate_count")
+        if type(diagnostic.get("storage_candidate_count")) is int else None,
+        "storage_key_recovered": diagnostic.get("storage_key_recovered") is True,
         "stage_durations_ms": {
             key: min(600_000, max(0, value))
             for key, value in timings.items()
@@ -87,6 +90,60 @@ def _probe_session_storage_presence(
     if type(key_present) is not bool or type(field_present) is not bool:
         return None, None
     return key_present, field_present
+
+
+_STORAGE_SNAPSHOT = """async () => {
+  const result = {};
+  for (let i = 0; i < sessionStorage.length; i++) {
+    const key = sessionStorage.key(i);
+    const raw = sessionStorage.getItem(key) ?? '';
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+    result[key] = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return result;
+}"""
+
+
+_STORAGE_CANDIDATES = """async ([key, field, before]) => {
+  const valid = raw => {
+    try {
+      const value = JSON.parse(raw);
+      return value !== null && typeof value === 'object' &&
+        !Array.isArray(value) && typeof value[field] === 'string' && value[field].length > 0;
+    } catch { return false; }
+  };
+  const changed = async (candidate, raw) => {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+    const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+    return !Object.prototype.hasOwnProperty.call(before, candidate) || before[candidate] !== digest;
+  };
+  const explicit = sessionStorage.getItem(key);
+  if (explicit !== null) return {
+    explicit_present: true,
+    explicit_valid: valid(explicit) && await changed(key, explicit), candidates: []
+  };
+  const candidates = [];
+  for (let i = 0; i < sessionStorage.length; i++) {
+    const candidate = sessionStorage.key(i);
+    const raw = sessionStorage.getItem(candidate);
+    if (!valid(raw)) continue;
+    if (await changed(candidate, raw)) candidates.push(candidate);
+  }
+  return {explicit_present: false, explicit_valid: false, candidates};
+}"""
+
+
+def _storage_candidates(page: Any, key: str, field: str, before: dict[str, str]) -> dict[str, Any]:
+    result = page.evaluate(_STORAGE_CANDIDATES, [key, field, before])
+    if (
+        not isinstance(result, dict)
+        or type(result.get("explicit_present")) is not bool
+        or type(result.get("explicit_valid")) is not bool
+        or not isinstance(result.get("candidates"), list)
+        or any(not isinstance(item, str) for item in result["candidates"])
+    ):
+        raise BrowserLoginError("session_token", "invalid session storage inspection")
+    return result
 
 
 def _describe_element_state(locator: Any) -> str:
@@ -389,20 +446,54 @@ def _browser_login(
                 lambda locator: locator.fill(args["password"], timeout=remaining_ms()),
             ))
             submit = _validated_submit(page, args)
-            counts["submit_started"] = True
-            timed("login_submit", lambda: _at_stage(
-                "login_submit", lambda: submit.click(timeout=remaining_ms())
-            ))
             storage_key = args["storage_key"]
             token_field = args["token_field"]
+            before_storage = _at_stage(
+                "session_token", lambda: page.evaluate(_STORAGE_SNAPSHOT)
+            )
+            if not isinstance(before_storage, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in before_storage.items()
+            ):
+                raise BrowserLoginError("session_token", "invalid session storage snapshot")
+            counts["submit_started"] = True
+            def submit_and_capture() -> None:
+                try:
+                    with page.expect_response(
+                        lambda response: response.url == login_url
+                        and response.request.method == "POST",
+                        timeout=remaining_ms(),
+                    ) as pending:
+                        _at_stage("login_submit", lambda: submit.click(timeout=remaining_ms()))
+                except Exception as exc:
+                    if type(exc).__name__ == "TimeoutError" and (
+                        counts["writes"] != 1 or counts["approved_posts"] != 1
+                    ):
+                        raise BrowserLoginError(
+                            "session_verification",
+                            "login did not perform exactly one approved POST",
+                        ) from exc
+                    raise
+                response = pending.value
+                diagnostic["login_post_response_status"] = response.status
+
+            timed("login_submit", lambda: _at_stage("login_submit", submit_and_capture))
+            if counts["writes"] != 1 or counts["approved_posts"] != 1:
+                raise BrowserLoginError(
+                    "session_verification",
+                    "login did not perform exactly one approved POST",
+                )
+            if not 200 <= diagnostic["login_post_response_status"] < 300:
+                raise BrowserLoginError(
+                    "session_verification", "approved login POST did not return success"
+                )
             try:
                 timed("session_token_wait", lambda: _at_stage(
                     "session_token", lambda: page.wait_for_function(
-                        "([key, field]) => { try { const value = "
-                        "JSON.parse(sessionStorage.getItem(key)); "
-                        "return typeof value?.[field] === 'string' && value[field].length > 0; "
-                        "} catch { return false; } }",
-                        arg=[storage_key, token_field],
+                        "async args => { const inspect = " + _STORAGE_CANDIDATES + "; "
+                        "const result = await inspect(args); "
+                        "return result.explicit_valid || result.candidates.length > 0; }",
+                        arg=[storage_key, token_field, before_storage],
                         timeout=remaining_ms(),
                     ),
                 ))
@@ -413,18 +504,55 @@ def _browser_login(
                     )
                     diagnostic["session_storage_key_present"] = key_present
                     diagnostic["token_field_present"] = field_present
+                    try:
+                        found = _storage_candidates(
+                            page, storage_key, token_field, before_storage
+                        )
+                        diagnostic["storage_candidate_count"] = min(
+                            2, len(found["candidates"])
+                        )
+                    except Exception:
+                        pass
                 raise
+            first = timed("session_token_read", lambda: _at_stage(
+                "session_token", lambda: _storage_candidates(
+                    page, storage_key, token_field, before_storage
+                ),
+            ))
+            # Give asynchronous UI writes a short interval to settle before accepting
+            # a unique fallback. This does not submit the form again.
+            if not first["explicit_present"]:
+                page.wait_for_timeout(min(200, max(0, remaining_ms() - 1000)))
+            found = timed("session_token_read", lambda: _at_stage(
+                "session_token", lambda: _storage_candidates(
+                    page, storage_key, token_field, before_storage
+                ),
+            ))
+            diagnostic["session_storage_key_present"] = found["explicit_present"]
+            diagnostic["token_field_present"] = found["explicit_valid"]
+            diagnostic["storage_candidate_count"] = min(2, len(found["candidates"]))
+            if found["explicit_present"]:
+                if not found["explicit_valid"]:
+                    raise BrowserLoginError(
+                        "session_token", "configured storage entry lacks a valid token field"
+                    )
+                selected_key = storage_key
+            elif (
+                len(first["candidates"]) == 1
+                and found["candidates"] == first["candidates"]
+            ):
+                selected_key = found["candidates"][0]
+                diagnostic["storage_key_recovered"] = True
+            else:
+                raise BrowserLoginError(
+                    "session_token", "session storage token candidate is absent or ambiguous"
+                )
             token = timed("session_token_read", lambda: _at_stage(
                 "session_token", lambda: page.evaluate(
                     "([key, field]) => JSON.parse(sessionStorage.getItem(key))[field]",
-                    [storage_key, token_field],
+                    [selected_key, token_field],
                 ),
             ))
-            if counts["writes"] != 1 or counts["approved_posts"] != 1:
-                raise BrowserLoginError(
-                    "session_verification",
-                    "login did not perform exactly one approved POST",
-                )
             if not isinstance(token, str) or not token:
                 raise BrowserLoginError(
                     "session_verification",
@@ -514,6 +642,11 @@ def browser_login_tool(
             "form_activation_selector remains supported. "
             "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
             "the control must be visible, enabled, and submit the form containing both fields. "
+            "Derive storage_key and token_field from an observed sessionStorage write; "
+            "do not guess them. A wrong key can be recovered only when one new or changed "
+            "JSON object has the exact supplied nonempty string token field after a 2xx "
+            "approved POST. Missing or multiple candidates fail closed. HTTP 2xx and token "
+            "presence do not independently attest the account principal. "
             "Stores the resulting sessionStorage bearer token "
             "in a run-local auth context and returns only its ID for later http_request/http_send "
             "calls. Requires an explicit browser_login POST permission."

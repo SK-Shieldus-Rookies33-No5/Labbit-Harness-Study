@@ -69,7 +69,11 @@ def _install_fake_playwright(
     wait_for_token: bool = True,
     storage_key_present: bool = False,
     token_field_present: bool = False,
+    storage_entries: dict[str, dict] | None = None,
+    storage_before: dict[str, dict] | None = None,
+    late_storage_entries: dict[str, dict] | None = None,
 ):
+    candidate_reads = 0
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
             self.method = method
@@ -190,12 +194,10 @@ def _install_fake_playwright(
                     route = FakeRoute("POST", post_url)
                     handler(route)
                     response_handler = self._route_holder.get("response")
-                    if (
-                        not route.aborted and response_handler is not None
-                        and (response_set_cookie is not None or post_response_status is not None)
-                    ):
+                    if not route.aborted and response_handler is not None:
                         class FakeResponse:
                             request = FakeRequest("POST", post_url)
+                            url = post_url
                             status = (
                                 post_response_status if post_response_status is not None else 200
                             )
@@ -206,7 +208,9 @@ def _install_fake_playwright(
                                     [response_set_cookie] if response_set_cookie is not None else []
                                 )
 
-                        response_handler(FakeResponse())
+                        response = FakeResponse()
+                        response_handler(response)
+                        self._route_holder["latest_response"] = response
 
             def do_fill() -> None:
                 if is_missing():
@@ -232,7 +236,72 @@ def _install_fake_playwright(
             if not wait_for_token:
                 raise TimeoutError("simulated session storage timeout")
 
+        def wait_for_timeout(self, timeout: int) -> None:
+            assert 0 <= timeout <= 200
+
+        def expect_response(self, predicate, *, timeout: int):
+            holder = self._route_holder
+
+            class PendingResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    if exc_type is None and "latest_response" not in holder:
+                        raise TimeoutError("login response not observed")
+                    return False
+
+                @property
+                def value(self):
+                    response = holder["latest_response"]
+                    assert predicate(response)
+                    return response
+
+            return PendingResponse()
+
         def evaluate(self, script: str, arg=None):
+            nonlocal candidate_reads
+            if script == module._STORAGE_SNAPSHOT:
+                # Model equality of the production SHA-256 fingerprints without
+                # exposing or depending on digest encoding in this fake browser.
+                return {
+                    key: json.dumps(value, sort_keys=True)
+                    for key, value in (storage_before or {}).items()
+                }
+            if script == module._STORAGE_CANDIDATES:
+                candidate_reads += 1
+                key, field, before = arg
+                entries = (
+                    late_storage_entries
+                    if late_storage_entries is not None and candidate_reads > 1
+                    else storage_entries
+                )
+                if entries is None:
+                    entries = {"auth": {"accessToken": token}} if wait_for_token else {}
+
+                def valid(value):
+                    return (
+                        isinstance(value, dict)
+                        and isinstance(value.get(field), str)
+                        and bool(value[field])
+                    )
+
+                if key in entries:
+                    changed = before.get(key) != json.dumps(entries[key], sort_keys=True)
+                    return {
+                        "explicit_present": True,
+                        "explicit_valid": valid(entries[key]) and changed,
+                        "candidates": [],
+                    }
+                candidates = [
+                    candidate for candidate, value in entries.items()
+                    if valid(value) and before.get(candidate) != json.dumps(value, sort_keys=True)
+                ]
+                return {
+                    "explicit_present": False,
+                    "explicit_valid": False,
+                    "candidates": candidates,
+                }
             if "Object.prototype.hasOwnProperty.call" in script:
                 return {
                     "key_present": storage_key_present,
@@ -240,6 +309,8 @@ def _install_fake_playwright(
                 }
             if on_evaluate is not None:
                 on_evaluate()
+            if storage_entries is not None:
+                return storage_entries[arg[0]][arg[1]]
             return token
 
     class FakeContext:
@@ -598,8 +669,8 @@ def test_browser_login_reports_session_verification_stage(monkeypatch) -> None:
     output = tool.handler(_base_args(), ToolContext("run", "call"))
     assert output.is_error
     assert (
-        "Browser login failed at session_verification: "
-        "login did not produce an approved authenticated session"
+        "Browser login failed at session_token: "
+        "configured storage entry lacks a valid token field"
     ) in output.content
 
 
@@ -668,6 +739,88 @@ def test_browser_login_marks_unparseable_set_cookie_as_unattested(monkeypatch):
     assert transactions.run_secret_index_state("login-worker") == (False, 0)
 
 
+def test_browser_login_recovers_unique_new_storage_entry_without_leaking_it(monkeypatch):
+    _install_fake_playwright(
+        monkeypatch,
+        storage_entries={"observed-app-auth": {"accessToken": "jwt-secret-token"}},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert not output.is_error
+    assert json.loads(output.content)["auth_context_id"] == "run-test"
+    assert "observed-app-auth" not in output.content
+    assert "jwt-secret-token" not in output.content
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected_count"),
+    [
+        ({"a": {"accessToken": "one"}, "b": {"accessToken": "two"}}, 2),
+        ({"a": {"otherField": "one"}}, 0),
+    ],
+)
+def test_browser_login_fails_closed_on_ambiguous_or_missing_field(
+    monkeypatch, entries, expected_count,
+):
+    _install_fake_playwright(monkeypatch, storage_entries=entries)
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert output.is_error
+    diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["storage_candidate_count"] == expected_count
+    assert diagnostic["approved_login_post_count"] == 1
+    assert not auth.exists("run-test")
+    assert "one" not in output.content and "two" not in output.content
+
+
+def test_browser_login_does_not_reuse_unchanged_prelogin_token(monkeypatch):
+    entry = {"accessToken": "stale-token"}
+    _install_fake_playwright(
+        monkeypatch, storage_before={"auth": entry}, storage_entries={"auth": entry},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert not auth.exists("run-test")
+    assert "stale-token" not in output.content
+
+
+def test_browser_login_rejects_failed_post_even_with_token_candidate(monkeypatch):
+    _install_fake_playwright(
+        monkeypatch, post_response_status=401,
+        storage_entries={"new-key": {"accessToken": "secret-token"}},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert "approved login POST did not return success" in output.content
+    assert "secret-token" not in output.content
+    assert not auth.exists("run-test")
+
+
+def test_browser_login_rejects_later_second_candidate(monkeypatch):
+    one = {"a": {"accessToken": "one"}}
+    _install_fake_playwright(
+        monkeypatch, storage_entries=one,
+        late_storage_entries={**one, "b": {"accessToken": "two"}},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert "ambiguous" in output.content
+    assert not auth.exists("run-test")
+
+
 @pytest.mark.parametrize(
     ("perform_post", "post_status", "key_present", "field_present", "expected_count"),
     [
@@ -692,14 +845,23 @@ def test_browser_login_timeout_emits_only_bounded_diagnostic(
         _base_args(), ToolContext("run", "call", timeout_s=30),
     )
     assert output.is_error
-    assert "Browser login failed at session_token: TimeoutError" in output.content
+    if perform_post and post_status != 401:
+        assert "Browser login failed at session_token: TimeoutError" in output.content
+    else:
+        assert "Browser login failed at session_verification" in output.content
     diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
     assert diagnostic["approved_login_post_count"] == expected_count
     assert diagnostic["login_post_response_status"] == post_status
-    assert diagnostic["session_storage_key_present"] is key_present
-    assert diagnostic["token_field_present"] is field_present
-    assert diagnostic["timeout_type"] == "TimeoutError"
-    assert type(diagnostic["stage_durations_ms"]["session_token_wait"]) is int
+    token_waited = perform_post and post_status != 401
+    assert diagnostic["session_storage_key_present"] is (
+        key_present if token_waited else None
+    )
+    assert diagnostic["token_field_present"] is (
+        field_present if token_waited else None
+    )
+    assert diagnostic["timeout_type"] == ("TimeoutError" if post_status != 401 else None)
+    if token_waited:
+        assert type(diagnostic["stage_durations_ms"]["session_token_wait"]) is int
     assert "super-secret-password" not in output.content
     assert "jwt-secret-token" not in output.content
     assert "private-cookie-token" not in output.content
