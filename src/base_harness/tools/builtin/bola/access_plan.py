@@ -171,9 +171,8 @@ def bola_plan_tool(auth_store: AuthContextStore) -> ToolSpec:
         result = {
             "profile": "two-principal-object-access",
             "operation": args["operation"],
-            "principal_attestation": (
-                "unverified" if credential_relation == "unverified" else "registered_distinct"
-            ),
+            "principal_attestation": "unverified",
+            "credential_relation": credential_relation,
             "steps": steps,
             "instructions": (
                 "Execute in order using the common HTTP tools. Record all transaction IDs. "

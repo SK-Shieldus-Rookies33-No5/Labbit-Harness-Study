@@ -55,7 +55,10 @@ def test_read_plan_uses_two_principals_and_common_http():
     output = _plan(auth)
     assert not output.is_error and output.synthetic and not output.findings
     assert "owner-secret" not in output.content and "requester-secret" not in output.content
-    steps = json.loads(output.content)["steps"]
+    document = json.loads(output.content)
+    assert document["principal_attestation"] == "unverified"
+    assert document["credential_relation"] == "distinct"
+    steps = document["steps"]
     assert [step["label"] for step in steps] == [
         "owner_baseline",
         "requester_own_baseline",
@@ -82,6 +85,7 @@ def test_browser_login_tokens_without_trusted_principals_can_be_planned():
     assert not output.is_error and output.synthetic and not output.findings
     document = json.loads(output.content)
     assert document["principal_attestation"] == "unverified"
+    assert document["credential_relation"] == "unverified"
     assert [step["label"] for step in document["steps"]] == [
         "owner_baseline", "requester_own_baseline", "cross_user_read"
     ]
