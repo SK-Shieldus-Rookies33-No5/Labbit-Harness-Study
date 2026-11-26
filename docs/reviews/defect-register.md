@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:44 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:52 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -752,3 +752,29 @@ git diff --check
 ```
 
 승인 생산자의 전체 렌더링, 범용 Markdown 구조 검증, 비공개 후보·예약 대조, 운영 실행과 이번 수정본의 독립 Claude 검토는 미검증이다. 재개 결과는 `published_validation_required`를 유지한다.
+
+Claude는 `4617228`을 비차단 승인했다. 정정이 아닌 보고서의 불필요한 정정 제목 또는 필요한 번호 외의 제목에 대해 별도 거부 규칙을 정하려면 생산자 계약의 확인이 필요하다는 비차단 의견을 기록했다. 이번 후보 검증은 기존 Markdown 검사 범위를 사용한다.
+
+### 11월 27일 — 승인 불변 후보의 저장 전 교차 검증
+
+인수 기준은 SQLite 연결 없이 최초와 정정 후보의 실제 두 보고서 바이트·인코딩 메타데이터·정규 결정 바이트·고정 실행 입력·인용 공급·선택 거래 목록을 서로 대조하는 것이다. 다음 번호, 보고서 크기, 메타데이터와 해시, 결정·투영, Markdown 순서를 적용한다. 기준과 마감, 실행·규칙셋·후보 ID 및 준비 시 전달한 부모를 확인하고 공급의 세 종류, 선택 행의 귀속과 정규 해시를 별개로 대조한다. DB의 현재 헤드·부모·실제 기존 행은 이 검사에서 조회하지 않는다. 고정 정상·거부 쌍, 한쪽만 또는 여러 표현을 함께 바꾼 입력, 오류 우선순위와 거부의 저장 부작용 0건을 합성 입력으로 확인한다. 성공은 입력 정합성을 뜻하며 후보의 부재는 승인으로 해석하지 않는다. 기존 후보 자체 검사·조회·보존 규칙을 확인했다. [공통 후보 계약](../engineering/settlement-publication-design.md#쓰기-전-독립-후보-검증) · [승인 내부 확정](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `4617228`에는 승인 재개에 사용하는 공개 검증만 있었다. 이번에는 읽기 전용 `validate_approval_publication_candidate()`를 추가하고, 기존 보고서 식별·해시, 결정, 항목·거래 및 Markdown 검사를 재사용했다. 다음 번호의 오프셋 불일치는 투영 오류로 분류하고 상한 초과는 기존 번호 초과 코드를 적용한다. 고정 공급은 최종 JSON과 엄격한 JSON 동등성으로 비교한다. 선택 거래의 키와 `record_json` 정규 해시는 공급 참조로 확인한다. 독립 비교값이 없는 기타 공개 열은 저장 가능 타입을 검사한다. 고정 입력 자체의 출처·실제 마감·공개 DB와의 일치는 후속 저장 경계의 책임이다. [후보 경계](../../src/base_harness/approval_candidate.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 32건이 통과했다. 정상 최초·정정과 빈 공급을 허용했고, 후보 부재, 형식 초과, 메타데이터·정규 본문·공급과 선택 행 손상을 거부했다. JSON과 그 해시 및 둘 이상의 후보 값을 같이 바꾼 사례도 독립 기준·마감·참조와 맞지 않으면 거부했다. 합성 비공개·공개 SQLite에 센티널을 둔 뒤 연결을 차단하고도 검사 결과와 원본 파일 바이트가 유지되는지 확인했다. 관련 회귀 첫 실행은 635건 통과와 기존 v2 보고서 동시성 시험의 `TrafficStoreBusy` 한 건이었고, 재실행에서는 636건이 통과했다. 해당 동시성 시험을 `git archive 4617228 src prompts`에서 따로 실행한 3회는 통과했다. Ruff와 `git diff --check`도 통과했다. [후보 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider tests/test_approval_candidate.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_reporter.py::test_report_history_run_id_validation_query_masking_and_concurrent_revisions
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_candidate.py tests/test_approval_candidate.py
+git diff --check
+```
+
+비공개 후보 레코드 확정·실패 감사·예약, 담당 생산자가 고정한 입력과 승인 원본의 대조, 공개 쓰기 및 운영 실행 연동은 미검증이다. 기존 게시 재개는 `published_validation_required`를 유지한다. 다른 SQLite 환경·전체 스위트와 수정본의 독립 Claude 검토는 미검증이다.

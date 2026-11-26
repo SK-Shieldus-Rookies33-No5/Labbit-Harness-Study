@@ -843,8 +843,6 @@ def _sha256_text(value):
 
 
 def _published_revision(db, run, revision):
-    from base_harness.report.revision_view import _decode_json
-
     if type(revision) is not int or not 0 <= revision <= 9999:
         raise _PublicRevisionMismatch
     row = db.execute(
@@ -856,6 +854,13 @@ def _published_revision(db, run, revision):
     if row is None or None in row:
         raise _PublicRevisionMismatch
     raw_meta, json_blob, markdown_blob = row
+    meta, document = _decode_publication(run, revision, raw_meta, json_blob, markdown_blob)
+    return meta["decision_id"], document, markdown_blob
+
+
+def _decode_publication(run, revision, raw_meta, json_blob, markdown_blob):
+    from base_harness.report.revision_view import _decode_json
+
     try:
         meta = _decode_json(raw_meta)
         document = _decode_json(json_blob)
@@ -873,7 +878,7 @@ def _published_revision(db, run, revision):
         or not isinstance(embedded, dict) or embedded.get("id") != decision_id
     ):
         raise _PublicRevisionMismatch
-    return decision_id, document, markdown_blob
+    return meta, document
 
 
 def _read_decision(db, run, decision_id):
@@ -922,9 +927,18 @@ def _validate_decision_outcome(decision, corrected):
 
 
 def _validate_published_decision(db, run, revision, criteria_hash, cutoff, decision_id, embedded):
+    parent, decision = _read_decision(db, run, decision_id)
+    _validate_decision_projection(
+        run, revision, criteria_hash, cutoff, decision_id, parent, decision, embedded,
+    )
+    return parent
+
+
+def _validate_decision_projection(
+    run, revision, criteria_hash, cutoff, decision_id, parent, decision, embedded,
+):
     from base_harness.report.revision_view import _json_equal
 
-    parent, decision = _read_decision(db, run, decision_id)
     try:
         matches = _json_equal(decision, embedded)
     except RecursionError as exc:
@@ -961,7 +975,6 @@ def _validate_published_decision(db, run, revision, criteria_hash, cutoff, decis
         ]
     if identity([APPROVAL_WORKFLOW_VERSION, *inputs]) != decision_id:
         raise _PublicPathMismatch
-    return parent
 
 
 def _validate_correction_link(parent_id, parent_document, child_document):
@@ -1075,13 +1088,7 @@ def _validate_published_markdown(markdown, decision, revision):
         raise _PublicMarkdownMismatch from exc
 
 
-def _validate_published_references(db, run, document):
-    from base_harness.report.revision_view import _decode_json
-
-    if db.execute("SELECT 1 FROM main.capture_script_elements LIMIT 1").fetchone():
-        raise _PublicPathMismatch
-
-    supply = document.get("reviewed_evidence_supply")
+def _traffic_references(supply):
     traffic = supply.get("traffic") if isinstance(supply, dict) else None
     items = traffic.get("items") if isinstance(traffic, dict) else None
     if (
@@ -1102,17 +1109,30 @@ def _validate_published_references(db, run, document):
         references[key] = item["sha256"]
     if list(references) != sorted(references):
         raise _PublicPathMismatch
+    return references
 
+
+def _validate_published_references(db, run, document):
+    if db.execute("SELECT 1 FROM main.capture_script_elements LIMIT 1").fetchone():
+        raise _PublicPathMismatch
+    references = _traffic_references(document.get("reviewed_evidence_supply"))
     rows = db.execute(
         "SELECT run_id,transaction_id,worker_run_id, CASE WHEN length(CAST(record_json AS BLOB)) "
         "<=? THEN CAST(record_json AS BLOB) END FROM main.traffic_entries LIMIT ?",
         (_TRAFFIC_RECORD_LIMIT, len(references) + 1),
     ).fetchall()
+    _validate_traffic_rows(run, references, rows)
+
+
+def _validate_traffic_rows(run, references, rows):
+    from base_harness.report.revision_view import _decode_json
+
     if len(rows) != len(references):
         raise _PublicPathMismatch
+    remaining = references.copy()
     for owner, transaction, worker, data in rows:
-        expected = references.get((transaction, worker))
-        if owner != run or expected is None or data is None:
+        expected = remaining.pop((transaction, worker), None)
+        if owner != run or expected is None or data is None or len(data) > _TRAFFIC_RECORD_LIMIT:
             raise _PublicPathMismatch
         try:
             record = _decode_json(data)
