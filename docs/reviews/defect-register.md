@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 01:15 KST (UTC+09:00)
+수정 일시: 2026-11-27 01:24 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -468,3 +468,26 @@ git diff --check
 ```
 
 다른 SQLite 빌드·파일시스템, 지속적으로 갱신되는 대형 WAL에서 이벤트마다 사전 조회하는 비용, 전체 스위트, 실제 실행기·대상·제공자 연동, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `272880f`를 비차단 승인했다. 쓰기 사전 조회를 통과한 뒤 경쟁자가 새 모드를 커밋하면 실제 WAL 쓰기 잠금 검사 중 SQLite가 기존 SHM의 읽기 표시를 갱신할 수 있다. 경쟁자가 새 모드 커밋을 체크포인트하고 연결을 닫아 사이드카가 사라진 경우, 뒤이어 열린 거부 쓰기 연결이 빈 WAL과 새 SHM을 만들어 남길 수 있다. 이 경합에서 종료 체크포인트 억제는 경쟁자의 커밋을 보존한다. 공개 초기화 재개에는 원본에서 쓰기 연결을 열지 않는 별도 보존 계약이 적용된다.
+
+### 11월 27일 — 등록 전 공개 초기화 커밋의 읽기 전용 재개 검증
+
+인수 기준은 같은 초기화 사건에 귀속된 공개 파일을 재개할 때 비공개 고정 입력, 경로·장치·inode·토큰, 원본 헤더의 WAL 값과 공개 초기화 행·스키마를 단일 안정 공개 스냅샷으로 대조하는 것이다. 등록 전에는 헤드·현재 결정·마감이 SQL `NULL`이며 공개 거래 두 표, 결정·리비전 및 기존 일반 기록은 비어 있어야 한다. 결손·불일치는 `publication_projection_mismatch`, 헤드 없는 미연결 리비전은 `publication_metadata_invalid`이고 같은 초기화 사건에 감사 한 건이 남는다. 일시 경합은 저장 오류로 반환해 같은 사건을 미결로 보존한다. 재전송과 안정된 거부·대기는 원본 DB와 기존 사이드카 바이트를 보존한다. 성공 뒤 등록 전 상태와 실행 비노출을 유지한다. 선행 합성 시험의 커밋 전후 중단과 분리 사본 확인, 승인 거래 스키마의 읽기 검증기를 대조했다. [승인 재개와 감사](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점) · [공통 게시 인수 설계](../engineering/settlement-publication-design.md#실제-sqlite-시험-설계) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+구현 기준은 `272880f`다. `ApprovalInitializationStore.acquire()`와 `_initialize_public()`의 재전송은 같은 검사 경로를 사용한다. 저장소는 비공개 초기화 입력·소유 레코드와 연결한 원본 fd에서 헤더를 읽고, 기존 불변 읽기 또는 비공개 WAL 사본에서 하나의 SQLite 읽기 트랜잭션을 연다. 아카이브·정산 스키마의 기대 정의는 기존 DDL 준비에서 가져오며 거래 스키마는 공통 승인 거래 검증기를 호출한다. 스냅샷 검증 직후 경로·토큰·본체·WAL 상태를 다시 확인한다. 읽는 중 같은 inode의 WAL 프레임이 달라지면 그 스냅샷의 성공·거부를 확정하지 않는다. 안정된 거부는 공개 읽기 연결을 닫은 뒤 미결 초기화 사건에 한 건의 비공개 감사를 남기고 확정한다. `resume_validation_required` 결과 문자열과 등록 전 상태 및 기존 재생 진입점을 유지한다. [저장소 검증](../../src/base_harness/approval_initialization.py) · [공통 거래 검증기](../../src/base_harness/traffic/store.py)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. `git archive 272880f src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행했을 때 39건 실패·15건 통과였다. 수정 후 회귀 54건이 포함된 관련 339건이 통과했다. 닫힌 초기화 커밋과 WAL에만 남은 초기화 커밋의 재전송, WAL에만 커밋된 부수 행 거부, 원본 비WAL 헤더, 스키마·기준 결손, 미연결 결정과 리비전의 오류 우선순위를 확인했다. 사본을 읽기 직전 다른 연결이 같은 WAL inode에 복구 프레임을 커밋하면 검사는 대기를 반환하고 동일 키 재시도는 성공했다. 파일 항목·바이트와 비공개 상태를 대조했다. 성공·대기는 비공개 파일 전체가 같았고 거부는 같은 사건의 결과와 감사 한 건만 남겼다. 별도 합성 SQLite에서 직전 검토의 경합도 재현했다. 경쟁자가 모드 변경을 커밋하고 마지막 연결을 닫은 뒤 거부 쓰기 연결은 빈 WAL과 32768바이트 SHM을 남겼다. [로컬 SQLite 재개 회귀](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k test_resume_
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+등록 완료·경로 공개·이미 게시된 실행의 재개는 후속 단위다. 현재 공개 파일에 초기화 흔적이 전혀 없으면 기존 미완료 생성 경계를 사용한다. 독립 Claude 검토, 전원 손실, 다른 파일시스템·SQLite 빌드, 경로 전체의 동시 교체와 전체 스위트는 미검증이다.

@@ -10,6 +10,7 @@ import stat
 import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Literal
 
@@ -18,7 +19,11 @@ from base_harness.run_db import VERSION as ARCHIVE_VERSION
 from base_harness.run_db import RunDB
 from base_harness.settlement import canonical, digest, identity
 from base_harness.sqlite_snapshot import check_rollback_journal, copy_wal_snapshot
-from base_harness.traffic.store import APPROVAL_WORKFLOW_VERSION, prepare_traffic_schema
+from base_harness.traffic.store import (
+    APPROVAL_WORKFLOW_VERSION,
+    prepare_traffic_schema,
+    validate_approval_traffic_schema,
+)
 
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
@@ -67,6 +72,12 @@ class InitializationResult:
 
 class _PublicPathMismatch(Exception):
     """An existing path or file cannot be used by this initialization event."""
+
+    code = _MISMATCH
+
+
+class _PublicRevisionMismatch(_PublicPathMismatch):
+    code = "publication_metadata_invalid"
 
 
 def _absolute(path: Path) -> Path:
@@ -229,18 +240,16 @@ class ApprovalInitializationStore:
             try:
                 with _directory(path.parent, public=True) as directory:
                     state, owner_event = self._acquire_file(
-                        db, directory, path, run, event_id, frozen[3],
+                        db, directory, path, run, event_id, *frozen[3:5],
                     )
-            except _PublicPathMismatch:
-                pass
-            else:
-                db.execute(
-                    "UPDATE approval_db_operations SET owner_event_id=? "
-                    "WHERE run=? AND event_id=? AND owner_event_id IS NULL",
-                    (owner_event, run, event_id),
-                )
-                return InitializationResult(event_id, generation, state)
-            return self._reject(db, run, event_id, generation)
+            except _PublicPathMismatch as exc:
+                return self._reject(db, run, event_id, generation, exc.code)
+            db.execute(
+                "UPDATE approval_db_operations SET owner_event_id=? "
+                "WHERE run=? AND event_id=? AND owner_event_id IS NULL",
+                (owner_event, run, event_id),
+            )
+            return InitializationResult(event_id, generation, state)
 
     def _initialize_public(
         self,
@@ -254,8 +263,8 @@ class ApprovalInitializationStore:
     ) -> InitializationResult:
         """Commit the public baseline for a reservation within the storage boundary.
 
-        The caller keeps the path private to this boundary. A successful result
-        still requires resume validation and registration before runtime use.
+        A replay validates the committed baseline without reopening it for
+        writes. The caller keeps the path private until registration completes.
         """
         path, frozen = self._frozen_inputs(
             run, operation_key, public_path, private_criteria, policy_snapshot, public_objective,
@@ -290,8 +299,8 @@ class ApprovalInitializationStore:
                     _initialize_owned_public(
                         directory, path, fd, token, run, version, criteria, criteria_hash,
                     )
-            except _PublicPathMismatch:
-                return self._reject(db, run, event_id, generation)
+            except _PublicPathMismatch as exc:
+                return self._reject(db, run, event_id, generation, exc.code)
             return InitializationResult(event_id, generation, "resume_validation_required")
 
     def _frozen_inputs(
@@ -311,13 +320,13 @@ class ApprovalInitializationStore:
         )
 
     @staticmethod
-    def _reject(db, run, event_id, generation):
-        db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, _MISMATCH))
+    def _reject(db, run, event_id, generation, code):
+        db.execute("INSERT INTO approval_audit VALUES (?, ?, ?)", (run, event_id, code))
         db.execute(
             "UPDATE approval_db_operations SET error_code=? WHERE run=? AND event_id=?",
-            (_MISMATCH, run, event_id),
+            (code, run, event_id),
         )
-        return InitializationResult(event_id, generation, "rejected", _MISMATCH)
+        return InitializationResult(event_id, generation, "rejected", code)
 
     def _register(self, run: str, key: str, frozen: tuple) -> tuple[int, str]:
         with self._transaction() as db:
@@ -356,7 +365,7 @@ class ApprovalInitializationStore:
             return generation, event_id
 
     @staticmethod
-    def _acquire_file(db, directory, path, run, event_id, criteria):
+    def _acquire_file(db, directory, path, run, event_id, criteria, criteria_hash):
         ownership = db.execute(
             "SELECT owner_event_id, device, inode, owner_token FROM approval_runs WHERE run=?",
             (run,),
@@ -400,10 +409,9 @@ class ApprovalInitializationStore:
         if owner_event is None:
             raise _PublicPathMismatch
         with _owned_public_file(directory, path, (device, inode), token) as fd:
-            info = os.fstat(fd)
-            _check_public_entry(directory, path, info, sidecars)
-            state = _inspect_owned_public(path, run, criteria, info, sidecars)
-            _check_public_entry(directory, path, info, sidecars)
+            state, _, _ = _inspect_owned_public(
+                directory, path, fd, token, sidecars, run, criteria, criteria_hash,
+            )
             return state, owner_event
 
 
@@ -441,29 +449,42 @@ def _check_owner_token(fd, token):
         raise _PublicPathMismatch
 
 
-def _inspect_owned_public(path, run, criteria, info, sidecars):
-    # File ownership does not prove ownership of a rollback journal. Report it
-    # as busy even if SQLite was stopped before writing the first database page.
-    check_rollback_journal(path)
-    if info.st_size == 0:
-        if sidecars:
-            raise _PublicPathMismatch
-        return "empty"
-    return _inspect_public(path, run, criteria, sidecars)
+def _wal_version(directory, name):
+    info = _entry(directory, name + "-wal")
+    return None if info is None else (_file_id(info), info.st_size, info.st_ctime_ns)
+
+
+def _inspect_owned_public(directory, path, fd, token, sidecars, run, criteria, criteria_hash):
+    info = os.fstat(fd)
+    wal = _wal_version(directory, path.name)
+    _check_public_entry(directory, path, info, sidecars)
+    try:
+        # Read the original inode's header, not the copy or immutable connection.
+        wal_header = os.pread(fd, 20, 0)[18:20] == b"\x02\x02"
+        check_rollback_journal(path)
+        if info.st_size == 0:
+            if sidecars:
+                raise _PublicPathMismatch
+            state = "empty"
+        else:
+            state = _inspect_public(path, run, criteria, criteria_hash, wal_header, wal)
+    finally:
+        # A change during inspection invalidates even an apparent mismatch. In
+        # particular a writer can append committed WAL frames to the same inode.
+        _check_public_entry(directory, path, info, sidecars)
+        if _wal_version(directory, path.name) != wal:
+            raise TrafficStoreBusy("public WAL changed during initialization inspection")
+        _check_owner_token(fd, token)
+        check_rollback_journal(path)
+    return state, info, wal_header
 
 
 def _initialize_owned_public(directory, path, fd, token, run, version, criteria, criteria_hash):
-    info = os.fstat(fd)
     sidecars = _sidecars(directory, path.name)
-    _check_public_entry(directory, path, info, sidecars)
-    state = _inspect_owned_public(path, run, criteria, info, sidecars)
-    # An immutable connection or a WAL snapshot copy cannot report the source mode.
-    wal_header = os.pread(fd, 20, 0)[18:20] == b"\x02\x02"
-    _check_owner_token(fd, token)
-    _check_public_entry(directory, path, info, sidecars)
+    state, info, wal_header = _inspect_owned_public(
+        directory, path, fd, token, sidecars, run, criteria, criteria_hash,
+    )
     if state == "resume_validation_required":
-        if not wal_header:
-            raise _PublicPathMismatch
         return
     if "-journal" in sidecars or (sidecars and not wal_header):
         raise _PublicPathMismatch
@@ -528,11 +549,55 @@ def _check_public_entry(directory, path, info, sidecars):
         raise TrafficStoreBusy("public initialization file changed during inspection")
 
 
-def _inspect_public(path, run, criteria, sidecars):
+@cache
+def _baseline_tables():
+    # Derive the archive and settlement table definitions from their writer.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        RunDB.prepare_public_schema(db)
+        return frozenset(db.execute(
+            "SELECT type,name,sql FROM main.sqlite_schema WHERE type='table'",
+        ))
+
+
+def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash):
+    RunDB.identity(db, run)
+    archive = db.execute("SELECT singleton,head,started_at,ended_at FROM main.archive").fetchall()
+    if len(archive) == 1:
+        head = archive[0][1]
+        if head is None:
+            if db.execute("SELECT 1 FROM main.public_reports LIMIT 1").fetchone():
+                raise _PublicRevisionMismatch
+        elif db.execute(
+            "SELECT 1 FROM main.public_reports WHERE revision=?", (head,),
+        ).fetchone() is None:
+            raise _PublicRevisionMismatch
+    if archive != [(1, None, "", "")]:
+        raise _PublicPathMismatch
+    RunDB._check_tables(db)
+    if not _baseline_tables().issubset(catalog) or any(
+        kind in ("trigger", "view") for kind, _, _ in catalog
+    ):
+        raise _PublicPathMismatch
+    rows = db.execute(
+        "SELECT run,version,CAST(criteria AS BLOB),criteria_hash,current,cutoff FROM main.runs",
+    ).fetchall()
+    if rows != [(run, APPROVAL_WORKFLOW_VERSION, criteria, criteria_hash, None, None)]:
+        raise _PublicPathMismatch
+    if not validate_approval_traffic_schema(db):
+        raise _PublicPathMismatch
+    for table in (
+        "decisions", "receipts", "alerts", "public_events", "public_revalidation",
+        "traffic_entries", "capture_script_elements",
+    ):
+        if db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone():
+            raise _PublicPathMismatch
+
+
+def _inspect_public(path, run, criteria, criteria_hash, wal_header, wal):
     with tempfile.TemporaryDirectory(prefix="approval-public-") as directory:
-        wal = Path(f"{path}-wal")
-        if "-wal" in sidecars and wal.stat().st_size:
-            uri = copy_wal_snapshot(path, wal, Path(directory) / path.name)
+        if wal is not None and wal[1]:
+            uri = copy_wal_snapshot(path, Path(f"{path}-wal"), Path(directory) / path.name)
         else:
             uri = path.as_uri() + "?mode=ro&immutable=1"
         try:
@@ -540,23 +605,19 @@ def _inspect_public(path, run, criteria, sidecars):
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
-                catalog = db.execute("SELECT type, name FROM main.sqlite_schema").fetchall()
+                catalog = set(db.execute("SELECT type,name,sql FROM main.sqlite_schema"))
                 if not catalog and db.execute("PRAGMA main.user_version").fetchone() == (0,):
                     return "empty"
-                if {("table", "archive"), ("table", "runs")}.issubset(catalog):
-                    RunDB.identity(db, run)
-                    row = db.execute(
-                        "SELECT version, cast(criteria AS BLOB), criteria_hash FROM main.runs "
-                        "WHERE run=?", (run,),
-                    ).fetchone()
-                    if row == (APPROVAL_WORKFLOW_VERSION, criteria, digest(criteria)):
-                        return "resume_validation_required"
+                if not wal_header:
+                    raise _PublicPathMismatch
+                _validate_committed_baseline(db, catalog, run, criteria, criteria_hash)
+                return "resume_validation_required"
         except ValueError as exc:
             raise _PublicPathMismatch from exc
         except sqlite3.Error as exc:
-            if getattr(exc, "sqlite_errorcode", 0) & 0xFF not in (
-                sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_ERROR,
-            ):
-                raise
-            raise _PublicPathMismatch from exc
-    raise _PublicPathMismatch
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_ERROR):
+                raise _PublicPathMismatch from exc
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise TrafficStoreBusy("public initialization snapshot is locked") from exc
+            raise

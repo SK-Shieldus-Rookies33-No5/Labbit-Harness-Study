@@ -15,6 +15,7 @@ from base_harness.approval_initialization import ApprovalInitializationStore
 from base_harness.errors import TrafficReadWait, TrafficStoreBusy
 from base_harness.run_db import RunDB
 from base_harness.traffic import TrafficStore
+from base_harness.traffic.store import prepare_traffic_schema
 
 _CRITERIA = b'{"goal":"public goal"}'
 _HASH = hashlib.sha256(_CRITERIA).hexdigest()
@@ -339,6 +340,7 @@ def test_owned_nonempty_file_is_inspected_without_mutation(layout, case):
         if case == "committed_wal":
             db.execute("BEGIN IMMEDIATE")
             RunDB.prepare_public_schema(db)
+            prepare_traffic_schema(db)
             db.execute("INSERT INTO archive(singleton,run,version) VALUES (1,'run-1',1)")
             db.execute(
                 "INSERT INTO runs(run,criteria,version,criteria_hash) VALUES (?,?,?,?)",
@@ -1087,3 +1089,149 @@ def test_wal_transition_rechecks_sidecars_after_memory_mode(layout, monkeypatch)
     assert path.read_bytes() == b""
     assert journal.read_bytes() == b"foreign journal"
     _assert_pending(private, owner=owner)
+
+
+@pytest.mark.parametrize("operation", [_acquire, _initialize])
+@pytest.mark.parametrize(("changes", "expected"), [
+    (("DROP TABLE runs",), _MISMATCH),
+    (("DELETE FROM archive",), _MISMATCH),
+    (("DELETE FROM runs",), _MISMATCH),
+    (("UPDATE runs SET criteria='{}'",), _MISMATCH),
+    (("UPDATE runs SET criteria_hash='wrong'",), _MISMATCH),
+    (("UPDATE runs SET version='csv-summary-v2'",), _MISMATCH),
+    (("UPDATE runs SET current='missing',cutoff=1",), _MISMATCH),
+    (("UPDATE archive SET head=0",), "publication_metadata_invalid"),
+    (("UPDATE archive SET head=0",
+      "INSERT INTO public_reports VALUES (0,'{}',x'7b7d',x'23')"), _MISMATCH),
+    (("UPDATE archive SET ended_at='unexpected end'",), _MISMATCH),
+    (("ALTER TABLE receipts DROP COLUMN data",), _MISMATCH),
+    (("DROP TABLE capture_script_elements",), _MISMATCH),
+    (("PRAGMA user_version=7",), _MISMATCH),
+    (("DELETE FROM traffic_meta",), _MISMATCH),
+    (("CREATE TABLE unexpected(value TEXT)",), _MISMATCH),
+    (("INSERT INTO capture_script_elements VALUES (1,'[]')",), _MISMATCH),
+    (("INSERT INTO traffic_entries(run_id,transaction_id,created_at,record_json) "
+      "VALUES ('other-run','tx','fixed','{}')",), _MISMATCH),
+    (("INSERT INTO decisions VALUES ('orphan','run-1','','{}')",), _MISMATCH),
+    (("INSERT INTO receipts(seq,run) VALUES (1,'run-1')",), _MISMATCH),
+    (("INSERT INTO alerts VALUES ('run-1',NULL,'unexpected')",), _MISMATCH),
+    (("INSERT INTO public_events VALUES (1,'','engine_run_finished','{}')",), _MISMATCH),
+    (("INSERT INTO public_revalidation VALUES ('check','{}')",), _MISMATCH),
+    (("INSERT INTO decisions VALUES ('orphan','run-1','','{}')",
+      "INSERT INTO public_reports VALUES (0,'{}',x'7b7d',x'23')"), "publication_metadata_invalid"),
+])
+def test_resume_validates_owned_commit(layout, monkeypatch, operation, changes, expected):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute("BEGIN IMMEDIATE")
+        for sql in changes:
+            writer.execute(sql)
+    before = _entries(public)
+    frozen = _query(private, "SELECT * FROM approval_runs")
+    real_connect = sqlite3.connect
+
+    def no_public_write(database, *args, **kwargs):
+        assert database != path.as_uri() + "?mode=rw"
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", no_public_write)
+    result = operation(layout)
+    assert (result.event_id, result.state, result.error_code) == (owner, "rejected", expected)
+    assert _entries(public) == before
+    assert _query(private, "SELECT * FROM approval_runs") == frozen
+    assert _query(private, "SELECT error_code FROM approval_db_operations") == [(expected,)]
+    after = _entries(private)
+    assert _acquire(layout) == _initialize(layout) == result
+    assert _entries(private) == after
+    assert _entries(public) == before
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, expected)]
+
+
+@pytest.mark.parametrize("operation", [_acquire, _initialize])
+def test_resume_retry_after_same_inode_wal_changes(layout, monkeypatch, operation):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    private_before = _entries(private)
+    copy_snapshot = initialization.copy_wal_snapshot
+    observed = []
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute("UPDATE runs SET criteria='{}'")
+        before = _entries(public)
+
+        def repair_after_copy(*args):
+            uri = copy_snapshot(*args)
+            with writer:
+                writer.execute("UPDATE runs SET criteria=?", (_CRITERIA.decode(),))
+            observed.append(_entries(public))
+            return uri
+
+        with monkeypatch.context() as patch:
+            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
+            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+                operation(layout)
+        wal = path.name + "-wal"
+        assert observed[0][wal][0] == before[wal][0]
+        assert observed[0][wal][1] != before[wal][1]
+        assert _entries(public) == observed[0]
+        assert _entries(private) == private_before
+        result = operation(layout)
+        assert (result.event_id, result.state) == (owner, "resume_validation_required")
+        assert _entries(public) == observed[0]
+        assert _entries(private) == private_before
+
+
+@pytest.mark.parametrize("operation", [_acquire, _initialize])
+def test_resume_rejects_original_non_wal_header_without_writing(layout, operation):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    before = _entries(public)
+    result = operation(layout)
+    assert (result.event_id, result.state, result.error_code) == (owner, "rejected", _MISMATCH)
+    assert _entries(public) == before
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
+
+
+@pytest.mark.parametrize("operation", [_acquire, _initialize])
+def test_resume_rejects_damage_present_only_in_committed_wal(layout, operation):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        with writer:
+            writer.execute("INSERT INTO capture_script_elements VALUES (1,'[]')")
+        with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as main_only:
+            assert main_only.execute("SELECT * FROM capture_script_elements").fetchall() == []
+        before = _entries(public)
+        assert before[path.name + "-wal"][1]
+        result = operation(layout)
+        assert (result.event_id, result.state, result.error_code) == (owner, "rejected", _MISMATCH)
+        assert _entries(public) == before
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
+
+
+@pytest.mark.parametrize("operation", [_acquire, _initialize])
+def test_resume_rechecks_owner_token_on_committed_file(layout, operation):
+    private, public = layout
+    path = public / "run.sqlite3"
+    owner = _acquire(layout).event_id
+    assert _initialize(layout).state == "resume_validation_required"
+    os.setxattr(path, initialization._OWNER_ATTRIBUTE, b"unrelated owner")
+    before = _entries(public)
+    result = operation(layout)
+    assert (result.event_id, result.state, result.error_code) == (owner, "rejected", _MISMATCH)
+    assert _entries(public) == before
+    assert os.getxattr(path, initialization._OWNER_ATTRIBUTE) == b"unrelated owner"
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(owner, _MISMATCH)]
