@@ -1,6 +1,7 @@
 """Read approval revisions from a single public SQLite snapshot."""
 
 import sqlite3
+from contextlib import contextmanager
 
 from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output
@@ -29,6 +30,8 @@ from .approval_validation import (
     _validate_work_projection,
 )
 from .revision_view import _META_DEFAULTS, _decode_json, _invalid, _strings
+
+_HISTORY_SCHEMA = 2
 
 
 def sqlite_revision_ruleset(db):
@@ -70,29 +73,83 @@ def _metadata(raw, run, revision):
     return meta
 
 
-def _history(db, run, head, loaded):
-    rows = []
+def _archive_head(db, run):
+    row = db.execute("SELECT run,version,head FROM main.archive WHERE singleton=1").fetchone()
+    if row is None:
+        raise _invalid()
+    owner, version, head = row
+    if run is not None and owner != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    if version != VERSION:
+        raise RevisionReadError(422, "revision_schema_unsupported")
+    if not isinstance(owner, str) or not owner:
+        raise _invalid()
+    if head is not None and (type(head) is not int or not 0 <= head <= 9999):
+        raise _invalid()
+    if head is None:
+        pointers = db.execute("SELECT current,cutoff FROM main.runs WHERE run=?", (owner,))
+        if pointers.fetchone() != (None, None) or any(
+            db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone()
+            for table in ("public_reports", "decisions")
+        ):
+            raise _invalid()
+    return owner, head
+
+
+@contextmanager
+def _approval_read_errors():
+    try:
+        yield
+    except (_PublicPathMismatch, sqlite3.DatabaseError) as exc:
+        # The connection boundary owns classification of temporary SQLite lock errors.
+        if isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+        ):
+            raise
+        raise _invalid() from exc
+
+
+def _history_rows(db, run, head):
     decision_ids = set()
-    for revision, raw in db.execute(
+    for expected, (revision, raw) in enumerate(db.execute(
         "SELECT revision,CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END "
         "FROM main.public_reports ORDER BY revision LIMIT 10001", (MAX_EVENT,),
-    ):
+    )):
         meta = _metadata(raw, run, revision)
         key = meta["decision_id"]
-        if revision != len(rows) or key in decision_ids:
+        if revision != expected or key in decision_ids:
             raise _invalid()
         decision_ids.add(key)
-        projected = {name: meta.get(name, default) for name, default in _META_DEFAULTS.items()}
-        row = sanitize_output(projected)
-        row.update(
-            run_id=run, revision=revision, decision_id=key,
-            json_sha256=meta["json_sha256"], markdown_sha256=meta["markdown_sha256"],
-            registered=True, readable=None, unreadable_reason=None,
-        )
-        rows.append(row)
-    if head != (len(rows) - 1 if rows else None):
+        yield meta
+    if head != (len(decision_ids) - 1 if decision_ids else None):
         raise _invalid()
-    return {"schema_version": 2, "run_id": run, "run_loaded": loaded, "revisions": rows}
+
+
+def read_approval_revision_history(db):
+    """Return CLI metadata and its head from the caller's approval snapshot."""
+    with _approval_read_errors():
+        run, head = _archive_head(db, None)
+        rows = list(_history_rows(db, run, head))
+    return {"schema_version": _HISTORY_SCHEMA, "current_revision": head, "revisions": rows}
+
+
+def _history_view(db, run, loaded):
+    rows = []
+    with _approval_read_errors():
+        _, head = _archive_head(db, run)
+        for meta in _history_rows(db, run, head):
+            projected = {name: meta.get(name, default) for name, default in _META_DEFAULTS.items()}
+            row = sanitize_output(projected)
+            row.update(
+                run_id=run, revision=meta["revision"], decision_id=meta["decision_id"],
+                json_sha256=meta["json_sha256"], markdown_sha256=meta["markdown_sha256"],
+                registered=True, readable=None, unreadable_reason=None,
+            )
+            rows.append(row)
+    return {
+        "schema_version": _HISTORY_SCHEMA, "run_id": run,
+        "run_loaded": loaded, "revisions": rows,
+    }
 
 
 def _report(db, run, revision, limit):
@@ -141,27 +198,11 @@ def _validate_selected_decision(db, run, revision, criteria, criteria_hash, cuto
 
 
 def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
-    try:
-        row = db.execute("SELECT run,version,head FROM main.archive WHERE singleton=1").fetchone()
-        if row is None:
-            raise _invalid()
-        owner, version, head = row
-        if owner != run:
-            raise RevisionReadError(409, "revision_identity_mismatch")
-        if version != VERSION:
-            raise RevisionReadError(422, "revision_schema_unsupported")
-        if head is not None and (type(head) is not int or not 0 <= head <= 9999):
-            raise _invalid()
-        if head is None:
-            pointers = db.execute("SELECT current,cutoff FROM main.runs WHERE run=?", (run,))
-            if pointers.fetchone() != (None, None) or any(
-                db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone()
-                for table in ("public_reports", "decisions")
-            ):
-                raise _invalid()
-        if revision is None:
-            return _history(db, run, head, loaded)
+    if revision is None:
+        return _history_view(db, run, loaded)
 
+    with _approval_read_errors():
+        _, head = _archive_head(db, run)
         registered = db.execute(
             "SELECT 1 FROM main.public_reports WHERE revision=?", (revision,),
         ).fetchone()
@@ -201,13 +242,6 @@ def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
             )
             _validate_correction_link(parent, previous[1], document)
             parent, document = next_parent, previous[1]
-    except (_PublicPathMismatch, sqlite3.DatabaseError) as exc:
-        # The connection boundary owns classification of temporary SQLite lock errors.
-        if isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
-            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
-        ):
-            raise
-        raise _invalid() from exc
 
     meta, document, _ = published
     settlement = document["settlement"]

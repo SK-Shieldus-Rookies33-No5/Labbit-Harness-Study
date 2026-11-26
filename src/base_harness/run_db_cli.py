@@ -288,6 +288,11 @@ def main(argv=None):
         ):
             parser.exit(1, "run-db: use a standalone snapshot without SQLite sidecars\n")
         archive = RunDB(args.database)
+        if args.command == "revisions":
+            from base_harness.report.revision_view import load_archive_revision_history
+
+            print(json.dumps(load_archive_revision_history(archive), allow_nan=False))
+            return 0
         run = archive.run_id()
         if args.command == "summary":
             result = archive.summary(run)
@@ -322,9 +327,6 @@ def main(argv=None):
                 run, after=args.after, limit=args.limit, round_index=args.round_index
             )
             result = {"events": rows, "next_after": rows[-1]["seq"] if rows else None}
-        elif args.command == "revisions":
-            rows = archive.history(run)
-            result = {"current_revision": rows[-1]["revision"] if rows else None, "revisions": rows}
         else:
             fmt = "markdown" if args.format == "md" else "json"
             try:

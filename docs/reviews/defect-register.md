@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 06:27 KST (UTC+09:00)
+수정 일시: 2026-11-27 06:35 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1448,3 +1448,28 @@ git diff --check
 Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,030건과 Ruff가 통과했다. 아키텍처 검사는 상대와 절대 경로를 같은 모듈 이름으로 해석한다. `git archive <commit> src`를 임시 디렉터리에 풀어 새 `tests/test_architecture.py`를 복사하고 위 아키텍처 명령을 실행했다. `15880b5`는 기존 두 실패와 29건 통과, `875721d`는 여기에 `run_db → approval_revision_read`가 더해져 세 실패와 28건 통과였다. 이번 변경은 신규 의존 전용 시험이 통과하고 기존 `tools/builtin/run_archive → traffic`, `run_db → traffic·report` 두 실패와 29건 통과가 재현됐다.
 
 승인 회고·추적 내보내기·CLI 전환, 평가 가져오기, 실제 정산 권위·권한·운영 실행 및 다른 SQLite 환경과 전체 스위트는 이번 검증 범위 밖이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `a2861de`를 비차단 승인했다. 관련 회귀 1,030건과 Ruff·diff 검사를 재현했고, 승인 분기의 동일 SQLite 연결, 독립 계산한 두 리비전의 결정과 증거 해시, 두 분리 사본의 응답·파일 보존, 이전 리더와 손상·경합 27사례의 응답 일치를 확인했다. 아키텍처 검사에는 기준의 `tools/builtin/run_archive → traffic`, `run_db → traffic·report` 실패 두 건이 남았다. 상대·절대 import 네 형태의 승인 의존은 검사에서 거부됐으며 동적 import는 검사 범위 밖이다.
+
+### 11월 27일 — CLI 승인 리비전 목록
+
+인수 기준은 기존 `run-db revisions DB`가 구조화 조회와 같은 읽기 스냅샷 및 승인 메타데이터 검증을 사용해 최상위 이력 스키마 2, `archive.head`와 리비전 번호순 메타데이터를 반환하는 것이다. 닫힌 본체와 WAL 백업에서 번호·결정 ID·두 해시를 게시 전 고정 바이트와 대조한다. 정상 빈 승인 목록은 `current_revision: null`과 빈 배열이다. 손상 목록은 stdout 0바이트, 고정 코드 stderr, 종료 1로 관찰하고 BLOB·결정 본문 손상만으로 목록이 거부되지 않는지 짝지어 검증한다. 기존 v2 목록 및 원문 export의 바이트와 기존 사이드카 거부를 보존한다. 공유 `RunDB`는 승인 리더에 의존하지 않는다.
+
+기준 `a2861de`에서 기존 왕복 시험을 별도 `--basetemp`로 실행한 뒤 `python -m base_harness.run_db_cli revisions`로 닫힌 본체와 WAL 백업을 조회했다. 둘 다 리비전 0·1과 현재 번호 1을 반환했지만 최상위 `schema_version`이 없었다. 이번 CLI는 상위 구조화 조회의 읽기 연결과 승인 등록 행 검사를 공유하고 승인 목록의 현재 번호를 그 연결의 헤드에서 가져온다. HTTP 목록 투영과 기존 v2 CLI의 메타데이터 직렬화는 유지했다.
+
+두 분리 사본의 실제 CLI 결과에서 최초·정정의 번호·결정 ID·JSON 및 Markdown 해시를 고정 입력과 대조했다. 두 형식의 원문 export, 정상 빈 목록, 등록 결손·헤드 불일치·중복 결정·잘못된 해시와 식별자·미지원 규칙셋의 종료 1과 stderr를 확인했다. 보고서와 결정 본문을 훼손한 뒤에도 등록이 유효하면 목록이 같았다. 승인 사이드카 거부와 기존 v2 및 규칙셋 없는 아카이브의 기존 stdout 바이트를 확인했다. 읽기 전후 사본의 파일 바이트와 수정 시각은 같았다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{approval_revision_read,revision_view}.py \
+  src/base_harness/run_db_cli.py tests/{test_approval_revision_cli,test_run_db_cli}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,059건과 Ruff가 통과했다. 아키텍처 검사는 29건 통과했고 위에 기록한 기준 실패 두 건을 재현했다. 승인 회고·추적 내보내기·평가 가져오기, 실제 권한·운영 실행, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.

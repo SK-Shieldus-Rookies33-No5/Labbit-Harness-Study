@@ -47,13 +47,20 @@ def snapshot(directory):
     }
 
 
-def test_revisions_and_exact_export(archive):
+@pytest.mark.parametrize("register_ruleset", [False, True])
+def test_revisions_and_exact_export(archive, register_ruleset):
+    if register_ruleset:
+        SettlementStore(archive).start(
+            "sample", Criteria((Rule("observations", "csv", columns=("value",)),)),
+        )
     before = snapshot(archive.parent)
     proc = cli("revisions", archive)
     assert proc.returncode == 0, proc.stderr
-    history = json.loads(proc.stdout)
-    assert history["current_revision"] == 1
-    assert [row["revision"] for row in history["revisions"]] == [0, 1]
+    assert proc.stderr == b""
+    assert proc.stdout == (
+        b'{"current_revision": 1, "revisions": [{"run_id": "sample", "revision": 0}, '
+        b'{"run_id": "sample", "revision": 1}]}\n'
+    )
     for fmt, content in (
         ("md", "# Résumé 0\r\nno trailing newline".encode()),
         ("json", b'{ "run_id":"sample", "revision":0 }\r\n'),
