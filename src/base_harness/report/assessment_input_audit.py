@@ -4,13 +4,15 @@ import os
 import sqlite3
 import stat
 import tempfile
+import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from base_harness.errors import RevisionReadError
+from base_harness.run_db import _sqlite_timeout
 from base_harness.settlement import canonical
 
 from .assessment_source import AssessmentSourceError, _fingerprint, _require, _sha256_text, _text
@@ -32,6 +34,7 @@ _AUDIT_DIR = "assessment-input-audit"
 _DB = "audit.sqlite3"
 _APP_ID = 0x42484149
 _SCHEMA_VERSION = 1
+_AUDIT_WAIT_SECONDS = _sqlite_timeout(None)
 _PHASES = ("source_fixed", "before_envelope")
 _SCHEMA = """CREATE TABLE input_audit (
     input_key TEXT NOT NULL,
@@ -80,22 +83,24 @@ def _require_store(condition):
         raise AssessmentInputAuditUnavailable()
 
 
-def _install(private, root):
+def _install(private, root, deadline):
     # The canonical directory is exposed only after the SQLite schema commits.
     with tempfile.TemporaryDirectory(prefix=".assessment-audit-", dir=private) as tmp:
         staging = Path(tmp)
         fd = os.open(staging / _DB, _CREATE, 0o600)
         os.close(fd)
-        with closing(sqlite3.connect(staging / _DB)) as db, db:
+        with closing(sqlite3.connect(staging / _DB, timeout=_sqlite_timeout(deadline))) as db, db:
             db.execute("PRAGMA synchronous=FULL")
+            _limit_sqlite_wait(db, deadline)
             db.execute("BEGIN IMMEDIATE")
             db.execute(_SCHEMA)
             db.execute(f"PRAGMA application_id={_APP_ID}")
             db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            _limit_sqlite_wait(db, deadline)
         folder = os.open(staging, _DIRECTORY)
         try:
             os.fsync(folder)
-            _same_directory(private, root)
+            _check_audit_directory(private, root)
             if _exists(root, _AUDIT_DIR):
                 raise AssessmentInputAuditUnavailable()
             os.rename(staging.name, _AUDIT_DIR, src_dir_fd=root, dst_dir_fd=root)
@@ -122,17 +127,38 @@ def _audit_file(folder, name):
 
 
 @contextmanager
-def _connection(private, root, *, write=False, create=False):
+def _audit_root(private, deadline):
+    with ExitStack() as stack:
+        try:
+            root = stack.enter_context(_locked_private_directory(private, deadline=deadline))
+        except (AssessmentSourceError, RevisionReadError, OSError) as exc:
+            raise AssessmentInputAuditUnavailable() from exc
+        yield root
+
+
+def _check_audit_directory(path, folder):
+    try:
+        _same_directory(path, folder)
+        _private_directory(folder)
+    except (AssessmentSourceError, RevisionReadError, OSError) as exc:
+        raise AssessmentInputAuditUnavailable() from exc
+
+
+def _limit_sqlite_wait(db, deadline):
+    db.execute(f"PRAGMA busy_timeout={int(_sqlite_timeout(deadline) * 1000)}")
+
+
+@contextmanager
+def _connection(private, root, deadline, *, write=False, create=False):
     if not _exists(root, _AUDIT_DIR):
         if not create:
             yield None
             return
-        _install(private, root)
+        _install(private, root, deadline)
     directory = private / _AUDIT_DIR
     folder = os.open(_AUDIT_DIR, _DIRECTORY, dir_fd=root)
     try:
-        _private_directory(folder)
-        _same_directory(directory, folder)
+        _check_audit_directory(directory, folder)
         before = _audit_file(folder, _DB)
         _require_store(not any(_exists(folder, _DB + s) for s in ("-wal", "-shm")))
         if _exists(folder, _DB + "-journal"):
@@ -140,10 +166,12 @@ def _connection(private, root, *, write=False, create=False):
             _audit_file(folder, _DB + "-journal")
         path = directory / _DB
         uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=_sqlite_timeout(deadline))) as db, db:
             db.execute("PRAGMA trusted_schema=OFF")
             if write:
                 db.execute("PRAGMA synchronous=FULL")
+            _limit_sqlite_wait(db, deadline)
+            if write:
                 db.execute("BEGIN IMMEDIATE")
             else:
                 db.execute("PRAGMA query_only=ON")
@@ -155,10 +183,10 @@ def _connection(private, root, *, write=False, create=False):
                 "SELECT type,name,sql FROM main.sqlite_schema",
             ).fetchall() == [("table", "input_audit", _SCHEMA)])
             yield db
-            _same_directory(directory, folder)
-            _private_directory(folder)
-            _private_directory(root)
+            _check_audit_directory(directory, folder)
+            _check_audit_directory(private, root)
             _require_store(os.path.samestat(_audit_file(folder, _DB), before))
+            _limit_sqlite_wait(db, deadline)
     finally:
         os.close(folder)
 
@@ -225,22 +253,25 @@ def _record_assessment_input_audit(
     _require(_sha256_text(binding.scope_sha256) and callable(verify_operator_authority))
     try:
         private = Path(private_directory).absolute()
-        with _locked_private_directory(private) as root:
+        deadline = time.monotonic() + _AUDIT_WAIT_SECONDS
+        with _audit_root(private, deadline) as root:
+            fixed, fingerprint = _verified_copy(private, root, binding)
             try:
                 authorized = verify_operator_authority(binding)
             except AssessmentSourceError:
-                raise
+                raise AssessmentSourceError() from None
             except Exception:
                 raise AssessmentInputAuditUnavailable() from None
             _require(authorized is True)
-            fixed, fingerprint = _verified_copy(private, root, binding)
-            with _connection(private, root, write=True, create=phase == "source_fixed") as db:
+            with _connection(
+                private, root, deadline, write=True, create=phase == "source_fixed",
+            ) as db:
                 _require(db is not None)
                 result = _record(db, binding, phase, fixed.source)
                 _check_source(fixed.path, fingerprint)
             return result
-    except (OSError, sqlite3.Error, RevisionReadError):
-        raise AssessmentInputAuditUnavailable() from None
+    except (OSError, sqlite3.Error, RevisionReadError) as exc:
+        raise AssessmentInputAuditUnavailable() from exc
 
 
 def _read_assessment_input_audit(private_directory, *, key, phase):
@@ -248,7 +279,8 @@ def _read_assessment_input_audit(private_directory, *, key, phase):
     _require(_text(key) and phase in _PHASES)
     try:
         private = Path(private_directory).absolute()
-        with _locked_private_directory(private) as root, _connection(private, root) as db:
+        deadline = time.monotonic() + _AUDIT_WAIT_SECONDS
+        with _audit_root(private, deadline) as root, _connection(private, root, deadline) as db:
             row = _row(db, key, phase) if db is not None else None
             if row is None:
                 return None
@@ -256,5 +288,5 @@ def _read_assessment_input_audit(private_directory, *, key, phase):
             binding = AssessmentInputBinding(**_decode_json(row[0].encode()))
             _require_store(binding.key == key and binding.expected_sha256 == row[1])
             return AssessmentInputAudit(binding, phase, *row[1:])
-    except (OSError, sqlite3.Error, RevisionReadError, TypeError):
-        raise AssessmentInputAuditUnavailable() from None
+    except (OSError, sqlite3.Error, RevisionReadError, TypeError) as exc:
+        raise AssessmentInputAuditUnavailable() from exc

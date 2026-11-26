@@ -13,6 +13,24 @@ _SNAPSHOT_SECONDS = 1.0
 _SNAPSHOT_ATTEMPTS = 5
 
 
+def lock_private_directory(directory: int, deadline: float | None) -> None:
+    """Acquire an exclusive directory lock within the caller's monotonic deadline."""
+    import fcntl
+
+    if deadline is None:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(remaining, 0.01))
+
+
 def check_rollback_journal(path: Path) -> None:
     # The immutable SQLite reader would skip recovery. Leave it to the writer.
     journal = Path(f"{path}-journal")

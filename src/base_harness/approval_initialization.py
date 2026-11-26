@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
 import sqlite3
 import stat
@@ -36,7 +35,11 @@ from base_harness.report.approval_validation import (
 from base_harness.run_db import MAX_EVENT, MAX_REPORT, RunDB
 from base_harness.run_db import VERSION as ARCHIVE_VERSION
 from base_harness.settlement import canonical, digest, identity
-from base_harness.sqlite_snapshot import check_rollback_journal, copy_wal_snapshot
+from base_harness.sqlite_snapshot import (
+    check_rollback_journal,
+    copy_wal_snapshot,
+    lock_private_directory,
+)
 from base_harness.traffic.store import (
     APPROVAL_WORKFLOW_VERSION,
     prepare_traffic_schema,
@@ -326,18 +329,10 @@ def _remaining_write_wait(deadline):
 
 
 def _lock_private_directory(directory, deadline):
-    if deadline is None:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        return
-    while True:
-        try:
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError as exc:
-            remaining = _remaining_write_wait(deadline)
-            if not remaining:
-                raise TrafficStoreBusy("private publication write lock is busy") from exc
-            time.sleep(min(remaining, 0.01))
+    try:
+        lock_private_directory(directory, deadline)
+    except BlockingIOError as exc:
+        raise TrafficStoreBusy("private publication write lock is busy") from exc
 
 
 @contextmanager

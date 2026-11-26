@@ -1,6 +1,5 @@
 """Private byte-preserving storage for a caller-bound public assessment source."""
 
-import fcntl
 import hashlib
 import os
 import stat
@@ -11,6 +10,7 @@ from uuid import uuid4
 
 from base_harness.errors import RevisionReadError
 from base_harness.settlement import canonical, digest
+from base_harness.sqlite_snapshot import lock_private_directory
 
 from .assessment_source import (
     AssessmentSource,
@@ -178,10 +178,10 @@ def _source_binding(key, run_id, revision, expected_sha256):
 
 
 @contextmanager
-def _locked_private_directory(private):
+def _locked_private_directory(private, *, deadline=None):
     with open_directory(private) as root:
         _private_directory(root)
-        fcntl.flock(root, fcntl.LOCK_EX)
+        lock_private_directory(root, deadline)
         yield root
 
 

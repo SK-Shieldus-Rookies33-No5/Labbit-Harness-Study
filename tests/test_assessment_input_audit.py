@@ -102,14 +102,35 @@ def test_audit_needs_separate_authority_and_first_observation(prepared):
         seen.append(value)
         return False
 
-    with pytest.raises(AssessmentSourceError):
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$") as err:
         _record(private, binding, operator=denied)
+    assert err.value.__cause__ is None
     assert seen == [binding]
     with pytest.raises(AssessmentSourceError):
         _record(private, binding, _RECHECKED)
     assert _read(private, binding) is None
     assert not _database(private).exists()
     assert (snapshot(public.parent), snapshot(fixed.path.parent)) == before
+
+
+def test_audit_accepts_identical_binding_replaced_between_calls(prepared):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    manifest = fixed.path.parent / "binding.json"
+    replacement = manifest.with_name("replacement.json")
+    replacement.write_bytes(manifest.read_bytes())
+    replacement.chmod(0o400)
+    assert replacement.stat().st_ino != manifest.stat().st_ino
+    replacement.replace(manifest)
+    protected = snapshot(public.parent), snapshot(fixed.path.parent)
+    before_replay = snapshot(_database(private).parent)
+
+    assert _record(private, binding) == first
+    assert snapshot(_database(private).parent) == before_replay
+    final = _record(private, binding, _RECHECKED)
+    assert _record(private, binding, _RECHECKED) == final
+    assert _read(private, binding) == first
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == protected
 
 
 def test_audit_revalidates_fixed_copy_and_preserves_prior_records_on_conflict(prepared):
@@ -251,3 +272,113 @@ def test_audit_authority_unavailability_does_not_open_store(prepared):
     with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$"):
         _record(private, binding, operator=unavailable)
     assert not _database(private).exists()
+
+
+def test_source_invalid_precedes_unavailable_authority(prepared):
+    public, private, binding, fixed = prepared
+    fixed.path.chmod(0o600)
+    fixed.path.write_bytes(b"invalid fixed archive")
+    fixed.path.chmod(0o400)
+    before = snapshot(public.parent), snapshot(fixed.path.parent)
+    called = []
+
+    def unavailable(_):
+        called.append(True)
+        raise RuntimeError("private dependency diagnostic")
+
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+        _record(private, binding, operator=unavailable)
+    assert not called and not _database(private).exists()
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == before
+
+
+@pytest.mark.parametrize("area", ["root", "audit-directory"])
+def test_unsafe_audit_directories_are_storage_unavailable(prepared, area):
+    public, private, binding, fixed = prepared
+    original = _record(private, binding)
+    path = _database(private)
+    protected = snapshot(path.parent), snapshot(public.parent), snapshot(fixed.path.parent)
+    directory = private if area == "root" else path.parent
+    directory.chmod(0o755)
+    with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$"):
+        _record(private, binding, _RECHECKED)
+    with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$"):
+        _read(private, binding)
+    directory.chmod(0o700)
+    assert _read(private, binding) == original
+    assert _read(private, binding, _RECHECKED) is None
+    actual = snapshot(path.parent), snapshot(public.parent), snapshot(fixed.path.parent)
+    assert actual == protected
+
+
+_HOLD_LOCK = """
+import fcntl, os, sqlite3, sys
+kind, path = sys.argv[1:]
+if kind == "directory":
+    lock = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+else:
+    lock = sqlite3.connect(path)
+    lock.execute("BEGIN IMMEDIATE")
+print("ready", flush=True)
+sys.stdin.read()
+"""
+_TRY_LOCK = """
+import json, sys, time
+from base_harness.report import assessment_input_audit as audit
+private, raw, operation = sys.argv[1:]
+binding = audit.AssessmentInputBinding(**json.loads(raw))
+audit._AUDIT_WAIT_SECONDS = 0.2
+started = time.monotonic()
+try:
+    if operation == "record":
+        audit._record_assessment_input_audit(
+            private, binding, phase="before_envelope", verify_operator_authority=lambda _: True,
+        )
+    else:
+        audit._read_assessment_input_audit(private, key=binding.key, phase="source_fixed")
+except audit.AssessmentInputAuditUnavailable as err:
+    print(json.dumps([err.code, type(err.__cause__).__name__, time.monotonic() - started]))
+"""
+
+
+@pytest.mark.parametrize(("kind", "operation", "cause"), [
+    ("directory", "record", "BlockingIOError"),
+    ("directory", "read", "BlockingIOError"),
+    ("sqlite", "record", "OperationalError"),
+])
+def test_separate_process_lock_is_bounded_and_same_input_retries_after_release(
+    prepared, kind, operation, cause,
+):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    path = _database(private)
+    protected = snapshot(path.parent), snapshot(public.parent), snapshot(fixed.path.parent)
+    target = private if kind == "directory" else path
+    with subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK, kind, str(target)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True,
+    ) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "ready"
+            result = subprocess.run(
+                [sys.executable, "-c", _TRY_LOCK, str(private), json.dumps(asdict(binding)),
+                 operation],
+                capture_output=True, timeout=2, text=True,
+            )
+            assert (result.returncode, result.stderr) == (0, "")
+            code, exception, elapsed = json.loads(result.stdout)
+            assert (code, exception) == ("plan_unavailable", cause)
+            assert 0.1 <= elapsed < 1.5
+            assert (snapshot(path.parent), snapshot(public.parent),
+                    snapshot(fixed.path.parent)) == protected
+        finally:
+            holder.communicate(timeout=5)
+    assert holder.returncode == 0
+    assert _read(private, binding) == first
+    assert _read(private, binding, _RECHECKED) is None
+    final = _record(private, binding, _RECHECKED)
+    assert _record(private, binding, _RECHECKED) == final
+    assert _read(private, binding) == first
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == protected[1:]
