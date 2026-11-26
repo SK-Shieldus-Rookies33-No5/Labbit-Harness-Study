@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 15:26 KST (UTC+09:00)
+수정 일시: 2026-11-26 15:49 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -61,6 +61,12 @@
 - **설계 및 독립 Codex 검토:** 설계 검토는 `distinct()`의 주체 미확인과 플래너의 무조건 `COMPLETE` 수용을 분리했다. 구현 검토는 `bola_plan`의 같은 오류, 부분 인벤토리의 완료 오판, 검증기 인자와 캡처를 연결하지 않는 후보 완료, 단순 JavaScript 패턴의 누락을 지적했다. 후속 재검토의 같은 URL·다른 캡처 합산, 50개 초과 후보의 무표시, 일반 API 인벤토리 실행에 BOLA 미완료를 적용한 회귀도 모두 수정했다. 사용자 요청에 따라 독립 검토는 Claude 대신 Codex 에이전트가 수행했다.
 - **반영:** `bola_plan`은 주체를 증명했다고 주장하지 않고 다른 자격 증명으로 비교 순서만 제안한다. 검증기는 주체 미확인을 원본 거래 참조가 있는 `REVIEW/AUTHENTICATION_UNVERIFIED`로 보존한다. 인벤토리 완료는 같은 워커의 실제 JavaScript transaction ID와 완전한 분석 결과에만 연결한다. 51번째 이후 유효 후보 수와 지원하지 않는 동적 GET 경로를 미점검으로 남기며, 선택한 후보는 같은 워커의 정확한 거래·검증기 성공 결과로만 완료 처리한다. BOLA 프로필·도구 또는 명시적인 BOLA/IDOR 목표가 있는 실행에서만 미점검 후보가 종료 및 정산을 제한한다. 최종 병합 HEAD `c5ad32d`에는 `origin/dev/integration` `b2373cb`의 플래너 라운드 예산 정산도 함께 반영됐다.
 - **검증과 한계:** 격리 작업 트리에서 `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_planner_round_diagnostics.py tests/test_objective_settlement.py tests/test_api_inventory.py tests/test_bola_access_plan.py tests/test_bola_case.py tests/test_planner_defects.py -k 'bola or inventory or settlement or round_budget or exhaustion or last_step or defensive_conversation or legacy_report or manager_exception or queued_cancel'` 106건 통과, `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_prompts.py` 32건 통과, `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_planner_round_diagnostics.py tests/test_bola_access_plan.py tests/test_bola_case.py tests/test_api_inventory.py tests/test_objective_settlement.py -k 'not http_result_and_snapshot'` 100건 통과했다. 변경 Python 파일의 Ruff와 `git diff --check`도 통과했다. 샌드박스에서 로컬 소켓 바인딩이 막히는 기존 2개 HTTP 결과 테스트는 병합 후 선택 실행에서 제외했다. 실제 대상·모델 제공자와 전체 스위트는 검증하지 않았으며, JavaScript 추출은 지원하는 정적 패턴 범위에 한정된다.
+
+**11월 26일 후속 — 이전 워커 캡처 이후 인벤토리 반복 차단:** 코디네이터가 `bank-idor-bola-056f21d6`을 약 33라운드에서 중단하고 `api_inventory` 호출 26건을 대조했다. 최초 호출 뒤에는 이전 워커의 원본 비밀을 확인할 수 없다는 이유로 매번 `partial`·빈 `endpoints`가 나와 새 워커가 수집한 JavaScript의 안전한 경로도 전달되지 않았다. 당시 기준은 `origin/dev/integration` `b2373cb`를 포함한 병합본 `c5ad32d` 이후의 격리 작업 트리다. 이 실행의 취약점 판정이나 전체 API 점검 완료는 확인되지 않았다.
+
+후속 수정은 원본 캡처를 추가할 때 상위 실행별 비공개 HMAC 키로 구조적으로 식별한 비밀 값의 길이와 지문만 저장한다. 새 워커가 실제로 수집한 경로의 디코딩된 부분 문자열을 지문과 비교해 일치하는 경로를 내보내지 않는다. 영구 저장소의 캡처 수가 인덱스 수와 다르거나 인덱스가 불완전하면 모든 경로를 보류한다. BOLA 실행에서 이 차단 상태가 두 워커 연속 발생하면 `bola_inventory_secret_blocked`와 미완료 판정으로 종료해 같은 불가능한 인벤토리를 계속 요청하지 않는다. 실행 종료 시 키와 지문을 지운다. 이전 워커의 원본 거래나 비밀 값은 후속 워커에 전달하지 않는다.
+
+합성 회귀에서 이전 워커의 비밀과 두 번째 워커의 JavaScript에 있는 안전 경로·비밀 포함 경로를 함께 넣어 안전 경로만 반환되는지, 인덱스에 없는 영구 프록시 캡처에서는 모든 경로가 보류되는지 확인했다. `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_api_inventory.py tests/test_planner_defects.py -k 'inventory or bola or general_api_inventory'`는 32건, 같은 환경의 `tests/test_cross_worker_traffic.py`는 25건 통과했다. `tests/test_traffic_integration.py`의 5건은 샌드박스의 루프백 소켓 바인딩 금지로 실패했으며 대상 API를 호출한 결과가 아니다. 후속 실제 대상 재실행과 전체 스위트는 아직 검증되지 않았다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

@@ -1241,6 +1241,36 @@ def test_general_api_inventory_does_not_activate_bola_coverage():
     assert result.settlement["reason"] != "coverage_unfinished"
 
 
+def test_repeated_unindexed_bola_inventories_stop_incomplete():
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            return replace(
+                artifact,
+                summary=replace(
+                    artifact.summary,
+                    bola_inventory_secret_blocked=True,
+                    observed_js_captures=(
+                        BolaJsCapture("bundle", "https://bank.example/app.js"),
+                    ),
+                ),
+            )
+
+    planner = _FakePlanner([
+        _continue(index, _task(f"inventory_{index}")) for index in range(1, 8)
+    ])
+    worker = Worker()
+    result, _ = _run(
+        planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA"
+    )
+    assert [item.id for item in worker.executed] == ["inventory_1", "inventory_2"]
+    assert result.stop_reason is EngineStopReason.NO_PROGRESS
+    assert any(
+        item.reason == "bola_inventory_secret_blocked" for item in result.state.incomplete_work
+    )
+    assert result.settlement["assessment"] == "incomplete"
+
+
 def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_fatal(
     tmp_path: Path,
 ):

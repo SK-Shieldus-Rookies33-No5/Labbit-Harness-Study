@@ -6,14 +6,22 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from secrets import token_bytes
 from threading import Lock
 from typing import Any
 
-from base_harness.redaction import MASK, mask_record, mask_text, public_transaction
+from base_harness.redaction import (
+    MASK,
+    harvest_record_secrets,
+    mask_record,
+    mask_text,
+    public_transaction,
+)
 from base_harness.tools.cookie_sessions import CookieSessionStore
 
 SCHEMA_VERSION = "base-harness-tx-1"
@@ -29,6 +37,47 @@ ScopeCheck = Callable[[str], tuple[bool, str]]
 REFERENCE_SOURCE = "reference"
 REFERENCE_KEY = "reference"
 _MAX_CANDIDATES = 20
+_MAX_INDEXED_SECRETS = 4096
+_MAX_INDEXED_SECRET_LENGTHS = 32
+
+
+class _RunSecretIndex:
+    """Private, per-planner-run secret membership filter; no raw value survives add()."""
+
+    def __init__(self) -> None:
+        self.key = token_bytes(32)
+        self.fingerprints: set[tuple[int, bytes]] = set()
+        self.lengths: set[int] = set()
+        self.capture_count = 0
+        self.complete = True
+
+    def add(self, record: Record) -> None:
+        self.capture_count += 1
+        try:
+            secrets = harvest_record_secrets((record,), min_length=4)
+            if (
+                len(self.fingerprints) + len(secrets) > _MAX_INDEXED_SECRETS
+                or len(self.lengths | {len(secret) for secret in secrets})
+                > _MAX_INDEXED_SECRET_LENGTHS
+            ):
+                self.complete = False
+                return
+            for secret in secrets:
+                encoded = secret.encode("utf-8")
+                self.fingerprints.add((len(secret), hmac.digest(self.key, encoded, "sha256")))
+                self.lengths.add(len(secret))
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            self.complete = False
+
+    def contains(self, decoded_path: str) -> bool:
+        for length in self.lengths:
+            if length > len(decoded_path):
+                continue
+            for index in range(len(decoded_path) - length + 1):
+                candidate = decoded_path[index : index + length].encode("utf-8")
+                if (length, hmac.digest(self.key, candidate, "sha256")) in self.fingerprints:
+                    return True
+        return False
 
 
 class PointerError(LookupError):
@@ -80,6 +129,7 @@ class TransactionStore:
         self._worker_scopes: dict[str, ScopeCheck | None] = {}
         # Keep only a capture-presence marker after raw worker records are discarded.
         self._run_capture_workers: dict[str, tuple[str, bool]] = {}
+        self._run_secret_indices: dict[str, _RunSecretIndex] = {}
         # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
         self._references: dict[str, dict[str, Record]] = {}
         self._persisted_references: set[tuple[str, str]] = set()
@@ -153,6 +203,32 @@ class TransactionStore:
             first_worker, multiple = self._run_capture_workers.get(run_id, (worker_run_id, False))
             return multiple or first_worker != worker_run_id
 
+    def run_secret_index_state(self, worker_run_id: str) -> tuple[bool, int]:
+        """Whether all TransactionStore captures in this planner run were indexed."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            return (index.complete, index.capture_count) if index is not None else (True, 0)
+
+    def candidate_contains_run_secret(self, worker_run_id: str, decoded_path: str) -> bool | None:
+        """Check a bounded public path without releasing prior-worker secret values or digests."""
+        if len(decoded_path) > 512:
+            return None
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                return False
+            return index.contains(decoded_path) if index.complete else None
+
+    def clear_run_secret_index(self, run_id: str) -> None:
+        """Discard private fingerprints and the per-run key when the planner run closes."""
+        with self._lock:
+            self._run_secret_indices.pop(run_id, None)
+            self._run_capture_workers.pop(run_id, None)
+
     def cookie_run_id(self, worker_run_id: str) -> str:
         """Resolve a worker to its planner run for explicit cookie sessions."""
         with self._lock:
@@ -218,6 +294,11 @@ class TransactionStore:
                     )
             self._runs.setdefault(run_id, {})[transaction_id] = record
             parent_run_id = self._worker_bindings.get(run_id, (run_id, ""))[0]
+            index = self._run_secret_indices.get(parent_run_id)
+            if index is None:
+                index = _RunSecretIndex()
+                self._run_secret_indices[parent_run_id] = index
+            index.add(record)
             first_worker, multiple = self._run_capture_workers.get(parent_run_id, (run_id, False))
             self._run_capture_workers[parent_run_id] = (
                 first_worker, multiple or first_worker != run_id
@@ -258,6 +339,7 @@ class TransactionStore:
             self._worker_scopes.pop(run_id, None)
             if binding is None:
                 self._run_capture_workers.pop(run_id, None)
+                self._run_secret_indices.pop(run_id, None)
             self._references.pop(run_id, None)
             self._persisted_references = {
                 key for key in self._persisted_references if key[0] != run_id

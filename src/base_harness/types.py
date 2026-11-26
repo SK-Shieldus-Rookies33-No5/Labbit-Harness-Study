@@ -826,6 +826,7 @@ class IntentExecutionSummary:
     completed_js_inventories: tuple[str, ...] = ()
     bola_read_verifications: tuple[BolaReadVerification, ...] = ()
     bola_candidate_omitted_count: int = 0
+    bola_inventory_secret_blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)

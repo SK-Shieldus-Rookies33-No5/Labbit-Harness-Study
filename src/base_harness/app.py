@@ -1711,6 +1711,7 @@ class Harness:
                 active_proxy_url = None
                 run_store.set_durable_sink(None)
                 run_store.cookie_sessions.discard(run_dir.name)
+                run_store.clear_run_secret_index(run_dir.name)
                 run_auth_store.clear()
                 try:
                     if proxy_server is not None:
@@ -2954,6 +2955,12 @@ def _summarize_worker(
     completed_js_inventories = _completed_js_inventories(
         api_inventories, masked_transactions
     )
+    bola_inventory_secret_blocked = any(
+        "endpoint candidates withheld because run-wide secret coverage is incomplete"
+        in document.get("issues", ())
+        for _call_id, document in api_inventories
+        if isinstance(document.get("issues"), list)
+    )
     bola_read_verifications = _bola_read_verifications(records, masked_transactions)
     candidates = tuple(
         replace(
@@ -2995,6 +3002,7 @@ def _summarize_worker(
         completed_js_inventories=completed_js_inventories,
         bola_read_verifications=bola_read_verifications,
         bola_candidate_omitted_count=bola_candidate_omitted_count,
+        bola_inventory_secret_blocked=bola_inventory_secret_blocked,
         error=result.error,
         progressed=progressed,
     )

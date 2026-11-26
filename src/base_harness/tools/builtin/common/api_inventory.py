@@ -117,7 +117,8 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 secret_records.append(record)
                 if transaction_id in context.evidence_ids:
                     records.append((transaction_id, record))
-        secret_coverage_unknown = store.has_other_worker_captures(context.run_id)
+        index_complete, indexed_count = store.run_secret_index_state(context.run_id)
+        secret_coverage_unknown = not index_complete
         sink = store.durable_sink
         if sink is not None:
             binding = store.get_worker_binding(context.run_id)
@@ -131,12 +132,13 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 current_reference_count = sink.count(
                     run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
                 )
-                prior_count = (
-                    total_count - current_count - reference_count + current_reference_count
+                nonreference_count = total_count - reference_count
+                # A proxy-only or otherwise unindexed capture may have contained a secret.
+                # A complete keyed index covers prior worker captures without exposing them.
+                secret_coverage_unknown |= (
+                    nonreference_count != indexed_count
+                    or current_count - current_reference_count > local_count
                 )
-                # Durable captures have already lost raw credentials. A prior capture, or a
-                # current capture absent from memory, could hide a secret in any candidate URL.
-                secret_coverage_unknown |= prior_count > 0 or current_count > local_count
             except Exception:
                 secret_coverage_unknown = True
                 issues.append("durable capture coverage could not be verified")
@@ -146,7 +148,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             issues.append("endpoint candidates withheld because capture coverage is incomplete")
         if secret_coverage_unknown:
             issues.append(
-                "endpoint candidates withheld because earlier raw secrets are unavailable"
+                "endpoint candidates withheld because run-wide secret coverage is incomplete"
             )
         if capture_incomplete or secret_coverage_unknown:
             records = []
@@ -160,6 +162,16 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             secrets = set(harvest_record_secrets(secret_records, min_length=4))
         except (ValueError, TypeError, RecursionError):
             return ToolOutput("capture could not be redacted", is_error=True)
+
+        def safe_endpoint(raw: str, base: str) -> str | None:
+            url = _safe_endpoint(raw, base, origin, secrets)
+            if url is None:
+                return None
+            contains_secret = store.candidate_contains_run_secret(
+                context.run_id, unquote(urlsplit(url).path)
+            )
+            return url if contains_secret is False else None
+
         for transaction_id, record in records:
             request = record.get("request") or {}
             response = record.get("response") or {}
@@ -173,11 +185,10 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 *,
                 status: int | None = None,
                 _document_url: str = document_url,
-                _secrets: set[str] = secrets,
                 _transaction_id: str = transaction_id,
             ) -> None:
                 base = _document_url if source == "html" else origin + "/"
-                url = _safe_endpoint(raw, base, origin, _secrets)
+                url = safe_endpoint(raw, base)
                 if url is None:
                     return
                 if source == "observed_request":
@@ -230,7 +241,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                     parser = _Scripts()
                     parser.feed(body["text"])
                     for src in parser.urls:
-                        script = _safe_endpoint(src, document_url, origin, secrets)
+                        script = safe_endpoint(src, document_url)
                         if script and urlsplit(script).path.endswith(".js"):
                             script_urls.add(script)
                 candidates = (
@@ -275,8 +286,9 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "completeness": "not_guaranteed",
             "limitations": [
                 "Only raw HTTP traffic and documents captured by this worker were examined.",
-                "Earlier-worker captures can cause URL output to be withheld because "
-                "their raw credentials are unavailable.",
+                "Earlier-worker raw captures are not reexamined; a private run-wide "
+                "secret index filters current URLs, and incomplete secret coverage "
+                "withholds all URL output.",
                 "Unvisited authenticated flows, undisclosed server routes, and unprovided "
                 "API specifications may be missing.",
                 "JavaScript strings and declared paths are candidates until requested "

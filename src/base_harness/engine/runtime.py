@@ -1067,6 +1067,24 @@ class ExplorationEngine:
                 notify_state()
                 break
 
+            if (
+                bola_assessment_active(acc.build_state(), objective_spec.objective)
+                and len(acc.summaries) >= 2
+                and all(
+                    summary.bola_inventory_secret_blocked
+                    for summary in acc.summaries[-2:]
+                )
+            ):
+                acc.add_incomplete(
+                    "bola-inventory", round_index, "bola_inventory_secret_blocked",
+                    "Two consecutive API inventories lacked complete run-wide secret coverage; "
+                    "further route disclosure is blocked",
+                )
+                final_status = RunLifecycleStatus.COMPLETED
+                final_reason = EngineStopReason.NO_PROGRESS
+                notify_state()
+                break
+
             if round_outcome.progressed:
                 acc.no_progress_rounds = 0
                 acc.last_no_progress_candidates = None
@@ -1174,6 +1192,7 @@ class ExplorationEngine:
                         "bola_candidate_unassessed",
                         "bola_inventory_unfinished",
                         "bola_candidate_limit",
+                        "bola_inventory_secret_blocked",
                     }
                 ],
             )
