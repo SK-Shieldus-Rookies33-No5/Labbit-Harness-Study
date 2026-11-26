@@ -231,6 +231,14 @@ def test_sqli_profile_contract_and_endpoint_sample_rules_present():
     )[0].content
 
 
+def test_repeat_call_limit_wording_separates_run_plan_owner_from_worker():
+    # defect register 11월 26일: the old imperative "Set repeat_call_limit >= 7" was addressed
+    # to a worker that cannot change run-plan settings.
+    verdict = load_prompt("tools/sqli/verdict.md")
+    assert "repeat_call_limit >= 7, which the worker cannot change" in verdict
+    assert "Set repeat_call_limit" not in verdict
+
+
 # --- 로더 계약 -------------------------------------------------------------------------
 
 

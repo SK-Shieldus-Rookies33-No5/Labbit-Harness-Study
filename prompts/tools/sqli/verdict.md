@@ -13,5 +13,7 @@
   A reproduced SQLite parser error in this profile is not evidence that queried data was
   disclosed in the error message; describe the observed error and its scope precisely.
   This supports only GET query SQLite JSON error/input-validation checks. Other SQLi
-  techniques or incompatible responses need REVIEW. Set repeat_call_limit >= 7 for this plan;
-  if the repeat guard blocks collection, record REVIEW rather than bypassing it.
+  techniques or incompatible responses need REVIEW. The plan needs the run-plan setting
+  repeat_call_limit >= 7, which the worker cannot change; if the repeat guard blocks
+  collection, pass every collected sample to sqli_verify in order and name the blocked
+  samples as missing evidence rather than bypassing the guard.
