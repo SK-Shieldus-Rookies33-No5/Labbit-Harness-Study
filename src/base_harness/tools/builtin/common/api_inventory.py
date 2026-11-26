@@ -1,0 +1,278 @@
+"""Build a bounded, provenance-aware API inventory from current-worker captures."""
+
+from __future__ import annotations
+
+import json
+import re
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+from base_harness.prompts import load_prompt
+from base_harness.redaction import harvest_record_secrets, mask_url
+from base_harness.tools.transactions import TransactionStore
+from base_harness.tools.urls import resolve_http_url
+from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+from .endpoints import _candidates, _origin
+
+_JS_TYPES = {"application/javascript", "text/javascript", "application/x-javascript"}
+_CONTENT_TYPES = _JS_TYPES | {"text/html", "application/json", "application/vnd.oai.openapi+json"}
+_JS_LITERAL = re.compile(
+    r"(?P<quote>['\"`])(?:(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) )?"
+    r"(?P<path>/[A-Za-z0-9_./{}%-]{1,250})(?P=quote)"
+)
+_STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
+_MAX_BODY_CHARS = 1_000_000
+_MAX_NEXT_FETCHES = 50
+
+
+class _Scripts(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            src = dict(attrs).get("src")
+            if src:
+                self.urls.append(src)
+
+
+def _safe_endpoint(raw: str, base: str, origin: str, secrets: set[str]) -> str | None:
+    resolved = resolve_http_url(raw, base)
+    if not resolved or urlsplit(resolved)[:2] != urlsplit(origin)[:2]:
+        return None
+    parts = urlsplit(resolved)
+    path_url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    decoded = unquote(parts.path)
+    if (
+        mask_url(path_url) != path_url
+        or re.search(r"[\x00-\x1f\x7f]", decoded)
+        or re.search(r"%(?:2f|25|3f|23|(?![0-9a-f]{2}))", parts.path, re.I)
+        or any(segment in {".", ".."} for segment in decoded.split("/"))
+        or any(secret and secret in decoded for secret in secrets)
+    ):
+        return None
+    return path_url
+
+
+def _js_candidates(body: str) -> list[tuple[str, str, str]]:
+    found = []
+    for match in _JS_LITERAL.finditer(body):
+        path = match.group("path")
+        if path.startswith("//") or _STATIC_SUFFIX.search(path):
+            continue
+        # A template expression denotes a route family, not a confirmed concrete endpoint.
+        if "${" in path:
+            path = path.split("${", 1)[0].rstrip("/")
+        if len(path) > 1:
+            found.append((match.group("method") or "UNKNOWN", path, "javascript"))
+    return found
+
+
+def api_inventory_tool(store: TransactionStore) -> ToolSpec:
+    """Inspect raw current-worker captures without sending requests."""
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        origin = _origin(args["origin"])
+        if origin is None:
+            return ToolOutput("Expected a bare HTTP(S) origin", is_error=True)
+        max_transactions = args.get("max_transactions", 200)
+        max_results = args.get("max_results", 300)
+        records: list[tuple[str, dict[str, Any]]] = []
+        secret_records: list[dict[str, Any]] = []
+        issues: list[str] = []
+        local_ids = store.ids(context.run_id)
+        local_count = len(local_ids)
+        capture_incomplete = local_count > max_transactions
+        if not capture_incomplete:
+            for transaction_id in local_ids:
+                record = store.get(context.run_id, transaction_id)
+                if record is None:
+                    capture_incomplete = True
+                    break
+                secret_records.append(record)
+                if transaction_id in context.evidence_ids:
+                    records.append((transaction_id, record))
+        secret_coverage_unknown = store.has_other_worker_captures(context.run_id)
+        sink = store.durable_sink
+        if sink is not None:
+            binding = store.get_worker_binding(context.run_id)
+            durable_run_id = binding[0] if binding is not None else context.run_id
+            try:
+                total_count = sink.count(run_id=durable_run_id)
+                current_count = sink.count(
+                    run_id=durable_run_id, worker_run_id=context.run_id
+                )
+                reference_count = sink.count(run_id=durable_run_id, source="reference")
+                current_reference_count = sink.count(
+                    run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
+                )
+                prior_count = (
+                    total_count - current_count - reference_count + current_reference_count
+                )
+                # Durable captures have already lost raw credentials. A prior capture, or a
+                # current capture absent from memory, could hide a secret in any candidate URL.
+                secret_coverage_unknown |= prior_count > 0 or current_count > local_count
+            except Exception:
+                secret_coverage_unknown = True
+                issues.append("durable capture coverage could not be verified")
+        if capture_incomplete:
+            # An omitted capture may contain a credential used in an earlier candidate path.
+            # Keep count/status metadata, but do not release any endpoint or fetch URL.
+            issues.append("endpoint candidates withheld because capture coverage is incomplete")
+        if secret_coverage_unknown:
+            issues.append(
+                "endpoint candidates withheld because earlier raw secrets are unavailable"
+            )
+        if capture_incomplete or secret_coverage_unknown:
+            records = []
+            secret_records = []
+
+        endpoints: dict[tuple[str, str], dict[str, Any]] = {}
+        source_counts: dict[str, int] = {}
+        observed_urls: set[str] = set()
+        script_urls: set[str] = set()
+        try:
+            secrets = set(harvest_record_secrets(secret_records, min_length=4))
+        except (ValueError, TypeError, RecursionError):
+            return ToolOutput("capture could not be redacted", is_error=True)
+        for transaction_id, record in records:
+            request = record.get("request") or {}
+            response = record.get("response") or {}
+            document_url = resolve_http_url(request.get("url", ""))
+            if not document_url or urlsplit(document_url)[:2] != urlsplit(origin)[:2]:
+                continue
+            def add(
+                method: str,
+                raw: str,
+                source: str,
+                *,
+                status: int | None = None,
+                _document_url: str = document_url,
+                _secrets: set[str] = secrets,
+                _transaction_id: str = transaction_id,
+            ) -> None:
+                base = _document_url if source == "html" else origin + "/"
+                url = _safe_endpoint(raw, base, origin, _secrets)
+                if url is None:
+                    return
+                if source == "observed_request":
+                    observed_urls.add(url)
+                    if url == origin + "/" or _STATIC_SUFFIX.search(urlsplit(url).path):
+                        return
+                key = (method, url)
+                item = endpoints.setdefault(
+                    key,
+                    {"method": method, "url": url, "sources": [], "observed_statuses": []},
+                )
+                provenance = {"kind": source, "transaction_id": _transaction_id}
+                if provenance not in item["sources"]:
+                    item["sources"].append(provenance)
+                if status is not None and status not in item["observed_statuses"]:
+                    item["observed_statuses"].append(status)
+                source_counts[source] = source_counts.get(source, 0) + 1
+
+            status = response.get("status")
+            method = request.get("method")
+            if isinstance(method, str) and isinstance(status, int):
+                add(method.upper(), document_url, "observed_request", status=status)
+
+            body = response.get("body") or {}
+            execution = record.get("execution") or {}
+            if not isinstance(status, int) or not 200 <= status < 300 or status in {204, 205}:
+                continue
+            if (
+                status == 206
+                or execution.get("error")
+                or execution.get("timeout")
+                or execution.get("redirects")
+                or body.get("state") != "captured"
+                or body.get("truncated") is not False
+                or not isinstance(body.get("text"), str)
+                or len(body["text"]) > _MAX_BODY_CHARS
+            ):
+                issues.append("successful response unavailable or incomplete")
+                continue
+            types = [
+                str(h.get("value", "")).split(";", 1)[0].strip().lower()
+                for h in response.get("headers", [])
+                if isinstance(h, dict) and str(h.get("name", "")).lower() == "content-type"
+            ]
+            if len(types) != 1 or types[0] not in _CONTENT_TYPES:
+                issues.append("successful response has unsupported or ambiguous media type")
+                continue
+            try:
+                if types[0] == "text/html":
+                    parser = _Scripts()
+                    parser.feed(body["text"])
+                    for src in parser.urls:
+                        script = _safe_endpoint(src, document_url, origin, secrets)
+                        if script and urlsplit(script).path.endswith(".js"):
+                            script_urls.add(script)
+                candidates = (
+                    _js_candidates(body["text"])
+                    if types[0] in _JS_TYPES
+                    else _candidates(body["text"], types[0])
+                )
+            except (ValueError, RecursionError):
+                issues.append("captured document could not be parsed")
+                continue
+            for candidate_method, raw, source in candidates:
+                add(candidate_method, raw, source)
+
+        ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))
+        pending_scripts = sorted(script_urls - observed_urls)
+        endpoints_limited = len(ordered) > max_results
+        fetches_limited = len(pending_scripts) > _MAX_NEXT_FETCHES
+        if endpoints_limited:
+            issues.append("endpoint results limited by max_results")
+        if fetches_limited:
+            issues.append(f"next_fetches limited to {_MAX_NEXT_FETCHES} JavaScript URLs")
+        truncated = capture_incomplete or endpoints_limited or fetches_limited
+        output = {
+            "origin": origin,
+            "endpoints": ordered[:max_results],
+            "transactions_examined": len(records),
+            "source_counts": source_counts,
+            "next_fetches": [
+                {"method": "GET", "url": url, "reason": "referenced JavaScript not yet captured"}
+                for url in pending_scripts[:_MAX_NEXT_FETCHES]
+            ],
+            "truncated": truncated,
+            "analysis_status": (
+                "partial"
+                if truncated or secret_coverage_unknown or issues or pending_scripts
+                else "completed"
+            ),
+            "issues": sorted(set(issues)),
+            "completeness": "not_guaranteed",
+            "limitations": [
+                "Only raw HTTP traffic and documents captured by this worker were examined.",
+                "Earlier-worker captures can cause URL output to be withheld because "
+                "their raw credentials are unavailable.",
+                "Unvisited authenticated flows, undisclosed server routes, and unprovided "
+                "API specifications may be missing.",
+                "JavaScript strings and declared paths are candidates until requested "
+                "and verified.",
+            ],
+        }
+        return ToolOutput(json.dumps(output, ensure_ascii=False))
+
+    return ToolSpec(
+        name="api_inventory",
+        description=load_prompt("tools/api_inventory/description.md"),
+        parameters={
+            "type": "object",
+            "properties": {
+                "origin": {"type": "string", "format": "uri"},
+                "max_transactions": {"type": "integer", "minimum": 1, "maximum": 500},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+            "required": ["origin"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+        url_params=("origin",),
+    )

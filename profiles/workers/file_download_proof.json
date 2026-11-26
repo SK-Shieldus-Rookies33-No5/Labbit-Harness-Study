@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "file_download_proof",
+  "allowed_tools": [
+    "http_request",
+    "http_extract",
+    "http_compare",
+    "file_download_find_candidates",
+    "file_download_plan",
+    "file_download_verify"
+  ],
+  "skill_paths": ["file-download-prove/SKILL.md"]
+}

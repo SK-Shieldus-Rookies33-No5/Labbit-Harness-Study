@@ -12,15 +12,16 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from base_harness.auth_contract import (
+    OPERATOR_PHP_AUTH_CONTEXT_ID,
+    AuthContextError,
+    canonical_http_origin,
+    validate_php_session_value,
+)
 from base_harness.redaction import is_sensitive_name
-from base_harness.tools.urls import resolve_http_url
 
 _FORBIDDEN = {"host", "content-length", "transfer-encoding", "connection"}
 _SECRET = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
-
-
-class AuthContextError(ValueError):
-    """존재하지 않거나 범위를 벗어난 인증 컨텍스트."""
 
 
 @dataclass(slots=True)
@@ -34,11 +35,7 @@ class _AuthContext:
 
 
 def _origin(url: str) -> str:
-    resolved = resolve_http_url(url)
-    if not resolved or urlsplit(resolved).port == 0:
-        raise AuthContextError("Invalid HTTP origin")
-    parts = urlsplit(resolved)
-    return f"{parts.scheme}://{parts.netloc}"
+    return canonical_http_origin(url)
 
 
 class AuthContextStore:
@@ -204,3 +201,12 @@ class AuthContextStore:
             return self._contexts[context_id]
         except KeyError as exc:
             raise AuthContextError(f"unknown auth context: {context_id}") from exc
+
+
+__all__ = (
+    "OPERATOR_PHP_AUTH_CONTEXT_ID",
+    "AuthContextError",
+    "AuthContextStore",
+    "canonical_http_origin",
+    "validate_php_session_value",
+)

@@ -140,6 +140,7 @@ class _ManagedRun:
     ended_at: str = ""
     error: str = ""
     future: Future[None] | None = None
+    engine_setup: Callable[[ExplorationEngine], None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.state = ExplorationState(run_id=self.run_id)
@@ -259,8 +260,11 @@ class RunManager:
         out_dir: Path | None = None,
         background: bool = False,
         documents: Mapping[str, bytes] | None = None,
+        engine_setup: Callable[[ExplorationEngine], None] | None = None,
     ) -> RunSnapshot:
         """Register and execute an isolated iterative run synchronously or in the background."""
+        if engine_setup is not None and not callable(engine_setup):
+            raise TypeError("engine_setup must be callable")
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         effective_run_id = run_id if run_id is not None else uuid4().hex
         if not isinstance(effective_run_id, str) or not re.fullmatch(
@@ -295,6 +299,7 @@ class RunManager:
                 objective=objective_spec,
                 run_dir=run_dir,
                 cancel_token=CancellationToken(),
+                engine_setup=engine_setup,
             )
             run_dir.mkdir(parents=True, exist_ok=True)
             if (
@@ -460,6 +465,7 @@ class RunManager:
                 RunDB(entry.events_path).publish_summary(entry.result)
 
             if entry.future is not None and entry.future.cancel():
+                entry.engine_setup = None
                 with publication(entry.events_path):
                     publish_queued_cancel()
                 entry.done_event.set()
@@ -911,6 +917,14 @@ class RunManager:
                     entry.active_intent_ids = active
 
             engine = self._factory(entry.objective, entry.run_dir)
+            with entry.lock:
+                setup = entry.engine_setup
+                entry.engine_setup = None
+            if setup is not None and not entry.cancel_token.is_cancelled():
+                try:
+                    setup(engine)
+                except Exception as exc:
+                    raise EngineError("private engine setup failed") from exc
             reports: Mapping[str, str] = {}
             events_path = str(entry.events_path)
             published = False
@@ -1047,6 +1061,8 @@ class RunManager:
                 )
                 RunDB(entry.events_path).publish_summary(entry.result)
         finally:
+            with entry.lock:
+                entry.engine_setup = None
             try:
                 if self._on_run_cleanup is not None:
                     self._on_run_cleanup(entry.run_dir)

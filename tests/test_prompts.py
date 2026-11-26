@@ -144,7 +144,14 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     guidance = load_prompt("planner/sqli_guidance.md") + "\n"
     prompt = model.calls[0][0][0].content
     assert prompt.count(guidance) == 1
-    prefix, schema = prompt.replace(guidance, "").split("\nSchema: ")
+    bola_guidance = (
+        'For an assigned BOLA/IDOR object-level authorization check, select '
+        'profile_id="bola_idor" when it appears in the schema. Keep the selected '
+        "task's tools within the catalog and the needed request scope; the profile "
+        "does not grant HTTP approval.\n"
+    )
+    assert prompt.count(bola_guidance) == 1
+    prefix, schema = prompt.replace(guidance, "").replace(bola_guidance, "").split("\nSchema: ")
     baseline_prefix, baseline_schema = BASELINE["plan"].split("\nSchema: ")
     assert prefix.startswith(baseline_prefix + "\nFor standards reporting,")
     assert "If no baseline was supplied, standards coverage is not assessed." in prefix
@@ -152,8 +159,10 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     baseline_data, baseline_end = json.JSONDecoder().raw_decode(baseline_schema)
     task_properties = schema_data["properties"]["tasks"]["items"]["properties"]
     assert set(task_properties.pop("profile_id")["enum"]) == {
-        "general", "sqli_proof", "sqli_exposure", "document_summary", "document_comparison",
+        "general", "bola_idor", "sqli_proof", "sqli_exposure",
+        "document_summary", "document_comparison",
         "capture_graph_review",
+        "file_download_proof",
     }
     assert schema_data == baseline_data
     assert schema[schema_end:] == baseline_schema[baseline_end:]

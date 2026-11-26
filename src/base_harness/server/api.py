@@ -225,6 +225,9 @@ def _serialize_snapshot(snap: RunSnapshot) -> dict[str, Any]:
 def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     payload = _sanitize_json(result, strip_paths=True)
     assert isinstance(payload, dict)
+    for artifact in payload.get("worker_artifacts", {}).values():
+        if isinstance(artifact, dict) and isinstance(artifact.get("result"), dict):
+            artifact["result"].pop("verified_xss_executions", None)
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code

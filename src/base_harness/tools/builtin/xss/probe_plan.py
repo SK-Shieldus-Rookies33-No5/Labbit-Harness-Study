@@ -1,4 +1,4 @@
-"""Build one bounded XSS probe from a same-run benign marker response.
+"""Build one bounded XSS probe from a same-worker benign marker response.
 
 Planning is read-only. The caller must execute the returned request through the
 normal HTTP Tool and then collect browser evidence before asking a verifier for
@@ -481,10 +481,10 @@ def xss_probe_plan_tool(
         if not _MARKER.fullmatch(marker) or not _STORED_NAME.fullmatch(parameter):
             return review("XSS_INVALID_INPUT", "유효한 고유 마커와 query 파라미터 이름")
         if call_id not in context.evidence_ids:
-            return review("XSS_MARKER_RECORD_MISSING", "같은 실행의 기준 조회 HTTP 호출")
+            return review("XSS_MARKER_RECORD_MISSING", "같은 워커 실행의 기준 조회 HTTP 호출")
         record = store.get(context.run_id, call_id)
         if record is None:
-            return review("XSS_MARKER_RECORD_MISSING", "같은 실행의 기준 조회 HTTP 기록")
+            return review("XSS_MARKER_RECORD_MISSING", "같은 워커 실행의 기준 조회 HTTP 기록")
         request = record.get("request") or {}
         read_url = request.get("url")
         if request.get("method") != "GET" or not isinstance(read_url, str):
@@ -658,10 +658,10 @@ def xss_probe_plan_tool(
         if not _MARKER.fullmatch(marker) or not _NAME.fullmatch(parameter):
             return review("XSS_INVALID_INPUT", "유효한 고유 마커와 query 파라미터 이름")
         if call_id not in context.evidence_ids:
-            return review("XSS_MARKER_RECORD_MISSING", "같은 실행의 성공한 마커 HTTP 호출")
+            return review("XSS_MARKER_RECORD_MISSING", "같은 워커 실행의 성공한 마커 HTTP 호출")
         record = store.get(context.run_id, call_id)
         if record is None:
-            return review("XSS_MARKER_RECORD_MISSING", "같은 실행의 저장된 마커 HTTP 기록")
+            return review("XSS_MARKER_RECORD_MISSING", "같은 워커 실행의 저장된 마커 HTTP 기록")
         request = record.get("request") or {}
         url = request.get("url")
         if request.get("method") != "GET" or not isinstance(url, str):
@@ -1145,8 +1145,10 @@ def xss_probe_plan_tool(
         name="xss_probe_plan",
         description=(
             "Read-only XSS probe planner. Derives bounded vetted reflected GET query or DOM "
-            "query/fragment-query probe from a same-run benign-marker record on an "
-            "operator-confirmed repeat-safe target. Expanded plans reference that source "
+            "query/fragment-query probe from a successful benign-marker HTTP call in this "
+            "same worker run; previous-worker call IDs are provenance only. The target must "
+            "be operator-confirmed repeat-safe. Core (default) accepts max_probes 1..3; "
+            f"expanded accepts 1..{MAX_EXPANDED_PROBES}. Expanded plans reference the source "
             "record URL for exact marked-value replacement rather than repeating long URLs. "
             "Stored GET planning additionally "
             "requires an operator-declared write target, baseline read and exact approval."
@@ -1170,6 +1172,19 @@ def xss_probe_plan_tool(
             },
             "required": ["mode", "marker_call_id", "marker", "parameter"],
             "additionalProperties": False,
+            "allOf": [
+                {
+                    "if": {"properties": {"payload_portfolio": {"const": "core"}}},
+                    "then": {"properties": {"max_probes": {"maximum": 3}}},
+                },
+                {
+                    "if": {"properties": {"mode": {"const": "stored"}}},
+                    "then": {"properties": {
+                        "max_probes": {"const": 1},
+                        "payload_portfolio": {"const": "core"},
+                    }},
+                },
+            ],
         },
         handler=handler,
     )
