@@ -1,7 +1,7 @@
 # 이미 수집된 증거의 오프라인 평가·복원·보고
 작성 일시: 2026-11-26 17:10 KST (UTC+09:00)
 
-수정 일시: 2026-11-26 18:18 KST (UTC+09:00)
+수정 일시: 2026-11-26 20:25 KST (UTC+09:00)
 
 ## 범위와 기준 상태
 
@@ -15,9 +15,9 @@
 | --- | --- | --- |
 | R1 | 오프라인 평가기 | 고정 템플릿에 없는 목표도 저장된 증거로 평가한다. 실행·도구·외부 통신은 0건이며 원본 DB 바이트가 보존된다. |
 | R2 | 계획 작성기와 독립 검토기 | 필수 조건 누락, 범위 확장, 캡처 비활성화, 검토 불능을 거부한다. 거부 시 평가 ID와 평가 DB가 없고 비공개 감사에 결과가 남는다. 승인 사례에서는 계획이 첫 수신증보다 먼저 고정된다. |
-| R3 | 수신증 저장소와 정산기 | 타 실행 인용, 없는 키, 변경된 바이트, 중복·늦은 수신증, 부모 해시 불일치, 단계 판단 불일치를 각각 거부한다. 같은 원본 실행의 유효한 인용과 일치하는 검토가 달성되는 대조군을 둔다. |
+| R3 | 수신증 저장소와 정산기 | 타 실행 인용, 없는 키, 변경된 바이트, 중복 수신증, 부모 해시 불일치, 단계 판단 불일치를 검사한다. 마감 후 제출과 취소 확정 뒤 마감 전 제출이 판정을 바꾸지 않는지 대조한다. 같은 원본 실행의 유효한 인용과 일치하는 검토가 달성되는 대조군을 둔다. |
 | R4 | 정산기와 보고기 | 합의와 출처 검사를 통과한 달성은 `model_reviewed`로 표시한다. 증거 내용의 진실성과 적대적 문구에 대한 모델 오류 가능성을 보고서에 기록한다. |
-| R5 | 원본 사실 가져오기와 정산기 | 원본 실패·취소·기한·미완료 작업과 평가 실패·취소를 구분한다. 원본 `completed`에서 평가를 취소해도 원본 종료 세 필드는 그대로이며 게시된 평가 판정은 `incomplete`다. 사전 기록된 대안 완료, 취소와 게시의 경합, `unfinished` 불일치 및 두 모델 호출의 시간 초과를 각각 검사한다. |
+| R5 | 원본 사실 가져오기와 정산기 | 원본 실패·취소·기한·미완료 작업과 평가 실패·취소를 구분한다. 원본 `completed`에서 평가를 취소해도 원본 종료 세 필드는 그대로이며 게시된 평가 판정은 `incomplete`다. 사전 기록된 대안 완료, v2 축약·생략, 종료 사실 불일치, 모델 접수와 취소의 양방향 경합 및 호출 시간 초과를 검사한다. |
 | R6 | 게시기와 복원 조회기 | 닫힌 SQLite를 원래 폴더와 분리해 모델과 네트워크 없이 조회한다. 최초 리비전 0과 정정 리비전의 `export` 바이트, 회고·리비전 조회의 결정과 인용, 과거 v2 호환 및 거부 사례는 [R6 복원 기대값](#r6-복원-기대값)에 대조한다. |
 | R7 | 공개 투영기와 비공개 감사 저장소 | 등록된 원값 및 지원 변형이 별도로 발행한 **평가 아카이브**의 모든 공개 테이블과 게시 리비전에 없어야 한다. 승인된 입력 DB는 원래 바이트를 보존한다. 모델이 비밀을 반복하는 사례와 정상 사본이 남는 사례를 대조한다. 비공개 캡처가 꺼져 있으면 설정 단계에서 거부한다. |
 | R8 | 정정기와 게시기 | 하향 정정 및 허용되는 재확인이 새 리비전을 남긴다. 하향 이후 승격, 오래된 부모, 일치하지 않는 공개 투영은 거부한다. 정정문 원문과 감사 키는 공개 아카이브에서 발견되지 않는다. |
@@ -61,39 +61,66 @@
 
 인용 키는 정확히 `{kind, id, worker_run_id}`다. `traffic`의 `id`는 거래 ID, `snapshot`의 `id`는 스냅샷 ID이며 각각 원본에 귀속된 워커 ID를 보존한다. 원본이 실행 단위로 명시한 스냅샷은 `worker_run_id: null`을 쓴다. 워커 귀속 누락을 `null`로 치환하지 않는다. `worker_summary`의 `id`와 `worker_run_id`는 동일한 원본 워커 실행 ID다.
 
+승인 보고기는 선택 리비전 JSON의 최상위 `reviewed_evidence_supply`에 정확히 `traffic`, `snapshot`, `worker_summary` 세 키를 기록한다. 종류별 값은 `{status, items}`이며 `status`는 `complete`, `partial`, `unavailable`이다. 지시하는 범위는 기수집 마스킹 공개 자료의 선택 리비전이다. `complete`의 빈 목록은 확인된 빈 집합이고 `unavailable`은 빈 목록을 요구한다. 가져오기는 `partial`의 확인된 사본을 보존하고 `partial`·`unavailable`을 `omitted_kinds`에 기록한다.
+
+승인 게시기는 마감에 선택한 공개 거래 행과 리비전 참조를 함께 게시한다. `traffic` 항목은 `{id, worker_run_id, sha256}`다. 가져오기는 선택 리비전의 공급 목록이 지정한 동일 원본 실행·소유 워커·거래 행의 `traffic_entries.record_json`만 읽어 `H(C(parse(record_json)))`를 대조한다. 게시기가 마감 귀속을 확정하고 권한 있는 감사자가 원 접수 기록을 대조한다. 다른 두 종류 항목은 `{id, worker_run_id, sha256, data}`다. 가져오기는 `H(C(data))`, 원본·워커 귀속, 종류별 키 유일성을 확인한다. 항목은 ID·워커 ID 순이며 실행 단위 스냅샷의 `null`은 문자열보다 앞선다. 승인의 `work_records`는 작업 충족을 확인하고, 평가 인용은 위 공급에 귀속한다. v2는 선택 리비전의 공개 요약·스냅샷과 그 요약의 거래 ID·워커 ID 또는 스냅샷의 거래 참조를 사용한다. [입력별 증거 공급과 검증](../engineering/settlement-assessment-design.md#공개-투영과-보관-책임)
+
+승인 원본 생산자는 사본당 16 KiB와 세 종류 합계 256건을 적용한다. 한도로 후보를 줄이면 종류 순서 `traffic`, `snapshot`, `worker_summary`와 종류 내 정렬에 따라 게시 항목을 선택하고 줄어든 종류를 `partial)로 기록한다. 가져오기는 광고 항목 자체의 한도 초과·누락·혼입·해시 불일치와 공급 구조 위반을 `assessment_source_invalid`로 처리한다. 검증된 `partial` 목록은 가져오고 미공급 범위를 기록한다. 정정은 최초 공급과 원본 해시를 보존한다.
+
 `traffic` 바이트는 평가 DB에 먼저 저장한 `traffic_entries.record_json`을 파싱한 뒤 `C`로 직렬화한다. `snapshot`과 `worker_summary`는 선택한 원본 게시 리비전에서 가져와 같은 공개 투영으로 만든 `C` 바이트다. 공개 사본은 `reviewed_evidence_copies(run, kind, id, worker_run_id, sha256, data BLOB)`에 저장한다. 실행 내 동일 인용 키는 `null`을 포함해 하나만 허용한다. SQLite에는 `worker_run_id IS NULL` 행의 `(run, kind, id)`와 `worker_run_id IS NOT NULL` 행의 `(run, kind, id, worker_run_id)`를 각각 고유 부분 인덱스로 강제한다. 사본 행과 매니페스트 수신증을 한 SQLite 트랜잭션으로 기록한다. 정산기와 복원 조회기는 저장한 사본 `data`의 해시와 매니페스트를 대조한다. `traffic`은 거래 행에서 다시 계산한 바이트와도 일치해야 한다. 세 종류 모두 **평가 아카이브의 해당 공개 리비전 JSON**에 담긴 사본을 다시 정규화한 바이트와 일치해야 한다. 닫힌 평가 DB에서 동일 바이트를 다시 읽을 수 있어야 유효한 인용이다.
 
-사본은 한 건당 16 KiB 이하, 매니페스트는 최대 256건이다. 크기 초과 또는 안전한 공개 투영 실패 시 해당 사본을 제외한다. 나머지 후보가 256건을 넘으면 매니페스트 `items`를 비우고 후보가 있던 모든 종류를 누락으로 기록한다. 제외된 사본의 종류는 `omitted_kinds`에 기록한다. 필수 단계의 허용 종류와 겹치는 `omitted_kinds`가 있으면 다른 우선 사유가 없는 경우 `insufficient_evidence`다. 선택 리비전에서 증거를 부분 조회한 경우에는 그 사실을 보고서에 표시하고, 완전성을 확인할 수 없는 종류도 `omitted_kinds`에 기록한다.
+유효한 원본을 가져온 뒤 평가 투영기는 범위와 마스킹을 적용하고 평가 사본당 16 KiB와 매니페스트 256건을 검사한다. 크기 초과 또는 안전한 공개 투영 실패 시 해당 사본을 제외한다. 평가 후보가 256건을 넘으면 매니페스트 `items`를 비우고 후보가 있던 모든 종류를 누락으로 기록한다. 제외된 사본의 종류는 `omitted_kinds`에 기록한다. 필수 단계의 허용 종류와 겹치는 `omitted_kinds`가 있으면 다른 우선 사유가 없는 경우 `insufficient_evidence`다. 선택 리비전에서 증거를 부분 조회한 경우에는 그 사실을 보고서에 표시하고, 완전성을 확인할 수 없는 종류도 `omitted_kinds`에 기록한다.
 
 사후 평가 모델은 승인 계획, 동일한 공개 사본과 인용 키를 받아 단계별 `met`·`unmet`·`unknown`을 제안한다. 독립 검토 모델은 새 문맥에서 원 목표, 승인 계획, 같은 사본 및 평가의 제한된 투영을 비교한다. 근거 본문은 두 모델 모두 지시가 담길 수 있는 불신 데이터로 받는다. 도구 권한과 외부 통신은 차단된다. 운영자는 평가 요청 JSON의 `assessment.assessment_budget_s`에 양의 유한 초를 숫자로 지정한다. 평가기는 설정 단계에서 값을 확인해 비공개 요청 감사에 기록한다. 두 호출은 이 예산을 절반씩 나누고 전후에 취소를 확인한다. 예산은 원본 엔진의 `finalize_reserve_s`와 독립적이다. 호출 불능, 제한 시간 초과 또는 취소를 `phases`에 기록한다. 평가기에 정산 권한이 있고, 모델의 자유 서술은 비공개 감사 기록에만 남는다.
 
-모든 수신증은 정확히 `{version, run_id, plan_id, parent_sha256, payload}`의 정규 바이트다. 이름은 `receipts.artifact`에 기록한다. 한 수신증은 최대 1 MiB, 실행당 제출 기록은 최대 4096개다. `origin == run_id`, `completed == true`, 정확한 제출 해시, 고정 버전·계획 ID를 검사한다. 부적합하거나 마감 후 도착한 제출은 시도 메타데이터만 남기며 `data=b""`로 기록한다. 공개 `receipts`에서는 거부된 입력의 자유 텍스트를 내보내지 않는다.
+모든 수신증은 정확히 `{version, run_id, plan_id, parent_sha256, payload}`의 정규 바이트다. 이름은 `receipts.artifact`에 기록한다. 한 수신증은 최대 1 MiB, 실행당 공개 제출 기록은 최대 4096개다. `origin == run_id`, `completed == true`, 정확한 제출 해시, 고정 버전·계획 ID를 검사한다. 평가 v1의 공개 `receipts.disposition`은 `accepted`, `rejected`, `late_receipt`다. 거부·늦은 행은 `data=b""`와 고정 메타데이터만 공개한다. 이름은 허용 이름 또는 빈 문자열이며 `claimed`에는 실제 제출 바이트의 SHA-256을 보관한다. 정화 전 필드와 제출이 주장한 해시는 접근 제한 감사의 재전송 대조 기록에 둔다.
 
-평가기는 최초 제출 전에 논리적 제출마다 무작위 16바이트를 32자리 소문자 16진 ID로 인코딩해 감사에 기록하고, `receipts.attempt`에 저장한다. 동일 제출을 재전송할 때는 같은 ID를 사용한다. 저장소는 기존 `(run, attempt)`가 있으면 재전송 바이트의 해시를 계산해 제출 해시와 대조하고, 최초 행의 `artifact`·`origin`·`completed`·제출 해시도 같을 때 최초 처리 결과를 반환한다. 같은 ID의 재전송이 이 검사를 통과하지 못하면 비공개 감사에 `receipt_invalid`를 기록하고 기존 행을 보존한다. ID 형식 검사, 기존 행 조회 및 신규 행 기록은 한 쓰기 트랜잭션에서 수행한다. 새 ID의 제출에는 마감 및 이름 중복 검사 규칙을 적용한다. `attempt`는 수신증 봉투 및 해시 입력과 별도의 저장 메타데이터다.
+평가기는 최초 제출 전에 논리적 제출마다 무작위 16바이트를 32자리 소문자 16진 ID로 인코딩해 감사에 기록하고, `receipts.attempt`에 저장한다. 제출 ID는 봉투나 봉투 해시의 입력에 속하지 않는다. 평가 v1 DB는 `UNIQUE(run, attempt)`와 `artifact='reviewed_terminal_facts' AND disposition='accepted'`의 `UNIQUE(run)` 부분 인덱스를 요구한다. v2의 워커 시도 값은 기존 규칙을 적용한다.
+
+수신증 저장소는 ID 검사와 기존 행 확인을 신규 처리보다 먼저 한다. 같은 ID에 이름·`origin`·`completed`·제출 해시 및 실제 바이트의 해시가 일치하면 최초 처리 결과를 반환한다. 감사에만 남긴 유효 ID도 동일 요청에는 최초 결과를 반환한다. 같은 ID의 다른 입력은 비공개 감사에 `receipt_invalid`를 남기고 기존 행을 보존한다. 평가 상태·마감 확인, 기존 공개 행 조회 및 새 공개 행 기록은 같은 SQLite 쓰기 트랜잭션에 속한다.
+
+| 신규 제출 경계 | 처리 |
+| --- | --- |
+| 마감 후 | 공개 용량이 남으면 `late_receipt` 행을 기록하고, 가득 찼으면 비공개 감사에만 남긴다. |
+| 마감 전 취소·실패 커밋 뒤 평가·검토 결과 | 해당 평가·호출의 새 모델 결과는 결과 바이트 검사 전에 제외한다. 공개 행을 추가하지 않고, 잠금 해제 후 비공개 감사에 `receipt_after_evaluation_end`를 기록한다. 부모·순번·호출 상태·`validations`는 그대로다. |
+| 마감 전 일반 제출 기록 4095개 이후 | 게시기의 유효 종료 수신증을 위해 마지막 슬롯을 예약한다. 이후 일반 제출은 공개 행 없이 비공개 감사에 `receipt_limit_exceeded`를 기록한다. |
+| 마감 전 수락·거부 | 계약을 통과한 행은 `accepted`와 정규 바이트를 기록한다. 새 ID의 이름 중복, 부모·순서·봉투·해시 위반은 `rejected`와 `receipt_invalid` 비공개 감사를 남긴다. 취소·실패 확정 뒤의 새 모델 결과에는 위 비공개 감사 전용 규칙을 적용한다. 게시기만 최초 게시 트랜잭션에서 종료 수신증을 수락하며, 그 순번은 바로 다음 순번이다. |
 
 | `artifact` | 정확한 `payload` | 기록 조건 |
 | --- | --- | --- |
 | `reviewed_evidence_manifest` | `{items, omitted_kinds}`. `items`의 항목은 `{kind, id, worker_run_id, sha256}`이며 동일 키 중복은 금지한다. `omitted_kinds`는 중복 없는 증거 종류 배열이다. | 항상 첫 수신증 |
 | `reviewed_assessment` | `{manifest_sha256, steps, exchange_commitment}`. 단계는 `{step_id, status, citations}`이며 계획 순서로 각 단계가 한 번 나온다. 단계당 인용은 중복 없이 최대 32개다. `manifest_sha256`은 매니페스트 수신증 전체 바이트의 해시다. 개별 사본 해시는 매니페스트에 있다. | `phases.assessment == ok` |
 | `reviewed_review` | `{assessment_sha256, accepted, steps, exchange_commitment}`. `assessment_sha256`은 평가 수신증 전체 바이트의 해시다. 단계는 `{step_id, accepted, status, citations}`이며 평가와 같은 순서다. `accepted`는 boolean이다. | 두 단계의 `phases`가 모두 `ok` |
-| `reviewed_terminal_facts` | `{status, stop_reason, required_work, phases, evaluation_status}`. 처음 세 필드는 고정 원본에서 가져온다. `required_work`는 선택한 원본 게시 결정의 `unfinished`에서 복사한 작업 키를 정렬하고 중복 제거한 배열이다. `phases`는 `{assessment, review}`다. | 항상 마지막 수신증 |
+| `reviewed_terminal_facts` | `{status, stop_reason, required_work, phases, evaluation_status}`. 처음 세 필드는 가져오기가 `runs.source_terminal_facts`에 확정한 원본 종료 사실이다. `required_work`는 이 절 아래의 정산 규칙에서 정의한 정렬·중복 제거 배열이다. `phases`는 `{assessment, review}`다. | 항상 마지막 수락 수신증 |
 
-`phases`의 각 값은 `ok`, `timeout`, `unavailable`, `cancelled` 중 하나다. `ok`는 검증할 수 있는 형식의 모델 결과가 있다는 뜻이므로 검토의 의미상 거부도 `ok`와 `accepted=false`로 표현한다. 평가 단계가 `ok`가 아니면 검토를 건너뛴다. 이 경우 취소가 관찰됐으면 검토는 `cancelled`, 그 밖에는 `unavailable`이다. `evaluation_status`는 게시 후보를 확정할 때의 평가기 상태로 `completed`, `cancelled`, `failed` 중 하나다. 모델의 제한 시간 초과나 호출 불능을 정상적으로 정산할 수 있으면 `completed`이며 해당 한계는 `phases`에 남는다. 두 호출 완료 뒤 취소·실패가 게시보다 먼저 확정되면 이미 얻은 `ok`와 모델 수신증을 보존하고 `evaluation_status`에 반영한다.
+`phases`의 게시값은 `ok`, `timeout`, `unavailable`, `cancelled` 중 하나다. `ok`는 검증할 수 있는 형식의 모델 결과가 있다는 뜻이므로 검토의 의미상 거부도 `ok`와 `accepted=false`로 표현한다. 실제 호출 결과와 수락한 수신증은 보존한다. 처리기는 평가 종료 상태와 같은 쓰기 트랜잭션에서 미완결·미시작 호출을 닫는다. 평가가 `ok`가 아니어서 건너뛴 검토를 포함해, 닫을 호출은 취소가 관찰됐으면 `cancelled`, 그 밖에는 `unavailable`이다. 최초 게시 전 취소가 관찰되면 먼저 `unavailable`로 닫은 생략 검토를 `cancelled`로 맞춘다. 모델의 제한 시간 초과나 호출 불능을 정상 정산하면 `evaluation_status=completed`이며 해당 한계는 `phases`에 남는다. 게시기와 조회기는 DB의 두 확정 호출 값이 종료 수신증과 JSON에 일치하는지 대조한다.
 
-각 부모는 순서상 직전에 **실제로 수락되어 기록된 수신증**의 `H(C(...))`다. 마지막 종료 수신증을 수락한 뒤 새 수신증을 수락하지 않는다. 정산은 그 종료 수신증의 순번을 `cutoff`로 고정하고 `seq <= cutoff`인 수락 행만 선택한다. 중단으로 종료 수신증이 없으면 `cutoff`를 고정하지 않고 게시 후보를 거부한다. 수락 행의 최대 순번으로 대체하지 않는다. 평가기는 평가 ID와 `receipt_invalid`를 비공개 감사에 남긴다. 최초 헤드가 생성되지 않으므로 게시 조회는 `revision_not_found`다. 이름 중복, 순서 위반, 잘못된 해시, 필수 수신증 결손 또는 `phases`와 수신증 존재 여부의 불일치는 `receipt_invalid`다. `validations`에 네 이름을 모두 기록한다. `valid`는 유효한 단일 수신증, `missing`은 `phases`에 맞는 생략, `invalid`는 계약 위반이다. `selected`에는 유효한 단일 수신증의 해시만 넣는다. 새 ID의 제출이 마감 뒤 도착하면 기록은 남아도 선택·결정·리비전은 바뀌지 않는다.
+각 부모는 직전에 **실제로 수락되어 기록된 수신증**의 `H(C(...))`다. 정산기는 수락 종료 행의 순번을 `cutoff`로 고정한다. `seq <= cutoff`의 `accepted`로 체인을 구성하고 같은 경계의 `rejected`로 위반을 확인한다. 단일 수락 종료 행을 확정할 수 없으면 게시 후보를 거부하고 마감은 비워 둔다. 평가기는 평가 ID와 `receipt_invalid`를 비공개 감사에 남기며 조회는 `404 revision_not_found`다. 이름 중복, 순서 위반, 잘못된 해시, 필수 수신증 결손 또는 `phases`와 수신증의 불일치는 `receipt_invalid`다. `validations`에 네 이름을 모두 기록한다. `valid`는 유효한 단일 수신증, `missing`은 `phases`에 맞는 생략, `invalid`는 계약 위반이다. 거부가 있었던 이름은 이후 새 ID로 유효한 행을 수락해도 `invalid`다. 거부 행의 이름이 비어 있으면 `reviewed_terminal_facts`를 `invalid`로 표시한다. `selected`에는 `valid`인 해시만 넣는다. 마감 후 행과 감사 전용 결과는 정산 입력에서 제외한다.
 
 ## 정산 권한과 `model_reviewed` (D4–D5, X1, X3, X6, G3, G4, G9)
 
-가져오기 구성요소는 원본의 게시 종료 상태·종료 사유·필수 작업 이력을 가져온다. 미완료 필수 작업을 이후의 성공으로 해소할 수 있는 경우는 원본에서 이미 선언한 대안 ID가 완료된 경우뿐이다. 평가 모델이나 운영자 정정으로 대안을 추가할 수 없다. `settle(status, stop_reason, unfinished=…)`와 공개 결정의 이 세 값은 항상 가져온 원본 종료 상태·사유·미완료 필수 작업이다. 원본 상태는 입력 파일 고정 시 확정한다. 평가기의 취소·실패와 게시 트랜잭션은 최종 상태 확정 구간에서 직렬화한다. 게시 전에 확정된 취소·실패는 별도 `evaluation_status`에 반영하고 후보를 렌더링·검증한다. 종료 수신증 수락과 최초 결정·리비전은 같은 게시 트랜잭션에서 확정한다. 게시 후 도착한 평가 취소는 비공개 감사에만 남긴다.
+가져오기 구성요소는 승인된 파일의 선택 리비전과 결합된 게시 결정에서 `status`·`stop_reason`을 가져오고 작업 집합을 아래 규칙으로 확정한다. `settle(status, stop_reason, unfinished=…)`, 공개 결정, 종료 수신증은 그 같은 세 값을 사용한다. 공개 결정의 `unfinished`와 종료 수신증의 `required_work`에 담기는 정렬·중복 제거 작업 키는 미완료와 v2 취소·실패에서 충족을 확인하지 못한 작업을 포함한다. 보고기는 충족 미확인 근거를 표시한다. 필수 작업 완료에는 원본에서 미리 선언한 대안만 인정한다.
+
+| 원본 조건 | 작업 집합 확정 |
+| --- | --- |
+| 승인 실행 | 선택 리비전의 공개 선언·`work_items` 및 마감 내 귀속 근거를 대조하고, 기계적 미충족 집합과 명시 `unfinished`가 일치하면 그 집합을 사용한다. |
+| v2 `completed` | 전체 보고서에서는 선택 리비전의 공개 완료·미완료 기록에서 충족 키를 확인한다. 명시 `unfinished`는 재계산 집합과 일치해야 한다. 생략은 재계산 집합이 비었을 때 수용한다. `publish_summary()`의 축약 리비전은 빈 선언과 유효 게시 결정이 있을 때 수용한다. |
+| v2 `cancelled`·`failed` | 유효 게시 결정의 명시 `unfinished`와 공개 자료에서 충족을 확인하지 못한 선언 키의 합집합을 사용한다. 축약에서는 선언 키 전체를 충족 미확인으로 본다. |
+
+가져오기는 `unfinished`의 선언 외 키, 손상·귀속 오류, 완료 원본의 불일치와 검증 불능을 평가 ID·DB를 만들기 전에 `assessment_source_invalid`로 반환한다. 고정 뒤에는 평가 DB의 봉투·수신증 계약을 정산 규칙 2로 검사한다. [v2 전체·축약의 구체적 검사](../engineering/settlement-assessment-design.md#v2-전체-보고서와-축약-영수증)
+
+평가 v1의 새 DB는 생성 DDL에서 `runs.source_terminal_facts TEXT NOT NULL`, `runs.evaluation_status TEXT`, `runs.evaluation_phases TEXT NOT NULL`을 정의한다. 가져오기는 초기화 트랜잭션에서 봉투와 함께 `C({status, stop_reason, required_work})`, SQL `NULL`, `C({assessment:null, review:null})`를 각각 기록한다. 초기화 재개는 고정 사실·봉투·해시를 대조하고 적법하게 진행한 호출 상태와 확정 상태를 보존한다. 과거 DB는 기존 스키마로 읽는다. 취소·실패, 모델 결과 접수와 최초 게시를 같은 평가 SQLite 쓰기 잠금으로 직렬화한다. 게시보다 먼저 확정한 취소·실패는 모델 결과를 보내지 않은 경우와 같은 공개 정산 입력을 유지한다. 게시 후 취소는 비공개 감사에 남긴다.
 
 정산 우선순위는 아래 순서다. 동일 원인군에서 여럿이 성립하면 먼저 적힌 코드를 사용한다. `status=completed`에서 달성이 차단되면 `assessment`와 `objective_outcome`은 `incomplete`다.
 
 1. `settle.status`가 `cancelled` 또는 `failed`이면 그 생명주기와 같은 `objective_outcome`을 게시한다. `assessment=incomplete`, `assurance=none`, `reason=lifecycle_not_achievable`이다. 이 규칙에는 고정 입력에 기록된 원본 종료 상태를 사용한다. 수신증 오류는 별도로 `validations`와 감사 기록에 남긴다.
-2. `settle.status=completed`에서 종료 수신증의 `status`·`stop_reason`이 원본과 다르거나 `unfinished`의 정규화된 ID 집합이 `required_work`와 다르면 `receipt_invalid`다. `evaluation_status`가 평가기의 확정 상태와 다르거나 고정 봉투·수신증·체인 계약이 깨져도 같은 코드를 사용한다.
+2. `settle.status=completed`에서 종료 수신증의 `status`·`stop_reason`·`required_work`가 가져오기가 고정한 세 값과 다르면 `receipt_invalid`다. `evaluation_status` 또는 `phases`가 평가기의 확정 상태와 다르거나 고정 봉투·수신증·체인 계약이 깨져도 같은 코드를 사용한다.
 3. 달성 가능한 `stop_reason`은 `planner_completed`, `verified_goal_achieved`, `permission_recovery_completed` 세 값뿐이다. 그 밖의 사유는 `lifecycle_not_achievable`이다. `planner_completed`는 이 경계를 통과할 수 있는 종료 사유이며, 단계 달성은 아래 규칙에 따른다.
 4. 남은 필수 작업이 있으면 `required_work_unfinished`다. 인용의 키·귀속·종류가 유효하지 않으면 `citation_invalid`, 저장된 공개 바이트와 인용 해시가 다르면 `citation_hash_mismatch`다.
 5. `evaluation_status=cancelled`이면 `evaluation_cancelled`, `evaluation_status=failed`이면 `evaluation_failed`다. 원본이 `completed`이면 둘 다 `assessment=incomplete`, `objective_outcome=incomplete`, `assurance=none`으로 게시한다. 그 외에는 `phases.assessment`의 `timeout`은 `assessment_timeout`, `unavailable` 또는 `cancelled`는 `assessment_unavailable`이다. 검토에 같은 순서로 `review_timeout`, `review_unavailable`을 적용한다. 검토 전체나 필수 단계가 거부되면 `review_rejected`다. 수락한 단계에서 상태 또는 인용 배열이 평가와 정확히 일치하지 않으면 `assessment_disagreement`다.
-6. 합의한 필수 단계에 `unmet`·`unknown`이 있거나, `met`에 유효한 인용이 없거나, 필수 단계가 요구하는 증거가 제공 한도로 누락됐으면 `insufficient_evidence`다. 모든 필수 단계가 이 조건을 통과한 경우 `assessment=complete`, `objective_outcome=achieved`, `reason=""`, `assurance=model_reviewed`다.
+6. 합의한 필수 단계에 `unmet`·`unknown`이 있거나, `met`에 유효한 인용이 없거나, 필수 단계의 허용 증거 종류가 `omitted_kinds`와 겹치면 `insufficient_evidence`다. 모든 필수 단계가 이 조건을 통과한 경우 `assessment=complete`, `objective_outcome=achieved`, `reason=""`, `assurance=model_reviewed`다.
+
+접수 경합 인수 사례에서 취소·실패를 먼저 확정하면 새 모델 결과를 보낸 경우와 보내지 않은 대조군의 공개 수신증·`cutoff`·`validations`·판정은 같다. 결과가 먼저 유효하게 수락됐으면 해당 `ok`와 수신증을 보존한다. 실제 위반이 먼저 `rejected`로 기록됐으면 `receipt_invalid` 우선순위를 유지한다. 평가 시간 초과 뒤 미시작 검토는 정상 정산에서 `(timeout, unavailable)`, 게시 전 취소에서 `(timeout, cancelled)`다. 두 호출 모두 미시작인 취소는 `(cancelled, cancelled)`다. 복원 시 DB·종료 수신증·JSON이 같은 값을 반환하고 게시 후보의 `null`은 거부하는지 검사한다. [상세 인수 사례](../engineering/settlement-assessment-design.md#복원과-인수-시험)
 
 정산기는 같은 고정 계획·독립 검토 입력과 유효한 같은 실행 인용으로 필수 단계가 모두 충족됐다고 두 모델이 합의한 경우에만 `model_reviewed`를 부여한다. 이 보증의 기계적 범위는 출처·형식·바이트 및 작업 완료 확인이다. 원본 내용의 참·거짓과 자연어 성공 조건의 의미는 모델에 의존한다. 적대적 증거 문구가 두 모델의 판단을 동시에 오염시킬 수 있다. 이 한계를 결정과 함께 보고한다. 공개 결정과 단계의 보증 문자열은 계약 변경 시 공개 스키마에 등록한다. v1에서 결정의 비달성과 단계의 기본값은 `none`이다. v1이 발행하는 값은 `none`과 `model_reviewed`이며 `verifier_supported`와 `verifier_conflict`는 후속 계약에 예약한다. 모델이 보낸 보증 필드는 수락하지 않는다.
 
@@ -102,7 +129,7 @@
 ## 게시와 닫힌 DB 복원 (D3, X5, G1, G6)
 
 1. 보고기는 후보 결정과 해당 리비전의 JSON·Markdown을 메모리에서 렌더링한다. 공개 JSON에 평가 ID, 리비전 번호, 마스킹된 정규 사본 및 `settlement`를 담는다. 내장 `settlement`는 같은 리비전의 공개 결정 본문과 중첩 키 집합·JSON 값·값의 타입까지 일치해야 한다. `evaluation_status`와 정정 결정의 `correction`도 동일하게 담는다. 두 형식 모두 원본 종료 상태와 평가 종료 상태를 구분해 표시한다. Markdown에도 판정, 보증, 인용 키 및 사본 해시를 표시한다. 두 형식의 증거 참조와 JSON 사본의 바이트를 매니페스트 및 저장 사본과 비교한다.
-2. 게시기는 단일 SQLite 쓰기 트랜잭션에서 현재 헤드와 결정 부모·마감을 재검사한다. 결정 행, `runs.current`·마감, `public_reports`의 리비전·메타데이터·두 보고서 BLOB 및 `archive.head`를 함께 확정한다. v1 최초 게시 리비전은 `0`이고 이후 한 번에 1씩 증가한다. 메타데이터는 `decision_id`, `json_sha256`, `markdown_sha256`을 포함한다. `ReportRevisionMetadata`에는 선택 필드로 추가하고 보고서 이력 스키마를 `2`로 올린다. 기존 이력 스키마 `1`과 해당 필드가 없는 v2 리비전은 기존 경로로 읽는다. `decision_revision`은 그 결정 ID를 가진 가장 이른 게시 리비전이며 결정 본문에 포함하지 않는다.
+2. 게시기는 단일 SQLite 쓰기 트랜잭션에서 현재 헤드, 결정 부모·마감, 취소·실패를 포함한 평가 상태 및 호출 확정값을 재검사한다. 낡은 후보는 수락한 수신증과 인용을 보존한 채 재렌더링한다. 확정 평가 상태·종료 수신증·결정 행, `runs.current`·마감, `public_reports`의 리비전·메타데이터·두 보고서 BLOB 및 `archive.head`를 함께 확정한다. v1 최초 게시 리비전은 `0`이고 이후 한 번에 1씩 증가한다. 메타데이터는 `decision_id`, `json_sha256`, `markdown_sha256`을 포함한다. `ReportRevisionMetadata`에는 선택 필드로 추가하고 보고서 이력 스키마를 `2`로 올린다. 기존 이력 스키마 `1`과 해당 필드가 없는 v2 리비전은 기존 경로로 읽는다. `decision_revision`은 그 결정 ID를 가진 가장 이른 게시 리비전이며 결정 본문에 포함하지 않는다.
 3. 게시 후보가 아래 조건에 걸리면 트랜잭션을 롤백한다. 별도 트랜잭션에서 `alerts`에 평가 ID, 이미 계산한 후보 결정 ID(계산 전이면 `NULL`), 고정 코드를 쓴다. 결정·리비전과 마감은 기존 커밋 상태를 유지한다. 경합으로 헤드가 이동하면 승자의 게시를 보존하고 `publication_conflict`를 반환한다. 최초 게시 실패로 헤드가 없으면 게시 조회는 `revision_not_found`이고, 이미 커밋된 리비전은 계속 읽을 수 있다. 별도 오류 기록까지 실패할 때도 새 게시가 없다는 사실은 기존 헤드로 판별한다.
 4. 파일 출력이 필요하면 커밋 뒤 저장된 BLOB에서 임시 파일을 만들고 원자적 이름 변경으로 각 사본을 내보낸다. 저장 중단 뒤 파일을 다시 만들 때도 DB 바이트를 사용한다. 파일 존재 여부나 두 파일 사이의 갱신 시점은 게시의 기준이 아니다.
 
@@ -123,7 +150,7 @@
 
 복원 조회기는 닫힌 DB 또는 일관된 백업을 읽기 전용으로 연다. 원래 폴더, 사이드카, 모델, 네트워크 및 비공개 감사 저장소에 접근하지 않는다. 요청 리비전·실행·결정·부모 이력, 메타데이터 해시, 수신증 체인, 인용 사본과 JSON 투영을 대조한다. 필요한 경우 고정된 공개 사실로 정산 계산과 정정 이력을 검증하며 게시 판정의 권위는 게시 결정에 둔다. `export`는 `RunDB.report()`에서 읽은 요청 리비전·형식의 BLOB을 그대로 출력한다. 본문 표식과 정산·인용의 대조는 구조 검증 조회기에 속한다. 형식별 게시 한도 초과는 게시 롤백과 `publication_report_too_large`를 남긴다. 저장된 보고서의 조회 한도 초과는 `RunDB.report()`의 `report exceeds read limit` 또는 회고·리비전 조회의 `413 export_too_large`로 반환하며 DB에는 쓰지 않는다.
 
-`reviewed_evidence_copies`를 `run_db._PUBLIC_TABLES`에 등록하고 `_check_tables` 경로로 검사한다. v1 정산에서 이 테이블을 요구하며 과거 아카이브에서는 테이블이 없어도 기존 읽기 경로를 사용한다. `archive.version=1`을 유지하며 조회기는 과거의 이력 스키마 `1`과 새 이력 스키마 `2`를 읽는다. `RunDB.summary()`와 `run_db_cli summary`의 `missing_criteria`는 같은 버전별 규칙을 적용한다. 게시 결정이 있는 v1에는 빈 배열을 반환하고 수신증 누락·오류는 결정의 `validations`에 표시한다. 최초 게시 결정이 없는 v1은 게시 조회 오류로 처리한다. v2 요약에는 기존 규칙을 적용해 `validations`에서 `missing`인 이름의 정렬된 배열 또는 결정이 없을 때 `null`을 반환한다.
+`reviewed_evidence_copies`를 `run_db._PUBLIC_TABLES`에 등록하고 `_check_tables` 경로로 검사한다. 평가 v1의 구조 조회는 이 테이블과 `runs`의 세 평가 열을 요구한다. 판정·보고서의 원본 종료 사실과 평가 상태, 호출 상태를 각 열 및 마감의 종료 수신증에 대조한다. 과거 DB는 기존 읽기 경로를 사용한다. `archive.version=1`을 유지하며 조회기는 과거의 이력 스키마 `1`과 새 이력 스키마 `2`를 읽는다. `RunDB.summary()`와 `run_db_cli summary`의 `missing_criteria`는 같은 버전별 규칙을 적용한다. 게시 결정이 있는 v1에는 빈 배열을 반환하고 수신증 누락·오류는 결정의 `validations`에 표시한다. 최초 게시 결정이 없는 v1은 게시 조회 오류로 처리한다. v2 요약에는 기존 규칙을 적용해 `validations`에서 `missing`인 이름의 정렬된 배열 또는 결정이 없을 때 `null`을 반환한다.
 
 ### R6 복원 기대값
 
@@ -226,6 +253,8 @@ Pi는 `dev/integration`의 `ce3cbfdc810e8794f9d5a9b50b3c1462d5c8821e` 문서(SHA
 | N4 URL 인코딩 | 대·소문자 및 혼합 `%HH`, `%20`, 폼 쿼리의 `+`, 리터럴 `%2B`를 고정 입력으로 시험한다. 거래 사본과 파생 컬럼, 공개 봉투·수신증 및 모든 리비전에 등록값이 남는지 확인하며 안전한 URL이 남는 대조군을 둔다. | 설계에 반영, 구현 미검증 |
 
 ## 검증 상태와 남은 검토 쟁점
+
+Claude는 `ec5251a`에 고정한 `c218bbf` 평가 상세를 재검토했다. 보고서 SHA-256 앞 16자리는 `cc0fedab86bcacd0`이다. 이번 개정은 I1의 최초 마감 전 취소·실패 뒤 결과의 감사 전용 처리, v2 종료 사실, 거부와 종료 슬롯, 승인 공급의 바이트 검증을 상세 설계와 맞췄다. 미시작·생략 호출 확정은 `791b80b`를 따르고, 생성과 재개 검사는 이 계약에 결합했다. 승인·조회 공급의 대조 기준은 각각 `e06f7af`와 `54ad4bd`다. [평가 상세의 독립 검토 반영 기록](../engineering/settlement-assessment-design.md#독립-설계-검토-반영-기록)
 
 개정 설계의 독립 재검토와 후속 구현 검토는 각각 기준 커밋 또는 문서 해시, 지적 사항 및 반영 여부를 따로 기록한다.
 
