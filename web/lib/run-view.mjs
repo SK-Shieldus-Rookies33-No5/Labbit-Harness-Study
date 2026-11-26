@@ -34,9 +34,13 @@ export function lifecycleLabel(status) {
 
 export function currentOutcomeLabel(run) {
   if (run.is_terminal !== true || !terminal.has(run.status)) return null;
-  if (run.status !== "completed" && run.objective_outcome !== run.status) return "판정 확인 불가";
-  if (run.status === "completed" && !["achieved", "incomplete"].includes(run.objective_outcome)) {
-    return "판정 확인 불가";
+  return finalOutcomeLabel(run.status, run.objective_outcome) ?? "판정 확인 불가";
+}
+
+export function finalOutcomeLabel(status, outcome) {
+  if (!terminal.has(status)) return null;
+  if (status === "completed" ? !["achieved", "incomplete"].includes(outcome) : outcome !== status) {
+    return null;
   }
-  return outcomeLabels.get(run.objective_outcome) ?? "판정 확인 불가";
+  return outcomeLabels.get(outcome);
 }

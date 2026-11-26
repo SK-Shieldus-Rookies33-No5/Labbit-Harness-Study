@@ -7,7 +7,7 @@ const HOST = "127.0.0.1";
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 12_000;
 const STATUSES = new Set(["queued", "running", "cancel_requested", "completed", "cancelled", "failed"]);
-const RUN_PATH = /^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\/report\/revisions(?:\/(?:0|[1-9][0-9]{0,3})\/published\/(?:json|markdown))?)?$/;
+const RUN_PATH = /^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\/report\/revisions(?:\/(?:0|[1-9][0-9]{0,3})(?:\/published\/(?:json|markdown))?)?)?$/;
 const OUT = new URL("./out/", import.meta.url);
 
 function portFromEnv(name, fallback, minimum) {

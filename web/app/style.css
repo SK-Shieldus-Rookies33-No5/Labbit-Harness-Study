@@ -239,3 +239,78 @@ body {
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+.revision-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.875rem;
+}
+
+.revision-picker select {
+  padding: 0.4rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--card-foreground);
+  font: inherit;
+}
+
+.report-status,
+.report-fields {
+  margin: 1rem 0;
+}
+
+.report-markdown {
+  margin-top: 1rem;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem;
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.report-markdown > :first-child {
+  margin-top: 0;
+}
+
+.report-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1rem;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.report-markdown pre {
+  overflow-x: auto;
+  border-radius: var(--radius);
+  padding: 0.75rem;
+  background: var(--muted);
+}
+
+.report-markdown blockquote {
+  margin-left: 0;
+  padding-left: 1rem;
+  border-left: 2px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.report-table-scroll {
+  overflow-x: auto;
+}
+
+.report-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.report-markdown :is(th, td) {
+  padding: 0.35rem 0.65rem;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.report-markdown th {
+  background: var(--muted);
+}

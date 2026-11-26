@@ -8,6 +8,7 @@
 import * as React from "react";
 
 import { Card, CardContent, CardHeader, CardTitle } from "../../../components/card";
+import { ReportTab } from "../../../components/report-tab";
 import { RunIdForm } from "../../../components/run-id-form";
 import { isRunId, runDetailHref, runIdFromQuery } from "../../../lib/run-routes.mjs";
 import {
@@ -29,7 +30,7 @@ function RunSnapshot({ runId }) {
         );
         if (controller.signal.aborted) return;
         if (status === 404) {
-          setState({ error: "해당 실행 ID의 기록을 찾을 수 없습니다." });
+          setState({ error: "해당 실행 ID의 현재 상태를 찾을 수 없습니다." });
           return;
         }
         if (status === 502) {
@@ -112,6 +113,7 @@ export default function RunDetailPage() {
         <>
           <RunIdForm key={`form:${runId}`} initialId={runId} onOpen={open} />
           <RunSnapshot key={runId} runId={runId} />
+          <ReportTab key={`report:${runId}`} runId={runId} />
         </>
       )}
       <footer className="source-credit">Artex KO Plus 기반 · AGPL-3.0</footer>

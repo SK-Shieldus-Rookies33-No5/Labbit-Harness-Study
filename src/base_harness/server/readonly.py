@@ -10,7 +10,7 @@ from base_harness.types import RunLifecycleStatus
 from .api import _RUN_ID_RE, LocalRunServer, ServerConfig, _RunHttpHandler
 
 _RUN_PATH = re.compile(
-    r"/runs/([^/]+)(?:/report/revisions(?:/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown))?)?"
+    r"/runs/([^/]+)(?:/report/revisions(?:/(?:0|[1-9][0-9]{0,3})(?:/published/(?:json|markdown))?)?)?"
 )
 _STATUS_QUERIES = {f"status={status.value}" for status in RunLifecycleStatus}
 

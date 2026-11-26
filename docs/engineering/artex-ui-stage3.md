@@ -1,7 +1,7 @@
 # Artex 게시 리비전 보고서 설계와 인수 기록
 
 작성 일시: 2026-11-26 16:04 KST (UTC+09:00)
-수정 일시: 2026-11-26 16:11 KST (UTC+09:00)
+수정 일시: 2026-11-26 16:20 KST (UTC+09:00)
 
 기준은 `research/artex-ui-integration`의 `6d55faf`다. [연동 계획의 3단계](artex-ui-integration-plan.md#구현-순서와-완료-기준), [조회 조사](artex-ui-integration-survey.md), [1단계](artex-readonly-stage1.md)와 [2단계](artex-ui-stage2.md) 검토 기록을 적용한다.
 
@@ -19,8 +19,8 @@
 | 공개 응답 | 화면 상태 |
 | --- | --- |
 | 200 빈 이력, 409 `run_not_finished` | 아직 게시 전. 현재 고정 게시 경로는 번호가 없을 때 404다. |
-| 404 `revision_not_found`, 404 `run_not_found` | 선택 번호 없음, 혹은 해당 실행의 보고서 기록 없음. 게시 쌍의 `run_not_found`만 구조화 대체 조회 조건이다. |
-| 400 `validation_error` | 요청 또는 읽기 검증 실패·한도 초과. 게시 경로에서 구체 원인을 나눌 수 없다. |
+| 404 `revision_not_found`, 404 `run_not_found`, 게이트 404 `not_found` | 선택 번호 없음, 해당 실행의 보고서 기록 없음, 혹은 허용된 조회 경로 없음. 게시 쌍의 `run_not_found`만 구조화 대체 조회 조건이다. |
+| 400 `validation_error`, 게이트 400 `invalid_query_param`·`invalid_request` | 요청 또는 읽기 검증 실패·한도 초과. 게시 경로에서 구체 원인을 나눌 수 없다. |
 | 403, 410, 구조화 413 `export_too_large` | 접근 제한, 등록 파일 유실, 구조화 입력 한도 초과. |
 | 409 `revision_identity_mismatch`, 422, 500 `invalid_export` | 검증 오류. 422 `original_reference_unverifiable`는 신뢰 공개키나 영수증 확인을 안내한다. |
 | 500 `internal_error`, 501, 502, 503 | 조회 실패, 미구성, 게이트웨이 응답 실패, 저장소 일시 오류. |
@@ -37,3 +37,23 @@
 ## 설계 검토 기록
 
 - Claude Code의 `039ff0a` 판정은 변경 요청, 필수 5건이다. Orca 작업 `task_266bb8df2aeb`, 메시지 `msg_735e4bb9bda1`이다. 옛 기록 404 문구·픽스처, 공개 오류 분류, 실제 게시 영수증 검증 호출 경로, 정정 스키마·정산 조건, 입력 상한 및 감사·게시자 대조를 보강했다.
+- Claude Code의 `e2bd6d2` 설계 재검토는 승인, 필수 0건이다. Orca 작업 `task_9749369c7cec`, 메시지 `msg_cd82da6c6e9e`다. 기존 게시 경로가 구조화 조회의 영수증 검증을 사용함을 재확인하고 해당 지적을 철회했다. `test_reader_checks_original_receipt_with_pinned_public_key`에서 맞는 키의 200과 누락·불일치 키의 두 형식 422를 직접 확인했다.
+
+## 구현 근거
+
+- 상세의 [`ReportTab`](../../web/components/report-tab.js)은 고정 리비전 쌍을 함께 조회하며 [`report-view.mjs`](../../web/lib/report-view.mjs)가 형식·파일명·게시 정산을 검증한다. 스냅샷과 보고서를 독립적으로 요청한다. 보고서는 [`Markdown`](../../web/components/markdown.js)에서 표·목록·코드와 평문 링크·이미지 설명을 표시한다. Artex KO Plus 원본 경로, 커밋, blob과 라이선스를 [NOTICE](../../web/NOTICE.md)에 기록했다.
+- Python의 [`LocalReadOnlyRunServer`](../../src/base_harness/server/readonly.py)와 [Next 게이트](../../web/server.mjs)에 구조화 리비전 GET 허용 경로를 추가했다. [`read_runs.main`](../../src/base_harness/read_runs.py)이 독립 구조화 로더의 입력 상한을 기존 서버 게시 상한과 맞춘다. [1단계의 로컬 서버 시작 절차](artex-readonly-stage1.md)를 사용해 `/runs`에서 실행을 열면 상세 스냅샷 아래에 게시 보고서가 표시된다.
+
+## 검증 기록
+
+실행 환경은 로컬 Python 3.12, Node 26.13.1, Next 16.2.9, Orca 내장 브라우저다. 게시에는 합성 입력과 `ScriptedEngine`을 사용했다. HTTP는 임시 디렉터리의 분리 SQLite와 루프백 서버만 읽었다. 실제 외부 대상·모델 검증은 범위 밖이다.
+
+| 실행 | 관찰 |
+| --- | --- |
+| `NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build` | 정적 빌드 성공. |
+| `node --test web/test/report-view.test.mjs` | 2건 통과. 목록·정산의 정체성, 정정 스키마, 리비전 0, 잘못된 판정·정산 조합을 검사했다. |
+| `uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider`에 `tests/test_artex_published_report.py`, `tests/test_artex_run_navigation.py`, `tests/test_read_runs.py`, `tests/test_architecture.py`, `tests/test_server.py`, `tests/test_revision_views.py`, `tests/test_revision_exports.py`, `tests/test_original_preservation.py`, `tests/test_run_db_cli.py`, `tests/test_portable_run.py`와 `-k 'not test_server_full_lifecycle_events_artifacts_and_exports'` 적용 | 103건 통과, 기존 실패 1건 제외. 제외한 테스트는 `_CallableModel`에 기본 모델 교환 캡처가 적용돼 첫 플래너 라운드 전에 `model_exchange_capture_failed`를 게시한다. 이번 변경에서 해당 픽스처를 수정하지 않았다. |
+| `tests/test_artex_published_report.py`의 분리 SQLite 및 구조화 파일 | 초기·대체·후속·정정의 저장된 JSON·Markdown을 Python과 Next에서 읽어 DB를 분리하기 전에 확보한 게시 바이트에 대조했다. 옛 파일, 없는 파일, 없는 번호, 빈 이력을 대조했다. 거부된 경로의 감사 행과 DB·파일 무변경을 확인했다. 10 MiB는 200, 1바이트 초과는 413이었다. 임시 소스 사본에서 구조화 입력 상한을 제거하면 같은 시험이 200을 받아 실패했다. |
+| `PYTHONPATH="$PWD/src:$PWD/tests" uv run --offline python tests/support/artex_stage3_browser.py --orca /home/ctype/.orca/cli/bin/orca` | 실제 상세에서 현재 달성·리비전 0 미달·정정 리비전 달성을 확인했다. 옛 기록의 현재 상태 404 및 구조화 표시와 두 형식 중 하나가 실패할 때의 숨김을 확인했다. 리비전 전환 취소, 취소가 무시된 경우의 늦은 200·503, 실행 ID 전환 뒤 지연 응답을 확인했다. Markdown에서 표·목록·코드가 표시됐고 원격 리소스를 싣는 DOM 속성과 별도 시험용 루프백 원점 수신 요청은 0건이었다. |
+| `PYTHONPATH="$PWD/src:$PWD/tests" uv run --offline python tests/support/artex_stage2_browser.py --orca /home/ctype/.orca/cli/bin/orca` | 기존 목록·스냅샷, 상세 이동·응답 순서, 조회 중 파일 무변경 재검증 통과. |
+| `.venv/bin/ruff check`에 변경한 Python 제품·검증 파일 지정, `git diff --check` | 위반 0건. |

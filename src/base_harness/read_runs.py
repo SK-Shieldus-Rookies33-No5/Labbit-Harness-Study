@@ -13,6 +13,7 @@ from base_harness.engine import RunManager
 from base_harness.errors import HarnessError
 from base_harness.report.reporter import load_report_history
 from base_harness.report.revision_view import load_revision_view
+from base_harness.server import ServerConfig
 from base_harness.server.readonly import LocalReadOnlyRunServer, is_readable_run_id
 
 
@@ -64,7 +65,10 @@ def main(argv=None):
         read_only=True,
         report_history=_read_history,
         revision_view=partial(
-            load_revision_view, receipt_public_key=args.receipt_public_key, standalone=True
+            load_revision_view,
+            receipt_public_key=args.receipt_public_key,
+            input_limit=ServerConfig().max_export_bytes,
+            standalone=True,
         ),
     )
     stopped = Event()

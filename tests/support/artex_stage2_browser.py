@@ -26,7 +26,7 @@ class DelayedResponse:
 
 
 @contextmanager
-def relay(upstream):
+def relay(upstream, response_overrides=None):
     fixtures = fixed_snapshots()
     pending = {}
 
@@ -43,16 +43,28 @@ def relay(upstream):
                         delay.disconnected.set()
                         return
             data = fixtures.get(self.path.removeprefix("/runs/"))
-            if self.path == "/runs/late-unavailable":
+            content_type = "application/json"
+            disposition = None
+            override = (response_overrides or {}).get(self.path)
+            if override is not None:
+                status, body, *headers = override
+                if headers:
+                    content_type = headers[0].get("content-type", content_type)
+                    disposition = headers[0].get("content-disposition")
+            elif self.path == "/runs/late-unavailable":
                 status, body = 502, b'{"error":{"code":"fixture_unavailable"}}'
             elif data is None:
                 response = httpx.get(upstream + self.path, trust_env=False, timeout=5)
                 status, body = response.status_code, response.content
+                content_type = response.headers["content-type"]
+                disposition = response.headers.get("content-disposition")
             else:
                 status = 200
                 body = data if isinstance(data, bytes) else json.dumps(data).encode()
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -154,7 +166,7 @@ def check_published(browser, web, directory, mount):
         browser.wait(target)
         assert browser.evaluate("[location.search]") == [f"?id={run_id}"]
         fields = browser.evaluate(
-            'Array.from(document.querySelectorAll("dt"), '
+            'Array.from(document.querySelectorAll(".run-fields:not(.report-fields) dt"), '
             "dt => [dt.innerText, dt.nextElementSibling.innerText])"
         )
         assert dict(fields) == {
@@ -163,7 +175,7 @@ def check_published(browser, web, directory, mount):
             "현재 목표 판정": outcome_labels[outcome],
         }
     browser.visit(web + PAGE + "missing-case")
-    browser.wait("해당 실행 ID의 기록을 찾을 수 없습니다.")
+    browser.wait("해당 실행 ID의 현재 상태를 찾을 수 없습니다.")
     hidden = directory / "temporarily-hidden.db"
     mount.rename(hidden)
     try:
@@ -197,6 +209,7 @@ def check_fixed(browser, web):
 def check_transitions(browser, web, hold):
     browser.visit(web + PAGE + "1e3")
     browser.wait("목표 달성")
+    browser.wait("리비전 목표 판정")
     assert browser.evaluate("""(() => {
       window.testDocument = "same-detail";
       window.testRequests = [];
@@ -259,7 +272,7 @@ def check_transitions(browser, web, hold):
     browser.evaluate("[history.forward()]")
     browser.wait("목표 달성")
     assert browser.evaluate("[window.testDocument, location.search]") == ["same-detail", "?id=1e3"]
-    paths = browser.evaluate("window.testRequests")
+    paths = browser.evaluate("window.testRequests.filter(path => path.split('/').length === 4)")
     assert paths == [
         "/api/runs/007",
         "/api/runs/1e3",
