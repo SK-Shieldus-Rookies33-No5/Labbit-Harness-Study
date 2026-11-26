@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 01:55 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:01 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -548,7 +548,7 @@ Claude는 `ba331e3`을 비차단 승인했다. 기존 `published_validation_requ
 
 구현 기준은 `ba331e3`이다. 게시 헤드의 제한된 메타데이터와 JSON을 기존 구조 조회의 JSON 디코더로 읽고, 실행 ID·리비전 번호·본문 표식과 메타데이터/내장 결정 ID 및 해시 필드의 형식을 대조한다. 이어 기존 `RunDB` 허용 표 및 아카이브·정산과 승인 거래 스키마 검사를 적용하고 트리거·뷰를 거부한다. 헤드의 ID가 가리키는 같은 실행의 결정 행과 `runs.current`, 전체 공개 거래 키와 선택 리비전의 참조·정규 해시, 부수 표의 빈 상태를 확인한다. 이 경계에서 기존 작업의 재전송은 여전히 저장된 결과를 반환하며, 새 키만 현재 파일을 검사한다. 호환되는 추가 인덱스는 허용한다. [저장 검증](../../src/base_harness/approval_initialization.py) · [승인 재개 계약](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
 
-Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive ba331e3 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 22건 실패·3건 통과였다. 기준에서 결손 거래 표·메타, 추가 표·뷰·트리거, 다른 실행 소속 거래·결정, 스크립트 행과 결손·과거 `runs.current`가 게시 분기에 통과했다. 수정 후 관련 389건과 Ruff·`git diff --check`가 통과했다. 빈 거래와 거래가 있는 최초 게시, 정정 헤드를 허용 대조했고 보고서 원문과 원본 파일을 비교했다. 메타데이터 오류와 투영 오류를 함께 넣으면 메타데이터 코드가 먼저 반환되었다. 원본 DB·사이드카와 비공개 등록을 보존했고, 안정된 거부에는 기존 사건의 감사 한 건을 확인했다. 손상된 WAL 사본을 취한 직후 다른 연결이 결정을 고친 경우 일시 대기가 되었고 같은 사건으로 재시도했다. [합성 시험](../../tests/test_approval_initialization.py)
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive ba331e3 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 22건 실패·3건 통과였다. 기준에서 결손 거래 표·메타, 추가 표·뷰·트리거, 다른 실행 소속 거래·헤드 결정, 스크립트 행과 결손·과거 `runs.current`가 게시 분기에 통과했다. 수정 후 관련 389건과 Ruff·`git diff --check`가 통과했다. 빈 거래와 거래가 있는 최초 게시, 정정 헤드를 허용 대조했고 보고서 원문과 원본 파일을 비교했다. 메타데이터 오류와 투영 오류를 함께 넣으면 메타데이터 코드가 먼저 반환되었다. 원본 DB·사이드카와 비공개 등록을 보존했고, 안정된 거부에는 기존 사건의 감사 한 건을 확인했다. 손상된 WAL 사본을 취한 직후 다른 연결이 결정을 고친 경우 일시 대기가 되었고 같은 사건으로 재시도했다. [합성 시험](../../tests/test_approval_initialization.py)
 
 ```sh
 .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
@@ -563,3 +563,26 @@ git diff --check
 ```
 
 두 보고서 전체 바이트 해시, 결정 본문·마감·과거 리비전의 부모 이력, 기타 증거 및 비공개 후보·예약 대조가 남아 있다. 다른 SQLite 빌드·파일시스템, 전체 스위트, 실제 실행기·대상·제공자 연결, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `d0e5ef8`을 비차단 승인했다. 결정의 실행 귀속 검사 대상은 선택한 헤드 결정 행이었다. 검토에서 확인한 비헤드 타 실행 결정과 `alerts`, `public_events`, `receipts`, `public_revalidation`의 행은 이 게시 분기의 검사 범위 밖이었다. 허용 목록은 그 표의 존재를 허용하며 행의 허용 여부는 승인 쓰기 계약이 정한다.
+
+### 11월 27일 — 게시 헤드의 두 보고서 BLOB 해시 대조
+
+인수 기준은 기존 읽기 전용 공개 스냅샷에서 같은 헤드 행의 JSON·Markdown을 두 SQLite BLOB으로 읽고, 입력 시 보관한 기대 원문에서 계산한 메타데이터 SHA-256과 각 저장 바이트를 대조하는 것이다. 형식이 맞는 잘못된 기대 해시, 한쪽 바이트 변조, 결손·올바르지 않은 저장 타입은 `publication_metadata_invalid`다. 결정·거래 투영 불일치가 함께 있어도 이 코드를 먼저 적용한다. 안정된 거부는 재개 사건에 감사 한 건을 남기며, WAL 경합은 사건을 미결로 두고 같은 키로 재시도한다. 정상 최초·정정의 저장 원문과 분리한 SQLite 사본의 판독을 입력 바이트와 대조한다. 결과는 `published_validation_required`를 유지한다. 결정 본문·부모 이력·부수 표의 허용 검사·비공개 후보 대조는 이 단위와 별개다. 기존 헤드 검증, 승인 백업과 원문 복원, WAL 경합 시험을 대조했다. [게시 오류 우선순위](../engineering/settlement-publication-design.md#거부와-실패-감사) · [조회 원문 계약](../engineering/settlement-lookup-design.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `d0e5ef8`이다. 기존 헤드 검증기가 같은 SQL 행에서 두 BLOB을 형식별 기존 크기 한도 안으로 읽고, 두 바이트 배열을 각각 해시해 메타데이터 값에 대조한다. JSON을 다시 직렬화하거나 Markdown의 줄바꿈을 바꾸지 않는다. 기존 메타데이터 오류를 유지하며 현재 결정·거래 참조를 검사하기 전에 실행한다. 기존 동일 키 재전송은 확정 기록을 반환한다. 승인 실패 감사와 접수는 비공개에 남으므로 공개 `alerts`와 v2 `receipts`에 쓰지 않는다. 일반 이벤트·공개 재검증 쓰기는 승인 모드에서 차단되며, 승인 종료 이벤트를 전달할 경우 커밋된 게시 결정을 따른다. 이번 검증은 비헤드 결정 및 해당 부수 표의 행을 변경하거나 판정하지 않는다. [헤드 검증기](../../src/base_harness/approval_initialization.py) · [승인 부수 표 경계](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 실행했다. `git archive d0e5ef8 src prompts`를 별도 디렉터리에 풀고 해당 `src`를 `PYTHONPATH`에 지정해 첫 명령을 실행하면 13건 실패·7건 통과다. 수정 후 관련 409건과 Ruff 및 `git diff --check`가 통과했다. 최초·정정 BLOB을 입력 시 UTF-8 원문과 CRLF가 포함된 바이트로 고정하고, 닫힌 파일을 빈 디렉터리에 복사한 뒤 원래 공개 경로 없이 같은 해시 판독을 수행했다. 한쪽 바이트에 공백만 더한 경우와 기대 해시만 바꾼 경우를 각각 거부했고 다른 BLOB은 고정값과 같았다. NULL과 같은 내용을 가진 TEXT 저장을 거부했다. Markdown 해시와 결정·거래가 함께 어긋나면 메타데이터 오류가 먼저였고, 안정된 거부의 재전송에서 감사 한 건과 기존 원본 바이트를 유지했다. WAL 사본 생성 뒤 다른 연결이 바이트를 복구한 경우 같은 키가 미결에서 정상 분기로 재시도되었고 감사 추가는 없었다. [회귀 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k test_head_blob
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+선택한 헤드의 두 BLOB 원문이 메타데이터의 해시와 일치하는지 확인했다. 결정 본문·마감·부모 이력·비헤드 리비전 및 기타 공개 증거, 비공개 확정 후보와의 대조, 예약·게시 쓰기·실행기·대상 연동은 후속이다. 다른 환경과 라이브 백업을 통한 복원, 전체 스위트, 수정본의 독립 Claude 검토는 미검증이다.

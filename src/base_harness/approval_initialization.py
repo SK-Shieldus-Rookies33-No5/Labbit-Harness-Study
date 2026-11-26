@@ -839,13 +839,16 @@ def _published_head(db, run, head):
         raise _PublicRevisionMismatch
     row = db.execute(
         "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
-        "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END "
-        "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, head),
+        "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
+        "CASE WHEN typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END "
+        "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, MAX_REPORT, head),
     ).fetchone()
     if row is None or None in row:
         raise _PublicRevisionMismatch
+    raw_meta, json_blob, markdown_blob = row
     try:
-        meta, document = (_decode_json(data) for data in row)
+        meta = _decode_json(raw_meta)
+        document = _decode_json(json_blob)
     except RevisionReadError as exc:
         raise _PublicRevisionMismatch from exc
     decision_id = meta.get("decision_id")
@@ -854,8 +857,8 @@ def _published_head(db, run, head):
         any(record.get("run_id") != run or type(record.get("revision")) is not int
             or record["revision"] != head for record in (meta, document))
         or not isinstance(decision_id, str) or not decision_id
-        or not _sha256_text(meta.get("json_sha256"))
-        or not _sha256_text(meta.get("markdown_sha256"))
+        or digest(json_blob) != meta.get("json_sha256")
+        or digest(markdown_blob) != meta.get("markdown_sha256")
         or document.get("schema_version") != "base-harness-approval-workflow-rev-1"
         or not isinstance(embedded, dict) or embedded.get("id") != decision_id
     ):
