@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 13:07 KST (UTC+09:00)
+수정 일시: 2026-11-26 13:18 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -80,21 +80,21 @@
 
 **독립된 문구 결함:** `src/base_harness/app.py:952–954`는 모든 스캔 과제의 중복 보고 경고에 특정 도구를 지목한다. 필요한 규칙은 같은 `check`·`target`에 이미 기록된 finding을 중복 기록하지 않는 것이다. **미수정.** `prompts/tools/sqli/verdict.md`의 명령형 `Set repeat_call_limit >= 7`은 워커가 변경할 수 없는 실행 설정을 워커에게 지시했다. 11월 26일 `63f6e6b`에서 "run-plan 설정 요구치(워커가 변경 불가) + 가드로 수집이 막힌 경우 워커의 보고 책임"으로 분리했고 회귀 테스트(`test_prompts.py::test_repeat_call_limit_wording_separates_run_plan_owner_from_worker`, 수정 전 실패·수정 후 통과)로 고정했다.
 
-### 11월 26일 오후 — SQLi 검증기의 사유 코드가 응답 계약 불일치를 표본 문제로 가린다
+### 11월 26일 오후 — 일반 SQLi 검증에서 전체 시도 이력과 고정 판정 표본의 범위가 충돌함
 
-기준 `ecb29ad`. 실실행 `bank-sqli-6cc02b90`(12:31–12:53 KST, 21라운드, 거래 128건)에서 기록된 finding 14건은 전부 `REVIEW`였고 FAIL은 0건이었다. 호출 ID별 대응(model 응답의 function_call 32건과 후속 요청 기록의 function_call_output 대조) 결과: 워커가 발급한 `sqli_verify` 32건 중 17건은 인자 단계 거부(부분집합 거부 11건 "Include ALL endpoint samples in collection order", 참조 검증 거부 6건 "Use HTTP attempts from this run; completed responses need evidence"), 13건이 평가에 도달해 `INCOMPLETE_TEST`만 남겼다("3세트(9건) 필요" 11건, "정상 업무 기준에 비어 있지 않은 rows 필요" 2건, `src/base_harness/tools/builtin/sqli/__init__.py:60–71,150–151,198–200`), 2건은 출력이 이후 요청 기록에 등장하지 않는다. 요청 발급 수(32)와 요청-history 등장 수(30)가 다른 것은 마지막 두 호출의 출력이 모델에게 전달되기 전에 끝났기 때문이다(`private/model_exchanges.sqlite3` attempts seq 276·277).
+기준 `3b5c4e6`. 실실행 `bank-sqli-6cc02b90`은 로그인에 성공해 인증 문맥으로 HTTP 요청을 수행했지만, 공개 finding 14건은 모두 `REVIEW`였다. 일반 검증기는 같은 워커·엔드포인트의 **모든** HTTP 시도를 수집 순서대로 요구하고(`src/base_harness/tools/builtin/sqli/__init__.py:60–71`), 평가기는 정확히 계획된 9건만 판정한다(`:150–151`). 사전 탐색 요청과 계획 표본이 한 이력에 섞이면 일부 제출은 거부되고 전체 제출은 `INCOMPLETE_TEST`가 된다. 앞의 blind 표본 누락 항목과 다른 계약 결함이다.
 
-- 목표 API의 응답은 `items` 배열이고 변조 응답은 `400 {"code":"SQL_QUERY_FAILED"}`다. 평가기는 `rows` 배열과 세 가지 변조 응답 형식만 판정 근거로 인정하므로(`:198–220`), 이 계약에서는 구조적으로 PASS/FAIL에 도달할 수 없다. 거래 본문과 평가기 코드를 대조해 확인했다.
-- `sqli_notices_final` 과제는 정확히 9요청으로 3세트를 지켰지만 같은 사유 코드를 받았다. 사유 코드가 계약 불일치를 표본 부족처럼 전했고, 플래너 라운드 요약과 모델 보고서의 `missing_evidence`에 "다수의 비어 있지 않은 rows 필요"로 왜곡돼 전파됐다. 라운드 15–18에서 같은 프로필이 재할당되며 표본 값만 바뀌었다.
-- `sqli_verify`는 그 워커 실행이 해당 엔드포인트에 수집한 **모든** 표본을 평가 대상 삼는다(`:60–71`). 계획 9건 외 같은 엔드포인트 탐색 요청(평범한 키워드 변형 포함)이 섞이면 3세트 구성이 영구히 깨진다. 호출 ID별 대응에서 "3세트(9건) 필요" REVIEW 11건은 모두 10–21개 ID를 전달한 호출이었고, 정확히 9건을 전달한 평가 2건은 같은 사유 대신 rows 부재 사유를 받았다.
+- 모델의 `sqli_verify` 요청 32건 중 11건은 전체 시도 누락·순서 오류, 6건은 유효한 응답 증거 참조 부족으로 거부됐다. 평가에 도달한 13건은 9건 초과 11건과 응답 계약 불일치 2건으로 나뉜다. 마지막 2건(모델 교환 seq 276·277)은 각각 `sqli_notices_keyword`·`sqli_faqs_keyword` 워커의 31번째 도구 요청으로, `max_tool_calls=30` 가드 뒤 `tool_call`·`tool_result` 없이 끝났다. 검증기가 실행됐거나 결과가 모델에게 전달된 호출로 세지 않는다.
+- 일반 검증기에는 계획 또는 후보당 finding을 한 번만 기록하는 가드가 없다. `sqli_notices_keyword` 한 워커에서 REVIEW 6건이 기록됐다. 공개 14건은 검증기가 기록한 REVIEW 13건과 `report_finding`이 기록한 REVIEW 1건이며, 취약점 14개가 아니다.
+- **미해결·설계 검토만:** Claude가 불변 계획 범위와 발급 시점 커서, 계획 이후 모든 시도·실패 보존, 추가 표본의 별도 REVIEW, 중복 finding 방지, 탐색·증명 워커 분리를 제안했다. 계획 이전의 의심스러운 시도를 임의로 제외하거나 다른 계획으로 같은 후보를 재검사해 모순된 증거를 숨기지 않는 규칙이 필요하다. 기준 커밋과 설계 제안은 구현 승인이나 실환경 재검증이 아니다. 인수 기준은 계획 전 탐색 1건+계획 9건이 정확한 판정 범위에 도달하고, 계획 후 추가·실패 시도는 누락 없이 REVIEW가 되며, 다른 실행 ID·재호출·중복 기록은 거부되는 것이다.
 
-수정 범위: 플래너 지침과 워커 판정 규칙에 "할당 전 관찰 응답과 프로필 응답 계약을 먼저 비교하고, 불일치 시 표본 값을 바꿔 재할당하지 않으며 REVIEW로 응답 형태를 남긴다"와 "계획 9요청을 해당 엔드포인트의 유일한 트래픽으로 유지한다"를 추가했다(`fc9d432`, 회귀 테스트 `test_sqli_profile_contract_and_endpoint_sample_rules_present`).
+### 11월 26일 오후 — 일반 SQLi 검증기의 응답 계약이 대상 API와 다르다
 
-| 미수정·미검증 항목 | 내용 |
-|---|---|
-| 사유 코드 분리(코드) | 평가기가 응답 열 이름·오류 형식 불일치를 표본 부족(`INCOMPLETE_TEST`)과 다른 코드로 구분하지 않는다. 메시지 문구도 개선하지 않았다. |
-| 수정 문구의 실효성 | 수정 후 실실행에서 재할당 루프가 실제로 사라졌는지는 아직 관찰하지 않았다. |
-| finding 14건 중 모델 기록분 | 13건은 검증기가 자체 기록했고 1건은 모델 `report_finding`이 기록한 REVIEW("boolean oracle 미확정")다. `report_finding` 호출 3건 중 나머지 2건의 거절 사유는 확인했다: "Confirmed impact requires a FAIL finding with evidence" 1건, 저장되지 않은 HTTP 거래를 인용한 인용문 거부 1건. |
+같은 실행의 `sqli_notices_clean`·`sqli_notices_final`은 각각 정확히 9건을 모았지만, 정상 응답이 `rows`가 아닌 `items` 배열이라 `INCOMPLETE_TEST`/"비어 있지 않은 rows 필요"를 기록했다(`src/base_harness/tools/builtin/sqli/__init__.py:198–200`). 변조 응답은 HTTP 400과 앱 코드 `SQL_QUERY_FAILED`였으며, 이 코드만으로 SQLite 파서 오류나 SQLi를 입증할 수 없다. 현재 프로필의 제한된 응답 형식(`:201–220`)을 이번 응답에 맞춰 느슨하게 바꾸면 FAIL 또는 PASS를 잘못 만들 수 있다.
+
+플래너·워커 문구에는 할당 전 프로필 계약 확인과 불일치 시 동일 프로필 재할당 금지를 추가했다(`fc9d432`; `test_sqli_profile_contract_and_endpoint_sample_rules_present` 통과). **검증기 코드의 적용성 분류와 수정 후 실제 모델 동작은 미검증**이다. 설계 인수 기준은 `items`·앱 오류 사례를 별도 `PROFILE_CONTRACT_MISMATCH` REVIEW로 기록하고, 기존 `rows`+고정 SQLite 오류 사례의 FAIL 및 정상 거부 사례의 제한적 PASS를 보존하는 것이다. 다른 기법의 FAIL은 자체 계획·원본 거래 또는 출처가 검증되는 서버 측 실행 근거로 입증해야 한다.
+
+목표 정산 문제도 독립적이다. 이 실험의 `criteria.rules`는 빈 배열이어서 게시 판정은 `criteria_unspecified`/`incomplete`였다. Claude의 설계 검토는 인증 상태와 결정형 SQLi 검증 결과를 모델 설명이 아닌 실행 증거에서 생산하는 기준 확장을 제안했다. 다만 후보 하나의 PASS/FAIL만으로 전체 인증 범위가 완료됐다고 판정하지 않도록, 관찰된 후보와 미검사 범위의 종료 조건을 먼저 정해야 한다. 공유 생산자·열거형을 바꾸는 구현은 계약 변경 절차와 별도 구현 검토가 필요하다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 
