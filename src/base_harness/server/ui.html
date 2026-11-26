@@ -55,27 +55,15 @@
     ::selection { background: rgba(154, 235, 197, .3); color: white; }
     .shell { width: min(1008px, calc(100% - 64px)); margin: 0 auto; padding: 0 0 80px; }
     .topline {
-      min-height: 74px;
+      min-height: 100px;
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 20px;
       border-bottom: 1px solid var(--line-soft);
     }
-    .brand { display: inline-flex; align-items: center; gap: 12px; color: var(--text); font-size: 18px; font-weight: 840; letter-spacing: .095em; }
-    .mark {
-      display: inline-grid;
-      place-items: center;
-      width: 34px;
-      height: 34px;
-      border: 1px solid rgba(154, 235, 197, .48);
-      border-radius: 9px;
-      color: var(--accent);
-      background: linear-gradient(135deg, rgba(154, 235, 197, .17), rgba(85, 142, 169, .04));
-      box-shadow: inset 0 1px rgba(255, 255, 255, .09), 0 0 24px rgba(105, 213, 167, .12);
-      font-size: 21px;
-      line-height: 1;
-    }
+    .brand { display: flex; align-items: flex-start; width: 385px; height: 80px; flex: 0 0 auto; overflow: hidden; border: 1px solid #dce1e4; border-radius: 12px; background: #faf9f8; }
+    .brand img { display: block; width: 450px; max-width: none; height: auto; margin-left: -32px; transform: translateY(-34px); }
     .local {
       display: inline-flex;
       align-items: center;
@@ -230,8 +218,8 @@
     @media (max-width: 800px) { .primary-fields, .config-grid, .right { grid-template-columns: 1fr; } .hero { margin-top: 34px; } }
     @media (max-width: 560px) {
       .shell { width: calc(100% - 26px); padding-bottom: 42px; }
-      .topline { min-height: 68px; }
-      .brand { font-size: 16px; }
+      .topline { min-height: 68px; flex-wrap: wrap; padding: 12px 0; }
+      .brand { max-width: 100%; }
       .hero { margin: 29px 0 23px; }
       h1 { font-size: 48px; }
       .form-panel, .status-panel, .approval-panel, .events-panel, .result-panel { padding: 19px; }
@@ -266,7 +254,7 @@
 </head>
 <body>
   <main class="shell">
-    <div class="topline"><div class="brand"><span class="mark" aria-hidden="true">◉</span><span>LABBIT</span></div><div class="top-controls"><span class="local">LOCAL CONSOLE</span><div class="provider-switch"><label for="provider">MODEL</label><select id="provider" form="run-form" aria-describedby="provider-description"><option value="">서버 기본 모델</option></select><span id="provider-description" class="sr-only" aria-live="polite">사용할 API 연결을 불러오는 중입니다.</span></div></div></div>
+    <div class="topline"><div class="brand"><img src="/ui/logo.png" alt="Labbit 팀 로고" width="2172" height="724"></div><div class="top-controls"><span class="local">LOCAL CONSOLE</span><div class="provider-switch"><label for="provider">MODEL</label><select id="provider" form="run-form" aria-describedby="provider-description"><option value="">서버 기본 모델</option></select><span id="provider-description" class="sr-only" aria-live="polite">사용할 API 연결을 불러오는 중입니다.</span></div></div></div>
     <header class="hero">
       <div class="signal" aria-hidden="true"></div>
       <h1>INPUT</h1>

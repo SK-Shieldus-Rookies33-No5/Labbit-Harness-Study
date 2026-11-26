@@ -932,6 +932,18 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 self._send_ui()
                 return
 
+            if parsed.path == "/ui/logo.png":
+                if method != "GET":
+                    raise _HttpApiError(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        "method_not_allowed",
+                        "GET required",
+                        headers={"Allow": "GET"},
+                    )
+                self._require_query(query)
+                self._send_ui_logo()
+                return
+
             if parsed.path == "/providers":
                 if method != "GET":
                     raise _HttpApiError(
@@ -1168,8 +1180,25 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "img-src 'self'; "
                 "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
             )
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+    def _send_ui_logo(self) -> None:
+        if not _is_loopback_host(self.server.config.host):
+            raise _HttpApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        body = Path(__file__).with_name("labbit-logo.png").read_bytes()
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
