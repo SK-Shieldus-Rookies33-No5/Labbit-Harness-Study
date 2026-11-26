@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -10,6 +11,16 @@ from base_harness.approval_candidate_store import (
     _require_private_transaction,
     restore_initial_approval_candidate,
 )
+from base_harness.approval_initialization import (
+    ApprovalInitializationStore,
+    _absolute,
+    _directory,
+    _inspect_owned_public,
+    _owned_public_file,
+    _PublicPathMismatch,
+    _sidecars,
+)
+from base_harness.errors import TrafficStoreBusy
 
 _MISMATCH = "publication_projection_mismatch"
 _LEASE_NS = 30_000_000_000
@@ -61,6 +72,13 @@ class InitialPublicationReservationResult:
         "recorded", "replayed", "pending", "recovery_required", "resolved",
         "confirmation_required", "owner_unconfirmed",
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class InitialPublicationConfirmation:
+    reservation: InitialPublicationReservation
+    state: Literal["matching_publication", "unpublished", "rejected"]
+    error_code: str | None = None
 
 
 def _has_text(*values):
@@ -263,3 +281,75 @@ def _record_takeover(db, current, updated, recovery_key):
         db.execute("RELEASE approval_reservation_takeover")
         raise
     db.execute("RELEASE approval_reservation_takeover")
+
+
+def _check_confirmation_clock(reservation, now, earliest):
+    if now < earliest:
+        raise ValueError("publication confirmation clock went backwards")
+    if now >= reservation.expires_ns:
+        raise TrafficStoreBusy("publication confirmation lease expired")
+
+
+def confirm_initial_approval_publication(
+    store: ApprovalInitializationStore, expected: InitialPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+) -> InitialPublicationConfirmation:
+    """Observe a recovered attempt's public result without resolving its reservation.
+
+    The caller supplies its actual process and boot identity. A later resolution
+    must still validate the observation's reservation and generation.
+    """
+    with store._transaction(create=False) as db:
+        row = db.execute(
+            f"{_SELECT} AND request_key=?", (expected.run, expected.request_key),
+        ).fetchone()
+        stored = restore_initial_approval_candidate(db, expected.run)
+        if row is None or stored is None:
+            raise ApprovalCandidateError(_MISMATCH)
+        candidate = stored.candidate
+        current = _decode_reservation(row, (stored.preparation_id, candidate.decision_id))
+        if (
+            current != expected or not current.requires_confirmation
+            or (current.process_id, current.boot_id) != (process_id, boot_id)
+        ):
+            raise ApprovalCandidateError("publication_conflict")
+        started = _clock_value(clock_ns)
+        _check_confirmation_clock(current, started, current.reserved_ns)
+
+        try:
+            observed = _observe_publication(store, db, candidate)
+        except _PublicPathMismatch as exc:
+            result = InitialPublicationConfirmation(current, "rejected", exc.code)
+        else:
+            state = (
+                "matching_publication"
+                if observed == "published_validation_required" else "unpublished"
+            )
+            result = InitialPublicationConfirmation(current, state)
+        _check_confirmation_clock(current, _clock_value(clock_ns), started)
+    return result
+
+
+def _observe_publication(store, db, candidate):
+    raw_path, device, inode, token = db.execute(
+        "SELECT public_path,device,inode,owner_token FROM main.approval_runs WHERE run=?",
+        (candidate.run,),
+    ).fetchone()
+    try:
+        path = _absolute(Path(raw_path))
+    except ValueError as exc:
+        raise _PublicPathMismatch from exc
+    if path.parent != store._public:
+        raise _PublicPathMismatch
+    with (
+        _directory(path.parent, public=True) as directory,
+        _owned_public_file(directory, path, (device, inode), token) as fd,
+        _inspect_owned_public(
+            directory, path, fd, token, _sidecars(directory, path.name),
+            candidate.run, candidate.criteria, candidate.criteria_hash,
+            defer_published=True, candidate=candidate,
+        ) as (state, _, _),
+    ):
+        if state not in ("resume_validation_required", "published_validation_required"):
+            raise _PublicPathMismatch
+    return state

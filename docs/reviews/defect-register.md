@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:40 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:46 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -936,3 +936,30 @@ git diff --check
 ```
 
 권위 있는 소유자 생존 판별과 실제 호스트 복원, 공개 결과 확인·해소, 게시 성공 이후 최초 예약 차단, 새 쓰기 시도·권한·운영 연동은 후속이다. 전체 스위트, 다른 SQLite 환경과 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `2e12557`을 비차단 승인했다. 인수에서 이전 소유자가 실제로 쓰지 못하는 상태인지 확인하는 책임은 호출자에게 있다. 저장된 새 세대는 그 확인을 대신하지 않는다.
+
+### 11월 27일 — 인수 예약의 공개 최초 게시 결과 확인
+
+인수 기준은 미결 공개 확인 대기의 같은 시도·감사 쌍·소유자·현재 세대와 만료를 확인하고, 같은 안정 스냅샷에서 등록된 공개 파일과 최초 후보를 대조하는 것이다. 빈 기준이 완전하면 미게시, 실제 종료 기록 리비전 0의 메타데이터·두 BLOB·정규 결정·마감·선택 거래가 후보와 같으면 일치로 반환한다. 정상 정정이 이어진 경우에도 최초 번호를 비교한다. 정상으로 검증된 다른 최초 결정은 경합, 손상은 기존 메타데이터·투영·Markdown 순서의 오류에 따르며 WAL 변경은 기존 일시 오류다. 읽기 종료 전 만료를 재확인하고, 비공개 쓰기 경계를 유지해 경쟁 인수가 검사 사이에 세대를 바꾸지 못하도록 한다. 분리 복원·동시 요청에서 공개 원본·예약·감사를 대조한다. 읽기의 결과는 이후 확정에 사용할 관찰값이며 예약 해소·감사·권한·공개 쓰기는 후속이다. [공개 복구 계약](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구) · [공통 오류 순서](../engineering/settlement-publication-design.md#거부와-실패-감사)
+
+기준은 `2e12557`이다. `confirm_initial_approval_publication()`은 기존 비공개 등록·후보 복원 및 소유 파일의 원본 WAL과 안정 스냅샷 검사를 재사용한다. 같은 최초 결정의 보고서·메타데이터 바이트 차이는 메타데이터 오류이고 결정 본문·마감·거래의 공개 열 및 바이트 차이는 투영 오류다. 다른 최초 결정에는 공개 자체 검사를 통과한 뒤 경합을 적용한다. 공개 확인 결과는 저장하지 않으며 비공개 잠금이 해제된 뒤의 권위를 보증하지 않는다. 분리한 공개 사본에서는 동일한 스냅샷 검증을 수행할 수 있고, 운영 소유 경계에서는 다른 inode의 대체 사본을 거부한다. [공개 스냅샷](../../src/base_harness/approval_initialization.py) · [확인 연산](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite 집중 시험 21건과 관련 회귀 728건이 통과했다. 같은 최초, 정상 정정 뒤 같은 최초, 다른 유효 최초, 빈 기준과 미연결 행을 대조했다. 자체 해시를 맞춘 보고서·메타데이터와 같은 의미의 재인코딩 거래·결정도 후보와 달라 거부했다. 검사 도중 WAL 변경과 만료·대기 중 인수를 주입해 낡은 판정이 반환되지 않는지 확인했다. 동시 조회, 닫힌 비공개 분리 사본, 공개 원문 분리 복원과 대체 inode 거부 및 등록·예약·기존 감사·공개 바이트 보존을 확인했다. Ruff와 `git diff --check`가 통과했다. [합성 복구 시험](../../tests/test_approval_publication_confirmation.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_confirmation.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_candidate.py
+git diff --check
+```
+
+예약 해소·감사 저장, 정정의 비공개 요청 대응, 게시 성공 뒤 새 최초 예약 차단, 실제 쓰기 권한과 운영 연동은 후속이다. 전체 스위트, 다른 SQLite 환경과 이번 변경의 독립 Claude 검토는 미검증이다.

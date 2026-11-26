@@ -158,6 +158,10 @@ class _PublicMarkdownMismatch(_PublicPathMismatch):
     code = "publication_markdown_invalid"
 
 
+class _PublicPublicationConflict(_PublicPathMismatch):
+    code = "publication_conflict"
+
+
 def _absolute(path: Path) -> Path:
     path = Path(path).absolute()
     if ".." in path.parts or path.anchor != "/":
@@ -769,6 +773,7 @@ def _wal_version(directory, name):
 @contextmanager
 def _inspect_owned_public(
     directory, path, fd, token, sidecars, run, criteria, criteria_hash, *, defer_published=False,
+    candidate=None,
 ):
     info = os.fstat(fd)
     wal = _wal_version(directory, path.name)
@@ -784,7 +789,7 @@ def _inspect_owned_public(
         else:
             state = _inspect_public(
                 path, run, criteria, criteria_hash, wal_header, wal,
-                defer_published=defer_published,
+                defer_published=defer_published, candidate=candidate,
             )
         yield state, info, wal_header
     finally:
@@ -924,6 +929,12 @@ def _sha256_text(value):
 
 
 def _published_revision(db, run, revision):
+    raw_meta, json_blob, markdown_blob = _publication_blobs(db, revision)
+    meta, document = _decode_publication(run, revision, raw_meta, json_blob, markdown_blob)
+    return meta["decision_id"], document, markdown_blob
+
+
+def _publication_blobs(db, revision):
     if type(revision) is not int or not 0 <= revision <= 9999:
         raise _PublicRevisionMismatch
     row = db.execute(
@@ -934,9 +945,7 @@ def _published_revision(db, run, revision):
     ).fetchone()
     if row is None or None in row:
         raise _PublicRevisionMismatch
-    raw_meta, json_blob, markdown_blob = row
-    meta, document = _decode_publication(run, revision, raw_meta, json_blob, markdown_blob)
-    return meta["decision_id"], document, markdown_blob
+    return row
 
 
 def _decode_publication(run, revision, raw_meta, json_blob, markdown_blob):
@@ -1223,7 +1232,43 @@ def _validate_traffic_rows(run, references, rows):
             raise _PublicPathMismatch
 
 
-def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, defer_published):
+def _initial_candidate_matches_metadata(db, run, candidate):
+    blobs = _publication_blobs(db, 0)
+    meta, _ = _decode_publication(run, 0, *blobs)
+    if meta["decision_id"] != candidate.decision_id:
+        return False
+    if blobs != (candidate.metadata, candidate.json_blob, candidate.markdown_blob):
+        raise _PublicRevisionMismatch
+    return True
+
+
+def _validate_initial_candidate_projection(db, candidate, cutoff):
+    decision = db.execute(
+        "SELECT CASE WHEN length(CAST(body AS BLOB))<=? THEN CAST(body AS BLOB) END "
+        "FROM main.decisions WHERE run=? AND id=? AND parent=''",
+        (MAX_REPORT, candidate.run, candidate.decision_id),
+    ).fetchone()
+    if cutoff != candidate.cutoff or decision != (candidate.decision_body,):
+        raise _PublicPathMismatch
+    expected = sorted(
+        (row.transaction_id, row.worker_run_id, row.run_id, row.intent_id, row.source,
+         row.created_at, row.method, row.url, row.status_code, row.record_json)
+        for row in candidate.traffic_rows
+    )
+    rows = db.execute(
+        "SELECT transaction_id,worker_run_id,run_id,intent_id,source,created_at,method,url,"
+        "status_code,CASE WHEN length(CAST(record_json AS BLOB))<=? "
+        "THEN CAST(record_json AS BLOB) END FROM main.traffic_entries "
+        "ORDER BY transaction_id COLLATE BINARY,worker_run_id COLLATE BINARY LIMIT ?",
+        (_TRAFFIC_RECORD_LIMIT, len(expected) + 1),
+    ).fetchall()
+    if rows != expected:
+        raise _PublicPathMismatch
+
+
+def _validate_committed_baseline(
+    db, catalog, run, criteria, criteria_hash, *, defer_published, candidate=None,
+):
     RunDB.identity(db, run)
     archive = db.execute("SELECT singleton,head,started_at,ended_at FROM main.archive").fetchall()
     published = None
@@ -1240,6 +1285,10 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
             raise _PublicRevisionMismatch
     if published is None and archive != [(1, None, "", "")]:
         raise _PublicPathMismatch
+    matches_candidate = (
+        candidate is not None and published is not None
+        and _initial_candidate_matches_metadata(db, run, candidate)
+    )
     rows = db.execute(
         "SELECT run,version,CAST(criteria AS BLOB),criteria_hash,current,cutoff FROM main.runs",
     ).fetchall()
@@ -1254,10 +1303,14 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
         _, document, markdown = published
         decision = document["settlement"]
         _validate_published_references(db, run, document)
+        if matches_candidate:
+            _validate_initial_candidate_projection(db, candidate, cutoff)
         _validate_published_auxiliary(db, run, first_decision, decision)
         _validate_published_markdown(markdown, decision, head)
         if head:
             _validate_published_markdown(first_markdown, first_decision, 0)
+        if candidate is not None and not matches_candidate:
+            raise _PublicPublicationConflict
         return "published_validation_required"
     if rows[0][4:] != (None, None):
         raise _PublicPathMismatch
@@ -1270,7 +1323,9 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
     return "resume_validation_required"
 
 
-def _inspect_public(path, run, criteria, criteria_hash, wal_header, wal, *, defer_published):
+def _inspect_public(
+    path, run, criteria, criteria_hash, wal_header, wal, *, defer_published, candidate=None,
+):
     with tempfile.TemporaryDirectory(prefix="approval-public-") as directory:
         if wal is not None and wal[1]:
             uri = copy_wal_snapshot(path, Path(f"{path}-wal"), Path(directory) / path.name)
@@ -1288,6 +1343,7 @@ def _inspect_public(path, run, criteria, criteria_hash, wal_header, wal, *, defe
                     raise _PublicPathMismatch
                 return _validate_committed_baseline(
                     db, catalog, run, criteria, criteria_hash, defer_published=defer_published,
+                    candidate=candidate,
                 )
         except ValueError as exc:
             raise _PublicPathMismatch from exc

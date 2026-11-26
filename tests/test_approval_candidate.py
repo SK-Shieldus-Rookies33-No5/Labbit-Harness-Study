@@ -47,11 +47,10 @@ def _inline(identifier, worker, data):
     return {"id": identifier, "worker_run_id": worker, "data": data, "sha256": _sha(_raw(data))}
 
 
-def _fixture(*, corrected=False, empty_supply=False):
+def _fixture(*, corrected=False, empty_supply=False, cutoff=3):
     objective = {"goal": "local fixture", "required_work": {}}
     criteria = _raw(objective)
     criteria_hash = _sha(criteria)
-    cutoff = 3
     first_id = _sha(_raw([
         _VERSION, "initial", _RUN, criteria_hash, cutoff, "completed", "planner_completed", None,
     ]))
