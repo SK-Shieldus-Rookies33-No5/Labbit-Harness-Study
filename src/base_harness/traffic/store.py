@@ -7,7 +7,7 @@ import sqlite3
 import stat
 import tempfile
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -239,8 +239,7 @@ def _has_seq_primary_key(columns: dict, indexes: list) -> bool:
     return primary_key == [("seq", "INTEGER")] and not any(row[3] == "pk" for row in indexes)
 
 
-def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
-    """Validate the approval traffic component in the caller's existing read snapshot."""
+def _is_approval_archive(db: sqlite3.Connection) -> bool:
     if db.execute(
         "SELECT count(*) FROM main.sqlite_schema WHERE type='table' "
         "AND name IN ('archive', 'runs')"
@@ -250,11 +249,21 @@ def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
     runs_columns = {row[1] for row in db.execute("PRAGMA main.table_info(runs)")}
     if not {"singleton", "run"} <= archive_columns or not {"run", "version"} <= runs_columns:
         return False
-    if not db.execute(
+    return db.execute(
         "SELECT 1 FROM main.archive AS a JOIN main.runs AS r ON r.run=a.run COLLATE BINARY "
         "WHERE a.singleton=1 AND r.version=? COLLATE BINARY LIMIT 1",
         (APPROVAL_WORKFLOW_VERSION,),
-    ).fetchone():
+    ).fetchone() is not None
+
+
+def _require_general_traffic_write(db: sqlite3.Connection) -> None:
+    if _is_approval_archive(db):
+        raise TrafficSchemaError("revision_schema_unsupported")
+
+
+def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
+    """Validate the approval traffic component in the caller's existing read snapshot."""
+    if not _is_approval_archive(db):
         return False
 
     try:
@@ -363,41 +372,66 @@ class TrafficStore:
                     # An empty transient view supports duplicate lookups before the first write.
                     memory, destination = True, ":memory:"
                 else:
-                    wal = Path(f"{path}-wal")
-                    shm = Path(f"{path}-shm")
-                    if wal.is_symlink() or shm.is_symlink():
-                        raise TrafficSchemaError("unsafe traffic journal path")
-                    destination = path.resolve().as_uri() + "?mode=ro"
-                    initial_stat = path.stat()
-                    if not stat.S_ISREG(initial_stat.st_mode):
-                        raise TrafficSchemaError("invalid traffic store file")
-                    self._check_rollback_journal(path)
-                    if initial_stat.st_size == 0:
-                        raise TrafficSchemaError("empty traffic store file")
-                    try:
-                        wal_stat = wal.stat()
-                    except FileNotFoundError:
-                        wal_stat = None
-                    if wal_stat and not stat.S_ISREG(wal_stat.st_mode):
-                        raise TrafficSchemaError("invalid traffic journal file")
-                    if wal_stat is None or wal_stat.st_size == 0:
-                        # Opening a checkpointed WAL database normally creates empty sidecars.
-                        destination += "&immutable=1"
-                        self._snapshot_stat = initial_stat
-                    else:
-                        destination = self._private_wal_snapshot(path, wal)
+                    destination = self._read_destination(path)
             else:
+                self._check_write_destination(path.resolve())
                 path.parent.mkdir(parents=True, exist_ok=True)
         self._connect(destination, read_only=read_only, memory=memory)
 
+    def _read_destination(self, path: Path) -> str:
+        wal = Path(f"{path}-wal")
+        shm = Path(f"{path}-shm")
+        if wal.is_symlink() or shm.is_symlink():
+            raise TrafficSchemaError("unsafe traffic journal path")
+        destination = path.resolve().as_uri() + "?mode=ro"
+        initial_stat = path.stat()
+        if not stat.S_ISREG(initial_stat.st_mode):
+            raise TrafficSchemaError("invalid traffic store file")
+        self._check_rollback_journal(path)
+        if initial_stat.st_size == 0:
+            raise TrafficSchemaError("empty traffic store file")
+        try:
+            wal_stat = wal.stat()
+        except FileNotFoundError:
+            wal_stat = None
+        if wal_stat and not stat.S_ISREG(wal_stat.st_mode):
+            raise TrafficSchemaError("invalid traffic journal file")
+        if wal_stat is None or wal_stat.st_size == 0:
+            # Opening a checkpointed WAL database normally creates empty sidecars.
+            self._snapshot_stat = initial_stat
+            return destination + "&immutable=1"
+        return self._private_wal_snapshot(path, wal)
+
+    def _check_write_destination(self, path: Path) -> None:
+        # Inspect an existing archive before SQLite can recover or create its sidecars.
+        try:
+            if path.stat().st_size == 0:
+                return
+        except FileNotFoundError:
+            return
+        try:
+            destination = self._read_destination(path)
+            with closing(sqlite3.connect(destination, uri=True, isolation_level=None)) as db:
+                db.execute("BEGIN")
+                _require_general_traffic_write(db)
+            self.verify_snapshot()
+        except sqlite3.DatabaseError as exc:
+            raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
+        finally:
+            self._discard_private_snapshot()
+            self._snapshot_stat = None
+
     def _connect(self, destination: str, *, read_only: bool, memory: bool) -> None:
-        self._conn = sqlite3.connect(
-            destination,
-            uri=read_only and not memory,
-            timeout=0 if read_only and not memory else 30.0,
-            check_same_thread=False,
-            isolation_level=None,
-        )
+        def connect() -> sqlite3.Connection:
+            return sqlite3.connect(
+                destination,
+                uri=read_only and not memory,
+                timeout=0 if read_only and not memory else 5.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+
+        self._conn = connect()
         try:
             if read_only and not memory:
                 self._conn.execute("BEGIN")
@@ -420,11 +454,17 @@ class TrafficStore:
                     return
                 _verify_traffic_schema(self._conn, version)
             else:
+                if not memory and self._enable_wal():
+                    # Release the exclusive lock before operating in normal WAL mode.
+                    self._conn.close()
+                    self._conn = connect()
                 self._init_and_verify_schema()
         except Exception as exc:
             self._conn.close()
             if read_only and not memory:
                 self._check_snapshot_error(exc)
+            if not read_only and isinstance(exc, sqlite3.DatabaseError):
+                raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
             raise
 
     _check_rollback_journal = staticmethod(check_rollback_journal)
@@ -516,22 +556,31 @@ class TrafficStore:
         if self._closed:
             raise TrafficStoreClosedError("TrafficStore is closed")
 
+    def _enable_wal(self) -> bool:
+        """Set WAL mode if needed and indicate whether the connection must be reopened."""
+        db = self._conn
+        if db.execute("PRAGMA main.journal_mode").fetchone() == ("wal",):
+            return False
+        # SQLite changes journal mode outside a transaction. Exclusive locking
+        # keeps the file locked across COMMIT and the mode change.
+        db.execute("PRAGMA locking_mode=EXCLUSIVE")
+        db.execute("BEGIN EXCLUSIVE")
+        _require_general_traffic_write(db)
+        db.execute("COMMIT")
+        db.execute("PRAGMA main.journal_mode=WAL")
+        return True
+
     def _init_and_verify_schema(self) -> None:
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            if not self._is_memory:
-                self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute("PRAGMA synchronous = NORMAL")
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                prepare_traffic_schema(self._conn)
-                self._conn.execute("COMMIT")
-            except Exception:
-                with suppress(sqlite3.Error):
-                    self._conn.execute("ROLLBACK")
-                raise
-        except sqlite3.DatabaseError as exc:
-            raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
+            _require_general_traffic_write(self._conn)
+            prepare_traffic_schema(self._conn)
+            self._conn.execute("COMMIT")
+        except Exception:
+            with suppress(sqlite3.Error):
+                self._conn.execute("ROLLBACK")
+            raise
 
     def append(
         self,
@@ -586,13 +635,23 @@ class TrafficStore:
             if self._read_only:
                 raise TrafficError("traffic store is read-only")
             if self._pending_write:
-                self._conn.close()
-                self._discard_private_snapshot()
+                reader, snapshot, initial_stat = self._conn, self._audit_dir, self._snapshot_stat
+                self._audit_dir = None
                 self._snapshot_stat = None
-                self._open_connection(read_only=False)
+                try:
+                    self._open_connection(read_only=False)
+                except Exception:
+                    self._conn = reader
+                    self._audit_dir = snapshot
+                    self._snapshot_stat = initial_stat
+                    raise
                 self._pending_write = False
+                reader.close()
+                if snapshot is not None:
+                    snapshot.cleanup()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                _require_general_traffic_write(self._conn)
                 if self._conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
                 ).fetchone() and self._conn.execute(

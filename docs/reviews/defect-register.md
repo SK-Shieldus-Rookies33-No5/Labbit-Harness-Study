@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:06 KST (UTC+09:00)
+수정 일시: 2026-11-27 00:12 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -310,3 +310,22 @@ git diff --check
 Claude 구현 검토(task_fddf3a8f90a3)는 ed1b3b4의 DDL 준비에 차단 사항이 없다고 판정하고 172건 통과를 재현했다. 빈 DB에서 사용자 정의 row_factory가 버전 조회 결과의 형식을 바꾸면 거부되는 사례를 발견했다. sqlite3.Row와 사전 반환 팩토리로 수정 전 실패 2건을 재현했다. 내부 검사 커서에만 기본 튜플 형식을 적용한 뒤 연결 설정 및 트랜잭션 보존을 확인했고, 같은 관련 시험 174건과 변경 Python 파일의 Ruff 검사가 통과했다.
 
 Claude 최종 검토(task_6141cdd590df)는 d5e1903의 DDL 준비 단위를 승인했다. 관련 시험 174건과 수정 전 실패 2건을 재현했고, 별도 연결에서 미커밋 DDL이 보이지 않고 사용자 정의 행·텍스트 팩토리와 트랜잭션이 유지되는 것을 확인했다. 새 연결의 소유와 WAL·BEGIN IMMEDIATE 보장은 생성 호출자의 후속 계약이다.
+
+### 11월 27일 — 승인 공개 SQLite의 일반 거래 쓰기 차단
+
+인수 기준은 `3d81594`와 `6ae6359`의 승인 공개 거래 쓰기 계약이다. 거래 저장 계층은 공개 아카이브의 실행 ID와 연결된 규칙셋을 확인한다. 승인 아카이브에서 일반 쓰기 열기와 지연 추가는 `TrafficSchemaError("revision_schema_unsupported")`를 반환하고 원본 파일 바이트, 디렉터리 항목, 스키마, 거래·부수 행, 헤드와 공개 감사 행을 보존한다. 이미 열린 연결은 추가 트랜잭션의 쓰기 잠금에서 규칙셋을 다시 읽는다. 명시 v2와 버전 없는 기존 저장소에서는 같은 고정 거래가 저장되고, 읽기 전용 거래 조회는 계속 동작한다. [승인 공개 거래 쓰기 소유권](../engineering/settlement-publication-design.md#승인-공개-거래의-쓰기-소유권)
+
+구현 기준은 `871effe`다. `TrafficStore`는 쓰기 연결을 열기 전에 기존 읽기 경로로 규칙셋을 확인한다. 닫힌 DB는 원본을 읽고 활성 WAL은 비공개 사본에서 읽는다. 롤백 저널 DB의 WAL 전환에는 SQLite 배타 잠금을 사용한다. 스키마 준비와 거래 추가는 각각의 쓰기 트랜잭션에서 규칙셋을 다시 검사한다. 지연 쓰기가 거부되면 지연 실행 전의 읽기 뷰를 보존한다. [거래 저장소](../../src/base_harness/traffic/store.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실제 SQLite를 고정 입력으로 검사했다. 기준 소스와 프롬프트에 신규 회귀만 실행했을 때 거부와 잠금 시험 8건이 실패했고 기존 쓰기 대조 2건은 통과했다. 수정 후 아래 시험 184건이 통과했다. 초기화 직후와 게시 이후의 닫힌 DB는 거부 전후 스키마·행·원본 파일이 같았고, 활성 WAL에만 승인 전환이 커밋된 DB는 사이드카까지 바이트가 같았다. 별도 연결이 쓰기 잠금 직전 승인 전환을 커밋하면 일반 쓰기가 거부됐다. WAL 전환 중 별도 연결의 쓰기 시도는 `SQLITE_BUSY`였고 명시 v2 및 버전 없는 DB에서는 고정 거래와 부수 행이 저장됐다. 승인 규칙셋에서 v2로 돌아온 합성 입력은 지연 연결과 기존 연결에서 재시도가 성공했다. [회귀 코드](../../tests/test_approval_traffic_read.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_traffic.py \
+  tests/test_objective_settlement.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+파일 소유 기록과 새 승인 파일 초기화, 실제 승인 게시·재개·마감 연동, 네트워크 캡처, 플래너·권한 실행, 전체 테스트 스위트와 다른 플랫폼의 SQLite 잠금은 이번 검증 범위 밖이다. 고정 커밋의 Claude 독립 구현 검토는 코디네이터가 진행한다.

@@ -6,8 +6,10 @@ import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -36,9 +38,21 @@ from base_harness.traffic.store import (
 RUN, WORKER, TX = "synthetic", "worker", "receipt"
 RECORD = {"transaction_id": TX, "response": {"status": 200}}
 MARKDOWN = b"# Synthetic report\n"
+WRITE_RECORD = {
+    "transaction_id": "new-receipt",
+    "execution": {"sent_at": "2026-11-26T03:00:00+00:00"},
+    "response": {
+        "status": 200,
+        "headers": [{"name": "content-type", "value": "text/html"}],
+        "body": {"state": "captured", "text": "<script></script>", "bytes": 17},
+    },
+}
+DENIED = "^revision_schema_unsupported$"
 
 
-def closed_archive(tmp_path, *, mode="approval-workflow-v1", populated=False, damage=""):
+def closed_archive(
+    tmp_path, *, mode="approval-workflow-v1", populated=False, damage="", published=True,
+):
     original = tmp_path / "original"
     original.mkdir()
     archive = RunDB(original / "run.sqlite3")
@@ -77,7 +91,8 @@ def closed_archive(tmp_path, *, mode="approval-workflow-v1", populated=False, da
         "reviewed_evidence_supply": {"traffic": [{"id": TX, "worker_run_id": WORKER}]
                                      if populated else []},
     }).encode() + b"\n"
-    archive.publish(RUN, 0, {"revision": 0, "run_id": RUN}, report, MARKDOWN, previous=None)
+    if published:
+        archive.publish(RUN, 0, {"revision": 0, "run_id": RUN}, report, MARKDOWN, previous=None)
     detached = tmp_path / "detached"
     detached.mkdir()
     path = archive.path.rename(detached / archive.path.name)
@@ -93,6 +108,194 @@ def file_bytes(path):
 def traffic_entries(archive):
     with TrafficStore(archive.path, read_only=True) as store:
         return store.search(run_id=RUN)
+
+
+def append_public_traffic(store):
+    return store.append(run_id=RUN, worker_run_id=WORKER, source="proxy", record=WRITE_RECORD)
+
+
+def stored_state(path):
+    with closing(sqlite3.connect(path.as_uri() + "?immutable=1", uri=True)) as db:
+        return db.execute("PRAGMA user_version").fetchone(), tuple(db.iterdump())
+
+
+@pytest.mark.parametrize(("populated", "journal_mode"), [(False, "delete"), (True, "wal")])
+def test_approval_traffic_rejects_direct_and_delayed_writes(tmp_path, populated, journal_mode):
+    archive, _ = closed_archive(tmp_path, populated=populated, published=populated)
+    with closing(sqlite3.connect(archive.path, isolation_level=None)) as db:
+        assert db.execute(f"PRAGMA journal_mode={journal_mode}").fetchone() == (journal_mode,)
+    before, state = file_bytes(archive.path), stored_state(archive.path)
+
+    with pytest.raises(TrafficSchemaError, match=DENIED):
+        TrafficStore(archive.path)
+    assert file_bytes(archive.path) == before
+    with TrafficStore(archive.path, open_on_append=True) as store:
+        expected = [TX] if populated else []
+        for _ in range(2):
+            with pytest.raises(TrafficSchemaError, match=DENIED):
+                append_public_traffic(store)
+            assert [row.transaction_id for row in store.search(run_id=RUN)] == expected
+            assert file_bytes(archive.path) == before
+    assert stored_state(archive.path) == state
+    assert [row.transaction_id for row in traffic_entries(archive)] == expected
+    assert file_bytes(archive.path) == before
+
+
+def test_approval_traffic_rejects_write_before_repairing_missing_schema(tmp_path):
+    archive, _ = closed_archive(tmp_path, damage="report-only")
+    before = file_bytes(archive.path)
+    with pytest.raises(TrafficSchemaError, match=DENIED):
+        TrafficStore(archive.path)
+    with pytest.raises(TrafficSchemaError, match="missing required traffic tables"):
+        TrafficStore(archive.path, read_only=True)
+    assert file_bytes(archive.path) == before
+
+
+@pytest.mark.parametrize(("mode", "deferred"), [("csv-summary-v2", False), (None, True)])
+def test_v2_traffic_still_writes_fixed_record(tmp_path, mode, deferred):
+    archive, _ = closed_archive(tmp_path, mode=mode, damage="report-only")
+    with closing(sqlite3.connect(archive.path, isolation_level=None)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        if mode is not None:
+            db.execute("INSERT INTO runs(run,version) VALUES ('other','approval-workflow-v1')")
+    with TrafficStore(archive.path, open_on_append=deferred) as store:
+        first = append_public_traffic(store)
+        with pytest.raises(ValueError, match="duplicate traffic entry"):
+            append_public_traffic(store)
+        assert store.search(run_id=RUN) == (first,)
+    with closing(sqlite3.connect(archive.path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert db.execute("SELECT seq,run_id,worker_run_id,transaction_id,created_at "
+                          "FROM traffic_entries").fetchall() == [
+            (1, RUN, WORKER, "new-receipt", "2026-11-26T03:00:00+00:00"),
+        ]
+        assert db.execute("SELECT * FROM capture_script_elements").fetchall() == [
+            (1, '[{"kind": "inline", "line": 1, "column": 0}]'),
+        ]
+
+
+def test_open_traffic_rechecks_committed_ruleset_under_append_lock(tmp_path):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    with (
+        TrafficStore(archive.path) as store,
+        closing(sqlite3.connect(archive.path, isolation_level=None)) as owner,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        entering_lock, committed = Event(), Event()
+
+        def at_begin(sql):
+            if sql == "BEGIN IMMEDIATE":
+                entering_lock.set()
+                committed.wait(timeout=5)
+
+        store._conn.set_trace_callback(at_begin)
+        owner.execute("BEGIN IMMEDIATE")
+        owner.execute("UPDATE runs SET version='approval-workflow-v1'")
+        future = pool.submit(append_public_traffic, store)
+        try:
+            assert entering_lock.wait(timeout=5)
+            owner.execute("COMMIT")
+        finally:
+            committed.set()
+        with pytest.raises(TrafficSchemaError, match=DENIED):
+            future.result(timeout=5)
+        assert owner.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert owner.execute("SELECT * FROM capture_script_elements").fetchall() == []
+        assert not store._conn.in_transaction
+        owner.execute("UPDATE runs SET version='csv-summary-v2'")
+        assert append_public_traffic(store).seq == 1
+
+
+def test_delayed_traffic_detects_approval_committed_only_in_live_wal(tmp_path):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    with (
+        TrafficStore(archive.path, open_on_append=True) as store,
+        closing(sqlite3.connect(archive.path, isolation_level=None)) as owner,
+    ):
+        main = archive.path.read_bytes()
+        owner.execute("UPDATE runs SET version='approval-workflow-v1'")
+        before = file_bytes(archive.path)
+        assert archive.path.read_bytes() == main
+        assert before["run.sqlite3-wal"]
+
+        with pytest.raises(TrafficSchemaError, match=DENIED):
+            append_public_traffic(store)
+        with pytest.raises(TrafficSchemaError, match=DENIED):
+            TrafficStore(archive.path)
+        assert file_bytes(archive.path) == before
+        assert owner.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert owner.execute("SELECT * FROM capture_script_elements").fetchall() == []
+        owner.execute("UPDATE runs SET version='csv-summary-v2'")
+        assert append_public_traffic(store).seq == 1
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_traffic_rechecks_rollback_db_before_wal_conversion(tmp_path, monkeypatch, deferred):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    connect = sqlite3.connect
+    with closing(connect(archive.path, isolation_level=None)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+
+    committed = {}
+
+    def sqlite_connect(destination, **kwargs):
+        db = connect(destination, **kwargs)
+        if str(destination) == str(archive.path):
+            def commit_approval(sql):
+                # The legacy statement lets this regression also run on the baseline.
+                if sql in ("BEGIN EXCLUSIVE", "PRAGMA journal_mode = WAL") and not committed:
+                    with closing(connect(archive.path, isolation_level=None)) as owner:
+                        owner.execute("UPDATE runs SET version='approval-workflow-v1'")
+                    committed.update(file_bytes(archive.path))
+
+            db.set_trace_callback(commit_approval)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", sqlite_connect)
+    if deferred:
+        with (
+            TrafficStore(archive.path, open_on_append=True) as store,
+            pytest.raises(TrafficSchemaError, match=DENIED),
+        ):
+            append_public_traffic(store)
+    else:
+        with pytest.raises(TrafficSchemaError, match=DENIED):
+            TrafficStore(archive.path)
+    assert committed and file_bytes(archive.path) == committed
+    with closing(connect(archive.path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert db.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert db.execute("SELECT * FROM capture_script_elements").fetchall() == []
+
+
+def test_traffic_keeps_rollback_db_locked_through_wal_conversion(tmp_path, monkeypatch):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    connect = sqlite3.connect
+    with closing(connect(archive.path, isolation_level=None)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    competing_results = []
+
+    def sqlite_connect(destination, **kwargs):
+        db = connect(destination, **kwargs)
+        if str(destination) == str(archive.path):
+            def try_competing_commit(sql):
+                if sql not in ("PRAGMA main.journal_mode=WAL", "PRAGMA journal_mode = WAL"):
+                    return
+                with closing(connect(archive.path, timeout=0, isolation_level=None)) as owner:
+                    try:
+                        owner.execute("UPDATE runs SET version='approval-workflow-v1'")
+                    except sqlite3.OperationalError as exc:
+                        competing_results.append(exc.sqlite_errorcode)
+                    else:
+                        competing_results.append(sqlite3.SQLITE_OK)
+
+            db.set_trace_callback(try_competing_commit)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", sqlite_connect)
+    with TrafficStore(archive.path) as store:
+        assert append_public_traffic(store).seq == 1
+    assert competing_results == [sqlite3.SQLITE_BUSY]
 
 
 @pytest.mark.parametrize(("mode", "populated", "damage"), [
