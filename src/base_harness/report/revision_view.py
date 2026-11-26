@@ -318,6 +318,22 @@ def _archive_bytes(directory: int, run_dir: Path, meta: dict, limit: int | None)
         raise _file_error(exc) from exc
 
 
+def _validate_revision_identity(raw: dict, run_id: str, revision: int) -> str:
+    settlement = raw.get("settlement")
+    expected = EXPORT_SCHEMA_VERSION if revision == 0 or (
+        isinstance(settlement, dict) and settlement.get("parent")
+        and raw.get("schema_version") == EXPORT_SCHEMA_VERSION
+    ) else REPORT_REVISION_SCHEMA_VERSION
+    if raw.get("schema_version") != expected:
+        raise RevisionReadError(422, "revision_schema_unsupported")
+    if raw.get("run_id") != run_id or (
+        (revision or "revision" in raw)
+        and (type(raw.get("revision")) is not int or raw["revision"] != revision)
+    ):
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    return expected
+
+
 def _view(
     data: bytes,
     meta: dict,
@@ -328,16 +344,7 @@ def _view(
 ) -> dict:
     revision, run_id = meta["revision"], meta["run_id"]
     raw = _decode_json(data)
-    expected = EXPORT_SCHEMA_VERSION if revision == 0 or (
-        raw.get("settlement", {}) and raw["settlement"].get("parent")
-        and raw.get("schema_version") == EXPORT_SCHEMA_VERSION
-    ) else REPORT_REVISION_SCHEMA_VERSION
-    if raw.get("schema_version") != expected:
-        raise RevisionReadError(422, "revision_schema_unsupported")
-    if raw.get("run_id") != run_id or (
-        revision and (type(raw.get("revision")) is not int or raw["revision"] != revision)
-    ):
-        raise RevisionReadError(409, "revision_identity_mismatch")
+    expected = _validate_revision_identity(raw, run_id, revision)
 
     if "original_evidence" in raw:
         reference = raw["original_evidence"]

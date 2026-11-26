@@ -1,9 +1,10 @@
 # Inspect a standalone run database
 작성 일시: 2026-11-24 17:22 KST (UTC+09:00)
-수정 일시: 2026-11-25 14:27 KST (UTC+09:00)
+수정 일시: 2026-11-26 15:32 KST (UTC+09:00)
 
 보고서 게시자는 공개 리비전의 JSON·Markdown 바이트를 실행 DB에 기록한다.
 운영자는 종료된 DB나 일관된 백업 사본을 이 CLI로 조회한다. `export`는 새 판정을 계산하지 않고 저장된 리비전의 바이트를 그대로 반환한다.
+최초 인용과 후속 리비전에서 보강된 증거를 대조하려면 [사후 분석 조회(`retrospective`)](retrospective-cli.md)를 사용한다.
 
 Pass the path to a **closed, standalone public database** (or a consistent standalone backup).
 The filename and directory need not match the original run. No configuration or credentials
