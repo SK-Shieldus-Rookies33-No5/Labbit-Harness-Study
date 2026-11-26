@@ -35,6 +35,7 @@ from base_harness.types import (
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
+    StopReason,
     ToolCall,
     ToolContext,
     ToolResult,
@@ -353,6 +354,31 @@ def build_decision_messages(
         summary_data.pop("discovered_input_candidates", None)
         prior_summaries.append(summary_data)
 
+    # The effective decisions contain the budgets actually assigned after engine fitting.
+    # Give the model those limits alongside budget-related worker stops so it can decide
+    # whether a larger, bounded follow-up is worthwhile.
+    assigned = {
+        intent.id: intent
+        for decision in state.decisions
+        for intent in decision.intents
+    }
+    budget_stops = [
+        {
+            "intent_id": summary.intent_id,
+            "intent": summary.intent,
+            "target": summary.target,
+            "candidate_id": assigned[summary.intent_id].candidate_id,
+            "stop_reason": summary.stop_reason.value,
+            "assigned_max_steps": assigned[summary.intent_id].max_steps,
+            "assigned_max_tool_calls": assigned[summary.intent_id].max_tool_calls,
+            "used_steps": summary.steps,
+            "used_tool_calls": summary.tool_calls,
+        }
+        for summary in state.summaries
+        if summary.stop_reason in (StopReason.MAX_STEPS, StopReason.MAX_TOOL_CALLS)
+        and summary.intent_id in assigned
+    ]
+
     user_payload = {
         "objective": spec.objective,
         **({"required_work": to_jsonable(spec.required_work)} if spec.required_work else {}),
@@ -386,6 +412,7 @@ def build_decision_messages(
         ],
         "executed_intent_ids": [s.intent_id for s in state.summaries],
         "prior_summaries": prior_summaries,
+        "worker_budget_stops": budget_stops,
         "discovered_assets": to_jsonable(state.assets),
         "input_candidates": input_candidates,
         "input_candidate_count": len(ranked_input_candidates),

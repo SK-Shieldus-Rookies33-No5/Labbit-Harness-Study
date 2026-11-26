@@ -26,9 +26,12 @@ from base_harness.types import (
     ExplorationState,
     FinishReason,
     IntentExecutionSummary,
+    IntentTask,
     Message,
     ModelResponse,
     ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
     RunConstraints,
     StopReason,
     ToolActivitySummary,
@@ -111,6 +114,33 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     ]
     assert prompt.count(XSS_PLANNER_RULE) == 1
     assert schema["properties"]["intents"]["items"]["properties"]["candidate_id"]
+
+
+def test_planner_receives_exhausted_worker_allowance_and_can_choose_follow_up():
+    intent = IntentTask("first", "inspect", "inspect target", "instructions", ("read",), 2, 3)
+    failed = IntentExecutionSummary(
+        "first", "worker-1", 1, "inspect", "target", StopReason.MAX_STEPS,
+        "partial observation", 2, 1,
+    )
+    state = ExplorationState(
+        run_id="run", round_index=1,
+        decisions=(PlannerDecision(1, PlannerAction.CONTINUE, "inspect", (intent,)),),
+        summaries=(failed,),
+    )
+    spec = ObjectiveSpec("inspect")
+    messages = build_decision_messages(
+        spec, state, _registry(), LoopLimits(), 2,
+        compute_budgets(spec, state, None, None, None),
+    )
+    payload = json.loads(messages[1].content)
+    assert payload["worker_budget_stops"] == [{
+        "intent_id": "first", "intent": "inspect", "target": "target",
+        "candidate_id": "", "stop_reason": "max_steps",
+        "assigned_max_steps": 2, "assigned_max_tool_calls": 3,
+        "used_steps": 2, "used_tool_calls": 1,
+    }]
+    assert "Decide whether another worker is useful" in messages[0].content
+    assert "assign more steps or tool calls" in messages[0].content
 
 
 @pytest.mark.parametrize("planner_tools", [(), ("read",), ("capture_graph",)])
