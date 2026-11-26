@@ -56,6 +56,28 @@ def test_planners_share_tool_free_selection_cards():
         assert worker_profiles.select_profile(name).tools_for(("read_file",)) == ()
 
 
+def test_file_download_profile_loads_skill_and_limits_tools():
+    profile = worker_profiles.select_profile("file_download_proof")
+    assert profile.tools_for(
+        (
+            "browser_login",
+            "http_request",
+            "file_download_find_candidates",
+            "file_download_plan",
+            "file_download_verify",
+        )
+    ) == (
+        "http_request",
+        "file_download_find_candidates",
+        "file_download_plan",
+        "file_download_verify",
+    )
+    (instructions,) = _profile_instructions(profile)
+    assert "file_download_find_candidates" in instructions
+    assert "file_download_plan" in instructions
+    assert "file_download_verify" in instructions
+
+
 def test_ordered_skills_are_cwd_independent(
     roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

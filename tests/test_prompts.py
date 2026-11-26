@@ -139,8 +139,10 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     baseline_data, baseline_end = json.JSONDecoder().raw_decode(baseline_schema)
     task_properties = schema_data["properties"]["tasks"]["items"]["properties"]
     assert set(task_properties.pop("profile_id")["enum"]) == {
-        "general", "bola_idor", "sqli_proof", "sqli_exposure", "document_summary", "document_comparison",
+        "general", "bola_idor", "sqli_proof", "sqli_exposure",
+        "document_summary", "document_comparison",
         "capture_graph_review",
+        "file_download_proof",
     }
     assert schema_data == baseline_data
     assert schema[schema_end:] == baseline_schema[baseline_end:]
