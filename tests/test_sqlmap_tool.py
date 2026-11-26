@@ -227,6 +227,61 @@ def test_negative_and_heuristic_outcomes_are_not_confused(tmp_path):
     assert failed.reason_code == "SQLMAP_EXECUTION_FAILED"
 
 
+def test_backend_dbms_from_report_or_console_is_recorded(tmp_path):
+    records = [
+        {
+            "transaction_id": "scan",
+            "producer_call_id": "scan",
+            "response": {"status": 200, "body": {"text": "ok", "truncated": False}},
+            "execution": {"error": None},
+        }
+    ]
+    negative = ["all tested parameters do not appear to be injectable"]
+
+    def result(report: dict, console: str) -> _ScanResult:
+        return _ScanResult(
+            report=report,
+            console=console,
+            har=None,
+            request_count=3,
+            return_code=0,
+            timed_out=False,
+            budget_exceeded=False,
+            scope_violation="",
+            transport_mismatch=False,
+            techniques=[],
+            version="fake/1",
+            directory=tmp_path,
+        )
+
+    report = {
+        "success": True,
+        "error": negative,
+        "meta": {"sqlmap_version": "fake/1"},
+        "data": [{"type_name": "DBMS", "value": [{"dbms": "Oracle"}]}],
+    }
+    finding = _finding(ARGS, result(report, "back-end DBMS: Oracle\n"), records)
+    assert finding.verdict is Verdict.PASS
+    assert "back-end DBMS: Oracle" in finding.limitations[0]
+
+    console_only = _finding(
+        ARGS,
+        result(
+            {"success": True, "error": negative, "meta": {}, "data": []},
+            "back-end DBMS: MySQL 5.7\n",
+        ),
+        records,
+    )
+    assert "back-end DBMS: MySQL 5.7" in console_only.limitations[0]
+
+    unknown = _finding(
+        ARGS,
+        result({"success": True, "error": negative, "meta": {}, "data": []}, "no dbms line"),
+        records,
+    )
+    assert "back-end DBMS: unknown" in unknown.limitations[0]
+
+
 def test_request_budget_terminates_scanner_and_records_review(tmp_path):
     store = TransactionStore()
     tool = sqlmap_scan_tool(

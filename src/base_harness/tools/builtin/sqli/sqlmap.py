@@ -798,6 +798,24 @@ def _canonicalize_har(har: dict[str, Any], parts: Any) -> dict[str, Any]:
     return har
 
 
+def _dbms(report: dict[str, Any] | None, console: str) -> str:
+    """sqlmap이 결정한 back-end DBMS를 보고서 또는 콘솔에서 추출한다."""
+    for item in (report or {}).get("data", []):
+        if not isinstance(item, dict) or item.get("type_name") != "DBMS":
+            continue
+        value = item.get("value", [])
+        candidates = value if isinstance(value, list) else [value]
+        for entry in candidates:
+            if isinstance(entry, dict):
+                name = str(entry.get("dbms", "")).strip()
+                if name:
+                    return name
+    match = re.search(r"(?im)^back-end DBMS:\s*([A-Za-z][A-Za-z0-9 ._-]{0,48})$", console)
+    if match:
+        return match.group(1).strip()
+    return "unknown"
+
+
 def _techniques(report: dict[str, Any] | None) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for item in (report or {}).get("data", []):
@@ -933,7 +951,8 @@ def _finding(
     evidence = _evidence(result.techniques, records, arguments["technique"])
     scope = (
         f"sqlmap {result.version}; technique={arguments['technique']}; "
-        f"level={arguments.get('level', 1)}; requests={result.request_count}"
+        f"level={arguments.get('level', 1)}; requests={result.request_count}; "
+        f"back-end DBMS: {_dbms(result.report, result.console)}"
     )
 
     def finding(
