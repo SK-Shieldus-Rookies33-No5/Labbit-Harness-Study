@@ -722,6 +722,19 @@ class Harness:
         self._model = model if model is not None else OpenAICompatClient(
             config.model, capture_transport=config.capture_model_exchanges
         )
+        # Planner decisions are JSON documents, while worker replies may be ordinary
+        # text or tool calls. Keep the format hint on a separate client so it cannot
+        # constrain worker output. Unknown OpenAI-compatible endpoints retain the
+        # prompt-only path and the same strict local decision validation.
+        self._planner_model = (
+            OpenAICompatClient(
+                config.model,
+                response_format={"type": "json_object"},
+                capture_transport=config.capture_model_exchanges,
+            )
+            if model is None and config.model.base_url.rstrip("/") == "https://api.openai.com/v1"
+            else self._model
+        )
         self._store = store if store is not None else TransactionStore()
         self._xss_observations = (
             xss_observations if xss_observations is not None else XssObservationStore()
@@ -895,7 +908,7 @@ class Harness:
         run_dir: Path | None = None,
     ) -> Plan:
         """Generate a validated plan from the injected tool registry, without executing tools."""
-        model = planner_model if planner_model is not None else self._model
+        model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges,
             run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
@@ -1031,7 +1044,7 @@ class Harness:
         scoped_executor = DefaultToolExecutor(
             self._registry, DefaultPolicyGuard(scoped_policy), self._config.tools
         )
-        model = planner_model if planner_model is not None else self._model
+        model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges,
             run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
@@ -1102,7 +1115,7 @@ class Harness:
             return ()
         return tuple({
             model.exchange_api_key
-            for model in (self._model, planner_model)
+            for model in (self._model, self._planner_model, planner_model)
             if type(model) is OpenAICompatClient and model.can_capture_exchanges
         })
 
@@ -1455,7 +1468,7 @@ class Harness:
         snapshot: CapabilitySnapshot | None = None,
     ) -> ExplorationEngine:
         snapshot = snapshot or worker_profiles.load_snapshot()
-        planning_model = planner_model if planner_model is not None else self._model
+        planning_model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges, run_dir, planning_model, self._model
         )

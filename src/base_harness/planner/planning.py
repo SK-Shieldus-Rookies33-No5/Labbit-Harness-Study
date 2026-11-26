@@ -345,6 +345,8 @@ class Planner:
                             "user",
                             "The previous planner decision was rejected: "
                             f"{exc}. Return a corrected JSON decision for this same round. "
+                            "Return exactly one complete JSON object with no markdown, "
+                            "second value, or trailing characters after its closing brace. "
                             "Use new intent IDs that do not appear in prior_decisions or "
                             "executed_intent_ids; preserve the objective and scope.",
                         ),

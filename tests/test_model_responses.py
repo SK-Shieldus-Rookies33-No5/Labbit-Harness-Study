@@ -337,6 +337,50 @@ def test_json_object_format_and_invalid_format() -> None:
             OpenAICompatClient(ModelConfig(), client=fake, response_format=cast(Any, invalid))
 
 
+def test_harness_scopes_json_mode_to_official_openai_planner(tmp_path) -> None:
+    from base_harness.app import Harness
+    from base_harness.config import HarnessConfig
+    from base_harness.types import ObjectiveSpec
+
+    config = HarnessConfig(
+        model=ModelConfig(base_url="https://api.openai.com/v1", api_key="test"),
+        log_dir=tmp_path,
+    )
+    harness = Harness(config, tools=[])
+    planner = harness._planner_model
+    worker = harness._model
+    assert planner is not worker
+    assert planner.can_capture_exchanges and worker.can_capture_exchanges
+    planner_payload = planner._responses.payload([Message("user", "Return JSON")], [])
+    worker_payload = worker._responses.payload([Message("user", "Reply")], [])
+    assert planner_payload["text"] == {"format": {"type": "json_object"}}
+    assert "text" not in worker_payload
+    assert "max_output_tokens" not in planner_payload
+    assert "max_output_tokens" not in worker_payload
+    assert "text" not in planner._responses.payload([Message("user", "Use tools")], [TOOL])
+    manager = harness.create_manager(out_dir=tmp_path)
+    try:
+        engine = manager._factory(ObjectiveSpec("local JSON routing check"), tmp_path / "run")
+        assert engine._planner._model._model is planner
+        assert engine._worker._model._model is worker
+    finally:
+        manager.shutdown()
+
+
+def test_harness_keeps_compatible_provider_and_injected_model_unformatted() -> None:
+    from base_harness.app import Harness
+    from base_harness.config import HarnessConfig
+    from base_harness.model import ScriptedClient
+
+    config = HarnessConfig(model=ModelConfig(base_url="http://localhost:1234/v1"))
+    local = Harness(config, tools=[])
+    assert local._planner_model is local._model
+    assert "text" not in local._planner_model._responses.payload([], [])
+    injected = ScriptedClient([])
+    custom = Harness(config, model=injected, tools=[])
+    assert custom._planner_model is custom._model is injected
+
+
 @pytest.mark.parametrize("retries", [0, 2])
 def test_sdk_retry_exhaustion(retries: int) -> None:
     error = openai.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
