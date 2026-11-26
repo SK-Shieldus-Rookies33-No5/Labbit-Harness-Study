@@ -52,6 +52,9 @@ def _install_fake_playwright(
     on_goto=None,
     on_evaluate=None,
     activation_selector: str | None = None,
+    activation_sequence: tuple[str, ...] = (),
+    post_during_activation: bool = False,
+    redirect_on_activation: str | None = None,
     actions: list[str] | None = None,
     grants: list[tuple[list[str], str]] | None = None,
     missing_selectors: set[str] | tuple[str, ...] = (),
@@ -102,6 +105,15 @@ def _install_fake_playwright(
         def nth(self, index: int) -> "FakeLocator":
             return self
 
+        @property
+        def first(self) -> "FakeLocator":
+            return self
+
+        def wait_for(self, *, state: str, timeout: int) -> None:
+            assert state == "visible"
+            if not self.is_visible():
+                raise TimeoutError("element not visible")
+
         def is_visible(self) -> bool:
             return self._visible_fn()
 
@@ -121,7 +133,8 @@ def _install_fake_playwright(
         def __init__(self, route_holder: dict) -> None:
             self.url = "about:blank"
             self._route_holder = route_holder
-            self._form_active = activation_selector is None
+            self._activation_index = 0
+            self._form_active = activation_selector is None and not activation_sequence
 
         def goto(self, url: str, *, wait_until: str = "load", timeout: int = 0) -> None:
             self.url = landed_url
@@ -137,7 +150,12 @@ def _install_fake_playwright(
 
             def is_hidden() -> bool:
                 return selector in hidden_selectors or (
-                    selector != activation_selector and not self._form_active
+                    selector != activation_selector
+                    and not (
+                        self._activation_index < len(activation_sequence)
+                        and selector == activation_sequence[self._activation_index]
+                    )
+                    and not self._form_active
                 )
 
             def do_click() -> None:
@@ -151,6 +169,21 @@ def _install_fake_playwright(
                     actions.append(f"click:{selector}")
                 if selector == activation_selector:
                     self._form_active = True
+                    if redirect_on_activation is not None:
+                        self.url = redirect_on_activation
+                    return
+                if (
+                    self._activation_index < len(activation_sequence)
+                    and selector == activation_sequence[self._activation_index]
+                ):
+                    self._activation_index += 1
+                    self._form_active = self._activation_index == len(activation_sequence)
+                    if redirect_on_activation is not None:
+                        self.url = redirect_on_activation
+                    if post_during_activation:
+                        handler = self._route_holder.get("route")
+                        if handler is not None:
+                            handler(FakeRoute("POST", post_url))
                     return
                 handler = self._route_holder.get("route")
                 if perform_post and handler is not None:
@@ -325,6 +358,80 @@ def test_browser_login_activates_observed_password_tab_before_filling(monkeypatc
         "Browser login failed at login_user_input: "
         "TimeoutError (element present but not visible)"
     ) in output.content
+
+
+def test_browser_login_replays_two_gates_before_fields_and_one_post(monkeypatch) -> None:
+    gates = ("#open-login", "#password-tab")
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_sequence=gates, actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selectors=list(gates)), ToolContext("run", "call")
+    )
+    assert not output.is_error
+    assert actions == [
+        "click:#open-login", "click:#password-tab", "fill:#username",
+        "fill:#password", "click:button[type=submit]",
+    ]
+    assert len(routes) == 1 and routes[0].request.method == "POST"
+    assert not routes[0].aborted
+
+
+def test_browser_login_blocks_post_during_activation(monkeypatch) -> None:
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_sequence=("#open-login", "#password-tab"),
+        post_during_activation=True, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selectors=["#open-login", "#password-tab"]),
+        ToolContext("run", "call"),
+    )
+    assert output.is_error
+    assert "session_verification" in output.content
+    assert len(routes) >= 2
+    assert all(route.aborted for route in routes[:2])
+
+
+@pytest.mark.parametrize("activation", [
+    {"form_activation_selector": "#open-login"},
+    {"form_activation_selectors": ["#open-login", "#password-tab"]},
+])
+def test_browser_login_stops_after_activation_leaves_origin(monkeypatch, activation):
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_selector="#open-login"
+        if "form_activation_selector" in activation else None,
+        activation_sequence=("#open-login", "#password-tab")
+        if "form_activation_selectors" in activation else (),
+        redirect_on_activation="https://other.test/login", actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(**activation), ToolContext("run", "call"),
+    )
+    assert output.is_error
+    assert "origin_check" in output.content
+    assert actions == ["click:#open-login"]
+    assert routes == []
+
+
+@pytest.mark.parametrize("activation", [
+    {"form_activation_selector": "#a", "form_activation_selectors": ["#a"]},
+    {"form_activation_selectors": ["#a", "#b", "#c", "#d"]},
+    {"form_activation_selectors": ["#a", ""]},
+])
+def test_browser_login_rejects_invalid_activation_before_submit(monkeypatch, activation):
+    routes: list = []
+    _install_fake_playwright(monkeypatch, routes=routes)
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(**activation), ToolContext("run", "call"),
+    )
+    assert output.is_error
+    assert "input_validation" in output.content
+    assert routes == []
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
+from .login_activation import activation_selectors
 
 
 class BrowserLoginError(RuntimeError):
@@ -320,14 +321,61 @@ def _browser_login(
                 raise BrowserLoginError("origin_check", "login page left approved origin") from exc
             if current_origin != origin:
                 raise BrowserLoginError("origin_check", "login page left approved origin")
-            activation_selector = args.get("form_activation_selector")
-            if activation_selector:
-                timed("login_form_activation", lambda: _form_stage(
-                    page,
-                    "login_form_activation",
-                    activation_selector,
-                    lambda locator: locator.click(timeout=remaining_ms()),
-                ))
+            try:
+                activations = activation_selectors(args)
+            except ValueError as exc:
+                raise BrowserLoginError("input_validation", str(exc)) from exc
+            for activation_selector in activations:
+                def activate(activation_selector: str = activation_selector) -> None:
+                    locator = page.locator(activation_selector)
+                    if args.get("form_activation_selectors") is None:
+                        _form_stage(
+                            page, "login_form_activation", activation_selector,
+                            lambda control: control.first.wait_for(
+                                state="visible", timeout=remaining_ms()
+                            ),
+                        )
+                    else:
+                        _at_stage(
+                            "login_form_activation",
+                            lambda: locator.first.wait_for(
+                                state="visible", timeout=remaining_ms()
+                            ),
+                        )
+                    count = _at_stage("login_form_activation", locator.count)
+                    if count != 1:
+                        if args.get("form_activation_selectors") is None:
+                            reason = (
+                                "TimeoutError (element not found)" if count == 0
+                                else f"RuntimeError (multiple matches ({count}))"
+                            )
+                        else:
+                            reason = f"activation selector matched {count} controls"
+                        raise BrowserLoginError("login_form_activation", reason)
+                    if not _at_stage("login_form_activation", locator.is_visible):
+                        reason = (
+                            "TimeoutError (element present but not visible)"
+                            if args.get("form_activation_selectors") is None
+                            else "activation control unavailable"
+                        )
+                        raise BrowserLoginError("login_form_activation", reason)
+                    if not _at_stage("login_form_activation", locator.is_enabled):
+                        raise BrowserLoginError(
+                            "login_form_activation", "activation control unavailable"
+                        )
+                    _at_stage(
+                        "login_form_activation", lambda: locator.click(timeout=remaining_ms())
+                    )
+                    try:
+                        current_origin = _origin(page.url)
+                    except ValueError as exc:
+                        raise BrowserLoginError(
+                            "origin_check", "page left approved origin"
+                        ) from exc
+                    if current_origin != origin:
+                        raise BrowserLoginError("origin_check", "page left approved origin")
+
+                timed("login_form_activation", activate)
             timed("login_user_input", lambda: _form_stage(
                 page,
                 "login_user_input",
@@ -461,7 +509,9 @@ def browser_login_tool(
             "Log in through the site's own JavaScript UI using a scoped browser. One POST to the "
             "approved login API URL is allowed; other writes, cross-origin requests, service "
             "workers and WebSockets are blocked. If the observed login form is hidden behind "
-            "a tab or button, supply its form_activation_selector to click it before filling. "
+            "tabs or buttons, supply observed form_activation_selectors in order (up to three) "
+            "to click them in one browser context before filling. A single "
+            "form_activation_selector remains supported. "
             "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
             "the control must be visible, enabled, and submit the form containing both fields. "
             "Stores the resulting sessionStorage bearer token "
@@ -480,6 +530,13 @@ def browser_login_tool(
                     "description": (
                         "Observed tab or button selector that reveals the login form, if needed"
                     ),
+                },
+                "form_activation_selectors": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "description": "Observed controls to reveal the form, clicked in order",
                 },
                 "user_id": {"type": "string", "minLength": 1},
                 "password": {"type": "string", "minLength": 1},
