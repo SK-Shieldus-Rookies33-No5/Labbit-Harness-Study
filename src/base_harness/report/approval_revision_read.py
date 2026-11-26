@@ -173,8 +173,7 @@ def _report(db, run, revision, limit):
     return meta, document, markdown_blob
 
 
-def _validate_selected_supply(db, run, document):
-    references = _supply_references(document.get("reviewed_evidence_supply"), run)
+def _selected_traffic_rows(db, run, references):
     rows = []
     for transaction, worker in references:
         rows.extend(db.execute(
@@ -183,7 +182,14 @@ def _validate_selected_supply(db, run, document):
             "WHERE run_id=? AND transaction_id=? AND worker_run_id=?",
             (_TRAFFIC_RECORD_LIMIT, run, transaction, worker),
         ))
-    _validate_traffic_rows(run, references, rows, check_record_identity=True)
+    return rows
+
+
+def _validate_selected_supply(db, run, document):
+    references = _supply_references(document.get("reviewed_evidence_supply"), run)
+    _validate_traffic_rows(
+        run, references, _selected_traffic_rows(db, run, references), check_record_identity=True,
+    )
 
 
 def _validate_selected_decision(db, run, revision, criteria, criteria_hash, cutoff, publication):

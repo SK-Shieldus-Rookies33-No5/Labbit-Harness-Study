@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 06:51 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:02 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1525,3 +1525,28 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 v2 추적 ZIP·원문을 포함한 저장·조회 회귀 1,093건과 Ruff가 통과했다. 아키텍처 검사는 29건 통과했고 기존 실패 두 건을 재현했다. ZIP 압축 파일 전체 한도는 두 모드가 공유하는 검사로 적용하며, 이번 승인 고정 자료에서 압축 파일 크기만 비압축 합계를 앞서는 조건은 검증하지 않았다. 평가 가져오기, 새 서비스·실행기 및 실제 대상 연결, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `d9856c1`을 비차단 승인했다. 회귀 1,093건, 기준 아키텍처 실패 두 건, 분리 사본의 추적·정규 증거 해시와 비공개 표식 부재를 재현했다. 실제 DEFLATE 자료는 비압축 합계보다 작아 압축 파일만 한도를 넘는 경계에 이르지 않았다. 별도 프로세스 내에서 STORED로 바꾼 시험은 최종 ZIP 한도보다 1바이트 작을 때 413, 같은 한도에서 성공함을 확인했다.
+
+### 11월 27일 — 평가 입력의 공개 선택 리비전 검증
+
+인수 기준은 호출자가 고정한 닫힌 본체 또는 일관 백업을 읽기 전용으로 열고, 기대 파일 해시·실행 ID·명시 번호와 정본을 대조하는 것이다. 등록된 v2 전체·축약 및 승인 v1만 지원하고 선택 판정과 종료 사실, 필수 작업, 공개 사본의 귀속·해시와 부분 공급을 확인한다. 과거 번호에 현재 결정 포인터를 적용하지 않는다. 미지원·다른 실행·미게시·변경·손상·과대한 응답은 `assessment_source_invalid`로 처리하고, 유효한 부분 공급의 검증된 사본은 유지한다. 시험은 고정 입력과 분리 SQLite에 한정한다. 평가용 비공개 복사·권위 있는 승인·범위 교집합·마스킹·감사·평가 생성 및 운영 연결은 이 읽기 단위 밖이다.
+
+`read_assessment_source`는 호출자가 보관한 파일의 EOF까지 SHA-256을 읽기 전후 대조하고, 기존 오프라인 읽기 연결에서 선택 리비전만 확인한다. 승인 분기는 선택 리비전 검증기와 공개 거래 조회를 재사용한다. v2 입력은 선택 보고서와 등록된 결정 및 종료 사실을 대조하며, 완료는 사전 선언 대안의 확인된 기록으로 계산한다. v2 과거 리비전의 거래 전체 범위를 확인할 수 없을 때와 선택 거래를 얻을 수 없을 때는 `traffic`을 누락 종류로 표시한다. 승인 공급의 부분 상태는 확인된 사본과 함께 전달한다. 반환값에는 선택 출처·종료 사실·필수 작업 키와 정규 공개 입력 후보만 있으며, 후속 범위·마스킹은 별도 경계다.
+
+닫힌 본체와 일관 백업에서 선택 결정 ID·실행·리비전·전체 파일 해시와 증거의 정규 바이트·소유·해시를 고정값에 대조했다. 현재 결정과 후속 정정을 손상시킨 사본에서도 독립적으로 유효한 과거 번호를 읽었다. 데이터 손상 후 파일 해시가 맞아도 입력 검사는 거부했다. 파일 교체·사이드카·심링크, 등록 없는 규칙셋과 평가 DB 재입력, 다른 실행·귀속·과대 BLOB을 고정 오류로 처리했다. v2 두 전체 표식, 기존 게시기가 만든 실패 축약, 완료 축약의 선언 유무, 미완료 대안과 부분 거래 공급을 확인했다. 공개 파일 및 분리 보관한 비공개 파일은 바이트·수정 시각이 같았고 합성 승인 아카이브의 메모·nonce·주체 표식은 반환 사본에 없었다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_source.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{assessment_source,approval_revision_read}.py \
+  tests/test_assessment_source.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 회귀 1,128건과 Ruff가 통과했다. 아키텍처 검사는 기준 실패 두 건과 29건 통과를 재현했다. 운영자 승인 해시의 권위 확인, 비공개 후보 복사·감사, 평가 범위 및 마스킹·매니페스트, 평가 실행과 서비스 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
