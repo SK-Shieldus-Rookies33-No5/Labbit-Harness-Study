@@ -1,7 +1,7 @@
 # Artex 게시 리비전 보고서 설계와 인수 기록
 
 작성 일시: 2026-11-26 16:04 KST (UTC+09:00)
-수정 일시: 2026-11-26 16:20 KST (UTC+09:00)
+수정 일시: 2026-11-26 16:30 KST (UTC+09:00)
 
 기준은 `research/artex-ui-integration`의 `6d55faf`다. [연동 계획의 3단계](artex-ui-integration-plan.md#구현-순서와-완료-기준), [조회 조사](artex-ui-integration-survey.md), [1단계](artex-readonly-stage1.md)와 [2단계](artex-ui-stage2.md) 검토 기록을 적용한다.
 
@@ -57,3 +57,14 @@
 | `PYTHONPATH="$PWD/src:$PWD/tests" uv run --offline python tests/support/artex_stage3_browser.py --orca /home/ctype/.orca/cli/bin/orca` | 실제 상세에서 현재 달성·리비전 0 미달·정정 리비전 달성을 확인했다. 옛 기록의 현재 상태 404 및 구조화 표시와 두 형식 중 하나가 실패할 때의 숨김을 확인했다. 리비전 전환 취소, 취소가 무시된 경우의 늦은 200·503, 실행 ID 전환 뒤 지연 응답을 확인했다. Markdown에서 표·목록·코드가 표시됐고 원격 리소스를 싣는 DOM 속성과 별도 시험용 루프백 원점 수신 요청은 0건이었다. |
 | `PYTHONPATH="$PWD/src:$PWD/tests" uv run --offline python tests/support/artex_stage2_browser.py --orca /home/ctype/.orca/cli/bin/orca` | 기존 목록·스냅샷, 상세 이동·응답 순서, 조회 중 파일 무변경 재검증 통과. |
 | `.venv/bin/ruff check`에 변경한 Python 제품·검증 파일 지정, `git diff --check` | 위반 0건. |
+
+## 구현 독립 검토
+
+Claude Code가 `492de00b085f4c482f80c605c3fb985382d97531`의 구현을 변경 전 `6d55faf`와 승인 설계 `e2bd6d2`에 대조해 **승인, 필수 지적 0건**으로 판정했다. Orca 작업은 `task_3061d2743a9b`, 실행은 `ctx_40c81df47340`, 회신은 `msg_624c7f8e49f0`이다. 검토자는 커밋에서 별도 사본을 빌드해 HTTP 12건과 2·3단계 브라우저 검사를 통과했다. Python 회귀 103건, Node 2건, 상한 제거 대조 결과도 재현했다. 제외한 한 테스트는 변경 전 `6d55faf` 사본에서도 같은 실패를 재현했다. Artex 원본의 두 blob, 기존 게시 영수증 검증 경로, 정산 필드와 스키마 호환을 확인했다.
+
+비필수 관찰은 검증 범위로 기록했다. 승인된 제품 커밋에는 그에 따른 변경을 추가하지 않았다.
+
+- 두 게이트의 감사 코드는 집합으로 대조했다. 이벤트·트래픽·내보내기 등 개별 거부의 감사 행은 요청별로 짝짓지 않았다.
+- 렌더러가 Markdown 코드의 언어 클래스를 제거함을 소스로 확인했다. 브라우저 DOM 검사에는 `class`를 포함하지 않았다.
+- 10 MiB 입력 경계는 공백으로 채운 유효 JSON으로 확인했다. 본문이 10 MiB인 구조화 파일을 풀었을 때의 응답 크기와 Next의 16 MiB 상한은 함께 시험하지 않았다. 응답이 해당 상한을 넘으면 게이트에서 502가 반환된다.
+- 브라우저 부분 실패는 Markdown 단독 실패를 사용했다. JSON 단독 실패가 같은 분기를 거치는지는 소스로 확인했다.
