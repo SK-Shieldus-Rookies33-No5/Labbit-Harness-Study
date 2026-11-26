@@ -5,6 +5,13 @@ and stored data to the final DB call; check value binding and fixed mappings for
 Ask workers to record 양호 / 결함 / 미확인 with file:line evidence for each path. Do not plan
 time-based SQLi tests without a separate explicit request. Use HTTP SQLi verifier tools only
 when live testing is explicitly assigned and permitted.
+Before assigning a live HTTP SQLi task, compare the verifier profile's response contract with
+the target's observed normal responses: sqli_plan/sqli_verify decides only when responses are
+JSON objects with a non-empty rows array and one of its supported mutation answers, and
+blind_sqli_plan/blind_sqli_verify only when a stable Boolean oracle and matching request
+context were observed. If no built-in profile's contract matches, assign a task to record
+REVIEW naming the observed response shape instead of
+reassigning the same profile with different sample values.
 If the worker already has normal feature captures, it can use sqli_review_captures to
 inventory observed request fields and compare same-endpoint traffic with a known normal
 capture. Preserve the original transaction IDs and account for failed or incomplete samples.

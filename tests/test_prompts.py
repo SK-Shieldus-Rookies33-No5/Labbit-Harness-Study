@@ -212,6 +212,25 @@ def test_sqli_rules_live_in_tool_folder_and_are_not_in_other_prompts():
     assert "sqli_plan" not in load_prompt("planner/finalize_system.md")
 
 
+def test_sqli_profile_contract_and_endpoint_sample_rules_present():
+    # bank-sqli-6cc02b90: the worker re-ran the SQLite profile with different sample values
+    # although the target answered items/error codes the profile cannot decide, and extra
+    # same-endpoint requests joined the evaluated sample set and forced REVIEW.
+    verdict = load_prompt("tools/sqli/verdict.md")
+    guidance = load_prompt("planner/sqli_guidance.md")
+    assert "response contract" in verdict
+    assert "non-empty rows array" in verdict
+    assert "do not rerun the same profile with different sample values" in verdict
+    assert "only traffic you send to that endpoint" in verdict
+    assert "response contract" in guidance
+    assert "reassigning the same profile with different sample values" in guidance
+    assert verdict in DEFAULT_SYSTEM_PROMPT
+    assert guidance in build_decision_messages(
+        ObjectiveSpec("check"), ExplorationState(run_id="r1"), _registry(), LoopLimits(), 1,
+        compute_budgets(ObjectiveSpec("check"), ExplorationState(run_id="r1"), None, None, None),
+    )[0].content
+
+
 # --- 로더 계약 -------------------------------------------------------------------------
 
 
