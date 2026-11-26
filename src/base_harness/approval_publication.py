@@ -19,6 +19,7 @@ from base_harness.approval_initialization import (
     _remaining_write_wait,
     _sidecars,
     _validate_public_snapshot,
+    _wal_version,
 )
 from base_harness.approval_publication_reservation import (
     _FAILURE_CODES,
@@ -43,7 +44,7 @@ _PRIVATE_WRITE = ContextVar("approval_initial_publication_private_write", defaul
 
 
 @dataclass(frozen=True, slots=True)
-class _InitialPublication:
+class _ApprovalPublication:
     run: str
     revision: int
     decision_id: str
@@ -81,10 +82,20 @@ def _initial_publication_transaction(store: ApprovalInitializationStore):
             _PRIVATE_WRITE.reset(token)
 
 
+def _publication_deadline(store, db, kind):
+    active = _PRIVATE_WRITE.get()
+    if (
+        active is None or active[:2] != (store, db)
+        or not db.in_transaction or active[3] != db.total_changes
+    ):
+        raise ValueError(f"{kind} publication requires an unchanged private write transaction")
+    return active[2]
+
+
 def _publish_initial_approval(
     store: ApprovalInitializationStore, db, expected: InitialPublicationReservation,
     *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
-) -> _InitialPublication:
+) -> _ApprovalPublication:
     """Commit only the public archive, with the caller holding the private write lock.
 
     The caller checks authoritative settlement in this private transaction and
@@ -93,13 +104,7 @@ def _publish_initial_approval(
     can confirm success with _finalize_current_initial_approval. The caller
     owns failure handling. A candidate/reservation is data only.
     """
-    active = _PRIVATE_WRITE.get()
-    if (
-        active is None or active[:2] != (store, db)
-        or not db.in_transaction or active[3] != db.total_changes
-    ):
-        raise ValueError("initial publication requires an unchanged private write transaction")
-    _, _, deadline, _ = active
+    deadline = _publication_deadline(store, db, "initial")
     current, candidate, recovered = _confirmation_inputs(db, expected, process_id, boot_id)
     if current.published and not recovered and _matches_finalized_reservation(
         current, expected, recovered,
@@ -111,18 +116,19 @@ def _publish_initial_approval(
     _check_confirmation_clock(current, started, current.reserved_ns)
     if (prior_failure := _publication_audit_code(db, current)) is not None:
         raise ApprovalCandidateError(prior_failure)
-    try:
-        path, file_id, owner = _public_file_binding(store, db, candidate.run)
-        with (
-            _publication_busy(),
-            _directory(path.parent, public=True) as directory,
-            _owned_public_file(directory, path, file_id, owner) as fd,
-        ):
-            replayed = _commit_initial_publication(
-                directory, path, fd, owner, candidate, current, started, clock_ns, deadline,
-            )
-    except _PublicPathMismatch as exc:
-        raise ApprovalCandidateError(exc.code) from exc
+    with _reserved_publication_writer(store, db, current, started, clock_ns, deadline) as public_db:
+        with _confirm_public_rollback(public_db, during_staging=False):
+            state = _publication_state(public_db, candidate)
+            if state not in ("published_validation_required", "resume_validation_required"):
+                raise _PublicPathMismatch
+        replayed = state == "published_validation_required"
+        if not replayed:
+            if current.requires_confirmation:
+                raise ApprovalCandidateError("publication_conflict")
+            with _confirm_public_rollback(public_db, during_staging=True):
+                _stage_initial_publication(public_db, candidate)
+                if _publication_state(public_db, candidate) != "published_validation_required":
+                    raise _PublicPathMismatch
     return _publication_result(candidate, replayed=replayed)
 
 
@@ -130,7 +136,7 @@ def _publish_initial_approval_with_failure_audit(
     store: ApprovalInitializationStore, expected: InitialPublicationReservation,
     *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
     check_settlement: Callable[[sqlite3.Connection], None],
-) -> _InitialPublication:
+) -> _ApprovalPublication:
     """Join the verified write path and audit only a confirmed public rollback."""
     with _initial_publication_transaction(store) as db:
         check_settlement(db)
@@ -162,7 +168,7 @@ def _publish_initial_approval_with_failure_audit(
 
 
 def _publication_result(candidate, *, replayed):
-    return _InitialPublication(
+    return _ApprovalPublication(
         candidate.run, candidate.revision, candidate.decision_id, candidate.metadata, replayed,
     )
 
@@ -183,8 +189,28 @@ def _finalize_current_initial_approval(
         )
 
 
-def _commit_initial_publication(
-    directory, path, fd, owner, candidate, lease, started, clock_ns, deadline,
+@contextmanager
+def _reserved_publication_writer(
+    store, private_db, lease, started, clock_ns, deadline, *, guard_wal=False,
+):
+    try:
+        path, file_id, owner = _public_file_binding(store, private_db, lease.run)
+        with (
+            _publication_busy(),
+            _directory(path.parent, public=True) as directory,
+            _owned_public_file(directory, path, file_id, owner) as fd,
+            _owned_publication_transaction(
+                directory, path, fd, owner, lease, started, clock_ns, deadline, guard_wal=guard_wal,
+            ) as public_db,
+        ):
+            yield public_db
+    except _PublicPathMismatch as exc:
+        raise ApprovalCandidateError(exc.code) from exc
+
+
+@contextmanager
+def _owned_publication_transaction(
+    directory, path, fd, owner, lease, started, clock_ns, deadline, *, guard_wal,
 ):
     info = os.fstat(fd)
     sidecars = _sidecars(directory, path.name)
@@ -196,6 +222,10 @@ def _commit_initial_publication(
         db.execute(f"PRAGMA busy_timeout={int(_remaining_write_wait(deadline) * 1000)}")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA main.synchronous=FULL")
+        if guard_wal:
+            # Keep this transaction's uncommitted pages out of the WAL so an
+            # unexpected WAL change can be distinguished before commit.
+            db.execute("PRAGMA main.cache_spill=OFF")
         if db.execute("PRAGMA main.journal_mode").fetchone() != ("wal",):
             raise _PublicPathMismatch
         db.execute(f"PRAGMA busy_timeout={int(_remaining_write_wait(deadline) * 1000)}")
@@ -209,23 +239,14 @@ def _commit_initial_publication(
             _check_owner_token(fd, owner)
             _check_public_entry(directory, path, info, active_sidecars)
             _check_confirmation_clock(lease, _clock_value(clock_ns), started)
-            with _confirm_public_rollback(db, during_staging=False):
-                state = _publication_state(db, candidate)
-                if state not in ("published_validation_required", "resume_validation_required"):
-                    raise _PublicPathMismatch
-            replayed = state == "published_validation_required"
-            if not replayed:
-                if lease.requires_confirmation:
-                    raise ApprovalCandidateError("publication_conflict")
-                with _confirm_public_rollback(db, during_staging=True):
-                    _stage_initial_publication(db, candidate)
-                    if _publication_state(db, candidate) != "published_validation_required":
-                        raise _PublicPathMismatch
+            wal = _wal_version(directory, path.name) if guard_wal else None
+            yield db
             db.execute(f"PRAGMA busy_timeout={int(_remaining_write_wait(deadline) * 1000)}")
             _check_confirmation_clock(lease, _clock_value(clock_ns), started)
             _check_owner_token(fd, owner)
             _check_public_entry(directory, path, info, active_sidecars)
-        return replayed
+            if guard_wal and _wal_version(directory, path.name) != wal:
+                raise TrafficStoreBusy("public WAL changed during correction publication")
 
 
 @contextmanager
@@ -241,11 +262,11 @@ def _confirm_public_rollback(db, *, during_staging):
         raise _RolledBackPublication(exc.code, during_staging) from exc
 
 
-def _publication_state(db, candidate):
+def _publication_state(db, candidate, *, match_initial_candidate=True):
     try:
         return _validate_public_snapshot(
             db, candidate.run, candidate.criteria, candidate.criteria_hash, True,
-            defer_published=True, candidate=candidate,
+            defer_published=True, candidate=candidate if match_initial_candidate else None,
         )
     except ValueError as exc:
         raise _PublicPathMismatch from exc
@@ -271,11 +292,7 @@ def _stage_initial_publication(db, candidate):
             for row in traffic
         ),
     )
-    db.execute(
-        "INSERT INTO main.decisions(id,run,parent,body) VALUES (?,?,?,?)",
-        (candidate.decision_id, candidate.run, candidate.parent_id,
-         candidate.decision_body.decode("utf-8")),
-    )
+    _stage_decision(db, candidate)
     updated = db.execute(
         "UPDATE main.runs SET current=?,cutoff=? "
         "WHERE run=? AND current IS NULL AND cutoff IS NULL",
@@ -286,4 +303,12 @@ def _stage_initial_publication(db, candidate):
     RunDB._stage_public_report(
         db, candidate.run, candidate.revision, candidate.metadata,
         candidate.json_blob, candidate.markdown_blob, previous=None,
+    )
+
+
+def _stage_decision(db, candidate):
+    db.execute(
+        "INSERT INTO main.decisions(id,run,parent,body) VALUES (?,?,?,?)",
+        (candidate.decision_id, candidate.run, candidate.parent_id,
+         candidate.decision_body.decode("utf-8")),
     )

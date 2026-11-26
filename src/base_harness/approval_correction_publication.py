@@ -1,0 +1,92 @@
+"""Internal SQLite writer for a previously reserved approval correction."""
+
+import sqlite3
+from collections.abc import Callable
+from contextlib import contextmanager
+
+from base_harness import approval_correction_reservation as corrections
+from base_harness.approval_candidate import ApprovalCandidateError
+from base_harness.approval_correction_reservation import CorrectionPublicationReservation
+from base_harness.approval_initialization import ApprovalInitializationStore, _PublicPathMismatch
+from base_harness.approval_publication import (
+    _ApprovalPublication,
+    _initial_publication_transaction,
+    _publication_deadline,
+    _publication_result,
+    _publication_state,
+    _reserved_publication_writer,
+    _stage_decision,
+)
+from base_harness.approval_publication_reservation import (
+    _check_confirmation_clock,
+    _clock_value,
+    _publication_audit_code,
+)
+from base_harness.errors import TrafficStoreBusy
+from base_harness.run_db import RunDB
+
+
+@contextmanager
+def _correction_publication_transaction(store: ApprovalInitializationStore):
+    """Hold the private writer for authority checks and the shared lock budget."""
+    try:
+        with _initial_publication_transaction(store) as db:
+            yield db
+    except TrafficStoreBusy as exc:
+        if isinstance(exc.__cause__, (sqlite3.Error, BlockingIOError)):
+            raise ApprovalCandidateError("publication_busy") from exc
+        raise
+
+
+def _publish_approval_correction(
+    store: ApprovalInitializationStore, db, expected: CorrectionPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+) -> _ApprovalPublication:
+    """Commit or replay a correction from an unchanged private transaction.
+
+    The caller checks the current operator role and authoritative settlement
+    state under the private lock, and supplies its actual owner identity.
+    Candidate inputs are restored from the committed reservation's binding.
+    The caller handles private outcomes after this public transaction.
+    """
+    deadline = _publication_deadline(store, db, "correction")
+    current, candidate, parent = corrections._confirmation_inputs(
+        db, expected, process_id, boot_id,
+    )
+    if current != expected or current.requires_confirmation or current.resolution is not None:
+        raise ApprovalCandidateError("publication_conflict")
+    started = _clock_value(clock_ns)
+    _check_confirmation_clock(current, started, current.reserved_ns)
+    if (prior := _publication_audit_code(db, current, correction=True)) is not None:
+        raise ApprovalCandidateError(prior)
+    with _reserved_publication_writer(
+        store, db, current, started, clock_ns, deadline, guard_wal=True,
+    ) as public_db:
+        replayed = _correction_state(public_db, candidate, parent) == "matching_publication"
+        if not replayed:
+            _stage_correction(public_db, candidate)
+            if _correction_state(public_db, candidate, parent) != "matching_publication":
+                raise _PublicPathMismatch
+    return _publication_result(candidate, replayed=replayed)
+
+
+def _correction_state(db, candidate, parent):
+    if _publication_state(db, candidate, match_initial_candidate=False) != (
+        "published_validation_required"
+    ):
+        raise _PublicPathMismatch
+    return corrections._observe_corrected_revision(db, candidate, parent)
+
+
+def _stage_correction(db, candidate):
+    _stage_decision(db, candidate)
+    updated = db.execute(
+        "UPDATE main.runs SET current=? WHERE run=? AND current=? AND cutoff=?",
+        (candidate.decision_id, candidate.run, candidate.parent_id, candidate.cutoff),
+    )
+    if updated.rowcount != 1:
+        raise _PublicPathMismatch
+    RunDB._stage_public_report(
+        db, candidate.run, candidate.revision, candidate.metadata,
+        candidate.json_blob, candidate.markdown_blob, previous=candidate.previous_revision,
+    )
