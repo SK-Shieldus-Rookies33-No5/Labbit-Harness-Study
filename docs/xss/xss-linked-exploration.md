@@ -1,6 +1,8 @@
 # XSS 입력 후보 순회와 JavaScript 문자열 검증
 
-수정 일시: 2026-11-25 14:26 KST (UTC+09:00)
+수정 일시: 2026-11-26 10:40 KST (UTC+09:00)
+
+기본 모델 교환 기록과 호환되지 않는 예제 명령이 있다. `model_exchange_capture_failed`는 대상 점검 결과가 아니다. [해당 예제와 중단 시점](../../README.md#xss-url-점검-선택)을 먼저 확인한다.
 
 ## 공통 Planner–Worker 연결 상태
 

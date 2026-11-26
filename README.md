@@ -57,14 +57,23 @@ PYTHONPATH=src .venv/bin/python examples/05_local_ui/run_ui.py \
 `bank.ctype.cloud` 실험은 `uv run python app.py experiments/bank-file-download.json`으로
 실행한다. 터미널에서 권한 요청을 검토해 `y`로 승인하거나, 같은 명령에
 `--auto-approve-in-scope`를 붙여 `target.allowed_hosts` 안의 유효한 요청을 자동 승인한다.
+지원하는 목표에서 `criteria`를 생략했다면 보고 기준 초안도 실행 전에 자동 채택한다.
 두 방식 모두 승인 파일은 필요하지 않다.
 
 검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
 실제 모델·provider를 호출하는 live 경로(`experiment run`, `03_planner` 예제, `backend_acceptance.py --live`)는 검증하지 않았다.
+`backend_acceptance.py --live`의 SDK 래퍼는 모델 교환 기록 훅을 지원하지 않아 기본 설정에서는 `model_exchange_capture_failed`로 거부된다. 이 상태는 제공자 장애를 뜻하지 않는다.
 유지보수자용 오프라인 수용 검증은 `uv run python tests/support/backend_acceptance.py --out-dir DIR`
 ([docs/api/backend-example.md](docs/api/backend-example.md))다.
 
 ### XSS URL 점검 (선택)
+
+**기본 설정과의 호환성:** `examples/check_xss_url.py`, `examples/check_xss_stored_get.py`,
+`examples/explore_xss_url.py`는 모델 API를 호출하지 않고 프로세스 내부 모델을 사용한다.
+`examples/check_xss_auto.py`도 `explore_xss_url`에 위임하는 경로에서 같은 제한을 받는다.
+따라서 모델 교환 기록이 켜진 기본 설정에서는 전송을 관측할 수 없어 **첫 모델 호출 전에
+`model_exchange_capture_failed`로 중단된다.** 아래 명령은 기본 설정에서 점검 결과를
+생성하지 않는다. 이 종료 사유는 대상에 대한 점검 판정이 아니다.
 
 승인된 읽기 전용 GET 경로의 한 파라미터를 점검한다. 실행기는
 `xss_probe_plan → http_request → xss_browser_probe → xss_verify_*`를 연결한다.
@@ -380,6 +389,8 @@ HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `
 요청은 거부된다. 경로에 `*`를 써서 같은 호스트 안의 탐색 범위를 승인할 수 있다.
 `--auto-approve-in-scope`를 지정하면 이 검증을 통과한 요청은 터미널 입력 없이
 자동 승인한다. `allowed_hosts` 밖 호스트와 유효하지 않은 요청은 그대로 거부한다.
+지원 목표에 `criteria`가 없는 설정은 고정된 보고 기준 초안을 자동 채택하며,
+채택된 기준과 출처를 실행의 유효 설정 및 공개 보고서에 기록한다.
 
 아래 파일 방식은 별도로 하네스를 구성해 실행하는 경우에도 사용할 수 있다.
 
@@ -523,8 +534,27 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 - 필드 추가: 기본값을 주고 추가한다. 기존 코드는 영향받지 않는다.
 - 필드 삭제·이름 변경, Protocol 시그니처 변경: 사용처 전부를 같은 변경에서 고치고
   `uv run pytest`가 통과해야 한다.
-- `EventType`, `ToolStatus`, `StopReason`, `Verdict`의 값은 로그와 보고서에 그대로 쓰인다.
+- `EventType`, `ToolStatus`, `StopReason`, `EngineStopReason`, `Verdict`의 값은 로그와 보고서에 그대로 쓰인다.
   기존 값의 문자열은 바꾸지 않는다.
+
+### 비공개 모델 API 호출 기록
+
+기본값은 켜짐이다. 실행 전에 `HARNESS_CAPTURE_MODEL_EXCHANGES=0`을 지정하면 기존 기록을
+보존하고 새 모델 요청과 응답을 기록하지 않는다. Python에서는
+`HarnessConfig(capture_model_exchanges=False)`로 설정한다. 캡처에 실패한 실행은
+`model_exchange_capture_failed`로 종료한다.
+캡처가 켜져 있으면 `Harness(model=...)`에 주입한 클라이언트의 전송을 관측할 수 있어야
+한다. 관측할 수 없는 클라이언트는 첫 전송 전에 거부된다. HTTP를 보내지 않는 내장
+`ScriptedClient`에는 캡처할 교환이 없다. 다른 프로세스 내 테스트 더블은 해당 실행의
+`HarnessConfig`에서 캡처를 명시적으로 끌 수 있다.
+
+`python -m base_harness.run_db_cli model-exchanges <run-dir>`는 커밋된 요청과 응답을
+읽는다. JSON 출력에서 각 본문 필드는 Base64이며 마스킹 위치의 오프셋과 길이는 치환 전
+본문의 바이트 기준이다. 응답 본문은 HTTP 클라이언트가 SDK에 넘긴 바이트이며 인코딩에
+대한 관찰은 송수신 상태 및 실제 결정 처리 결과와 함께 조회할 수 있다.
+단일 워커 호출은 출력 디렉터리 아래 해당 실행 ID의 디렉터리에
+기록한다. `capture-graph-review`에서 캡처를 켠 경우 `--run-dir`로 원래 실행 디렉터리를
+지정한다. 비공개 기록은 제공자 키를 마스킹한 뒤에도 민감한 본문을 포함할 수 있다.
 
 ## 알려진 제한
 

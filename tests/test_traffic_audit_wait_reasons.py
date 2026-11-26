@@ -177,6 +177,14 @@ def test_report_busy_raised_mid_read_keeps_reason(stack, monkeypatch, interfere,
             "bindings": {"v-none": [{"transaction_id": "absent"}]},
         },
     )
+    if interfere is _make_journal:
+        # A live rollback journal blocks both the read and the report revision write.
+        assert response.status_code == 503
+        assert response.json()["error"]["reason"] == "rollback_journal_present"
+        assert response.json()["error"]["next_action"] == "consult_store_owner"
+        assert opened
+        assert (root / f"{NAME}-journal").read_bytes() == JOURNAL_BYTES
+        return
     assert response.status_code == 200, response.text
     assert opened, "interference must happen after the reader opened the store"
     body = response.json()

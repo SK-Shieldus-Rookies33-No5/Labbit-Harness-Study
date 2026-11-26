@@ -22,6 +22,11 @@ from dotenv import load_dotenv
 from base_harness.errors import ConfigError
 
 
+def read_experiment_env(name: str) -> str | None:
+    """Resolve a named environment value when materializing an experiment."""
+    return os.environ.get(name)
+
+
 def read_e2e_secret(name: str) -> str | None:
     """Read a validated E2E field secret at the configuration boundary."""
     return os.environ.get(name)
@@ -164,6 +169,7 @@ class HarnessConfig:
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     log_dir: Path = Path("runs")
     file_download_profile: object | None = None
+    capture_model_exchanges: bool = True
 
     @classmethod
     def from_env(
@@ -190,6 +196,9 @@ class HarnessConfig:
                 "JSON and remove them from the environment/.env"
             )
         model = load_model_config(resolve_provider_file(env, provider_file), env)
+        capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
+        if capture not in {"0", "1"}:
+            raise ConfigError("HARNESS_CAPTURE_MODEL_EXCHANGES must be 0 or 1")
         d_loop, d_tools, d_policy = LoopLimits(), ToolLimits(), PolicyConfig()
         return cls(
             model=model,
@@ -225,6 +234,7 @@ class HarnessConfig:
                 approvals=load_approvals(env.get("HARNESS_APPROVALS_FILE", "")),
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
+            capture_model_exchanges=capture == "1",
         )
 
 

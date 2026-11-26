@@ -224,7 +224,7 @@ def test_ui_xss_goal_settles_real_playwright_execution(tmp_path, xss_target):
     broker = LocalApprovalBroker(timeout_s=15)
     policy = PolicyConfig(allowed_hosts=(urlsplit(target).netloc,))
     manager = Harness(
-        HarnessConfig(log_dir=tmp_path, policy=policy),
+        HarnessConfig(log_dir=tmp_path, policy=policy, capture_model_exchanges=False),
         model=model,
         xss_browser_observer=playwright_browser_observer,
     ).create_manager(
@@ -288,7 +288,7 @@ def test_ui_xss_goal_settles_real_playwright_execution(tmp_path, xss_target):
         (True, 0, 80, "verified_goal_achieved", "achieved", 1),
         (False, 0, 80, "planner_completed", "incomplete", 2),
         (True, 1, 80, "verified_goal_achieved", "achieved", 2),
-        (True, 2, 80, "xss_review", "incomplete", 2),
+        (True, 2, 80, "permission_denied", "incomplete", 3),
         (True, 0, 5, "planner_completed", "incomplete", 2),
     ],
 )
@@ -326,7 +326,7 @@ def test_ui_xss_goal_uses_one_approved_worker_chain(
     broker = LocalApprovalBroker(timeout_s=10)
     policy = PolicyConfig(allowed_hosts=(urlsplit(target).netloc,))
     manager = Harness(
-        HarnessConfig(log_dir=tmp_path, policy=policy),
+        HarnessConfig(log_dir=tmp_path, policy=policy, capture_model_exchanges=False),
         model=model,
         xss_browser_observer=observer,
     ).create_manager(

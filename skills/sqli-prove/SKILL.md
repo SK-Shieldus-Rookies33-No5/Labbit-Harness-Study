@@ -13,7 +13,7 @@ description: Review an authorized web/API SQL injection candidate and prove or b
 - 기존 정상 트랜잭션이 있으면 `sqli_review_captures`로 입력 이름과 동일 경로의 응답 차이를 살핀다. 차이는 후보 근거이며 SQL 실행 원인은 코드 또는 DB 호출 근거로 확인한다.
 - 명시적으로 허용된 라이브 검사만 진행한다. GET도 부작용을 확인한다. 범위·반복 제한·상태 변경 승인에 막히면 우회하지 않고 `REVIEW`로 남긴다. 시간 기반 검사는 별도 명시 요청이 있을 때만 고려한다.
 - SQLite JSON 오류/입력 검증형 GET 쿼리는 `sqli_plan` → 계획된 9회 `http_request` → `sqli_verify` 순서로 진행한다. Boolean 응답 오라클이 알려진 GET 쿼리·POST 폼·JSON 입력은 `blind_sqli_plan` → 계획된 12회 `http_request` 또는 `http_send` → `blind_sqli_verify`를 쓴다. 모든 시도를 순서대로 보존하고, 인증·입력 문맥을 같게 유지한다.
-- `sqlmap_sqli_scan`이 작업에 별도 등록되어 있으면 허용된 단일 요청에 오류 또는 Boolean 기법으로만 제한해 사용할 수 있다. 요청 상한과 제한 시간을 지정한다. `http_extract`와 `http_compare`는 저장된 응답을 읽거나 비교할 때만 사용한다.
+- 실험의 private tool 설정으로 `sqlmap_sqli_scan`이 이 워커에 제공된 경우, 승인된 단일 요청에 오류 또는 Boolean 기법으로만 제한해 사용할 수 있다. 요청 상한과 제한 시간을 지정한다. 인증된 경로에는 `auth_context_id`를 전달하고 토큰을 인자에 복사하지 않는다. 이 도구는 플래너의 공개 도구 목록이나 intent의 `tools` 목록에 넣지 않는다. `http_extract`와 `http_compare`는 저장된 응답을 읽거나 비교할 때만 사용한다.
 
 검증기의 `FAIL`은 해당 프로필의 입증 범위만 뜻한다. `PASS`도 검사한 입력과 문맥에만 적용한다. 불완전·상충·차단 근거는 `REVIEW`다. 세 검증 도구는 Finding을 직접 기록하므로 같은 결함에 `report_finding`을 다시 호출하지 않는다. 일반 서버 오류, 응답 차이, 느린 응답만으로 SQLi나 데이터 유출을 단정하지 않는다.
 

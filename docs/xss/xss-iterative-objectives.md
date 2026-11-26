@@ -1,6 +1,8 @@
 # XSS 반복 점검과 목표 분리
 
-수정 일시: 2026-11-25 14:26 KST (UTC+09:00)
+수정 일시: 2026-11-26 10:40 KST (UTC+09:00)
+
+기본 모델 교환 기록과 호환되지 않는 예제 명령이 있다. `model_exchange_capture_failed`는 대상 점검 결과가 아니다. [해당 예제와 중단 시점](../../README.md#xss-url-점검-선택)을 먼저 확인한다.
 
 이 문서는 `examples/check_xss_url.py`와 `examples/explore_xss_url.py`의 현재 실행 규칙을 설명한다. 이 CLI들은 프로그램이 정한 순서로 Tool을 호출한다. 공통 `Harness.run_iterative()`의 LLM Planner·Worker 엔진에 연결된 실행은 아니다.
 

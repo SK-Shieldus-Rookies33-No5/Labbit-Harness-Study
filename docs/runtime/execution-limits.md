@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-11-25 14:02 KST (UTC+09:00)
+수정 일시: 2026-11-26 10:47 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -153,6 +153,7 @@
 |---|---|---|
 | `planner_completed` | 정산에서 필수 기준 충족을 확인하면 `achieved`, 미확인이면 `incomplete` | 0 또는 2 |
 | `verified_goal_achieved` | XSS 실행 목표에서 같은 워커의 검증 도구와 HTTP·브라우저 증거가 정산 기준을 충족하면 `achieved` | 0 |
+| `xss_review` | XSS 검증 작업의 증거·승인·예산 체인을 완성하지 못하면 `incomplete` | 2 |
 | `planner_aborted`, `planner_error`, `worker_failed` | `failed` | 1 |
 | `permission_denied` (policy denial, completed) | existing receipts and required work determine achieved or incomplete | 0 or 2 |
 | `permission_denied` (gate failure, failed) | `failed` | 1 |

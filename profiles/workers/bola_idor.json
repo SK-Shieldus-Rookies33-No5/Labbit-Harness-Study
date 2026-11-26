@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "bola_idor",
+  "allowed_tools": [
+    "http_request",
+    "http_send",
+    "http_extract",
+    "http_compare",
+    "read_file",
+    "discover_endpoints",
+    "prepare_e2e_body",
+    "browser_login",
+    "api_inventory",
+    "bola_find_candidates",
+    "bola_register_inventory",
+    "bola_plan",
+    "bola_replay_plan",
+    "bola_scan_plan",
+    "bola_verify_case",
+    "report_finding"
+  ],
+  "skill_paths": ["bola_idor/SKILL.md"]
+}

@@ -70,7 +70,7 @@ def test_provider_choices_are_secret_free_and_run_models_are_isolated(tmp_path):
     first = _RecordingModel("first")
     second = _RecordingModel("second")
     models = {"first": first, "second": second}
-    harness = Harness(HarnessConfig(log_dir=tmp_path), model=first)
+    harness = Harness(HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False), model=first)
     manager = harness.create_manager(
         out_dir=tmp_path,
         max_concurrent_runs=1,
@@ -190,7 +190,10 @@ def test_openai_key_is_memory_only_and_switches_model(tmp_path):
         else:
             models["openai"] = cloud
 
-    manager = Harness(HarnessConfig(log_dir=tmp_path), model=local).create_manager(
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False), model=local
+    )
+    manager = harness.create_manager(
         out_dir=tmp_path,
         max_concurrent_runs=1,
         model_resolver=lambda spec: models[spec.metadata["_ui_provider_id"]],
@@ -272,6 +275,7 @@ def test_browser_provider_selection_reaches_planner_and_worker(tmp_path):
     manager = Harness(
         HarnessConfig(
             log_dir=tmp_path,
+            capture_model_exchanges=False,
             policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
         ),
         model=first,
@@ -336,7 +340,10 @@ def test_browser_can_register_and_remove_openai_key(tmp_path):
     sync_api = pytest.importorskip("playwright.sync_api")
     local = _RecordingModel("local")
     models = {"local": local}
-    manager = Harness(HarnessConfig(log_dir=tmp_path), model=local).create_manager(
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False), model=local
+    )
+    manager = harness.create_manager(
         out_dir=tmp_path,
         model_resolver=lambda spec: models[spec.metadata["_ui_provider_id"]],
     )

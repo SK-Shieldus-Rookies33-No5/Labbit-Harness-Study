@@ -8,7 +8,6 @@
     "sqli_verify",
     "blind_sqli_plan",
     "blind_sqli_verify",
-    "sqlmap_sqli_scan",
     "http_request",
     "http_send",
     "http_extract",

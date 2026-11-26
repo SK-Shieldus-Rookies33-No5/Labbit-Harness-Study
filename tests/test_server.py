@@ -114,6 +114,7 @@ def _make_http_harness(tmp_path: Path, model: Any) -> Harness:
 
     config = HarnessConfig(
         log_dir=tmp_path,
+        capture_model_exchanges=False,
         policy=PolicyConfig(allowed_hosts=("127.0.0.1:18081",)),
     )
     store = TransactionStore()
@@ -464,7 +465,7 @@ def test_sse_streaming_cursor_resume_terminal_finish_timeout_and_disconnect_clea
         return _text("worker ok")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableModel(model_fn),
         tools=[ToolSpec("slow", "Slow tool", {"type": "object"}, slow_tool)],
     )
@@ -585,7 +586,7 @@ def test_cancel_via_http_and_concurrent_run_isolation(tmp_path: Path):
         return _text("done")
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableModel(model_fn),
         tools=[ToolSpec("block", "Blocking tool", {"type": "object"}, blocking_tool)],
     )
@@ -1371,7 +1372,7 @@ def test_http_start_pins_private_documents_without_public_body(tmp_path: Path):
     from base_harness.run_db import NAME
 
     harness = Harness(
-        HarnessConfig(log_dir=tmp_path),
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
         model=_CallableModel(lambda *_args: _decision_json("complete", "done")),
         tools=[],
     )

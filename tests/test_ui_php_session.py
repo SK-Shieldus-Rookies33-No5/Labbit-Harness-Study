@@ -174,7 +174,10 @@ def test_ui_php_session_is_one_run_only_and_never_persisted(
     target, observed = target_server
     model = _CookieProbeModel(target)
     host = target.split("/")[2]
-    config = HarnessConfig(log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=(host,)))
+    config = HarnessConfig(
+        log_dir=tmp_path, policy=PolicyConfig(allowed_hosts=(host,)),
+        capture_model_exchanges=False,
+    )
     manager = Harness(config, model=model, use_http_proxy=use_http_proxy).create_manager(
         out_dir=tmp_path
     )
@@ -221,6 +224,7 @@ def test_ui_rejects_invalid_or_mixed_origin_sessions_without_echoing_value(
     second_host = "127.0.0.1:65534"
     config = HarnessConfig(
         log_dir=tmp_path,
+        capture_model_exchanges=False,
         policy=PolicyConfig(allowed_hosts=(first_host, second_host)),
     )
     manager = Harness(config, model=_CookieProbeModel(target)).create_manager(out_dir=tmp_path)

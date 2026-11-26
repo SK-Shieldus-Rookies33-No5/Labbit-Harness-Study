@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -28,6 +29,12 @@ VALUE = (
     f"function __harness_resume_{PROBE_ID}(){{var _='"
 )
 BASELINE_URL = f"{BASE}?board_id={ORIGINAL}"
+
+
+@pytest.fixture
+def in_process_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = partial(url_runner.HarnessConfig, capture_model_exchanges=False)
+    monkeypatch.setattr(url_runner, "HarnessConfig", config)
 
 
 def _call(call_id: str, name: str, arguments: dict) -> ModelResponse:
@@ -170,6 +177,7 @@ def test_tampered_script_source_downgrades_report(tmp_path: Path, monkeypatch) -
     assert report["findings"][0]["reason_code"] == "XSS_BROWSER_REPORT_LINK_UNAVAILABLE"
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_url_runner_plans_and_verifies_preserved_js_string(
     tmp_path: Path, monkeypatch
 ) -> None:

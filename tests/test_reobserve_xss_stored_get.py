@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 
+import examples.check_xss_stored_get as initial_cli
 from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
@@ -23,6 +25,12 @@ from examples.check_xss_stored_get import main as initial_check
 from examples.reobserve_xss_stored_get import _browser_policy, _execute, _load_source, main
 
 READ_URL = "http://example.invalid:8080/memo"
+
+
+@pytest.fixture
+def in_process_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = partial(initial_cli.HarnessConfig, capture_model_exchanges=False)
+    monkeypatch.setattr(initial_cli, "HarnessConfig", config)
 
 
 def _browser_result(*, blocked: bool) -> BrowserObservationResult:
@@ -82,6 +90,7 @@ def _saved_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> tuple[Path
     return Path(summary["artifacts"]["summary"]).parent, sent
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_replay_only_calls_browser_and_verifier_from_saved_records(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -134,6 +143,7 @@ def test_replay_only_calls_browser_and_verifier_from_saved_records(
     assert all(event["no_write_tool_registered"] is True for event in replay_events)
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_replay_rejects_tampered_approval_before_browser(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -161,6 +171,7 @@ def test_replay_rejects_tampered_approval_before_browser(
     assert observed == []
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 @pytest.mark.parametrize("fault", ["approval_url", "write_call_url"])
 def test_replay_rejects_mismatched_saved_write_before_browser(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], fault: str
@@ -191,6 +202,7 @@ def test_replay_rejects_mismatched_saved_write_before_browser(
     assert observed == []
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_replay_rejects_saved_target_mismatch_before_browser(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -211,6 +223,7 @@ def test_replay_rejects_saved_target_mismatch_before_browser(
     assert observed == []
 
 
+@pytest.mark.usefixtures("in_process_model_config")
 def test_blocked_browser_result_preserves_bounded_path_only_diagnostics(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

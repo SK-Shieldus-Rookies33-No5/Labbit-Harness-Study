@@ -20,6 +20,7 @@ SHARED = {
     "settlement",
     "run_db",
     "sqlite_snapshot",
+    "capture_generation",
     "documents",
     "auth_contract",
     "xss_workflow",

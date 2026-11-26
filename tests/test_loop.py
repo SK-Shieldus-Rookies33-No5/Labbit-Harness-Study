@@ -9,7 +9,7 @@ import pytest
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import Deadline, deadline_scope
-from base_harness.errors import ModelError
+from base_harness.errors import HarnessError, ModelError, ModelExchangeCaptureError
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.types import (
     EventType,
@@ -30,7 +30,7 @@ from base_harness.types import (
 class ScriptedModel:
     """정해진 응답을 반환하고 요청 대화를 복사한다."""
 
-    def __init__(self, script: list[ModelResponse | ModelError]) -> None:
+    def __init__(self, script: list[ModelResponse | HarnessError]) -> None:
         self.script = iter(script)
         self.requests: list[list[Message]] = []
         self.tools: list[list[dict[str, Any]]] = []
@@ -43,7 +43,7 @@ class ScriptedModel:
         self.tools.append(list(tools))
         self.live_messages = messages
         item = next(self.script)
-        if isinstance(item, ModelError):
+        if isinstance(item, HarnessError):
             raise item
         return item
 
@@ -134,7 +134,7 @@ def tool_lines(message: Message) -> list[str]:
 
 
 def setup_loop(
-    script: list[ModelResponse | ModelError],
+    script: list[ModelResponse | HarnessError],
     *,
     limits: LoopLimits | None = None,
     results: list[ToolResult | Exception] | None = None,
@@ -402,10 +402,12 @@ def test_simple_run_event_order() -> None:
 
 @pytest.mark.parametrize("reason", list(StopReason))
 def test_run_end_emitted_once_for_every_stop_reason(reason: StopReason) -> None:
-    script: list[ModelResponse | ModelError]
+    script: list[ModelResponse | HarnessError]
     limits = LoopLimits(max_steps=1, max_tool_calls=0)
     if reason is StopReason.MODEL_ERROR:
         script = [ModelError("failed")]
+    elif reason is StopReason.MODEL_EXCHANGE_CAPTURE_FAILED:
+        script = [ModelExchangeCaptureError()]
     elif reason is StopReason.OUTPUT_TRUNCATED:
         script = [response(finish=FinishReason.LENGTH)]
     elif reason is StopReason.MAX_TOOL_CALLS:
@@ -425,6 +427,8 @@ def test_run_end_emitted_once_for_every_stop_reason(reason: StopReason) -> None:
     assert len(sink.data(EventType.RUN_END)) == 1
     assert sink.events[-1][0] is EventType.RUN_END
     assert sink.events[-1][1]["stop_reason"] is reason
+    if reason is StopReason.MODEL_EXCHANGE_CAPTURE_FAILED:
+        assert sink.events[-1][1]["error"] == result.error == "model_exchange_capture_failed"
 
 
 def test_clock_system_prompt_and_generated_id() -> None:

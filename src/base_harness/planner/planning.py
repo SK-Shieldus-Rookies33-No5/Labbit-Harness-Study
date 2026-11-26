@@ -12,7 +12,14 @@ from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import ModelError, PlannerError, XssWorkflowPlanError
 from base_harness.prompts import load_prompt
-from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
+from base_harness.protocols import (
+    EventSink,
+    ModelClient,
+    ToolCatalog,
+    ToolExecutor,
+    complete_phase,
+    decision_outcome,
+)
 from base_harness.types import (
     EventType,
     ExplorationState,
@@ -36,6 +43,9 @@ from .iterative import (
     run_planner_conversation,
     validate_decision_payload,
 )
+
+
+_MAX_DECISION_ATTEMPTS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,18 +163,29 @@ class Planner:
             tool_schemas=json.dumps(self._catalog.schemas()),
         )
         try:
-            response = self._model.complete(
-                [Message("system", prompt), Message("user", objective)], []
+            response = complete_phase(
+                self._model,
+                "planner_plan",
+                [Message("system", prompt), Message("user", objective)],
+                [],
             )
         except DeadlineExceeded:
             raise
         except ModelError as exc:
             raise PlannerError(f"planning model failed: {exc}") from exc
         if response.finish_reason is not FinishReason.STOP:
+            decision_outcome(self._model, "not_checked", "rejected")
             raise PlannerError(f"plan did not finish normally: {response.finish_reason}")
         if response.message.role != "assistant" or response.message.tool_calls:
+            decision_outcome(self._model, "not_checked", "rejected")
             raise PlannerError("plan must be assistant JSON without tool calls")
-        return self.parse(objective, response.message.content)
+        try:
+            plan = self.parse(objective, response.message.content)
+        except PlannerError:
+            decision_outcome(self._model, "invalid", "rejected")
+            raise
+        decision_outcome(self._model, "valid", "accepted")
+        return plan
 
     def parse(self, objective: str, content: str) -> Plan:
         """Parse and validate saved/model JSON with the same pre-execution checks."""
@@ -235,7 +256,7 @@ class Planner:
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
-        for attempt in range(1, 3):
+        for attempt in range(1, _MAX_DECISION_ATTEMPTS + 1):
             steps_left = normalized_spec.constraints.max_planner_steps_per_round - planner_steps
             if steps_left < 1:
                 break
@@ -281,7 +302,7 @@ class Planner:
             planner_steps += steps
             planner_tool_calls += calls
             try:
-                return self.parse_decision(
+                decision = self.parse_decision(
                     normalized_spec,
                     content,
                     normalized_state,
@@ -293,7 +314,8 @@ class Planner:
                     planner_tool_calls=planner_tool_calls,
                 )
             except PlannerError as exc:
-                can_retry = attempt == 1 and (
+                decision_outcome(self._model, "invalid", "rejected")
+                can_retry = attempt < _MAX_DECISION_ATTEMPTS and (
                     planner_steps < normalized_spec.constraints.max_planner_steps_per_round
                 )
                 if event_sink is not None:
@@ -321,6 +343,12 @@ class Planner:
                         ),
                     )
                 )
+            else:
+                if event_sink is None:
+                    decision_outcome(self._model, "valid", "accepted")
+                else:
+                    decision_outcome(self._model, "valid", "validated", pending=decision)
+                return decision
         raise PlannerError("planner step budget exhausted before a valid decision")
 
     def revise_permission(
@@ -365,14 +393,19 @@ class Planner:
                 ),
             ),
         ]
-        response = self._model.complete(messages, [])
+        response = complete_phase(self._model, "planner_permission_revision", messages, [])
         if (
             response.finish_reason is not FinishReason.STOP
             or response.message.role != "assistant"
             or response.message.tool_calls
         ):
+            decision_outcome(self._model, "not_checked", "rejected")
             raise PlannerError("permission revision must be tool-free JSON")
-        data = parse_strict_json(response.message.content, 4096, PlannerError)
+        try:
+            data = parse_strict_json(response.message.content, 4096, PlannerError)
+        except PlannerError:
+            decision_outcome(self._model, "invalid", "rejected")
+            raise
         if (
             not isinstance(data, dict)
             or set(data) != {"request_index", "operation", "max_calls"}
@@ -382,11 +415,13 @@ class Planner:
             or type(data["max_calls"]) is not int
             or not 1 <= data["max_calls"] <= request["max_calls"]
         ):
+            decision_outcome(self._model, "invalid", "rejected")
             raise PlannerError("permission revision changed a protected field")
         revised = dict(request)
         if data["operation"] == "remove_query":
             revised["url"] = urlunsplit((original.scheme, original.netloc, original.path, "", ""))
         revised["max_calls"] = data["max_calls"]
+        decision_outcome(self._model, "valid", "accepted")
         return revised
 
     def finalize(
@@ -406,7 +441,11 @@ class Planner:
         text = run_finalize_call(
             self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError
         )
-        data = parse_strict_json(text, normalized_spec.constraints.max_plan_chars, PlannerError)
+        try:
+            data = parse_strict_json(text, normalized_spec.constraints.max_plan_chars, PlannerError)
+        except PlannerError:
+            decision_outcome(self._model, "invalid", "rejected")
+            raise
         if (
             not isinstance(data, dict)
             or set(data) != {"summary", "objective_outcome"}
@@ -414,7 +453,9 @@ class Planner:
             or not data["summary"].strip()
             or data["objective_outcome"] not in ("achieved", "incomplete")
         ):
+            decision_outcome(self._model, "invalid", "rejected")
             raise PlannerError("final assessment must contain summary and achieved/incomplete")
+        decision_outcome(self._model, "valid", "accepted")
         return PlannerFinalization(
             text=data["summary"].strip(),
             objective_outcome=ObjectiveOutcome(data["objective_outcome"]),

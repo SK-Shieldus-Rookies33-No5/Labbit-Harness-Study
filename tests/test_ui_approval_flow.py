@@ -139,6 +139,7 @@ def test_ui_approval_controls_target_get(
     broker = LocalApprovalBroker(timeout_s=10)
     config = HarnessConfig(
         log_dir=tmp_path,
+        capture_model_exchanges=False,
         policy=PolicyConfig(allowed_hosts=(target.split("/")[2],)),
     )
     manager = Harness(
@@ -224,6 +225,7 @@ def test_cancelling_run_rejects_pending_approval_without_target_get(
     broker = LocalApprovalBroker(timeout_s=10)
     config = HarnessConfig(
         log_dir=tmp_path,
+        capture_model_exchanges=False,
         policy=PolicyConfig(allowed_hosts=(target.split("/")[2],)),
     )
     manager = Harness(config, model=_ApprovedGetModel(target)).create_manager(

@@ -13,7 +13,14 @@ from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
 from base_harness.prompts import load_prompt
-from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
+from base_harness.protocols import (
+    EventSink,
+    ModelClient,
+    ToolCatalog,
+    ToolExecutor,
+    complete_phase,
+    decision_outcome,
+)
 from base_harness.types import (
     EventType,
     ExplorationState,
@@ -237,6 +244,8 @@ def build_decision_messages(
             "planner/iterative_planner_tools.md",
             planner_tool_schemas=json.dumps(advertised_catalog.schemas()),
         )
+    if "capture_graph" in planner_tool_names:
+        system_prompt += "\n" + load_prompt("planner/capture_graph.md")
 
     summaries_by_id = {summary.intent_id: summary for summary in state.summaries}
     failed_candidates = []
@@ -420,19 +429,23 @@ def run_finalize_call(
 ) -> str:
     """One tool-free model call; reject tool calls, non-STOP finish, or blank/oversized text."""
     try:
-        response = model.complete(messages, [])
+        response = complete_phase(model, "planner_finalize", messages, [])
     except DeadlineExceeded:
         raise  # a time budget is not a planner failure: the engine classifies it
     except ModelError as exc:
         raise error_cls(f"final synthesis model failed: {exc}") from exc
     if response.finish_reason is not FinishReason.STOP:
+        decision_outcome(model, "not_checked", "rejected")
         raise error_cls(f"final synthesis did not finish normally: {response.finish_reason}")
     if response.message.role != "assistant" or response.message.tool_calls:
+        decision_outcome(model, "not_checked", "rejected")
         raise error_cls("final synthesis must be assistant text without tool calls")
     text = response.message.content
     if not isinstance(text, str) or not text.strip():
+        decision_outcome(model, "invalid", "rejected")
         raise error_cls("final synthesis was blank")
     if len(text) > max_chars:
+        decision_outcome(model, "invalid", "rejected")
         raise error_cls("final synthesis exceeds max_plan_chars")
     return text
 
@@ -452,14 +465,16 @@ def run_planner_conversation(
     planner_tools = spec.constraints.planner_tools
     if not planner_tools:
         try:
-            response = model.complete(messages, [])
+            response = complete_phase(model, "planner_decision", messages, [])
         except DeadlineExceeded:
             raise
         except ModelError as exc:
             raise error_cls(f"planning model failed: {exc}") from exc
         if response.finish_reason is not FinishReason.STOP:
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
         if response.message.role != "assistant" or response.message.tool_calls:
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner decision must be assistant JSON without tool calls")
         return response.message.content, 1, 0
 
@@ -479,7 +494,9 @@ def run_planner_conversation(
     tool_calls_used = 0
     previous_graph_key: str | None = None
     previous_graph_status: ToolStatus | None = None
-    require_decision = max_calls == 0
+    graph_exhausted = False
+    tool_free_decision_attempts = 0
+    require_decision = max_calls == 0 or max_steps == 1
     if require_decision:
         messages.append(
             Message(
@@ -490,46 +507,63 @@ def run_planner_conversation(
         )
 
     for step in range(1, max_steps + 1):
+        if graph_exhausted and tool_free_decision_attempts >= 2:
+            raise error_cls("planner did not return a decision with no tools available")
         deadline = current_deadline()
         if deadline is not None and deadline.expired():
             raise DeadlineExceeded(f"{deadline.label} deadline exceeded before planner step {step}")
-        if step == max_steps and not require_decision:
+        if step == max_steps and step > 1 and not require_decision:
             # A tool call on the final model step would leave no step for the
             # required JSON decision. Reserve this step even if the graph has
             # more pages or the model has not used its tool-call allowance.
             require_decision = True
         try:
-            response = model.complete(messages, [] if require_decision else tool_schemas)
+            response = complete_phase(
+                model, "planner_decision", messages,
+                [] if require_decision or graph_exhausted else tool_schemas,
+            )
+            if graph_exhausted:
+                tool_free_decision_attempts += 1
         except DeadlineExceeded:
             raise
         except ModelError as exc:
             raise error_cls(f"planning model failed: {exc}") from exc
         if response.finish_reason is FinishReason.LENGTH:
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision truncated: {response.finish_reason}")
         if response.message.role != "assistant":
+            decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner response must have assistant role")
         if not response.message.tool_calls:
             if response.finish_reason is not FinishReason.STOP:
+                decision_outcome(model, "not_checked", "rejected")
                 raise error_cls(
                     f"planner decision did not finish normally: {response.finish_reason}"
                 )
             return response.message.content, step, tool_calls_used
+        if step == max_steps:
+            decision_outcome(model, "not_checked", "rejected")
+            raise PlannerRoundBudgetExhausted(max_steps)
         if require_decision:
-            if step == max_steps:
-                raise PlannerRoundBudgetExhausted(max_steps)
             # Some model providers still return a tool call after tools=[] was sent.
             # Close each call with a synthetic result so the next stateless request
             # has a valid conversation, but never execute it or count it as evidence.
             messages.append(response.message)
             for call in response.message.tool_calls:
-                result = ToolResult(
-                    call.id,
-                    call.name,
-                    ToolStatus.SKIPPED,
-                    "Planner tools are unavailable for this round. Return the final "
-                    "JSON decision using the evidence already available.",
-                    synthetic=True,
-                )
+                if call.name == "capture_graph" and graph_exhausted:
+                    result = _execute_planner_tool(
+                        restricted_executor, call, planner_run_id, evidence_ids, event_sink,
+                        step, skip_reason="already exhausted: no new capture data",
+                    )
+                else:
+                    result = ToolResult(
+                        call.id,
+                        call.name,
+                        ToolStatus.SKIPPED,
+                        "Planner tools are unavailable for this round. Return the final "
+                        "JSON decision using the evidence already available.",
+                        synthetic=True,
+                    )
                 messages.append(_format_tool_message(call, result, boundary))
             messages.append(
                 Message(
@@ -541,8 +575,7 @@ def run_planner_conversation(
                 )
             )
             continue
-        if step == max_steps:
-            raise PlannerRoundBudgetExhausted(max_steps)
+        decision_outcome(model, "not_applicable", "tool_step")
         messages.append(response.message)
         repeated_graph = False
         repeated_failed_graph = False
@@ -553,7 +586,13 @@ def run_planner_conversation(
                 if call.name == "capture_graph" and isinstance(call.arguments, dict)
                 else None
             )
-            if graph_key is not None and graph_key == previous_graph_key:
+            if call.name == "capture_graph" and graph_exhausted:
+                repeated_graph = True
+                result = _execute_planner_tool(
+                    restricted_executor, call, planner_run_id, evidence_ids, event_sink,
+                    step, skip_reason="already exhausted: no new capture data",
+                )
+            elif graph_key is not None and graph_key == previous_graph_key:
                 repeated_failed_graph = previous_graph_status is not ToolStatus.OK
                 result = ToolResult(
                     call.id,
@@ -593,6 +632,8 @@ def run_planner_conversation(
                         and graph_page.get("script_elements_omitted") == 0
                     ):
                         empty_graph = True
+                        if _graph_page_exhausted(call, result):
+                            graph_exhausted = True
             elif graph_key != previous_graph_key:
                 previous_graph_key = None
                 previous_graph_status = None
@@ -603,7 +644,8 @@ def run_planner_conversation(
                 decision_hint = (
                     "capture_graph returned a valid empty page with no new observations. "
                     "Use the objective and scoped target URLs to plan a worker that gathers "
-                    "baseline evidence. Do not query the empty graph again. "
+                    "baseline evidence, or reviews SQLi source and configuration when "
+                    "appropriate. Do not query the empty graph again. "
                 )
             elif repeated_failed_graph:
                 decision_hint = (
@@ -632,6 +674,7 @@ def _execute_planner_tool(
     evidence_ids: set[str],
     event_sink: EventSink | None,
     step: int,
+    skip_reason: str | None = None,
 ) -> ToolResult:
     if event_sink is not None:
         event_sink.emit(
@@ -642,10 +685,13 @@ def _execute_planner_tool(
             arguments=call.arguments,
         )
     context = ToolContext(run_id=run_id, call_id=call.id, evidence_ids=frozenset(evidence_ids))
-    try:
-        result = executor.execute(call, context)
-    except Exception as exc:
-        result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
+    if skip_reason is not None:
+        result = ToolResult(call.id, call.name, ToolStatus.SKIPPED, skip_reason)
+    else:
+        try:
+            result = executor.execute(call, context)
+        except Exception as exc:
+            result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
     if result.ok and not result.findings and not result.synthetic:
         evidence_ids.add(call.id)
     if event_sink is not None:
@@ -669,6 +715,27 @@ def _execute_planner_tool(
                 reason=result.content,
             )
     return result
+
+
+def _graph_page_exhausted(call: ToolCall, result: ToolResult) -> bool:
+    if result.status is not ToolStatus.OK or not isinstance(call.arguments, dict):
+        return False
+    try:
+        page = json.loads(result.content)
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(page, dict)
+        and page.get("is_error") is False
+        and (
+            page.get("status") == "already_exhausted"
+            or (
+                page.get("status") == "ok"
+                and page.get("edges") == []
+                and page.get("next_after") == call.arguments.get("after", 0)
+            )
+        )
+    )
 
 
 def _format_tool_message(call: ToolCall, result: ToolResult, boundary: str) -> Message:

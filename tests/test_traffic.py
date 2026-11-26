@@ -546,7 +546,7 @@ def test_transaction_store_backwards_compat_and_durable_bind_worker(tmp_path: Pa
 def test_traffic_and_redaction_respect_architecture_boundaries() -> None:
     src_root = Path(__file__).resolve().parent.parent / "src" / "base_harness"
     traffic_dir = src_root / "traffic"
-    shared = {"types", "protocols", "errors", "config", "redaction", "sqlite_snapshot"}
+    shared = {"types", "protocols", "errors", "config", "redaction", "sqlite_snapshot", "capture_generation"}
 
     # Shared redaction module must itself depend only on SHARED
     redaction_text = (src_root / "redaction.py").read_text(encoding="utf-8")
@@ -572,4 +572,6 @@ def test_traffic_and_redaction_respect_architecture_boundaries() -> None:
                     if parts[0] == "base_harness" and len(parts) > 1:
                         found.add(parts[1])
         illegal = found - shared - {"traffic"}
+        if path == traffic_dir / "store.py":
+            illegal.discard("sqlite_snapshot")
         assert not illegal, f"{path.name} imports {sorted(illegal)}"

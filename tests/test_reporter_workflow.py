@@ -1327,7 +1327,6 @@ def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp
     _, client, root = stack
     private = tmp_path / "private"
     private.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(private))
     context = multiprocessing.get_context("spawn")
     ready, stop = context.Event(), context.Event()
     progress = context.Value("i", 0)
@@ -1340,6 +1339,8 @@ def test_audit_saturated_writer_and_private_copy_cleanup(stack, monkeypatch, tmp
     writer.start()
     try:
         assert ready.wait(5)
+        # Keep multiprocessing's own temporary directories outside the audit-copy area.
+        monkeypatch.setattr(tempfile, "tempdir", str(private))
         # The WAL has changed by the end of each main DB copy.
         copy = TrafficStore._copy_snapshot_file
 
