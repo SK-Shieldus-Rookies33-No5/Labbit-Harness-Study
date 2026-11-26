@@ -836,7 +836,9 @@ class RunDB:
             self.path.stat()
         except FileNotFoundError:
             return
-        with self.connect(private_read=True) as db:
+        # A live reader may update the shared-memory sidecar even on a read-only
+        # connection. Use the private read path for write preflight.
+        with RunDB(self.path).connect(private_read=True) as db:
             db.execute("BEGIN")
             _require_v2_write(db)
 
@@ -845,9 +847,15 @@ class RunDB:
         if active_connection(self.path) is None:
             self._check_v2_write_destination()
         with self.connect(write=True) as db:
-            if not db.in_transaction:
+            owns_transaction = not db.in_transaction
+            if owns_transaction:
+                # A mode change may have committed to WAL since preflight.
+                # A rejected writer must not checkpoint that commit on close.
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
                 db.execute("BEGIN IMMEDIATE")
             _require_v2_write(db)
+            if owns_transaction:
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
             yield db
 
     def initialize(self, run):
@@ -942,9 +950,7 @@ class RunDB:
             )
 
     def append_events(self, events):
-        with self.connect(write=True) as db:
-            if not db.in_transaction:
-                db.execute("BEGIN IMMEDIATE")
+        with self._v2_write() as db:
             run = self.identity(db)
             for event in events:
                 if event["run_id"] != run:
@@ -1245,7 +1251,7 @@ class RunDB:
         return {"edges": edges, "next_after": rows[-1][0] if rows else after}
 
     def append_revalidation(self, run, record):
-        with self.connect(write=True) as db:
+        with self._v2_write() as db:
             self.identity(db, run)
             if run != record.get("run_id"):
                 raise ValueError("wrong revalidation run")

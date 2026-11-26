@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 01:06 KST (UTC+09:00)
+수정 일시: 2026-11-27 01:15 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -443,3 +443,28 @@ git diff --check
 ```
 
 별도 Python 프로세스의 `PYTHONPATH`에 기준과 수정 소스를 각각 지정해 같은 `fixed-v2-run`, CSV, 고정 시계, 최초 보고서와 정정을 저장했다. 조회한 리비전 0·1의 메타데이터·JSON·Markdown 및 결정 행을 바이트 단위로 대조했고 두 결과의 직렬화 SHA-256이 `9ec8762e7200e1876b95afd2de3954b815e71c585c002d6acfca416cf2880c07`로 같았다. 두 프로세스에서 새로 쓴 SQLite 컨테이너의 전체 해시는 달랐다. 저장 경계가 기존 아카이브의 미해결 롤백 저널을 만나면 기존 읽기 경계의 대기를 반환한다. 이 단위의 합성 시험은 로컬 SQLite와 기존 스크립트 대조에 한정했다. 실제 대상·제공자, 다른 파일시스템, 전체 스위트, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `2ef5007`을 비차단 승인했다. 직접 `RunDB.append_events()`와 `append_revalidation()`이 `approval-workflow-v1`·`reviewed-evidence-v1`의 원본을 변경하는 사례를 재현했고 아래 단위에서 다룬다.
+
+### 11월 27일 — 공개 이벤트와 재검증의 v2 직접 쓰기 제한
+
+인수 기준은 두 새 모드의 초기화·게시 상태에서 직접 및 `publication()` 묶음 호출이 저장된 실행·규칙셋으로 판별돼 `revision_schema_unsupported`를 반환하는 것이다. SQLite 쓰기 잠금보다 앞서 별도 연결이 새 규칙셋을 커밋한 경우도 거부한다. 보호 대상은 DB·사이드카 바이트와 `public_events`, `archive.ended_at`, `public_revalidation`이다. v2의 직접 호출과 게시 묶음은 입력 이벤트·재검증 기록을 저장하고, 종료 묶음이 실패하면 같은 트랜잭션의 행과 종료 시각을 함께 롤백한다. 허용 사례의 닫힌 파일은 원래 디렉터리와 분리한 뒤 미리 정한 종료 이벤트·시각·재검증 바이트와 대조한다. [규칙셋별 쓰기 제한](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한) · [기존 계약 조사](../engineering/test-contract-audit.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `2ef5007`이다. 앱 이벤트 콜백과 `RunManager.record_events()`는 `append_events()`에 공개 이벤트를 전달한다. 정상 종료·취소·실패 경로는 `publication()`의 연결을 빌려 종료 이벤트와 결정·보고서를 함께 저장한다. 기존 재검증기의 `_record_entry()`는 DB 초기화 후 `append_revalidation()`으로 기록하고 저장이 성공하면 메모리 이력에 추가한다. 두 메서드는 기존 `_v2_write()`에서 저장된 규칙셋을 확인한 뒤 같은 SQL로 기록한다. v2의 독립 호출은 자체 트랜잭션을 사용하고, 묶음 호출은 바깥 트랜잭션에서 끝난다. 설계상 두 새 모드의 전용 쓰기는 각 게시 경계가 소유한다. [앱 이벤트 경로](../../src/base_harness/app.py#L1071) · [매니저](../../src/base_harness/engine/manager.py#L183) · [재검증 기록](../../src/base_harness/report/revalidation.py#L1317) · [저장 코드](../../src/base_harness/run_db.py)
+
+호출자가 `live=True`를 사용해도 쓰기 사전 판별은 기존 비공개 읽기 경로를 사용한다. 쓰기 사전 조회 뒤 경쟁자가 WAL에 새 규칙셋을 커밋하면 쓰기 잠금에서 다시 판별한다. 이때 새 쓰기 연결을 닫으면서 경쟁자의 커밋을 체크포인트하지 않도록 잠금 획득과 판별 동안 종료 체크포인트를 끄고, 허용된 쓰기에서는 원래 동작으로 복귀한다. 사전 조회로 거부한 WAL 파일과 실제 v2 잠금 경합에서 본체·WAL·SHM 바이트를 보존했다. 사전 조회 뒤 새 규칙셋이 WAL에 커밋된 경합에서는 본체와 WAL 바이트 및 보호 행을 보존했다. 이 경합에서 SQLite는 WAL 잠금 획득 중 SHM 읽기 표시를 바꿀 수 있다.
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 비교했다. `git archive 2ef5007 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 아래 첫 명령을 실행하면 20건 실패·14건 통과였다. 메서드만 가드에 연결했을 때는 사전 조회의 SHM 변경 4건과 경쟁 WAL의 종료 체크포인트 2건이 남았다. 수정 후 회귀 34건을 포함해 관련 234건과 Ruff, `git diff --check`가 통과했다. 초기화·게시 상태의 두 새 모드에서 직접·묶음 쓰기를 거부한 뒤 보호 파일과 원본 행을 대조했다. 이미 빌린 연결 안에서도 모드를 다시 검사하고 바깥 쓰기를 함께 롤백했다. 명시적 v2 및 무정산 v2에서 직접·묶음 쓰기가 성공했으며 원래 디렉터리에서 분리한 닫힌 DB에서 고정 종료 이벤트·시각과 재검증 바이트를 읽었다. 게시 묶음에서 오류를 주입하면 이벤트·시각·재검증·보고서가 함께 롤백됐다. [합성 회귀 시험](../../tests/test_v2_write_guard.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py -k public_entry
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_run_db_cli.py tests/test_run_db_snapshot.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/run_db.py tests/test_v2_write_guard.py
+git diff --check
+```
+
+다른 SQLite 빌드·파일시스템, 지속적으로 갱신되는 대형 WAL에서 이벤트마다 사전 조회하는 비용, 전체 스위트, 실제 실행기·대상·제공자 연동, 수정본의 독립 Claude 검토는 미검증이다.

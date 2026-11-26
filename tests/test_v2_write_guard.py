@@ -5,12 +5,13 @@ import os
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 
 import pytest
 
 from base_harness.app import _write_engine_reports
+from base_harness.errors import TrafficStoreBusy
 from base_harness.report.reporter import TrafficReporter
 from base_harness.run_db import NAME, RunDB, publication, publish_correction
 from base_harness.settlement import Criteria, Rule, SettlementStore, canonical, digest, identity
@@ -288,3 +289,217 @@ def test_direct_correction_guard_uses_main_and_connection_factories_do_not_hide_
             publish_correction(db, RUN, {"parent": PARENT})
         assert db.text_factory is bytes and db.row_factory is sqlite3.Row
     assert _files(path) == before
+
+
+NEW_MODES = ("approval-workflow-v1", "reviewed-evidence-v1")
+REVALIDATION = {"run_id": RUN, "entry_id": "check-1", "reason": "합성 확인"}
+
+
+def _write_public_entry(archive, operation):
+    if operation == "event":
+        archive.append_events([EVENT])
+    else:
+        archive.append_revalidation(RUN, REVALIDATION)
+
+
+def _public_entries(path):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as reader:
+        return (
+            reader.execute("SELECT seq,body FROM public_events ORDER BY seq").fetchall(),
+            reader.execute("SELECT ended_at FROM archive").fetchone()[0],
+            reader.execute("SELECT id,body FROM public_revalidation ORDER BY rowid").fetchall(),
+        )
+
+
+@pytest.mark.parametrize("mode", NEW_MODES)
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("operation", ["event", "revalidation"])
+def test_public_entry_rejects_new_mode_and_preserves_archive(
+    tmp_path, mode, published, bundled, operation,
+):
+    archive = RunDB(tmp_path / NAME)
+    _seed(archive.path, mode, published)
+    if published:
+        # Model a terminal event written by the synthetic original publisher.
+        prior_event = EVENT | {"seq": 2, "ts": "2026-11-27T00:10:00+00:00"}
+        prior_record = REVALIDATION | {"entry_id": "prior-check"}
+        with closing(sqlite3.connect(archive.path)) as db, db:
+            db.execute("INSERT INTO public_events VALUES (2,'','engine_run_finished',?)", (
+                json.dumps(prior_event),
+            ))
+            db.execute("UPDATE archive SET ended_at=?", (prior_event["ts"],))
+            db.execute("INSERT INTO public_revalidation VALUES ('prior-check',?)", (
+                json.dumps(prior_record),
+            ))
+    before, entries = _files(archive.path), _public_entries(archive.path)
+    boundary = publication(archive.path) if bundled else nullcontext()
+    with pytest.raises(ValueError, match="^revision_schema_unsupported$"), boundary:
+        _write_public_entry(archive, operation)
+    assert _files(archive.path) == before
+    assert _public_entries(archive.path) == entries
+
+
+@pytest.mark.parametrize("mode", NEW_MODES)
+@pytest.mark.parametrize("operation", ["event", "revalidation"])
+def test_public_entry_rechecks_mode_under_write_lock(tmp_path, monkeypatch, mode, operation):
+    archive = RunDB(tmp_path / NAME)
+    _seed(archive.path, "csv-summary-v2", False)
+    inspect = RunDB._check_v2_write_destination
+    snapshots = []
+
+    def transition(self):
+        inspect(self)
+        with closing(sqlite3.connect(self.path)) as writer, writer:
+            writer.execute("UPDATE runs SET version=?", (mode,))
+        snapshots.append(_files(self.path))
+
+    monkeypatch.setattr(RunDB, "_check_v2_write_destination", transition)
+    with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+        _write_public_entry(archive, operation)
+    assert snapshots == [_files(archive.path)]
+    assert _public_entries(archive.path) == ([], "", [])
+
+
+@pytest.mark.parametrize("operation", ["event", "revalidation"])
+def test_public_entry_rechecks_mode_in_borrowed_transaction(tmp_path, operation):
+    archive = RunDB(tmp_path / NAME)
+    _seed(archive.path, "csv-summary-v2", False)
+    before = _files(archive.path)
+    with (
+        pytest.raises(ValueError, match="^revision_schema_unsupported$"),
+        publication(archive.path),
+        archive.connect(write=True) as borrowed,
+    ):
+        borrowed.execute("UPDATE archive SET started_at='uncommitted'")
+        borrowed.execute("UPDATE runs SET version='approval-workflow-v1'")
+        _write_public_entry(archive, operation)
+    assert _files(archive.path) == before
+    assert _public_entries(archive.path) == ([], "", [])
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_public_entry_v2_commit_rollback_and_detached_bytes(tmp_path, bundled, pinned):
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = RunDB(source / NAME)
+    archive.initialize(RUN)
+    if pinned:
+        SettlementStore(archive.path).start(RUN, Criteria())
+    before = _files(archive.path)
+    if bundled:
+        with (
+            pytest.raises(RuntimeError, match="synthetic terminal publication failure"),
+            publication(archive.path),
+        ):
+            archive.append_events([EVENT])
+            archive.append_revalidation(RUN, REVALIDATION)
+            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+            assert _public_entries(archive.path) == ([], "", [])
+            raise RuntimeError("synthetic terminal publication failure")
+        assert _files(archive.path) == before
+    with publication(archive.path) if bundled else nullcontext():
+        archive.append_events([EVENT])
+        archive.append_revalidation(RUN, REVALIDATION)
+        if bundled:
+            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+    detached = archive.path.rename(tmp_path / "detached.sqlite3")
+    source.rmdir()
+    original = detached.read_bytes()
+    restored = RunDB(detached)
+    assert restored.events(RUN) == [EVENT]
+    assert restored.revalidation(RUN) == [REVALIDATION]
+    if bundled:
+        assert restored.report(RUN, "json") == REPORT
+        assert restored.report(RUN, "markdown") == MARKDOWN
+    assert _public_entries(detached) == (
+        [(1, json.dumps(EVENT, ensure_ascii=False))], NOW,
+        [(REVALIDATION["entry_id"], json.dumps(REVALIDATION))],
+    )
+    assert detached.read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["event", "revalidation"])
+def test_public_entry_v2_write_lock_is_busy_then_retryable(tmp_path, monkeypatch, operation):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    real_connect = sqlite3.connect
+
+    def without_wait(database, *args, **kwargs):
+        if database == archive.path.as_uri() + "?mode=rwc":
+            kwargs["timeout"] = 0
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", without_wait)
+    with closing(real_connect(archive.path)) as writer, writer:
+        writer.execute("BEGIN IMMEDIATE")
+        before = _files(archive.path)
+        with pytest.raises(TrafficStoreBusy) as error:
+            _write_public_entry(archive, operation)
+        assert error.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert _files(archive.path) == before
+        assert _public_entries(archive.path) == ([], "", [])
+    _write_public_entry(archive, operation)
+    if operation == "event":
+        assert archive.events(RUN) == [EVENT]
+    else:
+        assert archive.revalidation(RUN) == [REVALIDATION]
+
+
+def _commit_mode_to_wal(path, mode):
+    script = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('UPDATE runs SET version=?', (sys.argv[2],))
+db.commit()
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", script, os.fspath(path), mode], check=True)
+
+
+@pytest.mark.parametrize("mode", NEW_MODES)
+@pytest.mark.parametrize("operation", ["event", "revalidation"])
+def test_public_entry_preserves_uncheckpointed_wal_with_live_archive(tmp_path, mode, operation):
+    archive = RunDB(tmp_path / NAME, live=True)
+    archive.initialize(RUN)
+    SettlementStore(archive.path).start(RUN, Criteria())
+    _commit_mode_to_wal(archive.path, mode)
+    before = _files(archive.path)
+    assert set(before) == {NAME, f"{NAME}-wal", f"{NAME}-shm"}
+    assert before[f"{NAME}-wal"]
+    with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+        _write_public_entry(archive, operation)
+    assert _files(archive.path) == before
+    assert _public_entries(archive.path) == ([], "", [])
+
+
+@pytest.mark.parametrize("operation", ["event", "revalidation"])
+def test_public_entry_late_wal_transition_does_not_checkpoint_on_denial(
+    tmp_path, monkeypatch, operation,
+):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    SettlementStore(archive.path).start(RUN, Criteria())
+    inspect = RunDB._check_v2_write_destination
+    snapshots = []
+
+    def transition(self):
+        inspect(self)
+        _commit_mode_to_wal(self.path, "reviewed-evidence-v1")
+        snapshots.append(_files(self.path))
+
+    monkeypatch.setattr(RunDB, "_check_v2_write_destination", transition)
+    with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+        _write_public_entry(archive, operation)
+    current = _files(archive.path)
+    assert set(current) == set(snapshots[0]) == {NAME, f"{NAME}-wal", f"{NAME}-shm"}
+    # SQLite may update read marks in SHM when acquiring the WAL write lock.
+    for name in (NAME, f"{NAME}-wal"):
+        assert current[name] == snapshots[0][name]
+    with archive.connect(private_read=True) as reader:
+        assert reader.execute("SELECT version FROM runs").fetchone() == ("reviewed-evidence-v1",)
+        assert reader.execute("SELECT ended_at FROM archive").fetchone() == ("",)
+        assert reader.execute("SELECT * FROM public_events").fetchall() == []
+        assert reader.execute("SELECT * FROM public_revalidation").fetchall() == []
+    assert _files(archive.path) == current

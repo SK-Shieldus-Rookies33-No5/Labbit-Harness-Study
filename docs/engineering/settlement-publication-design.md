@@ -1,6 +1,6 @@
 # 공통 SQLite 정산 게시 연산 상세 설계
 작성 일시: 2026-11-26 19:18 KST (UTC+09:00)
-수정 일시: 2026-11-27 00:59 KST (UTC+09:00)
+수정 일시: 2026-11-27 01:14 KST (UTC+09:00)
 
 통합 제안의 기준은 `fb3584e`다. 최초 독립 검토는 `97b03e1`, 재검토는 `f9e7c8e`를 대상으로 했다. 이 문서는 아카이브 초기화, 규칙셋별 쓰기 제한과 게시 연산을 정의한다. 승인 실행기는 승인·기한·전이·정산 후보를, 평가기는 평가 입력·수신증·보증을 결정한다. 공개 조회기는 선택 리비전의 저장 바이트와 출처를 검증한다. [통합 제안](../reviews/settlement-refactoring.md) · [원 승인 명세](../reviews/approval-settlement-workflow.md) · [원 평가 명세](../reviews/reviewed-evidence-settlement.md) · [승인 상세](settlement-approval-design.md) · [평가 상세](settlement-assessment-design.md) · [조회 상세](settlement-lookup-design.md)
 
@@ -28,6 +28,8 @@
 새 모드의 생성기는 공개 쓰기 트랜잭션에서 `archive.run`과 같은 ID의 `runs.run`, 명시적 `runs.version`, 규칙셋이 정규화한 공개 기준 바이트의 `runs.criteria`, 그 바이트 전체의 SHA-256인 `runs.criteria_hash`를 함께 커밋한다. 이때 `archive.head`, `runs.current`, `runs.cutoff`는 모두 SQL `NULL`이다. `reviewed-evidence-v1`의 평가 상태는 같은 DB의 `runs.evaluation_status`에 저장하며 초기값과 전이는 평가기가 소유한다. 평가 가져오기는 같은 초기화 커밋에 원본 종료 사실의 정규 JSON을 기존 runs 행의 source_terminal_facts 열에 고정하고 evaluation_phases 열에 두 호출의 초기 상태를 기록한다. 열의 초기값·갱신 규칙은 평가 상세를 따른다. 승인 실행기는 실행 시작 시 고정한 공개 기준 투영을 사용한다. 평가 가져오기는 승인된 전체 평가 봉투를 사용한다. 생성기는 초기화 커밋 뒤에 작업 큐·접수·게시·폴백에 DB를 넘긴다. 커밋 전 중단에서는 재개 경계가 초기화부터 시작한다. 커밋 후 재시작에서는 고정 입력과 저장된 네 값을 대조하고 같은 DB를 이어 쓴다. 평가 v1은 고정 입력의 원본 종료 사실을 runs.source_terminal_facts와도 대조한다. runs.evaluation_status와 runs.evaluation_phases는 평가 전이 규칙으로 검증하고 마지막 커밋 값을 보존한다. 초기화 이후 최초 게시와 정정은 동일한 실행 ID·규칙셋·기준 바이트·해시를 사용한다. 초기화를 다시 적용해 기존 값을 바꾸거나 게시 요청으로 `runs` 행을 만드는 동작은 거부한다. [승인 공개 기준](settlement-approval-design.md#결정-id와-운영자-정정) · [평가 공개 봉투](../reviews/reviewed-evidence-settlement.md#승인-계획과-독립-문맥-d2-g5-g7-g8-g9)
 
 v2 쓰기 어댑터는 대상 DB의 쓰기 잠금에서 저장된 아카이브 실행 ID 및 그 실행의 `runs.version`을 먼저 읽는다. 호출자가 제출한 실행 ID나 버전으로 저장된 분기를 바꿀 수 없다. `approval-workflow-v1`·`reviewed-evidence-v1`에는 `RunDB.publish()`·`publish_summary()`, `SettlementStore.start()`·`settle()`·`receive()`·`correct()` 및 직접 `publish_correction()` 호출을 모두 고정 코드 `revision_schema_unsupported`로 거부한다. 이 가드는 정산 스키마 초기화, 요약 게시의 이력 조기 반환, 수신증 또는 결정 기록, 정정 재전송, 보고서 삽입보다 먼저 적용한다. `TrafficReporter` 후속 보고와 매니저 종료·취소·실패 폴백도 같은 저장 가드를 거친다. 복합 종료 묶음에서는 거부가 바깥 트랜잭션의 롤백으로 전달돼 선행 종료 이벤트나 다른 공개 쓰기가 남지 않는다. 이 거부는 v2 게시나 평가 후보 검사가 아니므로 공개 `alerts`에는 기록하지 않는다. 호출자는 기존 오류 경계로 고정 코드를 전달한다.
+
+일반 실행 이벤트와 재검증 기록도 이 v2 쓰기 경계에 속한다. 앱의 이벤트 콜백과 실행 매니저가 `RunDB.append_events()`로 순번 행과 시작·종료 시각을 기록한다. 기존 재검증기는 `RunDB.append_revalidation()`으로 공개 이력을 저장한다. 두 연산은 직접 호출과 활성 `publication()` 연결을 빌린 호출 모두에서 잠금 안에 규칙셋을 다시 읽는다. 두 새 모드에서는 행과 시각 갱신 전에 거부한다. v2의 종료 이벤트·정산 결정·보고서는 호출자가 연 게시 트랜잭션에서 함께 커밋되거나 롤백된다.
 
 명시적 `csv-summary-v2`와 기존 정상 v2의 무정산 보고서 생성 경로는 기존 쓰기 계약을 사용한다. 새 모드로 생성하거나 복구하는 호출에서 초기화 행 또는 버전이 없거나 손상됐으면 쓰기를 중단한다. 이미 알려진 새 모드의 결손을 v2 쓰기 허용으로 해석하지 않는다. 과거 DB에서 `runs` 또는 `version` 열이 없을 때의 호환은 기존 읽기 전용 조회에 적용하며, 이 조회 호환만으로 쓰기 자격을 부여하지 않는다.
 
