@@ -5,16 +5,24 @@ from __future__ import annotations
 import sqlite3
 import stat
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
 from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output, sanitize_output_text
-from base_harness.run_db import MAX_EVENT, MAX_REPORT, VERSION, validate_revision_traffic_schema
+from base_harness.run_db import (
+    APPROVAL_WORKFLOW_VERSION,
+    MAX_EVENT,
+    MAX_REPORT,
+    VERSION,
+    validate_revision_traffic_schema,
+)
+from base_harness.settlement import VERSION as V2_RULESET
 from base_harness.types import ObjectiveOutcome, ToolStatus, Verdict
 
+from .approval_revision_read import read_verified_approval_revision, sqlite_revision_ruleset
 from .exporter import EXPORT_SCHEMA_VERSION
 from .retrospective_activity import derive_activity
 from .retrospective_findings import derive_findings
@@ -204,7 +212,8 @@ def _offline_fingerprint(path: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _read_inputs(path: Path, run_id: str, revision: int) -> tuple[_Report, _Report | None, dict, bool]:
+@contextmanager
+def _offline_snapshot(path: Path):
     try:
         path = path.absolute()
         before = _offline_fingerprint(path)
@@ -215,32 +224,68 @@ def _read_inputs(path: Path, run_id: str, revision: int) -> tuple[_Report, _Repo
             db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
             db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_REPORT + 2 * MAX_EVENT)
             db.execute("BEGIN")
-            tables = {
-                name for (name,) in db.execute(
-                    "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' "
-                    "AND name IN ('archive','public_reports','runs','decisions')"
-                )
-            }
-            if not {"archive", "public_reports"} <= tables:
-                raise _query_error()
-            identity = _one(db.execute(
-                "SELECT run, version FROM main.archive WHERE singleton=1 LIMIT 2"
-            ))
-            if identity is None or identity[0] != run_id:
-                raise RevisionReadError(409, "revision_identity_mismatch")
-            if type(identity[1]) is not int or identity[1] != VERSION:
-                raise RevisionReadError(422, "revision_schema_unsupported")
-            evaluated = _read_report(db, run_id, revision, validate_traffic=True)
-            if evaluated is None:
-                raise RevisionReadError(404, "revision_not_found")
-            baseline = _read_report(db, run_id, 0) if revision else evaluated
-            provenance, valid = _decision_provenance(db, tables, run_id, evaluated.doc)
+            yield db
         if _offline_fingerprint(path) != before:
             raise RevisionReadError(409, "archive_changed_during_read")
     except FileNotFoundError as exc:
         raise RevisionReadError(404, "revision_not_found") from exc
     except (sqlite3.Error, OSError) as exc:
         raise _query_error() from exc
+
+
+def _approval_retrospective(db, run_id, revision):
+    meta, selected, baseline = read_verified_approval_revision(
+        db, run_id, revision, require_baseline=True,
+    )
+    settlement = selected["settlement"]
+    original = baseline["settlement"]
+    return {"retrospective_accounting_view": {
+        "schema_version": "retrospective_accounting_view.v5",
+        "run_id": run_id,
+        "revision": revision,
+        "decision_revision": revision,
+        "settlement": sanitize_output(settlement),
+        "decision_provenance": {
+            "decision_id": meta["decision_id"],
+            "embedded_decision_id": settlement["id"],
+            "matches_embedded_settlement": True,
+            "json_sha256": meta["json_sha256"],
+            "markdown_sha256": meta["markdown_sha256"],
+        },
+        "baseline": {
+            "revision": 0,
+            "decision_id": original["id"],
+            "objective_outcome": original["objective_outcome"],
+        },
+    }}
+
+
+def _retrospective_in_snapshot(db, run_id, revision):
+    tables = {
+        name for (name,) in db.execute(
+            "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' "
+            "AND name IN ('archive','public_reports','runs','decisions')"
+        )
+    }
+    if not {"archive", "public_reports"} <= tables:
+        raise _query_error()
+    identity = _one(db.execute(
+        "SELECT run, version FROM main.archive WHERE singleton=1 LIMIT 2"
+    ))
+    if identity is None or identity[0] != run_id:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    if type(identity[1]) is not int or identity[1] != VERSION:
+        raise RevisionReadError(422, "revision_schema_unsupported")
+    ruleset = sqlite_revision_ruleset(db)
+    if ruleset == APPROVAL_WORKFLOW_VERSION:
+        return _approval_retrospective(db, run_id, revision)
+    if ruleset not in (None, V2_RULESET):
+        raise RevisionReadError(422, "revision_schema_unsupported")
+    evaluated = _read_report(db, run_id, revision, validate_traffic=True)
+    if evaluated is None:
+        raise RevisionReadError(404, "revision_not_found")
+    baseline = _read_report(db, run_id, 0) if revision else evaluated
+    provenance, valid = _decision_provenance(db, tables, run_id, evaluated.doc)
     return evaluated, baseline, provenance, valid
 
 
@@ -384,11 +429,21 @@ def load_retrospective_accounting(
     """Derive a separate JSON-compatible view; never update or publish an archive.
 
     The administrator supplies a closed, checkpointed database or standalone SQLite
-    backup, not a live path. No legacy files, traffic tables or private logs are read.
+    backup, not a live path. Approval reads also verify the selected public traffic.
     """
-    if not isinstance(run_id, str) or not run_id or type(revision) is not int or not 0 <= revision <= 9999:
+    if (
+        not isinstance(run_id, str) or not run_id
+        or type(revision) is not int or not 0 <= revision <= 9999
+    ):
         raise RevisionReadError(422, "invalid_revision_request")
-    evaluated, baseline, decision, valid = _read_inputs(Path(archive_path), run_id, revision)
+    with _offline_snapshot(Path(archive_path)) as db:
+        inputs = _retrospective_in_snapshot(db, run_id, revision)
+    if isinstance(inputs, dict):
+        return inputs
+    return _legacy_retrospective(revision, *inputs)
+
+
+def _legacy_retrospective(revision, evaluated, baseline, decision, valid):
     shape = _archive_shape(baseline, evaluated)
     doc, original = evaluated.doc, baseline.doc if baseline else None
     counts, _ = _verdicts(doc)

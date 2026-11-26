@@ -250,7 +250,7 @@ def test_approval_structured_read_rejects_unsupported_ruleset_or_container(
         _assert_error(path, initial.run, revision, 422, "revision_schema_unsupported")
 
 
-def test_approval_detail_returns_fixed_nonempty_items_for_each_detached_revision(tmp_path):
+def _fixed_item_candidate():
     preliminary = _candidate_with_two_rows()
     run = preliminary.run
     item_ids = ("review-alpha", "review-beta")
@@ -297,10 +297,15 @@ def test_approval_detail_returns_fixed_nonempty_items_for_each_detached_revision
     )
     metadata = json.loads(candidate.metadata)
     metadata["decision_id"] = first_id
-    copies, _, _, request = _build_public_copies(
-        tmp_path, replace(candidate, metadata=encode(metadata)),
-    )
-    assert request.request_id == request_id
+    return replace(candidate, metadata=encode(metadata)), expected_items, second_id
+
+
+def test_approval_detail_returns_fixed_nonempty_items_for_each_detached_revision(tmp_path):
+    candidate, expected_items, second_id = _fixed_item_candidate()
+    run = candidate.run
+    first_id = candidate.decision_id
+    copies, _, _, request = _build_public_copies(tmp_path, candidate)
+    assert request.request_id == "01" * 16
     for path in copies:
         before = _entries(path.parent)
         for revision, expected_id, parent_id, outcome in (
@@ -312,8 +317,8 @@ def test_approval_detail_returns_fixed_nonempty_items_for_each_detached_revision
             assert detail["settlement"]["id"] == detail["metadata"]["decision_id"] == expected_id
             assert detail["settlement"]["parent"] == parent_id
             assert detail["settlement"]["objective_outcome"] == outcome
-            assert [item["id"] for item in detail["items"]] == list(item_ids)
-            assert encode(detail["items"]) == expected_items
+            assert [item["id"] for item in detail["items"]] == ["review-alpha", "review-beta"]
+            assert detail["items"] == json.loads(expected_items)
             selected = _load(path, run, revision, "review-beta")
             assert selected["metadata"]["decision_id"] == expected_id
             assert selected["items"] == [json.loads(expected_items)[1]]

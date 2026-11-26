@@ -153,7 +153,7 @@ def _history_view(db, run, loaded):
 
 
 def _report(db, run, revision, limit):
-    raw_meta, json_blob, markdown_blob = _publication_blobs(db, revision)
+    raw_meta, json_blob, markdown_blob = _publication_blobs(db, revision, structured_read=True)
     if limit and len(json_blob) > limit:
         raise RevisionReadError(413, "export_too_large")
     document = _decode_json(json_blob)
@@ -197,17 +197,15 @@ def _validate_selected_decision(db, run, revision, criteria, criteria_hash, cuto
     return parent
 
 
-def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
-    if revision is None:
-        return _history_view(db, run, loaded)
-
+def read_verified_approval_revision(db, run, revision, *, limit=None, require_baseline=False):
+    """Return verified metadata, the selected report and its original report."""
     with _approval_read_errors():
         _, head = _archive_head(db, run)
         registered = db.execute(
             "SELECT 1 FROM main.public_reports WHERE revision=?", (revision,),
         ).fetchone()
         if not registered:
-            if revision == head:
+            if revision == head or (require_baseline and revision == 0 and head is not None):
                 raise _invalid()
             raise RevisionReadError(404, "revision_not_found")
         if type(revision) is not int or not 0 <= revision <= head:
@@ -243,7 +241,15 @@ def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
             _validate_correction_link(parent, previous[1], document)
             parent, document = next_parent, previous[1]
 
-    meta, document, _ = published
+    meta, selected, _ = published
+    return meta, selected, document
+
+
+def read_approval_revision_view(db, run, revision, item_id, loaded, limit):
+    if revision is None:
+        return _history_view(db, run, loaded)
+
+    meta, document, _ = read_verified_approval_revision(db, run, revision, limit=limit)
     settlement = document["settlement"]
     items = settlement["work_items"]
     if item_id is not None:

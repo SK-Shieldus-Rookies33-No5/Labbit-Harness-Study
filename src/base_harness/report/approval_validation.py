@@ -71,18 +71,27 @@ def _sha256_text(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _publication_blobs(db, revision):
+def _publication_blobs(db, revision, *, structured_read=False):
     if type(revision) is not int or not 0 <= revision <= 9999:
         raise _PublicRevisionMismatch
     row = db.execute(
         "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
         "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
-        "CASE WHEN typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END "
+        "CASE WHEN typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END, "
+        "CASE WHEN typeof(json)='blob' THEN length(json) END, "
+        "CASE WHEN typeof(markdown)='blob' THEN length(markdown) END "
         "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, MAX_REPORT, revision),
     ).fetchone()
-    if row is None or None in row:
+    if row is None:
         raise _PublicRevisionMismatch
-    return row
+    meta, document, markdown, json_size, markdown_size = row
+    if structured_read and any(
+        size is not None and size > MAX_REPORT for size in (json_size, markdown_size)
+    ):
+        raise RevisionReadError(413, "export_too_large")
+    if None in (meta, document, markdown):
+        raise _PublicRevisionMismatch
+    return meta, document, markdown
 
 
 def _decode_publication(run, revision, raw_meta, json_blob, markdown_blob):

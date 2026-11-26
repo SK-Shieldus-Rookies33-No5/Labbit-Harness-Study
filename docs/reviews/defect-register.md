@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 06:35 KST (UTC+09:00)
+수정 일시: 2026-11-27 06:43 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1473,3 +1473,30 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,059건과 Ruff가 통과했다. 아키텍처 검사는 29건 통과했고 위에 기록한 기준 실패 두 건을 재현했다. 승인 회고·추적 내보내기·평가 가져오기, 실제 권한·운영 실행, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `a0bacef`를 비차단 승인했다. 회귀 1,059건과 기존 아키텍처 실패 두 건을 재현했고 두 분리 사본의 CLI 이력과 두 원문·파일 불변을 독립 보관값에 대조했다. 목록은 등록 메타·헤드를 검사하며 BLOB·결정 본문 손상과 거래 삭제를 상세 검증에 맡긴다. 명시적 미지원 규칙셋의 v2형 자료는 명세대로 목록에서 거부되며, 같은 자료의 원문·요약 계약과 CLI 메타데이터 직렬화는 유지된다는 메모가 있었다.
+
+### 11월 27일 — 승인 리비전의 오프라인 회고 정산 읽기
+
+인수 기준은 기존 `retrospective DB --run-id ID --revision R`에서 승인 규칙셋을 판별하고 같은 오프라인 읽기 스냅샷의 선택 리비전 및 검증된 기준선 0으로 회고 v5를 반환하는 것이다. 최초·정정의 선택 결정, 출처와 두 BLOB 해시, 작업 항목 및 공개 증거 인용을 게시 전 고정값과 대조한다. 유효한 미완료 판정과 부분 공급은 정상으로 읽는다. 승인 자료 손상은 `RevisionReadError` 상태·코드와 CLI 종료 1·빈 stdout으로 전달한다. 회고용 HTTP 경로는 없으며 기존 조회 오류의 HTTP 상태 계약을 라이브러리에서 확인한다. v2의 정상·부분 `completeness` 계산과 결정 손상의 `settlement_integrity_error`·종료 0을 보존한다. 본체와 백업을 분리해 원본 보존 및 비공개 메모·주체·nonce 비노출을 검증한다.
+
+기준 `a0bacef`로 기존 왕복 시험을 별도 `--basetemp`에서 실행한 뒤 두 분리 사본의 리비전 0·1에 실제 회고 CLI를 호출했다. 네 호출 모두 `revision_schema_unsupported`였다. 현재는 기존 오프라인 연결에서 승인 리더가 검증한 선택 문서와 같은 연결에서 확인한 최초 기준선을 사용한다. 조회 통과 후 선택 결정의 공개 투영과 두 원문 해시를 v5에 담는다. v2 회고의 부분·정상·무결성 상태 계산과 출력은 기존 경로에 유지했다.
+
+닫힌 본체와 WAL 백업에서 최초 `achieved`, 정정 `incomplete` 및 부분 인용 공급을 읽었다. 각 리비전의 결정 ID·부모·두 작업 항목의 인용 및 증거 해시·두 원문 해시를 게시 전 입력에 대조했다. 원시·이스케이프 메모, 주체, 원시·hex nonce가 출력에 없고 읽기 전후 파일 바이트와 수정 시각이 같았다. 기준선·결정·공개 거래·해시 손상과 모드·식별자 오류, 과거 번호 독립성, 32 MiB 초과, 사이드카·심링크를 확인했다. 공유 승인 읽기 경계는 선택 또는 필요한 최초 보고서 형식의 크기 초과를 `413 export_too_large`로 분류한다. 등록 v2와 버전 열 없는 v2의 정상·부분·결정 결손 CLI는 각 대조군에서 바이트와 종료 코드가 같았다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{approval_validation,approval_revision_read}.py \
+  tests/{test_approval_retrospective,test_approval_revision_view}.py
+.venv/bin/ruff check --ignore E501 src/base_harness/report/retrospective_accounting.py \
+  tests/test_retrospective_accounting.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,081건이 통과했다. Ruff는 위 명령으로 통과했고 기존 회고 파일의 긴 줄은 기존 형식을 유지했다. 아키텍처 검사는 29건 통과했으며 기준 실패 두 건을 재현했다. HTTP 상태·코드는 라이브러리에서 검사했고 별도 회고 HTTP 경로는 없다. 승인 추적 내보내기·평가 가져오기·실제 운영 실행, 다른 SQLite 환경과 전체 스위트는 이번 검증 범위 밖이다. 독립 Claude 검토는 대기 중이다.
