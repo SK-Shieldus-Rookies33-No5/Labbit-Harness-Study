@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import re
 import sqlite3
 import stat
 import tempfile
@@ -14,9 +15,9 @@ from functools import cache
 from pathlib import Path
 from typing import Literal
 
-from base_harness.errors import TrafficStoreBusy
+from base_harness.errors import RevisionReadError, TrafficStoreBusy
+from base_harness.run_db import MAX_EVENT, MAX_REPORT, RunDB
 from base_harness.run_db import VERSION as ARCHIVE_VERSION
-from base_harness.run_db import RunDB
 from base_harness.settlement import canonical, digest, identity
 from base_harness.sqlite_snapshot import check_rollback_journal, copy_wal_snapshot
 from base_harness.traffic.store import (
@@ -40,6 +41,8 @@ _SIDECARS = ("-journal", "-wal", "-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+_TRAFFIC_SUPPLY_LIMIT = 256
+_TRAFFIC_RECORD_LIMIT = 16 << 10
 
 _SCHEMA = (
     """CREATE TABLE approval_runs (
@@ -815,40 +818,129 @@ def _baseline_tables():
         ))
 
 
-def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, defer_published):
-    RunDB.identity(db, run)
-    archive = db.execute("SELECT singleton,head,started_at,ended_at FROM main.archive").fetchall()
-    published = False
-    if len(archive) == 1:
-        head = archive[0][1]
-        if head is None:
-            if db.execute("SELECT 1 FROM main.public_reports LIMIT 1").fetchone():
-                raise _PublicRevisionMismatch
-        elif db.execute(
-            "SELECT 1 FROM main.public_reports WHERE revision=?", (head,),
-        ).fetchone() is None:
-            raise _PublicRevisionMismatch
-        else:
-            published = defer_published
-    if not published and archive != [(1, None, "", "")]:
-        raise _PublicPathMismatch
-    rows = db.execute(
-        "SELECT run,version,CAST(criteria AS BLOB),criteria_hash,current,cutoff FROM main.runs",
-    ).fetchall()
-    if len(rows) != 1 or rows[0][:4] != (run, APPROVAL_WORKFLOW_VERSION, criteria, criteria_hash):
-        raise _PublicPathMismatch
-    if published:
-        # This establishes only that the current archive requires published-state
-        # reconciliation. The decision, report, and private candidate are not checked here.
-        return "published_validation_required"
-    if rows[0][4:] != (None, None):
-        raise _PublicPathMismatch
+def _validate_public_schema(db, catalog):
     RunDB._check_tables(db)
     if not _baseline_tables().issubset(catalog) or any(
         kind in ("trigger", "view") for kind, _, _ in catalog
     ):
         raise _PublicPathMismatch
     if not validate_approval_traffic_schema(db):
+        raise _PublicPathMismatch
+
+
+def _sha256_text(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _published_head(db, run, head):
+    from base_harness.report.revision_view import _decode_json
+
+    if type(head) is not int or not 0 <= head <= 9999:
+        raise _PublicRevisionMismatch
+    row = db.execute(
+        "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
+        "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END "
+        "FROM main.public_reports WHERE revision=?", (MAX_EVENT, MAX_REPORT, head),
+    ).fetchone()
+    if row is None or None in row:
+        raise _PublicRevisionMismatch
+    try:
+        meta, document = (_decode_json(data) for data in row)
+    except RevisionReadError as exc:
+        raise _PublicRevisionMismatch from exc
+    decision_id = meta.get("decision_id")
+    embedded = document.get("settlement")
+    if (
+        any(record.get("run_id") != run or type(record.get("revision")) is not int
+            or record["revision"] != head for record in (meta, document))
+        or not isinstance(decision_id, str) or not decision_id
+        or not _sha256_text(meta.get("json_sha256"))
+        or not _sha256_text(meta.get("markdown_sha256"))
+        or document.get("schema_version") != "base-harness-approval-workflow-rev-1"
+        or not isinstance(embedded, dict) or embedded.get("id") != decision_id
+    ):
+        raise _PublicRevisionMismatch
+    return decision_id, document
+
+
+def _validate_published_references(db, run, current, decision_id, document):
+    from base_harness.report.revision_view import _decode_json
+
+    if current != decision_id or document["settlement"].get("run") != run or db.execute(
+        "SELECT 1 FROM main.decisions WHERE id=? AND run=? COLLATE BINARY", (decision_id, run),
+    ).fetchone() is None:
+        raise _PublicPathMismatch
+    if db.execute("SELECT 1 FROM main.capture_script_elements LIMIT 1").fetchone():
+        raise _PublicPathMismatch
+
+    supply = document.get("reviewed_evidence_supply")
+    traffic = supply.get("traffic") if isinstance(supply, dict) else None
+    items = traffic.get("items") if isinstance(traffic, dict) else None
+    if (
+        not isinstance(items, list) or len(items) > _TRAFFIC_SUPPLY_LIMIT
+        or traffic.get("status") not in ("complete", "partial", "unavailable")
+        or (traffic["status"] == "unavailable" and items)
+    ):
+        raise _PublicPathMismatch
+    references = {}
+    for item in items:
+        if not isinstance(item, dict) or item.keys() != {"id", "worker_run_id", "sha256"}:
+            raise _PublicPathMismatch
+        key = (item["id"], item["worker_run_id"])
+        if any(not isinstance(value, str) or not value for value in key) or (
+            key in references or not _sha256_text(item["sha256"])
+        ):
+            raise _PublicPathMismatch
+        references[key] = item["sha256"]
+    if list(references) != sorted(references):
+        raise _PublicPathMismatch
+
+    rows = db.execute(
+        "SELECT run_id,transaction_id,worker_run_id, CASE WHEN length(CAST(record_json AS BLOB)) "
+        "<=? THEN CAST(record_json AS BLOB) END FROM main.traffic_entries LIMIT ?",
+        (_TRAFFIC_RECORD_LIMIT, len(references) + 1),
+    ).fetchall()
+    if len(rows) != len(references):
+        raise _PublicPathMismatch
+    for owner, transaction, worker, data in rows:
+        expected = references.get((transaction, worker))
+        if owner != run or expected is None or data is None:
+            raise _PublicPathMismatch
+        try:
+            record = _decode_json(data)
+        except RevisionReadError as exc:
+            raise _PublicPathMismatch from exc
+        if identity(record) != expected:
+            raise _PublicPathMismatch
+
+
+def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, defer_published):
+    RunDB.identity(db, run)
+    archive = db.execute("SELECT singleton,head,started_at,ended_at FROM main.archive").fetchall()
+    published = None
+    if len(archive) == 1:
+        head = archive[0][1]
+        if head is None:
+            if db.execute("SELECT 1 FROM main.public_reports LIMIT 1").fetchone():
+                raise _PublicRevisionMismatch
+        elif defer_published:
+            published = _published_head(db, run, head)
+        elif db.execute(
+            "SELECT 1 FROM main.public_reports WHERE revision=?", (head,),
+        ).fetchone() is None:
+            raise _PublicRevisionMismatch
+    if published is None and archive != [(1, None, "", "")]:
+        raise _PublicPathMismatch
+    rows = db.execute(
+        "SELECT run,version,CAST(criteria AS BLOB),criteria_hash,current,cutoff FROM main.runs",
+    ).fetchall()
+    if len(rows) != 1 or rows[0][:4] != (run, APPROVAL_WORKFLOW_VERSION, criteria, criteria_hash):
+        raise _PublicPathMismatch
+    _validate_public_schema(db, catalog)
+    if published is not None:
+        _validate_published_references(db, run, rows[0][4], *published)
+        return "published_validation_required"
+    if rows[0][4:] != (None, None):
         raise _PublicPathMismatch
     for table in (
         "decisions", "receipts", "alerts", "public_events", "public_revalidation",
