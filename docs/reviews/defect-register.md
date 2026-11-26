@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:52 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:04 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -778,3 +778,34 @@ git diff --check
 ```
 
 비공개 후보 레코드 확정·실패 감사·예약, 담당 생산자가 고정한 입력과 승인 원본의 대조, 공개 쓰기 및 운영 실행 연동은 미검증이다. 기존 게시 재개는 `published_validation_required`를 유지한다. 다른 SQLite 환경·전체 스위트와 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `5e487e7`을 비차단 승인했다. 후보 검증은 JSON 생성 시각과 메타데이터를 대조하며 Markdown 생성 시각의 표시를 별도로 대조하지 않는다. 승인 렌더러·생산자 연결에서 확인할 경계로 남긴다.
+
+### 11월 27일 — v2 동시 보고서의 쓰기 전 WAL 경합
+
+Claude의 독립 반복에서 `test_report_history_run_id_validation_query_masking_and_concurrent_revisions`는 `3133791` 0/80, `2ef5007` 4/80, `4617228` 5/80 실패였다. 두 v2 작성자가 SQLite 쓰기 잠금에서 직렬화되기 전에 `_check_v2_write_destination()`의 비공개 WAL 스냅샷이 불안정하면 `TrafficStoreBusy`로 종료했다.
+
+인수 기준은 같은 v2 파일의 일시적인 스냅샷 경합과 실제 쓰기 잠금을 기존 잠금 대기 한도 안에서 처리하고, 경쟁자가 게시한 리비전 순서와 두 보고서의 바이트를 보존하는 것이다. 지속 경합은 유한한 대기 오류로 끝난다. WAL에만 커밋된 두 새 모드 및 검사 뒤 모드 전이는 기존 가드로 거부하고, 확인 전 쓰기 연결로 원본이나 사이드카를 바꾸지 않는다. 검사 뒤 전이의 SQLite 잠금 효과는 기존 SHM 관찰 범위 안에서 확인한다. 지속 롤백 저널과 파일 교체를 정상 경합의 성공으로 처리하지 않는다. 결정적으로 동기화한 SQLite 경합과 실제 다중 작성 반복에서 시험을 재시도 없이 실행한다. [기존 공개 쓰기 계약](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한) · [회귀 시험](../../tests/test_reporter.py)
+
+구현 기준은 `5e487e7`이다. v2 쓰기 전 조회만 같은 파일에서 일시적인 비공개 스냅샷 실패를 재시도한다. 원래 5초 한도를 사본과 SQLite 쓰기 대기에 나눠 적용하며 SQLite 획득 후의 기존 가드를 유지한다. 파일 교체 및 롤백 저널은 쓰기 경합 재시도에서 제외했다. 쓰기 사전 검사 뒤 모드가 바뀌는 경우의 종료 체크포인트 억제를 초기화와 독립 정산 쓰기에도 적용했다. WAL 사본의 일반 조회 한도와 보고서 게시 순서는 종전 계약을 따른다. [쓰기 경계](../../src/base_harness/run_db.py) · [WAL 복제](../../src/base_harness/sqlite_snapshot.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. `git archive 5e487e7 src prompts`를 임시 디렉터리에 풀고 `src`를 `PYTHONPATH`로 지정하면 집중 시험 8건 실패·3건 통과였다. 수정본의 집중 시험 11건과 관련 회귀 645건이 통과했다. 첫 사본 시도 전체에서 경쟁자가 실제 WAL을 바꾼 뒤 다음 스냅샷으로 리비전 1을 저장했다. v2 리비전 순서와 JSON·Markdown 기대 바이트, 지속 경합의 유한 대기, 롤백 저널·교체 파일, WAL에만 커밋된 두 새 모드와 초기화·정산 포함 늦은 전이 거부를 확인했다. 원본 DB·WAL을 보존했으며 늦은 전이에서는 기존과 같이 SQLite가 SHM 읽기 표시를 갱신할 수 있다. 기존 보고서의 4개 스레드·6개 작성 시험을 개별 프로세스로 80회 실행해 80건 통과·0건 실패였다. 실패한 시험을 반복해 통과로 세지 않았다. [합성 경합 시험](../../tests/test_v2_write_guard.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py -k 'preflight or late_wal_transition'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py tests/test_reporter.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py
+for attempt in $(seq 1 80); do
+  .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider --tb=short \
+    tests/test_reporter.py::test_report_history_run_id_validation_query_masking_and_concurrent_revisions
+done
+.venv/bin/ruff check src/base_harness/run_db.py src/base_harness/settlement.py \
+  src/base_harness/sqlite_snapshot.py tests/test_v2_write_guard.py
+git diff --check
+```
+
+다른 SQLite 빌드·파일시스템, 여러 OS 프로세스 사이의 실제 동시 보고서 생성, 전체 스위트, 운영 실행과 이번 수정본의 독립 Claude 재검토는 미검증이다.

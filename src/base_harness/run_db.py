@@ -18,7 +18,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from base_harness.errors import RevisionReadError, RunStoreUnreadable, TrafficSchemaError
+from base_harness.errors import (
+    RevisionReadError,
+    RunStoreUnreadable,
+    TrafficReadWait,
+    TrafficSchemaError,
+    TrafficStoreBusy,
+)
 from base_harness.settlement import SETTLEMENT_SCHEMA_STATEMENTS, IntegrityError
 from base_harness.sqlite_snapshot import copy_wal_snapshot
 from base_harness.traffic.store import (
@@ -31,6 +37,7 @@ NAME = "run.sqlite3"
 VERSION = 1
 MAX_REPORT = 32 << 20
 MAX_EVENT = 1 << 20
+_SQLITE_WAIT_SECONDS = 5.0
 MAX_BACKUP = 4 << 30
 _PUBLICATION = ContextVar("archive_publication", default=None)
 
@@ -569,6 +576,10 @@ def _require_v2_write(db):
         raise IntegrityError("revision_schema_unsupported")
 
 
+def _sqlite_timeout(deadline):
+    return _SQLITE_WAIT_SECONDS if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 @contextmanager
 def publication(path):
     """Bind the terminal decision, report and finished event to one short transaction."""
@@ -737,7 +748,7 @@ class RunDB:
         self.live = live
 
     @contextmanager
-    def connect(self, *, write=False, live=False, private_read=False):
+    def connect(self, *, write=False, live=False, private_read=False, deadline=None):
         active = active_connection(self.path)
         if active is not None:
             yield active
@@ -748,9 +759,11 @@ class RunDB:
         ):
             raise ValueError("unsafe run database path")
         journal = Path(f"{self.path}-journal")
-        if journal.exists() and journal.stat().st_size:
-            from base_harness.errors import TrafficReadWait, TrafficStoreBusy
-
+        try:
+            journal_size = journal.stat().st_size
+        except FileNotFoundError:
+            journal_size = 0
+        if journal_size:
             raise TrafficStoreBusy(
                 "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
             )
@@ -760,11 +773,15 @@ class RunDB:
             baseline = self.path.stat()
             if private_read:
                 wal = Path(f"{self.path}-wal")
-                if wal.exists() and wal.stat().st_size:
+                try:
+                    wal_size = wal.stat().st_size
+                except FileNotFoundError:
+                    wal_size = 0
+                if wal_size:
                     with tempfile.TemporaryDirectory(prefix="run-archive-") as directory:
                         copy = Path(directory) / NAME
-                        copy_wal_snapshot(self.path, wal, copy)
-                        with RunDB(copy).connect() as db:
+                        copy_wal_snapshot(self.path, wal, copy, deadline=deadline)
+                        with RunDB(copy).connect(deadline=deadline) as db:
                             yield db
                     return
             if private_read or not any(
@@ -773,7 +790,10 @@ class RunDB:
                 before = baseline
                 uri += "&immutable=1"
         try:
-            with closing(sqlite3.connect(uri, timeout=5, uri=True)) as db, db:
+            with (
+                closing(sqlite3.connect(uri, timeout=_sqlite_timeout(deadline), uri=True)) as db,
+                db,
+            ):
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_REPORT + (2 << 20))
                 yield db
@@ -782,14 +802,10 @@ class RunDB:
                 sqlite3.SQLITE_BUSY,
                 sqlite3.SQLITE_LOCKED,
             ):
-                from base_harness.errors import TrafficStoreBusy
-
                 raise TrafficStoreBusy("public archive temporarily locked") from exc
             raise
         finally:
             if before is not None:
-                from base_harness.errors import TrafficStoreBusy
-
                 try:
                     after = self.path.stat()
                 except FileNotFoundError as exc:
@@ -831,21 +847,48 @@ class RunDB:
 
     def _check_v2_write_destination(self):
         """Reject before a writable open can checkpoint or change SQLite sidecars."""
+        deadline = time.monotonic() + _SQLITE_WAIT_SECONDS
         try:
-            self.path.stat()
+            original = self.path.lstat()
         except FileNotFoundError:
-            return
+            return deadline
         # A live reader may update the shared-memory sidecar even on a read-only
-        # connection. Use the private read path for write preflight.
-        with RunDB(self.path).connect(private_read=True) as db:
-            db.execute("BEGIN")
-            _require_v2_write(db)
+        # connection. Retry only private snapshot contention within the write budget.
+        while True:
+            try:
+                with RunDB(self.path).connect(private_read=True, deadline=deadline) as db:
+                    db.execute("BEGIN")
+                    _require_v2_write(db)
+            except TrafficStoreBusy as exc:
+                if exc.reason is not TrafficReadWait.SNAPSHOT_UNAVAILABLE:
+                    raise
+                self._check_preflight_identity(original)
+                remaining = _sqlite_timeout(deadline)
+                if not remaining:
+                    raise
+                time.sleep(min(0.01, remaining))
+                if not _sqlite_timeout(deadline):
+                    raise
+            except FileNotFoundError as exc:
+                raise TrafficStoreBusy("archive replaced during write preflight") from exc
+            else:
+                self._check_preflight_identity(original)
+                return deadline
+
+    def _check_preflight_identity(self, original):
+        try:
+            current = self.path.lstat()
+        except FileNotFoundError as exc:
+            raise TrafficStoreBusy("archive replaced during write preflight") from exc
+        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+            raise TrafficStoreBusy("archive replaced during write preflight")
 
     @contextmanager
     def _v2_write(self):
+        deadline = None
         if active_connection(self.path) is None:
-            self._check_v2_write_destination()
-        with self.connect(write=True) as db:
+            deadline = self._check_v2_write_destination()
+        with self.connect(write=True, deadline=deadline) as db:
             owns_transaction = not db.in_transaction
             if owns_transaction:
                 # A mode change may have committed to WAL since preflight.
@@ -864,8 +907,9 @@ class RunDB:
             self.identity(active, run)
             return
         # Traffic owns SQLite user_version=1; archive/settlement version independently.
-        self._check_v2_write_destination()
-        with self.connect(write=True) as db:
+        deadline = self._check_v2_write_destination()
+        with self.connect(write=True, deadline=deadline) as db:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             needs_wal = db.execute("PRAGMA main.journal_mode").fetchone() != ("wal",)
             if needs_wal:
                 # A journal mode change needs autocommit. Keep the exclusive
@@ -875,6 +919,7 @@ class RunDB:
             else:
                 db.execute("BEGIN IMMEDIATE")
             _require_v2_write(db)
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
             self._check_tables(db)
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise ValueError("incompatible public run database format")

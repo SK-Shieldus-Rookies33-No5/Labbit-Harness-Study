@@ -10,11 +10,13 @@ from dataclasses import replace
 
 import pytest
 
+from base_harness import run_db
 from base_harness.app import _write_engine_reports
-from base_harness.errors import TrafficStoreBusy
+from base_harness.errors import TrafficReadWait, TrafficStoreBusy
 from base_harness.report.reporter import TrafficReporter
 from base_harness.run_db import NAME, RunDB, publication, publish_correction
 from base_harness.settlement import Criteria, Rule, SettlementStore, canonical, digest, identity
+from base_harness.sqlite_snapshot import copy_snapshot_file
 from base_harness.types import (
     EngineRunResult,
     EngineStopReason,
@@ -474,7 +476,7 @@ def test_public_entry_preserves_uncheckpointed_wal_with_live_archive(tmp_path, m
     assert _public_entries(archive.path) == ([], "", [])
 
 
-@pytest.mark.parametrize("operation", ["event", "revalidation"])
+@pytest.mark.parametrize("operation", ["event", "revalidation", "initialize", "start"])
 def test_public_entry_late_wal_transition_does_not_checkpoint_on_denial(
     tmp_path, monkeypatch, operation,
 ):
@@ -491,7 +493,12 @@ def test_public_entry_late_wal_transition_does_not_checkpoint_on_denial(
 
     monkeypatch.setattr(RunDB, "_check_v2_write_destination", transition)
     with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
-        _write_public_entry(archive, operation)
+        if operation == "initialize":
+            archive.initialize(RUN)
+        elif operation == "start":
+            SettlementStore(archive.path).start(RUN, Criteria())
+        else:
+            _write_public_entry(archive, operation)
     current = _files(archive.path)
     assert set(current) == set(snapshots[0]) == {NAME, f"{NAME}-wal", f"{NAME}-shm"}
     # SQLite may update read marks in SHM when acquiring the WAL write lock.
@@ -503,3 +510,167 @@ def test_public_entry_late_wal_transition_does_not_checkpoint_on_denial(
         assert reader.execute("SELECT * FROM public_events").fetchall() == []
         assert reader.execute("SELECT * FROM public_revalidation").fetchall() == []
     assert _files(archive.path) == current
+
+
+def test_v2_preflight_retries_a_sqlite_writer_then_publishes_next_revision(tmp_path, monkeypatch):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    SettlementStore(archive.path).start(RUN, Criteria())
+    archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+    next_report, next_markdown = REPORT + b" ", MARKDOWN + b"\n"
+    real_copy = run_db.copy_wal_snapshot
+    attempts = []
+
+    with closing(sqlite3.connect(archive.path)) as peer:
+        peer.execute("UPDATE archive SET started_at='peer-0'")
+        peer.commit()
+
+        def copy_with_peer_writes(path, wal, copy, **kwargs):
+            attempts.append(kwargs)
+            if len(attempts) > 1:
+                return real_copy(path, wal, copy, **kwargs)
+
+            def changing_copy(source, target, size, deadline):
+                copy_snapshot_file(source, target, size, deadline)
+                if source == path:
+                    peer.execute("UPDATE archive SET started_at=started_at || 'x'")
+                    peer.commit()
+
+            return real_copy(path, wal, copy, copy_file=changing_copy, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(run_db, "copy_wal_snapshot", copy_with_peer_writes)
+            archive.publish(
+                RUN, 1, META | {"revision": 1}, next_report, next_markdown, previous=0,
+            )
+        assert len(attempts) == 2
+        assert attempts[0]["deadline"] == attempts[1]["deadline"]
+        assert peer.execute("SELECT started_at,head FROM archive").fetchone() == ("peer-0xxxxx", 1)
+
+    before = _files(archive.path)
+    assert archive.history(RUN) == [META, META | {"revision": 1}]
+    for revision, expected in enumerate(((REPORT, MARKDOWN), (next_report, next_markdown))):
+        assert tuple(archive.report(RUN, fmt, revision) for fmt in ("json", "markdown")) == expected
+    assert _files(archive.path) == before
+
+
+@pytest.mark.parametrize("mode", NEW_MODES)
+def test_v2_preflight_retry_sees_mode_committed_only_to_wal(tmp_path, monkeypatch, mode):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    SettlementStore(archive.path).start(RUN, Criteria())
+    original_copy = run_db.copy_wal_snapshot
+    snapshots = []
+    with closing(sqlite3.connect(archive.path)) as peer:
+        peer.execute("UPDATE archive SET started_at='peer'")
+        peer.commit()
+
+        def transition(path, wal, copy, **kwargs):
+            if not snapshots:
+                peer.execute("UPDATE runs SET version=?", (mode,))
+                peer.commit()
+                snapshots.append(_files(archive.path))
+                raise TrafficStoreBusy("fixture contention")
+            return original_copy(path, wal, copy, **kwargs)
+
+        monkeypatch.setattr(run_db, "copy_wal_snapshot", transition)
+        with pytest.raises(ValueError, match="^revision_schema_unsupported$"):
+            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+        assert _files(archive.path) == snapshots[0]
+        assert peer.execute("SELECT head FROM archive").fetchone() == (None,)
+
+
+def test_v2_preflight_persistent_snapshot_busy_never_opens_writer(tmp_path, monkeypatch):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    monkeypatch.setattr(run_db, "_SQLITE_WAIT_SECONDS", 0.045)
+    real_connect = sqlite3.connect
+    attempts = []
+    writable = []
+    with closing(real_connect(archive.path)) as peer:
+        peer.execute("UPDATE archive SET started_at='peer'")
+        peer.commit()
+        before = _files(archive.path)
+
+        def busy(*args, **kwargs):
+            attempts.append(kwargs.get("deadline"))
+            raise TrafficStoreBusy("persistent fixture contention")
+
+        def observe_connect(database, *args, **kwargs):
+            if str(database).endswith("?mode=rwc"):
+                writable.append(database)
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(run_db, "copy_wal_snapshot", busy)
+        monkeypatch.setattr(sqlite3, "connect", observe_connect)
+        with pytest.raises(TrafficStoreBusy, match="persistent fixture contention"):
+            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+        assert len(attempts) >= 2 and len(set(attempts)) == 1
+        assert writable == []
+        assert _files(archive.path) == before
+
+
+def test_v2_preflight_preserves_nonempty_rollback_journal(tmp_path):
+    archive = RunDB(tmp_path / NAME)
+    _seed(archive.path, "csv-summary-v2", False)
+    with closing(sqlite3.connect(archive.path)) as writer:
+        writer.execute("UPDATE runs SET current='pending'")
+        before = _files(archive.path)
+        assert before[f"{NAME}-journal"]
+        with pytest.raises(TrafficStoreBusy) as caught:
+            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+        assert caught.value.reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
+        assert _files(archive.path) == before
+
+
+def test_v2_preflight_leaves_remaining_budget_to_sqlite_lock(tmp_path, monkeypatch):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    monkeypatch.setattr(run_db, "_SQLITE_WAIT_SECONDS", 0.15)
+    original_copy = run_db.copy_wal_snapshot
+    real_connect = sqlite3.connect
+    timeouts = []
+    with closing(real_connect(archive.path)) as peer:
+        peer.execute("UPDATE archive SET started_at='peer'")
+        peer.commit()
+        peer.execute("BEGIN IMMEDIATE")
+        before = _files(archive.path)
+
+        def observe_connect(database, *args, **kwargs):
+            if str(database).endswith("?mode=rwc"):
+                timeouts.append(kwargs["timeout"])
+            return real_connect(database, *args, **kwargs)
+
+        def slow_copy(path, wal, copy, **kwargs):
+            run_db.time.sleep(0.05)
+            return original_copy(path, wal, copy, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", observe_connect)
+        monkeypatch.setattr(run_db, "copy_wal_snapshot", slow_copy)
+        with pytest.raises(TrafficStoreBusy) as caught:
+            archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+        assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert len(timeouts) == 1 and 0 < timeouts[0] < 0.125
+        assert _files(archive.path) == before
+
+
+def test_v2_preflight_does_not_retry_on_replacement_file(tmp_path, monkeypatch):
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(RUN)
+    SettlementStore(archive.path).start(RUN, Criteria())
+    _commit_mode_to_wal(archive.path, "approval-workflow-v1")
+    replacement = tmp_path / "replacement.sqlite3"
+    _seed(replacement, "csv-summary-v2", False)
+    swapped = []
+
+    def replace_during_snapshot(*args, **kwargs):
+        assert not swapped
+        archive.path.rename(tmp_path / "original.sqlite3")
+        replacement.rename(archive.path)
+        swapped.append(_files(archive.path))
+        raise TrafficStoreBusy("fixture contention")
+
+    monkeypatch.setattr(run_db, "copy_wal_snapshot", replace_during_snapshot)
+    with pytest.raises(TrafficStoreBusy, match="archive replaced during write preflight"):
+        archive.publish(RUN, 0, META, REPORT, MARKDOWN, previous=None)
+    assert swapped == [_files(archive.path)]

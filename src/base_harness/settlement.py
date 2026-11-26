@@ -365,17 +365,19 @@ class SettlementStore:
 
     @contextmanager
     def _tx(self):
-        from base_harness.run_db import RunDB, _require_v2_write, active_connection
+        from base_harness.run_db import RunDB, _require_v2_write, _sqlite_timeout, active_connection
 
         active = active_connection(self.path)
         if active is not None:
             _require_v2_write(active)
             yield active
             return
-        RunDB(self.path)._check_v2_write_destination()
-        with closing(sqlite3.connect(self.path)) as db, db:
+        deadline = RunDB(self.path)._check_v2_write_destination()
+        with closing(sqlite3.connect(self.path, timeout=_sqlite_timeout(deadline))) as db, db:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             db.execute("BEGIN IMMEDIATE")
             _require_v2_write(db)
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
             yield db
 
     def start(self, run, criteria: Criteria):

@@ -51,13 +51,15 @@ def copy_wal_snapshot(
     *,
     copy_file=copy_snapshot_file,
     check_journal=check_rollback_journal,
+    deadline: float | None = None,
 ) -> str:
     """Copy a stable database/WAL pair to a caller-owned private destination."""
     def version(file: Path) -> tuple[int, int, int]:
         info = file.stat()
         return info.st_ino, info.st_size, info.st_ctime_ns
 
-    deadline = time.monotonic() + _SNAPSHOT_SECONDS
+    attempt_deadline = time.monotonic() + _SNAPSHOT_SECONDS
+    deadline = attempt_deadline if deadline is None else min(deadline, attempt_deadline)
     for attempt in range(_SNAPSHOT_ATTEMPTS):
         stable = False
         try:
