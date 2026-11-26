@@ -226,6 +226,7 @@ class RunManager:
         revision_view: Callable[..., dict] | None = None,
         _revision_export: Callable[..., bytes] | None = None,
         on_run_cleanup: Callable[[Path], None] | None = None,
+        read_only: bool = False,
     ) -> None:
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
             raise ValueError("max_concurrent_runs must be a positive integer")
@@ -236,6 +237,7 @@ class RunManager:
         )
         # Pin the trusted configuration path before appending untrusted run/archive names.
         self._out_dir = Path(out_dir).resolve()
+        self._read_only = read_only
         self._exporter = exporter
         self._on_run_complete = on_run_complete
         self._update_report = update_report
@@ -263,6 +265,8 @@ class RunManager:
         engine_setup: Callable[[ExplorationEngine], None] | None = None,
     ) -> RunSnapshot:
         """Register and execute an isolated iterative run synchronously or in the background."""
+        if self._read_only:
+            raise EngineError("run creation is disabled for an archive reader")
         if engine_setup is not None and not callable(engine_setup):
             raise TypeError("engine_setup must be callable")
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
@@ -787,6 +791,8 @@ class RunManager:
 
     def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact:
         """Retrieve a concrete report or invoke an injected RunExporter extension."""
+        if self._read_only:
+            raise EngineError("export file creation is disabled for an archive reader")
         if fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN}:
             archive = self.archive(run_id)
             try:
@@ -846,11 +852,11 @@ class RunManager:
         path = mounted or (entry.run_dir if entry else self._out_dir / run_id) / NAME
         if not path.is_file():
             raise EngineError(f"unknown run_id: {run_id}")
-        return RunDB(path, live=entry is not None)
+        return RunDB(path, live=entry is not None, standalone=self._read_only)
 
     def mount_archive(self, database: Path) -> str:
         """Mount a copied DB read-only by its own recorded ID, irrespective of filename."""
-        archive = RunDB(database)
+        archive = RunDB(database, standalone=self._read_only)
         run = archive.run_id()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run):
             raise EngineError("invalid archived run identifier")

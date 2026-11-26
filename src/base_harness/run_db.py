@@ -705,13 +705,21 @@ def _bounded(data, limit):
 
 
 class RunDB:
-    def __init__(self, path, *, live=False):
+    def __init__(self, path, *, live=False, standalone=False):
         self.path = Path(path)
         self.live = live
+        self._standalone = standalone
+
+    def _has_sidecars(self):
+        return any(
+            os.path.lexists(f"{self.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
+        )
 
     @contextmanager
     def connect(self, *, write=False, live=False, private_read=False):
-        active = active_connection(self.path)
+        if self._standalone and (write or live or self.live):
+            raise ValueError("standalone archives require read-only connections")
+        active = None if self._standalone else active_connection(self.path)
         if active is not None:
             yield active
             return
@@ -720,6 +728,10 @@ class RunDB:
             for suffix in ("", "-wal", "-shm", "-journal")
         ):
             raise ValueError("unsafe run database path")
+        if self._standalone and self._has_sidecars():
+            from base_harness.errors import TrafficStoreBusy
+
+            raise TrafficStoreBusy("standalone archive snapshot required")
         journal = Path(f"{self.path}-journal")
         if journal.exists() and journal.stat().st_size:
             from base_harness.errors import TrafficReadWait, TrafficStoreBusy
@@ -731,7 +743,7 @@ class RunDB:
         before = None
         if not (write or live or self.live):
             baseline = self.path.stat()
-            if private_read:
+            if private_read and not self._standalone:
                 wal = Path(f"{self.path}-wal")
                 if wal.exists() and wal.stat().st_size:
                     with tempfile.TemporaryDirectory(prefix="run-archive-") as directory:
@@ -740,7 +752,7 @@ class RunDB:
                         with RunDB(copy).connect() as db:
                             yield db
                     return
-            if private_read or not any(
+            if self._standalone or private_read or not any(
                 Path(str(self.path) + s).exists() for s in ("-wal", "-journal")
             ):
                 before = baseline
@@ -767,7 +779,9 @@ class RunDB:
                     after = self.path.stat()
                 except FileNotFoundError as exc:
                     raise TrafficStoreBusy("archive replaced during snapshot read") from exc
-                if (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns) != (
+                if (self._standalone and self._has_sidecars()) or (
+                    before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns
+                ) != (
                     after.st_dev,
                     after.st_ino,
                     after.st_size,

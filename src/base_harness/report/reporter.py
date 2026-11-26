@@ -587,12 +587,12 @@ def _deserialize_report_history(payload, *, expected_run_id: str | None = None) 
 
 
 def load_report_history(
-    out_dir: Path, *, expected_run_id: str | None = None
+    out_dir: Path, *, expected_run_id: str | None = None, standalone: bool = False
 ) -> ReportHistory:
     """Load persisted report history and enforce run_id integrity checks."""
     from base_harness.run_db import NAME, RunDB
     location = Path(out_dir)
-    archive = RunDB(location if location.is_file() else location / NAME)
+    archive = RunDB(location if location.is_file() else location / NAME, standalone=standalone)
     if not archive.path.exists():
         return ReportHistory(run_id=expected_run_id or "")
     run = expected_run_id or archive.run_id()

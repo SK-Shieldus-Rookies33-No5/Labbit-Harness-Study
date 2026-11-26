@@ -1944,6 +1944,8 @@ class LocalRunServer:
     Caller retains ownership of `manager` by default (`owns_manager=False`).
     """
 
+    _handler_class = _RunHttpHandler
+
     def __init__(
         self,
         manager: RunManager | RunManagerProtocol,
@@ -2005,7 +2007,7 @@ class LocalRunServer:
             self._stop_event.clear()
             httpd = _BoundedHTTPServer(
                 (self._config.host, self._config.port),
-                _RunHttpHandler,
+                self._handler_class,
                 manager=self._manager,
                 config=self._config,
                 exporter=self._exporter,
