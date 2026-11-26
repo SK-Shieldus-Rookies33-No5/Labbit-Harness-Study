@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 14:29 KST (UTC+09:00)
+수정 일시: 2026-11-26 15:26 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -53,6 +53,14 @@
 - **설계 검토:** Claude Code는 통합 기준 `44115657`과 PR 원안 `69694a33`을 대조해 변경을 요청했다. 수정 설계는 기존 도구 없는 최종 결정 기회와 호출 수를 유지하고, 실제 사용량과 부분 결과만 정산하며, 운영자 정정으로 불완전 라운드를 완료 처리하지 않는 조건으로 승인받았다. 두 조건을 구현에 반영했다.
 - **독립 구현 검토:** Claude Code는 `44115657..bbb64fe`를 검토해 차단 지적 없이 승인했다. 기준 충족과 목표 결과를 구분하고, 정정 거부 뒤 결정·리비전·보고서 바이트가 그대로이며, 분리한 SQLite에서 종료 이벤트, 부분 도구 결과, rev-0/rev-N JSON·Markdown을 복원하는 것을 확인했다. 상태 할당 명시화와 추가 경계 테스트 권고는 비차단 후속이며, 승인받은 구현은 수정하지 않았다.
 - **검증:** Python 3.12.14에서 `.venv/bin/python -m pytest -q tests/test_planner_round_diagnostics.py` 실행 시 수정 전 새 기대값과 3건이 불일치했다. 수정 후 `.venv/bin/python -m pytest -ra tests/test_{planner_round_diagnostics,objective_settlement,portable_run,time_budgets,run_db_cli,exports,report}.py`와 같은 파일 목록으로 134건이 통과했다. Claude Code도 분리한 `bbb64fe` 사본에서 별도 로컬 스텁 회귀 190건 통과를 보고했다. 실제 공급자·대상 및 전체 스위트는 검증하지 않았다. 변경 Python 파일의 Ruff 검사에는 통합 기준에도 있던 `capture_failed` 중복 정의(`F811`)가 남아 있다.
+
+### 11월 26일 — BOLA 후보 하나의 오류 뒤 다른 API를 남기고 종료함
+
+기준 `origin/main` `f12c168`의 `bank-idor-bola-8096dbbd`는 `planner_completed`였지만 목표는 `incomplete`였다. `bola_verify_case`는 `browser_login`이 만든 서로 다른 토큰 문맥에 신뢰된 주체 ID가 없다는 사실을 동일 자격 증명 오류로 처리했다. 플래너는 계좌 조회 사례 뒤 관찰된 다른 경로를 남기고 완료를 선택했다. 이 실행에서 취약점 확인은 없었다. 운영자는 테스트 계정을 제공했고, 워커의 HTTP 도구가 원본 거래를 저장했다. `api_inventory`와 요약기는 저장된 JavaScript·HTTP를 후보로 읽으며, 플래너는 요약 후보를 후속 작업에 사용한다. 후보 문자열은 실제 엔드포인트·소유권·요청 승인이 아니다.
+
+- **설계 및 독립 Codex 검토:** 설계 검토는 `distinct()`의 주체 미확인과 플래너의 무조건 `COMPLETE` 수용을 분리했다. 구현 검토는 `bola_plan`의 같은 오류, 부분 인벤토리의 완료 오판, 검증기 인자와 캡처를 연결하지 않는 후보 완료, 단순 JavaScript 패턴의 누락을 지적했다. 후속 재검토의 같은 URL·다른 캡처 합산, 50개 초과 후보의 무표시, 일반 API 인벤토리 실행에 BOLA 미완료를 적용한 회귀도 모두 수정했다. 사용자 요청에 따라 독립 검토는 Claude 대신 Codex 에이전트가 수행했다.
+- **반영:** `bola_plan`은 주체를 증명했다고 주장하지 않고 다른 자격 증명으로 비교 순서만 제안한다. 검증기는 주체 미확인을 원본 거래 참조가 있는 `REVIEW/AUTHENTICATION_UNVERIFIED`로 보존한다. 인벤토리 완료는 같은 워커의 실제 JavaScript transaction ID와 완전한 분석 결과에만 연결한다. 51번째 이후 유효 후보 수와 지원하지 않는 동적 GET 경로를 미점검으로 남기며, 선택한 후보는 같은 워커의 정확한 거래·검증기 성공 결과로만 완료 처리한다. BOLA 프로필·도구 또는 명시적인 BOLA/IDOR 목표가 있는 실행에서만 미점검 후보가 종료 및 정산을 제한한다. 최종 병합 HEAD `c5ad32d`에는 `origin/dev/integration` `b2373cb`의 플래너 라운드 예산 정산도 함께 반영됐다.
+- **검증과 한계:** 격리 작업 트리에서 `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_planner_round_diagnostics.py tests/test_objective_settlement.py tests/test_api_inventory.py tests/test_bola_access_plan.py tests/test_bola_case.py tests/test_planner_defects.py -k 'bola or inventory or settlement or round_budget or exhaustion or last_step or defensive_conversation or legacy_report or manager_exception or queued_cancel'` 106건 통과, `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_prompts.py` 32건 통과, `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run pytest -q tests/test_planner_round_diagnostics.py tests/test_bola_access_plan.py tests/test_bola_case.py tests/test_api_inventory.py tests/test_objective_settlement.py -k 'not http_result_and_snapshot'` 100건 통과했다. 변경 Python 파일의 Ruff와 `git diff --check`도 통과했다. 샌드박스에서 로컬 소켓 바인딩이 막히는 기존 2개 HTTP 결과 테스트는 병합 후 선택 실행에서 제외했다. 실제 대상·모델 제공자와 전체 스위트는 검증하지 않았으며, JavaScript 추출은 지원하는 정적 패턴 범위에 한정된다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
