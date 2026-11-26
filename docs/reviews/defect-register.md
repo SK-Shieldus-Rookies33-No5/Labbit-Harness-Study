@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 07:36 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:43 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1658,3 +1658,29 @@ git diff --check
 ```
 
 기본값 수동 대조는 `PYTHONPATH=tests .venv/bin/python`에서 고정 시험의 `_directory_holder`와 닫힌 DB 픽스처로 실행했다. Python 3.12.14·SQLite 3.53.1에서 집중 83건, 회귀 1,176건, Ruff와 공백 검사가 통과했다. 아키텍처는 29건 통과와 기준 실패 두 건을 재현했다. 운영 실행·실제 승인 및 상위 평가 설정의 오류 처리, 잠금 비협력 프로세스, 전원 장애, 다른 운영체제·파일시스템의 flock 동작과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `da3f6f3`을 비차단 승인했다. 집중 83건과 회귀 1,176건 및 기준 아키텍처 실패 두 건을 재현했다. 기본 경합 만료 5.00초, 단기 점유 뒤 설치, 잠금 획득 뒤 긴 복사·검증의 완료, 원본과 기존 감사 보존을 확인했다. 잘못된 기대 해시도 flock 경합 중에는 `plan_unavailable`이 먼저 관찰되고 잠금이 풀린 재시도에서 `assessment_source_invalid`를 확인한다. 같은 비공개 루트의 0755 모드 오류는 고정의 입력 접근 조건에서 `assessment_source_invalid`, 감사의 저장 접근 조건에서 `plan_unavailable`이다.
+
+### 11월 27일 — 사본 고정 전 평가 설정 실패·취소 감사
+
+인수 기준은 설계의 설정 실패 우선순위를 확인된 사유에 적용하고 고정 전 확정 취소를 별도 결과로 보관하는 것이다. 명세는 이 단계의 ID 형식과 최소 감사 필드를 정하지 않았다. 내부 호출자가 최초 기록 전에 생성하고 재사용하는 16바이트 불투명 사건 ID와 고정 결과·사유·최초 기록 시각만 저장한다. 계획 검토 단계의 `plan_rejected`는 고정 전 사건에서 제외한다. `plan_unavailable`은 상위 호출자가 이 시도의 최종 설정 실패로 확정한 경우에만 기록하며, 재시도 가능한 입력 잠금·감사 저장·권위 확인 장애는 그 자체로 행을 만들지 않는다. 호출자는 실제 설정 사실과 취소를 확정하고 이 사건의 감사 기록 권위를 독립적으로 확인해야 한다. 같은 사건과 고정 결과의 재전송은 첫 기록을 보존하고 다른 결과는 충돌한다. 사건 감사는 평가 ID, 봉투, 공개 결과와 사본을 생성하는 동작에 참여하지 않는다. 기존 성공 감사의 두 단계와 데이터를 보존하고 같은 저장 잠금·트랜잭션을 재사용하며, 경합·커밋 중단·분리 복원에서 원본과 기존 기록을 대조한다.
+
+기준 `da3f6f3`에는 이 사건의 저장 진입점이 없었다. 구현 후 실패 우선순위 인접 쌍, 확정한 의존성 불능 및 취소를 실제 SQLite에서 대조했다. 자유 형식 입력, 취소와 실패를 함께 주장한 사건, 권위 거부·불능은 새 감사에 손대지 않았다. 별도 프로세스가 SQLite 쓰기를 잠갔을 때 기록이 없었고 해제 뒤 같은 사건이 성공했다. 동시 동일 사건은 한 결과로 수렴했고 충돌과 권위 거부는 이미 기록된 바이트와 최초 시각을 보존했다. 기존 버전 1 감사에 첫 사건을 기록하다 프로세스를 종료한 분리 사본에서 커밋 직전에는 버전·표 추가가 롤백됐고 직후에는 버전 2와 사건 행이 함께 남았다. 재시도와 별도 폴더 복원에서 설정 사건과 성공 감사 두 단계를 읽었고 공개 원본과 고정 사본도 보존했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_input_audit.py \
+  tests/test_assessment_source_store.py tests/test_assessment_source.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_input_audit.py \
+  tests/test_assessment_input_audit.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 94건, 회귀 1,187건, Ruff와 공백 검사가 통과했다. 아키텍처는 기준 실패 두 건과 29건 통과를 재현했다. 구 코드로 버전 2 감사 DB를 여는 하위 호환은 제공하지 않는다. 상위 설정 처리기의 사실 확정·사건 ID 보관·취소 종료 코드 적용·실제 권위 확인과 평가 실행은 미연결이다. 전원 장애, 외부 잠금 비협력 쓰기, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.

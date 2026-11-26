@@ -382,3 +382,209 @@ def test_separate_process_lock_is_bounded_and_same_input_retries_after_release(
     assert _record(private, binding, _RECHECKED) == final
     assert _read(private, binding) == first
     assert (snapshot(public.parent), snapshot(fixed.path.parent)) == protected[1:]
+
+
+_EVENT = "a2" * 16
+_CANCEL_EVENT = "b4" * 16
+
+
+def _setup(private, failures=(), *, event=_EVENT, cancelled=False, verify=lambda _: True):
+    return audit._record_assessment_setup_audit(
+        private, event_id=event, confirmed_failures=failures, cancelled=cancelled,
+        verify_event_authority=verify,
+    )
+
+
+def _read_setup(private, event=_EVENT):
+    return audit._read_assessment_setup_audit(private, event_id=event)
+
+
+def test_prefreeze_failures_and_cancellation_store_only_the_fixed_result(tmp_path, archives):
+    paths, *_ = archives
+    public = tmp_path / "original.sqlite3"
+    shutil.copyfile(paths[0], public)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    protected = snapshot(tmp_path)
+    seen = []
+
+    def verify(value):
+        seen.append(value)
+        return True
+
+    cases = (
+        ("assessment_config_conflict", "assessment_capture_disabled"),
+        ("assessment_capture_disabled", "assessment_source_invalid"),
+        ("assessment_source_invalid", "assessment_secret_registry_invalid"),
+        ("assessment_secret_registry_invalid", "assessment_budget_invalid"),
+        ("assessment_budget_invalid", "plan_unavailable"),
+        ("plan_unavailable",),
+    )
+    expected = []
+    for index, failures in enumerate(cases):
+        event = f"{index:032x}"
+        record = _setup(private, failures[::-1], event=event, verify=verify)
+        assert (record.event.event_id, record.event.outcome, record.event.reason) == (
+            event, "assessment_setup_failed", failures[0],
+        )
+        assert _read_setup(private, event) == record
+        expected.append((event, "assessment_setup_failed", failures[0], record.recorded_at))
+    cancel = _setup(private, event=_CANCEL_EVENT, cancelled=True, verify=verify)
+    assert (cancel.event.outcome, cancel.event.reason) == ("cancelled", None)
+    assert _read_setup(private, _CANCEL_EVENT) == cancel
+    assert seen[-1] == cancel.event and len(seen) == len(cases) + 1
+    expected.append((_CANCEL_EVENT, "cancelled", None, cancel.recorded_at))
+    db_path = _database(private)
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT * FROM setup_audit ORDER BY event_id").fetchall() == expected
+        assert db.execute("SELECT * FROM input_audit").fetchall() == []
+    assert snapshot(tmp_path) == protected
+    assert list(private.iterdir()) == [db_path.parent]
+    assert list(db_path.parent.iterdir()) == [db_path]
+    assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("failures,cancelled,event", [
+    ((), False, _EVENT),
+    (("assessment_source_invalid",), True, _EVENT),
+    (("plan_rejected",), False, _EVENT),
+    (("private-path-or-diagnostic",), False, _EVENT),
+    ((), True, "raw-request-content"),
+])
+def test_prefreeze_audit_rejects_unfixed_payload_without_creating_store(
+    tmp_path, failures, cancelled, event,
+):
+    seen = []
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+        _setup(tmp_path, failures, event=event, cancelled=cancelled, verify=seen.append)
+    assert seen == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_prefreeze_audit_distinguishes_denied_and_unavailable_authority(tmp_path):
+    def unavailable(_):
+        raise RuntimeError("private dependency detail")
+
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+        _setup(tmp_path, cancelled=True, verify=lambda _: False)
+    with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$") as err:
+        _setup(tmp_path, cancelled=True, verify=unavailable)
+    assert err.value.__cause__ is None
+    assert _read_setup(tmp_path) is None
+    assert list(tmp_path.iterdir()) == []
+    assert _setup(tmp_path, cancelled=True) == _read_setup(tmp_path)
+
+
+def test_prefreeze_concurrent_replay_and_detached_restore_preserve_success(prepared, tmp_path):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    assert _read_setup(private) is None
+    protected = snapshot(public.parent), snapshot(fixed.path.parent)
+    fail = ("assessment_source_invalid",)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = [pool.submit(_setup, private, fail) for _ in range(4)]
+        results = [future.result(timeout=8) for future in pending]
+    assert len(set(results)) == 1
+    original = results[0]
+    assert _read(private, binding) == first
+    final = _record(private, binding, _RECHECKED)
+    assert _read(private, binding, _RECHECKED) == final
+    raw = snapshot(_database(private).parent)
+    with pytest.raises(AssessmentSourceError):
+        _setup(private, cancelled=True)
+    with pytest.raises(AssessmentSourceError):
+        _setup(private, fail, verify=lambda _: False)
+    assert _setup(private, ("plan_unavailable", *fail)) == original
+    assert snapshot(_database(private).parent) == raw
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == protected
+
+    detached = tmp_path / "restored"
+    shutil.copytree(private, detached)
+    public.unlink()
+    shutil.rmtree(private)
+    assert _read_setup(detached) == original
+    assert _setup(detached, fail) == original
+    assert _read(detached, binding) == first
+    assert _read(detached, binding, _RECHECKED) == final
+    assert snapshot(_database(detached).parent) == raw
+
+
+def test_prefreeze_audit_lock_contention_leaves_no_terminal_record(prepared, monkeypatch):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    path = _database(private)
+    protected = snapshot(path.parent), snapshot(public.parent), snapshot(fixed.path.parent)
+    monkeypatch.setattr(audit, "_AUDIT_WAIT_SECONDS", 0.1)
+    with subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK, "sqlite", str(path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "ready"
+            with pytest.raises(audit.AssessmentInputAuditUnavailable, match="^plan_unavailable$"):
+                _setup(private, cancelled=True)
+            assert _read_setup(private) is None
+        finally:
+            holder.communicate(timeout=5)
+    assert holder.returncode == 0
+    actual = snapshot(path.parent), snapshot(public.parent), snapshot(fixed.path.parent)
+    assert actual == protected
+    assert _setup(private, cancelled=True) == _read_setup(private)
+    assert _read(private, binding) == first
+
+
+_SETUP_CRASH = """
+import os, sqlite3, sys
+from base_harness.report import assessment_input_audit as audit
+private, event_id, point = sys.argv[1:]
+connect = sqlite3.connect
+class Connection(sqlite3.Connection):
+    def __exit__(self, *args):
+        recorded_at, = self.execute("SELECT recorded_at FROM setup_audit").fetchone()
+        print(recorded_at, flush=True)
+        if point == "before":
+            os._exit(72)
+        super().__exit__(*args)
+        os._exit(72)
+def instrument(path, *args, **kwargs):
+    if str(path).endswith("?mode=rw"):
+        return connect(path, *args, factory=Connection, **kwargs)
+    return connect(path, *args, **kwargs)
+audit.sqlite3.connect = instrument
+audit._record_assessment_setup_audit(private, event_id=event_id, cancelled=True,
+                                     verify_event_authority=lambda _: True)
+"""
+
+
+@pytest.mark.parametrize("point", ["before", "after"])
+def test_prefreeze_audit_crash_preserves_record_and_schema_transaction(prepared, point, tmp_path):
+    public, private, binding, fixed = prepared
+    first = _record(private, binding)
+    protected = snapshot(public.parent), snapshot(fixed.path.parent)
+    process = subprocess.run(
+        [sys.executable, "-c", _SETUP_CRASH, str(private), _EVENT, point],
+        capture_output=True, timeout=10, text=True,
+    )
+    assert process.returncode == 72, process.stderr
+    assert process.stdout.strip()
+    db_path = _database(private)
+    detached = tmp_path / "crash-copy"
+    shutil.copytree(db_path.parent, detached)
+    with closing(sqlite3.connect(detached / db_path.name)) as db:
+        expected_version = 2 if point == "after" else 1
+        assert db.execute("PRAGMA user_version").fetchone() == (expected_version,)
+        assert db.execute("SELECT count(*) FROM input_audit").fetchone() == (1,)
+        setup_table = db.execute(
+            "SELECT name FROM sqlite_schema WHERE name='setup_audit'",
+        ).fetchone()
+        assert setup_table == (("setup_audit",) if point == "after" else None)
+    if point == "after":
+        assert _read_setup(private).recorded_at == process.stdout.strip()
+    retried = _setup(private, cancelled=True)
+    assert (retried.recorded_at == process.stdout.strip()) is (point == "after")
+    assert _setup(private, cancelled=True) == _read_setup(private) == retried
+    assert _read(private, binding) == first
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT count(*) FROM setup_audit").fetchone() == (1,)
+    assert (snapshot(public.parent), snapshot(fixed.path.parent)) == protected
