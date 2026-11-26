@@ -746,6 +746,7 @@ class Harness:
             else default_tools(
                 self._store,
                 config.tools,
+                credentials=config.credentials,
                 xss_observations=self._xss_observations,
                 file_download_profile=config.file_download_profile,
             )
@@ -790,6 +791,7 @@ class Harness:
                     default_tools(
                         run_store,
                         self._config.tools,
+                        credentials=self._config.credentials,
                         proxy=proxy,
                         xss_observations=run_observations,
                         file_download_profile=self._config.file_download_profile,
@@ -1651,6 +1653,7 @@ class Harness:
                 run_store,
                 self._config.tools,
                 auth_store=run_auth_store,
+                credentials=self._config.credentials,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
                 xss_observations=run_xss_observations,

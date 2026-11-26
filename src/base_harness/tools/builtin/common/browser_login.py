@@ -649,7 +649,8 @@ def browser_login_tool(
             "presence do not independently attest the account principal. "
             "Stores the resulting sessionStorage bearer token "
             "in a run-local auth context and returns only its ID for later http_request/http_send "
-            "calls. Requires an explicit browser_login POST permission."
+            "calls. pre_click_selector is supported as an alias for form_activation_selector. "
+            "Requires an explicit browser_login POST permission."
         ),
         parameters={
             "type": "object",
@@ -674,6 +675,12 @@ def browser_login_tool(
                 "user_id": {"type": "string", "minLength": 1},
                 "password": {"type": "string", "minLength": 1},
                 "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                "pre_click_selector": {
+                    "type": "string", "minLength": 1, "maxLength": 200,
+                    "description": (
+                        "Optional selector to click before filling, such as a password-login tab"
+                    ),
+                },
                 "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
                 "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
                 "storage_key": {"type": "string", "minLength": 1, "maxLength": 100},

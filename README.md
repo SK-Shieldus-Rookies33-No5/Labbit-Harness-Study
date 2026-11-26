@@ -339,6 +339,12 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 | `http_send` | POST·PUT·PATCH·DELETE 요청 | 위 통제 + 승인 기록 필수 |
 | `http_extract` | 저장된 응답에서 상태·헤더·본문 구간·JSON Pointer·정규식 추출 | 전송 없음 |
 | `http_compare` | 저장된 두 응답(기준 vs 시험)의 상태·헤더·본문 차이 | 전송 없음 |
+| `api_inventory` | 같은 실행의 HTTP 기록과 수집된 HTML·JSON·OpenAPI·JavaScript에서 경로 후보를 자동 집계하고 출처·관찰 상태를 표시 | 전송 없음; 완전성 보장 없음 |
+| `api_verify_public_access` | 익명·인증 조회 기록을 명시된 공개/비공개 정책과 비교 | 전송 없음; 정책 근거 필요 |
+| `api_verify_field_rule` | JSON 필드 하나만 변경한 요청과 사후 상태를 업무 규칙과 비교 | 전송 없음; 변경 요청 실행은 별도 승인 |
+| `api_verify_rate_limit` | 저장된 GET 기록의 429·성공 횟수 또는 서로 다른 객체 조회 수를 임계치와 비교 | 전송 없음; 최대 50건 분석 |
+| `api_verify_response_fields` | JSON 응답의 필드 경로를 업무상 허용된 필드 목록과 비교 | 전송 없음; 개인정보 여부는 정책에서 확인 |
+| `api_verify_lifecycle` | OpenAPI·배포 이력·관리 목록·관찰 트래픽을 대조 | 전송 없음; 사용 기록 부재는 미사용 후보만 의미 |
 | `read_file` | 허용 디렉터리의 파일 읽기 | 허용 경로, 크기 상한 |
 | `report_finding` | 일반 판정·SQLi REVIEW 기록 | 증거 id와 인용 검증, 기본 구성에서 SQLi PASS/FAIL 직접 기록 차단 |
 | `sqli_plan` | GET 쿼리 오류 기반 SQLi 3세트 요청 계획 | 허용 URL, 단일 파라미터 검증 |
@@ -348,6 +354,17 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 요청을 보내는 도구는 응답 전체를 대화에 넣지 않는다. 원본은 저장소에 두고 요약만 주며,
 모델은 필요한 부분을 `http_extract`로 읽는다.
 
+API 검증 도구는 현재 워커가 수집한 HTTP 트랜잭션 ID를 입력받아 `PASS`·`FAIL`·`REVIEW`와 근거를 기록한다. 공개 여부, 업무 규칙, 속도 제한, 응답 필드, 폐기 상태는 운영자가 확인한 정책·명세를 `policy_reference`와 해당 인자로 제공해야 한다. 도구가 정책을 추론하거나 대량 요청을 직접 전송하지 않는다. `api_verify_lifecycle`의 사용 기록 부재와 OpenAPI의 `deprecated` 표시는 검토 대상으로만 분류하며, 배포 이력에서 `retired: true`인데 `active: true`인 경로는 불일치로 판정한다.
+
+`api_inventory`는 `{"origin":"https://example.test"}`만 받아 같은 플래너 실행에서
+이미 수집한 트랜잭션을 자동 집계한다. 결과의 `sources`는 실제 요청 관찰과
+HTML·JSON·OpenAPI·JavaScript 선언을 구분하고, `observed_statuses`에는 실제 응답
+상태만 기록한다. `next_fetches`에는 HTML이 참조했지만 아직 수집하지 않은 같은 출처
+JavaScript가 표시된다. 이를 확인하려면 별도의 `http_request` GET 승인과 호출이 필요하다.
+`completeness: not_guaranteed`는 서버에만 있는 경로, 방문하지 않은 인증 화면,
+제공되지 않은 API 명세를 이 도구만으로 알 수 없다는 뜻이다. 완전성에 가까운
+인벤토리는 서버 라우트 목록·API 게이트웨이·명세와 실제 트래픽을 대조해야 한다.
+
 `http_request`와 `http_send`에 선택적 `session_id`를 지정하면 같은 플래너 실행의
 요청들이 메모리 쿠키 저장소를 공유한다. 로그인 요청과 후속 요청에 같은 ID를 쓰고,
 다른 계정은 다른 ID를 쓴다. ID를 생략하면 이 저장소의 쿠키를 사용하지 않는다. 등록된 인증 문맥을 쓰는 요청은
@@ -355,6 +372,17 @@ run_end → RunResult → Reporter(JSON, Markdown), HTTP 원본 내보내기
 만료·Secure 규칙은 HTTP 클라이언트가 적용한다. 실행이 끝나면 쿠키를 폐기하며,
 트래픽 DB와 도구 출력에는 쿠키 원문을 남기지 않는다. 로그인용 `http_send`는 기존
 메서드·URL 승인 기록이 필요하다.
+
+Labbit 비밀번호 로그인에는 `e2e_encrypt_login_password`를 선택적으로 등록한다.
+`.env`에 `HARNESS_CREDENTIAL_TEST1`, `HARNESS_CREDENTIAL_TEST2`처럼 계정별 비밀번호를
+설정하면 Worker 도구 목록에 나타난다. 모델에는 `test1`·`test2` 같은 참조 ID만 전달하고,
+실제 비밀번호는 `objective`나 도구 인자에 쓰지 않는다. 같은 Worker에서
+`GET /security/e2e-keys`를 `http_request`로 수집한 뒤 해당 호출 ID, 참조 ID,
+`https://<허용 호스트>/auth/login/password`를 암호화 도구에 준다. 결과의 암호화된
+`password` 객체를 별도 승인된 `http_send` 로그인 요청에 넣는다. 이 도구는
+프런트엔드 `encryptLoginPassword`의 RSA-OAEP-SHA256/AES-256-GCM 봉투만 생성하며
+로그인 요청이나 인증 문맥 등록은 수행하지 않는다. 암호화된 봉투는 Worker 로그에
+남을 수 있으므로 실행 산출물도 비밀 자료처럼 관리한다.
 
 ## 실행 통제
 

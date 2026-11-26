@@ -391,6 +391,17 @@ def test_browser_login_grants_local_access_for_approved_companion(monkeypatch) -
     assert grants == [(["local-network-access"], ORIGIN)]
 
 
+def test_browser_login_supports_pre_click_selector_alias(monkeypatch) -> None:
+    actions: list[str] = []
+    selector = "[data-tab=password]"
+    _install_fake_playwright(monkeypatch, activation_selector=selector, actions=actions)
+    assert module._browser_login(_base_args(pre_click_selector=selector), POLICY, 20)
+    assert actions == [
+        f"click:{selector}", "fill:#username", "fill:#password",
+        "click:button[type=submit]",
+    ]
+
+
 def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None:
     store = AuthContextStore()
     monkeypatch.setattr(

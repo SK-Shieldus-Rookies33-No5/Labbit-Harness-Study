@@ -1,5 +1,7 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
+from collections.abc import Mapping
+
 import httpx
 
 from base_harness.config import PolicyConfig, ToolLimits
@@ -7,13 +9,21 @@ from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
+from .auth.e2e_login import e2e_encrypt_login_password_tool
 from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
 from .bola.inventory import bola_register_inventory_tool
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
+from .common.api_checks import (
+    api_verify_field_rule_tool,
+    api_verify_public_access_tool,
+    api_verify_rate_limit_tool,
+    api_verify_response_fields_tool,
+)
 from .common.api_inventory import api_inventory_tool
+from .common.api_lifecycle import api_verify_lifecycle_tool
 from .common.browser_login import browser_login_tool
 from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
@@ -55,6 +65,11 @@ __all__ = [
     "browser_login_tool",
     "prepare_e2e_body_tool",
     "api_inventory_tool",
+    "api_verify_public_access_tool",
+    "api_verify_field_rule_tool",
+    "api_verify_rate_limit_tool",
+    "api_verify_response_fields_tool",
+    "api_verify_lifecycle_tool",
     "bola_find_candidates_tool",
     "bola_register_inventory_tool",
     "bola_plan_tool",
@@ -64,6 +79,7 @@ __all__ = [
     "default_tools",
     "cve_applicability_tool",
     "discover_endpoints_tool",
+    "e2e_encrypt_login_password_tool",
     "file_download_plan_tool",
     "file_download_verify_tool",
     "file_download_find_candidates_tool",
@@ -95,6 +111,7 @@ def default_tools(
     limits: ToolLimits,
     *,
     auth_store: AuthContextStore | None = None,
+    credentials: Mapping[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
     xss_observations: XssObservationStore | None = None,
@@ -123,6 +140,7 @@ def default_tools(
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
+        *([e2e_encrypt_login_password_tool(store, credentials)] if credentials else []),
         read_file_tool(max_output_chars=limits.public_output_chars),
         *(
             [prepare_e2e_body_tool(browser_login_policy)]
@@ -135,6 +153,11 @@ def default_tools(
         file_download_plan_tool(file_download_case, download_plans, store, file_download_profile),
         file_download_verify_tool(store, file_download_case, download_plans),
         api_inventory_tool(store),
+        api_verify_public_access_tool(store),
+        api_verify_field_rule_tool(store),
+        api_verify_rate_limit_tool(store),
+        api_verify_response_fields_tool(store),
+        api_verify_lifecycle_tool(store),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),
