@@ -6,7 +6,10 @@ from contextlib import contextmanager
 
 from base_harness import approval_correction_reservation as corrections
 from base_harness.approval_candidate import ApprovalCandidateError
-from base_harness.approval_correction_reservation import CorrectionPublicationReservation
+from base_harness.approval_correction_reservation import (
+    CorrectionPublicationFinalization,
+    CorrectionPublicationReservation,
+)
 from base_harness.approval_initialization import ApprovalInitializationStore, _PublicPathMismatch
 from base_harness.approval_publication import (
     _ApprovalPublication,
@@ -47,10 +50,10 @@ def _publish_approval_correction(
     The caller checks the current operator role and authoritative settlement
     state under the private lock, and supplies its actual owner identity.
     Candidate inputs are restored from the committed reservation's binding.
-    The caller handles private outcomes after this public transaction.
+    The caller can finalize success after leaving this private write scope.
     """
     deadline = _publication_deadline(store, db, "correction")
-    current, candidate, parent = corrections._confirmation_inputs(
+    current, candidate, parent, _ = corrections._confirmation_inputs(
         db, expected, process_id, boot_id,
     )
     if current != expected or current.requires_confirmation or current.resolution is not None:
@@ -68,6 +71,21 @@ def _publish_approval_correction(
             if _correction_state(public_db, candidate, parent) != "matching_publication":
                 raise _PublicPathMismatch
     return _publication_result(candidate, replayed=replayed)
+
+
+def _finalize_current_approval_correction(
+    store: ApprovalInitializationStore, expected: CorrectionPublicationReservation,
+    *, process_id: str, boot_id: str, clock_ns: Callable[[], int],
+) -> CorrectionPublicationFinalization:
+    """Confirm the current owner's correction after the publication scope ends.
+
+    Replay can recover a lost public commit response using the same reservation.
+    A non-match leaves the attempt pending, with no failure audit.
+    """
+    with _correction_publication_transaction(store) as db:
+        return corrections._finalize_correction_under_lock(
+            store, db, expected, process_id, boot_id, clock_ns, recovery=False,
+        )
 
 
 def _correction_state(db, candidate, parent):

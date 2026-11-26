@@ -142,7 +142,7 @@ def _decode_reservation(row, stored, fingerprint):
         or reservation.attempt_id == reservation.audit_event_id
         or reservation.expires_ns - reservation.reserved_ns != _LEASE_NS
         or marker != recorded
-        or (resolution is not None and not marker)
+        or (resolution in ("unpublished", "rejected") and not marker)
         or (resolution == "rejected" and audit_code not in _FAILURE_CODES)
     ):
         raise ApprovalCandidateError(_MISMATCH)
@@ -335,7 +335,7 @@ def confirm_approval_correction_publication(
 ) -> CorrectionPublicationConfirmation:
     """Compare a recovered correction against the owned public snapshot without resolving it."""
     with store._transaction(create=False) as db:
-        current, candidate, parent = _confirmation_inputs(db, expected, process_id, boot_id)
+        current, candidate, parent, _ = _confirmation_inputs(db, expected, process_id, boot_id)
         if current != expected or not current.requires_confirmation:
             raise ApprovalCandidateError("publication_conflict")
         return _confirm_correction_locked(store, db, current, candidate, parent, clock_ns)
@@ -347,25 +347,34 @@ def finalize_approval_correction_publication(
 ) -> CorrectionPublicationFinalization:
     """Confirm a recovered attempt again and commit only a stable result."""
     with store._transaction(create=False) as db:
-        current, candidate, parent = _confirmation_inputs(db, expected, process_id, boot_id)
-        if current.resolution is not None:
-            pending = replace(
-                current, resolution=None, failure_code=None, requires_confirmation=True,
-            )
-            if expected not in (current, pending):
-                raise ApprovalCandidateError("publication_conflict")
-            return CorrectionPublicationFinalization(
-                current, current.resolution, current.failure_code,
-            )
-        if current != expected or not current.requires_confirmation:
+        return _finalize_correction_under_lock(
+            store, db, expected, process_id, boot_id, clock_ns, recovery=True,
+        )
+
+
+def _finalize_correction_under_lock(
+    store, db, expected, process_id, boot_id, clock_ns, *, recovery,
+):
+    current, candidate, parent, recovered = _confirmation_inputs(db, expected, process_id, boot_id)
+    if recovered != recovery:
+        raise ApprovalCandidateError("publication_conflict")
+    if current.resolution is not None:
+        pending = replace(
+            current, resolution=None, failure_code=None, requires_confirmation=recovered,
+        )
+        if expected not in (current, pending):
             raise ApprovalCandidateError("publication_conflict")
-        observed = _confirm_correction_locked(
-            store, db, current, candidate, parent, clock_ns, finalize=True,
-        )
         return CorrectionPublicationFinalization(
-            observed.reservation, observed.reservation.resolution or "unconfirmed",
-            observed.error_code,
+            current, current.resolution, current.failure_code,
         )
+    if current != expected:
+        raise ApprovalCandidateError("publication_conflict")
+    observed = _confirm_correction_locked(
+        store, db, current, candidate, parent, clock_ns,
+        mode="recovery" if recovery else "success",
+    )
+    state = "published" if observed.state == "matching_publication" else observed.state
+    return CorrectionPublicationFinalization(observed.reservation, state, observed.error_code)
 
 
 def _confirmation_inputs(db, expected, process_id, boot_id):
@@ -376,10 +385,13 @@ def _confirmation_inputs(db, expected, process_id, boot_id):
     current = _decode_reservation(row, stored, fingerprint)
     if (current.process_id, current.boot_id) != (process_id, boot_id):
         raise ApprovalCandidateError("publication_conflict")
-    return current, stored.candidate, parent
+    return current, stored.candidate, parent, bool(row[-4])
 
 
-def _confirm_correction_locked(store, db, current, candidate, parent, clock_ns, *, finalize=False):
+def _confirm_correction_locked(
+    store, db, current, candidate, parent, clock_ns,
+    *, mode: Literal["observe", "success", "recovery"] = "observe",
+):
     started = _clock_value(clock_ns)
     _check_confirmation_clock(current, started, current.reserved_ns)
 
@@ -398,7 +410,7 @@ def _confirm_correction_locked(store, db, current, candidate, parent, clock_ns, 
             else:
                 state, code = "rejected", _MISMATCH
             updated = current
-            if finalize:
+            if mode == "recovery" or (mode == "success" and state == "matching_publication"):
                 resolution = "published" if state == "matching_publication" else state
                 _record_correction_resolution(db, current, resolution, code)
                 staged = True
@@ -422,9 +434,10 @@ def _record_correction_resolution(db, current, resolution, code):
     changed = db.execute(
         "UPDATE main.approval_correction_reservations SET resolution=? "
         "WHERE run=? AND request_id=? AND attempt_id=? AND audit_event_id=? AND generation=? "
-        "AND process_id=? AND boot_id=? AND requires_confirmation=1 AND resolution IS NULL",
+        "AND process_id=? AND boot_id=? AND requires_confirmation=? AND resolution IS NULL",
         (resolution, current.run, current.request_id, current.attempt_id, current.audit_event_id,
-         current.generation, current.process_id, current.boot_id),
+         current.generation, current.process_id, current.boot_id,
+         int(current.requires_confirmation)),
     )
     if changed.rowcount != 1:
         raise ApprovalCandidateError("publication_conflict")
