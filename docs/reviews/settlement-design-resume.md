@@ -1,5 +1,6 @@
 # 정산 설계 검토 재개 지시문
 작성 일시: 2026-11-26 20:32 KST (UTC+09:00)
+수정 일시: 2026-11-26 20:33 KST (UTC+09:00)
 
 사용자가 재개를 지시하면 아래 순서로 정산 설계 문서 보완과 독립 검토를 이어간다. 중단 중 도착한 보고서는 먼저 읽어 작업 상태를 갱신한다. 새 수정 워커 배정은 재개 지시까지 대기한다.
 
@@ -9,7 +10,7 @@
 
 | 문서 | 기준과 판정 | 재개 시 확인할 사항 |
 |---|---|---|
-| [승인 실행](../engineering/settlement-approval-design.md) | `e06f7af` 미승인. 후속 GPT‑6.2 Sol 작업 `task_1d32f27d961e`, dispatch `ctx_569efe757f54`가 작성 시점 진행 중이었다. | 워킹 트리에 승인 문서 수정이 있다. 기존 워커의 완료 보고와 diff를 먼저 대조한다. 보고서 전체 크기 초과와 공개 거래 키 선점 두 경로, 준비 실패 감사 ID와 예약 임대를 확인한다. |
+| [승인 실행](../engineering/settlement-approval-design.md) | `e06f7af` 미승인. 후속 GPT‑6.2 Sol 작업 `task_1d32f27d961e`, dispatch `ctx_569efe757f54`가 완료 보고를 반환했다. | 승인 문서와 README 수정이 미커밋 상태다. 워커는 총 32 MiB를 기준 1·작업 4·증거 20·공급 5·봉투 2 MiB로 배분하고 거래 쓰기 가드와 감사 예약 세대·30초 임대를 반영했다고 보고했다. 재개 시 해당 두 파일의 diff를 검증·선별 커밋하고 Claude 재검토를 받는다. 보고서 전체 크기 초과와 공개 거래 키 선점 두 경로, 준비 실패 감사 ID와 예약 임대를 확인한다. |
 | [공통 게시](../engineering/settlement-publication-design.md) | `e31c727` 조건부 승인. Claude 작업 `task_59f5b2300801`. 공개 거래 기록의 소유권·원자성과 일반 TrafficStore 쓰기 차단은 해소됐다. | **C1**은 승인 게시기가 준비한 거래 테이블과 TrafficStore 읽기 경로의 스키마 호환성이다. |
 | [오프라인 평가](../engineering/settlement-assessment-design.md) · [원 평가 명세](reviewed-evidence-settlement.md) | `de89073` 설계 승인, Claude 작업 `task_1cf00067a8fd`. | 종료 뒤 제출, 수신증 종료 슬롯, 축약 v2 및 공급 한도를 보존한다. 비차단 의견은 빈 워커 ID, v1 disposition 검증, 모델 결과 접수 진입점, 거래 크기 측정 및 원 명세 68행의 백틱 오타다. |
 | [조회·복원](../engineering/settlement-lookup-design.md) · [README](../../README.md) | `54ad4bd` 조회·README 자체 승인, Claude 작업 `task_dc0fabafe9f1`. | 최종 승인·평가 문서와 같은 커밋에서 인용 공급의 귀속·해시·상한과 종료 후 비공개 접수를 다시 대조한다. |
