@@ -49,7 +49,9 @@ def test_updates_serialized_and_reflected_in_snapshots_events(tmp_path):
         assert [e.event for e in events] == [
             "engine_run_finished", "report_updated", "report_updated"
         ]
-        assert [e["event"] for e in manager.archive("one").events("one")].count("report_updated") == 2
+        assert [e["event"] for e in manager.archive("one").events("one")].count(
+            "report_updated"
+        ) == 2
     finally:
         manager.shutdown()
 
@@ -216,5 +218,79 @@ def test_search_traffic_by_vulnerability_derives_scope(tmp_path):
             manager.search_traffic("one", vulnerability_id="zzz")
         with pytest.raises(ValueError):
             manager.search_traffic("one", vulnerability_id="v1", intent_id="i2")
+    finally:
+        manager.shutdown()
+
+
+def test_private_engine_setup_is_single_run_memory_only_and_failure_is_redacted(tmp_path):
+    secret = "abcDEF0123456789"
+    observed = []
+    manager = RunManager(lambda *_: FinishedEngine(), out_dir=tmp_path)
+    try:
+        manager.start_run(
+            "one", run_id="one",
+            engine_setup=lambda engine: observed.append(engine),
+        )
+        manager.start_run("two", run_id="two")
+        assert len(observed) == 1
+        assert manager._runs["one"].engine_setup is None
+        assert manager._runs["two"].engine_setup is None
+
+        def fail_setup(_engine):
+            raise RuntimeError(f"secret={secret}")
+
+        failed = manager.start_run("failed", run_id="failed", engine_setup=fail_setup)
+        assert failed.status is RunLifecycleStatus.FAILED
+        assert failed.error == "private engine setup failed"
+        assert manager._runs["failed"].engine_setup is None
+        for run_id in ("one", "two", "failed"):
+            assert secret.encode() not in (tmp_path / run_id / "run.sqlite3").read_bytes()
+    finally:
+        manager.shutdown()
+
+
+def test_queued_cancel_discards_private_engine_setup(tmp_path):
+    started = Event()
+    release = Event()
+    invoked = []
+
+    class WaitingEngine(FinishedEngine):
+        def run(self, *args, **kwargs):
+            started.set()
+            assert release.wait(5)
+            return super().run(*args, **kwargs)
+
+    manager = RunManager(
+        lambda *_: WaitingEngine(), out_dir=tmp_path, max_concurrent_runs=1
+    )
+    try:
+        manager.start_run("first", run_id="first", background=True)
+        assert started.wait(5)
+        manager.start_run(
+            "queued", run_id="queued", background=True,
+            engine_setup=lambda engine: invoked.append(engine),
+        )
+        cancelled = manager.cancel_run("queued")
+        assert cancelled.status is RunLifecycleStatus.CANCELLED
+        assert manager._runs["queued"].engine_setup is None
+        release.set()
+        manager.wait("first", timeout_s=5)
+        assert invoked == []
+    finally:
+        release.set()
+        manager.shutdown()
+
+
+def test_factory_failure_discards_private_engine_setup(tmp_path):
+    def fail_factory(_spec, _run_dir):
+        raise RuntimeError("factory failed")
+
+    manager = RunManager(fail_factory, out_dir=tmp_path)
+    try:
+        result = manager.start_run(
+            "test", run_id="factory-error", engine_setup=lambda _engine: None
+        )
+        assert result.status is RunLifecycleStatus.FAILED
+        assert manager._runs["factory-error"].engine_setup is None
     finally:
         manager.shutdown()

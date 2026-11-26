@@ -10,8 +10,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
-from base_harness.errors import ModelError
-from base_harness.errors import PlannerError as PlannerError
+from base_harness.errors import ModelError, PlannerError, XssWorkflowPlanError
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     EventSink,
@@ -32,6 +31,7 @@ from base_harness.types import (
     PlannerFinalization,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
+from base_harness.xss_workflow import xss_workflow_issue
 
 from .iterative import (
     build_decision_messages,
@@ -290,7 +290,12 @@ class Planner:
                         error=str(exc),
                         retrying=False,
                     )
-                raise PlannerError(f"{previous_error}; retry failed: {exc}") from exc
+                error_type = (
+                    XssWorkflowPlanError
+                    if isinstance(previous_error, XssWorkflowPlanError)
+                    else PlannerError
+                )
+                raise error_type(f"{previous_error}; retry failed: {exc}") from exc
             planner_steps += steps
             planner_tool_calls += calls
             try:
@@ -468,7 +473,7 @@ class Planner:
     ) -> PlannerDecision:
         """Parse and validate a serialized iterative PlannerDecision."""
         normalized_spec, normalized_state = self._normalize_inputs(spec, state)
-        return validate_decision_payload(
+        decision = validate_decision_payload(
             normalized_spec,
             content,
             normalized_state,
@@ -483,6 +488,11 @@ class Planner:
             error_cls=PlannerError,
             snapshot=self.snapshot,
         )
+        issue = xss_workflow_issue(normalized_spec, decision)
+        if issue is not None:
+            _, reason, detail = issue
+            raise XssWorkflowPlanError(f"{reason}: {detail}")
+        return decision
 
     def validate_decision(
         self,

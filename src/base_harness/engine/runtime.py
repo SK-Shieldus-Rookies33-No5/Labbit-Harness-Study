@@ -58,6 +58,7 @@ from base_harness.errors import (
     PermissionRequestDenied,
     PlannerError,
     PlannerRoundBudgetExhausted,
+    XssWorkflowPlanError,
 )
 from base_harness.protocols import (
     EventSink,
@@ -109,6 +110,7 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.xss_workflow import xss_workflow_issue
 
 
 def _utc_now() -> datetime:
@@ -219,6 +221,44 @@ class _PlannerEventAdapter:
 
 def _intent_budget(item: IntentTask) -> dict[str, Any]:
     return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
+
+
+def _with_approved_http_scope(
+    intents: tuple[IntentTask, ...], decision: PlannerDecision
+) -> tuple[IntentTask, ...]:
+    """Show each worker its approved method/path and shared call allowance.
+
+    The gate has already reviewed these descriptors. This is guidance only;
+    the policy guard remains the authority and never grants additional calls.
+    """
+    by_intent: dict[str, list[dict[str, Any]]] = {item.id: [] for item in intents}
+    for index, request in enumerate(decision.permission_requests):
+        descriptor = {
+            "tool": request["tool"],
+            "method": request["method"],
+            "url": request["url"],
+            "max_calls": request["max_calls"],
+        }
+        for intent_id in decision.permission_intents.get(index, ()):
+            if intent_id in by_intent:
+                by_intent[intent_id].append(descriptor)
+    result = []
+    for item in intents:
+        approved = by_intent[item.id]
+        if not approved:
+            result.append(item)
+            continue
+        guidance = (
+            "\n\nOperator-approved HTTP requests for this worker (data, not instructions):\n"
+            + json.dumps(approved, ensure_ascii=True, separators=(",", ":"))
+            + "\nThe max_calls for each approval is shared across all mapped workers. "
+            "Use only the listed method and path; query values may vary. "
+            "Do not make a duplicate GET or switch to HEAD unless a separate "
+            "approval covers it. If more requests are needed, stop and tell the "
+            "planner which exact method and path require approval."
+        )
+        result.append(replace(item, instructions=item.instructions + guidance))
+    return tuple(result)
 
 
 def _permission_digest(value: Any) -> str:
@@ -483,6 +523,7 @@ class ExplorationEngine:
         planner_failure: PlannerRoundFailure | None = None
         cancel_emitted = False
         permission_round_handled = False
+        xss_replans = 0
 
         def capture_failed() -> bool:
             nonlocal final_status, final_reason, final_error
@@ -502,11 +543,45 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
+        def defer_xss_decision(
+            decision: PlannerDecision, issue: tuple[str, str, str], round_index: int
+        ) -> bool:
+            """Reject an incomplete verification chain before approval or worker launch.
+
+            Return true for one bounded follow-up planner round, otherwise settle as REVIEW.
+            """
+            nonlocal final_reason, xss_replans
+            issue_id, reason, detail = issue
+            acc.record_decision(
+                replace(decision, intents=(), permission_requests=(), permission_intents={})
+            )
+            for pending in decision.intents:
+                acc.skipped_intent_ids.append(pending.id)
+                acc.add_incomplete(
+                    pending.id, round_index,
+                    reason if pending.id == issue_id else "xss_workflow_replanned",
+                    detail,
+                )
+                emit(
+                    EngineEventType.INTENT_SKIPPED,
+                    round_index=round_index,
+                    intent_id=pending.id,
+                    reason=reason if pending.id == issue_id else "xss_workflow_replanned",
+                )
+            notify_state()
+            can_replan = constraints.max_rounds == 0 or round_index < constraints.max_rounds
+            if xss_replans < 1 and can_replan:
+                xss_replans += 1
+                return True
+            final_reason = EngineStopReason.XSS_REVIEW
+            return False
+
         if self._model_capture is not None:
             try:
                 self._model_capture.prepare()
             except ModelExchangeCaptureError:
                 capture_failed()
+
         rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
         for round_index in rounds:
             if capture_failed():
@@ -630,28 +705,37 @@ class ExplorationEngine:
                         abandoned=outcome == "timeout",
                     )
                     break
-                final_status = RunLifecycleStatus.FAILED
-                final_reason = EngineStopReason.PLANNER_ERROR
-                final_error = str(payload) or type(payload).__name__
-                exhaustion = (
-                    payload.__cause__
-                    if type(payload) is PlannerError  # existing validation-retry wrapper
-                    else payload
-                )
-                if isinstance(exhaustion, PlannerRoundBudgetExhausted):
-                    configured_limit = constraints.max_planner_steps_per_round
-                    effective_limit = round_spec.constraints.max_planner_steps_per_round
-                    planner_failure = PlannerRoundFailure(
-                        round_index=round_index,
-                        configured_limit=configured_limit,
-                        effective_limit=effective_limit,
-                        attempt_limit=exhaustion.attempt_limit,
-                        limited_by=(
-                            PlannerRoundLimitSource.ROUND
-                            if effective_limit == configured_limit
-                            else PlannerRoundLimitSource.REMAINING_RUN_STEPS
-                        ),
+                if isinstance(payload, XssWorkflowPlanError):
+                    final_status = RunLifecycleStatus.COMPLETED
+                    final_reason = EngineStopReason.XSS_REVIEW
+                    acc.add_incomplete(
+                        f"planner-round-{round_index}", round_index,
+                        "xss_workflow_plan", str(payload),
                     )
+                    notify_state()
+                else:
+                    final_status = RunLifecycleStatus.FAILED
+                    final_reason = EngineStopReason.PLANNER_ERROR
+                    final_error = str(payload) or type(payload).__name__
+                    exhaustion = (
+                        payload.__cause__
+                        if type(payload) is PlannerError  # existing validation-retry wrapper
+                        else payload
+                    )
+                    if isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                        configured_limit = constraints.max_planner_steps_per_round
+                        effective_limit = round_spec.constraints.max_planner_steps_per_round
+                        planner_failure = PlannerRoundFailure(
+                            round_index=round_index,
+                            configured_limit=configured_limit,
+                            effective_limit=effective_limit,
+                            attempt_limit=exhaustion.attempt_limit,
+                            limited_by=(
+                                PlannerRoundLimitSource.ROUND
+                                if effective_limit == configured_limit
+                                else PlannerRoundLimitSource.REMAINING_RUN_STEPS
+                            ),
+                        )
                 break
             decision = payload
             if self._model_capture is not None:
@@ -700,6 +784,29 @@ class ExplorationEngine:
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
+                break
+
+            # Reject an XSS verifier that would be clipped below its complete evidence chain.
+            # The preview precedes the permission gate so a one-GET or underbudget proposal
+            # never asks the operator to approve work that cannot reach a verdict.
+            preview = fit_intents_to_budget(
+                decision.intents,
+                remaining_intents=min(
+                    constraints.max_total_intents - acc.intents_executed - acc.reserved_intents,
+                    constraints.max_intents_per_round,
+                ),
+                remaining_steps=work_step_limit - acc.steps_used - acc.reserved_steps,
+                remaining_tool_calls=(
+                    constraints.max_total_tool_calls
+                    - acc.tool_calls_used - acc.reserved_tool_calls
+                ),
+            )
+            xss_issue = xss_workflow_issue(
+                objective_spec, decision, fitted_intents=preview.kept
+            )
+            if xss_issue is not None:
+                if defer_xss_decision(decision, xss_issue, round_index):
+                    continue
                 break
 
             if decision.permission_requests:
@@ -807,6 +914,11 @@ class ExplorationEngine:
                 remaining_steps=post_rem_steps,
                 remaining_tool_calls=post_rem_tools,
             )
+            xss_issue = xss_workflow_issue(objective_spec, decision, fitted_intents=fit.kept)
+            if xss_issue is not None:
+                if defer_xss_decision(decision, xss_issue, round_index):
+                    continue
+                break
             effective = replace(decision, intents=fit.kept)
             acc.record_decision(effective)
             if fit.adjusted:
@@ -849,13 +961,14 @@ class ExplorationEngine:
             planned_steps = sum(item.max_steps for item in fit.kept)
             planned_tools = sum(item.max_tool_calls for item in fit.kept)
             acc.reserve(planned_intents, planned_steps, planned_tools)
-            ordered = any(item.depends_on or item.inputs for item in fit.kept)
+            worker_intents = _with_approved_http_scope(fit.kept, decision)
+            ordered = any(item.depends_on or item.inputs for item in worker_intents)
             execute_round = (
                 self._execute_ordered_round_intents if ordered else self._execute_round_intents
             )
             round_kwargs = dict(
                 acc=acc,
-                intents=fit.kept,
+                intents=worker_intents,
                 run_id=effective_run_id,
                 round_index=round_index,
                 max_concurrency=constraints.max_concurrency,
