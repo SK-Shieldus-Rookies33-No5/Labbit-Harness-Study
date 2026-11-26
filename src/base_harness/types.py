@@ -1243,6 +1243,27 @@ class WorkerExecutionArtifact:
         object.__setattr__(self, "masked_transactions", freeze_mapping(self.masked_transactions))
 
 
+class PlannerRoundFailureCode(StrEnum):
+    BUDGET_EXHAUSTED = "planner_round_budget_exhausted"
+
+
+class PlannerRoundLimitSource(StrEnum):
+    ROUND = "round"
+    REMAINING_RUN_STEPS = "remaining_run_steps"
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerRoundFailure:
+    """Public metadata for a planner round that ended without a decision."""
+
+    round_index: int
+    configured_limit: int
+    effective_limit: int
+    attempt_limit: int
+    limited_by: PlannerRoundLimitSource
+    code: PlannerRoundFailureCode = PlannerRoundFailureCode.BUDGET_EXHAUSTED
+
+
 @dataclass(frozen=True, slots=True)
 class EngineRunResult:
     """반복 탐색 엔진 실행 전체 결과."""
@@ -1263,12 +1284,27 @@ class EngineRunResult:
     ended_at: str = ""
     error: str = ""
     settlement: Mapping[str, Any] | None = None
+    rounds_started: int | None = None
+    rounds_decided: int | None = None
+    planner_failure: PlannerRoundFailure | None = None
 
     def __post_init__(self) -> None:
         if self.settlement is not None:
             object.__setattr__(self, "settlement", freeze_mapping(self.settlement))
         object.__setattr__(self, "worker_artifacts", freeze_mapping(self.worker_artifacts))
         object.__setattr__(self, "reports", freeze_mapping(self.reports))
+
+    def planner_diagnostics(self) -> dict[str, Any]:
+        """Project observed terminal fields without inventing values for older results."""
+        return {
+            key: to_jsonable(value)
+            for key, value in (
+                ("rounds_started", self.rounds_started),
+                ("rounds_decided", self.rounds_decided),
+                ("planner_failure", self.planner_failure),
+            )
+            if value is not None
+        }
 
     @property
     def completed(self) -> bool:

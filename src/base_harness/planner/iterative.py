@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
-from base_harness.errors import ModelError
+from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
 from base_harness.prompts import load_prompt
 from base_harness.protocols import EventSink, ModelClient, ToolCatalog, ToolExecutor
 from base_harness.types import (
@@ -516,10 +516,7 @@ def run_planner_conversation(
             return response.message.content, step, tool_calls_used
         if require_decision:
             if step == max_steps:
-                raise error_cls(
-                    "planner requested tools when a final decision was required "
-                    "within max_planner_steps_per_round"
-                )
+                raise PlannerRoundBudgetExhausted(max_steps)
             # Some model providers still return a tool call after tools=[] was sent.
             # Close each call with a synthetic result so the next stateless request
             # has a valid conversation, but never execute it or count it as evidence.
@@ -544,6 +541,8 @@ def run_planner_conversation(
                 )
             )
             continue
+        if step == max_steps:
+            raise PlannerRoundBudgetExhausted(max_steps)
         messages.append(response.message)
         repeated_graph = False
         repeated_failed_graph = False

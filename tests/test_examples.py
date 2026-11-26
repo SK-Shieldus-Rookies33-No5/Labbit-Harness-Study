@@ -15,7 +15,9 @@ from pathlib import Path
 import pytest
 from example_target import AUTH_SECRET, COOKIE_SECRET, ExampleTarget
 
+from base_harness.run_db import NAME, RunDB
 from base_harness.traffic import TrafficStore
+from tests.test_reporter_workflow import stack  # noqa: F401  (fixture reuse)
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = {
@@ -136,26 +138,12 @@ def test_proxy_captures_masks_binds_and_refuses_out_of_scope_connect(tmp_path: P
         assert proxy_run(tmp_path, target).returncode == 0
 
 
-def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
-    # 2번 예제 산출물로 "끝난 실행" 폴더를 만든다(run-report.json + traffic.sqlite3).
-    with ExampleTarget() as target:
-        assert proxy_run(tmp_path / "proxy", target).returncode == 0
-        target_url = f"{target.url}/api/items?id=1"
-    run_dir = tmp_path / "run"
-    report_dir = next((tmp_path / "proxy" / "report").iterdir())
-    shutil.copytree(report_dir, run_dir)
-    from base_harness.run_db import RunDB
-    archive = RunDB(run_dir / "run.sqlite3")
-    run_id = archive.run_id()
-    doc = json.loads(archive.report(run_id,"json"))
-    extra = json.loads(json.dumps(doc["vulnerabilities"][0]))
-    extra.update(vulnerability_id="vuln-2", snapshot_ids=[])
-    extra["finding"]["target"] = target_url.replace("/api/items?id=1", "/never-fetched")
-    extra["finding"]["evidence"] = []
-    doc["vulnerabilities"].append(extra)  # 요청한 적 없는 경로 → 증거 없음 사례
-    doc["revision"] = 2
-    archive.publish(run_id,2,{**archive.history(run_id)[-1],"revision":2},
-                    json.dumps(doc).encode(),archive.report(run_id,"markdown"),previous=1)
+def test_reporter_workflow_on_an_existing_run(tmp_path: Path, stack) -> None:  # noqa: F811
+    _, client, run_dir = stack
+    run_id = "run_one"
+    assert client.post(f"/runs/{run_id}/report", json={"auto_discover": False}).status_code == 200
+    archive = RunDB(run_dir / NAME)
+    before = archive.report(run_id, "json", 1)
 
     out = tmp_path / "out"
     proc = run(
@@ -165,26 +153,39 @@ def test_reporter_workflow_on_an_existing_run(tmp_path: Path) -> None:
         "--out-dir",
         str(out),
         "--bind",
-        "vuln-1",
-        "tx-1",
+        "v-a",
+        "tx-a",
         "/response/body/text",
         "text that is not in the body",
         "--bind",
-        "vuln-1",
-        "tx-1",
+        "v-a",
+        "tx-a",
         "/response/status",
         "200",
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "vuln-2: no_evidence" in proc.stdout  # 증거 없음
+    assert "v-none: no_evidence" in proc.stdout  # 증거 없음
     assert "accepted=False QUOTE_MISMATCH" in proc.stdout  # 거부된 바인딩
-    assert "(3, 'reporting example')" in proc.stdout
-    assert archive.report(run_id,"json") == json.dumps(doc).encode()
-    rows = list(
-        csv.DictReader((out / "run.vulnerabilities.csv").open(encoding="utf-8", newline=""))
+    assert "binding v-a/tx-a: accepted=True" in proc.stdout
+    assert "(2, 'reporting example')" in proc.stdout
+    assert archive.report(run_id, "json") == before
+    updated = RunDB(out / NAME)
+    assert updated.report(run_id, "json", 1) == before
+    report = json.loads(updated.report(run_id, "json", 2))
+    item = next(v for v in report["vulnerabilities"] if v["vulnerability_id"] == "v-a")
+    assert any(
+        (s["transaction_id"], s["field"], s["quote"]) == ("tx-a", "/response/status", "200")
+        and s["snapshot_id"] in item["snapshot_ids"]
+        for s in report["evidence_snapshots"]
     )
-    assert {r["vulnerability_id"] for r in rows} == {"vuln-1", "vuln-2"}
-    assert len(json.loads((out / "run-report.json").read_text())["vulnerabilities"]) == 2
+    with (out / "run.vulnerabilities.csv").open(encoding="utf-8", newline="") as csv_file:
+        assert {r["vulnerability_id"] for r in csv.DictReader(csv_file)} == {
+            "v-a",
+            "v-b",
+            "v-none",
+            "v-o",
+        }
+    assert len(json.loads((out / "run-report.json").read_text())["vulnerabilities"]) == 4
     assert (out / "run-report.md").is_file()
     with zipfile.ZipFile(out / "run.evidence.zip") as zf:
         assert "manifest.json" in zf.namelist()

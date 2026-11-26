@@ -41,6 +41,14 @@ class XssWorkflowPlanError(PlannerError):
     """An XSS verification decision lacks the minimum approved evidence chain."""
 
 
+class PlannerRoundBudgetExhausted(PlannerError):
+    """A tool-enabled attempt returned tool calls on its last model step."""
+
+    def __init__(self, attempt_limit: int) -> None:
+        super().__init__("planner exceeded max_planner_steps_per_round without a final decision")
+        self.attempt_limit = attempt_limit
+
+
 class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 

@@ -11,8 +11,8 @@ CLI:
   * 입력 전용: 설정 JSON은 실험을 *서술*만 한다. 산출물은 `output.dir`(기본 runs/…) 아래에 쓴다.
   * 엄격: 모든 수준에서 알 수 없는 필드·잘못된 타입(bool은 int가 아니다)·범위 밖 값을 거부하고
     파일 경로와 JSON 경로(`$.budgets.max_rounds`)를 오류에 담는다. 조용한 대체값은 없다.
-  * 비밀 없음: JSON에는 env/비밀 치환도 코드 실행도 없다. API 키는 provider JSON이 가리키는
-    환경 변수(.env 포함)에서만 오며, 이 모듈은 어디에도 쓰지 않는다.
+  * 비밀 없음: JSON에 비밀값을 쓰지 않는다. auth_header.value_env는 run에서만 읽고
+    대상 origin에 묶인 워커 인증 컨텍스트에 전달한다. 유효 설정에는 이름만 남긴다.
   * 모든 검증은 스레드·서버·네트워크를 시작하기 전에 끝난다.
   * 상대 경로(`provider_file`, `output.dir`)는 JSON 파일이 있는 디렉터리 기준이다.
     provider 우선순위: CLI/인자 `provider_file` > JSON `provider_file` > 환경 `LLM_PROVIDER_FILE`.
@@ -24,6 +24,7 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -39,8 +40,10 @@ from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfi
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
+from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
 from base_harness.settlement import Criteria
+from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
     ObjectiveOutcome,
@@ -70,6 +73,12 @@ class TargetConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AuthHeaderDeclaration:
+    name: str
+    value_env: str
+
+
+@dataclass(frozen=True, slots=True)
 class ExperimentConfig:
     name: str
     objective: str
@@ -84,6 +93,7 @@ class ExperimentConfig:
     file_download: TraversalProfile | None = None
     required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     criteria: Criteria = dataclasses.field(default_factory=Criteria)
+    auth_header: AuthHeaderDeclaration | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -127,6 +137,8 @@ class ExperimentConfig:
                 "max_depth": self.file_download.max_depth,
                 "expected_markers": list(self.file_download.expected_markers),
             }
+        if self.auth_header is not None:
+            result["auth_header"] = dataclasses.asdict(self.auth_header)
         return result
 
 
@@ -288,6 +300,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
             "provider_file",
             "output",
             "file_download",
+            "auth_header",
             "required_work",
             "criteria",
         ),
@@ -300,6 +313,25 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     objective = r.string(top["objective"], "$.objective")
 
     target = _load_target(r, top["target"])
+    auth_header = None
+    if "auth_header" in top:
+        raw = r.obj(top["auth_header"], "$.auth_header", required=("name", "value_env"))
+        # Only the public field name reaches the model. Never resolve the reference.
+        if not isinstance(raw["name"], str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9-]{0,63}", raw["name"]
+        ):
+            raise r.fail("$.auth_header.name", "expected an ASCII header name")
+        if (
+            not is_sensitive_name(raw["name"])
+            or raw["name"].lower() == "proxy-authorization"
+            or raw["name"].lower().startswith(("x-harness-", "x-base-harness-"))
+        ):
+            raise r.fail("$.auth_header.name", "expected a credential header name")
+        if not isinstance(raw["value_env"], str) or not re.fullmatch(
+            r"[A-Z_][A-Z0-9_]{0,127}", raw["value_env"]
+        ):
+            raise r.fail("$.auth_header.value_env", "expected an environment variable name")
+        auth_header = AuthHeaderDeclaration(raw["name"], raw["value_env"])
     file_download = None
     if "file_download" in top:
         raw_download = r.obj(
@@ -425,6 +457,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         provider_file=provider,
         source=source,
         file_download=file_download,
+        auth_header=auth_header,
     )
 
 
@@ -571,6 +604,26 @@ def run_experiment(
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
+    worker_auth: tuple[str, str, str] | None = None
+    if cfg.auth_header is not None:
+        value = os.environ.get(cfg.auth_header.value_env)
+        if not value or any(ord(char) < 32 or ord(char) > 126 for char in value):
+            raise ExperimentError(
+                f"{cfg.source}: $.auth_header.value_env: environment value is missing or invalid"
+            )
+        parts = urlsplit(cfg.target.base_url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        try:
+            preflight = AuthContextStore()
+            preflight.register(
+                "experiment_auth", origin=origin, headers={cfg.auth_header.name: value}
+            )
+        except AuthContextError:
+            raise ExperimentError(
+                f"{cfg.source}: $.auth_header: invalid worker authentication"
+            ) from None
+        worker_auth = (cfg.auth_header.name, value, origin)
+
     # 1) 서버·스레드 이전에 모델/provider 선택을 확정한다(없으면 ConfigError, 대체 없음).
     base_config = (
         HarnessConfig() if model is not None else HarnessConfig.from_env(provider_file=chosen)
@@ -605,12 +658,16 @@ def run_experiment(
         log_dir=base_dir,
         file_download_profile=cfg.file_download,
     )
-    harness = Harness(harness_config, model=model)
+    harness = Harness(harness_config, model=model, worker_auth_header=worker_auth)
     spec = ObjectiveSpec(
         objective=cfg.objective.replace(_PLACEHOLDER, base_url),
         scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
         constraints=cfg.constraints,
-        metadata={"experiment": cfg.name},
+        metadata={
+            "experiment": cfg.name,
+            **({"declared_auth_header": cfg.auth_header.name,
+                "auth_header_status": "declared_only"} if cfg.auth_header else {}),
+        },
         required_work=cfg.required_work,
         criteria=cfg.criteria,
     )

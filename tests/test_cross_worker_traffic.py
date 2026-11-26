@@ -471,6 +471,7 @@ def test_markdown_labels_reference_snapshot(tmp_path: Path) -> None:
         auto_discover=False,
         out_dir=tmp_path,
     )
-    markdown = RunDB(tmp_path / NAME).report(RUN, "markdown", revision.revision).decode()
+    assert revision.revision_markdown_path == ""
+    markdown = RunDB(tmp_path / NAME).report(RUN, "markdown", revision.revision).decode("utf-8")
     assert "기존 수집 기록 참조 (새 요청 아님)" in markdown
     assert "wA" in markdown
