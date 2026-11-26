@@ -543,7 +543,7 @@ def run_planner_conversation(
             return response.message.content, step, tool_calls_used
         if step == max_steps:
             decision_outcome(model, "not_checked", "rejected")
-            raise PlannerRoundBudgetExhausted(max_steps)
+            raise PlannerRoundBudgetExhausted(max_steps, tool_calls=tool_calls_used)
         decision_outcome(model, "not_applicable", "tool_step")
         if require_decision:
             # Some model providers still return a tool call after tools=[] was sent.

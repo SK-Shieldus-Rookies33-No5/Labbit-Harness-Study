@@ -600,12 +600,16 @@ def publish_correction(db, run, decision):
         raise ValueError("cannot correct before the first public report is published")
     n, meta_text, old_json, old_md = row
     from base_harness.redaction import sanitize_output, sanitize_output_text
-    from base_harness.types import ObjectiveOutcome, objective_exit_code
+    from base_harness.types import EngineStopReason, ObjectiveOutcome, objective_exit_code
 
     public = sanitize_output(decision)
     doc, meta = json.loads(old_json), json.loads(meta_text)
     if doc.get("run_id") != run or (doc.get("settlement") or {}).get("id") != public["parent"]:
         raise ValueError("report head does not match correction parent")
+    if doc.get("stop_reason") == EngineStopReason.PLANNER_ROUND_BUDGET and (
+        public["assessment"] == "complete" or public["objective_outcome"] != "incomplete"
+    ):
+        raise ValueError("cannot mark an unfinished planner round complete")
     if public["assessment"] == "complete" and any(
         item.get("reason") == "required_work_unfinished"
         for work in (

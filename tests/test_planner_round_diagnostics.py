@@ -15,8 +15,8 @@ from base_harness.errors import ModelError
 from base_harness.model import ScriptedClient
 from base_harness.planner import iterative
 from base_harness.report.reporter import TrafficReporter
-from base_harness.run_db import RunDB
-from base_harness.settlement import Criteria, SettlementStore
+from base_harness.run_db import RunDB, publish_correction
+from base_harness.settlement import Criteria, Rule, SettlementStore
 from base_harness.traffic import TrafficStore
 from base_harness.types import (
     FinishReason,
@@ -119,27 +119,49 @@ def test_second_round_exhaustion_is_published_to_detached_sqlite(tmp_path, confi
             _call("observed"),
             _call("not-executed"),
         ],
-        worker_responses=[_text("synthetic output")],
+        worker_responses=[_text("item\nlocal observation\n")],
     )
     expected = _failure(2, configured, 2, 2, limited_by)
     try:
-        result = manager.run(_spec(configured=configured), run_id=RUN)
+        criteria = Criteria(rules=(Rule(
+            "inventory", "csv", columns=("item",), attempts=("write",),
+            producer="worker_output",
+        ),))
+        spec = replace(_spec(configured=configured), criteria=criteria)
+        result = manager.run(spec, run_id=RUN)
         assert (result.status.value, result.stop_reason.value, result.exit_code) == (
-            "failed",
-            "planner_error",
-            1,
+            "completed",
+            "planner_round_budget",
+            2,
         )
-        assert result.error == EXHAUSTED
+        assert not result.error
         assert result.state.round_index == 1
-        assert (result.state.steps_used, result.state.tool_calls_used) == (2, 0)
+        assert (result.state.steps_used, result.state.tool_calls_used) == (4, 1)
         assert len(planner.calls) == 3 and len(worker.calls) == 1
         assert executed == ["observed"]
         assert (result.rounds_started, result.rounds_decided) == (2, 1)
         assert to_jsonable(result.planner_failure) == expected
+        assert result.settlement["assessment"] == "complete"
 
         archive = manager.archive(RUN)
         path = archive.path
         rev0 = {fmt: archive.report(RUN, fmt, 0) for fmt in ("json", "markdown")}
+        store = SettlementStore(path)
+        parent = result.settlement["id"]
+        with pytest.raises(ValueError, match="unfinished planner round"):
+            store.correct(RUN, parent, reason="reviewed", assessment="complete")
+        with archive.connect(write=True) as db:
+            with pytest.raises(ValueError, match="unfinished planner round"):
+                publish_correction(db, RUN, {
+                    "parent": parent,
+                    "assessment": "complete",
+                    "objective_outcome": "achieved",
+                })
+            assert db.execute("SELECT count(*) FROM decisions").fetchone() == (1,)
+        assert store.read(RUN) == to_jsonable(result.settlement)
+        assert archive.history(RUN)[-1]["revision"] == 0
+        for fmt, data in rev0.items():
+            assert archive.report(RUN, fmt, 0) == data
         with TrafficStore(path) as traffic:
             rev = TrafficReporter(traffic)(
                 archive.result(RUN), out_dir=path.parent, auto_discover=False, note="offline review"
@@ -156,13 +178,20 @@ def test_second_round_exhaustion_is_published_to_detached_sqlite(tmp_path, confi
     events = detached.events(RUN)
     assert [e["round_index"] for e in events if e["event"] == "planner_round_started"] == [1, 2]
     assert [e["round_index"] for e in events if e["event"] == "planner_decision"] == [1]
+    outputs = [e for e in events if e["event"] == "planner_tool_result"]
+    assert [(e["round_index"], e["data"]["call_id"], e["data"]["content"]) for e in outputs] == [
+        (2, "observed", "local observation"),
+    ]
     terminal = _terminal(events)
     assert (terminal["rounds_started"], terminal["rounds_decided"], terminal["rounds"]) == (2, 1, 1)
     assert terminal["planner_failure"] == expected
     assert (terminal["status"], terminal["stop_reason"], terminal["error"]) == (
-        "failed",
-        "planner_error",
-        EXHAUSTED,
+        "completed",
+        "planner_round_budget",
+        "",
+    )
+    assert (terminal["objective_outcome"], terminal["steps_used"], terminal["tool_calls_used"]) == (
+        "incomplete", 4, 1,
     )
     for revision, saved, schema in (
         (0, rev0, "base-harness-export-1"),
@@ -172,9 +201,14 @@ def test_second_round_exhaustion_is_published_to_detached_sqlite(tmp_path, confi
         assert detached.report(RUN, "markdown", revision) == saved["markdown"]
         doc = json.loads(saved["json"])
         assert doc["schema_version"] == schema
-        assert (doc["status"], doc["stop_reason"]) == ("failed", "planner_error")
-        assert doc["exit_code"] == 1
-        assert doc["state"]["round_index"] == 1 and doc["error"] == EXHAUSTED
+        assert (doc["status"], doc["stop_reason"]) == ("completed", "planner_round_budget")
+        assert doc["objective_outcome"] == "incomplete" and doc["exit_code"] == 2
+        assert doc["settlement"]["assessment"] == "complete"
+        assert doc["state"]["round_index"] == 1 and not doc["error"]
+        work = doc["state"]["incomplete_work"]
+        assert [(w["intent_id"], w["round_index"], w["reason"], w["detail"]) for w in work] == [
+            ("planner-round-2", 2, "budget", "2 planner steps, 1 tool calls; " + EXHAUSTED),
+        ]
         assert (doc["rounds_started"], doc["rounds_decided"]) == (2, 1)
         assert doc["planner_failure"] == expected
         md = saved["markdown"].decode()
@@ -193,12 +227,17 @@ def test_second_round_exhaustion_is_published_to_detached_sqlite(tmp_path, confi
         assert to_jsonable(restored.planner_failure) == expected
 
 
-def test_valid_decision_on_last_step_is_recorded(tmp_path):
+@pytest.mark.parametrize("tool_limit", [1, 2])
+def test_valid_decision_on_last_step_is_recorded(tmp_path, tool_limit):
     manager, planner, _, executed = _manager(
         tmp_path, [_call("observed"), _decision_json("complete", "finished")]
     )
     try:
-        result = manager.run(_spec(), run_id=RUN)
+        spec = _spec()
+        spec = replace(spec, constraints=replace(
+            spec.constraints, max_planner_tool_calls_per_round=tool_limit,
+        ))
+        result = manager.run(spec, run_id=RUN)
         assert (result.status.value, result.stop_reason.value) == ("completed", "planner_completed")
         assert result.planner_failure is None
         assert len(planner.calls) == 2 and executed == ["observed"]
@@ -266,18 +305,23 @@ def test_non_exhaustion_terminal_failures_are_not_classified(
         manager.shutdown()
 
 
-def test_existing_validation_retry_reports_exhaustion_as_direct_cause(tmp_path):
-    manager, planner, _, executed = _manager(tmp_path, [_text("{"), _call("not-executed")])
+def test_validation_retry_budget_stop_keeps_total_usage_and_existing_error_event(tmp_path):
+    manager, planner, _, executed = _manager(
+        tmp_path, [_call("observed"), _text("{"), _call("not-executed")],
+    )
     # Exercise the alternate rev-0 publisher with observed values.
     manager._on_run_complete = None
     try:
-        result = manager.run(_spec(), run_id=RUN)
-        expected = _failure(1, 2, 2, 1, "round")
+        result = manager.run(_spec(configured=3), run_id=RUN)
+        expected = _failure(1, 3, 3, 1, "round")
         assert to_jsonable(result.planner_failure) == expected
-        assert result.error.startswith("malformed plan JSON:")
-        assert result.error.endswith(f"; retry failed: {EXHAUSTED}")
-        assert len(planner.calls) == 2 and not executed
-        assert result.state.steps_used == 0 and result.state.tool_calls_used == 0
+        assert result.stop_reason.value == "planner_round_budget" and not result.error
+        assert result.settlement["assessment"] == "incomplete" and result.exit_code == 2
+        assert len(planner.calls) == 3 and executed == ["observed"]
+        assert (result.state.steps_used, result.state.tool_calls_used) == (3, 1)
+        detail = result.state.incomplete_work[0].detail
+        assert detail.startswith("3 planner steps, 1 tool calls; malformed plan JSON:")
+        assert detail.endswith(f"; retry failed: {EXHAUSTED}")
         archive = manager.archive(RUN)
         events = archive.events(RUN)
         errors = [event["data"] for event in events if event["event"] == "model_error"]
@@ -292,7 +336,7 @@ def test_existing_validation_retry_reports_exhaustion_as_direct_cause(tmp_path):
         md = archive.report(RUN, "markdown", 0).decode()
         assert "**rounds_started:** 1" in md and "**rounds_decided:** 0" in md
         assert "**planner_failure:** `planner_round_budget_exhausted`" in md
-        assert "**effective_limit:** `2`" in md and "**attempt_limit:** `1`" in md
+        assert "**effective_limit:** `3`" in md and "**attempt_limit:** `1`" in md
     finally:
         manager.shutdown()
 
