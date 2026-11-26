@@ -1070,6 +1070,20 @@ class RunDB:
             )
             db.execute("UPDATE archive SET head=?", (revision,))
 
+    @staticmethod
+    def _stage_public_report(db, run, revision, metadata, json_blob, markdown_blob, *, previous):
+        """Stage already verified report bytes on the caller's write connection."""
+        db.execute(
+            "INSERT INTO main.public_reports(revision,meta,json,markdown) VALUES (?,?,?,?)",
+            (revision, metadata.decode("utf-8"), json_blob, markdown_blob),
+        )
+        updated = db.execute(
+            "UPDATE main.archive SET head=? WHERE singleton=1 AND run=? AND head IS ?",
+            (revision, run, previous),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("report head changed; revision not staged")
+
     def publish_summary(self, result):
         """Guaranteed public receipt when a custom report hook fails or execution never starts."""
         if active_connection(self.path) is None:

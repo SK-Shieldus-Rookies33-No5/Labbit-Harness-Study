@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 04:02 KST (UTC+09:00)
+수정 일시: 2026-11-27 04:13 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1019,3 +1019,30 @@ git diff --check
 ```
 
 권위 있는 정산 상태 전이, 실제 게시기·정정기의 공개 쓰기와 감사 연결, 호출자의 이전 소유자 쓰기 차단, 두 DB 사이 원자성, 다른 SQLite 환경과 전체 테스트 스위트는 이번 검증 범위 밖이다. 이 변경의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `1761d44`를 비차단 승인했다. 최초 결과 확정에서 `rejected` 반환과 함께 `reservation.state == "pending"`이면 귀속 검사를 통과하지 못했거나 스냅샷이 더 이상 유효하지 않아 결과와 실패 감사를 확정하지 않은 것이다. 저장된 안정 실패의 재전송은 `resolved`와 함께 반환된다.
+
+### 11월 27일 — 승인 최초 후보의 공개 트랜잭션
+
+인수 기준은 기존 등록과 저장 후보, 이미 커밋한 최초 예약, 실제 소유자·부팅·현재 세대·기한을 같은 비공개 쓰기 잠금에서 확인하는 것이다. 아직 구현되지 않은 권위 있는 정산 확정은 잠금 안에서 호출자가 확인할 전제로 둔다. 공개 잠금은 비공개 잠금 다음에 획득하며 합계 1초 대기 한도를 공유한다. 공개 쓰기 잠금에서 원본 귀속·WAL·초기화 입력 및 빈 헤드·결정·규정 표를 다시 확인한다. 같은 후보의 기게시 결과는 최초 원문과 선택 거래를 대조해 반환하고 다른 유효 결정은 충돌로, 손상은 기존 우선순위의 고정 코드로 처리한다. 복구 확인 대기인 예약으로 미게시 파일을 쓰지 않는다. 미게시 확정 뒤 새 시도도 공개 상태를 다시 읽는다. 결정·마감·선택 거래·메타데이터와 두 보고서·헤드는 고정 입력을 저장하고 직전 대조를 거쳐 원자적으로 커밋한다. 실패와 중단에는 공개 부분 쓰기가 없으며 커밋 후 재전송에서 보호된 원문·거래의 분리 복원을 검증한다. 비공개 결과·실패 감사 확정과 운영 실행은 이 공개 쓰기 트랜잭션의 호출자 경계에 남긴다. [공통 게시 검사 순서](../engineering/settlement-publication-design.md#검증쓰기커밋-확인-순서)
+
+합성 공개 쓰기는 `approval_publication.py`의 내부 연산과 비공개 쓰기 경계에 추가했다. `approval_initialization.py`의 파일 귀속·공개 스냅샷 검증을 재사용하고, `approval_publication_reservation.py`의 현재 예약·후보를 대조한다. `run_db.py`는 검증한 보고서 원문의 저장과 실행·기대 헤드를 조건으로 한 포인터 갱신을 맡는다. 기존 v2 쓰기 진입점은 기존 계약을 따른다.
+
+고정 빈 선택과 두 선택 거래의 최초 게시, 최초 결과 재전송, 분리한 닫힌 SQLite의 메타데이터·두 보고서·결정·마감·거래 바이트와 참조 순서를 확인했다. 미게시 확정 뒤 새 예약의 공개 상태가 빈 기준이면 최초 게시했고, 그 사이 같은 게시가 있으면 재전송했으며, 미연결 리비전이면 거부했다. 소유자·부팅·세대·기한·파일 교체와 사이드카를 검증했다. 비공개와 공개 잠금이 하나의 1초 대기 한도를 공유하는지 확인했다. 공개 커밋 직전 실패·강제 종료는 공개 부분 행을 남기지 않았고, 커밋 직후 중단은 같은 예약으로 기존 게시를 확인했다. 동시 동일 요청도 한 호출만 새로 커밋했다. 비공개 후보·등록·기존 감사와 거부 대상 파일 바이트를 보존했다.
+
+Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 26건을 포함한 관련 시험 784건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication,approval_publication_reservation,run_db}.py \
+  tests/test_approval_publication.py
+git diff --check
+```
+
+권위 있는 정산 확정 연결, 성공·실패 이후의 비공개 상태 및 감사 연동, 정정·종료 이벤트 게시, 운영 권한·대상·제공자 연결, 두 DB 사이의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 구현은 독립 Claude 검토 대기 상태다.

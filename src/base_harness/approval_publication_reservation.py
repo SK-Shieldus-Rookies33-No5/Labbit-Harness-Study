@@ -397,6 +397,7 @@ def finalize_initial_approval_publication(
 
     An identical terminal replay returns the historical record. An expired
     pending lease requires another takeover before it can be finalized.
+    A rejected result with a pending reservation is still unconfirmed.
     """
     with store._transaction(create=False) as db:
         current, candidate = _confirmation_inputs(db, expected, process_id, boot_id)
@@ -453,11 +454,10 @@ def _resolve_reservation(db, current, *, published=False, resolution=None):
         raise ApprovalCandidateError("publication_conflict")
 
 
-@contextmanager
-def _observe_publication(store, db, candidate):
+def _public_file_binding(store, db, run):
     raw_path, device, inode, token = db.execute(
         "SELECT public_path,device,inode,owner_token FROM main.approval_runs WHERE run=?",
-        (candidate.run,),
+        (run,),
     ).fetchone()
     try:
         path = _absolute(Path(raw_path))
@@ -465,9 +465,15 @@ def _observe_publication(store, db, candidate):
         raise _PublicPathMismatch from exc
     if path.parent != store._public:
         raise _PublicPathMismatch
+    return path, (device, inode), token
+
+
+@contextmanager
+def _observe_publication(store, db, candidate):
+    path, file_id, token = _public_file_binding(store, db, candidate.run)
     with (
         _directory(path.parent, public=True) as directory,
-        _owned_public_file(directory, path, (device, inode), token) as fd,
+        _owned_public_file(directory, path, file_id, token) as fd,
         _inspect_owned_public(
             directory, path, fd, token, _sidecars(directory, path.name),
             candidate.run, candidate.criteria, candidate.criteria_hash,

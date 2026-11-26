@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import time
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -208,6 +209,25 @@ def _private_transaction_scope(path):
         _ACTIVE_PRIVATE_WRITES.reset(token)
 
 
+def _remaining_write_wait(deadline):
+    return max(0.0, deadline - time.monotonic())
+
+
+def _lock_private_directory(directory, deadline):
+    if deadline is None:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        return
+    while True:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as exc:
+            remaining = _remaining_write_wait(deadline)
+            if not remaining:
+                raise TrafficStoreBusy("private publication write lock is busy") from exc
+            time.sleep(min(remaining, 0.01))
+
+
 @contextmanager
 def _directory(path: Path, *, public: bool = False):
     # Walk from the root so an intermediate symlink cannot redirect the operation.
@@ -295,7 +315,7 @@ class ApprovalInitializationStore:
             os.fsync(directory)
 
     @contextmanager
-    def _transaction(self, *, create=True):
+    def _transaction(self, *, create=True, deadline=None):
         path = self._private / _PRIVATE_DB
         with _private_transaction_scope(path), _directory(self._private) as directory:
             info = os.fstat(directory)
@@ -303,7 +323,7 @@ class ApprovalInitializationStore:
                 raise ValueError("private approval directory must be access restricted")
             # Keep the raw header check outside the lifetime of any other store
             # connection. Closing a file descriptor can release process SQLite locks.
-            fcntl.flock(directory, fcntl.LOCK_EX)
+            _lock_private_directory(directory, deadline)
             self._check_private_sidecars(directory)
             if _entry(directory, _PRIVATE_DB) is None:
                 if any(_entry(directory, _PRIVATE_DB + s) for s in _SIDECARS):
@@ -313,9 +333,13 @@ class ApprovalInitializationStore:
                 self._install(directory, path)
             self._check_private_file(directory)
             with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+                if deadline is not None:
+                    db.execute(f"PRAGMA busy_timeout={int(_remaining_write_wait(deadline) * 1000)}")
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
+                if deadline is not None:
+                    db.execute(f"PRAGMA busy_timeout={int(_remaining_write_wait(deadline) * 1000)}")
                 db.execute("BEGIN IMMEDIATE")
                 (version,) = db.execute("PRAGMA user_version").fetchone()
                 if version == 1:
@@ -1378,14 +1402,9 @@ def _inspect_public(
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
-                catalog = set(db.execute("SELECT type,name,sql FROM main.sqlite_schema"))
-                if not catalog and db.execute("PRAGMA main.user_version").fetchone() == (0,):
-                    return "empty"
-                if not wal_header:
-                    raise _PublicPathMismatch
-                return _validate_committed_baseline(
-                    db, catalog, run, criteria, criteria_hash, defer_published=defer_published,
-                    candidate=candidate,
+                return _validate_public_snapshot(
+                    db, run, criteria, criteria_hash, wal_header,
+                    defer_published=defer_published, candidate=candidate,
                 )
         except ValueError as exc:
             raise _PublicPathMismatch from exc
@@ -1396,3 +1415,17 @@ def _inspect_public(
             if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise TrafficStoreBusy("public initialization snapshot is locked") from exc
             raise
+
+
+def _validate_public_snapshot(
+    db, run, criteria, criteria_hash, wal_header, *, defer_published, candidate,
+):
+    catalog = set(db.execute("SELECT type,name,sql FROM main.sqlite_schema"))
+    if not catalog and db.execute("PRAGMA main.user_version").fetchone() == (0,):
+        return "empty"
+    if not wal_header:
+        raise _PublicPathMismatch
+    return _validate_committed_baseline(
+        db, catalog, run, criteria, criteria_hash, defer_published=defer_published,
+        candidate=candidate,
+    )
