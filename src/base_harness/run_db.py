@@ -704,6 +704,10 @@ def _bounded(data, limit):
     return data
 
 
+class RunReportNotPublished(KeyError):
+    """The archive exists and its current publication head is empty."""
+
+
 class RunDB:
     def __init__(self, path, *, live=False, standalone=False):
         self.path = Path(path)
@@ -723,15 +727,16 @@ class RunDB:
         if active is not None:
             yield active
             return
-        if self.path.parent.is_symlink() or any(
-            Path(str(self.path) + suffix).is_symlink()
-            for suffix in ("", "-wal", "-shm", "-journal")
-        ):
+        if self.path.parent.is_symlink() or self.path.is_symlink():
             raise ValueError("unsafe run database path")
         if self._standalone and self._has_sidecars():
             from base_harness.errors import TrafficStoreBusy
 
             raise TrafficStoreBusy("standalone archive snapshot required")
+        if not self._standalone and any(
+            Path(f"{self.path}{suffix}").is_symlink() for suffix in ("-wal", "-shm", "-journal")
+        ):
+            raise ValueError("unsafe run database path")
         journal = Path(f"{self.path}-journal")
         if journal.exists() and journal.stat().st_size:
             from base_harness.errors import TrafficReadWait, TrafficStoreBusy
@@ -1241,6 +1246,10 @@ class RunDB:
                 (MAX_REPORT, revision),
             ).fetchone()
             if row is None:
+                if revision is None and db.execute("SELECT head FROM archive").fetchone() == (
+                    None,
+                ):
+                    raise RunReportNotPublished("report revision not published")
                 raise KeyError("report revision not published")
             if row[0] is None:
                 raise ValueError("report exceeds read limit")

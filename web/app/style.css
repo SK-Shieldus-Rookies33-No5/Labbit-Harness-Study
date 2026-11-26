@@ -93,6 +93,46 @@ body {
   outline-offset: 2px;
 }
 
+.run-inspection {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.run-tabs {
+  display: flex;
+  gap: 0.25rem;
+  overflow: auto;
+  padding: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--muted);
+}
+
+.run-tabs button {
+  flex: 1 0 auto;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) - 2px);
+  padding: 0.45rem 0.75rem;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.run-tabs button[aria-selected="true"] {
+  border-color: var(--border);
+  background: var(--card);
+  font-weight: 600;
+}
+
+.run-tabs button:focus-visible,
+.run-inspection [role="tabpanel"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
 [data-slot="card"] {
   display: flex;
   flex-direction: column;

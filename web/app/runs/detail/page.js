@@ -7,9 +7,12 @@
 
 import * as React from "react";
 
+import { ActivityTab, useRunActivity } from "../../../components/activity-tab";
 import { Card, CardContent, CardHeader, CardTitle } from "../../../components/card";
+import { IntentGraph } from "../../../components/intent-graph";
 import { ReportTab } from "../../../components/report-tab";
 import { RunIdForm } from "../../../components/run-id-form";
+import { TrafficTab } from "../../../components/traffic-tab";
 import { isRunId, runDetailHref, runIdFromQuery } from "../../../lib/run-routes.mjs";
 import {
   currentOutcomeLabel,
@@ -17,6 +20,83 @@ import {
   isRunSnapshot,
   lifecycleLabel,
 } from "../../../lib/run-view.mjs";
+
+const inspectionTabs = [
+  ["report", "보고서"],
+  ["activity", "활동"],
+  ["traffic", "트래픽"],
+  ["graph", "인텐트 그래프"],
+];
+
+function ActivityPanel({ runId, graph = false }) {
+  const activity = useRunActivity(runId, { stream: !graph });
+  return graph
+    ? <IntentGraph runId={runId} activity={activity} />
+    : <ActivityTab activity={activity} />;
+}
+
+function RunInspection({ runId }) {
+  const [selected, setSelected] = React.useState(0);
+  const active = inspectionTabs[selected][0];
+  const buttons = React.useRef([]);
+
+  function move(event, index) {
+    const count = inspectionTabs.length;
+    const positions = {
+      ArrowLeft: (count + index - 1) % count,
+      ArrowRight: (index + 1) % count,
+      Home: 0,
+      End: count - 1,
+    };
+    if (!Object.hasOwn(positions, event.key)) return;
+    const next = positions[event.key];
+    event.preventDefault();
+    setSelected(next);
+    buttons.current[next]?.focus();
+  }
+
+  return (
+    <div className="run-inspection">
+      <div className="run-tabs" role="tablist" aria-label="실행 기록">
+        {inspectionTabs.map(([id, label], index) => (
+          <button
+            key={id}
+            ref={(button) => { buttons.current[index] = button; }}
+            type="button"
+            role="tab"
+            id={`run-tab-${id}`}
+            aria-controls={`run-panel-${id}`}
+            aria-selected={index === selected}
+            tabIndex={index === selected ? 0 : -1}
+            onKeyDown={(event) => move(event, index)}
+            onClick={() => setSelected(index)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {inspectionTabs.map(([id]) => (
+        <section
+          key={id}
+          id={`run-panel-${id}`}
+          role="tabpanel"
+          aria-labelledby={`run-tab-${id}`}
+          hidden={id !== active}
+          tabIndex={0}
+        >
+          {id === active && (
+            <>
+              {id === "report" && <ReportTab runId={runId} />}
+              {id === "activity" && <ActivityPanel runId={runId} />}
+              {id === "traffic" && <TrafficTab runId={runId} />}
+              {id === "graph" && <ActivityPanel runId={runId} graph />}
+            </>
+          )}
+        </section>
+      ))}
+    </div>
+  );
+}
 
 function RunSnapshot({ runId }) {
   const [state, setState] = React.useState({});
@@ -33,8 +113,16 @@ function RunSnapshot({ runId }) {
           setState({ error: "해당 실행 ID의 현재 상태를 찾을 수 없습니다." });
           return;
         }
+        if (status === 409) {
+          setState({ message: "현재 상태는 아직 게시되지 않았습니다. 보관된 활동 기록을 열 수 있습니다." });
+          return;
+        }
         if (status === 502) {
           setState({ error: "조회 서버에 연결할 수 없습니다." });
+          return;
+        }
+        if (status === 503) {
+          setState({ error: "보관본을 지금 읽을 수 없습니다. 닫힌 DB 또는 일관된 백업으로 다시 조회하세요." });
           return;
         }
         if (!isRunSnapshot(data) || data.run_id !== runId) throw new Error("Invalid run snapshot");
@@ -52,7 +140,7 @@ function RunSnapshot({ runId }) {
   if (!state.run) {
     return (
       <p className="run-status" role="status" data-error={Boolean(state.error)}>
-        {state.error ?? "실행 상세 불러오는 중…"}
+        {state.error ?? state.message ?? "실행 상세 불러오는 중…"}
       </p>
     );
   }
@@ -113,7 +201,7 @@ export default function RunDetailPage() {
         <>
           <RunIdForm key={`form:${runId}`} initialId={runId} onOpen={open} />
           <RunSnapshot key={runId} runId={runId} />
-          <ReportTab key={`report:${runId}`} runId={runId} />
+          <RunInspection key={`inspection:${runId}`} runId={runId} />
         </>
       )}
       <footer className="source-credit">Artex KO Plus 기반 · AGPL-3.0</footer>

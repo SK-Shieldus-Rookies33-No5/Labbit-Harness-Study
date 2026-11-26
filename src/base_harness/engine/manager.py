@@ -372,8 +372,8 @@ class RunManager:
         if entry:
             return copy.deepcopy(entry.snapshot())
         archive = self.archive(run_id)
-        metadata = archive.summary(run_id)
         result = archive.result(run_id)
+        metadata = archive.summary(run_id)
         decision = result.settlement
         state = result.state
         return RunSnapshot(

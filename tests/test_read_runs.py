@@ -195,7 +195,7 @@ def assert_denials(url, prefix):
         f"{DETAIL}/exports/csv",
         f"{REVISIONS}/1/exports/json",
         f"{REVISIONS}/1/exports/evidence_zip",
-        f"{DETAIL}/events",
+        f"{DETAIL}/events/raw",
     ):
         assert request(url, "GET", prefix + route)[0] == 404
     for target in (

@@ -215,7 +215,7 @@ def test_published_archives_and_legacy_through_both_http_boundaries(tmp_path):
                 assert request(origin, "GET", path + "/0", hosts=["invalid.example"])[0] == 403
                 assert request(origin, "GET", path + "/0?other=1")[0] == 400
                 assert request(origin, "GET", path + "/%30")[0] == 404
-                for resource in ("events", "traffic", "exports/json"):
+                for resource in ("events/raw", "traffic/record", "exports/json"):
                     assert request(origin, "GET", f"{prefix}/runs/{RUN}/{resource}")[0] == 404
                 assert request(origin, "POST", f"{prefix}/runs/{RUN}/report", body=b"{}")[0] == 405
                 assert client.get(prefix + "/runs/" + LEGACY).status_code == 404

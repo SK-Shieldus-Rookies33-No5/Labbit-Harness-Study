@@ -10,11 +10,14 @@ from pathlib import Path
 from threading import Event
 
 from base_harness.engine import RunManager
-from base_harness.errors import HarnessError
+from base_harness.errors import HarnessError, TrafficStoreUnreadable
 from base_harness.report.reporter import load_report_history
 from base_harness.report.revision_view import load_revision_view
+from base_harness.run_db import RunDB
 from base_harness.server import ServerConfig
 from base_harness.server.readonly import LocalReadOnlyRunServer, is_readable_run_id
+from base_harness.traffic.page_snapshot import TrafficPageSnapshots
+from base_harness.traffic.search import search_traffic_page
 
 
 def _no_engine(_spec, _directory):
@@ -23,6 +26,15 @@ def _no_engine(_spec, _directory):
 
 def _read_history(run_id, path):
     return load_report_history(path, expected_run_id=run_id, standalone=True)
+
+
+def _read_traffic(snapshots, run_id, path, **filters):
+    try:
+        with RunDB(path, standalone=True).connect() as archive:
+            RunDB.identity(archive, run_id)
+            return search_traffic_page(snapshots, run_id, path, **filters)
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        raise TrafficStoreUnreadable("traffic store is unreadable") from exc
 
 
 def _mount(manager, root, path):
@@ -63,6 +75,7 @@ def main(argv=None):
         _no_engine,
         out_dir=root,
         read_only=True,
+        search_traffic_page=partial(_read_traffic, TrafficPageSnapshots()),
         report_history=_read_history,
         revision_view=partial(
             load_revision_view,

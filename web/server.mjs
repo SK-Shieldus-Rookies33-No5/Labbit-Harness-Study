@@ -1,14 +1,24 @@
 import { readFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 import { isRunId, RUN_DETAIL_PAGE, runIdFromQuery } from "./lib/run-routes.mjs";
 
 const HOST = "127.0.0.1";
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 12_000;
+const STREAM_TIMEOUT_MS = 35_000;
+const MAX_STREAMS = 8;
 const STATUSES = new Set(["queued", "running", "cancel_requested", "completed", "cancelled", "failed"]);
-const RUN_PATH = /^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\/report\/revisions(?:\/(?:0|[1-9][0-9]{0,3})(?:\/published\/(?:json|markdown))?)?)?$/;
+const RUN_PATH = /^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\/(state|events(?:\/stream)?|traffic|report\/revisions(?:\/(?:0|[1-9][0-9]{0,3})(?:\/published\/(?:json|markdown))?)?))?$/;
+const ACTIVITY_QUERIES = new Map([
+  ["events", new Set(["after_seq", "limit"])],
+  ["events/stream", new Set(["after_seq"])],
+  ["traffic", new Set(["limit", "offset", "as_of_seq", "text_query"])],
+]);
 const OUT = new URL("./out/", import.meta.url);
+let activeStreams = 0;
 
 function portFromEnv(name, fallback, minimum) {
   const value = process.env[name] ?? String(fallback);
@@ -80,8 +90,8 @@ function trackResponseFraming(socket, signal) {
   return { closed, matches: (size) => headerEnd > 0 && received - headerEnd === size };
 }
 
-async function readUpstream(port, target, downstreamSignal) {
-  const timeout = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+async function readUpstream(port, target, downstreamSignal, streamResponse) {
+  const timeout = AbortSignal.timeout(streamResponse ? STREAM_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS);
   const signal = AbortSignal.any([timeout, downstreamSignal]);
   let incoming;
   let framing;
@@ -105,6 +115,18 @@ async function readUpstream(port, target, downstreamSignal) {
       throw new UpstreamError("upstream_encoding");
     }
     const contentType = incoming.headers["content-type"];
+    if (streamResponse && status === 200) {
+      if (!/^text\/event-stream(?:\s*;|$)/i.test(contentType ?? "")) {
+        throw new UpstreamError("upstream_content_type");
+      }
+      // The reader owns the close-delimited upstream stream. The gateway uses
+      // Node's ordinary chunked framing for the browser connection.
+      if ("content-length" in incoming.headers || "transfer-encoding" in incoming.headers) {
+        throw new UpstreamError("upstream_incomplete");
+      }
+      await streamResponse(incoming);
+      return null;
+    }
     if (!/^(application\/json|text\/markdown)(?:\s*;|$)/i.test(contentType ?? "")) {
       throw new UpstreamError("upstream_content_type");
     }
@@ -129,6 +151,9 @@ async function readUpstream(port, target, downstreamSignal) {
     if (incoming.headers["content-disposition"]) {
       headers["Content-Disposition"] = incoming.headers["content-disposition"];
     }
+    if (status === 429 && incoming.headers["retry-after"] === "1") {
+      headers["Retry-After"] = "1";
+    }
     return { status, body: Buffer.concat(chunks, size), headers };
   } catch (error) {
     incoming?.destroy();
@@ -138,16 +163,47 @@ async function readUpstream(port, target, downstreamSignal) {
   }
 }
 
-async function proxy(res, target, port) {
+async function sendEventStream(res, incoming) {
+  let size = 0;
+  const bounded = new Transform({
+    transform(chunk, _encoding, callback) {
+      size += chunk.length;
+      if (size > MAX_RESPONSE_BYTES) callback(new UpstreamError("upstream_too_large"));
+      else callback(null, chunk);
+    },
+  });
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store, no-transform",
+    "X-Content-Type-Options": "nosniff",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders();
+  await pipeline(incoming, bounded, res);
+}
+
+async function proxy(res, target, port, streaming) {
+  if (streaming && activeStreams >= MAX_STREAMS) {
+    return jsonError(res, 429, "too_many_streams", "concurrent SSE stream limit reached", {
+      "Retry-After": "1",
+    });
+  }
   const downstream = new AbortController();
   res.once("close", () => downstream.abort());
+  if (streaming) activeStreams += 1;
   try {
-    const { status, body, headers } = await readUpstream(port, target, downstream.signal);
-    if (!res.destroyed) send(res, status, body, headers);
+    const reply = await readUpstream(
+      port, target, downstream.signal, streaming ? (incoming) => sendEventStream(res, incoming) : null,
+    );
+    if (reply && !res.destroyed) send(res, reply.status, reply.body, reply.headers);
   } catch (error) {
-    if (!res.destroyed) {
+    if (res.headersSent) {
+      res.destroy();
+    } else if (!res.destroyed) {
       jsonError(res, 502, error.message, "public result service unavailable");
     }
+  } finally {
+    if (streaming) activeStreams -= 1;
   }
 }
 
@@ -159,17 +215,57 @@ function requestHosts(req) {
   return values;
 }
 
-function apiRequest(path, query, res, port) {
+function validActivityQuery(query, resource) {
+  const allowed = ACTIVITY_QUERIES.get(resource);
+  if (!allowed) return false;
+  const seen = new Set();
+  for (const option of query.split("&")) {
+    const equals = option.indexOf("=");
+    if (equals < 0) return false;
+    const key = option.slice(0, equals);
+    const value = option.slice(equals + 1);
+    if (!allowed.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    if (key === "text_query") {
+      if (value.length > 2400 || !/^(?:[A-Za-z0-9*_.~+\-]|%[0-9A-Fa-f]{2})+$/.test(value)) {
+        return false;
+      }
+      let decoded;
+      try {
+        decoded = decodeURIComponent(value.replaceAll("+", " "));
+      } catch {
+        return false;
+      }
+      if ([...decoded].length > 200 || /[\u0000-\u001f\u007f-\u009f]/.test(decoded) ||
+          /^\p{White_Space}+$/u.test(decoded)) return false;
+    } else {
+      if (!/^(0|[1-9][0-9]{0,15})$/.test(value)) return false;
+      const number = Number(value);
+      if (!Number.isSafeInteger(number) || (key === "limit" && (number < 1 || number > 500))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function apiRequest(path, query, req, res, port) {
   const endpoint = path.slice("/api".length);
   const match = RUN_PATH.exec(endpoint);
   if (endpoint !== "/runs" && !isRunId(match?.[1])) {
     return deny(res, 404, "not_found", "endpoint not found");
   }
-  if (query !== undefined &&
-      (endpoint !== "/runs" || !query.startsWith("status=") || !STATUSES.has(query.slice(7)))) {
+  const resource = match?.[2];
+  if ((["events", "events/stream"].includes(resource) && "last-event-id" in req.headers) ||
+      (resource === "events" && req.headers.accept?.toLowerCase().includes("text/event-stream"))) {
+    return deny(res, 400, "invalid_query_param", "event header is not allowed");
+  }
+  if (query !== undefined && !(endpoint === "/runs"
+    ? query.startsWith("status=") && STATUSES.has(query.slice(7))
+    : validActivityQuery(query, resource))) {
     return deny(res, 400, "invalid_query_param", "query is not allowed");
   }
-  return proxy(res, query === undefined ? endpoint : `${endpoint}?${query}`, port);
+  return proxy(res, query === undefined ? endpoint : `${endpoint}?${query}`, port, resource === "events/stream");
 }
 
 function serve(index, detail, upstreamPort) {
@@ -188,7 +284,7 @@ function serve(index, detail, upstreamPort) {
     const indexOfQuery = req.url.indexOf("?");
     const path = indexOfQuery < 0 ? req.url : req.url.slice(0, indexOfQuery);
     const query = indexOfQuery < 0 ? undefined : req.url.slice(indexOfQuery + 1);
-    if (path.startsWith("/api/")) return apiRequest(path, query, res, upstreamPort);
+    if (path.startsWith("/api/")) return apiRequest(path, query, req, res, upstreamPort);
     if (path === RUN_DETAIL_PAGE) {
       if (runIdFromQuery(query) === null) {
         return deny(res, 400, "invalid_query_param", "one canonical run ID is required");
