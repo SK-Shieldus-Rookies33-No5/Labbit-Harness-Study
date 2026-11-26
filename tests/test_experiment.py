@@ -643,6 +643,62 @@ def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeyp
     assert not (tmp_path / "out").exists()  # out_dir 인자가 output.dir 을 덮어쓴다
 
 
+def test_auto_approve_adopts_supported_criteria_before_run(tmp_path):
+    objective = "Produce a nonempty inventory of evidence snapshot IDs for this run."
+    cfg = load_experiment(write(tmp_path, mutated(objective=objective)))
+    original = cfg.source.read_bytes()
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), auto_approve_in_scope=True
+    )
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert record["criteria_approval"] == "auto_proposed:evidence-inventory-v1"
+    assert record["criteria"]["rules"][0]["artifact"] == "evidence_inventory"
+    archived = RunDB(result.run_dir / "run.sqlite3")
+    decision = archived.outcome(result.run_id)
+    assert decision["reason"] == "required_evidence_unverified"
+    assert decision["validations"] == {"evidence_inventory": "invalid"}
+    report = json.loads(archived.report(result.run_id, "json"))
+    assert report["objective"]["metadata"]["criteria_approval"] == record["criteria_approval"]
+    assert cfg.criteria.rules == ()
+    assert cfg.source.read_bytes() == original
+
+
+def test_supported_criteria_remain_unset_without_auto_approve(tmp_path):
+    objective = "Produce a nonempty inventory of evidence snapshot IDs for this run."
+    cfg = load_experiment(write(tmp_path, mutated(objective=objective)))
+    result = run_experiment(cfg, capture_model_exchanges=False, model=Scripted())
+    decision = RunDB(result.run_dir / "run.sqlite3").outcome(result.run_id)
+    assert decision["reason"] == "criteria_unspecified"
+
+
+@pytest.mark.parametrize("objective,criteria", [
+    ("Audit {base_url}/", None),
+    ("Produce a nonempty inventory of evidence snapshot IDs for this run.", {}),
+    ("Produce a nonempty inventory of evidence snapshot IDs for this run.", {"rules": []}),
+    ("Produce a nonempty inventory of evidence snapshot IDs for this run.", {
+        "rules": [{"artifact": "operator_receipt", "kind": "csv", "columns": ["item"]}]
+    }),
+])
+def test_auto_approve_does_not_replace_unsupported_or_explicit_criteria(
+    tmp_path, objective, criteria
+):
+    data = mutated(objective=objective)
+    if criteria is not None:
+        data["criteria"] = criteria
+    cfg = load_experiment(write(tmp_path, data))
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), auto_approve_in_scope=True
+    )
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert "criteria_approval" not in record
+    if criteria and criteria.get("rules"):
+        assert record["criteria"]["rules"][0]["artifact"] == "operator_receipt"
+    assert result.settlement["reason"] == (
+        "required_evidence_unverified" if criteria and criteria.get("rules")
+        else "criteria_unspecified"
+    )
+
+
 def test_auth_header_is_declarative_across_rounds(tmp_path, monkeypatch):
     declaration = {"name": "Authorization", "value_env": "LAB_AUTH_HEADER"}
     cfg = load_experiment(write(tmp_path, mutated(auth_header=declaration)))

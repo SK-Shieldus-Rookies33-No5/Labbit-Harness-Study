@@ -55,6 +55,7 @@ uv run run-worker "http://127.0.0.1:8080 의 보안 헤더를 점검해줘"     
 `bank.ctype.cloud` 실험은 `uv run python app.py experiments/bank-file-download.json`으로
 실행한다. 터미널에서 권한 요청을 검토해 `y`로 승인하거나, 같은 명령에
 `--auto-approve-in-scope`를 붙여 `target.allowed_hosts` 안의 유효한 요청을 자동 승인한다.
+지원하는 목표에서 `criteria`를 생략했다면 보고 기준 초안도 실행 전에 자동 채택한다.
 두 방식 모두 승인 파일은 필요하지 않다.
 
 검증 한계: 이 정리 작업에서는 오프라인 테스트와 `--help`/`check`/`--provider-preflight`만 확인했다.
@@ -380,6 +381,8 @@ HTTP 요청은 실행 직전에 차단된다. 대화형 터미널이 없거나 `
 요청은 거부된다. 경로에 `*`를 써서 같은 호스트 안의 탐색 범위를 승인할 수 있다.
 `--auto-approve-in-scope`를 지정하면 이 검증을 통과한 요청은 터미널 입력 없이
 자동 승인한다. `allowed_hosts` 밖 호스트와 유효하지 않은 요청은 그대로 거부한다.
+지원 목표에 `criteria`가 없는 설정은 고정된 보고 기준 초안을 자동 채택하며,
+채택된 기준과 출처를 실행의 유효 설정 및 공개 보고서에 기록한다.
 
 아래 파일 방식은 별도로 하네스를 구성해 실행하는 경우에도 사용할 수 있다.
 

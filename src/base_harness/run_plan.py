@@ -6,6 +6,8 @@
 CLI:
     run-plan check experiments/local-baseline.json
     run-plan run   experiments/local-baseline.json [--provider-file P]
+    run-plan propose-criteria SOURCE --output PROPOSAL
+    run-plan adopt-criteria SOURCE PROPOSAL --output NEW_CONFIG
 
 원칙
   * 입력 전용: 설정 JSON은 실험을 *서술*만 한다. 산출물은 `output.dir`(기본 runs/…) 아래에 쓴다.
@@ -24,9 +26,11 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +52,7 @@ from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
-from base_harness.settlement import Criteria
+from base_harness.settlement import Criteria, digest
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
@@ -111,6 +115,7 @@ class ExperimentConfig:
     private_sqlmap: PrivateSqlmapConfig | None = None
     required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     criteria: Criteria = dataclasses.field(default_factory=Criteria)
+    criteria_declared: bool = False
     auth_header: AuthHeaderDeclaration | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -307,10 +312,17 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     except (OSError, UnicodeDecodeError) as exc:
         raise ExperimentError(f"{source}: cannot read experiment file: {exc}") from None
     source = source.resolve()
+    return _validate_experiment(source, _parse_experiment_json(source, text))
+
+
+def _parse_experiment_json(source: Path, text: str) -> Any:
     try:
-        data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
     except ValueError as exc:  # JSONDecodeError 포함
         raise ExperimentError(f"{source}: invalid JSON: {exc}") from None
+
+
+def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     r = _Reader(source)
     base = source.parent
 
@@ -510,6 +522,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         objective=objective,
         required_work=required_work,
         criteria=criteria,
+        criteria_declared="criteria" in top,
         target=target,
         constraints=constraints,
         loop=loop,
@@ -677,6 +690,14 @@ def run_experiment(
     모델은 provider JSON(`HarnessConfig.from_env(provider_file=...)`)에서만 온다. 모든 설정·
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
+    auto_criteria = (
+        auto_approve_in_scope
+        and not cfg.criteria_declared
+        and not cfg.criteria.rules
+        and cfg.objective == _INVENTORY_OBJECTIVE
+    )
+    if auto_criteria:
+        cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
@@ -724,6 +745,8 @@ def run_experiment(
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
     if auto_approve_in_scope:
         record["permission_approval"] = "auto_in_scope"
+        if auto_criteria:
+            record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
     elif permission_reviewer is not None:
         record["permission_approval"] = "interactive"
     else:
@@ -764,6 +787,10 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={
             "experiment": cfg.name,
+            **(
+                {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
+                if auto_criteria else {}
+            ),
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
         },
@@ -798,6 +825,99 @@ def run_experiment(
         manager.shutdown()
 
 
+# --------------------------------------------------------------------------- Reporting criteria
+_INVENTORY_OBJECTIVE = "Produce a nonempty inventory of evidence snapshot IDs for this run."
+
+
+def _inventory_criteria() -> dict[str, Any]:
+    return {
+        "rules": [
+            {
+                "artifact": "evidence_inventory",
+                "kind": "csv",
+                "required": True,
+                "allow_empty": False,
+                "columns": ["snapshot_id"],
+                "producer": "evidence_inventory",
+            }
+        ],
+    }
+
+
+def _write_new_json(output: Path, data: bytes) -> None:
+    # Publish only a complete file. link() fails atomically for any existing destination.
+    with tempfile.NamedTemporaryFile(dir=output.parent) as temporary:
+        temporary.write(data)
+        temporary.flush()
+        os.link(temporary.name, output)
+
+
+def _criteria_error(code: str, message: str) -> int:
+    print(f"{code}: {message}", file=sys.stderr)
+    return CONFIG_ERROR_EXIT
+
+
+def _draft_or_adopt_criteria(config: Path, output: Path, proposal: Path | None) -> int:
+    try:
+        source = config.expanduser().resolve()
+        raw = source.read_bytes()
+        data = _parse_experiment_json(source, raw.decode("utf-8"))
+        cfg = _validate_experiment(source, data)
+    except (OSError, ConfigError, ValueError, OverflowError, RuntimeError) as exc:
+        return _criteria_error("invalid_config", str(exc))
+
+    if "criteria" in data:
+        return _criteria_error("criteria_already_present", "the source has explicit criteria")
+    if cfg.objective != _INVENTORY_OBJECTIVE:
+        return _criteria_error(
+            "unrepresentable", f"supported objective: {_INVENTORY_OBJECTIVE}"
+        )
+
+    criteria = _inventory_criteria()
+    draft = {
+        "schema_version": "criteria-proposal-1",
+        "template": "evidence-inventory-v1",
+        "source_sha256": digest(raw),
+        "objective": cfg.objective,
+        "scope": (
+            "Requires at least one snapshot ID from this run. "
+            "Snapshot content, coverage and findings are outside this criterion."
+        ),
+        "criteria": criteria,
+    }
+    payload = (json.dumps(draft, indent=2) + "\n").encode("utf-8")
+    status = "proposed"
+    if proposal is not None:
+        try:
+            with proposal.expanduser().open("rb") as stream:
+                matches = stream.read(len(payload) + 1) == payload
+        except (OSError, RuntimeError) as exc:
+            return _criteria_error("invalid_proposal", str(exc))
+        if not matches:
+            return _criteria_error(
+                "invalid_proposal", "the proposal differs from a fresh draft for this source"
+            )
+        payload = (json.dumps({**data, "criteria": criteria}, indent=2) + "\n").encode("utf-8")
+        status = "adopted"
+
+    try:
+        output = output.expanduser()
+        directory = output.parent.resolve()
+        if proposal is not None and directory != source.parent:
+            return _criteria_error("invalid_output", "use the source config's directory")
+        output = directory / output.name
+    except (OSError, RuntimeError) as exc:
+        return _criteria_error("invalid_output", str(exc))
+    try:
+        _write_new_json(output, payload)
+    except FileExistsError:
+        return _criteria_error("output_exists", str(output))
+    except OSError as exc:
+        return _criteria_error("output_error", str(exc))
+    print(f"{status}: {output}")
+    return 0
+
+
 # --------------------------------------------------------------------------- CLI
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -806,6 +926,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="Read a settled run without starting any work")
     status.add_argument("run_dir", type=Path)
+    propose = sub.add_parser("propose-criteria", help="Draft offline structural reporting criteria")
+    adopt = sub.add_parser(
+        "adopt-criteria", help="Copy reviewed criteria to a new experiment config"
+    )
+    for command in (propose, adopt):
+        command.add_argument("config", type=Path, metavar="SOURCE")
+        command.add_argument("--output", type=Path, required=True)
+    adopt.add_argument("proposal", type=Path, metavar="PROPOSAL")
     for name, help_ in (
         ("check", "검증하고 유효 설정만 출력(모델·네트워크·서버 없음)"),
         ("run", "live 실험을 실행(provider 필요)"),
@@ -829,6 +957,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command in ("propose-criteria", "adopt-criteria"):
+        try:
+            return _draft_or_adopt_criteria(
+                args.config, args.output, getattr(args, "proposal", None)
+            )
+        except KeyboardInterrupt:
+            print("interrupted: criteria preparation cancelled", file=sys.stderr)
+            return 130
     if args.command == "status":
         try:
             directory = args.run_dir.resolve()
