@@ -18,7 +18,7 @@ from base_harness.types import ObjectiveOutcome, ToolStatus, Verdict
 from .exporter import EXPORT_SCHEMA_VERSION
 from .retrospective_activity import derive_activity
 from .retrospective_findings import derive_findings
-from .revision_view import _decode_json, _validate_revision_identity
+from .revision_view import _decode_json, _json_equal, _validate_revision_identity
 
 _INTEGRITY = "settlement_integrity_error"
 _UNSPECIFIED = "incomplete_criteria_unspecified"
@@ -189,16 +189,6 @@ def _decision_provenance(
             current != decision_id if current is not None and decision_id is not None else None
         ),
     }, valid
-
-
-def _json_equal(left: object, right: object) -> bool:
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_json_equal(v, right[k]) for k, v in left.items())
-    if isinstance(left, list):
-        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
-    return left == right
 
 
 def _offline_fingerprint(path: Path) -> tuple[int, ...]:

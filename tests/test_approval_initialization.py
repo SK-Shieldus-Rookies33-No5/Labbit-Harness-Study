@@ -23,6 +23,21 @@ _HASH = hashlib.sha256(_CRITERIA).hexdigest()
 _MISMATCH = "publication_projection_mismatch"
 
 
+def _fixture_decision_id(parts):
+    raw = json.dumps(parts, separators=(",", ":"), sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+_FIRST_DECISION = _fixture_decision_id([
+    "approval-workflow-v1", "initial", "run-1", _HASH, 1,
+    "completed", "planner_completed", None,
+])
+_CORRECTION_REQUEST = "01" * 16
+_CORRECTED_DECISION = _fixture_decision_id([
+    "approval-workflow-v1", "correction", "run-1", _FIRST_DECISION, _CORRECTION_REQUEST,
+])
+
+
 @pytest.fixture
 def layout(tmp_path):
     private, public = tmp_path / "private", tmp_path / "public"
@@ -1610,7 +1625,13 @@ def test_registered_resume_rejects_current_damage_without_rewriting_original(lay
 
 
 def _seed_published_head(writer, *, traffic=True):
-    decision = {"id": "decision-0", "run": "run-1", "criteria_hash": _HASH, "cutoff": 1}
+    decision = {
+        "id": _FIRST_DECISION, "run": "run-1", "version": "approval-workflow-v1",
+        "parent": "", "criteria_hash": _HASH, "cutoff": 1, "status": "completed",
+        "stop_reason": "planner_completed", "deadline_phase": None, "assessment": "complete",
+        "objective_outcome": "achieved", "reason": "verified", "reasons": [],
+        "unfinished": [], "work_items": [],
+    }
     record = b'{"request":{"method":"GET"},"response":{"status":200}}'
     references = [{"id": "tx-1", "worker_run_id": "worker-1",
                    "sha256": hashlib.sha256(record).hexdigest()}] if traffic else []
@@ -1632,10 +1653,10 @@ def _seed_published_head(writer, *, traffic=True):
     })
     with writer:
         writer.execute("BEGIN IMMEDIATE")
-        writer.execute("INSERT INTO decisions VALUES ('decision-0','run-1','',?)", (
-            json.dumps(decision),
+        writer.execute("INSERT INTO decisions VALUES (?,'run-1','',?)", (
+            _FIRST_DECISION, json.dumps(decision),
         ))
-        writer.execute("UPDATE runs SET current='decision-0',cutoff=1")
+        writer.execute("UPDATE runs SET current=?,cutoff=1", (_FIRST_DECISION,))
         writer.execute("INSERT INTO public_reports VALUES (0,?,?,?)", (meta, report, markdown))
         writer.execute("UPDATE archive SET head=0,ended_at='fixed-end'")
         if traffic:
@@ -1735,7 +1756,7 @@ def test_registered_resume_published_validation_uses_one_wal_snapshot(layout, mo
         def repair_after_copy(*args):
             snapshot = copy_snapshot(*args)
             with writer:
-                writer.execute("UPDATE runs SET current='decision-0'")
+                writer.execute("UPDATE runs SET current=?", (_FIRST_DECISION,))
             snapshots.append(_entries(public))
             return snapshot
 
@@ -1754,21 +1775,27 @@ def test_registered_resume_published_validation_uses_one_wal_snapshot(layout, mo
 def _seed_corrected_head(writer, initial_report):
     corrected = json.loads(initial_report)
     corrected["revision"] = 1
-    corrected["settlement"].update(id="decision-1", parent="decision-0")
+    corrected["settlement"].update(
+        id=_CORRECTED_DECISION, parent=_FIRST_DECISION, assessment="incomplete",
+        objective_outcome="incomplete", correction={
+            "kind": "operator_downgrade", "request_id": _CORRECTION_REQUEST,
+            "note_sha256": "a" * 64,
+        },
+    )
     report = json.dumps(corrected, ensure_ascii=False, indent=2).encode() + b"\n"
     markdown = "# 고정 정정 리비전\r\n".encode()
     meta = json.dumps({
-        "run_id": "run-1", "revision": 1, "decision_id": "decision-1",
+        "run_id": "run-1", "revision": 1, "decision_id": _CORRECTED_DECISION,
         "json_sha256": hashlib.sha256(report).hexdigest(),
         "markdown_sha256": hashlib.sha256(markdown).hexdigest(),
     })
     with writer:
-        writer.execute("INSERT INTO decisions VALUES ('decision-1','run-1','decision-0',?)", (
-            json.dumps(corrected["settlement"]),
+        writer.execute("INSERT INTO decisions VALUES (?,'run-1',?,?)", (
+            _CORRECTED_DECISION, _FIRST_DECISION, json.dumps(corrected["settlement"]),
         ))
         writer.execute("INSERT INTO public_reports VALUES (1,?,?,?)", (meta, report, markdown))
         writer.execute("UPDATE archive SET head=1")
-        writer.execute("UPDATE runs SET current='decision-1'")
+        writer.execute("UPDATE runs SET current=?", (_CORRECTED_DECISION,))
     return report, markdown
 
 
@@ -1785,7 +1812,7 @@ def test_registered_resume_published_head_rejects_current_at_previous_revision(l
     assert _entries(public) == published
 
     with closing(sqlite3.connect(path)) as writer, writer:
-        writer.execute("UPDATE runs SET current='decision-0'")
+        writer.execute("UPDATE runs SET current=?", (_FIRST_DECISION,))
     stale = _entries(public)
     assert _resume_registered(layout) == deferred
     result = _resume_registered(layout, operation_key="fresh-resume")
@@ -1820,8 +1847,13 @@ def test_head_blob_hashes_preserve_fixed_bytes_in_detached_copy(layout, head):
     copy_before = _entries(restored_directory)
     with restored.connect() as db:
         db.execute("BEGIN")
-        decision_id, _ = initialization._published_head(db, "run-1", head)
-        assert decision_id == f"decision-{head}"
+        catalog = set(db.execute("SELECT type,name,sql FROM main.sqlite_schema"))
+        assert initialization._validate_committed_baseline(
+            db, catalog, "run-1", _CRITERIA, _HASH, defer_published=True,
+        ) == "published_validation_required"
+        decision_id = (_FIRST_DECISION, _CORRECTED_DECISION)[head]
+        body = db.execute("SELECT body FROM decisions WHERE id=?", (decision_id,)).fetchone()[0]
+        assert body == json.dumps(json.loads(expected[0])["settlement"])
         meta, raw_json, raw_markdown = db.execute(
             "SELECT meta,json,markdown FROM public_reports WHERE revision=?", (head,),
         ).fetchone()
@@ -1931,6 +1963,212 @@ def test_head_blob_wal_contention_keeps_same_resume_pending(layout, monkeypatch)
         result = _resume_registered(layout)
         assert (result.event_id, result.state) == (event, "published_validation_required")
         assert _entries(public) == snapshots[0]
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+
+def _rewrite_head_settlement(writer, head, update):
+    raw = writer.execute("SELECT json FROM public_reports WHERE revision=?", (head,)).fetchone()[0]
+    document = json.loads(raw)
+    update(document["settlement"])
+    altered = json.dumps(document, ensure_ascii=False).encode()
+    writer.execute(
+        "UPDATE public_reports SET json=?,meta=json_set(meta,'$.json_sha256',?) WHERE revision=?",
+        (altered, hashlib.sha256(altered).hexdigest(), head),
+    )
+    return document["settlement"]
+
+
+@pytest.mark.parametrize(("status", "stop", "phase", "outcome", "reason"), [
+    ("completed", "deadline_exceeded", "assessment", "incomplete", "deadline_expired"),
+    ("cancelled", "cancelled", None, "cancelled", "run_cancelled"),
+    ("failed", "permission_denied", None, "failed", "run_failed"),
+    ("completed", "max_rounds", None, "incomplete", "max_rounds"),
+])
+def test_head_decision_accepts_other_terminal_outcomes_at_zero_cutoff(
+    layout, status, stop, phase, outcome, reason,
+):
+    private, public = layout
+    _registered_run(layout)
+    expected_id = _fixture_decision_id([
+        "approval-workflow-v1", "initial", "run-1", _HASH, 0, status, stop, phase,
+    ])
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
+        _seed_published_head(writer, traffic=False)
+        with writer:
+            body = _rewrite_head_settlement(writer, 0, lambda value: value.update(
+                id=expected_id, cutoff=0, status=status, stop_reason=stop, deadline_phase=phase,
+                objective_outcome=outcome, assessment="incomplete", reason=reason, reasons=[reason],
+            ))
+            writer.execute("UPDATE decisions SET id=?,body=?", (
+                expected_id, json.dumps(body, sort_keys=True, indent=4).encode(),
+            ))
+            writer.execute("UPDATE runs SET current=?,cutoff=0", (expected_id,))
+            writer.execute("UPDATE public_reports SET meta=json_set(meta,'$.decision_id',?)", (
+                expected_id,
+            ))
+    before = _entries(public)
+    assert _resume_registered(layout).state == "published_validation_required"
+    assert _entries(public) == before
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+
+@pytest.mark.parametrize("head", [0, 1], ids=["first", "correction"])
+@pytest.mark.parametrize("damage", [
+    "bad_body", "duplicate_key", "scalar_body", "different_nested_type", "different_order",
+    "wrong_version", "wrong_run", "wrong_criteria", "wrong_outcome", "wrong_phase",
+    "wrong_decision_id", "missing_cutoff", "negative_cutoff", "boolean_cutoff", "float_cutoff",
+    "different_cutoff", "compound",
+])
+def test_head_decision_rejects_inconsistent_body_and_cutoff(layout, head, damage):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    decision_id = (_FIRST_DECISION, _CORRECTED_DECISION)[head]
+    with closing(sqlite3.connect(path)) as writer:
+        first = _seed_published_head(writer)
+        report, markdown = first if head == 0 else _seed_corrected_head(writer, first[0])
+        with writer:
+            if damage in ("bad_body", "duplicate_key", "scalar_body", "compound"):
+                body = {
+                    "bad_body": b"[]",
+                    "duplicate_key": json.dumps(json.loads(report)["settlement"]).replace(
+                        '"cutoff": 1', '"cutoff": 1, "cutoff": 1', 1,
+                    ),
+                    "scalar_body": 3.5, "compound": b"invalid JSON",
+                }[damage]
+                writer.execute("UPDATE decisions SET body=? WHERE id=?", (body, decision_id))
+                if damage == "compound":
+                    writer.execute(
+                        "UPDATE public_reports SET markdown=? WHERE revision=?",
+                        (markdown + b" ", head),
+                    )
+            elif damage in ("different_nested_type", "different_order"):
+                stored, embedded = (
+                    ([{"key": True}], [{"key": 1}]) if damage == "different_nested_type"
+                    else (["first", "second"], ["second", "first"])
+                )
+                body = _rewrite_head_settlement(writer, head, lambda value: value.update(
+                    work_items=embedded,
+                ))
+                body["work_items"] = stored
+                writer.execute(
+                    "UPDATE decisions SET body=? WHERE id=?", (json.dumps(body), decision_id),
+                )
+            elif damage == "wrong_decision_id":
+                wrong_id = "a" * 64
+                body = _rewrite_head_settlement(
+                    writer, head, lambda value: value.update(id=wrong_id),
+                )
+                writer.execute(
+                    "UPDATE public_reports SET meta=json_set(meta,'$.decision_id',?) "
+                    "WHERE revision=?",
+                    (wrong_id, head),
+                )
+                writer.execute(
+                    "UPDATE decisions SET id=?,body=? WHERE id=?",
+                    (wrong_id, json.dumps(body), decision_id),
+                )
+                writer.execute("UPDATE runs SET current=?", (wrong_id,))
+            elif damage in ("missing_cutoff", "negative_cutoff", "different_cutoff"):
+                cutoff = {
+                    "missing_cutoff": None, "negative_cutoff": -1, "different_cutoff": 2,
+                }[damage]
+                writer.execute("UPDATE runs SET cutoff=?", (cutoff,))
+            else:
+                field, wrong_value = {
+                    "wrong_version": ("version", "csv-summary-v2"),
+                    "wrong_run": ("run", "foreign-run"),
+                    "wrong_criteria": ("criteria_hash", "a" * 64),
+                    "wrong_outcome": ("objective_outcome", "failed"),
+                    "wrong_phase": ("deadline_phase", "review"),
+                    "boolean_cutoff": ("cutoff", True),
+                    "float_cutoff": ("cutoff", 1.0),
+                }[damage]
+                body = _rewrite_head_settlement(
+                    writer, head, lambda value: value.update({field: wrong_value}),
+                )
+                writer.execute(
+                    "UPDATE decisions SET body=? WHERE id=?", (json.dumps(body), decision_id),
+                )
+            if damage != "compound":
+                found_id, _ = initialization._published_head(writer, "run-1", head)
+                assert found_id == ("a" * 64 if damage == "wrong_decision_id" else decision_id)
+    public_before = _entries(public)
+    expected = "publication_metadata_invalid" if damage == "compound" else _MISMATCH
+    result = _resume_registered(layout)
+    assert (result.state, result.error_code) == ("rejected", expected)
+    private_after = _entries(private)
+    assert _resume_registered(layout) == result
+    assert _complete_registration(layout) == registered
+    assert _entries(private) == private_after
+    assert _entries(public) == public_before
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+        (result.event_id, expected),
+    ]
+
+
+def test_head_decision_checks_first_cutoff_without_requiring_non_head_report_hash(layout):
+    private, public = layout
+    _registered_run(layout)
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
+        report, markdown = _seed_published_head(writer)
+        _seed_corrected_head(writer, report)
+        with writer:
+            writer.execute(
+                "UPDATE public_reports SET markdown=? WHERE revision=0", (markdown + b" ",),
+            )
+        before = _entries(public)
+        accepted = _resume_registered(layout)
+        assert accepted.state == "published_validation_required"
+        assert _entries(public) == before
+        with writer:
+            writer.execute(
+                "UPDATE decisions SET body=json_set(body,'$.cutoff',0) WHERE id=?",
+                (_FIRST_DECISION,),
+            )
+        damaged = _entries(public)
+        assert _resume_registered(layout) == accepted
+        denied = _resume_registered(layout, operation_key="check-initial-cutoff")
+        assert (denied.generation, denied.state, denied.error_code) == (2, "rejected", _MISMATCH)
+        assert _entries(public) == damaged
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
+        (denied.event_id, _MISMATCH),
+    ]
+
+
+def test_head_decision_wal_change_retries_same_resume_without_audit(layout, monkeypatch):
+    private, public = layout
+    path = public / "run.sqlite3"
+    registered = _registered_run(layout)
+    event = _event("run-1", 1, "resume")
+    copy_snapshot = initialization.copy_wal_snapshot
+    repaired = []
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        report, _ = _seed_published_head(writer)
+        _seed_corrected_head(writer, report)
+        with writer:
+            writer.execute("UPDATE runs SET cutoff=2")
+
+        def repair_after_copy(*args):
+            snapshot = copy_snapshot(*args)
+            with writer:
+                writer.execute("UPDATE runs SET cutoff=1")
+            repaired.append(_entries(public))
+            return snapshot
+
+        with monkeypatch.context() as patch:
+            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
+            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+                _resume_registered(layout)
+        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
+        assert _query(private, "SELECT * FROM approval_audit") == []
+        assert _entries(public) == repaired[0]
+        result = _resume_registered(layout)
+        assert (result.event_id, result.state) == (event, "published_validation_required")
+        assert _resume_registered(layout) == result
+        assert _complete_registration(layout) == registered
+        assert _entries(public) == repaired[0]
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 

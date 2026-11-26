@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 02:01 KST (UTC+09:00)
+수정 일시: 2026-11-27 02:10 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -586,3 +586,28 @@ git diff --check
 ```
 
 선택한 헤드의 두 BLOB 원문이 메타데이터의 해시와 일치하는지 확인했다. 결정 본문·마감·부모 이력·비헤드 리비전 및 기타 공개 증거, 비공개 확정 후보와의 대조, 예약·게시 쓰기·실행기·대상 연동은 후속이다. 다른 환경과 라이브 백업을 통한 복원, 전체 스위트, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `7ff39a5`를 비차단 승인했다. 같은 DB에서 메타데이터의 해시와 BLOB을 함께 바꿔 내부 해시를 맞출 수 있다. 비헤드 이력이 손상되어도 선택한 헤드의 해시 검사는 통과할 수 있다. 헤드의 자체 해시는 독립 원본 또는 비공개 확정 후보의 대조를 대신하지 않는다.
+
+### 11월 27일 — 게시 헤드 결정 본문과 승인 마감의 대조
+
+인수 기준은 기존 읽기 전용 재개 스냅샷에서 선택 결정 행의 실행 귀속·규칙셋·기준 해시를 대조하고, 보고서에 내장된 결정과 저장 본문을 중첩 키·배열 순서·JSON 타입과 값까지 비교하는 것이다. 공개 종료·판정의 관계와 최초·정정 ID 식을 적용하고, 헤드의 마감을 `runs.cutoff` 및 정정일 때 최초 결정의 마감과 대조한다. 승인 마감을 공개 수신증 순번에 연결하지 않는다. 헤드의 메타데이터·해시 오류가 결정과 마감 투영 오류보다 우선한다. 합성 SQLite의 정상 최초·정정 및 분리 복원본에서는 보관한 바이트와 대조한다. 안정된 거부는 같은 키에서 감사 한 건으로 확정하며, WAL 변경은 같은 키로 재시도한다. 두 경로에서 공개 원본·사이드카와 비공개 등록을 보존한다. 관련 기존 헤드 해시·WAL·회고 본문 대조 시험과 저장 테스트 전략을 확인했다. 이 단계에서도 `published_validation_required`를 유지한다. 전체 부모 이력, 항목 및 비공개 후보 검증과 실행기 연결은 후속이다. [조회 계약](../engineering/settlement-lookup-design.md#게시-경계와-읽기-스냅샷) · [승인 결정 식](../engineering/settlement-approval-design.md#결정-id와-운영자-정정)
+
+구현은 기준 `7ff39a5`의 헤드 메타데이터·두 BLOB 해시 검사 뒤 같은 공개 읽기 트랜잭션에서 실행된다. 기존 회고와 엄격한 JSON 동등성 비교를 공유한다. 조회한 결정 본문의 JSON을 다시 쓰지 않으며 원본 BLOB의 직렬화도 바꾸지 않는다. 정상 최초·정정의 결정 식과 정정의 공개 참조를 확인한다. 최초 리비전에서 읽는 과거 값은 실행에 귀속된 최초 결정의 마감 연결에 한정한다. 과거 리비전의 Markdown만 바꾼 사례는 부분 검증을 통과했고, 그 최초 결정의 마감도 다르게 바꾸면 새 재개 키에서 거부했다. [저장 검증](../../src/base_harness/approval_initialization.py) · [승인 재개 계약](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 7ff39a5 src prompts`를 임시 디렉터리에 풀고 해당 `src`를 `PYTHONPATH`에 지정해 첫 명령을 실행하면 31건 실패·11건 통과다. 수정본의 같은 선택 42건과 관련 저장·조회 회귀 449건이 통과했다. 최초·정정에서 중복 키, 배열 순서·타입, 결정 규칙셋·기준·판정·ID나 마감이 달라도 헤드 해시만 맞추면 기준 구현은 일부 손상을 통과시켰다. 두 형식의 원문과 본문은 등록된 원본 및 원래 경로를 치운 닫힌 SQLite 사본에서 고정 입력과 일치했다. 최초·정정 거부에서 메타데이터 오류 우선순위, 비공개 등록과 공개 원본 바이트 보존, 동일 키 확정 결과 재전송과 단일 감사를 확인했다. 복제 직후 경쟁자가 마감을 고친 WAL에서는 미결 사건을 보존했고, 같은 키 재시도의 감사 증가는 없었다. [회귀 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k 'test_head_decision or test_head_blob_hashes_preserve'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/report/revision_view.py tests/test_approval_initialization.py
+.venv/bin/ruff check --ignore E501 src/base_harness/report/retrospective_accounting.py
+git diff --check
+```
+
+회고 파일 Ruff 실행에서는 기존 줄 길이 지적을 제외했다. 직전 리비전에 대한 실제 부모 연결과 전체 부모 이력, 비헤드 BLOB과 결정의 전체 내용, 항목별 판정 근거와 공개 증거 투영, 비공개 후보·예약 및 실행기·대상·제공자 연결은 미검증이다. 라이브 백업 복원, 다른 SQLite 빌드·파일시스템, 전체 스위트와 수정본의 독립 Claude 검토도 미검증이다.

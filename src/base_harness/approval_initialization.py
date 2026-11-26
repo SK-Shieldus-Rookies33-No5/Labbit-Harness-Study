@@ -25,7 +25,13 @@ from base_harness.traffic.store import (
     prepare_traffic_schema,
     validate_approval_traffic_schema,
 )
+from base_harness.types import EngineStopReason
 
+_APPROVAL_STOPS = frozenset(reason.value for reason in EngineStopReason)
+_APPROVAL_FAILURE_STOPS = frozenset({
+    "planner_error", "planner_aborted", "worker_failed", "model_exchange_capture_failed",
+    "permission_denied",
+})
 _MISMATCH = "publication_projection_mismatch"
 _PRIVATE_DB = "approval-workflow.sqlite3"
 _APPLICATION_ID = 0x42484150
@@ -866,13 +872,126 @@ def _published_head(db, run, head):
     return decision_id, document
 
 
-def _validate_published_references(db, run, current, decision_id, document):
+def _read_decision(db, run, decision_id):
     from base_harness.report.revision_view import _decode_json
 
-    if current != decision_id or document["settlement"].get("run") != run or db.execute(
-        "SELECT 1 FROM main.decisions WHERE id=? AND run=? COLLATE BINARY", (decision_id, run),
-    ).fetchone() is None:
+    row = db.execute(
+        "SELECT parent, CASE WHEN typeof(body) IN ('text','blob') "
+        "AND length(CAST(body AS BLOB))<=? THEN CAST(body AS BLOB) END "
+        "FROM main.decisions WHERE id=? COLLATE BINARY AND run=? COLLATE BINARY",
+        (MAX_REPORT, decision_id, run),
+    ).fetchone()
+    if row is None or row[1] is None:
         raise _PublicPathMismatch
+    try:
+        return row[0], _decode_json(row[1])
+    except RevisionReadError as exc:
+        raise _PublicPathMismatch from exc
+
+
+def _validate_decision_outcome(decision, corrected):
+    status = decision.get("status")
+    stop = decision.get("stop_reason")
+    phase = decision.get("deadline_phase")
+    outcome = decision.get("objective_outcome")
+    if "deadline_phase" not in decision or not isinstance(stop, str) or stop not in _APPROVAL_STOPS:
+        raise _PublicPathMismatch
+    if stop == "deadline_exceeded":
+        valid = (status, outcome) == ("completed", "incomplete") and phase in (
+            "run", "assessment", "review",
+        )
+    elif phase is not None:
+        valid = False
+    elif stop == "planner_completed":
+        valid = status == "completed" and outcome in ("achieved", "incomplete")
+    elif stop == "cancelled":
+        valid = (status, outcome) == ("cancelled", "cancelled")
+    elif stop in _APPROVAL_FAILURE_STOPS:
+        valid = (status, outcome) == ("failed", "failed")
+    else:
+        valid = (status, outcome) == ("completed", "incomplete")
+    assessment = "complete" if outcome == "achieved" else "incomplete"
+    if not valid or decision.get("assessment") != assessment or (
+        corrected and (stop, outcome) != ("planner_completed", "incomplete")
+    ):
+        raise _PublicPathMismatch
+
+
+def _validate_initial_cutoff(db, run, cutoff):
+    from base_harness.report.revision_view import _decode_json
+
+    row = db.execute(
+        "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END "
+        "FROM main.public_reports WHERE revision=0", (MAX_EVENT,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise _PublicPathMismatch
+    try:
+        meta = _decode_json(row[0])
+    except RevisionReadError as exc:
+        raise _PublicPathMismatch from exc
+    first_id = meta.get("decision_id")
+    if (
+        not isinstance(first_id, str) or not first_id or meta.get("run_id") != run
+        or type(meta.get("revision")) is not int or meta["revision"] != 0
+    ):
+        raise _PublicPathMismatch
+    parent, first = _read_decision(db, run, first_id)
+    if parent != "" or first.get("id") != first_id or first.get("run") != run or (
+        type(first.get("cutoff")) is not int or first["cutoff"] != cutoff
+    ):
+        raise _PublicPathMismatch
+
+
+def _validate_published_decision(
+    db, run, head, criteria_hash, current, cutoff, decision_id, embedded,
+):
+    from base_harness.report.revision_view import _json_equal
+
+    if current != decision_id or type(cutoff) is not int or cutoff < 0:
+        raise _PublicPathMismatch
+    parent, decision = _read_decision(db, run, decision_id)
+    try:
+        matches = _json_equal(decision, embedded)
+    except RecursionError as exc:
+        raise _PublicPathMismatch from exc
+    if (
+        not matches or decision.get("run") != run
+        or decision.get("version") != APPROVAL_WORKFLOW_VERSION
+        or decision.get("criteria_hash") != criteria_hash
+        or type(decision.get("cutoff")) is not int or decision["cutoff"] != cutoff
+        or decision.get("parent", parent) != parent
+    ):
+        raise _PublicPathMismatch
+
+    corrected = head != 0
+    _validate_decision_outcome(decision, corrected)
+    if corrected:
+        correction = decision.get("correction")
+        if (
+            not isinstance(parent, str) or not parent or parent == decision_id
+            or not isinstance(correction, dict) or correction.get("kind") != "operator_downgrade"
+            or not isinstance(request_id := correction.get("request_id"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", request_id) is None
+            or not _sha256_text(correction.get("note_sha256"))
+        ):
+            raise _PublicPathMismatch
+        inputs = ["correction", run, parent, request_id]
+        _validate_initial_cutoff(db, run, cutoff)
+    else:
+        if parent != "" or decision.get("correction") is not None:
+            raise _PublicPathMismatch
+        inputs = [
+            "initial", run, criteria_hash, cutoff, decision["status"], decision["stop_reason"],
+            decision["deadline_phase"],
+        ]
+    if identity([APPROVAL_WORKFLOW_VERSION, *inputs]) != decision_id:
+        raise _PublicPathMismatch
+
+
+def _validate_published_references(db, run, document):
+    from base_harness.report.revision_view import _decode_json
+
     if db.execute("SELECT 1 FROM main.capture_script_elements LIMIT 1").fetchone():
         raise _PublicPathMismatch
 
@@ -941,7 +1060,12 @@ def _validate_committed_baseline(db, catalog, run, criteria, criteria_hash, *, d
         raise _PublicPathMismatch
     _validate_public_schema(db, catalog)
     if published is not None:
-        _validate_published_references(db, run, rows[0][4], *published)
+        decision_id, document = published
+        current, cutoff = rows[0][4:]
+        _validate_published_decision(
+            db, run, head, criteria_hash, current, cutoff, decision_id, document["settlement"],
+        )
+        _validate_published_references(db, run, document)
         return "published_validation_required"
     if rows[0][4:] != (None, None):
         raise _PublicPathMismatch
