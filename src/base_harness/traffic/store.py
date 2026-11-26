@@ -101,6 +101,121 @@ class TrafficEntry:
         return self.status_code
 
 
+def prepare_traffic_schema(db: sqlite3.Connection) -> None:
+    """Prepare traffic tables and versions within the caller's write transaction.
+
+    The caller acquires the write lock (e.g. BEGIN IMMEDIATE) and owns the
+    connection, journal configuration, commit, and rollback.
+    """
+    if not db.in_transaction:
+        raise RuntimeError("traffic schema preparation requires an active write transaction")
+
+    user_version_row = db.execute("PRAGMA user_version").fetchone()
+    user_version = int(user_version_row[0]) if user_version_row else 0
+    if user_version not in (0, TRAFFIC_DB_USER_VERSION):
+        raise TrafficSchemaError(
+            f"unsupported SQLite user_version {user_version}; "
+            f"expected {TRAFFIC_DB_USER_VERSION}"
+        )
+
+    tables = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    has_meta = "traffic_meta" in tables
+    has_entries = "traffic_entries" in tables
+
+    if has_entries and not has_meta:
+        raise TrafficSchemaError(
+            "existing traffic_entries table is missing traffic_meta schema version"
+        )
+
+    if has_meta:
+        version_row = db.execute(
+            "SELECT value FROM traffic_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if version_row is None:
+            if has_entries:
+                raise TrafficSchemaError(
+                    "existing traffic_meta table is missing 'schema_version'"
+                )
+        elif version_row[0] != TRAFFIC_DB_SCHEMA_VERSION:
+            raise TrafficSchemaError(
+                f"unsupported traffic schema version {version_row[0]!r}; "
+                f"expected {TRAFFIC_DB_SCHEMA_VERSION!r}"
+            )
+
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS traffic_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS traffic_entries (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            intent_id TEXT NOT NULL DEFAULT '',
+            worker_run_id TEXT NOT NULL DEFAULT '',
+            transaction_id TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'tool',
+            created_at TEXT NOT NULL,
+            method TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            status_code INTEGER,
+            record_json TEXT NOT NULL,
+            UNIQUE (run_id, worker_run_id, transaction_id)
+        )
+        """
+    )
+    columns = {
+        row[1]
+        for row in db.execute("PRAGMA table_info(traffic_entries)").fetchall()
+    }
+    if not _EXPECTED_COLUMNS.issubset(columns):
+        missing = sorted(_EXPECTED_COLUMNS - columns)
+        raise TrafficSchemaError(
+            f"traffic_entries table is missing required columns: {missing}"
+        )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS capture_script_elements "
+        "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
+        "ON traffic_entries (run_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_traffic_run_intent_seq "
+        "ON traffic_entries (run_id, intent_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_traffic_run_worker_seq "
+        "ON traffic_entries (run_id, worker_run_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_traffic_run_tx "
+        "ON traffic_entries (run_id, transaction_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_traffic_run_source_seq "
+        "ON traffic_entries (run_id, source, seq)"
+    )
+    db.execute(
+        """
+        INSERT OR IGNORE INTO traffic_meta (key, value)
+        VALUES ('schema_version', ?)
+        """,
+        (TRAFFIC_DB_SCHEMA_VERSION,),
+    )
+    db.execute(f"PRAGMA user_version = {TRAFFIC_DB_USER_VERSION}")
+
+
 class TrafficStore:
     """Thread-safe SQLite durable store for masked, correlated, bounded HTTP traffic."""
 
@@ -324,112 +439,9 @@ class TrafficStore:
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
-            user_version_row = self._conn.execute("PRAGMA user_version").fetchone()
-            user_version = int(user_version_row[0]) if user_version_row else 0
-            if user_version not in (0, TRAFFIC_DB_USER_VERSION):
-                raise TrafficSchemaError(
-                    f"unsupported SQLite user_version {user_version}; "
-                    f"expected {TRAFFIC_DB_USER_VERSION}"
-                )
-
-            tables = {
-                row[0]
-                for row in self._conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                ).fetchall()
-            }
-            has_meta = "traffic_meta" in tables
-            has_entries = "traffic_entries" in tables
-
-            if has_entries and not has_meta:
-                raise TrafficSchemaError(
-                    "existing traffic_entries table is missing traffic_meta schema version"
-                )
-
-            if has_meta:
-                version_row = self._conn.execute(
-                    "SELECT value FROM traffic_meta WHERE key = 'schema_version'"
-                ).fetchone()
-                if version_row is None:
-                    if has_entries:
-                        raise TrafficSchemaError(
-                            "existing traffic_meta table is missing 'schema_version'"
-                        )
-                elif version_row[0] != TRAFFIC_DB_SCHEMA_VERSION:
-                    raise TrafficSchemaError(
-                        f"unsupported traffic schema version {version_row[0]!r}; "
-                        f"expected {TRAFFIC_DB_SCHEMA_VERSION!r}"
-                    )
-
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS traffic_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    )
-                    """
-                )
-                self._conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS traffic_entries (
-                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                        run_id TEXT NOT NULL,
-                        intent_id TEXT NOT NULL DEFAULT '',
-                        worker_run_id TEXT NOT NULL DEFAULT '',
-                        transaction_id TEXT NOT NULL,
-                        source TEXT NOT NULL DEFAULT 'tool',
-                        created_at TEXT NOT NULL,
-                        method TEXT NOT NULL DEFAULT '',
-                        url TEXT NOT NULL DEFAULT '',
-                        status_code INTEGER,
-                        record_json TEXT NOT NULL,
-                        UNIQUE (run_id, worker_run_id, transaction_id)
-                    )
-                    """
-                )
-                columns = {
-                    row[1]
-                    for row in self._conn.execute("PRAGMA table_info(traffic_entries)").fetchall()
-                }
-                if not _EXPECTED_COLUMNS.issubset(columns):
-                    missing = sorted(_EXPECTED_COLUMNS - columns)
-                    raise TrafficSchemaError(
-                        f"traffic_entries table is missing required columns: {missing}"
-                    )
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS capture_script_elements "
-                    "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
-                    "ON traffic_entries (run_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_intent_seq "
-                    "ON traffic_entries (run_id, intent_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_worker_seq "
-                    "ON traffic_entries (run_id, worker_run_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_tx "
-                    "ON traffic_entries (run_id, transaction_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_source_seq "
-                    "ON traffic_entries (run_id, source, seq)"
-                )
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO traffic_meta (key, value)
-                    VALUES ('schema_version', ?)
-                    """,
-                    (TRAFFIC_DB_SCHEMA_VERSION,),
-                )
-                self._conn.execute(f"PRAGMA user_version = {TRAFFIC_DB_USER_VERSION}")
+                prepare_traffic_schema(self._conn)
                 self._conn.execute("COMMIT")
             except Exception:
                 with suppress(sqlite3.Error):
