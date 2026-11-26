@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 07:02 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:12 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1550,3 +1550,28 @@ git diff --check
 ```
 
 Python 3.12.14·SQLite 3.53.1에서 회귀 1,128건과 Ruff가 통과했다. 아키텍처 검사는 기준 실패 두 건과 29건 통과를 재현했다. 운영자 승인 해시의 권위 확인, 비공개 후보 복사·감사, 평가 범위 및 마스킹·매니페스트, 평가 실행과 서비스 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `2c5e397`을 비차단 승인했다. 회귀 1,128건, 기준 아키텍처 실패 두 건, 분리 사본의 고정 해시·선택 결정·부분 공급·파일 불변을 재현했다. 하향 정정에서도 원본 종료 사실은 `completed`와 빈 `unfinished`일 수 있어 종료 사실만으로 선택 리비전의 목표 달성을 알 수 없다. 읽기 경계는 일시적인 `TrafficStoreBusy`도 고정 `assessment_source_invalid`로 전달한다. 이 분류만으로 운영 실패나 승인 거부를 확정할 근거는 없다.
+
+### 11월 27일 — 평가 입력의 비공개 원본 고정
+
+인수 기준은 평가 전용 호출자 소유 디렉터리에서 닫힌 SQLite 또는 완성된 백업의 바이트를 쓰기 제한 사본으로 설치하는 것이다. 기대 전체 해시·실행·선택 리비전을 임시 사본과 설치 사본에서 기존 읽기 검증기로 대조한다. 중단·교체·충돌에서 미완성 사본을 반환하지 않으며 동일 키·동일 입력 재전송은 기존 검증 사본을 사용한다. 다른 입력이나 기존 파일·부적합 접근 권한은 거부하고 원본·기존 사본을 보존한다. 닫힌 본체와 백업을 원본 경로에서 분리해 검증한다. 호출자 기대 해시는 바이트 결속이며 운영자 승인 권위·감사·평가 생성은 별개다. 선택 결정의 판정은 종료 사실과 분리해 보존하고 후속 소비자의 귀속 규칙을 원장에 명시한다.
+
+`freeze_assessment_source`는 접근 제한된 기존 디렉터리에서 소유자 전용 임시 사본을 만든다. 원본 이름과 열린 파일의 귀속을 대조하면서 전체 바이트를 복사하고 SHA-256을 확인한다. 기존 읽기 검증기로 사본의 전체 해시·실행·리비전을 확인한 뒤 복사본과 결속 파일을 읽기 전용으로 동기화하고 한 디렉터리로 설치한다. 디렉터리 동기화 후 설치본을 재검증한다. 같은 키는 바이트 해시·실행·리비전이 일치할 때만 재사용한다. 선택 결정의 `objective_outcome`는 읽기 결과에 포함하며, 원본 종료 사실과 별개로 보존한다. [평가 상세의 원본 고정 계약](../engineering/settlement-assessment-design.md#입력-자격과-원본-고정)
+
+닫힌 본체와 WAL 백업에서 보관 파일의 전체 바이트·해시, 최초·정정 결정과 종료 사실을 확인했다. 같은 종료 사실에서도 최초 `achieved`와 정정 `incomplete`가 유지됐다. 원본 경로를 제거하고 고정 자료를 다른 디렉터리에 옮긴 뒤 같은 키로 읽었다. 원본과 비공개 저장 디렉터리 교체, 쓰기 모드와 심링크·하드 링크, 다른 결속·기존 슬롯·파일 손상 및 동일/상이 입력 경합을 대조했다. 복사 도중과 설치 직전·직후의 프로세스 강제 종료, 설치 뒤 응답 오류에서 불완전 사본은 반환되지 않았으며 설치본이 있으면 동일 입력의 재시도에서 보존됐다. 처리한 오류는 고정 입력 오류이며 재시도 가능 여부나 승인 상태를 영속화하지 않는다. 강제 종료가 남긴 비공개 임시 사본은 고정 경로에서 읽지 않는다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_source.py tests/test_assessment_source_store.py tests/test_approval*.py \
+  tests/test_revision_views.py tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{assessment_source,assessment_source_store}.py \
+  tests/test_assessment_source_store.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 회귀 1,151건과 Ruff가 통과했다. 아키텍처 검사에서는 기준 실패 두 건과 29건 통과를 재현했다. 충돌 시험은 소유자 전용 디렉터리와 잠금을 따르는 호출을 대상으로 한다. 전원 장애, 권한이 있는 프로세스의 잠금 밖 개입, 남은 임시 자료의 운영 정리, 실제 승인 권위·감사·범위·마스킹·평가 실행과 제공자 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.

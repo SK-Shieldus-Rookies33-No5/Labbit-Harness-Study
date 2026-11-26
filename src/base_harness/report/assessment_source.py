@@ -51,6 +51,7 @@ class AssessmentSource:
     decision_id: str
     status: str
     stop_reason: str
+    objective_outcome: str
     required_work_ids: tuple[str, ...]
     unfinished: tuple[str, ...]
     evidence: tuple[AssessmentSourceEvidence, ...]
@@ -318,7 +319,8 @@ def _read_source(db, run, revision, expected_hash):
     )
     return AssessmentSource(
         run, revision, expected_hash, version, decision["id"], decision["status"],
-        decision["stop_reason"], tuple(sorted(declared)), tuple(unfinished), tuple(ordered),
+        decision["stop_reason"], decision["objective_outcome"],
+        tuple(sorted(declared)), tuple(unfinished), tuple(ordered),
         tuple(omitted),
     )
 

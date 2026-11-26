@@ -1,6 +1,6 @@
 # 닫힌 실행 아카이브의 오프라인 평가 상세 설계
 작성 일시: 2026-11-26 19:18 KST (UTC+09:00)
-수정 일시: 2026-11-26 20:25 KST (UTC+09:00)
+수정 일시: 2026-11-27 07:11 KST (UTC+09:00)
 
 코드 기준은 `fb3584e`다. 첫 3자 독립 검토 대상은 `8990556`, Claude 재검토 대상은 `ec5251a`에 고정한 `c218bbf`다. 형제 계약의 상태 저장·조회 및 승인 투영은 `ec5251a`를, 호출 종료 확정은 `791b80b`를 기준으로 삼는다. 운영자가 승인한 원본의 선택 리비전을 읽고 그 종료 사실과 공개 증거를 별도 평가에 귀속시키는 구현 전 설계다. 아래의 인수 계획은 기수집 공개 기록과 합성 픽스처를 사용한다. 평가 범위는 그 자료의 읽기·검증·투영·정산과 닫힌 DB 복원이다. [정산 리팩토링 제안](../reviews/settlement-refactoring.md) · [승인 실행 명세](../reviews/approval-settlement-workflow.md) · [오프라인 평가 명세](../reviews/reviewed-evidence-settlement.md) · [승인 상세](settlement-approval-design.md) · [공통 게시](settlement-publication-design.md)
 
@@ -32,6 +32,10 @@
 5. 가져오기는 원본 승인 범위와 운영자가 지정한 평가 범위의 교집합을 확정한다. 치환된 실제 범위와 각 사본의 포함 여부는 비공개로 검사한다. 증거마다 원본 실행, 기록 생산 워커 또는 명시된 실행 단위 귀속, 선택 리비전에서의 가시성, 범위와 공개 해시를 검증한다. 조회가 부분적이면 보고서에 기록한다. 필수 작업 이력이나 선택 결정에 대한 귀속이 불명확하면 입력을 거부한다. 자격을 갖춘 원본에서 일부 증거 종류의 조회 완전성을 확인할 수 없는 경우에는 누락으로 투영한다.
 
 실패가 겹치면 순서대로 `assessment_config_conflict`, `assessment_capture_disabled` (`HARNESS_CAPTURE_MODEL_EXCHANGES=0`), `assessment_source_invalid`, `assessment_secret_registry_invalid`, `assessment_budget_invalid`, `plan_rejected`, `plan_unavailable` 중 첫 사유를 `assessment_setup_failed`와 반환한다. 승인 전 취소의 종료 코드는 `130`이다. 이 단계의 거부와 취소는 실행 ID 없는 비공개 감사에서 추적한다. 계획 작성과 독립 검토, 검사와 감사 확정이 모두 성공해야 평가 ID 및 DB를 생성한다.
+
+`freeze_assessment_source()`는 호출자가 이미 마련한 접근 제한 디렉터리에서 고정 저장만 수행한다. 키에 기대 파일 해시·실행 ID·리비전을 묶는다. 임시 사본과 설치 사본을 기존 읽기 검증기로 검사하고, 설치된 사본이 유효하면 원본 경로가 없어도 같은 결속으로 재조회한다. 확인된 사본과 결속을 한 디렉터리로 설치하며 소유자 전용 모드와 디렉터리 잠금을 사용한다. 강제 중단으로 남은 비공개 임시 디렉터리는 고정 사본으로 조회하지 않는다. 호출자가 제공한 해시의 승인 권위 확인·입력 감사·봉투 직전의 재대조는 후속 호출자의 책임이다.
+
+선택 리비전의 원본 목표 결과는 검증된 결정의 `objective_outcome`에서 읽는다. 승인 하향 정정 뒤에도 `completed / planner_completed`와 빈 `unfinished`를 보존할 수 있으므로, 후속 소비자는 고정 파일 해시·실행·리비전·선택 결정 ID에 귀속된 판정을 사용한다. `source_terminal_facts` 계약은 종료 상태·사유·작업 집합으로 유지한다. 이 사실들은 원본 종료와 평가 가능성의 입력이며 원본 판정이나 별도 평가의 달성을 확정하지 않는다.
 
 ### 필수 작업 매핑
 
