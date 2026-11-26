@@ -141,6 +141,29 @@ def test_inventory_recognizes_single_argument_get_template_functions():
     assert "private-marker-123" not in json.dumps(data)
 
 
+@pytest.mark.parametrize("source", [
+    'const labels = ["GET", `/api/accounts/${Yi(accountId)}`];',
+    'const labels = ("GET", `/api/accounts/${encodeURIComponent(accountId)}`);',
+])
+def test_inventory_does_not_promote_unrelated_get_literal_pairs(source):
+    store = TransactionStore()
+    bundle = record(
+        "bundle", "https://bank.example/app.js", source, "application/javascript",
+    )
+    store.add("worker", bundle)
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    ).content)
+    assert not any(row["method"] == "GET" for row in data["endpoints"])
+    assert data["analysis_status"] == "completed"
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    assert _extract_bola_api_candidates(
+        [("inventory-call", data)], {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    ) == ((), 0)
+
+
 @pytest.mark.parametrize("expression", [
     "encodeURIComponent(accountId, otherId)",
     "encodeURIComponent(accountId + otherId)",

@@ -22,14 +22,18 @@ _JS_LITERAL = re.compile(
     r"(?P<quote>['\"`])(?:(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) )?"
     r"(?P<path>/[A-Za-z0-9_./{}%-]{1,250})(?P=quote)"
 )
+_JS_GET_CALL = (
+    r"(?<![A-Za-z0-9_$])[A-Za-z_$][A-Za-z0-9_$]{0,63}\s{0,16}\(\s{0,16}"
+)
 _JS_GET_TEMPLATE = re.compile(
-    r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
+    _JS_GET_CALL + r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
 )
 _JS_TEMPLATE_ID = re.compile(
     r"\$\{[A-Za-z_$][A-Za-z0-9_$]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\}"
 )
 _JS_DYNAMIC_GET = re.compile(
-    r"['\"]GET['\"]\s*,\s*(?:`/[^`]{1,250}`|['\"]/[^'\"]{1,250}['\"]\s*\+)"
+    _JS_GET_CALL
+    + r"['\"]GET['\"]\s*,\s*(?:`/[^`]{1,250}`|['\"]/[^'\"]{1,250}['\"]\s*\+)"
 )
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
 _MAX_BODY_CHARS = 1_000_000
