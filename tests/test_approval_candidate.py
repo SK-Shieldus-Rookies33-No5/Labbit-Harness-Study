@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from base_harness import approval_candidate_store
 from base_harness.approval_candidate import (
     ApprovalCandidateError,
     ApprovalCandidateTrafficRow,
@@ -18,6 +19,7 @@ from base_harness.approval_candidate import (
 )
 from base_harness.approval_candidate_store import (
     ApprovalCandidatePreparation,
+    prepare_initial_approval_candidate,
     record_initial_approval_candidate_failure,
     restore_initial_approval_candidate,
     store_initial_approval_candidate,
@@ -661,3 +663,219 @@ _record_failure(store, preparation, candidate)
         }
         assert db.execute("SELECT * FROM approval_audit").fetchall() == []
     assert _entries(public_dir) == before
+
+
+def test_prepare_boundary_freezes_once_and_replays_success(tmp_path):
+    candidate = _fixture()
+    store, context, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(public_dir)
+    observations = []
+
+    def freeze(db):
+        observations.append(db.in_transaction)
+        assert db.execute("SELECT state FROM approval_runs").fetchone() == ("registered",)
+        return context, candidate
+
+    prepared = prepare_initial_approval_candidate(store, freeze)
+    persisted = _entries(private_path.parent)
+    assert prepare_initial_approval_candidate(store, freeze) == prepared
+    assert observations == [True, True]
+    assert _entries(private_path.parent) == persisted
+    assert _entries(public_dir) == before
+    with store._transaction() as db:
+        assert _failure_rows(db) == set()
+        assert restore_initial_approval_candidate(db, _RUN) == prepared
+        assert db.execute("SELECT * FROM approval_audit").fetchall() == []
+
+
+def test_prepare_boundary_audits_only_actual_storage_failure(tmp_path):
+    candidate = _fixture()
+    invalid = _rewrite(candidate, markdown=b"no anchors")
+    store, context, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    claimed = ApprovalCandidateError(_MARKDOWN)
+
+    def claimed_failure(db):
+        raise claimed
+
+    with pytest.raises(ApprovalCandidateError) as unverified:
+        prepare_initial_approval_candidate(store, claimed_failure)
+    assert unverified.value is claimed
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+
+    def freeze(db):
+        db.execute("UPDATE approval_runs SET policy_snapshot=?", (b"synthetic rollback",))
+        return context, invalid
+
+    with pytest.raises(ApprovalCandidateError, match=f"^{_MARKDOWN}$"):
+        prepare_initial_approval_candidate(store, freeze)
+    preserved = _entries(private_path.parent)
+    with pytest.raises(ApprovalCandidateError, match=f"^{_MARKDOWN}$"):
+        prepare_initial_approval_candidate(store, freeze)
+    assert _entries(private_path.parent) == preserved
+    assert _entries(public_dir) == before[1]
+    with store._transaction() as db:
+        expected = _sha(_raw([
+            _VERSION, "candidate-prepare", _RUN, candidate.criteria_hash, context.cutoff,
+            context.state_version, context.event_id, context.input_sha256,
+            context.renderer_version,
+        ]))
+        assert _failure_rows(db) == {(_RUN, expected, context.event_id, _MARKDOWN)}
+        assert db.execute("SELECT state,policy_snapshot FROM approval_runs").fetchone() == (
+            "registered", b'{"version":"fixed policy"}',
+        )
+        assert restore_initial_approval_candidate(db, _RUN) is None
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["commit-not-applied", "commit-applied"])
+def test_prepare_boundary_replays_after_uncertain_commit(tmp_path, monkeypatch, committed):
+    candidate = _fixture()
+    store, context, _, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(public_dir)
+    real_connect = sqlite3.connect
+    lost = ApprovalCandidateError(_MARKDOWN)
+
+    class LostCommitResult(sqlite3.Connection):
+        def __exit__(self, kind, value, traceback):
+            if kind is not None:
+                return super().__exit__(kind, value, traceback)
+            if committed:
+                super().__exit__(kind, value, traceback)
+            else:
+                self.rollback()
+            raise lost
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: real_connect(
+            *a, factory=LostCommitResult, **kw,
+        ))
+        with pytest.raises(ApprovalCandidateError) as error:
+            prepare_initial_approval_candidate(store, lambda db: (context, candidate))
+        assert error.value is lost
+    with store._transaction() as db:
+        existing = restore_initial_approval_candidate(db, _RUN)
+        assert (existing is not None) == committed
+        assert _failure_rows(db) == set()
+    retried = prepare_initial_approval_candidate(store, lambda db: (context, candidate))
+    assert retried.candidate == candidate
+    if committed:
+        assert retried == existing
+    with store._transaction() as db:
+        assert _failure_rows(db) == set()
+    assert _entries(public_dir) == before
+
+
+def test_prepare_boundary_leaves_no_audit_when_rollback_is_unconfirmed(tmp_path, monkeypatch):
+    candidate = _fixture()
+    invalid = _rewrite(candidate, markdown=b"no anchors")
+    store, context, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    real_connect = sqlite3.connect
+
+    class IncompleteRollback(sqlite3.Connection):
+        def rollback(self):
+            return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: real_connect(
+            *a, factory=IncompleteRollback, **kw,
+        ))
+        with pytest.raises(RuntimeError, match="rollback did not complete") as failed:
+            prepare_initial_approval_candidate(store, lambda db: (context, invalid))
+        assert failed.value.__cause__.code == _MARKDOWN
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+
+
+@pytest.mark.parametrize(
+    "committed", [False, True], ids=["exit-before-commit", "exit-after-commit"],
+)
+def test_prepare_boundary_process_exit_around_commit(tmp_path, committed):
+    candidate = _fixture()
+    store, context, private_path, public_dir = _private_layout(tmp_path, candidate)
+    public_before = _entries(public_dir)
+    source = """
+import os, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_approval_candidate import _fixture, _preparation
+from base_harness.approval_candidate_store import prepare_initial_approval_candidate
+from base_harness.approval_initialization import ApprovalInitializationStore
+
+class Interrupted(sqlite3.Connection):
+    def __exit__(self, kind, value, traceback):
+        if kind is not None:
+            return super().__exit__(kind, value, traceback)
+        if sys.argv[6] == "after":
+            super().__exit__(kind, value, traceback)
+        os._exit(86)
+
+connect = sqlite3.connect
+sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=Interrupted, **kwargs)
+store = ApprovalInitializationStore(Path(sys.argv[2]), Path(sys.argv[3]))
+candidate = _fixture()
+context = _preparation(candidate, sys.argv[4], int(sys.argv[5]))
+prepare_initial_approval_candidate(store, lambda db: (context, candidate))
+"""
+    result = subprocess.run([
+        sys.executable, "-c", source, os.fspath(Path(__file__).resolve().parent),
+        os.fspath(private_path.parent), os.fspath(public_dir),
+        context.registration_event_id, str(context.registration_generation),
+        "after" if committed else "before",
+    ], check=False, timeout=10)
+    assert result.returncode == 86
+    with store._transaction() as db:
+        prior = restore_initial_approval_candidate(db, _RUN)
+        assert (prior is not None) == committed
+        assert _failure_rows(db) == set()
+    repeated = prepare_initial_approval_candidate(store, lambda db: (context, candidate))
+    assert repeated.candidate == candidate
+    if committed:
+        assert repeated == prior
+    with store._transaction() as db:
+        assert _failure_rows(db) == set()
+        assert db.execute("SELECT state FROM approval_runs").fetchone() == ("registered",)
+    assert _entries(public_dir) == public_before
+
+
+def test_prepare_boundary_propagates_audit_lock_with_original_failure(tmp_path, monkeypatch):
+    candidate = _fixture()
+    invalid = _rewrite(candidate, markdown=b"no anchors")
+    store, context, private_path, public_dir = _private_layout(tmp_path, candidate)
+    before = _entries(private_path.parent), _entries(public_dir)
+    record = record_initial_approval_candidate_failure
+    real_connect = sqlite3.connect
+
+    def blocked_audit(*args, **kwargs):
+        locker = subprocess.Popen([
+            sys.executable, "-c",
+            "import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); "
+            "db.execute('BEGIN IMMEDIATE'); print('locked', flush=True); sys.stdin.read()",
+            os.fspath(private_path),
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            assert locker.stdout.readline() == b"locked\n"
+            with monkeypatch.context() as patch:
+                def without_wait(*args, **kwargs):
+                    kwargs["timeout"] = 0
+                    return real_connect(*args, **kwargs)
+
+                patch.setattr(sqlite3, "connect", without_wait)
+                return record(*args, **kwargs)
+        finally:
+            locker.communicate(timeout=10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            approval_candidate_store, "record_initial_approval_candidate_failure", blocked_audit,
+        )
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            prepare_initial_approval_candidate(store, lambda db: (context, invalid))
+        assert failed.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert failed.value.__cause__.code == _MARKDOWN
+    assert (_entries(private_path.parent), _entries(public_dir)) == before
+    with pytest.raises(ApprovalCandidateError, match=f"^{_MARKDOWN}$"):
+        prepare_initial_approval_candidate(store, lambda db: (context, invalid))
+    with store._transaction() as db:
+        assert len(_failure_rows(db)) == 1
+        assert restore_initial_approval_candidate(db, _RUN) is None
+    assert _entries(public_dir) == before[1]

@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 03:20 KST (UTC+09:00)
+수정 일시: 2026-11-27 03:26 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -860,3 +860,27 @@ git diff --check
 ```
 
 권위 있는 최종 검토·마감과 상태 전이, 준비 실패의 운영 재개 경로, 공개 예약·게시 및 운영 실행은 후속이다. 저장 장치 I/O 장애 주입, 다른 SQLite 환경·전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `2ff157e`를 비차단 승인했다. 저수준 감사 함수는 호출자의 주장으로 동작해 이미 저장된 준비 ID에도 주장된 실패를 추가할 수 있었다. 자체적으로 준비 상태나 오류의 발생 출처를 입증하는 함수는 아니었다.
+
+### 11월 27일 — 후보 준비와 실패 감사의 호출 트랜잭션
+
+인수 기준은 비공개 쓰기 잠금 안에서 호출자의 고정 입력과 후보를 한 번 받고, 그 준비 저장에서 나온 고정 오류와 확인된 롤백에만 별도 실패 감사를 연결하는 것이다. 기존 등록 확인·준비 ID·후보 검증·감사 중복 제거를 재사용한다. 성공 재전송과 준비 트랜잭션 획득·커밋·정리 실패는 기존 저장 결과 또는 저장 오류를 따른다. 감사 저장도 실패하면 그 오류를 전달하면서 원래 준비 실패를 원인으로 보존한다. 합성 SQLite로 정상·거부·재전송·커밋 경계 중단·감사 잠금과 보호된 바이트를 대조한다. 호출자는 같은 비공개 잠금에서 준비 입력의 권위를 확인하고, 로컬 연결 함수는 최종 검토·마감·승인 상태를 생성하지 않는다. [승인 준비와 실패 감사](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `2ff157e`에 `prepare_initial_approval_candidate()`를 추가했다. 호출자가 확인한 입력을 한 번 받아 실제 저장 연산에 전달한다. 입력 확정 콜백, 기존 후보 조회, 커밋 또는 연결 정리에서 나온 오류는 고정 오류와 같은 타입이어도 준비 실패로 기록하지 않는다. 확인된 준비 롤백만 기존 저수준 감사 경계에 연결한다. 감사 실패는 원래 준비 오류를 원인으로 갖는 저장 오류를 전달한다. 호출자가 별도로 사용하는 저수준 감사 API의 오류 출처 검증 한계는 그대로이며 연결 함수의 보장은 이 경계를 거친 호출에 적용된다. [로컬 트랜잭션 경계](../../src/base_harness/approval_candidate_store.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 8건과 관련 회귀 678건이 통과했다. 정상 저장·성공 재전송에는 감사가 없었고, 실제 Markdown 검증 실패 후 별도 감사의 같은 키가 한 행으로 유지됐다. 확정 콜백의 주장된 오류와 완료되지 않은 롤백은 감사가 없었다. SQLite 커밋 전후의 결과 유실을 주입하고 두 지점에서 별도 프로세스를 강제 종료했다. 같은 고정 입력의 재전송에서 필요한 경우만 후보를 저장했고 이미 커밋된 후보는 원 기록을 반환했다. 감사 단계의 실제 SQLite 쓰기 잠금은 `SQLITE_BUSY`와 원 준비 오류를 전달했다. 잠금 해제 후 재전송, 비공개 등록과 공개 원본 보존을 확인했다. Ruff와 `git diff --check`가 통과했다. [합성 경계 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py -k prepare_boundary
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_candidate_store.py tests/test_approval_candidate.py
+git diff --check
+```
+
+실제 최종 검토·권위 있는 마감·승인 상태 및 운영 호출, 디스크 I/O 장애, 다른 SQLite 환경과 전체 스위트, 이번 변경의 독립 Claude 검토는 미검증이다.

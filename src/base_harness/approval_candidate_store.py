@@ -1,5 +1,7 @@
 """Persist an initial approval candidate inside the caller's private transaction."""
 
+import sqlite3
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 from base_harness.approval_candidate import (
@@ -208,9 +210,13 @@ def store_initial_approval_candidate(
     and any audit or transition. The row records only a publication candidate.
     """
     _require_private_transaction(db)
+    existing = restore_initial_approval_candidate(db, preparation.run)
+    return _store_prepared_candidate(db, preparation, candidate, existing)
+
+
+def _store_prepared_candidate(db, preparation, candidate, existing):
     if not isinstance(candidate, ApprovalPublicationCandidate):
         raise ApprovalCandidateError(_MISMATCH)
-    existing = restore_initial_approval_candidate(db, preparation.run)
     if existing is not None and (
         existing.preparation != preparation or existing.candidate != candidate
     ):
@@ -262,3 +268,40 @@ def record_initial_approval_candidate_failure(
         if recorded != (preparation.event_id,):
             raise ApprovalCandidateError(_MISMATCH)
     return ApprovalCandidateFailure(preparation.run, preparation_id, preparation.event_id, code)
+
+
+def prepare_initial_approval_candidate(
+    store: ApprovalInitializationStore,
+    freeze: Callable[
+        [sqlite3.Connection], tuple[ApprovalCandidatePreparation, ApprovalPublicationCandidate],
+    ],
+) -> StoredApprovalCandidate:
+    """Prepare one candidate, auditing only fixed failures with a confirmed rollback.
+
+    The caller checks the authority of its preparation inputs under this private
+    lock. The callback supplies the frozen context and artifacts once and leaves
+    transaction ownership here. An uncertain commit can be reconciled by replay
+    with the same frozen inputs.
+    """
+    with store._transaction(create=False) as db:
+        preparation, candidate = freeze(db)
+        _require_private_transaction(db)
+        _, criteria_hash = _registered_preparation(db, preparation)
+        existing = restore_initial_approval_candidate(db, preparation.run)
+        try:
+            return _store_prepared_candidate(db, preparation, candidate, existing)
+        except ApprovalCandidateError as error:
+            if error.code not in _PREPARATION_FAILURES:
+                raise
+            db.rollback()
+            if db.in_transaction:
+                raise RuntimeError("approval candidate rollback did not complete") from error
+            failure = error
+
+    try:
+        record_initial_approval_candidate_failure(
+            store, preparation, criteria_hash=criteria_hash, error=failure,
+        )
+    except Exception as audit_error:
+        raise audit_error from failure
+    raise failure
