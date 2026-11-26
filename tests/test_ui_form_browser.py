@@ -100,9 +100,19 @@ def test_xss_ui_form_submits_scope_and_shows_terminal_result(tmp_path):
                 page.select_option("#provider", "local")
                 page.fill("#objective", "Confirm reflected XSS execution")
                 page.fill("#targets", "https://example.test/search?q=hello")
+                assert page.locator("#mode-state").inner_text() == "브라우저 검증 OFF"
+                page.click("#start")
+                assert "XSS 실행 검증" in page.locator("#form-error").inner_text()
+                assert not submitted
+                page.select_option("#scan-mode", "xss_execution")
+                assert page.locator("#mode-state").inner_text() == "안전 확인 필요"
+                page.click("#start")
+                assert "반복 GET 안전" in page.locator("#form-error").inner_text()
+                assert not submitted
+                page.check("#xss-browser")
+                assert page.locator("#mode-state").inner_text() == "브라우저 검증 ON"
                 page.locator("#run-options > summary").click()
                 page.fill("#phpsessid", "LocalSession2468")
-                page.check("#xss-browser")
                 page.locator("#xss-options summary").click()
                 page.fill("#xss-static-paths", "/assets/site.js")
                 page.fill("#xss-versioned-fonts", "/fonts/site.woff2?v=1.2")

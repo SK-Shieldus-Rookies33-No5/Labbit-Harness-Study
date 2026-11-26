@@ -1415,6 +1415,15 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             raise _HttpApiError(
                 HTTPStatus.BAD_REQUEST, "invalid_provider", "reserved provider metadata"
             )
+        if spec.metadata.get("goal_kind") == "xss_execution" and (
+            spec.metadata.get("xss_browser") != "enabled"
+            or spec.metadata.get("xss_repeat_safe_get") != "confirmed"
+        ):
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "xss_browser_required",
+                "XSS execution requires browser verification and confirmed repeat-safe GET targets",
+            )
         if self.server.provider_switching_enabled:
             spec = replace(
                 spec,

@@ -137,6 +137,15 @@
     .primary-fields .field + .field, .config-grid .field + .field { margin-top: 0; }
     .primary-fields textarea { min-height: 118px; }
     .primary-fields .hint { max-width: 38ch; }
+    .mode-panel { margin-top: 21px; padding: 17px 19px; border: 1px solid var(--line); border-radius: 10px; background: rgba(9, 18, 27, .72); }
+    .mode-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+    .mode-head label { margin: 0; }
+    .mode-state { padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--quiet); font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+    .mode-state.on { color: var(--accent); border-color: rgba(105, 213, 167, .4); background: rgba(105, 213, 167, .09); }
+    .mode-state.pending { color: #eec88d; border-color: rgba(243, 197, 124, .3); }
+    .mode-panel select { max-width: 360px; }
+    .xss-activation { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+    .xss-activation[hidden] { display: none; }
     textarea, select, input[type="number"], input[type="password"] {
       width: 100%;
       color: var(--text);
@@ -278,21 +287,22 @@
             <div class="field"><label for="objective">목표</label><textarea id="objective" required maxlength="2000" placeholder="이번 점검에서 확인할 내용을 적어주세요"></textarea><div class="hint">확인할 결과와 종료 기준을 적어주세요.</div></div>
             <div class="field"><label for="targets">대상 URL</label><textarea id="targets" required spellcheck="false" placeholder="https://example.test/search?q=test&#10;https://example.test/items"></textarea><div class="hint">한 줄에 하나씩 입력합니다. URL에 비밀번호·토큰을 넣지 마세요.</div></div>
           </div>
-          <details id="run-options" class="advanced run-options"><summary><span>검증 및 실행 설정</span><span class="config-summary-meta">SESSION / BROWSER / BUDGET</span></summary>
-            <div class="config-body"><div class="config-grid"><div class="config-column">
-          <div class="field"><label for="phpsessid">PHPSESSID <span class="micro">선택</span></label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="쿠키 값만 입력"><div class="hint">로그인이 필요한 대상에 사용합니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더를 제외한 값만 입력하세요. 같은 출처의 대상 URL에만 적용됩니다.</div></div>
-          <div class="field"><label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">XSS 브라우저 실행 검증 사용</label><div class="hint">입력한 대상 URL의 GET을 여러 번 조회해도 상태가 바뀌지 않음을 확인한 경우에만 선택하세요. 브라우저는 입력한 대상과 허용된 정적 자산만 읽습니다.</div>
+          <div class="mode-panel"><div class="mode-head"><label for="scan-mode">점검 모드</label><span id="mode-state" class="mode-state" role="status" aria-live="polite">브라우저 검증 OFF</span></div><select id="scan-mode"><option value="general">일반 점검</option><option value="xss_execution">XSS 실행 검증</option></select><div id="xss-activation" class="xss-activation" hidden>
+            <label class="check-label" for="xss-browser"><input id="xss-browser" type="checkbox">대상 URL의 반복 GET이 상태를 바꾸지 않음을 확인했습니다</label><div class="hint">확인 후 브라우저 실행 증거를 수집합니다. 브라우저는 대상과 지정한 정적 자산만 읽습니다.</div>
             <details id="xss-options" class="advanced xss-options" hidden><summary>브라우저가 읽을 정적 자산</summary>
               <label for="xss-static-paths" class="hint">같은 출처의 정적 파일 경로 · 한 줄에 하나</label><textarea id="xss-static-paths" spellcheck="false" placeholder="/static/app.js&#10;/static/app.css"></textarea>
               <label for="xss-versioned-fonts" class="hint">버전 쿼리가 있는 폰트 · 정확한 경로와 버전만</label><textarea id="xss-versioned-fonts" spellcheck="false" placeholder="/fonts/fontawesome-webfont.woff2?v=4.7.0"></textarea>
               <label for="xss-external-origins" class="hint">외부 CSS·폰트 출처 · 정확한 HTTPS origin만</label><textarea id="xss-external-origins" spellcheck="false" placeholder="https://fonts.googleapis.com&#10;https://fonts.gstatic.com"></textarea>
               <div class="hint">필요한 파일만 지정하세요. 차단된 요청은 결과에 표시되며 XSS 실행 판정에는 사용하지 않습니다.</div>
             </details>
-          </div>
+          </div></div>
+          <details id="run-options" class="advanced run-options"><summary><span>검증 및 실행 설정</span><span class="config-summary-meta">SESSION / BUDGET / CRITERIA</span></summary>
+            <div class="config-body"><div class="config-grid"><div class="config-column">
+          <div class="field"><label for="phpsessid">PHPSESSID <span class="micro">선택</span></label><input id="phpsessid" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="쿠키 값만 입력"><div class="hint">로그인이 필요한 대상에 사용합니다. <code>PHPSESSID=</code>나 전체 Cookie 헤더를 제외한 값만 입력하세요. 같은 출처의 대상 URL에만 적용됩니다.</div></div>
           </div><div class="config-column">
           <div class="field"><div class="limits"><div><label for="rounds">최대 라운드</label><input id="rounds" type="number" min="0" max="20" step="1" value="0"><div class="hint">0 = 시간·호출 예산 내 자동</div></div><div><label for="intents">최대 작업 수</label><input id="intents" type="number" min="1" max="50" step="1" value="16"><div class="hint">후보별 워커 작업 상한</div></div><div><label for="steps">총 단계 예산</label><input id="steps" type="number" min="1" max="200" step="1" value="80"><div class="hint">플래너와 워커가 함께 사용</div></div><div><label for="calls">최대 도구 호출</label><input id="calls" type="number" min="1" max="300" step="1" value="60"><div class="hint">예산에 도달하면 종료</div></div></div></div>
           <details class="advanced"><summary>성공 기준 · 고급 JSON</summary><label for="criteria" class="hint">하네스의 <code>criteria</code> 형식을 입력하세요.</label><textarea id="criteria" spellcheck="false" placeholder='{"rules":[{"artifact":"public_evidence_inventory","kind":"csv","columns":["snapshot_id"],"producer":"evidence_inventory"}]}'></textarea><div class="hint">위 예시는 증거 스냅샷 목록을 필수 산출물로 요구합니다. 목표에 맞는 검증 가능한 산출물 기준을 사용하세요.</div></details>
-          </div></div><p id="criteria-note" class="hint criteria-note">일반 점검은 성공 기준이 비어 있으면 목표 달성을 판정할 수 없습니다. XSS 브라우저 검증을 선택하면 검증 도구의 실행 증거가 기본 성공 기준으로 적용됩니다.</p></div>
+          </div></div><p id="criteria-note" class="hint criteria-note">일반 점검은 성공 기준이 비어 있으면 목표 달성을 판정할 수 없습니다. XSS 실행 검증 모드에서는 브라우저 실행 증거가 기본 성공 기준으로 적용됩니다.</p></div>
           </details>
           <div class="actions"><button class="primary" id="start" type="submit">점검 시작</button><button class="secondary" id="cancel" type="button" disabled>실행 취소</button></div>
           <div id="form-error" class="error" role="alert" hidden></div>
@@ -325,6 +335,8 @@
       const start = $("start");
       const cancel = $("cancel");
       const provider = $("provider");
+      const scanMode = $("scan-mode");
+      const xssBrowser = $("xss-browser");
       const openaiKey = $("openai-key");
       const saveOpenaiKey = $("save-openai-key");
       const clearOpenaiKey = $("clear-openai-key");
@@ -356,7 +368,17 @@
       function showError(message) { const el = $("form-error"); el.textContent = message; el.hidden = false; }
       function clearError() { const el = $("form-error"); el.hidden = true; el.textContent = ""; }
       function setBadge(label, kind) { badge.textContent = label; badge.className = "badge" + (kind ? " " + kind : ""); }
-      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; cancel.disabled = !isBusy || !runId; saveOpenaiKey.disabled = isBusy; clearOpenaiKey.disabled = isBusy; }
+      function setBusy(isBusy) { start.disabled = isBusy; provider.disabled = isBusy; scanMode.disabled = isBusy; xssBrowser.disabled = isBusy; cancel.disabled = !isBusy || !runId; saveOpenaiKey.disabled = isBusy; clearOpenaiKey.disabled = isBusy; }
+      function refreshMode() {
+        const xss = scanMode.value === "xss_execution";
+        if (!xss) xssBrowser.checked = false;
+        $("xss-activation").hidden = !xss;
+        $("xss-options").hidden = !xss || !xssBrowser.checked;
+        const state = $("mode-state");
+        state.textContent = xss ? (xssBrowser.checked ? "브라우저 검증 ON" : "안전 확인 필요") : "브라우저 검증 OFF";
+        state.className = "mode-state" + (xss ? (xssBrowser.checked ? " on" : " pending") : "");
+        $("criteria-note").hidden = Boolean($("criteria").value.trim()) || xss;
+      }
       function showProviderDescription() {
         const choice = providerCatalog.get(provider.value);
         const description = choice
@@ -639,6 +661,11 @@
         try {
           const objective = $("objective").value.trim();
           if (!objective) throw new Error("점검 목표를 입력해 주세요.");
+          const xssMode = scanMode.value === "xss_execution";
+          if (!xssMode && /\bxss\b/i.test(objective) && /실행|동작|execute|execution|alert/i.test(objective))
+            throw new Error("XSS 실행 확인 목표입니다. 점검 모드를 'XSS 실행 검증'으로 선택해 주세요.");
+          if (xssMode && !xssBrowser.checked)
+            throw new Error("XSS 실행 검증 전에 대상 URL의 반복 GET 안전 여부를 확인해 주세요.");
           const provider_id = provider.value;
           if (provider_id && providerCatalog.get(provider_id)?.available !== true)
             throw new Error("사용 가능한 API 제공자를 선택해 주세요.");
@@ -653,10 +680,9 @@
           const max_total_intents = readNumber("intents", 1, 50, "최대 작업 수");
           const max_total_steps = readNumber("steps", 1, 200, "총 단계 예산");
           const max_total_tool_calls = readNumber("calls", 1, 300, "최대 도구 호출");
-          const xssBrowser = $("xss-browser").checked;
-          if (xssBrowser && new Set(target_urls.map((url) => new URL(url).origin)).size !== 1)
+          if (xssMode && new Set(target_urls.map((url) => new URL(url).origin)).size !== 1)
             throw new Error("XSS 브라우저 검증에는 같은 출처의 대상 URL만 입력해 주세요.");
-          const xssMetadata = xssBrowser ? {
+          const xssMetadata = xssMode ? {
             goal_kind: "xss_execution",
             xss_browser: "enabled",
             xss_repeat_safe_get: "confirmed",
@@ -690,7 +716,7 @@
           setBusy(false);
         } finally { $("phpsessid").value = ""; }
       });
-      window.addEventListener("pageshow", () => { $("phpsessid").value = ""; });
+      window.addEventListener("pageshow", () => { $("phpsessid").value = ""; refreshMode(); });
       approvalAccept.addEventListener("click", () => decideApproval(true));
       approvalReject.addEventListener("click", () => decideApproval(false));
       cancel.addEventListener("click", async () => {
@@ -713,12 +739,11 @@
         } catch (error) { showError(error.message || "취소 요청에 실패했습니다."); cancel.disabled = false; }
       });
       $("criteria").addEventListener("input", () => {
-        $("criteria-note").hidden = Boolean($("criteria").value.trim()) || $("xss-browser").checked;
+        refreshMode();
       });
-      $("xss-browser").addEventListener("change", () => {
-        $("xss-options").hidden = !$("xss-browser").checked;
-        $("criteria-note").hidden = Boolean($("criteria").value.trim()) || $("xss-browser").checked;
-      });
+      scanMode.addEventListener("change", refreshMode);
+      xssBrowser.addEventListener("change", refreshMode);
+      refreshMode();
       provider.addEventListener("change", showProviderDescription);
       saveOpenaiKey.addEventListener("click", () => changeOpenaiKey(false));
       clearOpenaiKey.addEventListener("click", () => changeOpenaiKey(true));

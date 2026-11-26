@@ -211,6 +211,8 @@ def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
                 assert image.content.startswith(b"\x89PNG\r\n\x1a\n")
             assert "objective" in ui.text
             assert 'id="phpsessid" type="password"' in ui.text
+            assert 'id="scan-mode"' in ui.text
+            assert 'id="mode-state"' in ui.text
             assert 'id="xss-browser" type="checkbox"' in ui.text
             assert 'id="xss-static-paths"' in ui.text
             assert 'id="xss-versioned-fonts"' in ui.text
@@ -235,6 +237,19 @@ def test_local_ui_and_browser_request_origin_boundary(tmp_path: Path):
                 json={"objective": "check"},
                 headers={"Sec-Fetch-Site": "cross-site"},
             ).status_code == 403
+            before = len(client.get("/runs").json()["runs"])
+            for metadata in (
+                {"goal_kind": "xss_execution"},
+                {"goal_kind": "xss_execution", "xss_browser": "enabled"},
+            ):
+                rejected = client.post(
+                    "/runs",
+                    json={"objective": "Confirm XSS execution", "metadata": metadata,
+                          "background": True},
+                )
+                assert rejected.status_code == 400
+                assert rejected.json()["error"]["code"] == "xss_browser_required"
+            assert len(client.get("/runs").json()["runs"]) == before
             session_payload = {
                 "objective": "check",
                 "scope": {"target_urls": ["http://127.0.0.1:18081/items"]},
