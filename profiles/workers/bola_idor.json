@@ -10,6 +10,7 @@
     "discover_endpoints",
     "prepare_e2e_body",
     "browser_login",
+    "auth_context_handoff",
     "api_inventory",
     "bola_find_candidates",
     "bola_register_inventory",

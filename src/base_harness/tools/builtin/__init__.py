@@ -27,6 +27,7 @@ from .common.api_checks import (
 )
 from .common.api_inventory import api_inventory_tool
 from .common.api_lifecycle import api_verify_lifecycle_tool
+from .common.auth_handoff import auth_context_handoff_tool
 from .common.browser_login import browser_login_tool
 from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
@@ -149,6 +150,7 @@ def default_tools(
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
+        *([auth_context_handoff_tool(auth_store, store)] if auth_store is not None else []),
         *([e2e_encrypt_login_password_tool(store, credentials)] if credentials else []),
         read_file_tool(max_output_chars=limits.public_output_chars),
         *(

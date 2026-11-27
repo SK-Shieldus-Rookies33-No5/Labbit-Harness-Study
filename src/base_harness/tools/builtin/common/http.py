@@ -406,11 +406,16 @@ def _exchange(
         if proxy_instance is not None:
             client_kwargs["verify"] = proxy_instance.client_ssl_context()
         client_kwargs["trust_env"] = False
+    identity_check = False
     try:
         if auth_context_id is not None:
             if auth_store is None:
                 raise AuthContextError("Authentication contexts are not configured")
-            headers = auth_store.inject(auth_context_id, url, headers)
+            headers = auth_store.inject(
+                auth_context_id, url, headers, method=method,
+                identity_proof_id=f"{context.run_id}:{context.call_id}",
+            )
+            identity_check = method == "GET" and auth_store.is_identity_url(auth_context_id, url)
             wire_headers.update(
                 {
                     name: value
@@ -469,6 +474,8 @@ def _exchange(
                     _update_session_cookies(session.cookies, session_jar, response)
                 if auth_context_id is not None:
                     auth_store.update_cookies(auth_context_id, url, response)
+                    if response.status_code == 401 and identity_check:
+                        auth_store.invalidate(auth_context_id)
     except _NetworkRequestBudgetExceeded:
         record["execution"]["error"] = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
     except _BolaPostDenied:
@@ -479,6 +486,18 @@ def _exchange(
             type(exc).__name__ if auth_context_id or session_id else f"{type(exc).__name__}: {exc}"
         )
         record["execution"].update(timeout=isinstance(exc, httpx.TimeoutException), error=detail)
+
+    if identity_check:
+        response_record = record["response"]
+        auth_store.finish_identity_attempt(
+            auth_context_id, f"{context.run_id}:{context.call_id}",
+            complete=(
+                isinstance(response_record, dict)
+                and response_record.get("status") == 200
+                and response_record.get("body", {}).get("state") == "captured"
+                and not response_record.get("body", {}).get("truncated")
+            ),
+        )
 
     if bola_post_gate is not None and method == "POST":
         record["execution"]["proxy_attested"] = bola_post_gate.proxy_attested(

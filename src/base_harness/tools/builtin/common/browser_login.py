@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.config import PolicyConfig
-from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -575,6 +575,21 @@ def browser_login_tool(
         context_id = f"{context.run_id}-{args['context_id']}"
         if auth_store.exists(context_id):
             return ToolOutput("Authentication context already exists", is_error=True)
+        run_id = (
+            transaction_store.cookie_run_id(context.run_id)
+            if transaction_store is not None else context.run_id
+        )
+        try:
+            origin = _origin(args["url"])
+        except (AuthContextError, ValueError):
+            # Preserve the browser tool's staged input-validation diagnostic.
+            origin = ""
+        account_id = args.get("user_id", "")
+        if account_id and origin:
+            try:
+                auth_store.begin_account_login(run_id, origin, account_id)
+            except AuthContextError as exc:
+                return ToolOutput(str(exc), is_error=True)
         diagnostic: dict[str, Any] = {}
         if transaction_store is not None:
             transaction_store.register_run_secrets(context.run_id, args["password"])
@@ -610,7 +625,7 @@ def browser_login_tool(
                 "auth_registration",
                 lambda: auth_store.register(
                     context_id,
-                    origin=_origin(args["url"]),
+                    origin=origin,
                     headers={"Authorization": f"Bearer {token}"},
                 ),
             )
@@ -629,6 +644,12 @@ def browser_login_tool(
                 + json.dumps(_safe_login_diagnostic(diagnostic, error), sort_keys=True),
                 is_error=True,
             )
+        finally:
+            if account_id and origin:
+                auth_store.finish_account_login(
+                    run_id, origin, account_id,
+                    context_id if auth_store.exists(context_id) else None,
+                )
         return ToolOutput(json.dumps({"authenticated": True, "auth_context_id": context_id}))
 
     return ToolSpec(

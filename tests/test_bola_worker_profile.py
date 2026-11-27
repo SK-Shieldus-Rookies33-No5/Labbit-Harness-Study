@@ -2,13 +2,17 @@
 
 import json
 
-from base_harness.app import _profile_instructions
-from base_harness.config import LoopLimits
+from base_harness.app import _profile_instructions, _task_tooling
+from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.planner.iterative import decision_schema
 from base_harness.planner.planning import Planner
-from base_harness.tools import ToolRegistry
+from base_harness.policy import DefaultPolicyGuard
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
-from base_harness.worker_profiles import ROOT, select_profile
+from base_harness.worker_profiles import ROOT, load_snapshot, select_profile
 
 
 def _catalog() -> ToolRegistry:
@@ -52,3 +56,32 @@ def test_bola_worker_instructions_load_without_loss():
         "Do not claim to have performed a cross request",
     ):
         assert requirement.lower() in source.lower()
+
+
+def test_planned_multiworker_bola_catalog_includes_account_handoff():
+    """Two normal planner tasks receive handoff even when the model omits it."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    catalog = ToolRegistry()
+    catalog.register(ToolSpec("http_request", "read", {"type": "object"}, lambda *_: "read"))
+    catalog.register(auth_context_handoff_tool(auth, traffic))
+    plan = Planner(None, catalog).parse(
+        "BOLA check",
+        json.dumps({"tasks": [
+            {"id": "login", "task": "Log in and publish identity", "instructions": "owner",
+             "tools": ["http_request"], "max_steps": 3, "max_tool_calls": 3,
+             "profile_id": "bola_idor"},
+            {"id": "case", "task": "Acquire owner context", "instructions": "owner",
+             "tools": ["http_request"], "max_steps": 3, "max_tool_calls": 3,
+             "profile_id": "bola_idor"},
+        ]}),
+    )
+    executor = DefaultToolExecutor(
+        catalog, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("bank.test",))), ToolLimits()
+    )
+    snapshot = load_snapshot()
+    for task in plan.tasks:
+        worker_catalog, _ = _task_tooling(
+            snapshot, snapshot.profiles[task.profile_id], task.tools,
+            task.max_tool_calls, catalog, executor,
+        )
+        assert worker_catalog.get("auth_context_handoff") is not None

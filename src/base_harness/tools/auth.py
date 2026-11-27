@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
@@ -26,6 +27,8 @@ from base_harness.redaction import is_sensitive_name
 
 _FORBIDDEN = {"host", "content-length", "transfer-encoding", "connection"}
 _SECRET = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
+# These routes are identity endpoints, never object or user-supplied echo routes.
+_IDENTITY_FIELDS = {"/api/users/me": "id"}
 
 
 def _credential_values(headers: dict[str, str], cookies: httpx.Cookies) -> tuple[str, ...]:
@@ -48,6 +51,16 @@ class _AuthContext:
     principal_id: str = ""
     owned_object_ids: frozenset[str] | None = None
     delegated_object_ids: frozenset[str] | None = None
+    observed_principal_id: str = ""
+    run_id: str = ""
+    account_id: str = ""
+    verified_until: float = 0.0
+    invalidated: bool = False
+    revalidation_pending: bool = False
+    identity_attempts: int = 0
+    identity_proof_id: str = ""
+    identity_reserved_at: float = 0.0
+    identity_ready: bool = False
 
 
 def _origin(url: str) -> str:
@@ -64,6 +77,132 @@ class AuthContextStore:
         self._contexts: dict[str, _AuthContext] = {}
         self._secret_observer = secret_observer
         self._snapshot_key = token_bytes(32)
+        self._account_contexts: dict[tuple[str, str, str], str] = {}
+        self._login_counts: dict[tuple[str, str, str], int] = {}
+        self._logins_in_progress: set[tuple[str, str, str]] = set()
+        self._identity_proofs: set[tuple[str, str, str]] = set()
+        self._principal_accounts: dict[tuple[str, str, str], str] = {}
+
+    def begin_account_login(self, run_id: str, origin: str, account_id: str) -> None:
+        """Reserve one account login; one initial login and one expired-session refresh."""
+        if not run_id or not account_id:
+            raise AuthContextError("run and account are required")
+        key = (run_id, _origin(origin), account_id)
+        with self._lock:
+            current_id = self._account_contexts.get(key)
+            current = self._contexts.get(current_id) if current_id else None
+            if key in self._logins_in_progress:
+                raise AuthContextError("account login is already in progress")
+            if current is not None and not current.invalidated:
+                raise AuthContextError("account context already exists; use auth_context_handoff")
+            if self._login_counts.get(key, 0) >= 2:
+                raise AuthContextError("account login refresh limit reached")
+            self._logins_in_progress.add(key)
+
+    def finish_account_login(
+        self, run_id: str, origin: str, account_id: str, context_id: str | None
+    ) -> None:
+        key = (run_id, _origin(origin), account_id)
+        with self._lock:
+            self._logins_in_progress.discard(key)
+            if context_id is not None:
+                context = self._get(context_id)
+                context.run_id, context.account_id = run_id, account_id
+                self._account_contexts[key] = context_id
+                self._login_counts[key] = self._login_counts.get(key, 0) + 1
+
+    def verify_account(
+        self, run_id: str, origin: str, account_id: str, context_id: str,
+        *, principal_id: str, proof_id: str, lease_seconds: float = 300.0,
+    ) -> None:
+        key = (run_id, _origin(origin), account_id)
+        with self._lock:
+            context = self._get(context_id)
+            if (self._account_contexts.get(key) != context_id or context.invalidated
+                or context.run_id != run_id or context.account_id != account_id):
+                raise AuthContextError("account context binding mismatch")
+            if (context.observed_principal_id and context.verified_until <= time.monotonic()
+                and not context.revalidation_pending):
+                raise AuthContextError("fresh identity check is required")
+            proof_key = (run_id, context_id, proof_id)
+            if not proof_id or proof_key in self._identity_proofs:
+                raise AuthContextError("identity transaction already used")
+            if context.identity_proof_id != proof_id or not context.identity_ready:
+                raise AuthContextError("identity transaction was not the scoped check")
+            if (not principal_id or (context.observed_principal_id
+                and context.observed_principal_id != principal_id)):
+                raise AuthContextError("identity principal changed")
+            principal_key = (run_id, key[1], principal_id)
+            previous_account = self._principal_accounts.get(principal_key)
+            if previous_account is not None and previous_account != account_id:
+                raise AuthContextError("principal is bound to another account")
+            self._identity_proofs.add(proof_key)
+            self._principal_accounts[principal_key] = account_id
+            # The site's /me response is an observed token identity. It is not an
+            # operator-trusted account roster or ownership attestation for BOLA.
+            context.observed_principal_id = principal_id
+            context.verified_until = time.monotonic() + lease_seconds
+            context.revalidation_pending = False
+            context.identity_attempts = 0
+            context.identity_proof_id = ""
+            context.identity_ready = False
+
+    def finish_identity_attempt(
+        self, context_id: str, proof_id: str, *, complete: bool
+    ) -> None:
+        """A completed 200 waits for publication; failures free a bounded retry slot."""
+        with self._lock:
+            context = self._get(context_id)
+            if context.identity_proof_id != proof_id:
+                return
+            if complete and not context.invalidated:
+                context.identity_ready = True
+            else:
+                context.identity_proof_id = ""
+                context.identity_ready = False
+
+    def acquire_account(self, run_id: str, origin: str, account_id: str) -> str:
+        key = (run_id, _origin(origin), account_id)
+        with self._lock:
+            context_id = self._account_contexts.get(key)
+            context = self._contexts.get(context_id) if context_id else None
+            if (context is None or context.invalidated or not context.observed_principal_id
+                or context.verified_until <= time.monotonic()):
+                raise AuthContextError("no current verified account context")
+            return context_id
+
+    def revalidation_candidate(self, run_id: str, origin: str, account_id: str) -> str:
+        """Return only a previously verified account context for an identity GET."""
+        key = (run_id, _origin(origin), account_id)
+        with self._lock:
+            context_id = self._account_contexts.get(key)
+            context = self._contexts.get(context_id) if context_id else None
+            if (context is None or context.invalidated
+                or not context.observed_principal_id
+                or context.verified_until > time.monotonic()):
+                raise AuthContextError("account context does not need revalidation")
+            if context.revalidation_pending:
+                raise AuthContextError("account revalidation already in progress")
+            context.revalidation_pending = True
+            return context_id
+
+    def is_identity_url(self, context_id: str, url: str) -> bool:
+        context = self._get(context_id)
+        parts = urlsplit(url)
+        return (
+            _origin(url) == context.origin
+            and parts.path in _IDENTITY_FIELDS
+            and not parts.query and not parts.fragment
+        )
+
+    def identity_field(self, context_id: str, url: str) -> str:
+        if not self.is_identity_url(context_id, url):
+            raise AuthContextError("untrusted identity endpoint")
+        return _IDENTITY_FIELDS[urlsplit(url).path]
+
+    def invalidate(self, context_id: str) -> None:
+        with self._lock:
+            self._get(context_id).invalidated = True
 
     def register(
         self,
@@ -185,8 +324,33 @@ class AuthContextStore:
 
         return commit
 
-    def inject(self, context_id: str, url: str, headers: dict[str, str]) -> dict[str, str]:
+    def inject(
+        self, context_id: str, url: str, headers: dict[str, str], *, method: str = "GET",
+        identity_proof_id: str = "",
+    ) -> dict[str, str]:
         context = self._get(context_id)
+        if context.account_id and context.invalidated:
+            raise AuthContextError("account context was invalidated")
+        if context.account_id and context.verified_until <= time.monotonic():
+            if method != "GET" or not self.is_identity_url(context_id, url):
+                raise AuthContextError("identity GET is required before account reuse")
+            if not identity_proof_id:
+                raise AuthContextError("scoped identity transaction is required")
+            with self._lock:
+                if context.observed_principal_id and not context.revalidation_pending:
+                    raise AuthContextError("identity revalidation is unavailable")
+                now = time.monotonic()
+                if context.identity_proof_id:
+                    if now - context.identity_reserved_at <= 60:
+                        raise AuthContextError("identity attempt is pending")
+                    context.identity_proof_id = ""
+                    context.identity_ready = False
+                if context.identity_attempts >= 3:
+                    raise AuthContextError("identity check retry limit reached")
+                context.identity_attempts += 1
+                context.identity_proof_id = identity_proof_id
+                context.identity_reserved_at = now
+                context.identity_ready = False
         if _origin(url) != context.origin:
             raise AuthContextError("auth context origin does not match request origin")
         supplied = {name.lower() for name in headers}
@@ -248,6 +412,11 @@ class AuthContextStore:
     def clear(self) -> None:
         with self._lock:
             self._contexts.clear()
+            self._account_contexts.clear()
+            self._login_counts.clear()
+            self._logins_in_progress.clear()
+            self._identity_proofs.clear()
+            self._principal_accounts.clear()
 
     def _get(self, context_id: str) -> _AuthContext:
         try:

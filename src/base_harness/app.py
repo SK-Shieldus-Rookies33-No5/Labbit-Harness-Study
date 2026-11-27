@@ -635,7 +635,12 @@ def _task_tooling(
             raise ValueError("private tool is not eligible for this profile")
         catalog = PrivateTextCatalog(tools)
         return catalog, executor.with_catalog(catalog)
-    restricted = RestrictedCatalog(public, profile.tools_for(names))
+    assigned = profile.tools_for(names)
+    if (profile.id == "bola_idor" and "auth_context_handoff" in public.names()
+        and "auth_context_handoff" in (profile.allowed_tools or ())
+        and "auth_context_handoff" not in assigned):
+        assigned = (*assigned, "auth_context_handoff")
+    restricted = RestrictedCatalog(public, assigned)
     if profile.id == "sqli_proof" and budget > 0 and private_sqlmap_tool is not None:
         combined = ToolRegistry(allow_run_archive=True)
         combined.register_all(public.get(name) for name in restricted.names())
