@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 09:15 KST (UTC+09:00)
+수정 일시: 2026-11-27 09:22 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1788,6 +1788,26 @@ PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
   -k 'late_wal_transition or busy_then_denied or still_writes_fixed_record' --tb=short
 PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
   tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py --tb=short
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+**후속 — 경쟁자가 체크포인트한 아카이브와 사용 중 오류의 종료 처리 (`6437b1c`).** 인수 기준은 이미 체크포인트된 경쟁 커밋의 본체 바이트와 규칙셋, 빈 거래·스크립트 표, 캡처 세대를 보존하고 즉시·지연 쓰기 거부를 같은 코드로 전달하는 것이다. 쓰기 잠금 경합 뒤 재시도 없이 닫을 때 v2는 정상 종료 체크포인트를 하고 보호 규칙셋이면 본체와 미체크포인트 WAL을 유지한다. 초기 쓰기 연결과 거래를 이미 저장한 열린 작성기에서 양쪽 규칙셋을 대조한다.
+
+`6437b1c`를 별도 디렉터리에 풀어 실행했다. 사전 조회 직후 경쟁 연결에서 평가 버전을 커밋했을 때 본체는 그대로였고 WAL은 4,152바이트였다. 경쟁 연결의 `PRAGMA wal_checkpoint(TRUNCATE)`가 본체를 바꾸고 WAL을 0바이트로 줄였다. 그 연결이 닫힌 뒤 본체만 남았다. 거부될 작성기는 이후 `PRAGMA main.journal_mode` 조회에서 0바이트 WAL과 32,768바이트 SHM을 만들었고 종료 뒤에도 두 파일이 남았다. 본체 바이트는 경쟁 연결이 닫은 직후와 같았고 거래·스크립트 행과 캡처 세대는 그대로였다. 사전 조회에서 이미 평가 버전이 보이는 대조군은 사이드카도 만들지 않았다. 빈 사이드카 잔존은 원래 쓰기 경합 설계에 기록된 동작이다. [공개 저장의 쓰기 경합](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한)
+
+같은 재현의 지연 경로에서 `append()`가 반환한 `revision_schema_unsupported`를 컨텍스트 종료의 스냅샷 변경 검사에서 `TrafficStoreBusy`로 덮었다. 확인된 쓰기 거부를 내부 예외 유형으로 식별해 컨텍스트 밖에서도 같은 `TrafficSchemaError` 코드가 전달되도록 수정했다. 별도로 Claude의 `e1de346`·`6437b1c` 비교는 정상 v2의 잠금 실패 뒤 마지막 작성기가 WAL·SHM을 남기는 회귀를 지적했다. 체크포인트가 꺼진 작성기의 종료 시 대기 없이 배타 잠금을 얻어 현재 규칙셋이 쓰기를 허용하는 경우에만 정상 종료 체크포인트를 다시 켠다. 잠금을 얻지 못하거나 평가 규칙셋이면 이미 꺼진 설정으로 닫는다. 별도 SQLite 탐침에서 이 종료 판별의 배타 잠금을 보유하는 동안 경쟁 `UPDATE`가 `SQLITE_BUSY`였고, 허용된 연결의 마지막 종료 뒤 본체만 남았다. [종료 처리](../../src/base_harness/traffic/store.py) · [합성 회귀 시험](../../tests/test_approval_traffic_read.py)
+
+Python 3.12.14·SQLite 3.53.1에서 `git archive 6437b1c src prompts`로 고정한 소스를 `PYTHONPATH`에 놓고 아래 첫 명령을 실행하면 5건 실패·5건 통과였다. 지연 거부 오류가 바뀐 1건과 v2 사이드카가 남은 4건이 실패했다. v2 네 사례는 `e1de346`을 같은 방식으로 분리해 다시 실행했을 때 모두 통과했다. 수정 후 새 회귀와 앞선 보호·호환 사례 16건, 관련 217건 및 Ruff와 공백 검사가 통과했다. 별도 파일 관찰의 즉시·지연, 안정된 평가 거부와 v2 허용 대조군 6건을 기준과 수정본 양쪽에서 비교했다. 종료 순간까지 배타 잠금 경합이 이어지는 경우에는 보수적으로 체크포인트를 억제한다. 독립 재검토와 기타 SQLite 빌드·파일시스템, 전체 스위트는 후속 검증 범위다.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py \
+  -k 'rejection_survives_late_checkpoint or close_after_busy_without_retry or close_after_initial_write_lock_is_busy' --tb=short
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py \
+  tests/test_run_db_snapshot.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py --tb=short
 .venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
 git diff --check
 ```

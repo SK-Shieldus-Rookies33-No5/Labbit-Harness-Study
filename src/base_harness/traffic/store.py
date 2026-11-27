@@ -67,6 +67,10 @@ class TrafficStoreClosedError(TrafficError, RuntimeError):
     """Raised when attempting to access a closed TrafficStore."""
 
 
+class _TrafficWriteDenied(TrafficSchemaError):
+    """The stored ruleset prohibits writes through the general traffic store."""
+
+
 @dataclass(frozen=True, slots=True)
 class TrafficEntry:
     """Immutable durable HTTP traffic entry with correlation metadata and masked record."""
@@ -266,7 +270,7 @@ def _is_approval_archive(db: sqlite3.Connection) -> bool:
 
 def _require_general_traffic_write(db: sqlite3.Connection) -> None:
     if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, "reviewed-evidence-v1"):
-        raise TrafficSchemaError("revision_schema_unsupported")
+        raise _TrafficWriteDenied("revision_schema_unsupported")
 
 
 def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
@@ -445,6 +449,7 @@ class TrafficStore:
             return db
 
         self._conn = connect()
+        wal_ready = False
         try:
             if read_only and not memory:
                 self._conn.execute("BEGIN")
@@ -471,11 +476,16 @@ class TrafficStore:
                     # Release the exclusive lock before operating in normal WAL mode.
                     self._conn.close()
                     self._conn = connect()
+                wal_ready = not memory
                 self._init_and_verify_schema()
                 if not memory:
                     self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
         except Exception as exc:
-            self._conn.close()
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if wal_ready and code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                self._close_writer()
+            else:
+                self._conn.close()
             if read_only and not memory:
                 self._check_snapshot_error(exc)
             if not read_only and isinstance(exc, sqlite3.DatabaseError):
@@ -532,7 +542,11 @@ class TrafficStore:
 
     def __exit__(self, _type: object, error: object, _traceback: object) -> None:
         try:
-            if isinstance(error, (sqlite3.Error, TrafficSchemaError)):
+            # A failed deferred write restores its reader. That reader's snapshot
+            # status must not replace the writer's confirmed ruleset denial.
+            if isinstance(error, (sqlite3.Error, TrafficSchemaError)) and not isinstance(
+                error, _TrafficWriteDenied
+            ):
                 self._check_snapshot_error(error)
         finally:
             self.close()
@@ -541,9 +555,28 @@ class TrafficStore:
         """Close the SQLite connection cleanly (idempotent)."""
         with self._lock:
             if not self._closed:
-                self._conn.close()
+                if self._read_only or self._pending_write or self._is_memory:
+                    self._conn.close()
+                else:
+                    self._close_writer()
                 self._discard_private_snapshot()
                 self._closed = True
+
+    def _close_writer(self) -> None:
+        db = self._conn
+        try:
+            if db.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE):
+                # A busy writer has not classified the peer's commit. Only restore
+                # checkpointing if we can classify it while locking out other writers
+                # through close. An active peer can handle its own checkpoint.
+                with suppress(sqlite3.Error, _TrafficWriteDenied):
+                    db.execute("PRAGMA busy_timeout=0")
+                    db.execute("PRAGMA locking_mode=EXCLUSIVE")
+                    db.execute("BEGIN EXCLUSIVE")
+                    _require_general_traffic_write(db)
+                    db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        finally:
+            db.close()
 
     def _check_snapshot_error(self, error: BaseException) -> None:
         self.verify_snapshot()
