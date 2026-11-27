@@ -363,42 +363,95 @@ def test_traffic_busy_then_denied_append_preserves_wal_on_final_close(tmp_path):
     assert_denied_wal_preserved(archive, before, generation)
 
 
+def assert_last_close_state(tmp_path, archive, before, mode, marker):
+    path = archive.path
+    after = file_bytes(path)
+    if mode == "csv-summary-v2":
+        assert set(after) == {path.name}
+        assert after[path.name] != before[path.name]
+    else:
+        assert set(after) == set(before)
+        for name in (path.name, f"{path.name}-wal"):
+            assert after[name] == before[name]
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    for name in (path.name, f"{path.name}-wal"):
+        if name in after:
+            (restored / name).write_bytes(after[name])
+    with closing(sqlite3.connect(restored / path.name)) as reader:
+        assert reader.execute("SELECT version, current FROM runs").fetchone() == (mode, marker)
+        assert reader.execute("SELECT seq, transaction_id FROM traffic_entries").fetchall() == [
+            (1, "new-receipt"),
+        ]
+        assert reader.execute("SELECT * FROM capture_script_elements").fetchall() == [
+            (1, '[{"kind": "inline", "line": 1, "column": 0}]'),
+        ]
+    assert file_bytes(path) == after
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(("mode", "idle_peer"), [
+    ("reviewed-evidence-v1", False), ("csv-summary-v2", False), ("csv-summary-v2", True),
+])
+def test_traffic_last_close_after_success_checks_peer_ruleset(tmp_path, deferred, mode, idle_peer):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    path = archive.path
+    generation = capture_generation(path)
+    if not deferred:
+        with TrafficStore(path) as seed:
+            assert append_public_traffic(seed).seq == 1
+    original_main = path.read_bytes()
+
+    with TrafficStore(path, open_on_append=deferred) as store:
+        if deferred:
+            assert append_public_traffic(store).seq == 1
+        with closing(sqlite3.connect(path, isolation_level=None)) as peer:
+            peer.execute("UPDATE runs SET version=?, current='after-success'", (mode,))
+            before = file_bytes(path)
+            assert before[path.name] == original_main
+            assert before[f"{path.name}-wal"]
+            if idle_peer:
+                assert not peer.in_transaction
+                store.close()
+                during = file_bytes(path)
+                assert during.keys() == before.keys()
+                for name in (path.name, f"{path.name}-wal"):
+                    assert during[name] == before[name]
+        if not idle_peer:
+            assert file_bytes(path) == before
+
+    assert_last_close_state(tmp_path, archive, before, mode, "after-success")
+    assert generation.current() == 1
+
+
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("mode", ["csv-summary-v2", "reviewed-evidence-v1"])
-def test_traffic_close_after_busy_without_retry(tmp_path, deferred, mode):
+def test_traffic_close_after_busy_without_retry_with_second_peer(tmp_path, deferred, mode):
     archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
     path = archive.path
     original_main = path.read_bytes()
     generation = capture_generation(path)
     with TrafficStore(path, open_on_append=deferred) as store:
         assert append_public_traffic(store).seq == 1
-        with closing(sqlite3.connect(path, isolation_level=None)) as owner:
+        with closing(sqlite3.connect(path, isolation_level=None)) as first_peer:
             store._conn.execute("PRAGMA busy_timeout=0")
-            owner.execute("BEGIN IMMEDIATE")
-            owner.execute("UPDATE runs SET version=?, current='peer'", (mode,))
+            first_peer.execute("BEGIN IMMEDIATE")
+            first_peer.execute("UPDATE runs SET current='first-peer'")
             with pytest.raises(sqlite3.OperationalError) as busy:
                 append_public_traffic(store)
             assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
-            owner.execute("COMMIT")
+            first_peer.execute("COMMIT")
+        first_wal = file_bytes(path)[f"{path.name}-wal"]
+        with closing(sqlite3.connect(path, isolation_level=None)) as second_peer:
+            second_peer.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            second_peer.execute("UPDATE runs SET version=?, current='second-peer'", (mode,))
         before = file_bytes(path)
         assert before[path.name] == original_main
-        assert before[f"{path.name}-wal"]
+        assert len(before[f"{path.name}-wal"]) > len(first_wal)
+        assert before[f"{path.name}-wal"].startswith(first_wal)
 
-    after = file_bytes(path)
-    if mode == "csv-summary-v2":
-        assert set(after) == {path.name}
-        assert after[path.name] != original_main
-    else:
-        assert set(after) == set(before)
-        for name in (path.name, f"{path.name}-wal"):
-            assert after[name] == before[name]
-    with archive.connect(private_read=True) as reader:
-        assert reader.execute("SELECT version, current FROM runs").fetchone() == (mode, "peer")
-        assert reader.execute("SELECT seq, transaction_id FROM traffic_entries").fetchall() == [
-            (1, "new-receipt"),
-        ]
-        assert reader.execute("SELECT seq FROM capture_script_elements").fetchall() == [(1,)]
-    assert file_bytes(path) == after
+    assert_last_close_state(tmp_path, archive, before, mode, "second-peer")
     assert generation.current() == 1
 
 
@@ -427,15 +480,13 @@ def test_traffic_close_after_initial_write_lock_is_busy(tmp_path, monkeypatch, d
         raise blocked.value
 
     monkeypatch.setattr(TrafficStore, "_init_and_verify_schema", initialize_with_competing_writer)
-    if deferred:
-        with (
-            TrafficStore(path, open_on_append=True) as store,
-            pytest.raises(TrafficSchemaError) as busy,
-        ):
+    with (
+        pytest.raises(TrafficSchemaError) as busy,
+        TrafficStore(path, open_on_append=deferred) as store,
+    ):
+        if deferred:
             append_public_traffic(store)
-    else:
-        with pytest.raises(TrafficSchemaError) as busy:
-            TrafficStore(path)
+    assert str(busy.value) == "invalid or corrupted traffic database: database is locked"
     assert busy.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
 
     after = file_bytes(path)

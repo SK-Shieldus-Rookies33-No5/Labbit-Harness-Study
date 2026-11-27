@@ -273,6 +273,12 @@ def _require_general_traffic_write(db: sqlite3.Connection) -> None:
         raise _TrafficWriteDenied("revision_schema_unsupported")
 
 
+def _is_sqlite_busy(error: BaseException | None) -> bool:
+    return isinstance(error, sqlite3.Error) and getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+    )
+
+
 def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
     """Validate the approval traffic component in the caller's existing read snapshot."""
     if not _is_approval_archive(db):
@@ -443,8 +449,7 @@ class TrafficStore:
                 isolation_level=None,
             )
             if not read_only and not memory:
-                # A peer can commit a protected ruleset after the read-only preflight.
-                # Closing a rejected writer must preserve those pending WAL frames.
+                # A peer can commit a protected ruleset at any point before close.
                 db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             return db
 
@@ -478,11 +483,8 @@ class TrafficStore:
                     self._conn = connect()
                 wal_ready = not memory
                 self._init_and_verify_schema()
-                if not memory:
-                    self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
         except Exception as exc:
-            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-            if wal_ready and code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if wal_ready and _is_sqlite_busy(exc):
                 self._close_writer()
             else:
                 self._conn.close()
@@ -565,23 +567,28 @@ class TrafficStore:
     def _close_writer(self) -> None:
         db = self._conn
         try:
-            if db.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE):
-                # A busy writer has not classified the peer's commit. Only restore
-                # checkpointing if we can classify it while locking out other writers
-                # through close. An active peer can handle its own checkpoint.
-                with suppress(sqlite3.Error, _TrafficWriteDenied):
-                    db.execute("PRAGMA busy_timeout=0")
-                    db.execute("PRAGMA locking_mode=EXCLUSIVE")
-                    db.execute("BEGIN EXCLUSIVE")
-                    _require_general_traffic_write(db)
-                    db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+            # Keep the exclusive lock through close once the latest ruleset
+            # permits the checkpoint. If the lock is busy, close without one.
+            with suppress(sqlite3.Error, _TrafficWriteDenied):
+                db.execute("PRAGMA busy_timeout=0")
+                db.execute("PRAGMA locking_mode=EXCLUSIVE")
+                db.execute("BEGIN EXCLUSIVE")
+                _require_general_traffic_write(db)
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
         finally:
             db.close()
 
     def _check_snapshot_error(self, error: BaseException) -> None:
+        if (
+            self._pending_write
+            and isinstance(error, TrafficSchemaError)
+            and _is_sqlite_busy(error.__cause__)
+        ):
+            # The failed write-open may itself checkpoint v2 on close. The
+            # restored reader's stale snapshot must not replace the write error.
+            return
         self.verify_snapshot()
-        code = getattr(error, "sqlite_errorcode", 0)
-        if self._read_only and code and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if self._read_only and _is_sqlite_busy(error):
             raise TrafficStoreBusy("traffic store is busy") from error
 
     def verify_snapshot(self) -> None:
@@ -697,13 +704,9 @@ class TrafficStore:
                 reader.close()
                 if snapshot is not None:
                     snapshot.cleanup()
-            if not self._is_memory:
-                self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 _require_general_traffic_write(self._conn)
-                if not self._is_memory:
-                    self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
                 if self._conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
                 ).fetchone() and self._conn.execute(
