@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import errno
-import fcntl
 import io
 import os
 import re
@@ -182,6 +181,8 @@ def _child(parent: int, name: str):
 
 def _publish(parent: int, revision: int, filename: str, data: bytes) -> None:
     """Publish the bytes served by this request, never reopening an existing attachment."""
+    import fcntl  # Only reached after open_directory has pinned the POSIX directory.
+
     with _child(parent, "exports") as exports, _child(exports, f"rev-{revision:04d}") as folder:
         # Every publisher using the reserved staging name holds the same directory lock.
         # Closing the folder FD releases it, including after process death.

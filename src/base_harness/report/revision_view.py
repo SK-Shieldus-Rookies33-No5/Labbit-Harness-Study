@@ -26,7 +26,6 @@ from .reporter import (
 
 _UNKNOWN = "legacy_unknown"
 _PLACEHOLDERS = re.compile(r"\[(?:masked|redacted|path)\]", re.IGNORECASE)
-_DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 # Match the existing metadata-list response for older sparse manifests.
 _META_DEFAULTS = {
     "created_at": "",
@@ -47,16 +46,19 @@ def _invalid() -> RevisionReadError:
 @contextmanager
 def open_directory(path: Path, *, parent_fd: int | None = None) -> Iterator[int]:
     """Pin each path component without following links, optionally below an open parent."""
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise RevisionReadError(403, "unsafe_revision_path")
+    directory_flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
     if parent_fd is None:
         path = path.absolute()
     elif path.is_absolute():
         raise RevisionReadError(403, "unsafe_revision_path")
     if ".." in path.parts:
         raise RevisionReadError(403, "unsafe_revision_path")
-    fd = os.open(path.anchor, _DIRECTORY) if parent_fd is None else os.dup(parent_fd)
+    fd = os.open(path.anchor, directory_flags) if parent_fd is None else os.dup(parent_fd)
     try:
         for part in path.parts[1:] if parent_fd is None else path.parts:
-            child = os.open(part, _DIRECTORY, dir_fd=fd)
+            child = os.open(part, directory_flags, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd
