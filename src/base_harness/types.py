@@ -770,7 +770,7 @@ class XssCandidateAssessment:
 
 @dataclass(frozen=True, slots=True)
 class BolaApiCandidate:
-    """Observed API-inventory read lead, not an authorized or confirmed endpoint."""
+    """Observed API-inventory lead; JavaScript POSTs are non-executable routes."""
 
     candidate_id: str
     method: str

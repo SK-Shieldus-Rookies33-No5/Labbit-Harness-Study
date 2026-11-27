@@ -13,6 +13,8 @@ from base_harness.bola_coverage import (
     candidate_attempts,
     candidate_route_mismatches,
     inventory_gaps,
+    post_lead_investigated,
+    post_lead_skip_reason,
 )
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded, current_deadline
@@ -346,6 +348,10 @@ def build_decision_messages(
                 if candidate.candidate_id in selected_bola
                 else "blocked_route_mismatch"
                 if mismatched_bola.get(candidate.candidate_id, 0) >= 2
+                else "skipped_review"
+                if post_lead_skip_reason(candidate)
+                else "investigated_review"
+                if post_lead_investigated(candidate, state)
                 else "unassessed"
             ),
         }
@@ -438,9 +444,14 @@ def build_decision_messages(
         ],
         "bola_inventory_gap_omitted_count": max(0, len(bola_js_gaps) - 50),
         "bola_candidate_guidance": (
-            "GET leads come from saved JavaScript; POST leads require an actual saved normal "
-            "POST request and exact source/selector hash. Neither is ownership evidence or "
-            "HTTP approval. Assess distinct in-scope routes while "
+            "GET and POST routes from saved JavaScript are investigation leads only. A script "
+            "POST lead is not an executable candidate and supplies no body, selector, ownership, "
+            "restoration, or HTTP approval. Investigate each safe, in-scope POST lead at most "
+            "once while budget permits. An intercepted UI POST with post_sent=false is not a "
+            "normal transmitted source. Never send a POST to resolve a script lead without the "
+            "separate exact case grants and restoration safeguards. Observed POST cases require "
+            "an actual saved normal POST request and exact source/selector hash. Assess distinct "
+            "in-scope routes while "
             "budget permits; select one lead using bola_candidate_id. One failed case must "
             "not end coverage of other leads. A new worker must collect fresh authentication "
             "and HTTP evidence. A POST case requires operator-bound one-use grants, trusted "

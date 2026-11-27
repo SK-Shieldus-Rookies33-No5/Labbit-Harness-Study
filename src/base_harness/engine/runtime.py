@@ -50,6 +50,9 @@ from base_harness.bola_coverage import (
     candidate_attempts,
     candidate_route_mismatches,
     inventory_gaps,
+    post_lead_investigated,
+    post_lead_matches_source,
+    post_lead_skip_reason,
 )
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
@@ -814,7 +817,7 @@ class ExplorationEngine:
                 )
                 can_replan = (
                     open_work
-                    and bola_replans < 10
+                    and bola_replans < max(10, len(acc.bola_candidates) + len(inventory_pending))
                     and (not last_bola_pending or progress_signature != last_bola_pending)
                     and (constraints.max_rounds == 0 or round_index < constraints.max_rounds)
                     and constraints.max_total_intents - acc.intents_executed > 0
@@ -1253,6 +1256,7 @@ class ExplorationEngine:
                     if bola_assessment_active(final_state, objective_spec.objective)
                     and w.reason in {
                         "bola_candidate_unassessed",
+                        "bola_post_lead_review",
                         "bola_inventory_unfinished",
                         "bola_candidate_limit",
                         "bola_inventory_secret_blocked",
@@ -2250,7 +2254,7 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
 
 
 def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
-    """Read leads selected by an executed worker are attempted; all others remain open."""
+    """Keep script POST leads open for one bounded investigation, never a replay."""
     state = acc.build_state()
     attempted = candidate_attempts(state)
     blocked = candidate_route_mismatches(state)
@@ -2259,6 +2263,8 @@ def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
         for candidate in acc.bola_candidates
         if candidate.candidate_id not in attempted
         and blocked.get(candidate.candidate_id, 0) < 2
+        and not post_lead_skip_reason(candidate)
+        and not post_lead_investigated(candidate, state)
     )
 
 
@@ -2268,22 +2274,58 @@ def _record_bola_omissions(
     if not bola_assessment_active(acc.build_state(), spec.objective):
         return
     existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
+    attempted = candidate_attempts(acc.build_state())
     pending = set(_pending_bola_candidates(acc))
     blocked = candidate_route_mismatches(acc.build_state())
     for candidate in acc.bola_candidates:
         route_mismatch = blocked.get(candidate.candidate_id, 0) >= 2
-        if candidate.candidate_id not in pending and not route_mismatch:
+        script_post = candidate.method == "POST" and candidate.source_kind == "javascript"
+        skip_reason = post_lead_skip_reason(candidate)
+        investigated = post_lead_investigated(candidate, acc.build_state())
+        if (candidate.candidate_id not in pending and not route_mismatch
+                and not (script_post and candidate.candidate_id not in attempted
+                         and (skip_reason or investigated))):
             continue
-        key = (candidate.candidate_id, "bola_candidate_unassessed")
+        key = (
+            candidate.candidate_id,
+            "bola_post_lead_review" if script_post and (skip_reason or investigated)
+            else "bola_candidate_unassessed",
+        )
         if key not in existing:
             reason = (
                 "verified requests used a different route twice"
                 if route_mismatch else blocker
             )
+            if script_post:
+                if skip_reason:
+                    detail = f"{candidate.url}: REVIEW; skipped ({skip_reason})"
+                elif investigated:
+                    observed_source = any(
+                        post_lead_matches_source(candidate, other)
+                        for other in acc.bola_candidates
+                    )
+                    detail = (
+                        f"{candidate.url}: REVIEW; observed normal POST exists, but no "
+                        "verified safe case. Ownership, inverse restoration, exact approval, "
+                        "or verification result remains unestablished"
+                        if observed_source else
+                        f"{candidate.url}: REVIEW; investigation produced no trustworthy "
+                        "observed normal POST source body; ownership, inverse restoration, "
+                        "and exact approval remain unestablished"
+                    )
+                else:
+                    detail = (
+                        f"{candidate.url}: REVIEW; JavaScript POST lead not investigated "
+                        f"({blocker}); no trustworthy source body or verified case"
+                    )
+            else:
+                detail = (
+                    f"{candidate.url}: read route unassessed ({reason}); "
+                    "endpoint and authorization unverified"
+                )
             acc.add_incomplete(
                 candidate.candidate_id, round_index, key[1],
-                f"{candidate.url}: read route unassessed ({reason}); "
-                "endpoint and authorization unverified",
+                detail,
             )
     for intent_id, worker_id, transaction_id, url in inventory_gaps(
         acc.build_state(), spec.objective
@@ -2301,7 +2343,7 @@ def _record_bola_omissions(
         if key not in existing:
             acc.add_incomplete(
                 key[0], round_index, key[1],
-                f"{summary.bola_candidate_omitted_count} distinct observed GET route leads "
+                f"{summary.bola_candidate_omitted_count} distinct observed API route leads "
                 f"omitted by the 50-candidate limit ({blocker})",
             )
 

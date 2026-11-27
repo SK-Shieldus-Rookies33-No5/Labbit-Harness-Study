@@ -26,6 +26,7 @@ from base_harness.server import LocalRunServer, ServerConfig
 from base_harness.types import (
     BolaApiCandidate,
     BolaJsCapture,
+    BolaPostVerification,
     BolaReadVerification,
     EngineEvent,
     EngineEventType,
@@ -50,6 +51,7 @@ from base_harness.types import (
     ToolCall,
     ToolSpec,
     ToolStatus,
+    Verdict,
     WorkerExecutionArtifact,
     derive_objective_outcome,
     fit_intents_to_budget,
@@ -1100,6 +1102,206 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
         if item.reason == "bola_candidate_unassessed"
     }
     assert omissions == {routes[0].candidate_id}
+
+
+def test_get_finishes_before_script_post_lead_receives_terminal_review():
+    get = BolaApiCandidate(
+        "bola_get", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    post = BolaApiCandidate(
+        "bola_post", "POST", "https://bank.example/api/transfers",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            summary = artifact.summary
+            if intent.id == "discover":
+                summary = replace(summary, discovered_bola_candidates=(get, post))
+            elif intent.id == "check_get":
+                summary = replace(summary, transaction_ids=("a", "b", "c"),
+                    bola_read_verifications=(BolaReadVerification(
+                        "verify", ("a", "b", "c"), tuple(
+                            f"https://bank.example/api/accounts/{n}" for n in (1, 2, 1)
+                        ),
+                    ),))
+            return replace(artifact, summary=summary)
+
+    worker = Worker()
+    planner = _FakePlanner([
+        _continue(1, _task("discover")),
+        _continue(2, replace(_task("check_get"), bola_candidate_id=get.candidate_id)),
+        _complete(),
+        _continue(4, replace(_task("investigate_post"), bola_candidate_id=post.candidate_id)),
+        _complete(),
+    ])
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=5), objective="Check BOLA")
+    assert [item.id for item in worker.executed] == [
+        "discover", "check_get", "investigate_post",
+    ]
+    assert not any(item.intent_id == get.candidate_id for item in result.state.incomplete_work)
+    review = next(item for item in result.state.incomplete_work
+                  if item.intent_id == post.candidate_id)
+    assert review.reason == "bola_post_lead_review"
+    assert "no trustworthy" in review.detail
+    assert result.settlement["assessment"] == "incomplete"
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+
+
+def test_script_post_lead_closes_only_after_observed_post_verification():
+    script = BolaApiCandidate(
+        "bola_script", "POST", "https://bank.example/api/accounts/{object}/limits",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    observed = BolaApiCandidate(
+        "observed", "POST", "https://bank.example/api/accounts/41/limits",
+        "observed_post", "investigate",
+        "w-investigate", "source", "source", "json", '{"pointer": "/account_id"}',
+        "41", "a" * 64,
+    )
+    txs = ("owner", "requester", "cross", "after", "restore", "final", "audit")
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            summary = artifact.summary
+            if intent.id == "discover":
+                summary = replace(summary, discovered_bola_candidates=(script,))
+            elif intent.id == "investigate":
+                summary = replace(summary, discovered_bola_candidates=(observed,))
+            elif intent.id == "verify":
+                summary = replace(summary, transaction_ids=txs,
+                    bola_post_verifications=(BolaPostVerification(
+                        "verify-call", observed.candidate_id, "source", "cross", txs,
+                        Verdict.REVIEW, "w-investigate", "a" * 64, observed.url,
+                    ),))
+            return replace(artifact, summary=summary)
+
+    worker = Worker()
+    planner = _FakePlanner([
+        _continue(1, _task("discover")), _complete(),
+        _continue(3, replace(_task("investigate"), bola_candidate_id=script.candidate_id)),
+        _complete(),
+        _continue(5, replace(_task("verify"), bola_candidate_id=observed.candidate_id)),
+        _complete(),
+    ])
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=6), objective="Check BOLA")
+    assert [item.id for item in worker.executed] == ["discover", "investigate", "verify"]
+    assert not any(item.intent_id in {script.candidate_id, observed.candidate_id}
+                   for item in result.state.incomplete_work)
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+
+
+def test_template_post_review_recognizes_concrete_observed_source_without_verdict():
+    script = BolaApiCandidate(
+        "bola_script", "POST", "https://bank.example/api/accounts/{object}/limits",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    observed = BolaApiCandidate(
+        "observed", "POST", "https://bank.example/api/accounts/41/limits",
+        "observed_post", "investigate", "w-investigate", "source", "source",
+        "json", '{"pointer": "/account_id"}', "41", "a" * 64,
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            leads = (script,) if intent.id == "discover" else (observed,)
+            return replace(artifact, summary=replace(
+                artifact.summary, discovered_bola_candidates=leads,
+            ))
+
+    worker = Worker()
+    planner = _FakePlanner([
+        _continue(1, _task("discover")), _complete(),
+        _continue(3, replace(_task("investigate"), bola_candidate_id=script.candidate_id)),
+        _complete(), _complete(),
+    ])
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=5), objective="Check BOLA")
+    review = next(item for item in result.state.incomplete_work
+                  if item.intent_id == script.candidate_id)
+    assert "observed normal POST exists" in review.detail
+    assert "no trustworthy observed normal POST source body" not in review.detail
+
+
+@pytest.mark.parametrize(("route", "reason"), [
+    ("/api/users/change-password", "password mutation"),
+    ("/api/users/{object}/credentials", "credential, secret, or key mutation"),
+    ("/api/users/{object}/secrets", "credential, secret, or key mutation"),
+    ("/api/users/{object}/keys", "credential, secret, or key mutation"),
+])
+def test_sensitive_post_lead_is_skipped_without_worker_or_write(route, reason):
+    post = BolaApiCandidate(
+        "bola_sensitive", "POST", f"https://bank.example{route}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            return replace(artifact, summary=replace(
+                artifact.summary, discovered_bola_candidates=(post,),
+            ))
+
+    worker = Worker()
+    result, _ = _run(
+        _FakePlanner([_continue(1, _task("discover")), _complete()]), worker,
+        RunConstraints(max_rounds=3), objective="Check BOLA",
+    )
+    assert [item.id for item in worker.executed] == ["discover"]
+    review = next(item for item in result.state.incomplete_work
+                  if item.intent_id == post.candidate_id)
+    assert review.reason == "bola_post_lead_review"
+    assert reason in review.detail
+    assert result.settlement["assessment"] == "incomplete"
+
+
+def test_generic_object_post_lead_remains_investigable():
+    from base_harness.bola_coverage import post_lead_skip_reason
+
+    lead = BolaApiCandidate(
+        "bola_profile", "POST", "https://bank.example/api/users/{object}/profile",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    assert post_lead_skip_reason(lead) == ""
+
+
+def test_completion_replans_for_more_than_ten_distinct_post_leads_within_budget():
+    leads = tuple(BolaApiCandidate(
+        f"bola_post_{n}", "POST", f"https://bank.example/api/profiles/{n}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    ) for n in range(12))
+
+    class Worker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            if intent.id == "discover":
+                return replace(artifact, summary=replace(
+                    artifact.summary, discovered_bola_candidates=leads,
+                ))
+            return artifact
+
+    decisions = [_continue(1, _task("discover"))]
+    for index, lead in enumerate(leads, 1):
+        decisions.extend((
+            _complete(),
+            _continue(index * 2 + 1, replace(
+                _task(f"investigate_{index}"), bola_candidate_id=lead.candidate_id,
+            )),
+        ))
+    decisions.append(_complete())
+    worker = Worker()
+    result, _ = _run(
+        _FakePlanner(decisions), worker,
+        RunConstraints(max_rounds=26, max_total_intents=15, max_total_steps=100),
+        objective="Check BOLA",
+    )
+    assert len(worker.executed) == 13
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert {item.intent_id for item in result.state.incomplete_work
+            if item.reason == "bola_post_lead_review"} == {lead.candidate_id for lead in leads}
 
 
 def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue():

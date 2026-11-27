@@ -489,6 +489,73 @@ def test_planner_post_lead_requires_actual_saved_post_and_exact_selector():
     ) == ((), 0)
 
 
+def test_javascript_post_inventory_lead_has_no_executable_source():
+    bundle = record("bundle", "https://bank.example/app.js", "", "application/javascript")
+    inventory = {"endpoints": [{
+        "method": "POST", "url": "https://bank.example/api/transfers",
+        "sources": [{"kind": "javascript", "transaction_id": "bundle"}],
+    }]}
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        [("inventory", inventory)], {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert omitted == 0 and len(leads) == 1
+    lead = leads[0]
+    assert (lead.method, lead.source_kind, lead.source_request_sha256,
+            lead.selector_json) == ("POST", "javascript", "", "")
+
+
+def test_inventory_recognizes_q_post_routes_but_not_as_observed_requests():
+    store = TransactionStore()
+    bundle = record(
+        "bundle", "https://bank.example/app.js",
+        'Q("POST", "/api/transfers"); '
+        'Q("POST", `/api/accounts/${accountId}/limits`);',
+        "application/javascript",
+    )
+    store.add("worker", bundle)
+    inventory = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"bundle"})),
+    ).content)
+    post_rows = [row for row in inventory["endpoints"] if row["method"] == "POST"]
+    assert {row["url"] for row in post_rows} == {
+        "https://bank.example/api/transfers",
+        "https://bank.example/api/accounts/{object}/limits",
+    }
+    assert all(row["sources"] == [{"kind": "javascript", "transaction_id": "bundle"}]
+               for row in post_rows)
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        [("inventory-call", inventory)], {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert omitted == 0
+    assert len(leads) == 2
+    assert all(lead.method == "POST" and lead.source_kind == "javascript" for lead in leads)
+
+
+def test_post_inventory_rows_do_not_displace_get_at_global_candidate_cap():
+    bundle = record("bundle", "https://bank.example/app.js", "", "application/javascript")
+    rows = [
+        {"method": "POST", "url": f"https://bank.example/api/transfers/{n}",
+         "sources": [{"kind": "javascript", "transaction_id": "bundle"}]}
+        for n in range(50)
+    ]
+    get_url = "https://bank.example/api/accounts/{object}"
+    rows.append({"method": "GET", "url": get_url,
+                 "sources": [{"kind": "javascript", "transaction_id": "bundle"}]})
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        [("inventory", {"endpoints": rows})], {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert len(leads) == 50 and omitted == 1
+    assert any(lead.method == "GET" and lead.url == get_url for lead in leads)
+    assert sum(lead.method == "POST" for lead in leads) == 49
+
+
 def test_planner_promotes_inventory_function_templates_with_saved_source():
     store = TransactionStore()
     bundle = record(

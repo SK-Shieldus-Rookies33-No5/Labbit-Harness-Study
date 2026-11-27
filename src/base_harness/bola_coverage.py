@@ -27,8 +27,28 @@ def observed_post_candidate_id(
     return "bola_" + hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
+def post_lead_matches_source(lead: BolaApiCandidate, source: BolaApiCandidate) -> bool:
+    """Match a script route to a separately captured, complete normal POST source."""
+    if (lead.method != "POST" or lead.source_kind != "javascript"
+            or source.method != "POST" or source.source_kind != "observed_post"
+            or not source.source_transaction_id or not source.source_worker_run_id
+            or not source.location or not source.selector_json or not source.original_id
+            or re.fullmatch(r"[0-9a-f]{64}", source.source_request_sha256) is None):
+        return False
+    template = urlsplit(lead.url)
+    observed = urlsplit(source.url)
+    route = re.escape(template.path).replace(r"\{object\}", r"[^/]+")
+    return (
+        observed.scheme == template.scheme
+        and observed.netloc == template.netloc
+        and re.fullmatch(route, observed.path) is not None
+    )
+
+
 def candidate_attempted(candidate: BolaApiCandidate, summary: IntentExecutionSummary) -> bool:
     """Require a verifier-cited transmission bound to the exact source candidate."""
+    if candidate.method == "POST" and candidate.source_kind == "javascript":
+        return False  # a script has no transmitted source, body, selector, or hash
     if candidate.method == "POST":
         if (
             candidate.candidate_id.startswith("bola_")
@@ -96,10 +116,44 @@ def candidate_attempts(state: ExplorationState) -> dict[str, IntentExecutionSumm
         if candidate.method != "POST":
             continue
         for summary in state.summaries:
-            if candidate_attempted(candidate, summary):
+            if candidate.source_kind == "javascript":
+                verified = any(
+                    post_lead_matches_source(candidate, observed)
+                    and candidate_attempted(observed, summary)
+                    for observed in candidates.values()
+                )
+            else:
+                verified = candidate_attempted(candidate, summary)
+            if verified:
                 attempts[candidate.candidate_id] = summary
                 break
     return attempts
+
+
+def post_lead_skip_reason(candidate: BolaApiCandidate) -> str:
+    """Classify script-only POST routes that must not prompt a mutation attempt."""
+    if candidate.method != "POST" or candidate.source_kind != "javascript":
+        return ""
+    parts = {segment.lower() for segment in urlsplit(candidate.url).path.split("/")}
+    if any("password" in part for part in parts):
+        return "password mutation is outside the objective and prohibited"
+    if parts & {"auth", "login", "logout", "session", "sessions", "token", "tokens"}:
+        return "authentication route is not an object authorization case"
+    if parts & {"credential", "credentials", "secret", "secrets", "key", "keys",
+                 "api-key", "api-keys", "api_key", "api_keys"}:
+        return "credential, secret, or key mutation is not a safe object authorization case"
+    return ""
+
+
+def post_lead_investigated(candidate: BolaApiCandidate, state: ExplorationState) -> bool:
+    """One completed selected worker is the bounded non-write investigation attempt."""
+    if candidate.method != "POST" or candidate.source_kind != "javascript":
+        return False
+    executed = {summary.intent_id for summary in state.summaries}
+    return any(
+        intent.bola_candidate_id == candidate.candidate_id and intent.id in executed
+        for decision in state.decisions for intent in decision.intents
+    )
 
 
 def candidate_route_mismatches(state: ExplorationState) -> dict[str, int]:

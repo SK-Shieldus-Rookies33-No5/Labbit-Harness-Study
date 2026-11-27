@@ -37,6 +37,12 @@ _JS_NON_REQUEST_CALLS = {
 _JS_GET_TEMPLATE = re.compile(
     _JS_GET_CALL + r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
 )
+_JS_POST_TEMPLATE = re.compile(
+    _JS_GET_CALL + r"['\"]POST['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
+)
+_JS_POST_LITERAL = re.compile(
+    _JS_GET_CALL + r"['\"]POST['\"]\s*,\s*['\"](?P<path>/[A-Za-z0-9_./{}%-]{1,250})['\"]"
+)
 _JS_TEMPLATE_ID = re.compile(
     r"\$\{[A-Za-z_$][A-Za-z0-9_$]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\}"
 )
@@ -116,11 +122,14 @@ def _safe_endpoint(raw: str, base: str, origin: str, secrets: set[str]) -> str |
 
 def _js_candidates(body: str) -> list[tuple[str, str, str, bool]]:
     found = []
-    for match in _JS_GET_TEMPLATE.finditer(body):
-        template = match.group("path")
-        path = _JS_TEMPLATE_ID.sub("{object}", template)
-        if "${" not in path and "{object}" in path and not _STATIC_SUFFIX.search(path):
-            found.append(("GET", path, "javascript", True))
+    for method, pattern in (("GET", _JS_GET_TEMPLATE), ("POST", _JS_POST_TEMPLATE)):
+        for match in pattern.finditer(body):
+            template = match.group("path")
+            path = _JS_TEMPLATE_ID.sub("{object}", template)
+            if "${" not in path and "{object}" in path and not _STATIC_SUFFIX.search(path):
+                found.append((method, path, "javascript", True))
+    for match in _JS_POST_LITERAL.finditer(body):
+        found.append(("POST", match.group("path"), "javascript", True))
     for match in _JS_LITERAL.finditer(body):
         path = match.group("path")
         if path.startswith("//") or _STATIC_SUFFIX.search(path):
@@ -314,8 +323,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 continue
             for candidate_method, raw, source, q_template in candidates:
                 if (
-                    q_api_prefix and q_template and candidate_method == "GET"
-                    and "{object}" in raw
+                    q_api_prefix and q_template and candidate_method in {"GET", "POST"}
                     and not (raw == "/api" or raw.startswith("/api/"))
                 ):
                     raw = "/api" + raw

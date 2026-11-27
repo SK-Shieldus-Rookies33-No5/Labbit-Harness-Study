@@ -2817,91 +2817,99 @@ def _extract_bola_api_candidates(
     intent: IntentTask,
     worker_run_id: str,
 ) -> tuple[tuple[BolaApiCandidate, ...], int]:
-    """Keep bounded read route leads only when a saved capture backs inventory provenance."""
+    """Keep bounded API leads only when a saved capture backs inventory provenance."""
     if policy is None:
         return (), 0
     found: dict[str, BolaApiCandidate] = {}
     seen: set[str] = set()
     omitted = 0
+    inventory_rows: list[tuple[str, dict[str, Any]]] = []
     for call_id, document in inventories[:10]:
         rows = document.get("endpoints")
         if not call_id or not isinstance(rows, list) or len(rows) > 500:
             continue
-        for row in rows:
-            if not isinstance(row, dict) or row.get("method") != "GET":
+        inventory_rows.extend((call_id, row) for row in rows if isinstance(row, dict))
+    # Keep the existing global cap while ensuring newly admitted POST leads cannot
+    # crowd out previously covered GET routes, even across separate inventory calls.
+    inventory_rows.sort(key=lambda item: item[1].get("method") != "GET")
+    for call_id, row in inventory_rows:
+        if row.get("method") not in {"GET", "POST"}:
+            continue
+        method = row["method"]
+        url = row.get("url")
+        try:
+            path = urlsplit(url).path if isinstance(url, str) else ""
+        except ValueError:
+            continue
+        segments = [segment for segment in path.split("/") if segment]
+        object_parents = [
+            segments[index - 1]
+            for index, segment in enumerate(segments)
+            if segment == "{object}" and index > 0
+        ]
+        if (
+            not isinstance(url, str)
+            or _xss_candidate_origin(url) is None
+            or mask_text(url) != url
+            or policy.url_scope_error("bola candidate", url) is not None
+            or (method == "GET" and (
+                re.search(r"/\{[A-Za-z_][A-Za-z0-9_]*\}(?:/|$)", path)
+                is None or not object_parents
+            ))
+            or (method == "POST" and len(segments) < 2)
+            or (method == "GET" and any(
+                is_sensitive_name(parent)
+                or parent.lower() in {
+                    "auth", "login", "session", "sessions", "tokens", "credentials",
+                    "passwords", "secrets", "keys",
+                }
+                for parent in object_parents
+            ))
+        ):
+            continue
+        for source in row.get("sources", [])[:10]:
+            if not isinstance(source, dict) or source.get("kind") != "javascript":
                 continue
-            url = row.get("url")
-            try:
-                path = urlsplit(url).path if isinstance(url, str) else ""
-            except ValueError:
-                continue
-            segments = [segment for segment in path.split("/") if segment]
-            object_parents = [
-                segments[index - 1]
-                for index, segment in enumerate(segments)
-                if segment == "{object}" and index > 0
-            ]
+            transaction_id = source.get("transaction_id")
+            record = masked_transactions.get(transaction_id)
             if (
-                not isinstance(url, str)
-                or _xss_candidate_origin(url) is None
-                or mask_text(url) != url
-                or policy.url_scope_error("bola candidate", url) is not None
-                or re.search(r"/\{[A-Za-z_][A-Za-z0-9_]*\}(?:/|$)", path)
-                is None
-                or not object_parents
-                or any(
-                    is_sensitive_name(parent)
-                    or parent.lower() in {
-                        "auth", "login", "session", "sessions", "tokens", "credentials",
-                        "passwords", "secrets", "keys",
-                    }
-                    for parent in object_parents
-                )
+                not isinstance(transaction_id, str)
+                or not isinstance(record, dict)
+                or not _xss_source_record_usable(record)
+                or _xss_source_origin(str((record.get("request") or {}).get("url", "")))
+                != _xss_candidate_origin(url)
             ):
                 continue
-            for source in row.get("sources", [])[:10]:
-                if not isinstance(source, dict) or source.get("kind") != "javascript":
-                    continue
-                transaction_id = source.get("transaction_id")
-                record = masked_transactions.get(transaction_id)
-                if (
-                    not isinstance(transaction_id, str)
-                    or not isinstance(record, dict)
-                    or not _xss_source_record_usable(record)
-                    or _xss_source_origin(str((record.get("request") or {}).get("url", "")))
-                    != _xss_candidate_origin(url)
-                ):
-                    continue
-                headers = (record.get("response") or {}).get("headers") or []
-                media_types = [
-                    str(header.get("value", "")).split(";", 1)[0].strip().lower()
-                    for header in headers
-                    if isinstance(header, dict)
-                    and str(header.get("name", "")).lower() == "content-type"
-                ]
-                if len(media_types) != 1 or media_types[0] not in {
-                    "application/javascript", "text/javascript", "application/x-javascript"
-                }:
-                    continue
-                candidate_id = "bola_" + hashlib.sha256(
-                    ("GET\x00" + url).encode("utf-8")
-                ).hexdigest()[:16]
-                if candidate_id not in seen:
-                    seen.add(candidate_id)
-                    if len(found) < 50:
-                        found[candidate_id] = BolaApiCandidate(
-                            candidate_id=candidate_id,
-                            method="GET",
-                            url=url,
-                            source_kind="javascript",
-                            source_intent_id=intent.id,
-                            source_worker_run_id=worker_run_id,
-                            source_call_id=call_id,
-                            source_transaction_id=transaction_id,
-                        )
-                    else:
-                        omitted += 1
-                break
+            headers = (record.get("response") or {}).get("headers") or []
+            media_types = [
+                str(header.get("value", "")).split(";", 1)[0].strip().lower()
+                for header in headers
+                if isinstance(header, dict)
+                and str(header.get("name", "")).lower() == "content-type"
+            ]
+            if len(media_types) != 1 or media_types[0] not in {
+                "application/javascript", "text/javascript", "application/x-javascript"
+            }:
+                continue
+            candidate_id = "bola_" + hashlib.sha256(
+                (method + "\x00" + url).encode("utf-8")
+            ).hexdigest()[:16]
+            if candidate_id not in seen:
+                seen.add(candidate_id)
+                if len(found) < 50:
+                    found[candidate_id] = BolaApiCandidate(
+                        candidate_id=candidate_id,
+                        method=method,
+                        url=url,
+                        source_kind="javascript",
+                        source_intent_id=intent.id,
+                        source_worker_run_id=worker_run_id,
+                        source_call_id=call_id,
+                        source_transaction_id=transaction_id,
+                    )
+                else:
+                    omitted += 1
+            break
     for transaction_id, record in masked_transactions.items():
         request = record.get("request") or {}
         response = record.get("response") or {}
