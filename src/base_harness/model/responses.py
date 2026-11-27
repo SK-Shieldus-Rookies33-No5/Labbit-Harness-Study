@@ -58,9 +58,10 @@ class ResponsesAdapter:
         payload: dict[str, Any] = {
             "model": self._config.model,
             "input": items,
-            "max_output_tokens": self._config.max_output_tokens,
             "store": False,
         }
+        if self._config.max_output_tokens is not None:
+            payload["max_output_tokens"] = self._config.max_output_tokens
         effort = self._config.reasoning_effort
         if effort:
             payload["reasoning"] = {"effort": effort}

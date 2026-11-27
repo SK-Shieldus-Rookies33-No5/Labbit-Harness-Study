@@ -369,4 +369,4 @@ def test_sdk_routes_to_responses_endpoint_without_network() -> None:
     ):
         assert OpenAICompatClient(ModelConfig(), client=sdk).complete([], []).message.content
     assert seen[0].url.path == "/v1/responses"
-    assert json.loads(seen[0].content)["max_output_tokens"] == 2048
+    assert "max_output_tokens" not in json.loads(seen[0].content)
