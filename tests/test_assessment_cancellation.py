@@ -245,8 +245,8 @@ def test_rolled_back_intent_is_closed_before_next_authorized_attempt(fixture, mo
     actual_write = cancel._write
 
     @contextmanager
-    def lose_before_commit(*args):
-        with actual_write(*args) as db:
+    def lose_before_commit(*args, **kwargs):
+        with actual_write(*args, **kwargs) as db:
             yield db
             raise OSError("synthetic rollback")
 
@@ -312,15 +312,15 @@ def test_existing_failure_or_publication_is_preserved_on_audit_retry(
                 "UPDATE runs SET evaluation_status='failed', evaluation_phases=?",
                 (source._canonical(phases).decode(),),
             )
-    finish = cancel._finish_intent
+    record = cancel._record_outcome
 
     def unavailable(*_):
         raise OSError("synthetic audit write unavailable")
 
-    monkeypatch.setattr(cancel, "_finish_intent", unavailable)
+    monkeypatch.setattr(cancel, "_record_outcome", unavailable)
     with pytest.raises(audit.AssessmentInputAuditUnavailable):
         _invoke(private, path, request)
-    monkeypatch.setattr(cancel, "_finish_intent", finish)
+    monkeypatch.setattr(cancel, "_record_outcome", record)
     result = _invoke(private, path, request)
     assert _invoke(private, path, request) == result
     if published:
@@ -509,3 +509,307 @@ def test_two_cancellation_callers_share_one_winning_event(fixture):
             verify_cancellation_authority=lambda _: True,
         )
     assert len(_events(private)) == 2
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("boundary", ["precommit", "response", "legacy"])
+def test_second_event_audit_interruption_never_creates_second_winner(
+    fixture, monkeypatch, published, boundary,
+):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+    first = _invoke(private, path, request)
+    phases = {"assessment": "cancelled", "review": "cancelled"}
+    blobs = (
+        _publish_fixture(path, initialized, "cancelled", phases, 130) if published else (None, None)
+    )
+    before = source.snapshot(path.parent)
+    expected = "late" if published else "already_cancelled"
+
+    @contextmanager
+    def interrupt(*args, **kwargs):
+        with actual_audit(*args, **kwargs) as db:
+            yield db
+            applied = kwargs.get("write") and db.execute(
+                "SELECT 1 FROM cancellation_audit WHERE event_id=? AND result<>'pending'", (B,),
+            ).fetchone()
+            if applied and boundary == "precommit":
+                raise OSError("synthetic interruption before audit commit")
+        if applied and boundary == "response":
+            raise OSError("synthetic response loss after audit commit")
+
+    actual_audit = cancel._audit_db
+    if boundary == "legacy":
+        _legacy_pending(private, request, initialized.run_id, B)
+        assert _events(private)[-1] == (B, 1, "pending", None)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(cancel, "_audit_db", interrupt)
+            with pytest.raises(audit.AssessmentInputAuditUnavailable):
+                _invoke(private, path, request, B)
+        assert _events(private) == [(A, 1, "cancelled", None)] + (
+            [(B, 1, expected, 0 if published else None)] if boundary == "response" else []
+        )
+    assert source.snapshot(path.parent) == before
+    second = _invoke(private, path, request, B)
+    assert _events(private) == [
+        (A, 1, "cancelled", None),
+        (B, 1, expected, 0 if published else None),
+    ]
+    assert second.status == ("published" if published else "cancelled")
+    assert (second.exit_code, second.revision) == (130, 0 if published else None)
+    assert (second.json_report, second.markdown) == blobs
+    assert _invoke(private, path, request, A) == first
+    assert _invoke(private, path, request, B) == second
+    assert source.snapshot(path.parent) == before
+    if not published:
+        _publish_fixture(path, initialized, "cancelled", phases, 130)
+        before = source.snapshot(path.parent)
+        assert _invoke(private, path, request, B) == second
+        assert source.snapshot(path.parent) == before
+
+
+def _legacy_pending(private, request, run, event, result="pending"):
+    with closing(sqlite3.connect(private / audit._AUDIT_DIR / audit._DB)) as db, db:
+        audit._prepare_cancellation_audit(db)
+        db.execute("DROP TABLE IF EXISTS cancellation_transition")
+        db.execute("PRAGMA user_version=4")
+        request_hash = cancel.identity([
+            request.binding.key, request.operation_key, run, event, "synthetic-canceller",
+        ])
+        db.execute(
+            "INSERT OR REPLACE INTO cancellation_audit VALUES (?,1,?,?,?,NULL)",
+            (event, run, request_hash, result),
+        )
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize("first_retry", [A, B])
+def test_transition_owner_recovers_after_public_commit(
+    fixture, monkeypatch, published, first_retry,
+):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+
+    def interrupt(*_):
+        raise OSError("synthetic interruption after public commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cancel, "_finish_intent", interrupt)
+        with pytest.raises(audit.AssessmentInputAuditUnavailable):
+            _invoke(private, path, request, A)
+    assert _events(private) == [(A, 1, "pending", None)]
+    phases = {"assessment": "cancelled", "review": "cancelled"}
+    blobs = _publish_fixture(path, initialized, "cancelled", phases, 130) if published else None
+    before = source.snapshot(path.parent)
+    recovered = _invoke(private, path, request, first_retry)
+    a = _invoke(private, path, request, A)
+    b = _invoke(private, path, request, B)
+    assert recovered == {A: a, B: b}[first_retry]
+    assert (a.status, a.exit_code, a.revision, a.json_report, a.markdown) == (
+        "cancelled", 130, None, None, None,
+    )
+    assert (b.status, b.exit_code, b.revision, b.json_report, b.markdown) == (
+        ("published", 130, 0, *blobs) if published else ("cancelled", 130, None, None, None)
+    )
+    assert _events(private) == [
+        (A, 1, "cancelled", None),
+        (B, 1, "late" if published else "already_cancelled", 0 if published else None),
+    ]
+    assert source.snapshot(path.parent) == before
+
+
+@pytest.mark.parametrize("damage", [
+    "legacy_lost_completion", "legacy_intent_after_unattributed_cancel",
+    "duplicate", "contradiction",
+])
+def test_ambiguous_legacy_cancellation_is_preserved(fixture, monkeypatch, damage):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+
+    def interrupt(*_):
+        raise OSError("synthetic interruption")
+
+    if damage == "legacy_intent_after_unattributed_cancel":
+        with monkeypatch.context() as patch:
+            patch.setattr(cancel, "_commit_cancel", interrupt)
+            with pytest.raises(audit.AssessmentInputAuditUnavailable):
+                _invoke(private, path, request)
+        # The intent committed while the public evaluation was still open.
+        assert _assessment_state(path) == [(None, '{"assessment":null,"review":null}')]
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                """UPDATE runs SET evaluation_status='cancelled',
+                evaluation_phases='{"assessment":"cancelled","review":"cancelled"}'""",
+            )
+    elif damage == "legacy_lost_completion":
+        with monkeypatch.context() as patch:
+            patch.setattr(cancel, "_finish_intent", interrupt)
+            with pytest.raises(audit.AssessmentInputAuditUnavailable):
+                _invoke(private, path, request)
+        assert _assessment_state(path)[0][0] == "cancelled"
+    else:
+        _invoke(private, path, request)
+    if damage in ("legacy_lost_completion", "legacy_intent_after_unattributed_cancel"):
+        _legacy_pending(private, request, initialized.run_id, A)
+    elif damage == "duplicate":
+        _legacy_pending(private, request, initialized.run_id, B, "cancelled")
+    else:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                """UPDATE runs SET evaluation_status=NULL,
+                evaluation_phases='{"assessment":null,"review":null}'""",
+            )
+    private_before = _events(private)
+    before = source.snapshot(path.parent)
+    for event in (A, B):
+        with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+            _invoke(private, path, request, event)
+    assert _events(private) == private_before
+    assert source.snapshot(path.parent) == before
+
+
+@pytest.mark.parametrize("wins_before_intent", [False, True])
+def test_publication_winner_keeps_live_wal_and_stored_reports(
+    fixture, monkeypatch, wins_before_intent,
+):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+    phases = {"assessment": "timeout", "review": "unavailable"}
+    published = []
+    actual_commit = cancel._commit_cancel
+
+    def publish():
+        blobs = _publish_fixture(path, initialized, "completed", phases, 5)
+        before = source.snapshot(path.parent)
+        assert before[path.name + "-wal"][0]
+        published.append((blobs, before))
+
+    def publish_at_recheck(*args):
+        publish()
+        return actual_commit(*args)
+
+    with closing(sqlite3.connect(path)) as keeper:
+        keeper.execute("SELECT head FROM archive").fetchone()
+        if wins_before_intent:
+            publish()
+        else:
+            monkeypatch.setattr(cancel, "_commit_cancel", publish_at_recheck)
+        first = _invoke(private, path, request, A)
+        (blobs, before), = published
+        if not wins_before_intent:
+            # BEGIN IMMEDIATE must re-read the WAL index after a concurrent publication.
+            after_recheck = source.snapshot(path.parent)
+            assert after_recheck.keys() == before.keys()
+            assert all(after_recheck[name] == before[name] for name in before
+                       if not name.endswith("-shm"))
+            before = after_recheck
+        for event in (A, B, A, B):
+            response = _invoke(private, path, request, event)
+            assert response == first
+            assert (response.status, response.exit_code, response.revision) == ("published", 5, 0)
+            assert (response.json_report, response.markdown) == blobs
+            assert source.snapshot(path.parent) == before
+    assert _events(private) == [(A, 1, "late", 0), (B, 1, "late", 0)]
+
+
+@pytest.mark.parametrize("event", [A, B])
+def test_same_event_replay_rechecks_integrity(fixture, event):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+    _invoke(private, path, request, A)
+    phases = {"assessment": "cancelled", "review": "cancelled"}
+    _publish_fixture(path, initialized, "cancelled", phases, 130)
+    _invoke(private, path, request, B)
+    with closing(sqlite3.connect(path)) as db, db:
+        if event == A:
+            db.execute("UPDATE receipts SET claimed=? WHERE seq=1", ("0" * 64,))
+        else:
+            db.execute("UPDATE public_reports SET markdown=? WHERE revision=0", (b"damaged",))
+    before = source.snapshot(path.parent)
+    events_before = _events(private)
+    expected = "publication_projection_mismatch" if event == A else "publication_metadata_invalid"
+    with pytest.raises(IntegrityError, match=f"^{expected}$"):
+        _invoke(private, path, request, event)
+    assert _events(private) == events_before
+    assert source.snapshot(path.parent) == before
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_commit_recheck_cleans_only_new_empty_sidecars(fixture, monkeypatch, rollback):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+    actual_commit = cancel._commit_cancel
+    published = []
+
+    def publish_before_recheck(*args):
+        blobs = _publish_fixture(
+            path, initialized, "completed", {"assessment": "timeout", "review": "unavailable"}, 5,
+        )
+        before = source.snapshot(path.parent)
+        assert list(before) == [path.name]
+        published.append((blobs, before))
+        return actual_commit(*args)
+
+    actual_resolve = cancel._resolved
+    if rollback:
+        def resolve(db, *args):
+            result = actual_resolve(db, *args)
+            db.rollback()
+            return result
+
+        monkeypatch.setattr(cancel, "_resolved", resolve)
+    monkeypatch.setattr(cancel, "_commit_cancel", publish_before_recheck)
+    result = _invoke(private, path, request, A)
+    ((report, markdown), before), = published
+    assert source.snapshot(path.parent) == before
+    assert (result.exit_code, result.revision, result.json_report, result.markdown) == (
+        5, 0, report, markdown,
+    )
+    assert _events(private) == [(A, 1, "late", 0)]
+
+
+def test_upgrade_atomically_keeps_duplicate_legacy_winners_local(fixture, monkeypatch):
+    private, path, request, _, _ = fixture
+    initialized = source._initialize(private, path, request)
+    _invoke(private, path, request)
+    _legacy_pending(private, request, initialized.run_id, B, "cancelled")
+    legacy = _events(private)
+    archived = source.snapshot(path.parent)
+    other = path.with_name("other.sqlite3")
+    other_request = replace(request, operation_key="another-operation", setup_event_id="e" * 32)
+    second = source._initialize(private, other, other_request)
+    actual_audit = cancel._audit_db
+    db_path = private / audit._AUDIT_DIR / audit._DB
+    event = "c" * 32
+
+    @contextmanager
+    def fail_during_upgrade(*args, **kwargs):
+        with actual_audit(*args, **kwargs) as db:
+            yield db
+            if kwargs.get("write") and audit._schema_version(db) == 5:
+                raise OSError("synthetic v5 transaction interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cancel, "_audit_db", fail_during_upgrade)
+        with pytest.raises(audit.AssessmentInputAuditUnavailable):
+            _invoke(private, other, other_request, event)
+    assert source._rows(db_path, "PRAGMA user_version") == [(4,)]
+    assert not source._rows(
+        db_path, "SELECT name FROM sqlite_schema WHERE name='cancellation_transition'",
+    )
+    assert _events(private) == legacy
+    assert _assessment_state(other) == [(None, '{"assessment":null,"review":null}')]
+
+    response = _invoke(private, other, other_request, event)
+    assert _invoke(private, other, other_request, event) == response
+    assert source._rows(db_path, "PRAGMA user_version") == [(5,)]
+    assert source._rows(db_path, "SELECT event_id,attempt,run,start_status "
+                        "FROM cancellation_transition") == [(event, 1, second.run_id, None)]
+    assert _events(private) == [*legacy, (event, 1, "cancelled", None)]
+    for repeated in (A, "d" * 32):
+        with pytest.raises(AssessmentSourceError):
+            _invoke(private, path, request, repeated)
+    assert _events(private) == [*legacy, (event, 1, "cancelled", None)]
+    current = source.snapshot(path.parent)
+    assert all(current[name] == original for name, original in archived.items())

@@ -39,6 +39,7 @@ _SCHEMA_VERSION = 1
 _SETUP_SCHEMA_VERSION = 2
 _INITIALIZATION_SCHEMA_VERSION = 3
 _CANCELLATION_SCHEMA_VERSION = 4
+_CANCELLATION_TRANSITION_VERSION = 5
 _AUDIT_WAIT_SECONDS = _sqlite_timeout(None)
 _PHASES = ("source_fixed", "before_envelope")
 _SCHEMA = """CREATE TABLE input_audit (
@@ -106,6 +107,14 @@ _CANCELLATION_SCHEMA = """CREATE TABLE cancellation_audit (
 ) WITHOUT ROWID"""
 _CANCELLATION_PENDING = """CREATE UNIQUE INDEX cancellation_pending
 ON cancellation_audit (run) WHERE result='pending'"""
+_CANCELLATION_TRANSITION = """CREATE TABLE cancellation_transition (
+    event_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    run TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    start_status TEXT CHECK(start_status IS NULL OR start_status='completed'),
+    PRIMARY KEY (event_id, attempt)
+) WITHOUT ROWID"""
 _AFTER_END_SCHEMA = """CREATE TABLE assessment_after_end (
     run TEXT NOT NULL,
     attempt TEXT NOT NULL,
@@ -265,7 +274,7 @@ def _connection(private, root, deadline, *, write=False, create=False):
             _require_store(db.execute("PRAGMA journal_mode").fetchone() == ("delete",))
             _require_store(db.execute("PRAGMA application_id").fetchone() == (_APP_ID,))
             version = _schema_version(db)
-            _require_store(_SCHEMA_VERSION <= version <= _CANCELLATION_SCHEMA_VERSION)
+            _require_store(_SCHEMA_VERSION <= version <= _CANCELLATION_TRANSITION_VERSION)
             schema = [("table", "input_audit", _SCHEMA)]
             if version >= _SETUP_SCHEMA_VERSION:
                 schema.append(("table", "setup_audit", _SETUP_SCHEMA))
@@ -278,6 +287,8 @@ def _connection(private, root, deadline, *, write=False, create=False):
                     ("index", "cancellation_pending", _CANCELLATION_PENDING),
                     ("table", "assessment_after_end", _AFTER_END_SCHEMA),
                 ))
+            if version >= _CANCELLATION_TRANSITION_VERSION:
+                schema.append(("table", "cancellation_transition", _CANCELLATION_TRANSITION))
             _require_store(db.execute(
                 "SELECT type,name,sql FROM main.sqlite_schema "
                 "WHERE sql IS NOT NULL ORDER BY type,name",

@@ -152,32 +152,64 @@ def _setup_cancel(private, request, event_id, operator, verify):
     )
 
 
+def _event_row(db, run, event_id, request_hash):
+    event = db.execute(
+        "SELECT run,request_sha256,attempt,result,revision FROM main.cancellation_audit "
+        "WHERE event_id=? ORDER BY attempt DESC LIMIT 1",
+        (event_id,),
+    ).fetchone()
+    _require(event is None or event[:2] == (run, request_hash))
+    return event
+
+
 def _audit_state(private, run, event_id, request_hash):
     with _audit_db(private) as db:
         audit._require_store(db is not None)
-        if audit._schema_version(db) < audit._CANCELLATION_SCHEMA_VERSION:
-            return None, None
-        event = db.execute(
-            "SELECT run,request_sha256,attempt,result,revision FROM main.cancellation_audit "
-            "WHERE event_id=? ORDER BY attempt DESC LIMIT 1",
-            (event_id,),
-        ).fetchone()
-        _require(event is None or event[:2] == (run, request_hash))
+        version = audit._schema_version(db)
+        if version < audit._CANCELLATION_SCHEMA_VERSION:
+            return None, None, False
+        event = _event_row(db, run, event_id, request_hash)
         pending = db.execute(
-            "SELECT event_id,attempt FROM main.cancellation_audit WHERE run=? AND result='pending'",
+            "SELECT event_id,attempt,run,request_sha256 FROM main.cancellation_audit "
+            "WHERE run=? AND result='pending'",
             (run,),
         ).fetchone()
-        return event, pending
+        verified = False
+        if pending is not None and version >= audit._CANCELLATION_TRANSITION_VERSION:
+            transition = db.execute(
+                "SELECT run,request_sha256,start_status FROM main.cancellation_transition "
+                "WHERE event_id=? AND attempt=?", pending[:2],
+            ).fetchone()
+            _require(transition is None or (
+                transition[:2] == pending[2:] and transition[2] in (None, "completed")
+            ))
+            verified = transition is not None
+        winners = db.execute(
+            "SELECT 1 FROM main.cancellation_audit WHERE run=? AND result='cancelled' LIMIT 2",
+            (run,),
+        ).fetchall()
+        _require(len(winners) <= 1)
+        return event, (pending[:2], verified) if pending else None, bool(winners)
 
 
-def _begin_intent(private, run, event_id, request_hash, prior):
+def _begin_intent(private, run, event_id, request_hash, prior, start_status):
     with _audit_db(private, write=True) as db:
         audit._require_store(db is not None)
         audit._prepare_cancellation_audit(db)
+        if audit._schema_version(db) < audit._CANCELLATION_TRANSITION_VERSION:
+            db.execute(audit._CANCELLATION_TRANSITION)
+            db.execute(f"PRAGMA user_version={audit._CANCELLATION_TRANSITION_VERSION}")
+        _require(db.execute(
+            "SELECT 1 FROM main.cancellation_audit WHERE run=? AND result='cancelled'", (run,),
+        ).fetchone() is None)
         attempt = 1 if prior is None else prior[2] + 1
         db.execute(
             "INSERT INTO main.cancellation_audit VALUES (?,?,?,?, 'pending', NULL)",
             (event_id, attempt, run, request_hash),
+        )
+        db.execute(
+            "INSERT INTO main.cancellation_transition VALUES (?,?,?,?,?)",
+            (event_id, attempt, run, request_hash, start_status),
         )
         return event_id, attempt
 
@@ -185,6 +217,16 @@ def _begin_intent(private, run, event_id, request_hash, prior):
 def _finish_intent(private, run, intent, outcome, revision=None):
     with _audit_db(private, write=True) as db:
         audit._require_store(db is not None)
+        if outcome == "cancelled":
+            _require(audit._schema_version(db) >= audit._CANCELLATION_TRANSITION_VERSION)
+            _require(db.execute(
+                "SELECT 1 FROM main.cancellation_audit AS a JOIN main.cancellation_transition AS t "
+                "USING(event_id,attempt,run,request_sha256) "
+                "WHERE a.run=? AND a.event_id=? AND a.attempt=? AND a.result='pending' "
+                "AND NOT EXISTS (SELECT 1 FROM main.cancellation_audit AS winner "
+                "WHERE winner.run=a.run AND winner.result='cancelled')",
+                (run, *intent),
+            ).fetchone() is not None)
         changed = db.execute(
             "UPDATE main.cancellation_audit SET result=?, revision=? "
             "WHERE run=? AND event_id=? AND attempt=? AND result='pending'",
@@ -193,20 +235,26 @@ def _finish_intent(private, run, intent, outcome, revision=None):
         audit._require_store(changed == 1)
 
 
-def _observe(path, prepared):
-    with RunDB(path).connect(private_read=True) as db:
-        db.execute("BEGIN")
-        return _verify_snapshot(db, prepared, _expected_schema())
+def _record_outcome(private, run, event_id, request_hash, prior, outcome, revision):
+    with _audit_db(private, write=True) as db:
+        audit._require_store(db is not None)
+        audit._prepare_cancellation_audit(db)
+        db.execute(
+            "INSERT INTO main.cancellation_audit VALUES (?,?,?,?,?,?)",
+            (event_id, 1 if prior is None else prior[2] + 1, run, request_hash, outcome, revision),
+        )
 
 
 @contextmanager
-def _write(path, info):
+def _write(path, info, *, checkpoint_on_noop=True):
     # mode=rw preserves an absent target. Keep the inode check ahead of SQLite writes.
     _check(active_connection(path) is None and stat.S_ISREG(info.st_mode))
     _check(os.path.samestat(info, path.lstat()), "publication_conflict")
     _check(
         not any(Path(str(path) + suffix).is_symlink() for suffix in ("-wal", "-shm", "-journal"))
     )
+    wal, shm = (Path(str(path) + suffix) for suffix in ("-wal", "-shm"))
+    clean_empty_sidecars = not checkpoint_on_noop and not (wal.exists() or shm.exists())
     with (
         closing(
             sqlite3.connect(
@@ -224,9 +272,20 @@ def _write(path, info):
         db.execute("BEGIN IMMEDIATE")
         _check(os.path.samestat(info, path.lstat()), "publication_conflict")
         _check(db.execute("PRAGMA main.journal_mode").fetchone() == ("wal",))
-        yield db
-        _check(os.path.samestat(info, path.lstat()), "publication_conflict")
-        db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        # Let SQLite remove sidecars created by an empty transaction, even
+        # on rollback. Preserve a pre-existing WAL on a no-op.
+        if clean_empty_sidecars and wal.stat().st_size == 0:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        try:
+            yield db
+            _check(os.path.samestat(info, path.lstat()), "publication_conflict")
+        except BaseException:
+            # Preserve ordinary rollback behavior for an actual write.
+            if db.total_changes:
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            raise
+        if checkpoint_on_noop or db.total_changes:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
 
 
 def _published_response(db, initialization, revision):
@@ -260,17 +319,24 @@ def _published_response(db, initialization, revision):
     )
 
 
-def _resolved(path, initialization, outcome, revision):
+def _resolved(db, initialization, head, outcome, revision):
     if outcome == "late":
-        with RunDB(path).connect(private_read=True) as db:
-            db.execute("BEGIN")
-            head, _, _ = _phase_state(db, initialization)
-            _check(type(head) is int and 0 <= revision <= head)
-            return _published_response(db, initialization, revision)
+        _check(type(head) is int and type(revision) is int and 0 <= revision <= head)
+        return _published_response(db, initialization, revision)
     if outcome == "late_failed":
         return AssessmentCancellation("failed", 1, initialization)
     audit._require_store(outcome in ("cancelled", "already_cancelled"))
     return AssessmentCancellation("cancelled", 130, initialization)
+
+
+def _outcome_without_transition(head, status):
+    if head is not None:
+        return "late"
+    if status == "failed":
+        return "late_failed"
+    if status == "cancelled":
+        return "already_cancelled"
+    return None
 
 
 def _cancel_phases(phases):
@@ -281,17 +347,13 @@ def _cancel_phases(phases):
     return phases
 
 
-def _commit_cancel(path, info, prepared, owns_cancellation):
-    with _write(path, info) as db:
+def _commit_cancel(path, info, prepared):
+    with _write(path, info, checkpoint_on_noop=False) as db:
         head, status, phases = _verify_snapshot(db, prepared, _expected_schema())
-        if head is not None:
-            response = _published_response(db, prepared.result, head)
-            return "late", response
-        if status == "failed":
-            return "late_failed", AssessmentCancellation("failed", 1, prepared.result)
-        if status == "cancelled":
-            _require(owns_cancellation)
-            return "already_cancelled", AssessmentCancellation("cancelled", 130, prepared.result)
+        _require(status != "cancelled")
+        outcome = _outcome_without_transition(head, status)
+        if outcome is not None:
+            return outcome, _resolved(db, prepared.result, head, outcome, head)
         changed = db.execute(
             "UPDATE main.runs SET evaluation_status='cancelled', evaluation_phases=? "
             "WHERE run=? AND version=? AND evaluation_status IS ?",
@@ -304,39 +366,43 @@ def _commit_cancel(path, info, prepared, owns_cancellation):
 def _cancel_installed(private, path, prepared, event_id, request_hash):
     run = prepared.result.run_id
     info = path.lstat()
-    head, status, _ = _observe(path, prepared)
-    event, pending = _audit_state(private, run, event_id, request_hash)
-    if pending is not None:
-        if status == "cancelled":
-            outcome, revision = "cancelled", None
-        elif head is not None:
-            outcome, revision = "late", head
-        elif status == "failed":
-            outcome, revision = "late_failed", None
-        else:
-            outcome, revision = "unapplied", None
-        _finish_intent(private, run, pending, outcome, revision)
-        event, _ = _audit_state(private, run, event_id, request_hash)
+    event, pending, winner = _audit_state(private, run, event_id, request_hash)
+    finished = None
+    with RunDB(path).connect(private_read=True) as db:
+        db.execute("BEGIN")
+        head, status, _ = _verify_snapshot(db, prepared, _expected_schema())
+        _require(not winner or status == "cancelled")
+        _require(status != "cancelled" or winner or (pending is not None and pending[1]))
 
-    if status == "cancelled":
-        with _audit_db(private) as db:
-            owns_cancellation = (
-                audit._schema_version(db) >= audit._CANCELLATION_SCHEMA_VERSION
-                and db.execute(
-                    "SELECT 1 FROM main.cancellation_audit WHERE run=? AND result='cancelled'",
-                    (run,),
-                ).fetchone()
-                is not None
-            )
-        _require(owns_cancellation)
-    else:
-        owns_cancellation = False
+        observed_outcome = _outcome_without_transition(head, status)
+        if pending is not None:
+            intent, verified = pending
+            if status == "cancelled" and not winner and verified:
+                pending_outcome = "cancelled"
+            else:
+                pending_outcome = observed_outcome or "unapplied"
+            revision = head if pending_outcome == "late" else None
+            if revision is not None:
+                _published_response(db, prepared.result, revision)
+            finished = intent, pending_outcome, revision
+            if intent[0] == event_id:
+                event = (run, request_hash, intent[1], pending_outcome, revision)
 
-    if event is not None and event[3] != "unapplied":
-        return _resolved(path, prepared.result, event[3], event[4])
+        replay = event is not None and event[3] != "unapplied"
+        outcome, revision = (event[3], event[4]) if replay else (observed_outcome, head)
+        response = (
+            _resolved(db, prepared.result, head, outcome, revision) if outcome is not None else None
+        )
+    _check(os.path.samestat(info, path.lstat()), "publication_conflict")
+    if finished is not None:
+        _finish_intent(private, run, *finished)
+    if response is not None:
+        if not replay:
+            _record_outcome(private, run, event_id, request_hash, event, outcome, response.revision)
+        return response
 
-    intent = _begin_intent(private, run, event_id, request_hash, event)
-    outcome, response = _commit_cancel(path, info, prepared, owns_cancellation)
+    intent = _begin_intent(private, run, event_id, request_hash, event, status)
+    outcome, response = _commit_cancel(path, info, prepared)
     _finish_intent(private, run, intent, outcome, response.revision)
     return response
 
@@ -388,7 +454,10 @@ def cancel_assessment(
         run = reservation[0]
         _verify_cancel(request, event_id, operator_subject, run, verify_cancellation_authority)
         request_hash = identity([input_key, operation_key, run, event_id, operator_subject])
-        _audit_state(private, run, event_id, request_hash)
+        with _audit_db(private) as db:
+            audit._require_store(db is not None)
+            if audit._schema_version(db) >= audit._CANCELLATION_SCHEMA_VERSION:
+                _event_row(db, run, event_id, request_hash)
         prepared = _initialize(
             private,
             path,
