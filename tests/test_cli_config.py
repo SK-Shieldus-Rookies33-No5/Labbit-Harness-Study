@@ -1,5 +1,7 @@
 import json
 import secrets
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,27 @@ PROVIDER = {
     "model": "open-model",
     "api_key_env": "PROVIDER_API_KEY",
 }
+
+
+def test_plan_check_without_posix_export_primitives():
+    # Start a new interpreter so already imported report modules cannot mask the regression.
+    script = """
+import os
+import runpy
+import sys
+
+sys.modules["fcntl"] = None
+for flag in ("O_DIRECTORY", "O_NOFOLLOW"):
+    if hasattr(os, flag):
+        delattr(os, flag)
+sys.argv = ["app.py", "check", "experiments/local-baseline.json"]
+runpy.run_path("app.py", run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, check=True,
+    )
+    assert json.loads(result.stdout)["name"] == "local-baseline"
 
 
 @pytest.fixture

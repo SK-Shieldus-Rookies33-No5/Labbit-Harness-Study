@@ -15,6 +15,10 @@ from typing import Any
 from base_harness.errors import RevisionReadError
 from base_harness.original_receipts import reference_record
 from base_harness.redaction import sanitize_output
+from base_harness.run_db import (
+    APPROVAL_WORKFLOW_VERSION,
+    sqlite_revision_ruleset,
+)
 
 from .exporter import EXPORT_SCHEMA_VERSION
 from .reporter import (
@@ -26,7 +30,6 @@ from .reporter import (
 
 _UNKNOWN = "legacy_unknown"
 _PLACEHOLDERS = re.compile(r"\[(?:masked|redacted|path)\]", re.IGNORECASE)
-_DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 # Match the existing metadata-list response for older sparse manifests.
 _META_DEFAULTS = {
     "created_at": "",
@@ -47,16 +50,19 @@ def _invalid() -> RevisionReadError:
 @contextmanager
 def open_directory(path: Path, *, parent_fd: int | None = None) -> Iterator[int]:
     """Pin each path component without following links, optionally below an open parent."""
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise RevisionReadError(403, "unsafe_revision_path")
+    directory_flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
     if parent_fd is None:
         path = path.absolute()
     elif path.is_absolute():
         raise RevisionReadError(403, "unsafe_revision_path")
     if ".." in path.parts:
         raise RevisionReadError(403, "unsafe_revision_path")
-    fd = os.open(path.anchor, _DIRECTORY) if parent_fd is None else os.dup(parent_fd)
+    fd = os.open(path.anchor, directory_flags) if parent_fd is None else os.dup(parent_fd)
     try:
         for part in path.parts[1:] if parent_fd is None else path.parts:
-            child = os.open(part, _DIRECTORY, dir_fd=fd)
+            child = os.open(part, directory_flags, dir_fd=fd)
             os.close(fd)
             fd = child
         yield fd
@@ -348,6 +354,23 @@ def _validate_revision_identity(raw: dict, run_id: str, revision: int) -> str:
     return expected
 
 
+def _verified_original_reference(raw, run_id, receipt_public_key):
+    if "original_evidence" not in raw:
+        return None
+    reference = raw["original_evidence"]
+    if not isinstance(reference, dict) or "ids" not in reference:
+        raise _invalid()
+    try:
+        checked = reference_record(
+            run_id, reference["ids"], reference.get("reason"), receipt_public_key
+        )
+    except ValueError as exc:
+        raise RevisionReadError(422, "original_reference_unverifiable") from exc
+    if reference != checked:
+        raise _invalid()
+    return checked
+
+
 def _view(
     data: bytes,
     meta: dict,
@@ -359,19 +382,7 @@ def _view(
     revision, run_id = meta["revision"], meta["run_id"]
     raw = _decode_json(data)
     expected = _validate_revision_identity(raw, run_id, revision)
-
-    if "original_evidence" in raw:
-        reference = raw["original_evidence"]
-        if not isinstance(reference, dict) or "ids" not in reference:
-            raise _invalid()
-        try:
-            checked = reference_record(
-                run_id, reference["ids"], reference.get("reason"), receipt_public_key
-            )
-        except ValueError as exc:
-            raise RevisionReadError(422, "original_reference_unverifiable") from exc
-        if reference != checked:
-            raise _invalid()
+    _verified_original_reference(raw, run_id, receipt_public_key)
     _strings(
         raw,
         "note",
@@ -494,10 +505,7 @@ def _file_error(exc: OSError) -> RevisionReadError:
 
 @contextmanager
 def _sqlite_revision_snapshot(archive):
-    from base_harness.run_db import APPROVAL_WORKFLOW_VERSION
     from base_harness.settlement import VERSION as V2_RULESET
-
-    from .approval_revision_read import sqlite_revision_ruleset
 
     with archive.connect(private_read=True) as db:
         if not db.in_transaction:
@@ -510,8 +518,6 @@ def _sqlite_revision_snapshot(archive):
 
 def load_archive_revision_history(archive):
     """Use the structured approval snapshot while preserving the legacy CLI metadata."""
-    from base_harness.run_db import APPROVAL_WORKFLOW_VERSION
-
     from .approval_revision_read import read_approval_revision_history
 
     with _sqlite_revision_snapshot(archive) as (db, ruleset):
@@ -519,6 +525,23 @@ def load_archive_revision_history(archive):
             return read_approval_revision_history(db)
     rows = archive.history(archive.run_id())
     return {"current_revision": rows[-1]["revision"] if rows else None, "revisions": rows}
+
+
+def verified_archive_report(data, raw_meta, run_id, revision, receipt_public_key):
+    """Check the registered SQLite JSON's identity, provenance and original reference."""
+    if raw_meta is None:
+        raise _invalid()
+    meta = _decode_json(raw_meta)
+    if meta.get("run_id") != run_id or (
+        type(meta.get("revision")) is not int or meta["revision"] != revision
+    ):
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    _strings(meta, "created_at", "note")
+    raw = _decode_json(data)
+    _validate_revision_identity(raw, run_id, revision)
+    reference = _verified_original_reference(raw, run_id, receipt_public_key)
+    _prepare_owned_records(raw, run_id)
+    return raw, reference
 
 
 def load_revision_view(
@@ -533,10 +556,11 @@ def load_revision_view(
     input_limit: int | None = None,
     receipt_public_key: bytes | None = None,
     archive_path: Path | None = None,
+    standalone: bool = False,
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
-        from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, NAME, RunDB
+        from base_harness.run_db import MAX_REPORT, NAME, RunDB
 
         from .approval_revision_read import read_approval_revision_view
 
@@ -545,7 +569,7 @@ def load_revision_view(
 
         with ExitStack() as stack:
             parent = stack.enter_context(open_directory(path, parent_fd=run_fd))
-            archive = RunDB(archive_path or run_dir / NAME)
+            archive = RunDB(archive_path or run_dir / NAME, standalone=standalone)
             legacy_dir = None
             if archive.path.exists():
                 with _sqlite_revision_snapshot(archive) as (db, ruleset):

@@ -43,6 +43,7 @@ from base_harness.redaction import (
     sanitize_output_markdown,
     sanitize_output_text,
 )
+from base_harness.run_db import validate_published_verdict
 from base_harness.types import (
     CSV_COLUMNS,
     EngineEvent,
@@ -1440,7 +1441,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {
                 "run_id": page.run_id,
-                "events": [_serialize_event(ev) for ev in page.events],
+                "events": [self._event_payload(ev, run_id) for ev in page.events],
                 "next_cursor": page.next_cursor,
                 "has_more": page.has_more,
             },
@@ -1470,11 +1471,17 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             else 0
         )
 
+    def _event_payload(self, event: EngineEvent, run_id: str) -> dict[str, Any]:
+        return _serialize_event(event)
+
+    def _validate_stream_start(self, run_id: str, cursor: int) -> None:
+        self.server.manager.get_snapshot(run_id)
+
     def _handle_stream_events(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query, {"after_seq", "cursor", "intent_id"})
         cursor = self._parse_stream_cursor(query)
         intent_id = self._query_one(query, "intent_id") or None
-        self.server.manager.get_snapshot(run_id)
+        self._validate_stream_start(run_id, cursor)
         if not self.server.stream_sem.acquire(blocking=False):
             raise _HttpApiError(
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -1567,13 +1574,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 self.server.stop_event.wait(
                     min(cfg.stream_poll_interval_s, max(0.005, deadline - now))
                 )
-        except (
-            BrokenPipeError,
-            ConnectionResetError,
-            ConnectionAbortedError,
-            TimeoutError,
-            OSError,
-        ):
+        except Exception:
+            # The HTTP response has started. A read or transport failure ends the
+            # stream without a terminal frame or a second HTTP response.
             return
         finally:
             self.server.stream_sem.release()
@@ -1615,20 +1618,24 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         deadline: float,
     ) -> tuple[int, bool, bool, bool]:
         batch_limit = min(limit, 32)
-        page = self.server.manager.get_events(
-            run_id, after_seq=cursor, limit=batch_limit, intent_id=intent_id
-        )
+        page = self._stream_page(run_id, cursor, batch_limit, intent_id)
         for ev in page.events:
             if self.server.stop_event.is_set() or self._is_client_disconnected():
                 return cursor, False, False, True
             if time.monotonic() >= deadline:
                 return cursor, True, True, False
             self._set_remaining_socket_timeout(deadline)
-            self._write_sse_frame(ev.event, _serialize_event(ev), event_id=ev.seq)
+            payload = self._event_payload(ev, run_id)
+            self._write_sse_frame(payload["event"], payload, event_id=ev.seq)
             cursor = ev.seq
         if time.monotonic() >= deadline:
             return cursor, page.has_more, True, False
         return cursor, page.has_more, False, False
+
+    def _stream_page(self, run_id, cursor, limit, intent_id):
+        return self.server.manager.get_events(
+            run_id, after_seq=cursor, limit=limit, intent_id=intent_id
+        )
 
     def _write_sse_frame(self, event_name: str, data: Mapping[str, Any], *, event_id: int) -> None:
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -1726,9 +1733,19 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             raise _HttpApiError(404, "revision_not_found", "report unavailable") from None
         if candidate is not None and candidate != content:
             raise _HttpApiError(500, "invalid_export", "unreadable export")
+        self._verify_published(fmt, content, lambda: archive.result(run_id, revision=number))
+        ctype, suffix = ("application/json", "json") if fmt == "json" else ("text/markdown", "md")
+        label = run_id if revision is None else f"{run_id}.rev-{revision:04d}"
+        self._send_attachment(content, ctype + "; charset=utf-8", f"{label}.{suffix}")
+
+    def _verify_published(self, fmt, content, load_result, **verification):
         try:
-            result = archive.result(run_id, revision=number)
-            clean, _, _ = self._prepare_served_export(ExportFormat(fmt), content, result)
+            result = load_result()
+            # The published verdict must be the ledger decision selected for this revision.
+            validate_published_verdict(fmt, content, result.settlement)
+            clean, _, _ = self._prepare_served_export(
+                ExportFormat(fmt), content, result, **verification,
+            )
             # JSON formatting belongs to the publication. Check the public projection
             # semantically, and return the original bytes only if nothing needed removing.
             unchanged = (
@@ -1747,9 +1764,6 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             RecursionError,
         ) as exc:
             raise _HttpApiError(500, "invalid_export", "unreadable export") from exc
-        ctype, suffix = ("application/json", "json") if fmt == "json" else ("text/markdown", "md")
-        label = run_id if revision is None else f"{run_id}.rev-{revision:04d}"
-        self._send_attachment(content, ctype + "; charset=utf-8", f"{label}.{suffix}")
 
     def _send_attachment(self, safe_bytes: bytes, ctype: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)
@@ -1809,7 +1823,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         return reader(run_id, number)["report"]["original_evidence"]
 
     def _prepare_served_export(
-        self, fmt: ExportFormat, raw_bytes: bytes, result: EngineRunResult
+        self, fmt: ExportFormat, raw_bytes: bytes, result: EngineRunResult, *,
+        verified_revision: int | None = None, verified_reference: dict | None = None,
     ) -> tuple[bytes, str, str]:
         try:
             if fmt is ExportFormat.CSV:
@@ -1828,11 +1843,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 if not lines or expected_identity.get(lines[0]) not in lines[1:8]:
                     raise ValueError("unknown Markdown report")
                 rows = [line for line in lines if line.startswith("| 별도 보관 원본 참조 |")]
-                if rows and rows != ["| 별도 보관 원본 참조 | 제출 참조 없음 |"]:
+                has_reference = verified_reference and (
+                    verified_reference["ids"] or verified_reference.get("reason")
+                )
+                if has_reference or (rows and rows != ["| 별도 보관 원본 참조 | 제출 참조 없음 |"]):
                     number = re.search(r"^\| 개정 번호 \| ([0-9]{1,4}) \|$", source, re.MULTILINE)
-                    if number is None:
+                    if number is None or (
+                        verified_revision is not None and int(number[1]) != verified_revision
+                    ):
                         raise ValueError("missing revision number for original evidence")
-                    ref = self._saved_original_reference(result.run_id, int(number[1]))
+                    ref = (
+                        self._saved_original_reference(result.run_id, int(number[1]))
+                        if verified_revision is None
+                        else verified_reference
+                    )
+                    if ref is None:
+                        raise ValueError("unverified original evidence reference")
                     ids = ", ".join(f"`{v}`" for v in ref["ids"]) or ref.get(
                         "reason", "제출 참조 없음"
                     )
@@ -1853,11 +1879,14 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     ref = doc["original_evidence"]
                     if not isinstance(ref, dict):
                         raise ValueError("invalid original evidence reference")
-                    expected = (
-                        self._saved_original_reference(result.run_id, doc.get("revision"))
-                        if ref.get("ids")
-                        else reference_record(result.run_id, [], ref.get("reason"), None)
-                    )
+                    if verified_revision is not None:
+                        expected = verified_reference
+                    elif ref.get("ids"):
+                        expected = self._saved_original_reference(
+                            result.run_id, doc.get("revision"),
+                        )
+                    else:
+                        expected = reference_record(result.run_id, [], ref.get("reason"), None)
                     if ref != expected:
                         raise ValueError("unverified original evidence reference")
                 data = (
@@ -1944,6 +1973,8 @@ class LocalRunServer:
     Caller retains ownership of `manager` by default (`owns_manager=False`).
     """
 
+    _handler_class = _RunHttpHandler
+
     def __init__(
         self,
         manager: RunManager | RunManagerProtocol,
@@ -2005,7 +2036,7 @@ class LocalRunServer:
             self._stop_event.clear()
             httpd = _BoundedHTTPServer(
                 (self._config.host, self._config.port),
-                _RunHttpHandler,
+                self._handler_class,
                 manager=self._manager,
                 config=self._config,
                 exporter=self._exporter,
