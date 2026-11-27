@@ -612,12 +612,12 @@ def _verify_snapshot(db, prepared, expected_schema, *, initializing=False):
     ).fetchall()
     _check(copies == sorted(_copy_rows(prepared), key=lambda row: (row[1], row[2], row[3] or "")))
     traffic = db.execute(
-        "SELECT run_id,intent_id,transaction_id,worker_run_id,source,"
+        "SELECT seq,run_id,intent_id,transaction_id,worker_run_id,source,"
         "created_at,method,url,status_code,"
         "CASE WHEN length(CAST(record_json AS BLOB))<=16384 THEN record_json END "
-        "FROM main.traffic_entries ORDER BY transaction_id,worker_run_id LIMIT 257",
+        "FROM main.traffic_entries ORDER BY seq LIMIT 257",
     ).fetchall()
-    _check(traffic == sorted(_traffic_rows(prepared), key=lambda row: (row[2], row[3])))
+    _check(traffic == [(seq, *row) for seq, row in enumerate(_traffic_rows(prepared), 1)])
     _check(db.execute("SELECT 1 FROM main.capture_script_elements LIMIT 1").fetchone() is None)
     for table in ("public_events", "public_revalidation"):
         _check(db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() is None)
@@ -768,6 +768,9 @@ def initialize_assessment(
     request: ApprovedAssessmentInitialization,
     *,
     verify_initialization_authority: Callable[[ApprovedAssessmentInitialization], bool],
+    verify_setup_event_authority: Callable[
+        [ApprovedAssessmentInitialization, audit.AssessmentSetupEvent], bool
+    ] | None = None,
 ) -> AssessmentInitialization:
     """Create or inspect one evaluation in a caller-managed local directory.
 
@@ -777,6 +780,10 @@ def initialize_assessment(
     mapping, attribution, and prior setup checks. The verifier cannot reenter
     the input audit store. The caller preserves the operation key on retry and
     only exposes the evaluation path or ID after this call returns.
+
+    C1 also requires an independent setup-event verifier. It authenticates
+    the exact request and event under the audit lock and holds that authority
+    through the audit commit. Omit it only when authorizing initialization alone.
     """
     _require(
         isinstance(request, ApprovedAssessmentInitialization)
@@ -784,6 +791,7 @@ def initialize_assessment(
         and _text(request.operation_key)
         and _text(request.plan_audit_ref)
         and callable(verify_initialization_authority)
+        and (verify_setup_event_authority is None or callable(verify_setup_event_authority))
     )
     audit._require_event_id(request.setup_event_id)
     private = Path(private_directory).absolute()
@@ -797,11 +805,12 @@ def initialize_assessment(
         _failure(private, request, _MISMATCH)
         raise
     except AssessmentSecretRegistryError:
+        _require(verify_setup_event_authority is not None)
         audit._record_assessment_setup_audit(
             private,
             event_id=request.setup_event_id,
             confirmed_failures=("assessment_secret_registry_invalid",),
-            verify_event_authority=lambda event: event.event_id == request.setup_event_id,
+            verify_event_authority=lambda event: verify_setup_event_authority(request, event),
         )
         raise
     try:

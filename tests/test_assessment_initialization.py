@@ -6,6 +6,7 @@ import json
 import os
 import pickle
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -135,6 +136,15 @@ def _initialize(private, path, request):
         path,
         request,
         verify_initialization_authority=lambda observed: observed is request,
+        verify_setup_event_authority=lambda observed, event: (
+            observed is request and event == _c1_event(request)
+        ),
+    )
+
+
+def _c1_event(request):
+    return audit.AssessmentSetupEvent(
+        request.setup_event_id, "assessment_setup_failed", "assessment_secret_registry_invalid",
     )
 
 
@@ -458,6 +468,7 @@ def test_partial_stage_failure_rolls_back_and_reuses_private_attempt(fixture, mo
 @pytest.mark.parametrize(
     "sql",
     [
+        "UPDATE traffic_entries SET seq=42",
         "UPDATE receipts SET claimed=printf('%064d', 0)",
         "UPDATE reviewed_evidence_copies SET data=X'7B7D' WHERE kind='snapshot'",
         "UPDATE traffic_entries SET method='POST'",
@@ -539,13 +550,13 @@ def test_restarts_after_response_loss_and_competing_requests_preserve_progress(
     assert len(_audit_rows(private)) == 1
 
 
-@pytest.mark.parametrize("point", ["reservation", "staged_commit", "installed"])
+@pytest.mark.parametrize("point", ["reservation", "reserved", "staged_commit", "installed"])
 def test_abrupt_process_exit_and_retry(fixture, tmp_path, point):
     private, path, request, _, _ = fixture
     arguments = tmp_path / "args.pkl"
     arguments.write_bytes(pickle.dumps((private, path, request)))
     script = """
-import os, pickle, sys
+import os, pickle, signal, sys
 from base_harness import assessment_initialization as init
 from base_harness.report import assessment_input_audit as audit
 with open(sys.argv[1], "rb") as f:
@@ -557,6 +568,10 @@ if point == "reservation":
         original(*args)
         os._exit(77)
     audit._reserve_initialization = fail
+elif point == "reserved":
+    def kill(path, prepared):
+        os.kill(os.getpid(), signal.SIGKILL)
+    init._publish = kill
 elif point == "staged_commit":
     original = init._build
     def fail(*args):
@@ -572,14 +587,34 @@ elif point == "installed":
 init.initialize_assessment(private, path, request, verify_initialization_authority=lambda _: True)
 """
     completed = subprocess.run([sys.executable, "-c", script, str(arguments), point], timeout=20)
-    assert completed.returncode == 77
+    assert completed.returncode == (-signal.SIGKILL if point == "reserved" else 77)
     assert path.exists() == (point == "installed")
-    prior = _audit_rows(private) if point != "reservation" else []
+    prior = []
+    if point == "reservation":
+        assert _rows(
+            private / "assessment-input-audit" / "audit.sqlite3",
+            "SELECT name FROM sqlite_schema WHERE name='initialization_audit'",
+        ) == []
+    else:
+        prior = _audit_rows(private)
+        assert len(prior) == 1
+        assert prior[0][0:2] == (request.binding.key, request.operation_key)
+        assert prior[0][3:5] == (str(path), _sha(request.criteria))
+    if point in ("reservation", "reserved"):
+        assert list(path.parent.iterdir()) == []
     if point == "staged_commit":
         with pytest.raises(AssessmentSourceError):
             _setup_cancel(private, request)
         assert audit._read_assessment_setup_audit(private, event_id=request.setup_event_id) is None
         assert _audit_rows(private) == prior
+    if point == "reserved":
+        subprocess.run(
+            [sys.executable, "-c", script, str(arguments), "recover"], check=True, timeout=20,
+        )
+        assert _audit_rows(private) == prior
+        assert _rows(path, "SELECT seq,run,attempt,claimed FROM receipts") == [
+            (1, prior[0][2], prior[0][-1], prior[0][-2]),
+        ]
     result = _initialize(private, path, request)
     assert [item.name for item in path.parent.iterdir()] == [path.name]
     assert len(_audit_rows(private)) == 1
@@ -775,6 +810,7 @@ def test_existing_unowned_paths_are_never_adopted(fixture, existing):
     [
         "UPDATE runs SET source_terminal_facts='{}'",
         "UPDATE runs SET evaluation_phases='{}'",
+        "UPDATE traffic_entries SET seq=42",
         "UPDATE receipts SET claimed=printf('%064d',0)",
         "UPDATE reviewed_evidence_copies SET data=X'7B7D' WHERE kind='snapshot'",
         "UPDATE traffic_entries SET method='POST'",
@@ -794,6 +830,42 @@ def test_replay_rejects_damage_without_public_changes(fixture, sql):
     with pytest.raises(IntegrityError, match="^publication_projection_mismatch$"):
         _initialize(private, path, request)
     assert snapshot(path.parent) == before
+
+
+def test_replay_rejects_swapped_traffic_positions_in_live_wal(fixture):
+    private, path, request, _, _ = fixture
+    request = _replan(
+        replace(request, requested_scope=frozenset({_IN, _OUT})),
+        allowed_paths=["/accepted", "/other"],
+    )
+    result = _initialize(private, path, request)
+    assert _initialize(private, path, request) == result
+    saved = _audit_rows(private)
+    manifest = json.loads(_rows(path, "SELECT data FROM receipts WHERE seq=1")[0][0])
+    assert [item["id"] for item in manifest["payload"]["items"] if item["kind"] == "traffic"] == [
+        "outside", "public-tx",
+    ]
+    assert any(item["kind"] == "snapshot" for item in manifest["payload"]["items"])
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute(
+            "SELECT seq,transaction_id FROM traffic_entries ORDER BY seq",
+        ).fetchall() == [(1, "outside"), (2, "public-tx")]
+        with writer:
+            writer.execute("UPDATE traffic_entries SET seq=seq+10")
+            writer.execute("UPDATE traffic_entries SET seq=13-seq")
+        before = snapshot(path.parent)
+        assert before[path.name + "-wal"][0]
+        with pytest.raises(IntegrityError, match="^publication_projection_mismatch$"):
+            _initialize(private, path, request)
+        assert snapshot(path.parent) == before
+        assert writer.execute(
+            "SELECT seq,transaction_id FROM traffic_entries ORDER BY seq",
+        ).fetchall() == [(1, "public-tx"), (2, "outside")]
+    assert _audit_rows(private) == saved
+    assert _rows(
+        private / "assessment-input-audit" / "audit.sqlite3",
+        "SELECT code FROM initialization_failures",
+    ) == [("publication_projection_mismatch",)]
 
 
 def test_missing_input_observation_and_denied_authority_create_no_evaluation(fixture, tmp_path):
@@ -842,11 +914,17 @@ def test_public_registry_failure_leaves_only_private_terminal_audit(fixture, mon
             return public_check(value, encoded, variants, replay=replay)
 
         monkeypatch.setattr(init, "_public_check", inject_after_reservation_write)
+    first_audit = None
     for _ in range(2):
         with pytest.raises(
             AssessmentSecretRegistryError, match="^assessment_secret_registry_invalid$",
         ):
             _initialize(private, path, request)
+        saved = audit._read_assessment_setup_audit(private, event_id=request.setup_event_id)
+        if first_audit is None:
+            first_audit = saved
+        else:
+            assert saved == first_audit
     assert list(path.parent.iterdir()) == []
     event = audit._read_assessment_setup_audit(private, event_id=request.setup_event_id).event
     assert (event.outcome, event.reason) == (
@@ -865,6 +943,92 @@ def test_public_registry_failure_leaves_only_private_terminal_audit(fixture, mon
         )
         == []
     )
+
+
+def _c1_request(request):
+    return _replan(
+        replace(request, declared_secrets=("privateMarker_004",)),
+        allowed_paths=["/privateMarker_004"],
+    )
+
+
+def test_c1_does_not_infer_setup_audit_authority(fixture):
+    private, path, request, _, _ = fixture
+    request = _c1_request(request)
+    with pytest.raises(AssessmentSourceError, match="^assessment_source_invalid$"):
+        init.initialize_assessment(
+            private, path, request, verify_initialization_authority=lambda _: True,
+        )
+    assert audit._read_assessment_setup_audit(private, event_id=request.setup_event_id) is None
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("fault", ["subject", "request", "outcome", "reason", "revoked", "offline"])
+def test_c1_rechecks_exact_event_authority_under_private_lock(fixture, fault):
+    private, path, request, _, _ = fixture
+    request = _c1_request(request)
+    authorized = request
+    expected = _c1_event(request)
+    if fault == "subject":
+        binding = replace(request.binding, operator_subject="different")
+        authorized = replace(request, binding=binding)
+    elif fault == "request":
+        authorized = replace(request, operation_key="different")
+    elif fault == "outcome":
+        expected = replace(expected, outcome="cancelled")
+    elif fault == "reason":
+        expected = replace(expected, reason="assessment_source_invalid")
+
+    audited = []
+    revoked = False
+    audit_db = private / "assessment-input-audit" / "audit.sqlite3"
+    before = _rows(audit_db, "SELECT * FROM input_audit")
+
+    def verify_initialization(observed):
+        nonlocal revoked
+        revoked = fault == "revoked"
+        return observed == request
+
+    def verify_event(observed, event):
+        fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        audited.append((observed, event))
+        if fault == "offline":
+            raise OSError("synthetic unavailable authorization")
+        return not revoked and observed == authorized and event == expected
+
+    error = audit.AssessmentInputAuditUnavailable if fault == "offline" else AssessmentSourceError
+    with pytest.raises(error, match=f"^{error.code}$"):
+        init.initialize_assessment(
+            private, path, request,
+            verify_initialization_authority=verify_initialization,
+            verify_setup_event_authority=verify_event,
+        )
+    assert audited == [(request, _c1_event(request))]
+    assert not list(path.parent.iterdir())
+    assert audit._read_assessment_setup_audit(private, event_id=request.setup_event_id) is None
+    assert _rows(audit_db, "SELECT * FROM input_audit") == before
+
+
+def test_c1_rechecks_authority_before_returning_existing_event(fixture):
+    private, path, request, _, _ = fixture
+    request = _c1_request(request)
+    with pytest.raises(AssessmentSecretRegistryError):
+        _initialize(private, path, request)
+    saved = audit._read_assessment_setup_audit(private, event_id=request.setup_event_id)
+    assert saved.event == _c1_event(request)
+    with pytest.raises(AssessmentSourceError):
+        init.initialize_assessment(
+            private, path, request,
+            verify_initialization_authority=lambda _: True,
+            verify_setup_event_authority=lambda *_: False,
+        )
+    assert audit._read_assessment_setup_audit(private, event_id=request.setup_event_id) == saved
+    assert not list(path.parent.iterdir())
 
 
 def test_fixed_reservation_projection_failure_is_not_a_setup_event(fixture, monkeypatch):
