@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 09:01 KST (UTC+09:00)
+수정 일시: 2026-11-27 09:28 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1771,3 +1771,37 @@ Python 3.12.14·SQLite 3.53.1에서 집중 133건, 회귀 1,226건, Ruff와 공�
 `1394fab`에서 평가 규칙셋을 가진 합성 SQLite를 일반 `TrafficStore`로 열거나, 열린 연결이 평가 버전으로 전환된 뒤 거래를 추가해도 거부되지 않았다. 인수 기준은 평가 아카이브의 거래·스크립트 행과 파일 바이트 보존 및 기존 v2 거래 쓰기 허용이다. 저장된 규칙셋을 확인하는 기존 쓰기 검사에 `reviewed-evidence-v1`을 포함했다.
 
 Python 3.12.14·SQLite 3.53.1에서 `.venv/bin/pytest -q -o addopts='' tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py --tb=short` 결과 183건 통과. 즉시 열기·지연 추가, 쓰기 잠금 대기 중 버전 전환, WAL에만 반영된 전환을 검사했다. Claude 구현 검토(`1394fab` + `store.py` 및 해당 테스트 변경분)에서 추가 지적은 없었다. 실제 평가 생성·게시·복원 및 전체 스위트는 이 검증에 포함되지 않는다.
+
+### 11월 27일 — 오프라인 평가의 공개 초기화와 재전송
+
+`e1de346`에서 검증된 입력은 메모리에서 마스킹할 수 있었고, 평가의 초기 공개 상태를 만드는 저장 경계가 필요했다. Claude 설계 검토의 B1–B6은 `0095b90`에서 반영했고 해당 스냅샷의 조건부 승인 C1–C4는 `86a0955`와 구현 변경에서 반영했다. 구현의 독립 검토는 별도 진행한다. [초기화 인수 기준과 검토 이력](../engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
+
+내부 호출자는 승인된 계획 원문·HMAC 키·참조, 원본 당시 치환값·범위 귀속 및 운영자 승인 권위를 비공개 기록으로 확보한다. 초기화기는 두 입력 관측과 고정 파일을 확인하고 작업 키·평가 ID·경로·봉투·매니페스트 제출 ID를 비공개 SQLite에 결속한다. 공개 SQLite의 한 트랜잭션은 사본과 거래, 원본 종료 사실, 평가 상태, 첫 수신증을 함께 커밋한다. 공개 이름 설치 전의 별도 읽기 연결에는 초기화 행이 보이지 않았고, 설치 후 닫힌 파일과 백업에서 고정 합성 입력으로 계산한 거래 열과 정규 사본·매니페스트 해시를 확인했다.
+
+각 자료군 쓰기 후 실패, 사본·거래·매니페스트 불일치, 예약 중·공개 커밋 뒤 설치 전·설치 뒤 프로세스 중단, 응답 유실과 경합을 주입했다. 같은 요청은 기존 ID와 첫 수신증을 복원했고, 다른 예약·봉투·등록값 및 손상은 기존 DB에 쓰지 않았다. 재시도는 활성 WAL에 있던 취소 상태와 수락 이력을 보존했다. 공개 토큰 누출과 등록부 구성 실패는 비공개 설정 감사만 남겼다. 원본 교체 검사는 이름 설치 전 거부했고 생산자가 만든 원본은 보존했다.
+
+예약 전 승인 취소는 이미 커밋된 `setup_audit`을 판정의 근거로 사용한다. 고정 사본 없는 합성 대조군에서 내부 초기화 호출은 종료 코드 130을 전달하고 예약과 공개 경로는 비었다. 반대 순서는 승인 예약 뒤 원 프로세스를 종료한 다음 같은 사건으로 설정 취소를 기록하려 시도했다. 설정 감사 저장기는 예약을 보존했고, 고정 입력을 가진 권한 있는 호출자로 초기화를 재개하면 기존 ID와 첫 수신증 한 건을 얻었다. 설치 뒤 확정된 취소·호출 단계의 보존은 별도 SQLite 재전송 시험으로 확인했다.
+
+`9a0c8b4`의 새 D1 절차에서 취소 호출자는 같은 고정 입력과 작업 키로 설치를 복구하고, 이후 평가 취소 처리기가 공개 쓰기 잠금에서 상태·헤드를 판정한다. 초기화 복구는 구현했다. 취소 진입점의 고정 입력 복원 및 호출 연결, 취소 상태 쓰기·종료 코드·늦은 감사까지 이어지는 흐름은 후속 단위다. 기존 파일 점유는 초기화의 충돌과 파일 보존으로 검증했다. 영구 점유에서 취소의 상위 결과와 취소 진입점 전체의 모델 호출 수는 검증 범위 밖이다.
+
+D2의 신규 렌더 검사에 봉투 비밀과 첫 수신증 메타데이터 비밀을 각각 주입했다. 예약 커밋 전 롤백 후 같은 사건의 설정 감사 한 건과 기존 두 입력 관측, 공개 경로 부재를 확인했다. 예약 이후 재검사 실패는 예약별 `publication_projection_mismatch` 감사로 남겼다. 별도 디렉터리 잠금과 SQLite 연결의 실패 대조군에서 비공개 예약 잠금 해제 뒤 공개 잠금을 얻고, 공개 잠금 해제 뒤 비공개 실패 감사를 시작했다. 합성 호출자가 별도 키와 원문으로 계획 커밋먼트를 대조하는 정상군과 빈 매니페스트 정상군도 확인했다.
+
+Antigravity의 이스케이프된 인라인 URL의 폼 플러스, 미등록 워커·인텐트 스냅샷, 빈 참조 거래는 합성 회귀로 재현했다. `e1de346`의 해당 두 함수를 프로세스 안에서 치환하면 해당 세 시험이 실패했다. 수정 후 마스킹과 입력 귀속 검사를 통과했다. 중괄호로 시작하는 비JSON 응답은 해당 거래 종류의 누락을 보수적으로 남겼다. `token_budget`의 민감 이름 분류와 null Authorization의 `None` 오수집은 각각 기존 일반 마스킹 정책의 과잉 필터링과 수집 정밀도 문제로 재현했다. 이 단위는 기존 공통 분류 및 수집 의미를 유지한다.
+
+```sh
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment*.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py \
+  tests/test_portable_run.py --tb=short
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/assessment_initialization.py \
+  src/base_harness/report/assessment_{input_audit,projection,source}.py \
+  src/base_harness/{settlement,run_db}.py tests/test_assessment_{initialization,projection,source}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1, 로컬 Linux의 합성 검증 1,284건과 Ruff·공백 검사가 통과했다. 아키텍처는 기준의 `run_archive.py`와 `run_db.py` 의존 실패 두 건과 29건 통과를 재현했다. 실제 승인·계획 생산기·모델, 후속 평가 접수·정산 및 공개 리비전 복원, 배포 파일시스템의 전원 손실과 저장소 전부 삭제, 전체 스위트는 검증 범위 밖이다. K1의 일반 트래픽 작성기 종료는 별도 변경이 소유한다.

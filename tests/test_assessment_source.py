@@ -361,6 +361,10 @@ def test_v2_failed_receipt_from_existing_publisher_is_valid_partial_input(tmp_pa
         json,'$.evidence_snapshots[0].run_id','foreign') AS BLOB)""",
     """UPDATE public_reports SET json=CAST(json_set(
         json,'$.evidence_snapshots[0].worker_run_id','foreign-worker') AS BLOB)""",
+    """UPDATE public_reports SET json=CAST(json_set(
+        json,'$.evidence_snapshots[0].worker_run_id','foreign-worker',
+        '$.evidence_snapshots[0].intent_id','foreign-intent') AS BLOB)""",
+    "UPDATE traffic_entries SET record_json='{}'",
     """UPDATE traffic_entries SET record_json=json_set(record_json,'$.worker_run_id','other')""",
     "CREATE TABLE private_notes(raw TEXT)",
 ])

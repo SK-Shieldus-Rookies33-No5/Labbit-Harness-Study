@@ -230,9 +230,8 @@ def _v2_supply(db, run, document, summaries, historical):
         identifier, worker = data.get("snapshot_id"), data["worker_run_id"]
         _require(_text(identifier) and (worker is None or _text(worker)))
         intent = data.get("intent_id")
-        if worker is not None and _text(intent):
-            _require(worker not in worker_intents or worker_intents[worker] == intent)
-            _require(intent not in summaries or summaries[intent]["worker_run_id"] == worker)
+        if worker is not None:
+            _require(_text(intent) and worker_intents.get(worker) == intent)
         _require((identifier, worker) not in seen)
         seen.add((identifier, worker))
         records.append(_evidence("snapshot", identifier, worker, data))
@@ -259,7 +258,7 @@ def _v2_supply(db, run, document, summaries, historical):
             continue
         _require(len(matching) == 1 and matching[0][0] is not None)
         data = _decode_json(matching[0][0])
-        _require(all(data.get(key, value) == value for key, value in (
+        _require(data and all(data.get(key, value) == value for key, value in (
             ("run_id", run), ("transaction_id", identifier), ("worker_run_id", worker),
         )))
         records.append(_evidence("traffic", identifier, worker, data))

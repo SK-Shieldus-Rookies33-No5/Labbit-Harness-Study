@@ -11,6 +11,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from secrets import token_hex
 
 from base_harness.errors import RevisionReadError
 from base_harness.run_db import _sqlite_timeout
@@ -36,6 +37,7 @@ _DB = "audit.sqlite3"
 _APP_ID = 0x42484149
 _SCHEMA_VERSION = 1
 _SETUP_SCHEMA_VERSION = 2
+_INITIALIZATION_SCHEMA_VERSION = 3
 _AUDIT_WAIT_SECONDS = _sqlite_timeout(None)
 _PHASES = ("source_fixed", "before_envelope")
 _SCHEMA = """CREATE TABLE input_audit (
@@ -69,6 +71,26 @@ _SETUP_SCHEMA = f"""CREATE TABLE setup_audit (
             AND reason IN ({", ".join(repr(reason) for reason in _SETUP_FAILURES)})))
 ) WITHOUT ROWID"""
 _SELECT_SETUP = "SELECT outcome,reason,recorded_at FROM main.setup_audit WHERE event_id=?"
+_INITIALIZATION_SCHEMA = """CREATE TABLE initialization_audit (
+    input_key TEXT NOT NULL,
+    operation_key TEXT NOT NULL,
+    setup_event_id TEXT NOT NULL UNIQUE,
+    run TEXT NOT NULL UNIQUE,
+    destination TEXT NOT NULL UNIQUE,
+    criteria TEXT NOT NULL,
+    criteria_hash TEXT NOT NULL,
+    plan_audit_ref TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    attempt TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (input_key, operation_key)
+) WITHOUT ROWID"""
+_INITIALIZATION_FAILURE_SCHEMA = """CREATE TABLE initialization_failures (
+    input_key TEXT NOT NULL,
+    operation_key TEXT NOT NULL,
+    code TEXT NOT NULL,
+    PRIMARY KEY (input_key, operation_key, code)
+) WITHOUT ROWID"""
 
 
 class AssessmentInputAuditUnavailable(RuntimeError):
@@ -216,13 +238,17 @@ def _connection(private, root, deadline, *, write=False, create=False):
             _require_store(db.execute("PRAGMA journal_mode").fetchone() == ("delete",))
             _require_store(db.execute("PRAGMA application_id").fetchone() == (_APP_ID,))
             version = _schema_version(db)
-            _require_store(version in (_SCHEMA_VERSION, _SETUP_SCHEMA_VERSION))
+            _require_store(version in (_SCHEMA_VERSION, _SETUP_SCHEMA_VERSION,
+                                       _INITIALIZATION_SCHEMA_VERSION))
             schema = [("table", "input_audit", _SCHEMA)]
-            if version == _SETUP_SCHEMA_VERSION:
+            if version >= _SETUP_SCHEMA_VERSION:
                 schema.append(("table", "setup_audit", _SETUP_SCHEMA))
+            if version == _INITIALIZATION_SCHEMA_VERSION:
+                schema.append(("table", "initialization_audit", _INITIALIZATION_SCHEMA))
+                schema.append(("table", "initialization_failures", _INITIALIZATION_FAILURE_SCHEMA))
             _require_store(db.execute(
-                "SELECT type,name,sql FROM main.sqlite_schema ORDER BY name",
-            ).fetchall() == schema)
+                "SELECT type,name,sql FROM main.sqlite_schema WHERE sql IS NOT NULL ORDER BY name",
+            ).fetchall() == sorted(schema))
             yield db
             _check_audit_directory(directory, folder)
             _check_audit_directory(private, root)
@@ -337,6 +363,44 @@ def _read_assessment_input_audit(private_directory, *, key, phase):
         raise AssessmentInputAuditUnavailable() from exc
 
 
+def _initialization_row(db, key, operation):
+    if _schema_version(db) < _INITIALIZATION_SCHEMA_VERSION:
+        return None
+    row = db.execute(
+        "SELECT run,destination,criteria,criteria_hash,plan_audit_ref,request_sha256,"
+        "manifest_sha256,attempt FROM main.initialization_audit "
+        "WHERE input_key=? AND operation_key=?",
+        (key, operation),
+    ).fetchone()
+    if row is not None:
+        _require_store(all(_text(value) for value in row))
+        _require_store(all(_sha256_text(row[i]) for i in (3, 5, 6)))
+        _require_store(all(re.fullmatch(r"[0-9a-f]{32}", row[i]) for i in (0, 7)))
+    return row
+
+
+def _reserve_initialization(db, key, operation, setup_event_id, facts):
+    """Store the approved input and first manifest ID before any public write."""
+    version = _schema_version(db)
+    if version == _SCHEMA_VERSION:
+        db.execute(_SETUP_SCHEMA)
+    if version < _INITIALIZATION_SCHEMA_VERSION:
+        db.execute(_INITIALIZATION_SCHEMA)
+        db.execute(_INITIALIZATION_FAILURE_SCHEMA)
+        db.execute(f"PRAGMA user_version={_INITIALIZATION_SCHEMA_VERSION}")
+    if db.execute(
+        "SELECT 1 FROM main.initialization_audit WHERE destination=? OR setup_event_id=?",
+        (facts[1], setup_event_id),
+    ).fetchone() is not None:
+        return None
+    attempt = token_hex(16)
+    db.execute(
+        "INSERT INTO main.initialization_audit VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (key, operation, setup_event_id, *facts, attempt),
+    )
+    return attempt
+
+
 def _require_event_id(event_id):
     _require(isinstance(event_id, str) and re.fullmatch(r"[0-9a-f]{32}", event_id) is not None)
 
@@ -390,6 +454,11 @@ def _record_assessment_setup_audit(
                 if existing is not None:
                     _require(existing.event == event)
                     return existing
+                if _schema_version(db) == _INITIALIZATION_SCHEMA_VERSION:
+                    _require(db.execute(
+                        "SELECT 1 FROM main.initialization_audit WHERE setup_event_id=?",
+                        (event_id,),
+                    ).fetchone() is None)
                 when = datetime.now(UTC).isoformat()
                 db.execute(
                     "INSERT INTO main.setup_audit VALUES (?,?,?,?)",

@@ -119,12 +119,16 @@ def _named_fields(section, name):
 def _contains_variant(text, needles):
     if not needles:
         return False
-    decoded = _JSON_ESCAPE.sub(lambda token: json.loads(f'"{token.group()}"'), text)
+    decoded = _decode_escapes(text)
     return any(
         needle in view
         for view in (text, decoded, unquote(text), unquote(decoded))
         for needle in needles
     )
+
+
+def _decode_escapes(text):
+    return _JSON_ESCAPE.sub(lambda token: json.loads(f'"{token.group()}"'), text)
 
 
 def _body(section, headers, variants):
@@ -215,9 +219,11 @@ def _variants(secrets):
 def _public_text(text, variants):
     if _contains_variant(text, variants):
         raise ValueError
-    for match in _INLINE_URL_RE.finditer(text):
-        if _contains_variant(unquote_plus(urlsplit(match.group()).query), variants):
-            raise ValueError
+    decoded = _decode_escapes(text)
+    for view in (text, decoded) if text != decoded else (text,):
+        for match in _INLINE_URL_RE.finditer(view):
+            if _contains_variant(unquote_plus(urlsplit(match.group()).query), variants):
+                raise ValueError
 
 
 def _public_fields(value, variants):
@@ -243,26 +249,37 @@ def _traffic_columns(data):
     if not all(isinstance(value, str) for value in (url, method, sent_at)):
         raise ValueError
     status = response.get("status")
+    if type(status) is int and not -(1 << 63) <= status < (1 << 63):
+        raise ValueError
     status_code = status if type(status) is int else None
     return AssessmentTrafficColumns(url, method.upper(), status_code, sent_at)
 
 
-def _project(row, data, secrets, variants):
+def _project(row, data, secrets, variants, source_run):
     public = _strip_credentials(data)
     if row.kind == "traffic":
+        identity = {
+            "run_id": source_run, "transaction_id": row.id, "worker_run_id": row.worker_run_id,
+        }
+        if not data or any(data.get(key, value) != value for key, value in identity.items()):
+            raise ValueError
+        # Older public rows can prove identity in the selected row without
+        # repeating it in record_json. Bind those fields before public hashing.
+        public.update(identity)
         public = _clean_transaction(public, variants)
     elif row.kind == "snapshot" and isinstance(public.get("masked_transaction"), dict):
         public["masked_transaction"] = _clean_transaction(public["masked_transaction"], variants)
     public = mask_known_secrets(public, secrets)
-    _public_fields(public, variants)
     encoded = canonical(public).encode("ascii")
-    if len(encoded) > _COPY_BYTES or _contains_variant(encoded.decode("ascii"), variants):
+    if len(encoded) > _COPY_BYTES:
         raise ValueError
+    _check_public_projection(public, encoded, variants)
     sha256 = digest(encoded)
     traffic = _traffic_columns(public) if row.kind == "traffic" else None
-    _public_fields((asdict(traffic) if traffic else {}) | {
+    metadata = (asdict(traffic) if traffic else {}) | {
         "kind": row.kind, "id": row.id, "worker_run_id": row.worker_run_id, "sha256": sha256,
-    }, variants)
+    }
+    _check_public_projection(metadata, canonical(metadata).encode(), variants)
     return AssessmentPublicCopy(row.kind, row.id, row.worker_run_id, sha256, encoded, traffic)
 
 
@@ -270,7 +287,19 @@ def project_assessment_evidence(
     scoped: ScopedAssessmentSource, *, declared_secrets: tuple[str, ...],
 ) -> AssessmentEvidenceProjection:
     """Project only selected evidence. The caller confirms declared values and their authority."""
-    _require(isinstance(scoped, ScopedAssessmentSource))
+    projection, _ = _project_with_registry(scoped, declared_secrets)
+    return projection
+
+
+def _check_public_projection(document, encoded, variants):
+    if variants is None:
+        raise ValueError
+    _public_fields(document, variants)
+    if _contains_variant(encoded.decode("ascii"), variants):
+        raise ValueError
+
+
+def _validate_declared_secrets(declared_secrets):
     if not isinstance(declared_secrets, tuple) or any(
         type(value) is not str or len(value) < 8 or value.lower() in _MASKS
         for value in declared_secrets
@@ -281,6 +310,11 @@ def project_assessment_evidence(
             value.encode("utf-8")
     except UnicodeError:
         raise AssessmentSecretRegistryError() from None
+
+
+def _project_with_registry(scoped, declared_secrets):
+    _require(isinstance(scoped, ScopedAssessmentSource))
+    _validate_declared_secrets(declared_secrets)
     omitted = set(scoped.source.omitted_kinds)
     try:
         candidates = tuple((row, _decode_json(row.data)) for row in scoped.source.evidence)
@@ -293,14 +327,15 @@ def project_assessment_evidence(
         variants = _variants(secrets)
     except (ValueError, RecursionError):
         omitted.update(row.kind for row, _ in candidates)
-        return AssessmentEvidenceProjection((), tuple(kind for kind in _KINDS if kind in omitted))
+        omitted_kinds = tuple(kind for kind in _KINDS if kind in omitted)
+        return AssessmentEvidenceProjection((), omitted_kinds), None
     for row, data in candidates:
         try:
-            items.append(_project(row, data, secrets, variants))
+            items.append(_project(row, data, secrets, variants, scoped.source.run_id))
         except (ValueError, RevisionReadError, RecursionError):
             omitted.add(row.kind)
     if len(items) > _COPY_COUNT:
         omitted.update(item.kind for item in items)
         items.clear()
     omitted_kinds = tuple(kind for kind in _KINDS if kind in omitted)
-    return AssessmentEvidenceProjection(tuple(items), omitted_kinds)
+    return AssessmentEvidenceProjection(tuple(items), omitted_kinds), variants

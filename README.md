@@ -531,7 +531,7 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 
 ### 정산 게시·오프라인 평가의 제안 계약
 
-아래 항목의 상태는 설계 제안(미구현)이다. 공개 스키마·저장 제약과 호환 동작은 후속 구현에서 등록하고 검증한다. [정산 통합 제안](docs/reviews/settlement-refactoring.md)
+아래 표는 정산 통합 제안을 추적한다. 별도로 등록한 평가 초기화의 저장 계약은 구현했다. [정산 통합 제안](docs/reviews/settlement-refactoring.md)
 
 | 계약 | 제안하는 저장·조회 경계 | 상세 명세 |
 | --- | --- | --- |
@@ -542,6 +542,8 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 | 평가 v1 실행 상태와 공개 사본 | `runs.source_terminal_facts`, `runs.evaluation_status`, `runs.evaluation_phases`를 평가 v1에 정의하고 `reviewed_evidence_copies`를 공개 테이블 허용 목록에 등록한다. 분리 조회는 선택 결정·종료 수신증·정규 증거 사본의 결합을 검사한다. | [평가 상태와 최초 게시](docs/engineering/settlement-assessment-design.md#취소-확정-최초-게시와-재시도) · [공개 사본과 보관 책임](docs/engineering/settlement-assessment-design.md#공개-투영과-보관-책임) |
 | 평가 v1 수신증의 유일성과 마감 | `receipts`에 평가 v1 한정 `UNIQUE(run, attempt)`와 `artifact='reviewed_terminal_facts' AND disposition='accepted'`인 종료 행의 부분 `UNIQUE(run)`을 둔다. 마감 내 `rejected`는 공개 수신증 저장 상태이며 정산의 유효성 검사에 반영한다. 일반 제출 4095건 뒤 종료 슬롯을 예약하며 초과 제출은 비공개 `receipt_limit_exceeded` 감사에 기록한다. | [평가 수신증과 정산 입력](docs/engineering/settlement-assessment-design.md#수신증과-정산-입력) |
 | 평가 종료 뒤 들어온 새 모델 결과 | 취소·실패 확정 뒤 최초 마감 전에 도착한 결과는 비공개 감사에 `receipt_after_evaluation_end`로 기록한다. 이 코드는 비공개 감사 전용이다. 새 결과 때문에 공개 수신증·`cutoff`·`validations`나 공개 판정이 바뀌지 않는다. | [평가 수신증 경계](docs/engineering/settlement-assessment-design.md#수신증과-정산-입력) · [조회 인수 설계](docs/engineering/settlement-lookup-design.md#실제-sqlite-분리-복원-인수-설계) |
+
+오프라인 평가 초기화는 `runs.version=reviewed-evidence-v1`, 고정 원본 종료 사실과 초기 평가 상태, 공개 증거 사본 및 `reviewed_evidence_manifest`의 첫 수락을 한 SQLite 커밋으로 기록한다. 가져온 공개 거래의 고정 `traffic_entries.source` 값은 `assessment`다. 거래 행의 `run_id`는 평가에 귀속하며 마스킹된 거래 JSON의 `run_id`와 인용의 워커·거래 키는 원본 귀속을 보존한다. [평가 초기화 저장 계약](docs/engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
 
 ### 오프라인 회고 보고서의 인증 오류 기록
 

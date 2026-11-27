@@ -114,6 +114,15 @@ def _select(path, rows, *, mixed=True, snapshot_missing=False):
     )
 
 
+def test_projection_rejects_escaped_inline_url_with_form_encoded_secret(tmp_path):
+    path = tmp_path / "source.db"
+    rows = _public_db(path, summary_text=r"https:\/\/example.test/accepted?view=synthetic+marker")
+    selected = _select(path, rows, mixed=False)
+    result = project_assessment_evidence(selected, declared_secrets=(_DECLARED,))
+    assert [row.kind for row in result.items] == ["traffic", "snapshot"]
+    assert result.omitted_kinds == ("worker_summary",)
+
+
 def test_projection_from_detached_fixed_source_has_exact_public_bytes_and_no_side_effects(tmp_path):
     original = tmp_path / "original.db"
     rows = _public_db(original)
@@ -245,9 +254,13 @@ def test_projection_checks_canonical_size_and_total_copy_count(tmp_path):
     assert [row.kind for row in result.items] == ["traffic"]
     assert result.omitted_kinds == ("snapshot",)
     sample = scoped.source.evidence[0]
-    many = tuple(replace(sample, id=f"tx-{index}") for index in range(257))
+    many = []
+    for index in range(257):
+        identifier = f"tx-{index}"
+        encoded = _canonical(json.loads(sample.data) | {"transaction_id": identifier})
+        many.append(replace(sample, id=identifier, sha256=_sha(encoded), data=encoded))
     for count in (256, 257):
-        selected = replace(scoped, source=replace(scoped.source, evidence=many[:count]))
+        selected = replace(scoped, source=replace(scoped.source, evidence=tuple(many[:count])))
         projection = project_assessment_evidence(selected, declared_secrets=())
         assert len(projection.items) == (256 if count == 256 else 0)
         assert projection.omitted_kinds == (() if count == 256 else ("traffic",))

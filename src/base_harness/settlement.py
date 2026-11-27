@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 VERSION = "csv-summary-v2"
+REVIEWED_EVIDENCE_VERSION = "reviewed-evidence-v1"
 XSS_EXECUTION_ARTIFACT = "xss_verified_execution"
 XSS_EXECUTION_COLUMNS = ("worker_run_id", "verifier_call_id")
 _XSS_VERIFIER_NAMES = frozenset({
@@ -260,10 +261,12 @@ def evaluate(criteria, receipts):
     )
 
 
+_RUNS_COLUMNS = (
+    "run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT\n NOT NULL, "
+    "version TEXT NOT NULL, cutoff INTEGER, current TEXT"
+)
 SETTLEMENT_SCHEMA_STATEMENTS = (
-    "CREATE TABLE IF NOT EXISTS main.runs(run TEXT PRIMARY KEY, criteria TEXT NOT NULL, "
-    """criteria_hash TEXT
- NOT NULL, version TEXT NOT NULL, cutoff INTEGER, current TEXT)""",
+    f"CREATE TABLE IF NOT EXISTS main.runs({_RUNS_COLUMNS})",
     "CREATE TABLE IF NOT EXISTS main.receipts("
     """seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
  origin TEXT, attempt TEXT, claimed TEXT, completed INTEGER, data BLOB, disposition TEXT,
@@ -272,6 +275,10 @@ SETTLEMENT_SCHEMA_STATEMENTS = (
     """id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
  body TEXT NOT NULL, UNIQUE(run,parent))""",
     "CREATE TABLE IF NOT EXISTS main.alerts(run TEXT, decision TEXT, detail TEXT)",
+)
+REVIEWED_RUNS_SCHEMA = (
+    f"CREATE TABLE main.runs({_RUNS_COLUMNS}, source_terminal_facts TEXT NOT NULL, "
+    "evaluation_status TEXT, evaluation_phases TEXT NOT NULL)"
 )
 
 

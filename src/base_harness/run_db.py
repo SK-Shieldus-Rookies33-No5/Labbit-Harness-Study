@@ -25,10 +25,16 @@ from base_harness.errors import (
     TrafficSchemaError,
     TrafficStoreBusy,
 )
-from base_harness.settlement import SETTLEMENT_SCHEMA_STATEMENTS, IntegrityError
+from base_harness.settlement import (
+    REVIEWED_EVIDENCE_VERSION,
+    REVIEWED_RUNS_SCHEMA,
+    SETTLEMENT_SCHEMA_STATEMENTS,
+    IntegrityError,
+)
 from base_harness.sqlite_snapshot import copy_wal_snapshot
 from base_harness.traffic.store import (
     APPROVAL_WORKFLOW_VERSION,
+    _verify_traffic_schema,
     archive_uses_ruleset,
     validate_approval_traffic_schema,
 )
@@ -572,7 +578,7 @@ def active_connection(path):
 
 
 def _require_v2_write(db):
-    if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, "reviewed-evidence-v1"):
+    if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, REVIEWED_EVIDENCE_VERSION):
         raise IntegrityError("revision_schema_unsupported")
 
 
@@ -950,7 +956,7 @@ class RunDB:
             self.identity(db, run)
 
     @staticmethod
-    def prepare_public_schema(db: sqlite3.Connection) -> None:
+    def prepare_public_schema(db: sqlite3.Connection, *, reviewed_evidence=False) -> None:
         """Prepare empty main archive and settlement tables on a caller-owned connection.
 
         The caller verifies file ownership before opening SQLite, checks WAL,
@@ -965,13 +971,19 @@ class RunDB:
                 "SELECT 1 FROM main.sqlite_schema LIMIT 1"
             ).fetchone() is not None:
                 raise ValueError("public schema preparation requires an empty main database")
-        for statement in (*_SCHEMA_STATEMENTS, *SETTLEMENT_SCHEMA_STATEMENTS):
+        runs_schema, *settlement_schema = SETTLEMENT_SCHEMA_STATEMENTS
+        if reviewed_evidence:
+            runs_schema = REVIEWED_RUNS_SCHEMA
+        for statement in (*_SCHEMA_STATEMENTS, runs_schema, *settlement_schema):
             db.execute(statement)
 
     @staticmethod
     def _check_tables(db):
+        allowed = _PUBLIC_TABLES
+        if archive_uses_ruleset(db, REVIEWED_EVIDENCE_VERSION):
+            allowed = allowed | {"reviewed_evidence_copies"}
         if any(
-            name not in _PUBLIC_TABLES
+            name not in allowed
             for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
         ):
             raise ValueError("unexpected table in public run database")
@@ -1431,6 +1443,9 @@ class RunDB:
                 self.identity(source)
                 self._check_tables(source)
                 validate_approval_traffic_schema(source)
+                if archive_uses_ruleset(source, REVIEWED_EVIDENCE_VERSION):
+                    (traffic_version,) = source.execute("PRAGMA main.user_version").fetchone()
+                    _verify_traffic_schema(source, traffic_version)
                 (page_size,) = source.execute("PRAGMA page_size").fetchone()
 
                 def progress(status, left, total):
