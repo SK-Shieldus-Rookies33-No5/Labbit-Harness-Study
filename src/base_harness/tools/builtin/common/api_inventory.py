@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from base_harness.prompts import load_prompt
-from base_harness.redaction import harvest_record_secrets, mask_url
+from base_harness.redaction import harvest_record_secrets, mask_text, mask_url
 from base_harness.tools.transactions import TransactionStore
 from base_harness.tools.urls import resolve_http_url
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
@@ -229,6 +229,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         endpoints: dict[tuple[str, str], dict[str, Any]] = {}
         source_counts: dict[str, int] = {}
         observed_urls: set[str] = set()
+        observed_script_urls: set[str] = set()
         script_urls: set[str] = set()
         try:
             secrets = set(harvest_record_secrets(secret_records, min_length=4))
@@ -243,6 +244,25 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 context.run_id, unquote(urlsplit(url).path)
             )
             return url if contains_secret is False else None
+
+        def safe_script_url(raw: str, base: str) -> str | None:
+            """Retain an exact script URL only if its query is safe to disclose."""
+            if safe_endpoint(raw, base) is None:
+                return None
+            url = resolve_http_url(raw, base)
+            if url is None or len(url) > 1024 or mask_url(url) != url or mask_text(url) != url:
+                return None
+            parts = urlsplit(url)
+            # Encoded query text can conceal sensitive names or values after a
+            # second decode by the server. Keep such references unresolved.
+            if "%" in parts.query:
+                return None
+            decoded_query = unquote(parts.query)
+            if any(secret and secret in decoded_query for secret in secrets):
+                return None
+            return url if store.candidate_contains_run_secret(
+                context.run_id, unquote(parts.path) + "?" + decoded_query
+            ) is False else None
 
         for transaction_id, record in records:
             request = record.get("request") or {}
@@ -308,14 +328,24 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             if len(types) != 1 or types[0] not in _CONTENT_TYPES:
                 issues.append("successful response has unsupported or ambiguous media type")
                 continue
+            if method == "GET" and types[0] in _JS_TYPES:
+                observed_script = safe_script_url(document_url, document_url)
+                if observed_script:
+                    observed_script_urls.add(observed_script)
             try:
                 if types[0] == "text/html":
                     parser = _Scripts()
                     parser.feed(body["text"])
                     for src in parser.urls:
-                        script = safe_endpoint(src, document_url)
-                        if script and urlsplit(script).path.endswith(".js"):
-                            script_urls.add(script)
+                        script_path = safe_endpoint(src, document_url)
+                        if script_path and urlsplit(script_path).path.endswith(".js"):
+                            script = safe_script_url(src, document_url)
+                            if script:
+                                script_urls.add(script)
+                            else:
+                                issues.append(
+                                    "referenced JavaScript URL could not be safely retained"
+                                )
                 candidates = (
                     _js_candidates(body["text"])
                     if types[0] in _JS_TYPES
@@ -336,7 +366,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 add(candidate_method, raw, source)
 
         ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))
-        pending_scripts = sorted(script_urls - observed_urls)
+        pending_scripts = sorted(script_urls - observed_script_urls)
         endpoints_limited = len(ordered) > max_results
         fetches_limited = len(pending_scripts) > _MAX_NEXT_FETCHES
         if endpoints_limited:

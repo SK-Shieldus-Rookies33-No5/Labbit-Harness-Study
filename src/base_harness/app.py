@@ -29,6 +29,7 @@ from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -119,6 +120,7 @@ from base_harness.tools.auth import (
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
 from base_harness.tools.builtin.bola.candidates import record_candidates
+from base_harness.tools.builtin.bola.list_receipts import BolaListReceiptRegistry
 from base_harness.tools.builtin.bola.observed_post import (
     CrossPostPreview,
     ObservedPostCase,
@@ -1562,6 +1564,10 @@ class Harness:
             if self._custom_tools is None else None
         )
 
+        run_list_registry: BolaListReceiptRegistry | None = None
+        run_read_gate: BolaReadGate | None = None
+        planner: Planner | None = None
+
         def permission_gate(
             requests: tuple[dict[str, Any], ...],
             guard: DefaultPolicyGuard,
@@ -1629,7 +1635,43 @@ class Harness:
             if reviewer_result is not True:
                 raise PermissionRequestDenied("reviewer_declined")
 
+            read_case = planner.pending_read_case if planner is not None else None
+            expected_read_calls: dict[str, int] | None = None
+            if read_case is not None and run_list_registry is not None:
+                expected_read_calls = {
+                    read_case["owner_url"]: 2,
+                    read_case["requester_url"]: 1,
+                }
+                actual = {request["url"]: request["max_calls"] for request in requests}
+                if len(requests) != 2 or actual != expected_read_calls or not all(
+                    request["tool"] == "http_request" and request["method"] == "GET"
+                    for request in requests
+                ):
+                    raise PermissionRequestDenied("read_case_permission_mismatch")
+
             def grant_all() -> None:
+                # PermissionWindow.commit invokes this callback only while the
+                # review window is still open. Claiming here leaves both receipts
+                # unspent when a late approval cannot be committed.
+                if read_case is not None and expected_read_calls is not None:
+                    assert run_list_registry is not None
+                    approvals_by_url = {approval.url: approval for approval in proposals}
+                    owner_approval = approvals_by_url[read_case["owner_url"]]
+                    try:
+                        run_list_registry.claim_pair(
+                            read_case["run_id"], read_case["candidate_id"],
+                            read_case["intent_id"], owner_approval.approval_ref,
+                            read_case["template"], read_case["owner_receipt_id"],
+                            read_case["requester_receipt_id"], expected_read_calls,
+                            tuple(
+                                (url, approvals_by_url[url].method,
+                                 approvals_by_url[url].max_calls,
+                                 approvals_by_url[url].approval_ref)
+                                for url in (read_case["owner_url"], read_case["requester_url"])
+                            ),
+                        )
+                    except ValueError as exc:
+                        raise PermissionRequestDenied("read_receipt_unavailable") from exc
                 for approval in proposals:
                     if approval.tool in {"http_send", "browser_login"}:
                         guard.grant_approval(approval)
@@ -1705,6 +1747,10 @@ class Harness:
                 run_dir.name, *values
             )
         )
+        run_list_registry = BolaListReceiptRegistry(
+            run_store, run_auth_store, db_path=run_dir / "bola_list_receipts.sqlite3"
+        )
+        run_read_gate = BolaReadGate(run_store, run_auth_store, run_list_registry)
         run_xss_observations = XssObservationStore()
         if self._worker_auth_header is not None:
             name, value, origin = self._worker_auth_header
@@ -1723,6 +1769,8 @@ class Harness:
                 run_store,
                 self._config.tools,
                 auth_store=run_auth_store,
+                bola_list_registry=run_list_registry,
+                bola_read_gate=run_read_gate,
                 bola_post_gate=self._bola_post_gate,
                 observed_post_registry=self._observed_post_registry,
                 observed_post_guard=run_guard,
@@ -1737,13 +1785,16 @@ class Harness:
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
-        run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
+        run_executor = DefaultToolExecutor(
+            run_registry, run_guard, self._config.tools, bola_read_gate=run_read_gate,
+        )
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
             planning_model,
             run_registry,
             snapshot=snapshot,
             loop_limits=self._config.loop,
+            bola_list_registry=run_list_registry,
         )
         worker = _LoopIntentWorker(
             snapshot=snapshot,
@@ -1766,6 +1817,8 @@ class Harness:
             provider_keys=capture.keys if capture is not None else (),
             observed_post_registry=self._observed_post_registry,
             observed_post_gate=self._bola_post_gate,
+            bola_list_registry=run_list_registry,
+            bola_read_gate=run_read_gate,
             source_pin_callback=(
                 lambda worker_id, parent_run, intent_id: self._observed_post_source_pinner(
                     run_store, run_auth_store, self._bola_post_gate,
@@ -1796,6 +1849,7 @@ class Harness:
                         scope=spec.scope,
                         guard=proxy_guard,
                         bola_post_gate=self._bola_post_gate,
+                        bola_read_gate=run_read_gate,
                         config=effective_proxy_cfg,
                     ).start()
                     active_proxy_url = proxy_server
@@ -2478,6 +2532,8 @@ class _LoopIntentWorker:
         source_pin_callback: Callable[[str, str, str], None] | None = None,
         observed_post_registry: ObservedPostRegistry | None = None,
         observed_post_gate: BolaPostGate | None = None,
+        bola_list_registry: BolaListReceiptRegistry | None = None,
+        bola_read_gate: BolaReadGate | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -2498,6 +2554,8 @@ class _LoopIntentWorker:
         self._source_pin_callback = source_pin_callback
         self._observed_post_registry = observed_post_registry
         self._observed_post_gate = observed_post_gate
+        self._bola_list_registry = bola_list_registry
+        self._bola_read_gate = bola_read_gate
 
     def enable_operator_php_session(self, origin: str) -> None:
         """Tell workers the non-secret context ID without exposing the session value."""
@@ -2599,6 +2657,13 @@ class _LoopIntentWorker:
                 ),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):
+                if intent.bola_candidate_id and self._bola_list_registry is not None:
+                    self._bola_list_registry.bind_selected_candidate(
+                        worker_run_id, intent.bola_candidate_id
+                    )
+                    claim = self._bola_list_registry.claim_for(worker_run_id)
+                    if claim is not None and self._bola_read_gate is not None:
+                        self._bola_read_gate.arm(worker_run_id, claim)
                 if (
                     intent.bola_candidate_id
                     and self._observed_post_registry is not None
@@ -2636,6 +2701,8 @@ class _LoopIntentWorker:
                     self._source_pin_callback(worker_run_id, run_id, intent.id)
             masked_transactions = self._store.records(worker_run_id)
         finally:
+            if self._bola_list_registry is not None:
+                self._bola_list_registry.clear_selected_candidate(worker_run_id)
             if self._observed_post_registry is not None:
                 self._observed_post_registry.clear_selected_candidate(worker_run_id)
             self._store.discard(worker_run_id)
@@ -3362,6 +3429,15 @@ def _summarize_worker(
     completed_js_inventories = _completed_js_inventories(
         api_inventories, masked_transactions
     )
+    completed_script_urls = tuple(sorted({
+        url for transaction_id in completed_js_inventories
+        if isinstance(
+            url := (masked_transactions[transaction_id].get("request") or {}).get("url"),
+            str,
+        )
+        and _inventory_record_origin(masked_transactions[transaction_id]) is not None
+        and mask_text(url) == url
+    }))
     bola_inventory_secret_blocked = any(
         "endpoint candidates withheld because run-wide secret coverage is incomplete"
         in document.get("issues", ())
@@ -3374,6 +3450,7 @@ def _summarize_worker(
     ]
     complete_attempts: list[tuple[int, str, frozenset[str]]] = []
     partial_attempts: list[tuple[int, str, frozenset[str]]] = []
+    pending_attempts: dict[int, tuple[str, ...]] = {}
     for order, (kind, index) in enumerate(attempts):
         if kind == "failure":
             origin, scope = api_inventory_failures[index]
@@ -3412,12 +3489,36 @@ def _summarize_worker(
             complete_attempts.append((order, origin, scope))
         else:
             partial_attempts.append((order, origin, scope))
-    bola_inventory_partial_count = api_inventory_omitted_count + sum(
-        not scope or not any(
+            fetches = document.get("next_fetches")
+            if (
+                valid_ids and scope
+                and document.get("analysis_status") == "partial"
+                and document.get("truncated") is False
+                and document.get("issues") == []
+                and isinstance(fetches, list) and 0 < len(fetches) <= 50
+                and all(
+                    isinstance(fetch, dict)
+                    and fetch.get("method") == "GET"
+                    and fetch.get("reason") == "referenced JavaScript not yet captured"
+                    and isinstance(fetch.get("url"), str)
+                    and _xss_source_origin(fetch["url"]) == origin_key
+                    and not urlsplit(fetch["url"]).fragment
+                    and mask_text(fetch["url"]) == fetch["url"]
+                    for fetch in fetches
+                )
+            ):
+                pending_attempts[order] = tuple(fetch["url"] for fetch in fetches)
+    unresolved_attempts = [
+        (order, pending_attempts.get(order))
+        for order, origin, scope in partial_attempts
+        if not scope or not any(
             later_order > order and later_origin == origin and scope <= later_scope
             for later_order, later_origin, later_scope in complete_attempts
         )
-        for order, origin, scope in partial_attempts
+    ]
+    bola_inventory_partial_count = api_inventory_omitted_count + len(unresolved_attempts)
+    pending_fetches = tuple(
+        fetches for _order, fetches in unresolved_attempts if fetches is not None
     )
     bola_read_verifications = _bola_read_verifications(records, masked_transactions)
     bola_post_verifications = _bola_post_verifications(records, masked_transactions)
@@ -3464,6 +3565,8 @@ def _summarize_worker(
         bola_candidate_omitted_count=bola_candidate_omitted_count,
         bola_inventory_secret_blocked=bola_inventory_secret_blocked,
         bola_inventory_partial_count=bola_inventory_partial_count,
+        bola_inventory_pending_fetches=pending_fetches,
+        bola_completed_script_urls=completed_script_urls,
         error=result.error,
         progressed=progressed,
     )

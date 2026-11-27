@@ -267,6 +267,11 @@ class AuthContextStore:
         """Return the trusted principal registered for an auth context."""
         return self._get(context_id).principal_id
 
+    def observed_principal_id(self, context_id: str) -> str:
+        """Return the UUID observed under this context, without a trust assertion."""
+        with self._lock:
+            return self._get(context_id).observed_principal_id
+
     def distinct(self, left: str, right: str) -> bool:
         return self.credential_relation(left, right) == "distinct"
 

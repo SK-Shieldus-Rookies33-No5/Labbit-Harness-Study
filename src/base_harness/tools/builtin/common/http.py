@@ -27,6 +27,7 @@ from base_harness.bola_post_gate import (
     BolaPostGate,
     prepared_request_digest,
 )
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import ToolLimits
 from base_harness.protocols import HttpProxy
 from base_harness.redaction import (
@@ -94,6 +95,10 @@ class _BolaPostDenied(Exception):
     """The exact observed-POST grant did not match the prepared request."""
 
 
+class _BolaReadDenied(Exception):
+    """The claimed read case did not match the prepared request."""
+
+
 _SOURCE_SCHEMA = {
     "type": "string",
     "description": (
@@ -115,6 +120,7 @@ def http_tools(
     proxy: ProxySource | None = None,
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> list[ToolSpec]:
     """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
     return [
@@ -122,11 +128,13 @@ def http_tools(
             store, limits, transport, proxy,
             auth_store=auth_store, network_budget=network_budget,
             bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         ),
         _send_tool(
             store, limits, transport, proxy,
             auth_store=auth_store, network_budget=network_budget,
             bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         ),
         _extract_tool(store),
         _compare_tool(store),
@@ -145,11 +153,12 @@ def _request_tool(
     auth_store: AuthContextStore | None = None,
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
             arguments, None, context, store, limits, transport, proxy, auth_store,
-            network_budget, bola_post_gate,
+            network_budget, bola_post_gate, bola_read_gate,
         )
 
     return ToolSpec(
@@ -188,6 +197,7 @@ def _send_tool(
     auth_store: AuthContextStore | None = None,
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
@@ -199,7 +209,7 @@ def _send_tool(
             transport,
             proxy,
             auth_store,
-            network_budget, bola_post_gate,
+            network_budget, bola_post_gate, bola_read_gate,
         )
 
     return ToolSpec(
@@ -246,6 +256,7 @@ def _capture(
     auth_store: AuthContextStore | None,
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> ToolOutput:
     conflict = _session_header_conflict(arguments)
     if conflict is not None:
@@ -279,6 +290,7 @@ def _capture(
             auth_store=auth_store,
             network_budget=network_budget,
             bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         )
         credentialed = "auth_context_id" in arguments or "session_id" in arguments
         attested = record["response"] is not None and record["execution"]["error"] is None
@@ -342,6 +354,7 @@ def _exchange(
     auth_store: AuthContextStore | None = None,
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> Record:
     """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
     method = arguments.get("method", "GET")
@@ -447,6 +460,8 @@ def _exchange(
                     context.run_id, context.call_id, auth_context_id or "", snapshot_id,
                     auth_store.principal_id(auth_context_id) if auth_context_id is not None
                     and auth_store is not None else "", record,
+                    bola_read_gate=bola_read_gate,
+                    require_read_proxy_attestation=bool(proxy_url),
                     reject_host_override=proxy_url is None,
                 )) as response,
             ):
@@ -480,6 +495,8 @@ def _exchange(
         record["execution"]["error"] = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
     except _BolaPostDenied:
         record["execution"]["error"] = "BOLA_POST_EXACT_GRANT_REQUIRED"
+    except _BolaReadDenied:
+        record["execution"]["error"] = "BOLA_READ_EXACT_GRANT_REQUIRED"
     except (httpx.HTTPError, AuthContextError) as exc:
         # A transport error may quote a rejected credential-bearing header.
         detail = (
@@ -504,6 +521,16 @@ def _exchange(
             context.run_id, context.call_id
         )
         record["execution"]["upstream_dispatched"] = record["execution"]["proxy_attested"]
+    if bola_read_gate is not None and method == "GET" and bola_read_gate.claim_for(
+        context.run_id
+    ) is not None and proxy_url:
+        record["execution"]["proxy_attested"] = bola_read_gate.proxy_attested(
+            context.run_id, context.call_id
+        )
+        record["execution"]["upstream_dispatched"] = record["execution"]["proxy_attested"]
+
+    if bola_read_gate is not None:
+        bola_read_gate.cancel(context.run_id, context.call_id)
 
     record["timing"]["duration_ms"] = int((time.monotonic() - started) * 1000)
     return record
@@ -514,6 +541,8 @@ def _send_prepared(
     gate: BolaPostGate | None, run_id: str, call_id: str, auth_context_id: str,
     auth_snapshot_id: str, principal_id: str, record: Record,
     *, reject_host_override: bool = False,
+    bola_read_gate: BolaReadGate | None = None,
+    require_read_proxy_attestation: bool = False,
 ) -> httpx.Response:
     # The digest excludes transport-generated Host; a caller override must not
     # inherit authorization from the ordinary URL-derived Host.
@@ -522,6 +551,11 @@ def _send_prepared(
         and any(name.lower() == "host" for name in headers)
     ):
         raise _BolaPostDenied()
+    if (
+        bola_read_gate is not None and bola_read_gate.claim_for(run_id) is not None
+        and reject_host_override and any(name.lower() == "host" for name in headers)
+    ):
+        raise _BolaReadDenied()
     request = client.build_request(method, url, headers=headers, content=body)
     record["execution"]["prepared_request_sha256"] = prepared_request_digest(
         request.method, str(request.url), request.headers.multi_items(), request.content
@@ -536,7 +570,44 @@ def _send_prepared(
         principal_id=principal_id,
     ):
         raise _BolaPostDenied()
-    return client.send(request, stream=True)
+    if bola_read_gate is not None and not bola_read_gate.check_tool(
+        run_id, call_id, request.method, str(request.url),
+        auth_context_id, auth_snapshot_id, allow_reserved=True,
+    ):
+        raise _BolaReadDenied()
+    if bola_read_gate is not None:
+        bola_read_gate.bind_prepared(
+            run_id, call_id, record["execution"]["prepared_request_sha256"]
+        )
+    send_started = False
+    try:
+        if bola_read_gate is not None and not require_read_proxy_attestation:
+            # With a direct transport the sender cannot independently attest
+            # whether a timed-out request reached its target. Charge at send.
+            bola_read_gate.dispatched(run_id, call_id)
+        send_started = True
+        response = client.send(request, stream=True)
+        if (
+            bola_read_gate is not None and require_read_proxy_attestation
+            and bola_read_gate.claim_for(run_id) is not None
+            and not bola_read_gate.proxy_attested(run_id, call_id)
+        ):
+            response.close()
+            raise _BolaReadDenied()
+        if bola_read_gate is not None:
+            bola_read_gate.dispatched(run_id, call_id)
+        return response
+    except Exception as exc:
+        if bola_read_gate is not None:
+            if require_read_proxy_attestation and send_started and not isinstance(
+                exc, _BolaReadDenied
+            ):
+                # A proxy send failure cannot prove that upstream dispatch
+                # did not occur. Keep its exact grant spent conservatively.
+                bola_read_gate.dispatched(run_id, call_id)
+            else:
+                bola_read_gate.cancel(run_id, call_id)
+        raise
 
 
 def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool]:

@@ -11,6 +11,7 @@
     "prepare_e2e_body",
     "browser_login",
     "auth_context_handoff",
+    "bola_pin_account_list",
     "api_inventory",
     "bola_find_candidates",
     "bola_register_inventory",

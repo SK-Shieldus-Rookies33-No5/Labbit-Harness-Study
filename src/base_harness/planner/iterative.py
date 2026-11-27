@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 from base_harness.bola_coverage import (
     candidate_attempts,
     candidate_route_mismatches,
+    effective_inventory_partial_counts,
     inventory_gaps,
     post_lead_investigated,
     post_lead_skip_reason,
@@ -359,8 +360,11 @@ def build_decision_messages(
     ]
     bola_js_gaps = inventory_gaps(state, spec.objective)
     prior_summaries = []
-    for summary in state.summaries:
+    for summary, partial_count in zip(
+        state.summaries, effective_inventory_partial_counts(state), strict=True
+    ):
         summary_data = _planner_summary(summary)
+        summary_data["bola_inventory_partial_count"] = partial_count
         summary_data.pop("discovered_input_candidates", None)
         prior_summaries.append(summary_data)
 
@@ -433,9 +437,7 @@ def build_decision_messages(
         "bola_candidate_omitted_count": sum(
             summary.bola_candidate_omitted_count for summary in state.summaries
         ),
-        "bola_inventory_partial_count": sum(
-            summary.bola_inventory_partial_count for summary in state.summaries
-        ),
+        "bola_inventory_partial_count": sum(effective_inventory_partial_counts(state)),
         "bola_inventory_gaps": [
             {
                 "source_intent_id": intent_id,
@@ -457,7 +459,13 @@ def build_decision_messages(
             "in-scope routes while "
             "budget permits; select one lead using bola_candidate_id. One failed case must "
             "not end coverage of other leads. A new worker must collect fresh authentication "
-            "and HTTP evidence. A POST case requires operator-bound one-use grants, trusted "
+            "and HTTP evidence. For a selected GET route, a collection/list GET alone does "
+            "not assess the object route. Continue that exact route at most once with a "
+            "same-worker owner object baseline, requester own-object baseline, cross GET, "
+            "and bola_verify_case. Derive both object IDs only from normal observed lists "
+            "or other trustworthy captures; acquire verified owner/requester auth contexts. "
+            "If any prerequisite is absent, state the specific missing evidence as REVIEW. "
+            "A POST case requires operator-bound one-use grants, trusted "
             "identity/access evidence, an observed owner restore request, and the private "
             "bola_observed_post_case tool; otherwise leave it unassessed. If a lead cannot "
             "be assessed, explain the specific blocker "
@@ -515,7 +523,12 @@ def build_finalize_messages(
         "metadata": to_jsonable(spec.metadata),
         "mode": "finalize",
         "remaining_steps": None if remaining_steps is None else max(0, remaining_steps),
-        "prior_summaries": [_planner_summary(s) for s in state.summaries],
+        "prior_summaries": [
+            {**_planner_summary(summary), "bola_inventory_partial_count": partial_count}
+            for summary, partial_count in zip(
+                state.summaries, effective_inventory_partial_counts(state), strict=True
+            )
+        ],
         "discovered_assets": to_jsonable(state.assets),
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),

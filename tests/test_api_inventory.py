@@ -23,12 +23,15 @@ from base_harness.audit.jsonl import JsonlEventLog
 from base_harness.bola_coverage import (
     candidate_attempted,
     candidate_attempts,
+    effective_inventory_partial_counts,
     inventory_gaps,
     observed_post_candidate_id,
 )
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
+from base_harness.engine.runtime import _record_bola_omissions, _RunAccumulator
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
+from base_harness.planner.iterative import build_finalize_messages
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.report.exporter import render_report_json
 from base_harness.run_db import SCHEMA, VERSION, RunDB
@@ -318,6 +321,126 @@ def test_inventory_partial_requires_one_later_complete_same_origin_and_scope():
     assert count([partial_full, document(["bundle", "other"], complete=True,
                                          origin="https://other.example")]) == 2
     assert count([partial_full, complete_full]) == 0
+
+
+def test_pending_html_inventory_resolves_only_after_exact_later_js_inventory():
+    html = record(
+        "html", "https://bank.example/", '<script src="/assets/app.js?v=1"></script>',
+        "text/html",
+    )
+    script = record(
+        "script", "https://bank.example/assets/app.js?v=1", '"GET /api/accounts/{object}";',
+        "application/javascript",
+    )
+    other_script = record(
+        "other", "https://bank.example/assets/app.js?v=2", '"GET /api/other/{object}";',
+        "application/javascript",
+    )
+    queryless_script = record(
+        "queryless", "https://bank.example/assets/app.js", '"GET /api/other/{object}";',
+        "application/javascript",
+    )
+    foreign_script = record(
+        "foreign", "https://other.example/assets/app.js", '"GET /api/other/{object}";',
+        "application/javascript",
+    )
+    store = TransactionStore()
+    for worker, capture in (("html-worker", html), ("js-worker", script),
+                            ("other-worker", other_script),
+                            ("queryless-worker", queryless_script),
+                            ("foreign-worker", foreign_script)):
+        store.add(worker, capture)
+    tool = api_inventory_tool(store)
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    result = RunResult("worker", "inventory", StopReason.COMPLETED, "", (), 1, 1, "", "")
+
+    def summary(worker, capture, origin, round_index):
+        context = ToolContext(worker, "inventory", frozenset({capture["transaction_id"]}))
+        document = json.loads(tool.handler(
+            {"origin": origin}, context,
+        ).content)
+        return _summarize_worker(
+            intent=intent, worker_run_id=worker, round_index=round_index,
+            result=result, records=[],
+            masked_transactions={capture["transaction_id"]: capture},
+            api_inventories=[("inventory", document)],
+        )
+
+    first = summary("html-worker", html, "https://bank.example", 1)
+    second = summary("js-worker", script, "https://bank.example", 2)
+    unrelated = summary("other-worker", other_script, "https://bank.example", 2)
+    queryless = summary("queryless-worker", queryless_script, "https://bank.example", 2)
+    foreign = summary("foreign-worker", foreign_script, "https://other.example", 2)
+    assert first.bola_inventory_partial_count == 1
+    assert first.bola_inventory_pending_fetches == (("https://bank.example/assets/app.js?v=1",),)
+    assert second.bola_completed_script_urls == ("https://bank.example/assets/app.js?v=1",)
+    assert effective_inventory_partial_counts(ExplorationState(
+        "run", summaries=(first, unrelated, queryless, foreign)
+    )) == (1, 0, 0, 0)
+    assert effective_inventory_partial_counts(ExplorationState(
+        "run", summaries=(first, second)
+    )) == (0, 0)
+    final_payload = json.loads(build_finalize_messages(
+        ObjectiveSpec("Check BOLA"), ExplorationState("run", summaries=(first, second)),
+        remaining_steps=0,
+    )[1].content)
+    assert final_payload["prior_summaries"][0]["bola_inventory_partial_count"] == 0
+    assert effective_inventory_partial_counts(ExplorationState(
+        "run", summaries=(second, first)
+    )) == (0, 0)
+    assert effective_inventory_partial_counts(ExplorationState(
+        "run", summaries=(first, replace(second, round_index=1))
+    )) == (1, 0)
+
+
+@pytest.mark.parametrize("query", [
+    "token=private-token-123",
+    "v=private-token-123",
+    "v=%70rivate-token-123",
+])
+def test_inventory_withholds_script_query_containing_secret(query):
+    store = TransactionStore()
+    store.add("worker", record(
+        "page", "https://bank.example/",
+        f'<script src="/assets/app.js?{query}"></script>', "text/html",
+    ))
+    credential = record("credential", "https://bank.example/api/me", "{}")
+    credential["request"]["headers"] = [
+        {"name": "Authorization", "value": "Bearer private-token-123"}
+    ]
+    store.add("worker", credential)
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"page"})),
+    ).content)
+    assert data["next_fetches"] == []
+    assert data["analysis_status"] == "partial"
+    assert "private-token-123" not in json.dumps(data)
+
+
+@pytest.mark.parametrize("failure", ["not_found", "truncated"])
+def test_failed_script_fetch_does_not_clear_pending_html_reference(failure):
+    store = TransactionStore()
+    store.add("worker", record(
+        "page", "https://bank.example/",
+        '<script src="/assets/app.js?v=1"></script>', "text/html",
+    ))
+    script = record(
+        "script", "https://bank.example/assets/app.js?v=1", "",
+        "application/javascript", status=404 if failure == "not_found" else 200,
+    )
+    if failure == "truncated":
+        script["response"]["body"]["truncated"] = True
+    store.add("worker", script)
+    data = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"},
+        ToolContext("worker", "inventory", frozenset({"page", "script"})),
+    ).content)
+    assert data["analysis_status"] == "partial"
+    assert data["next_fetches"] == [{
+        "method": "GET", "url": "https://bank.example/assets/app.js?v=1",
+        "reason": "referenced JavaScript not yet captured",
+    }]
 
 
 def test_mixed_origin_inventory_does_not_complete_skipped_js_capture():
@@ -1135,6 +1258,37 @@ def test_closed_sqlite_post_report_binds_exact_source_cross_and_final_restore(tm
         StopReason.COMPLETED, "", 2, 2, transaction_ids=tuple(ids),
         bola_post_verifications=verified,
     )
+    inventory_store = TransactionStore()
+    html_capture = record(
+        "html", "https://bank.example/", '<script src="/assets/app.js?v=1"></script>',
+        "text/html",
+    )
+    js_capture = record(
+        "js", "https://bank.example/assets/app.js?v=1", '"GET /api/accounts/{object}";',
+        "application/javascript",
+    )
+    inventory_store.add("html-worker", html_capture)
+    inventory_store.add("js-worker", js_capture)
+    inventory_tool = api_inventory_tool(inventory_store)
+    inventory_intent = IntentTask("inventory", "inspect", "inspect", "", (), 1, 0)
+    inventory_result = RunResult(
+        "worker", "inventory", StopReason.COMPLETED, "", (), 1, 1, "", "",
+    )
+
+    def inventory_summary(worker, capture, round_index):
+        document = json.loads(inventory_tool.handler(
+            {"origin": "https://bank.example"},
+            ToolContext(worker, "inventory", frozenset({capture["transaction_id"]})),
+        ).content)
+        return _summarize_worker(
+            intent=inventory_intent, worker_run_id=worker, round_index=round_index,
+            result=inventory_result, records=[],
+            masked_transactions={capture["transaction_id"]: capture},
+            api_inventories=[("inventory", document)],
+        )
+
+    html_summary = inventory_summary("html-worker", html_capture, 1)
+    js_summary = inventory_summary("js-worker", js_capture, 2)
     selected = IntentTask(
         "verify-intent", "verify", "verify", "", (), 3, 2,
         bola_candidate_id=candidate.candidate_id,
@@ -1142,13 +1296,19 @@ def test_closed_sqlite_post_report_binds_exact_source_cross_and_final_restore(tm
     state = ExplorationState(
         run_id=run_id, round_index=2,
         decisions=(PlannerDecision(2, PlannerAction.CONTINUE, "verify", (selected,)),),
-        summaries=(source_summary, verifier_summary), bola_candidates=(candidate,),
+        summaries=(source_summary, verifier_summary, html_summary, js_summary),
+        bola_candidates=(candidate,),
     )
     assert candidate_attempts(state)[candidate.candidate_id] is verifier_summary
     assert not candidate_attempted(replace(candidate, url=source_url + "-other"), verifier_summary)
     assert not candidate_attempted(
         candidate, replace(verifier_summary, transaction_ids=tuple(ids[:-1]))
     )
+    acc = _RunAccumulator(run_id, ObjectiveSpec("BOLA observed POST"))
+    acc.summaries.extend(state.summaries)
+    acc.bola_candidates.extend(state.bola_candidates)
+    _record_bola_omissions(acc, ObjectiveSpec("BOLA observed POST"), 2, "completed")
+    assert not any(item.reason == "bola_inventory_partial" for item in acc.incomplete_work)
     source = tmp_path / "writer" / "run.sqlite3"
     source.parent.mkdir()
     with closing(sqlite3.connect(source)) as db, db:
@@ -1198,6 +1358,11 @@ def test_closed_sqlite_post_report_binds_exact_source_cross_and_final_restore(tm
     source.unlink()
     stored = RunDB(detached).report(run_id, "json", 0)
     assert stored == public
+    restored = RunDB(detached).result(run_id, revision=0)
+    assert effective_inventory_partial_counts(restored.state) == (0, 0, 0, 0)
+    assert restored.state.summaries[2].bola_inventory_pending_fetches == (
+        ("https://bank.example/assets/app.js?v=1",),
+    )
     report = json.loads(stored)
     post = report["state"]["summaries"][1]["bola_post_verifications"][0]
     assert report["settlement"]["objective_outcome"] == "achieved"

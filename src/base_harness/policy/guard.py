@@ -48,6 +48,13 @@ class DefaultPolicyGuard:
         with self._permission_lock:
             self._http_permissions = (*self._http_permissions, permission)
 
+    def refund_read_permission(self, approval_ref: str) -> None:
+        """Return a read call proven to have stopped before transport dispatch."""
+        with self._permission_lock:
+            used = self._permission_used.get(approval_ref, 0)
+            if used > 0:
+                self._permission_used[approval_ref] = used - 1
+
     def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision:
         matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""

@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlsplit
 from jsonschema import Draft202012Validator
 
 from base_harness.bola_post_gate import BolaPostGate
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.prompts import load_prompt
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import (
@@ -53,6 +54,7 @@ def bola_case_tools(
     store: TransactionStore, auth_store: AuthContextStore,
     *, observed_post_registry: ObservedPostRegistry | None = None,
     observed_post_gate: BolaPostGate | None = None,
+    read_gate: BolaReadGate | None = None,
 ) -> list[ToolSpec]:
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not validator.is_valid(args):
@@ -77,6 +79,34 @@ def bola_case_tools(
                 is_error=True,
             )
         records = [store.get(context.run_id, item) for item in ids]
+        if args["operation"] == "read" and read_gate is not None:
+            claim = read_gate.claim_for(context.run_id)
+            if claim is not None and (
+                    not read_gate.valid_claim(context.run_id)
+                    or args.get("case_id") != claim.candidate_id
+                    or args.get("owner_receipt_id") != claim.owner_receipt_id
+                    or args.get("requester_receipt_id") != claim.requester_receipt_id
+                    or len(ids) != 3
+                    or tuple(ids) != read_gate.dispatched_ids(context.run_id)
+                    or args["owner_context_id"] != claim.owner_context_id
+                    or args["requester_context_id"] != claim.requester_context_id
+                    or any(record is None for record in records)
+                    or tuple(record["request"]["url"] for record in records) != (
+                        claim.owner_url, claim.requester_url, claim.owner_url,
+                    )
+                    or tuple(record["request"].get("auth_context_id") for record in records) != (
+                        claim.owner_context_id, claim.requester_context_id,
+                        claim.requester_context_id,
+                    )
+                    or tuple(record["execution"].get("auth_snapshot_id") for record in records) != (
+                        claim.owner_snapshot_id, claim.requester_snapshot_id,
+                        claim.requester_snapshot_id,
+                    )
+            ):
+                finding = _read_claim_review()
+                return ToolOutput(
+                    json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
+                )
         if any(
             item not in context.evidence_ids
             or record is None
@@ -124,6 +154,8 @@ def bola_case_tools(
             "properties": {
                 "operation": {"type": "string", "enum": ["read", "write", "observed_post"]},
                 "case_id": {"type": "string", "minLength": 1},
+                "owner_receipt_id": {"type": "string", "minLength": 1},
+                "requester_receipt_id": {"type": "string", "minLength": 1},
                 "source_transaction_id": {"type": "string", "minLength": 1},
                 "transaction_ids": {
                     "type": "array",
@@ -163,6 +195,17 @@ def bola_case_tools(
     )
     validator = Draft202012Validator(spec.parameters)
     return [spec]
+
+
+def _read_claim_review() -> Finding:
+    return Finding(
+        check="bola", verdict=Verdict.REVIEW,
+        title="BOLA/IDOR 객체 수준 인가 점검", target="selected read case",
+        rationale="선택 후보, 원본 목록 영수증 또는 세 거래의 결합이 일치하지 않음",
+        evidence=(), remediation="인증 주체와 객체 소유권을 서버 측에서 검사한다.",
+        reason_code="BOLA_READ_BINDING_MISMATCH",
+        missing_evidence=("선택 후보와 두 원본 목록 영수증에 결합된 세 거래",),
+    )
 
 
 def evaluate_case(

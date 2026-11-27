@@ -859,6 +859,10 @@ class IntentExecutionSummary:
     bola_candidate_omitted_count: int = 0
     bola_inventory_secret_blocked: bool = False
     bola_inventory_partial_count: int = 0
+    # Unresolved, pending-script-only inventory attempts. Each tuple is one attempt.
+    bola_inventory_pending_fetches: tuple[tuple[str, ...], ...] = ()
+    # Exact request URLs backed by a complete inventory of the captured JS body.
+    bola_completed_script_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

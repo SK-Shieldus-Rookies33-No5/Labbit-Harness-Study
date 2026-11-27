@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import httpx
 
 from base_harness.bola_post_gate import BolaPostGate
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import PolicyConfig, ToolLimits
 from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
@@ -16,6 +17,7 @@ from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
 from .bola.inventory import bola_register_inventory_tool
+from .bola.list_receipts import BolaListReceiptRegistry, bola_pin_account_list_tool
 from .bola.observed_post import ObservedPostRegistry, bola_observed_post_case_tool
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
@@ -129,8 +131,10 @@ def default_tools(
     browser_login_policy: PolicyConfig | None = None,
     xss_network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
     observed_post_registry: ObservedPostRegistry | None = None,
     observed_post_guard: PolicyGuard | None = None,
+    bola_list_registry: BolaListReceiptRegistry | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -141,9 +145,14 @@ def default_tools(
     download_plans = DownloadPlans()
     return [
         *http_tools(
-            store, limits, auth_store=auth_store, transport=transport, proxy=proxy,
+            store,
+            limits,
+            auth_store=auth_store,
+            transport=transport,
+            proxy=proxy,
             network_budget=xss_network_budget,
             bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         ),
         *(
             [browser_login_tool(auth_store, browser_login_policy, store)]
@@ -151,6 +160,11 @@ def default_tools(
             else []
         ),
         *([auth_context_handoff_tool(auth_store, store)] if auth_store is not None else []),
+        *(
+            [bola_pin_account_list_tool(bola_list_registry)]
+            if bola_list_registry is not None
+            else []
+        ),
         *([e2e_encrypt_login_password_tool(store, credentials)] if credentials else []),
         read_file_tool(max_output_chars=limits.public_output_chars),
         *(
@@ -175,19 +189,34 @@ def default_tools(
         *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
         *([bola_register_inventory_tool(store, auth_store)] if auth_store is not None else []),
         *(
-            [bola_observed_post_case_tool(
-                observed_post_registry, store, auth_store, limits,
-                observed_post_guard, bola_post_gate, transport=transport, proxy=proxy,
-            )]
-            if auth_store is not None and observed_post_registry is not None
+            [
+                bola_observed_post_case_tool(
+                    observed_post_registry,
+                    store,
+                    auth_store,
+                    limits,
+                    observed_post_guard,
+                    bola_post_gate,
+                    transport=transport,
+                    proxy=proxy,
+                )
+            ]
+            if auth_store is not None
+            and observed_post_registry is not None
             and observed_post_guard is not None
-            and bola_post_gate is not None else []
+            and bola_post_gate is not None
+            else []
         ),
         *(
             bola_case_tools(
-                store, auth_store, observed_post_registry=observed_post_registry,
+                store,
+                auth_store,
+                observed_post_registry=observed_post_registry,
                 observed_post_gate=bola_post_gate,
-            ) if auth_store is not None else []
+                read_gate=bola_read_gate,
+            )
+            if auth_store is not None
+            else []
         ),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),

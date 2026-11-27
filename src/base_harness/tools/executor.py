@@ -1,30 +1,43 @@
 """인자 검증·정책 검사·제한 실행의 결과를 예외 없이 반환한다."""
 
+from __future__ import annotations
+
 from dataclasses import replace
 from itertools import islice
 from queue import Empty, Queue
 from threading import Thread
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from jsonschema import Draft202012Validator
 
 from base_harness.config import ToolLimits
 from base_harness.deadline import DeadlineExceeded, effective_timeout
+from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import PolicyGuard, ToolCatalog
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolStatus
+
+if TYPE_CHECKING:
+    from base_harness.bola_read_gate import BolaReadGate
 
 
 class DefaultToolExecutor:
     """주입된 목록과 정책으로 도구 호출 하나를 실행한다."""
 
-    def __init__(self, catalog: ToolCatalog, guard: PolicyGuard, limits: ToolLimits) -> None:
+    def __init__(
+        self, catalog: ToolCatalog, guard: PolicyGuard, limits: ToolLimits,
+        *, bola_read_gate: BolaReadGate | None = None,
+    ) -> None:
         self.catalog = catalog
         self.guard = guard
         self.limits = limits
+        self.bola_read_gate = bola_read_gate
 
-    def with_catalog(self, catalog: ToolCatalog) -> "DefaultToolExecutor":
-        return DefaultToolExecutor(catalog, self.guard, self.limits)
+    def with_catalog(self, catalog: ToolCatalog) -> DefaultToolExecutor:
+        return DefaultToolExecutor(
+            catalog, self.guard, self.limits, bola_read_gate=self.bola_read_gate,
+        )
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         started = monotonic()
@@ -84,8 +97,21 @@ class DefaultToolExecutor:
         except DeadlineExceeded as exc:
             return result(ToolStatus.TIMEOUT, f"not started: {exc}")
         assert timeout is not None
+        read_reserved = bool(
+            self.bola_read_gate is not None
+            and call.name == "http_request"
+            and self.bola_read_gate.claim_for(context.run_id) is not None
+        )
+        if read_reserved and not self.bola_read_gate.preflight(
+            context.run_id, context.call_id,
+            str(call.arguments.get("method", "GET")), str(call.arguments.get("url", "")),
+            str(call.arguments.get("auth_context_id", "")),
+        ):
+            return result(ToolStatus.BLOCKED, "blocked by BOLA read case grant")
         decision = self.guard.check(spec, call.arguments)
         if not decision.allowed:
+            if read_reserved:
+                self.bola_read_gate.cancel(context.run_id, context.call_id)
             return result(
                 ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
             )
@@ -105,6 +131,12 @@ class DefaultToolExecutor:
             outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
         else:
             outcome = self._normalise(call, output)
+            if (
+                read_reserved and isinstance(self.guard, DefaultPolicyGuard)
+                and not self.bola_read_gate.was_dispatched(context.run_id, context.call_id)
+                and decision.approval_ref
+            ):
+                self.guard.refund_read_permission(decision.approval_ref)
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
         return replace(outcome, approval_ref=decision.approval_ref)
 

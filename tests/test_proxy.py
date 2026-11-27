@@ -11,15 +11,18 @@ import ssl
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant, prepared_request_digest
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools.auth import AuthContextStore
@@ -264,6 +267,79 @@ def test_direct_proxy_post_requires_exact_case_grant(tmp_path: Path) -> None:
             ).status_code == 200
         assert len(upstream.requests) == 1
         assert gate.proxy_attested("worker", "cross")
+
+
+@pytest.mark.parametrize("budget", [None, 1])
+def test_read_proxy_rejects_wrong_auth_and_duplicate_call_before_upstream(
+    tmp_path: Path, budget: int | None,
+) -> None:
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "read-gate.sqlite3") as sink,
+    ):
+        url = f"http://{authority}/accounts/a1"
+        own = f"http://{authority}/accounts/b1"
+        auth = AuthContextStore()
+        auth.register("a", origin=f"http://{authority}", headers={"Authorization": "Bearer A"})
+        auth.register("b", origin=f"http://{authority}", headers={"Authorization": "Bearer B"})
+        claim = SimpleNamespace(
+            run_id="run", candidate_id="case", intent_id="intent", approval_id="approval",
+            owner_receipt_id="receipt-a", requester_receipt_id="receipt-b",
+            owner_url=url, requester_url=own, owner_context_id="a", requester_context_id="b",
+            owner_snapshot_id=auth.snapshot_id("a", url),
+            requester_snapshot_id=auth.snapshot_id("b", own),
+            approved_calls=((url, 2), (own, 1)),
+            approved_grants=((url, "GET", 2, "approval"), (own, "GET", 1, "approval-b")),
+        )
+
+        class Receipts:
+            def validate_claim(self, item):
+                return item is claim
+
+            def claim_for(self, worker_run_id):
+                return claim if worker_run_id == "worker" else None
+
+        gate = BolaReadGate(TransactionStore(), auth, Receipts())
+        gate.arm("worker", claim)
+        assert gate.check_tool("worker", "owner", "GET", url, "a", claim.owner_snapshot_id)
+        with httpx.Client() as client:
+            prepared = client.build_request("GET", url, headers={"Authorization": "Bearer A"})
+        gate.bind_prepared("worker", "owner", prepared_request_digest(
+            prepared.method, str(prepared.url), prepared.headers.multi_items(), prepared.content,
+        ))
+        policy = PolicyConfig(allowed_hosts=(authority,))
+        with HttpForwardProxy(
+            sink, policy=policy, bola_read_gate=gate,
+            config=ProxyConfig(max_total_requests=budget),
+        ) as proxy:
+            correlation = {
+                CORRELATION_HEADER_RUN_ID: "run",
+                CORRELATION_HEADER_WORKER_RUN_ID: "worker",
+                CORRELATION_HEADER_TRANSACTION_ID: "owner",
+            }
+
+            def request(token):
+                with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                    return client.get(
+                        url, headers={**correlation, "Authorization": token},
+                    ).status_code
+
+            assert request("Bearer B") == 403
+            assert upstream.requests == []
+            if budget == 1:
+                assert request("Bearer A") == 429
+                assert upstream.requests == []
+                assert gate.dispatched_ids("worker") == ()
+                assert gate.check_proxy(
+                    "worker", "owner", "GET", url,
+                    tuple(prepared.headers.multi_items()), prepared.content, reserve=True,
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    statuses = list(pool.map(request, ("Bearer A", "Bearer A")))
+                assert sorted(statuses) == [200, 403]
+                assert len(upstream.requests) == 1
+                assert gate.dispatched_ids("worker") == ("owner",)
 
 
 def test_budget_denied_exact_post_has_no_dispatch_receipt_or_attempted_candidate(

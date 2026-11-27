@@ -14,6 +14,7 @@ from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools import auth as auth_module
 from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.builtin.bola.case import bola_case_tools
 from base_harness.tools.builtin.common import browser_login
 from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
 from base_harness.tools.builtin.common.http import http_tools
@@ -23,6 +24,100 @@ from base_harness.types import ToolContext
 from base_harness.worker_profiles import load_snapshot
 
 ORIGIN = "https://bank.test"
+
+
+def test_uuid_alias_handoff_across_workers_keeps_bola_review(monkeypatch) -> None:
+    """A /me UUID supports reuse, while an unconfirmed access policy cannot earn a verdict."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    aliases = ("owner-alias", "requester-alias", "bystander-alias")
+    principals = {alias: str(uuid5(NAMESPACE_DNS, alias)) for alias in aliases}
+    assert all(principals[alias] != alias for alias in aliases)
+    logins: list[str] = []
+
+    def fake_login(args, *_args, **_kwargs):
+        logins.append(args["user_id"])
+        return "private-token-for-" + args["user_id"]
+
+    monkeypatch.setattr(browser_login, "_browser_login", fake_login)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        alias = request.headers["Authorization"].removeprefix("Bearer private-token-for-")
+        if request.url.path == "/api/users/me":
+            return httpx.Response(200, json={"id": principals[alias]})
+        object_id = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(
+            200,
+            headers={"Cache-Control": "no-store"},
+            json={"id": object_id},
+        )
+
+    login = browser_login.browser_login_tool(
+        auth, PolicyConfig(allowed_hosts=("bank.test",)), traffic
+    )
+    get = http_tools(
+        traffic, ToolLimits(), auth_store=auth, transport=httpx.MockTransport(respond)
+    )[0]
+    handoff = auth_context_handoff_tool(auth, traffic)
+    contexts: dict[str, str] = {}
+    for index, alias in enumerate(aliases):
+        worker = f"login-worker-{index}"
+        traffic.bind_worker(worker, "shared-run")
+        result = login.handler(
+            {"url": ORIGIN + "/login", "context_id": alias, "user_id": alias,
+             "password": "private-password"},
+            ToolContext(worker, "login"),
+        )
+        assert not result.is_error
+        context_id = json.loads(result.content)["auth_context_id"]
+        contexts[alias] = context_id
+        identity = get.handler(
+            {"url": ORIGIN + "/api/users/me", "auth_context_id": context_id},
+            ToolContext(worker, "identity"),
+        )
+        assert not identity.is_error
+        published = handoff.handler(
+            {"action": "publish", "origin": ORIGIN, "account_id": alias,
+             "auth_context_id": context_id, "transaction_id": "identity",
+             "identity_field": "id"},
+            ToolContext(worker, "publish"),
+        )
+        assert not published.is_error
+        assert auth.principal_id(context_id) == ""
+        assert "private-token" not in published.content
+
+    traffic.bind_worker("case-worker", "shared-run")
+    for alias in aliases:
+        acquired = handoff.handler(
+            {"action": "acquire", "origin": ORIGIN, "account_id": alias},
+            ToolContext("case-worker", "acquire-" + alias),
+        )
+        assert not acquired.is_error
+        assert json.loads(acquired.content)["auth_context_id"] == contexts[alias]
+    assert logins == list(aliases)
+    assert auth.credential_relation(contexts[aliases[0]], contexts[aliases[1]]) == "unverified"
+
+    owner_id, requester_id = principals[aliases[0]], principals[aliases[1]]
+    for call_id, alias, object_id in (
+        ("owner", aliases[0], owner_id),
+        ("requester", aliases[1], requester_id),
+        ("cross", aliases[1], owner_id),
+    ):
+        result = get.handler(
+            {"url": ORIGIN + "/objects/" + object_id,
+             "auth_context_id": contexts[alias]},
+            ToolContext("case-worker", call_id),
+        )
+        assert not result.is_error
+    verdict = bola_case_tools(traffic, auth)[0].handler(
+        {"operation": "read", "transaction_ids": ["owner", "requester", "cross"],
+         "owner_context_id": contexts[aliases[0]],
+         "requester_context_id": contexts[aliases[1]],
+         "object_pointer": "/id", "location": "path", "path_index": 1},
+        ToolContext("case-worker", "verify", frozenset({"owner", "requester", "cross"})),
+    )
+    assert not verdict.is_error
+    assert verdict.findings[0].verdict == "REVIEW"
+    assert "private-token" not in verdict.content
 
 
 def test_publish_requires_login_context_id_before_identity_state_changes() -> None:

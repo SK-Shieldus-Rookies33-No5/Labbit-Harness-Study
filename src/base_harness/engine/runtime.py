@@ -49,6 +49,7 @@ from base_harness.bola_coverage import (
     bola_assessment_active,
     candidate_attempts,
     candidate_route_mismatches,
+    effective_inventory_partial_counts,
     inventory_gaps,
     post_lead_investigated,
     post_lead_matches_source,
@@ -2337,13 +2338,15 @@ def _record_bola_omissions(
                 key[0], round_index, key[1],
                 f"{url}: JavaScript capture from {intent_id} not inventoried ({blocker})",
             )
-    for summary in acc.summaries:
-        if summary.bola_inventory_partial_count > 0:
+    for summary, partial_count in zip(
+        acc.summaries, effective_inventory_partial_counts(acc.build_state()), strict=True
+    ):
+        if partial_count > 0:
             key = (f"bola-inventory-partial:{summary.worker_run_id}", "bola_inventory_partial")
             if key not in existing:
                 acc.add_incomplete(
                     key[0], round_index, key[1],
-                    f"{summary.bola_inventory_partial_count} API inventory result(s) were partial "
+                    f"{partial_count} API inventory result(s) were partial "
                     f"or exceeded the internal aggregation limit ({blocker})",
                 )
         if summary.bola_candidate_omitted_count <= 0:

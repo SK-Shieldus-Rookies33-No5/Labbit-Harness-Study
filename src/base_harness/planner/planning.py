@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, replace
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator
 
+from base_harness.bola_coverage import candidate_attempts
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
@@ -32,6 +35,7 @@ from base_harness.types import (
     Message,
     ObjectiveOutcome,
     ObjectiveSpec,
+    PlannerAction,
     PlannerDecision,
     PlannerFinalization,
 )
@@ -50,6 +54,154 @@ from .iterative import (
 )
 
 _MAX_DECISION_ATTEMPTS = 3
+
+
+def _unfinished_selected_get(state: ExplorationState, budgets: tuple[int, int, int, int]):
+    """Find one selected read lead eligible for a single case-specific continuation."""
+    intents, steps, calls, round_intents = budgets
+    if min(intents, round_intents) < 1 or steps < 8 or calls < 8:
+        return None
+    attempted = candidate_attempts(state)
+    summaries = {summary.intent_id: summary for summary in state.summaries}
+    for candidate in state.bola_candidates:
+        if candidate.method != "GET" or candidate.candidate_id in attempted:
+            continue
+        selected = [
+            summaries[intent.id]
+            for decision in state.decisions for intent in decision.intents
+            if intent.bola_candidate_id == candidate.candidate_id and intent.id in summaries
+        ]
+        if not selected:
+            continue
+        if any(summary.bola_read_verifications for summary in selected):
+            continue  # a verifier already ran; its result, including REVIEW, is the evidence
+        if any(
+            activity.tool_name in {"http_request", "http_send"}
+            for summary in selected for activity in summary.tool_activities
+        ):
+            return candidate
+    return None
+
+
+def _selected_get_issue(
+    decision: PlannerDecision, candidate, observed_urls: set[str],
+    receipt_urls: tuple[str, str] | None = None,
+) -> str:
+    """Require a real read-case assignment or a route-specific REVIEW blocker."""
+    if decision.action is not PlannerAction.CONTINUE:
+        summary = decision.summary.lower()
+        named = candidate.candidate_id in decision.summary or candidate.url in decision.summary
+        blocked = any(
+            word in summary for word in ("missing", "unavailable", "blocked", "no observed")
+        )
+        if named and "review" in summary and blocked:
+            return ""
+        return "terminal lacks a specific REVIEW blocker"
+    required = {"http_request", "auth_context_handoff", "bola_verify_case"}
+    matching = [intent for intent in decision.intents
+                if intent.bola_candidate_id == candidate.candidate_id]
+    if len(matching) != 1:
+        return "continue must select the exact pending GET candidate once"
+    intent = matching[0]
+    if decision.intents[0].id != intent.id:
+        return "selected GET intent must be first so aggregate budget fitting cannot drop it"
+    if (intent.profile_id != "bola_idor" or not required.issubset(intent.tools)
+            or candidate.url not in intent.instructions):
+        return "selected GET intent needs bola_idor, required read tools, and exact route"
+    if "http_send" in intent.tools:
+        return "selected GET intent cannot include http_send"
+    if intent.max_steps < 8 or intent.max_tool_calls < 8:
+        return (
+            "selected GET intent needs enough steps and calls for two contexts, "
+            "normal lists, three GETs, and verifier"
+        )
+    if receipt_urls is not None and len(decision.permission_requests) != 2:
+        return "selected GET case needs only the two derived exact URL grants"
+    candidate_url = urlsplit(candidate.url)
+    concrete_pattern = re.escape(candidate_url.path).replace(r"\{object\}", r"[^/]+")
+    concrete_permissions: dict[str, int] = {}
+    for index, request in enumerate(decision.permission_requests):
+        if (request["tool"] != "http_request"
+                or intent.id not in decision.permission_intents.get(index, ())):
+            continue
+        permission_url = urlsplit(request["url"])
+        same_origin = (permission_url.scheme == candidate_url.scheme
+                       and permission_url.netloc == candidate_url.netloc)
+        candidate_path = re.fullmatch(concrete_pattern, permission_url.path) is not None
+        observed_path = any(
+            urlsplit(url).scheme == permission_url.scheme
+            and urlsplit(url).netloc == permission_url.netloc
+            and urlsplit(url).path == permission_url.path
+            for url in observed_urls
+        ) and "*" not in permission_url.path
+        if receipt_urls is not None:
+            observed_path = request["url"] in receipt_urls
+        if request["method"] != "GET" or not same_origin or not (
+            observed_path
+        ):
+            return "selected GET intent has an unobserved or overbroad HTTP permission"
+        if candidate_path and observed_path:
+            concrete_permissions[request["url"]] = request["max_calls"]
+    concrete_pair = (
+        concrete_permissions == {receipt_urls[0]: 2, receipt_urls[1]: 1}
+        if receipt_urls is not None else
+        len(concrete_permissions) >= 2
+        and sum(count >= 2 for count in concrete_permissions.values()) >= 1
+    )
+    if not concrete_pair:
+        return (
+            "selected GET intent needs two distinct exact previously captured object "
+            "GET grants (owner twice, requester once); list prose and wildcard "
+            "grants cannot authorize object IDs"
+        )
+    return ""
+
+
+def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
+    """The first selected worker may collect only exact identity and list GETs."""
+    matching = [intent for intent in decision.intents
+                if intent.bola_candidate_id == candidate.candidate_id]
+    if len(matching) != 1 or decision.action is not PlannerAction.CONTINUE:
+        return "selected GET needs one account-list collection intent"
+    intent = matching[0]
+    required = {"http_request", "auth_context_handoff", "bola_pin_account_list"}
+    if (decision.intents[0].id != intent.id or intent.profile_id != "bola_idor"
+        or not required.issubset(intent.tools) or "http_send" in intent.tools
+        or candidate.url not in intent.instructions
+        or intent.max_steps < 8 or intent.max_tool_calls < 8):
+        return "selected GET list collection needs bounded bola_idor and pin tools"
+    origin = urlsplit(candidate.url)
+    root = f"{origin.scheme}://{origin.netloc}"
+    expected = {root + "/api/accounts": 2, root + "/api/users/me": 2}
+    grants = {}
+    for index, request in enumerate(decision.permission_requests):
+        if intent.id not in decision.permission_intents.get(index, ()):
+            continue
+        if request["tool"] != "http_request" or request["method"] != "GET":
+            return "selected GET list collection has non-read permission"
+        grants[request["url"]] = request["max_calls"]
+    if grants != expected:
+        return "selected GET list collection needs exact /api/accounts and /api/users/me GET grants"
+    return ""
+
+
+def _bind_get_case(decision: PlannerDecision, candidate) -> PlannerDecision:
+    """Carry the required evidence sequence into the selected worker's task."""
+    appendix = (
+        f"\nSelected GET BOLA route: {candidate.url}. Acquire verified owner and requester "
+        "auth contexts. Use only object IDs observed in normal account lists or other "
+        "trustworthy captures; never infer IDs from this route template. In this worker "
+        "capture owner GET of the owner's object, requester GET of the requester's own "
+        "object, and requester cross GET of the owner's object, in that order. Call "
+        "bola_verify_case with those same-worker transaction IDs. If any prerequisite "
+        "is missing or verification cannot run, report REVIEW with the specific missing "
+        "evidence. Do not claim PASS or FAIL without verifier evidence."
+    )
+    return replace(decision, intents=tuple(
+        replace(intent, instructions=intent.instructions + appendix)
+        if intent.bola_candidate_id == candidate.candidate_id else intent
+        for intent in decision.intents
+    ))
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +246,7 @@ class Planner:
         limits: PlannerLimits | None = None,
         loop_limits: LoopLimits | None = None,
         snapshot: CapabilitySnapshot | None = None,
+        bola_list_registry: Any | None = None,
     ) -> None:
         self._model = model
         self.snapshot = snapshot if snapshot is not None else load_snapshot()
@@ -101,6 +254,8 @@ class Planner:
         self._limits = limits if limits is not None else PlannerLimits()
         loop_limits = loop_limits if loop_limits is not None else LoopLimits()
         self._loop_limits = loop_limits
+        self._bola_list_registry = bola_list_registry
+        self.pending_read_case: dict[str, Any] | None = None
         for name, minimum in (("max_steps", 1), ("max_tool_calls", 0)):
             value = getattr(loop_limits, name)
             if type(value) is not int or value < minimum:
@@ -260,6 +415,71 @@ class Planner:
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
+        pending_get = _unfinished_selected_get(normalized_state, budgets)
+        self.pending_read_case = None
+        receipt_case: dict[str, Any] | None = None
+        list_collection_needed = False
+        if pending_get is not None and self._bola_list_registry is not None:
+            completed_ids = {summary.intent_id for summary in normalized_state.summaries}
+            list_collection_needed = not any(
+                intent.bola_candidate_id == pending_get.candidate_id
+                and "bola_pin_account_list" in intent.tools
+                and intent.id in completed_ids
+                for prior in normalized_state.decisions for intent in prior.intents
+            )
+            receipts = self._bola_list_registry.list_receipts(
+                normalized_state.run_id, pending_get.candidate_id
+            )
+            if len(receipts) == 2:
+                try:
+                    urls = self._bola_list_registry.derive_pair(
+                        normalized_state.run_id, pending_get.candidate_id, pending_get.url,
+                        receipts[0].receipt_id, receipts[1].receipt_id,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    receipt_case = {
+                        "candidate_id": pending_get.candidate_id,
+                        "template": pending_get.url,
+                        "owner_receipt_id": receipts[0].receipt_id,
+                        "requester_receipt_id": receipts[1].receipt_id,
+                        "owner_url": urls[0],
+                        "requester_url": urls[1],
+                        "owner_account_id": receipts[0].account_id,
+                        "requester_account_id": receipts[1].account_id,
+                    }
+        if pending_get is not None and self._bola_list_registry is not None:
+            if receipt_case is None:
+                messages.append(Message(
+                    "user", f"Selected GET candidate {pending_get.candidate_id} at "
+                    f"{pending_get.url} has no complete pinned owner/requester account-list "
+                    "receipt pair. " + (
+                        "Collect and pin exact identity and account lists in one bounded "
+                        "worker before the case round."
+                        if list_collection_needed else
+                        "A bounded collection was already attempted; give a specific "
+                        "terminal REVIEW blocker."
+                    )
+                ))
+            else:
+                messages.append(Message(
+                    "user", f"Selected GET candidate {pending_get.candidate_id} has pinned "
+                    f"list receipts {receipt_case['owner_receipt_id']} and "
+                    f"{receipt_case['requester_receipt_id']}. Exact derived owner URL: "
+                    f"{receipt_case['owner_url']}; requester URL: "
+                    f"{receipt_case['requester_url']}. Request only owner GET twice and "
+                    "requester GET once. Acquire both account contexts and collect the "
+                    "owner, own, cross sequence in one worker, then bola_verify_case."
+                ))
+        observed_http_urls = {
+            activity.target
+            for summary in normalized_state.summaries
+            for activity in summary.tool_activities
+            if activity.tool_name in {"http_request", "http_send"}
+            and activity.status.value == "ok" and activity.target
+            and activity.call_id in summary.transaction_ids
+        }
         for attempt in range(1, _MAX_DECISION_ATTEMPTS + 1):
             steps_left = normalized_spec.constraints.max_planner_steps_per_round - planner_steps
             if steps_left < 1:
@@ -353,6 +573,113 @@ class Planner:
                     )
                 )
             else:
+                initial_get = next((candidate for candidate in normalized_state.bola_candidates
+                    if candidate.method == "GET" and any(
+                        intent.bola_candidate_id == candidate.candidate_id
+                        for intent in decision.intents)
+                    and not any(intent.bola_candidate_id == candidate.candidate_id
+                                for prior in normalized_state.decisions for intent in prior.intents)
+                ), None) if self._bola_list_registry is not None else None
+                issue = ""
+                if pending_get:
+                    if receipt_case is not None:
+                        issue = _selected_get_issue(
+                            decision, pending_get, observed_http_urls,
+                            (receipt_case["owner_url"], receipt_case["requester_url"]),
+                        )
+                    elif self._bola_list_registry is None:
+                        issue = _selected_get_issue(decision, pending_get, observed_http_urls)
+                    elif list_collection_needed:
+                        issue = _list_collection_issue(decision, pending_get)
+                    elif not (
+                        decision.action is not PlannerAction.CONTINUE
+                        and pending_get.candidate_id in decision.summary
+                        and "REVIEW" in decision.summary
+                        and any(word in decision.summary.lower() for word in (
+                            "missing", "unavailable", "blocked", "no observed"
+                        ))
+                    ):
+                        issue = "missing pinned owner/requester account-list receipts"
+                if initial_get is not None:
+                    issue = _list_collection_issue(decision, initial_get)
+                if issue:
+                    blocked_candidate = pending_get or initial_get
+                    decision_outcome(self._model, "valid", "rejected")
+                    if (
+                        attempt < _MAX_DECISION_ATTEMPTS
+                        and planner_steps < normalized_spec.constraints.max_planner_steps_per_round
+                    ):
+                        messages.extend((
+                            Message("assistant", content),
+                            Message("user", (
+                                f"The selected GET case {blocked_candidate.candidate_id} "
+                                f"at exact route {blocked_candidate.url} remains "
+                                f"unassessed: {issue}. "
+                                "Return one intent bound to this candidate with profile_id="
+                                "bola_idor and exact narrow GET permissions. For initial "
+                                "collection, use http_request, auth_context_handoff and "
+                                "bola_pin_account_list on exact /api/accounts and /api/users/me. "
+                                "For a case, use the pinned receipt URLs, owner baseline, "
+                                "requester own baseline, cross GET and bola_verify_case. "
+                                "Never guess IDs or claim "
+                                "PASS/FAIL without verifier evidence. If unavailable, return "
+                                "a terminal REVIEW summary naming this candidate and the "
+                                "specific missing evidence. An unrelated intent does not "
+                                "complete this case."
+                            )),
+                        ))
+                        continue
+                    decision = replace(
+                        decision, action=PlannerAction.COMPLETE, intents=(),
+                        permission_requests=(), permission_intents={},
+                        summary=(f"REVIEW {blocked_candidate.candidate_id} "
+                                 f"{blocked_candidate.url}: "
+                                 "missing candidate-specific owner/requester baselines, "
+                                 "cross GET, and bola_verify_case evidence"),
+                        proposed_outcome="incomplete",
+                    )
+                elif pending_get and decision.action is PlannerAction.CONTINUE and receipt_case:
+                    decision = _bind_get_case(decision, pending_get)
+                    decision = replace(decision, intents=tuple(
+                            replace(intent, instructions=(
+                                intent.instructions + "\nPinned list receipts: "
+                                f"owner={receipt_case['owner_receipt_id']} "
+                                f"({receipt_case['owner_account_id']}), "
+                                f"requester={receipt_case['requester_receipt_id']} "
+                                f"({receipt_case['requester_account_id']}). "
+                                f"Exact owner URL {receipt_case['owner_url']}; "
+                                f"exact requester URL {receipt_case['requester_url']}. "
+                                f"Use case_id={pending_get.candidate_id} and both original "
+                                "receipt IDs in bola_verify_case. Do not infer ownership "
+                                "from these observations."
+                            )) if intent.bola_candidate_id == pending_get.candidate_id
+                            else intent for intent in decision.intents
+                    ))
+                    self.pending_read_case = {
+                        **receipt_case,
+                        "intent_id": next(
+                            intent.id for intent in decision.intents
+                            if intent.bola_candidate_id == pending_get.candidate_id
+                        ),
+                        "run_id": normalized_state.run_id,
+                    }
+                elif (initial_get is not None or
+                      (pending_get is not None and list_collection_needed)) and \
+                        decision.action is PlannerAction.CONTINUE:
+                    collection_candidate = initial_get or pending_get
+                    decision = replace(decision, intents=tuple(
+                        replace(intent, instructions=(
+                            intent.instructions + "\nCollect exact GET /api/users/me and "
+                            "GET /api/accounts under each of the two separately acquired "
+                            "accounts. Call bola_pin_account_list for each account using "
+                            "this worker's identity and list transaction IDs. Pin before "
+                            "worker teardown. List collection does not complete object "
+                            "authorization assessment or establish ownership."
+                        )) if intent.bola_candidate_id == collection_candidate.candidate_id
+                        else intent for intent in decision.intents
+                    ))
+                elif pending_get is not None and decision.action is not PlannerAction.CONTINUE:
+                    decision = replace(decision, proposed_outcome="incomplete")
                 if event_sink is None:
                     decision_outcome(self._model, "valid", "accepted")
                 else:

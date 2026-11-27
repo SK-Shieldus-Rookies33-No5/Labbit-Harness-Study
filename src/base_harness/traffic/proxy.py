@@ -28,6 +28,7 @@ from base_harness.bola_post_gate import (
     BolaPostGate,
     prepared_request_digest,
 )
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import PolicyConfig
 from base_harness.protocols import PolicyGuard
 from base_harness.traffic.store import (
@@ -398,6 +399,7 @@ class _ProxyState:
         cookie_handoff: CookieHandoff | None,
         network_budget: _NetworkRequestBudget | None,
         bola_post_gate: BolaPostGate | None,
+        bola_read_gate: BolaReadGate | None,
     ) -> None:
         self.tls = ProxyTLS()
         self.store = store
@@ -408,6 +410,7 @@ class _ProxyState:
         self.cookie_handoff = cookie_handoff
         self.network_budget = network_budget
         self.bola_post_gate = bola_post_gate
+        self.bola_read_gate = bola_read_gate
         self._lock = Lock()
         self._pinned_run_id = pinned_run_id
         self._default_intent_id = default_intent_id
@@ -884,6 +887,14 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(429, "proxy max_total_requests budget exceeded")
             return
 
+        read_gate = state.bola_read_gate
+        if read_gate is not None and not read_gate.check_proxy(
+            effective_worker_run_id, transaction_id, method, normalized_target_url,
+            tuple(raw_headers), req_body, reserve=True,
+        ):
+            self._send_json_error(403, "exact BOLA read case grant required")
+            return
+
         gate = state.bola_post_gate
         if gate is not None and not gate.check(
             channel="proxy", run_id=effective_worker_run_id, call_id=transaction_id,
@@ -978,6 +989,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_content_length: str | None = None
         upstream_succeeded = False
         response: http.client.HTTPResponse | None = None
+        wire_started = False
 
         try:
             conn.putrequest(
@@ -989,9 +1001,12 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             for name, value in forwarded_headers:
                 conn.putheader(name, value)
             conn.connect()
+            wire_started = True
             conn.endheaders()
             if req_body:
                 conn.send(req_body)
+            if read_gate is not None:
+                read_gate.proxy_dispatched(effective_worker_run_id, transaction_id)
             if gated_post:
                 gate.attest_proxy_dispatch(
                     effective_worker_run_id, transaction_id, request_digest
@@ -1042,6 +1057,13 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             upstream_status = 502
             upstream_reason = "Bad Gateway"
         finally:
+            if read_gate is not None:
+                if wire_started:
+                    # A partial header write may have reached upstream even
+                    # when no complete dispatch receipt can be attested.
+                    read_gate.dispatched(effective_worker_run_id, transaction_id)
+                else:
+                    read_gate.release_proxy_before_send(effective_worker_run_id, transaction_id)
             if response is not None:
                 response.close()
             conn.close()
@@ -1151,6 +1173,7 @@ class HttpForwardProxy:
         cookie_handoff: CookieHandoff | None = None,
         network_budget: _NetworkRequestBudget | None = None,
         bola_post_gate: BolaPostGate | None = None,
+        bola_read_gate: BolaReadGate | None = None,
     ) -> None:
         if not isinstance(store, TrafficStore):
             raise TypeError("store must be a TrafficStore")
@@ -1189,6 +1212,7 @@ class HttpForwardProxy:
             cookie_handoff=cookie_handoff,
             network_budget=network_budget,
             bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         )
         self._lifecycle_lock = Lock()
         self._server: _ProxyHTTPServer | None = None

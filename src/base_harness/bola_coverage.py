@@ -226,3 +226,27 @@ def inventory_gaps(
                     capture.transaction_id, capture.url,
                 ))
     return tuple(gaps)
+
+
+def effective_inventory_partial_counts(
+    state: ExplorationState,
+) -> tuple[int, ...]:
+    """Resolve pending-script-only attempts against later completed JS inventories.
+
+    The summary metadata comes from retained tool output and validated transaction
+    bodies. A matching origin alone does not discharge a pending script URL.
+    """
+    counts = []
+    for summary in state.summaries:
+        later_completed = {
+            url
+            for later in state.summaries
+            if later.round_index > summary.round_index
+            for url in later.bola_completed_script_urls
+        }
+        resolved = sum(
+            bool(fetches) and set(fetches) <= later_completed
+            for fetches in summary.bola_inventory_pending_fetches
+        )
+        counts.append(max(0, summary.bola_inventory_partial_count - resolved))
+    return tuple(counts)
