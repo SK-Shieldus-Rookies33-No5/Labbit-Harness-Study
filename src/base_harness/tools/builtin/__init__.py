@@ -4,7 +4,9 @@ from collections.abc import Mapping
 
 import httpx
 
+from base_harness.bola_post_gate import BolaPostGate
 from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
@@ -14,6 +16,7 @@ from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
 from .bola.inventory import bola_register_inventory_tool
+from .bola.observed_post import ObservedPostRegistry, bola_observed_post_case_tool
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
 from .common.api_checks import (
@@ -76,6 +79,8 @@ __all__ = [
     "bola_case_tools",
     "bola_scan_plan_tool",
     "bola_replay_plan_tool",
+    "bola_observed_post_case_tool",
+    "ObservedPostRegistry",
     "default_tools",
     "cve_applicability_tool",
     "discover_endpoints_tool",
@@ -122,6 +127,9 @@ def default_tools(
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
     xss_network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    observed_post_registry: ObservedPostRegistry | None = None,
+    observed_post_guard: PolicyGuard | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -134,6 +142,7 @@ def default_tools(
         *http_tools(
             store, limits, auth_store=auth_store, transport=transport, proxy=proxy,
             network_budget=xss_network_budget,
+            bola_post_gate=bola_post_gate,
         ),
         *(
             [browser_login_tool(auth_store, browser_login_policy, store)]
@@ -163,7 +172,21 @@ def default_tools(
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),
         *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
         *([bola_register_inventory_tool(store, auth_store)] if auth_store is not None else []),
-        *(bola_case_tools(store, auth_store) if auth_store is not None else []),
+        *(
+            [bola_observed_post_case_tool(
+                observed_post_registry, store, auth_store, limits,
+                observed_post_guard, bola_post_gate, transport=transport, proxy=proxy,
+            )]
+            if auth_store is not None and observed_post_registry is not None
+            and observed_post_guard is not None
+            and bola_post_gate is not None else []
+        ),
+        *(
+            bola_case_tools(
+                store, auth_store, observed_post_registry=observed_post_registry,
+                observed_post_gate=bola_post_gate,
+            ) if auth_store is not None else []
+        ),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),

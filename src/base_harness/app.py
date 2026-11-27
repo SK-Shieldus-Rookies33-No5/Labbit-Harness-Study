@@ -13,7 +13,7 @@ import re
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -22,11 +22,13 @@ from secrets import token_bytes
 from threading import Condition, Lock, RLock
 from time import monotonic
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
 
 from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
+from base_harness.bola_coverage import observed_post_candidate_id
+from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -116,6 +118,15 @@ from base_harness.tools.auth import (
     validate_php_session_value,
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
+from base_harness.tools.builtin.bola.candidates import record_candidates
+from base_harness.tools.builtin.bola.observed_post import (
+    CrossPostPreview,
+    ObservedPostCase,
+    ObservedPostCaseReview,
+    ObservedPostRegistry,
+    ServerAuditPreview,
+    ServerAuditProof,
+)
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
@@ -133,6 +144,7 @@ from base_harness.types import (
     REVIEW_TOOL_NAMES,
     BolaApiCandidate,
     BolaJsCapture,
+    BolaPostVerification,
     BolaReadVerification,
     CitedObservation,
     EngineEvent,
@@ -155,6 +167,7 @@ from base_harness.types import (
     ToolResult,
     ToolSpec,
     ToolStatus,
+    Verdict,
     WorkerExecutionArtifact,
     XssInputCandidate,
     redact_event_data,
@@ -695,6 +708,22 @@ class Harness:
         private_sqlmap: tuple[Path, int, float] | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
         xss_browser_observer: BrowserObserver | None = None,
+        bola_post_gate: BolaPostGate | None = None,
+        observed_post_cases: tuple[ObservedPostCase, ...] = (),
+        observed_post_grant_reviewer: (
+            Callable[[CrossPostPreview], tuple[ExactPostGrant, ExactPostGrant] | None] | None
+        ) = None,
+        observed_post_source_pinner: (
+            Callable[[TransactionStore, AuthContextStore, BolaPostGate, str, str, str], None]
+            | None
+        ) = None,
+        observed_post_case_reviewer: (
+            Callable[[ObservedPostCaseReview], ObservedPostCase | None] | None
+        ) = None,
+        observed_post_audit_public_key: bytes | None = None,
+        observed_post_server_audit_reviewer: (
+            Callable[[ServerAuditPreview], ServerAuditProof | None] | None
+        ) = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -710,12 +739,31 @@ class Harness:
             or len(original_receipt_public_key) != 32
         ):
             raise ValueError("reviewer verification requires a 32-byte Ed25519 public key")
+        if (
+            observed_post_cases or observed_post_grant_reviewer or observed_post_source_pinner
+            or observed_post_case_reviewer or observed_post_audit_public_key
+            or observed_post_server_audit_reviewer
+        ) and bola_post_gate is None:
+            raise ValueError("observed POST cases require the exact sender/proxy gate")
         self._original_receipt_public_key = original_receipt_public_key
         self._private_sqlmap = private_sqlmap
         self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
         self._worker_auth_header = worker_auth_header
         self._xss_browser_observer = xss_browser_observer
+        # Ordinary planner runs must expose the private case tool. Its empty gate
+        # acquires only routes actually observed as POST candidates; no grant is
+        # inferred from an HTTP response or from a model proposal.
+        self._bola_post_gate = bola_post_gate or BolaPostGate(())
+        self._observed_post_source_pinner = observed_post_source_pinner
+        self._observed_post_registry = (
+            ObservedPostRegistry(
+                observed_post_cases, grant_reviewer=observed_post_grant_reviewer,
+                case_reviewer=observed_post_case_reviewer,
+                trusted_audit_public_key=observed_post_audit_public_key,
+                server_audit_reviewer=observed_post_server_audit_reviewer,
+            )
+        )
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
@@ -740,6 +788,7 @@ class Harness:
             xss_observations if xss_observations is not None else XssObservationStore()
         )
         self._registry = ToolRegistry()
+        base_guard = DefaultPolicyGuard(config.policy)
         self._registry.register_all(
             tools
             if tools is not None
@@ -749,13 +798,22 @@ class Harness:
                 credentials=config.credentials,
                 xss_observations=self._xss_observations,
                 file_download_profile=config.file_download_profile,
+                bola_post_gate=self._bola_post_gate,
+                observed_post_registry=self._observed_post_registry,
+                observed_post_guard=base_guard,
             )
         )
         self._executor = DefaultToolExecutor(
-            self._registry, DefaultPolicyGuard(config.policy), config.tools
+            self._registry, base_guard, config.tools
         )
         self._output_guard = PatternOutputGuard()
         self._system_prompt = system_prompt
+
+    def register_observed_post_case(self, case: ObservedPostCase) -> None:
+        """Trusted integration may bind a reviewed case after worker IDs are assigned."""
+        if self._observed_post_registry is None:
+            raise ValueError("observed POST case requires an exact sender/proxy gate")
+        self._observed_post_registry.register(case)
 
     def open_traffic_store(self, path: Path | str) -> TrafficStore:
         """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
@@ -783,6 +841,7 @@ class Harness:
                     guard=DefaultPolicyGuard(proxy_policy),
                     run_id=run_id,
                     config=self._proxy_config,
+                    bola_post_gate=self._bola_post_gate,
                 ).start()
                 run_store = TransactionStore(durable_sink=traffic_store)
                 run_observations = self._xss_observations
@@ -795,6 +854,7 @@ class Harness:
                         proxy=proxy,
                         xss_observations=run_observations,
                         file_download_profile=self._config.file_download_profile,
+                        bola_post_gate=self._bola_post_gate,
                     )
                 )
                 run_executor = DefaultToolExecutor(
@@ -1418,6 +1478,7 @@ class Harness:
                         scope=result.objective.scope,
                         guard=DefaultPolicyGuard(proxy_policy),
                         config=effective_proxy_cfg,
+                        bola_post_gate=self._bola_post_gate,
                     ).start()
                 reval_store = TransactionStore(durable_sink=traffic_store)
                 reval_registry = ToolRegistry()
@@ -1427,6 +1488,7 @@ class Harness:
                         self._config.tools,
                         proxy=proxy_server if proxy_server is not None else None,
                         file_download_profile=self._config.file_download_profile,
+                        bola_post_gate=self._bola_post_gate,
                     )
                 )
                 reval_guard = DefaultPolicyGuard(scoped_policy)
@@ -1647,12 +1709,18 @@ class Harness:
         def proxy_url_source() -> HttpForwardProxy | None:
             return active_proxy_url
 
+        run_guard = DefaultPolicyGuard(
+            scoped_policy, require_http_permissions=permission_reviewer is not None
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
                 run_store,
                 self._config.tools,
                 auth_store=run_auth_store,
+                bola_post_gate=self._bola_post_gate,
+                observed_post_registry=self._observed_post_registry,
+                observed_post_guard=run_guard,
                 credentials=self._config.credentials,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
@@ -1664,9 +1732,6 @@ class Harness:
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
-        run_guard = DefaultPolicyGuard(
-            scoped_policy, require_http_permissions=permission_reviewer is not None
-        )
         run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
@@ -1694,6 +1759,15 @@ class Harness:
             ) if self._private_sqlmap else None),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
+            observed_post_registry=self._observed_post_registry,
+            observed_post_gate=self._bola_post_gate,
+            source_pin_callback=(
+                lambda worker_id, parent_run, intent_id: self._observed_post_source_pinner(
+                    run_store, run_auth_store, self._bola_post_gate,
+                    worker_id, parent_run, intent_id,
+                )
+                if self._observed_post_source_pinner is not None else None
+            ),
             experiment_auth_name=(
                 self._worker_auth_header[0] if self._worker_auth_header is not None else None
             ),
@@ -1716,6 +1790,7 @@ class Harness:
                         policy=proxy_policy,
                         scope=spec.scope,
                         guard=proxy_guard,
+                        bola_post_gate=self._bola_post_gate,
                         config=effective_proxy_cfg,
                     ).start()
                     active_proxy_url = proxy_server
@@ -2340,6 +2415,9 @@ class _LoopIntentWorker:
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
         provider_keys: Sequence[str] = (),
+        source_pin_callback: Callable[[str, str, str], None] | None = None,
+        observed_post_registry: ObservedPostRegistry | None = None,
+        observed_post_gate: BolaPostGate | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -2357,6 +2435,9 @@ class _LoopIntentWorker:
         self._experiment_auth_name = experiment_auth_name
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._provider_keys = provider_keys
+        self._source_pin_callback = source_pin_callback
+        self._observed_post_registry = observed_post_registry
+        self._observed_post_gate = observed_post_gate
 
     def enable_operator_php_session(self, origin: str) -> None:
         """Tell workers the non-secret context ID without exposing the session value."""
@@ -2428,6 +2509,13 @@ class _LoopIntentWorker:
                 "identify where the candidate was discovered. Do not infer PASS or FAIL "
                 "from a candidate URL, response text, or another parameter's test."
             )
+        if intent.bola_candidate_id:
+            prompt_parts.append(
+                f"Selected BOLA candidate: {intent.bola_candidate_id}. "
+                "For an observed POST, use only the private operator-bound case tool if it "
+                "is present; its absence or REVIEW result does not authorize a generic write. "
+                "Do not count a plan or approval as an executed verification."
+            )
         prompt_parts.append(intent.instructions)
         if pinned_texts:
             prompt_parts.append(
@@ -2451,6 +2539,16 @@ class _LoopIntentWorker:
                 ),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):
+                if (
+                    intent.bola_candidate_id
+                    and self._observed_post_registry is not None
+                    and self._store.designate_pinned_observed_post(
+                        worker_run_id, intent.bola_candidate_id
+                    )
+                ):
+                    self._observed_post_registry.bind_selected_candidate(
+                        worker_run_id, intent.bola_candidate_id
+                    )
                 known_secrets = _WorkerSecrets(self._store, worker_run_id, self._provider_keys)
                 sink = _ForwardingEventSink(
                     raw_sink,
@@ -2474,8 +2572,12 @@ class _LoopIntentWorker:
                     ),
                     known_secrets(),
                 )
+                if self._source_pin_callback is not None:
+                    self._source_pin_callback(worker_run_id, run_id, intent.id)
             masked_transactions = self._store.records(worker_run_id)
         finally:
+            if self._observed_post_registry is not None:
+                self._observed_post_registry.clear_selected_candidate(worker_run_id)
             self._store.discard(worker_run_id)
 
         if intent.inputs:
@@ -2504,6 +2606,10 @@ class _LoopIntentWorker:
             api_inventories=sink.api_inventories,
             candidate_policy=self._candidate_policy,
         )
+        if self._observed_post_gate is not None:
+            for candidate in summary.discovered_bola_candidates:
+                if candidate.method == "POST" and candidate.source_kind == "observed_post":
+                    self._observed_post_gate.guard_url(candidate.url)
         return WorkerExecutionArtifact(
             intent_id=intent.id,
             worker_run_id=worker_run_id,
@@ -2791,6 +2897,66 @@ def _extract_bola_api_candidates(
                     else:
                         omitted += 1
                 break
+    for transaction_id, record in masked_transactions.items():
+        request = record.get("request") or {}
+        response = record.get("response") or {}
+        execution = record.get("execution") or {}
+        url = request.get("url")
+        request_sha = execution.get("prepared_request_sha256")
+        try:
+            parts = urlsplit(url) if isinstance(url, str) else None
+            safe_route = (
+                parts is not None
+                and not parts.fragment
+                and _xss_candidate_origin(urlunsplit(parts._replace(query=""))) is not None
+                and not any(is_sensitive_name(name) for name, _ in parse_qsl(parts.query))
+            )
+        except ValueError:
+            safe_route = False
+        if (
+            request.get("method") != "POST"
+            or not isinstance(url, str)
+            or not safe_route
+            or mask_text(url) != url
+            or policy.url_scope_error("bola candidate", url) is not None
+            or not isinstance(request_sha, str) or len(request_sha) != 64
+            or not 200 <= response.get("status", 0) < 300
+            or execution.get("error") is not None
+            or execution.get("timeout") is not False
+            or execution.get("redirects") != []
+            or (request.get("body") or {}).get("truncated") is not False
+        ):
+            continue
+        try:
+            identifiers = record_candidates(record)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+        for item in identifiers:
+            if item.get("source") != "request" or item.get("location") not in {
+                "path", "query", "form", "json", "graphql", "header"
+            }:
+                continue
+            original = str(item.get("value", ""))
+            if not original or mask_text(original) != original:
+                continue
+            selector_json = json.dumps(item["selector"], sort_keys=True)
+            candidate_id = observed_post_candidate_id(
+                url, transaction_id, request_sha, item["location"], selector_json, original
+            )
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
+            if len(found) >= 50:
+                omitted += 1
+                continue
+            found[candidate_id] = BolaApiCandidate(
+                candidate_id=candidate_id, method="POST", url=url,
+                source_kind="observed_post", source_intent_id=intent.id,
+                source_worker_run_id=worker_run_id, source_call_id=transaction_id,
+                source_transaction_id=transaction_id, location=item["location"],
+                selector_json=selector_json, original_id=original,
+                source_request_sha256=request_sha,
+            )
     return tuple(found.values()), omitted
 
 
@@ -2898,6 +3064,138 @@ def _bola_read_verifications(
     return tuple(verified)
 
 
+def _bola_post_verifications(
+    records: Sequence[dict[str, Any]],
+    masked_transactions: dict[str, dict[str, Any]],
+) -> tuple[BolaPostVerification, ...]:
+    calls: dict[str, dict[str, Any]] = {}
+    results: set[str] = set()
+    case_calls: dict[str, str] = {}
+    case_results: dict[str, dict[str, Any]] = {}
+    findings: dict[str, Verdict] = {}
+    for record in records:
+        data = record.get("data") or {}
+        call_id = str(data.get("call_id", ""))
+        if (
+            record.get("event") == EventType.TOOL_CALL.value
+            and data.get("name") == "bola_verify_case"
+        ):
+            args = data.get("arguments")
+            if isinstance(args, dict):
+                calls[call_id] = args
+        elif (
+            record.get("event") == EventType.TOOL_CALL.value
+            and data.get("name") == "bola_observed_post_case"
+        ):
+            args = data.get("arguments") or {}
+            if isinstance(args, dict) and isinstance(args.get("case_id"), str):
+                case_calls[call_id] = args["case_id"]
+        elif (
+            record.get("event") == EventType.TOOL_RESULT.value
+            and data.get("name") == "bola_verify_case"
+            and data.get("status") == ToolStatus.OK.value
+            and data.get("synthetic") is not True
+            and data.get("truncated") is False
+        ):
+            results.add(call_id)
+        elif (
+            record.get("event") == EventType.TOOL_RESULT.value
+            and data.get("name") == "bola_observed_post_case"
+            and data.get("status") == ToolStatus.OK.value
+            and data.get("synthetic") is not True
+            and data.get("truncated") is False
+        ):
+            try:
+                payload = json.loads(data.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                case_results[call_id] = payload
+        elif record.get("event") == EventType.FINDING.value:
+            finding = data.get("finding") or {}
+            if isinstance(finding, dict) and finding.get("check") == "bola":
+                with suppress(ValueError):
+                    findings[call_id] = Verdict(finding.get("verdict"))
+    verified: list[BolaPostVerification] = []
+    candidates = [
+        (call_id, args.get("case_id"), args.get("source_transaction_id"),
+         args.get("transaction_ids"), {})
+        for call_id, args in calls.items()
+        if call_id in results and args.get("operation") == "observed_post"
+    ]
+    candidates.extend(
+        (call_id, payload.get("case_id"), payload.get("source_transaction_id"),
+         payload.get("transaction_ids"), payload)
+        for call_id, payload in case_results.items()
+        if case_calls.get(call_id) == payload.get("case_id")
+    )
+    for call_id, case_id, source, ids, payload in candidates:
+        verdict = findings.get(call_id)
+        if (
+            verdict not in {Verdict.PASS, Verdict.FAIL, Verdict.REVIEW}
+            or (verdict is Verdict.REVIEW and not payload)
+            or not isinstance(case_id, str) or not case_id
+            or not isinstance(source, str) or not source
+            or not isinstance(ids, list) or len(ids) not in {7, 8}
+            or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            continue
+        cross = masked_transactions[ids[2]]
+        final = masked_transactions[ids[-3]]
+        identities = (masked_transactions[ids[-2]], masked_transactions[ids[-1]])
+        restore = masked_transactions[ids[4]] if len(ids) == 8 else None
+        source_record = masked_transactions.get(source)
+        source_request = (source_record or {}).get("request") or {}
+        source_execution = (source_record or {}).get("execution") or {}
+        source_worker = (
+            str(source_record.get("run_id", "")) if source_record else
+            payload.get("source_worker_run_id")
+        )
+        source_sha = (
+            source_execution.get("prepared_request_sha256") if source_record else
+            payload.get("source_request_sha256")
+        )
+        source_url = source_request.get("url") if source_record else payload.get("source_url")
+        if (
+            (source_record is not None and source_request.get("method") != "POST")
+            or (source_record is not None and payload and (
+                payload.get("source_worker_run_id") != source_worker
+                or payload.get("source_request_sha256") != source_sha
+                or payload.get("source_url") != source_url
+            ))
+            or not isinstance(source_worker, str) or not source_worker
+            or not isinstance(source_sha, str) or len(source_sha) != 64
+            or not isinstance(source_url, str) or not source_url
+            or (cross.get("request") or {}).get("method") != "POST"
+            or (cross.get("execution") or {}).get("proxy_attested") is not True
+            or any(
+                (masked_transactions[tx_id].get("request") or {}).get("method") != "GET"
+                for tx_id in (ids[0], ids[1], ids[3])
+            )
+            or (final.get("request") or {}).get("method") != "GET"
+            or any((item.get("request") or {}).get("method") != "GET" for item in identities)
+            or (restore is not None and (
+                (restore.get("request") or {}).get("method") != "POST"
+                or (restore.get("execution") or {}).get("proxy_attested") is not True
+            ))
+            or (payload and (
+                payload.get("status") != verdict.value
+                or (verdict is not Verdict.REVIEW and (
+                    payload.get("manual_recovery_required") is not False
+                    or payload.get("final_state_confirmed") is not True
+                ))
+            ))
+        ):
+            continue
+        verified.append(BolaPostVerification(
+            call_id, case_id, source, ids[2], tuple(ids), verdict,
+            source_worker, source_sha, source_url,
+            payload.get("final_state_confirmed") is True if payload else True,
+        ))
+    return tuple(verified)
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -2987,6 +3285,7 @@ def _summarize_worker(
         if isinstance(document.get("issues"), list)
     )
     bola_read_verifications = _bola_read_verifications(records, masked_transactions)
+    bola_post_verifications = _bola_post_verifications(records, masked_transactions)
     candidates = tuple(
         replace(
             item,
@@ -3026,6 +3325,7 @@ def _summarize_worker(
         observed_js_captures=observed_js_captures,
         completed_js_inventories=completed_js_inventories,
         bola_read_verifications=bola_read_verifications,
+        bola_post_verifications=bola_post_verifications,
         bola_candidate_omitted_count=bola_candidate_omitted_count,
         bola_inventory_secret_blocked=bola_inventory_secret_blocked,
         error=result.error,

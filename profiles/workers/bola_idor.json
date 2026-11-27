@@ -15,6 +15,7 @@
     "bola_register_inventory",
     "bola_plan",
     "bola_replay_plan",
+    "bola_observed_post_case",
     "bola_scan_plan",
     "bola_verify_case",
     "report_finding"

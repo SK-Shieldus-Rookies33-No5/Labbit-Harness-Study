@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import hmac
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
+from secrets import token_bytes
 from threading import RLock
 from urllib.parse import urlsplit
 
@@ -60,6 +63,7 @@ class AuthContextStore:
         self._lock = RLock()
         self._contexts: dict[str, _AuthContext] = {}
         self._secret_observer = secret_observer
+        self._snapshot_key = token_bytes(32)
 
     def register(
         self,
@@ -119,6 +123,10 @@ class AuthContextStore:
 
     def exists(self, context_id: str) -> bool:
         return context_id in self._contexts
+
+    def principal_id(self, context_id: str) -> str:
+        """Return the trusted principal registered for an auth context."""
+        return self._get(context_id).principal_id
 
     def distinct(self, left: str, right: str) -> bool:
         return self.credential_relation(left, right) == "distinct"
@@ -219,6 +227,23 @@ class AuthContextStore:
             "principal_declared": bool(context.principal_id),
             "authorization_inventory_declared": context.delegated_object_ids is not None,
         }
+
+    def snapshot_id(self, context_id: str, url: str) -> str:
+        """Opaque fingerprint of the current credential set for this destination."""
+        context = self._get(context_id)
+        if _origin(url) != context.origin:
+            raise AuthContextError("auth context origin does not match request origin")
+        with self._lock:
+            request = httpx.Request("GET", url)
+            context.cookies.set_cookie_header(request)
+            credentials = sorted(
+                (name.lower(), value) for name, value in context.headers.items()
+                if name.lower() in _SECRET or is_sensitive_name(name)
+            )
+            if "Cookie" in request.headers:
+                credentials.append(("cookie", request.headers["Cookie"]))
+            payload = json.dumps(credentials, separators=(",", ":"), ensure_ascii=False).encode()
+            return "as1-" + hmac.digest(self._snapshot_key, payload, "sha256").hex()
 
     def clear(self) -> None:
         with self._lock:

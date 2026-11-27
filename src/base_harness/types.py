@@ -780,6 +780,10 @@ class BolaApiCandidate:
     source_worker_run_id: str
     source_call_id: str
     source_transaction_id: str
+    location: str = ""
+    selector_json: str = ""
+    original_id: str = ""
+    source_request_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -789,6 +793,22 @@ class BolaReadVerification:
     call_id: str
     transaction_ids: tuple[str, ...]
     request_urls: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BolaPostVerification:
+    """Actual observed POST proof call and its exact source/cross transactions."""
+
+    call_id: str
+    case_id: str
+    source_transaction_id: str
+    cross_transaction_id: str
+    transaction_ids: tuple[str, ...]
+    verdict: Verdict = Verdict.REVIEW
+    source_worker_run_id: str = ""
+    source_request_sha256: str = ""
+    source_url: str = ""
+    final_state_confirmed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -825,6 +845,7 @@ class IntentExecutionSummary:
     observed_js_captures: tuple[BolaJsCapture, ...] = ()
     completed_js_inventories: tuple[str, ...] = ()
     bola_read_verifications: tuple[BolaReadVerification, ...] = ()
+    bola_post_verifications: tuple[BolaPostVerification, ...] = ()
     bola_candidate_omitted_count: int = 0
     bola_inventory_secret_blocked: bool = False
 

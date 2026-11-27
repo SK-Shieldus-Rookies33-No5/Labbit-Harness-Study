@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from jsonschema import Draft202012Validator
 
+from base_harness.bola_post_gate import BolaPostGate
 from base_harness.prompts import load_prompt
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import (
@@ -20,6 +21,8 @@ from base_harness.tools.transactions import (
 )
 from base_harness.tools.urls import resolve_http_url
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+
+from .observed_post import ObservedPostRegistry
 
 DENIED = {401, 403, 404}
 CHALLENGE_STATUS = {429, 503}
@@ -46,11 +49,23 @@ CHALLENGE_MARKERS = (
 )
 
 
-def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> list[ToolSpec]:
+def bola_case_tools(
+    store: TransactionStore, auth_store: AuthContextStore,
+    *, observed_post_registry: ObservedPostRegistry | None = None,
+    observed_post_gate: BolaPostGate | None = None,
+) -> list[ToolSpec]:
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not validator.is_valid(args):
             return ToolOutput("Invalid case arguments", is_error=True)
         ids = args["transaction_ids"]
+        if args["operation"] == "observed_post":
+            if observed_post_registry is None or observed_post_gate is None:
+                return ToolOutput("Observed POST proof is not configured", is_error=True)
+            finding = observed_post_registry.verify(
+                args["case_id"], ids, context, store, auth_store, observed_post_gate,
+                source_transaction_id=args["source_transaction_id"],
+            )
+            return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
         if args["operation"] == "read" and len(ids) not in {3, 4}:
             return ToolOutput(
                 "read verification requires 3 transactions, or 4 with a bystander control",
@@ -107,11 +122,13 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
         {
             "type": "object",
             "properties": {
-                "operation": {"type": "string", "enum": ["read", "write"]},
+                "operation": {"type": "string", "enum": ["read", "write", "observed_post"]},
+                "case_id": {"type": "string", "minLength": 1},
+                "source_transaction_id": {"type": "string", "minLength": 1},
                 "transaction_ids": {
                     "type": "array",
                     "minItems": 3,
-                    "maxItems": 6,
+                    "maxItems": 8,
                     "uniqueItems": True,
                     "items": {"type": "string"},
                 },
@@ -134,13 +151,12 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
                 "path_index": {"type": "integer", "minimum": 0},
                 "occurrence": {"type": "integer", "minimum": 0, "default": 0},
             },
-            "required": [
-                "operation",
-                "transaction_ids",
-                "owner_context_id",
-                "requester_context_id",
-                "location",
-            ],
+            "required": ["operation", "transaction_ids"],
+            "allOf": [{
+                "if": {"properties": {"operation": {"const": "observed_post"}}},
+                "then": {"required": ["case_id", "source_transaction_id"]},
+                "else": {"required": ["owner_context_id", "requester_context_id", "location"]},
+            }],
             "additionalProperties": False,
         },
         verify,

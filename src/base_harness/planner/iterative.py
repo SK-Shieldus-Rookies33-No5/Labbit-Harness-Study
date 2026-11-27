@@ -334,6 +334,10 @@ def build_decision_messages(
             "source_worker_run_id": candidate.source_worker_run_id,
             "source_call_id": candidate.source_call_id,
             "source_transaction_id": candidate.source_transaction_id,
+            "location": candidate.location,
+            "selector_json": candidate.selector_json,
+            "original_id": candidate.original_id,
+            "source_request_sha256": candidate.source_request_sha256,
             "status": (
                 "attempted_error"
                 if candidate.candidate_id in selected_bola
@@ -434,11 +438,15 @@ def build_decision_messages(
         ],
         "bola_inventory_gap_omitted_count": max(0, len(bola_js_gaps) - 50),
         "bola_candidate_guidance": (
-            "These are source-backed JavaScript GET route leads, not confirmed endpoints, "
-            "ownership evidence, or HTTP approval. Assess distinct in-scope routes while "
+            "GET leads come from saved JavaScript; POST leads require an actual saved normal "
+            "POST request and exact source/selector hash. Neither is ownership evidence or "
+            "HTTP approval. Assess distinct in-scope routes while "
             "budget permits; select one lead using bola_candidate_id. One failed case must "
             "not end coverage of other leads. A new worker must collect fresh authentication "
-            "and HTTP evidence. If a lead cannot be assessed, explain the specific blocker "
+            "and HTTP evidence. A POST case requires operator-bound one-use grants, trusted "
+            "identity/access evidence, an observed owner restore request, and the private "
+            "bola_observed_post_case tool; otherwise leave it unassessed. If a lead cannot "
+            "be assessed, explain the specific blocker "
             "in the terminal summary. An omitted candidate count means coverage is incomplete. "
             "Never infer concrete IDs from route templates."
         ),

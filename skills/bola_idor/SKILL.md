@@ -58,7 +58,9 @@ Between requests, change only the required authentication principal and target o
 
 ## 5. Request order for a change case
 
-Run a change check only when approval records for the method, path, and number of calls, a test object, and a safe restoration method have been confirmed.
+Run an observed POST change case only through `bola_observed_post_case` when it is present and an operator-bound case is configured. The source must be a successful normal POST actually sent with B's authentication in this worker, with saved body bytes and matching sender/proxy receipts. A JavaScript or OpenAPI declaration is only a lead. Do not create a POST body, URL, header, restore request, account roster, or approval from a template or model inference.
+
+The private case requires exact one-use grants for the source B POST, B restoration if the source may change state, cross POST, and A restoration. Grants include the full URL and query, body and prepared-request hashes, principal, authentication snapshot, purpose, call ID, and source/candidate binding. A grant must be issued before its write; the source and necessary B restore grants must exist before the source POST. Generic `http_send` and direct proxy requests are checked against the same case gate. If any prerequisite is absent, report REVIEW and do not send the cross POST.
 
 1. Check A's object's state before the change using A's authentication context.
 2. Confirm the normal baseline for B's own object using B's authentication context.
@@ -66,6 +68,8 @@ Run a change check only when approval records for the method, path, and number o
 4. Fetch A's object again using A's authentication context to confirm any actual state change.
 5. If the state changed or it is unclear whether it changed, execute the approved restoration request.
 6. Fetch A's object one final time using A's authentication context to confirm restoration.
+
+The case tool obtains the read and restore requests from saved normal transactions and reserves both cross and A restore policy approvals before the cross POST. It records manual recovery when final full state is not confirmed. Do not retry an uncertain POST. The private verifier accepts `operation: observed_post`, the selected case ID, exact source transaction ID and the case tool's actual transaction IDs. A POST candidate is attempted only after the verifier cites the same source and a proxy-attested cross transaction.
 
 Collect these requests consecutively in the same worker in the order required by the verifier. Do not explore DELETE, transfers, withdrawals, password changes, or other hard-to-reverse or high-impact operations on the basis of these instructions alone. HTTP 2xx on a change request alone does not prove an actual state change.
 
@@ -89,7 +93,7 @@ Collect these requests consecutively in the same worker in the order required by
 
 ## Current harness verdict limits
 
-The stored HTTP captures used by the current `bola_verify_case` cannot independently prove which authentication principal actually sent each request. Therefore, if the tool returns `AUTHENTICATION_UNVERIFIED` and REVIEW, preserve that result. Currently `report_finding` also accepts only REVIEW for BOLA/IDOR. Do not manufacture FAIL or PASS through model inference or duplicate reporting calls.
+Generic stored HTTP captures still cannot independently prove which principal sent each request; generic read/write cases produce only REVIEW when the tool returns `AUTHENTICATION_UNVERIFIED`. An operator-configured observed POST case can return PASS or FAIL only when the verifier checks fresh `/me` identity against the trusted account roster, complete ownership/nondelegation policy, matching sender/proxy request and authentication snapshots, an isolated unique test value, full owner state/version/audit observations, and the expected final state. `report_finding` cannot raise a REVIEW to PASS or FAIL. Preserve the verifier's result.
 
 If operator-confirmed inventory is not configured in the default run, ownership and delegation relationships are not registered with the verifier either. Record the missing evidence and report REVIEW. The FAIL and PASS conditions above describe check criteria; they do not mean the current harness can issue those final verdicts.
 

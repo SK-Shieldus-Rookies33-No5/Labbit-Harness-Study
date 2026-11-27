@@ -23,6 +23,11 @@ from uuid import uuid4
 
 import certifi
 
+from base_harness.bola_post_gate import (
+    CORRELATION_HEADERS,
+    BolaPostGate,
+    prepared_request_digest,
+)
 from base_harness.config import PolicyConfig
 from base_harness.protocols import PolicyGuard
 from base_harness.traffic.store import (
@@ -40,15 +45,7 @@ CORRELATION_HEADER_WORKER_RUN_ID = "X-Harness-Worker-Run-Id"
 CORRELATION_HEADER_TRANSACTION_ID = "X-Harness-Transaction-Id"
 CORRELATION_HEADER_CALL_ID = "X-Harness-Call-Id"
 
-_INTERNAL_CORRELATION_HEADERS = frozenset(
-    {
-        CORRELATION_HEADER_RUN_ID.lower(),
-        CORRELATION_HEADER_INTENT_ID.lower(),
-        CORRELATION_HEADER_WORKER_RUN_ID.lower(),
-        CORRELATION_HEADER_TRANSACTION_ID.lower(),
-        CORRELATION_HEADER_CALL_ID.lower(),
-    }
-)
+_INTERNAL_CORRELATION_HEADERS = CORRELATION_HEADERS
 _INTERNAL_HEADER_PREFIX = "x-base-harness-"
 
 
@@ -400,6 +397,7 @@ class _ProxyState:
         default_worker_run_id: str,
         cookie_handoff: CookieHandoff | None,
         network_budget: _NetworkRequestBudget | None,
+        bola_post_gate: BolaPostGate | None,
     ) -> None:
         self.tls = ProxyTLS()
         self.store = store
@@ -409,6 +407,7 @@ class _ProxyState:
         self.guard = guard
         self.cookie_handoff = cookie_handoff
         self.network_budget = network_budget
+        self.bola_post_gate = bola_post_gate
         self._lock = Lock()
         self._pinned_run_id = pinned_run_id
         self._default_intent_id = default_intent_id
@@ -885,6 +884,23 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(429, "proxy max_total_requests budget exceeded")
             return
 
+        gate = state.bola_post_gate
+        if gate is not None and not gate.check(
+            channel="proxy", run_id=effective_worker_run_id, call_id=transaction_id,
+            method=method, url=normalized_target_url, headers=raw_headers, body=req_body,
+            reserve_proxy=True,
+        ):
+            self._send_json_error(403, "exact observed POST case grant required")
+            return
+        gated_post = (
+            gate is not None and method == "POST"
+            and (grant := gate.grant_for(effective_worker_run_id, transaction_id)) is not None
+            and grant.url == normalized_target_url
+        )
+        request_digest = prepared_request_digest(
+            method, normalized_target_url, raw_headers, req_body
+        )
+
         dynamic_hop = _connection_header_tokens(raw_headers)
         strip_names = (
             _HOP_BY_HOP_HEADERS
@@ -934,6 +950,8 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "timing": {"duration_ms": 0, "definition": TIMING_DEFINITION},
             "execution": {
                 "sent_at": datetime.now(UTC).isoformat(),
+                "proxy_request_sha256": request_digest,
+                "upstream_dispatched": False,
                 "redirects": [],
                 "error": None,
                 "timeout": False,
@@ -970,9 +988,16 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             for name, value in forwarded_headers:
                 conn.putheader(name, value)
+            conn.connect()
             conn.endheaders()
             if req_body:
                 conn.send(req_body)
+            if gated_post:
+                gate.attest_proxy_dispatch(
+                    effective_worker_run_id, transaction_id, request_digest
+                )
+            record["execution"]["sent_at"] = datetime.now(UTC).isoformat()
+            record["execution"]["upstream_dispatched"] = True
 
             response = conn.getresponse()
             upstream_status = response.status
@@ -1125,6 +1150,7 @@ class HttpForwardProxy:
         config: ProxyConfig | None = None,
         cookie_handoff: CookieHandoff | None = None,
         network_budget: _NetworkRequestBudget | None = None,
+        bola_post_gate: BolaPostGate | None = None,
     ) -> None:
         if not isinstance(store, TrafficStore):
             raise TypeError("store must be a TrafficStore")
@@ -1162,6 +1188,7 @@ class HttpForwardProxy:
             default_worker_run_id=worker_run_id,
             cookie_handoff=cookie_handoff,
             network_budget=network_budget,
+            bola_post_gate=bola_post_gate,
         )
         self._lifecycle_lock = Lock()
         self._server: _ProxyHTTPServer | None = None

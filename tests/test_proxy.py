@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import http.server
 import json
@@ -18,8 +19,13 @@ from typing import Any
 import httpx
 import pytest
 
-from base_harness.config import Approval, PolicyConfig
+from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant, prepared_request_digest
+from base_harness.config import Approval, PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.bola.provenance import attested_capture
+from base_harness.tools.builtin.common.http import http_tools
+from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import (
     CORRELATION_HEADER_INTENT_ID,
     CORRELATION_HEADER_RUN_ID,
@@ -31,7 +37,7 @@ from base_harness.traffic import (
     ProxyConfigError,
     TrafficStore,
 )
-from base_harness.types import ScopeSpec
+from base_harness.types import ScopeSpec, ToolContext
 
 
 def test_upstream_tls_loads_public_roots_when_python_has_none(
@@ -210,6 +216,288 @@ def _unused_local_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def test_direct_proxy_post_requires_exact_case_grant(tmp_path: Path) -> None:
+    body = b'{"account_id":"A","note":"unique"}'
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "gate.sqlite3") as store,
+    ):
+        url = f"http://{authority}/submit?view=one"
+        policy = PolicyConfig(
+            allowed_hosts=(authority,),
+            approvals=(Approval("proxy-post", "http_proxy", "POST", url, max_calls=3),),
+        )
+        with httpx.Client(timeout=5.0) as client:
+            request = client.build_request(
+                "POST", url, content=body,
+                headers={"Authorization": "Bearer B", "Content-Type": "application/json"},
+            )
+        grant = ExactPostGrant(
+            run_id="worker", call_id="cross", purpose="cross", method="POST", url=url,
+            body_sha256=hashlib.sha256(body).hexdigest(),
+            request_sha256=prepared_request_digest(
+                request.method, str(request.url), request.headers.multi_items(), request.content,
+            ),
+            principal_id="B", auth_context_id="b", auth_snapshot_id="snapshot",
+            source_transaction_id="source", source_sha256="f" * 64,
+            candidate_id="candidate", selector="/account_id",
+        )
+        gate = BolaPostGate([url], [grant])
+        with HttpForwardProxy(
+            store, policy=policy, guard=DefaultPolicyGuard(policy), bola_post_gate=gate,
+        ) as proxy, httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+            headers = {
+                CORRELATION_HEADER_RUN_ID: "run", CORRELATION_HEADER_WORKER_RUN_ID: "worker",
+                "Authorization": "Bearer B", "Content-Type": "application/json",
+            }
+            assert client.post(
+                url, content=body, headers={**headers, CORRELATION_HEADER_TRANSACTION_ID: "other"},
+            ).status_code == 403
+            assert client.post(
+                url, content=body + b" ",
+                headers={**headers, CORRELATION_HEADER_TRANSACTION_ID: "cross"},
+            ).status_code == 403
+            assert client.post(
+                url, content=body, headers={**headers, CORRELATION_HEADER_TRANSACTION_ID: "cross"},
+            ).status_code == 200
+        assert len(upstream.requests) == 1
+        assert gate.proxy_attested("worker", "cross")
+
+
+def test_budget_denied_exact_post_has_no_dispatch_receipt_or_attempted_candidate(
+    tmp_path: Path,
+) -> None:
+    body = '{"account_id":"A","note":"unique"}'
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "budget-gate.sqlite3") as sink,
+    ):
+        url = f"http://{authority}/submit"
+        auth = AuthContextStore()
+        auth.register(
+            "b", origin=f"http://{authority}",
+            headers={"Authorization": "Bearer B"}, principal_id="B",
+        )
+        with httpx.Client() as client:
+            request = client.build_request(
+                "POST", url, content=body,
+                headers=auth.inject("b", url, {"Content-Type": "application/json"}),
+            )
+        gate = BolaPostGate([url], [ExactPostGrant(
+            run_id="worker", call_id="cross", purpose="cross", method="POST", url=url,
+            body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+            request_sha256=prepared_request_digest(
+                request.method, str(request.url), request.headers.multi_items(), request.content,
+            ),
+            principal_id="B", auth_context_id="b", auth_snapshot_id=auth.snapshot_id("b", url),
+            source_transaction_id="source", source_sha256="f" * 64,
+            candidate_id="candidate", selector="/account_id",
+        )])
+        policy = PolicyConfig(
+            allowed_hosts=(authority,),
+            approvals=(Approval("proxy-post", "http_proxy", "POST", url, max_calls=2),),
+        )
+        with HttpForwardProxy(
+            sink, policy=policy, guard=DefaultPolicyGuard(policy),
+            config=ProxyConfig(max_total_requests=1), bola_post_gate=gate,
+        ) as proxy:
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                assert client.get(
+                    f"http://{authority}/health",
+                    headers={CORRELATION_HEADER_RUN_ID: "run"},
+                ).status_code == 200
+            store = TransactionStore(durable_sink=sink)
+            tools = {tool.name: tool for tool in http_tools(
+                store, ToolLimits(), auth_store=auth, proxy=proxy, bola_post_gate=gate,
+            )}
+            output = tools["http_send"].handler(
+                {"url": url, "method": "POST", "auth_context_id": "b",
+                 "headers": {"Content-Type": "application/json"}, "body": body},
+                ToolContext("worker", "cross"),
+            )
+            record = store.get("worker", "cross")
+            assert not output.is_error
+            assert record["response"]["status"] == 429
+            assert record["execution"]["upstream_dispatched"] is False
+            assert record["execution"]["proxy_attested"] is False
+            assert not attested_capture(store, auth, "worker", record)
+        assert [item.method for item in upstream.requests] == ["GET"]
+        assert not gate.proxy_attested("worker", "cross")
+        assert gate.receipts("worker", "cross")[1] is None
+
+
+@pytest.mark.parametrize("failed_write", ["endheaders", "send"])
+def test_partial_upstream_request_write_has_no_dispatch_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_write: str,
+) -> None:
+    import base_harness.traffic.proxy as proxy_module
+
+    class FailingConnection:
+        instances = []
+
+        def __init__(self, *_args, **_kwargs):
+            self.calls = []
+            self.instances.append(self)
+
+        def putrequest(self, *_args, **_kwargs):
+            self.calls.append("putrequest")
+
+        def putheader(self, *_args):
+            self.calls.append("putheader")
+
+        def connect(self):
+            self.calls.append("connect")
+
+        def endheaders(self):
+            self.calls.append("endheaders")
+            if failed_write == "endheaders":
+                raise OSError("synthetic header write failure")
+
+        def send(self, _body):
+            self.calls.append("send")
+            raise OSError("synthetic body write failure")
+
+        def close(self):
+            self.calls.append("close")
+
+    monkeypatch.setattr(proxy_module, "_DeadlineHTTPConnection", FailingConnection)
+    authority = "127.0.0.1:18991"
+    url = f"http://{authority}/submit"
+    body = '{"account_id":"A","note":"unique"}'
+    auth = AuthContextStore()
+    auth.register(
+        "b", origin=f"http://{authority}",
+        headers={"Authorization": "Bearer B"}, principal_id="B",
+    )
+    with httpx.Client() as client:
+        prepared = client.build_request(
+            "POST", url, content=body,
+            headers=auth.inject("b", url, {"Content-Type": "application/json"}),
+        )
+    gate = BolaPostGate([url], [ExactPostGrant(
+        run_id="worker", call_id="cross", purpose="cross", method="POST", url=url,
+        body_sha256=hashlib.sha256(body.encode()).hexdigest(),
+        request_sha256=prepared_request_digest(
+            prepared.method, str(prepared.url), prepared.headers.multi_items(), prepared.content,
+        ),
+        principal_id="B", auth_context_id="b", auth_snapshot_id=auth.snapshot_id("b", url),
+        source_transaction_id="source", source_sha256="f" * 64,
+        candidate_id="candidate", selector="/account_id",
+    )])
+    policy = PolicyConfig(
+        allowed_hosts=(authority,),
+        approvals=(Approval("proxy-post", "http_proxy", "POST", url, max_calls=1),),
+    )
+    with TrafficStore(tmp_path / f"{failed_write}.sqlite3") as sink, HttpForwardProxy(
+        sink, policy=policy, guard=DefaultPolicyGuard(policy), bola_post_gate=gate,
+    ) as proxy:
+        store = TransactionStore(durable_sink=sink)
+        tools = {tool.name: tool for tool in http_tools(
+            store, ToolLimits(), auth_store=auth, proxy=proxy, bola_post_gate=gate,
+        )}
+        tools["http_send"].handler(
+            {"url": url, "method": "POST", "auth_context_id": "b",
+             "headers": {"Content-Type": "application/json"}, "body": body},
+            ToolContext("worker", "cross"),
+        )
+        record = store.get("worker", "cross")
+        ingress = sink.get(run_id="worker", worker_run_id="worker", transaction_id="cross")
+        assert record["response"]["status"] == 502
+        assert record["execution"]["upstream_dispatched"] is False
+        assert record["execution"]["proxy_attested"] is False
+        assert ingress.record["execution"]["upstream_dispatched"] is False
+        assert not attested_capture(store, auth, "worker", record)
+        assert gate.receipts("worker", "cross")[1] is None
+        assert not gate.proxy_attested("worker", "cross")
+        assert len(FailingConnection.instances) == 1
+        assert FailingConnection.instances[0].calls[-3:] == (
+            ["connect", "endheaders", "close"] if failed_write == "endheaders"
+            else ["endheaders", "send", "close"]
+        )
+
+
+@pytest.mark.parametrize("granted_role", [None, "reader"])
+def test_proxy_rejects_added_or_changed_harness_role_before_upstream(
+    tmp_path: Path, granted_role: str | None,
+) -> None:
+    body = b'{"account_id":"A"}'
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "role-gate.sqlite3") as store,
+    ):
+        url = f"http://{authority}/submit"
+        policy = PolicyConfig(
+            allowed_hosts=(authority,),
+            approvals=(Approval("proxy-post", "http_proxy", "POST", url, max_calls=3),),
+        )
+        grant_headers = {"Content-Type": "application/json"}
+        if granted_role is not None:
+            grant_headers["X-Harness-Role"] = granted_role
+        with httpx.Client(timeout=5.0) as client:
+            request = client.build_request("POST", url, content=body, headers=grant_headers)
+        grant = ExactPostGrant(
+            run_id="worker", call_id="cross", purpose="cross", method="POST", url=url,
+            body_sha256=hashlib.sha256(body).hexdigest(),
+            request_sha256=prepared_request_digest(
+                request.method, str(request.url), request.headers.multi_items(), request.content,
+            ),
+            principal_id="B", auth_context_id="b", auth_snapshot_id="snapshot",
+            source_transaction_id="source", source_sha256="f" * 64,
+            candidate_id="candidate", selector="/account_id",
+        )
+        gate = BolaPostGate([url], [grant])
+        with HttpForwardProxy(
+            store, policy=policy, guard=DefaultPolicyGuard(policy), bola_post_gate=gate,
+        ) as proxy, httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+            headers = {
+                **grant_headers, CORRELATION_HEADER_RUN_ID: "run",
+                CORRELATION_HEADER_WORKER_RUN_ID: "worker",
+                CORRELATION_HEADER_TRANSACTION_ID: "cross",
+            }
+            assert client.post(
+                url, content=body, headers={**headers, "X-Harness-Role": "admin"},
+            ).status_code == 403
+            assert upstream.requests == []
+            if granted_role is not None:
+                assert client.post(
+                    url, content=body, headers={**headers, "Connection": "X-Harness-Role"},
+                ).status_code == 403
+                assert upstream.requests == []
+            assert client.post(url, content=body, headers=headers).status_code == 200
+        assert len(upstream.requests) == 1
+        assert gate.proxy_attested("worker", "cross")
+
+
+def test_tool_and_proxy_request_hashes_attest_same_auth_snapshot(tmp_path: Path) -> None:
+    with _local_upstream() as (authority, _), TrafficStore(tmp_path / "receipt.sqlite3") as sink:
+        policy = PolicyConfig(allowed_hosts=(authority,))
+        with HttpForwardProxy(sink, policy=policy, guard=DefaultPolicyGuard(policy)) as proxy:
+            store = TransactionStore(durable_sink=sink)
+            auth = AuthContextStore()
+            auth.register(
+                "a", origin=f"http://{authority}",
+                headers={"Authorization": "Bearer principal-a"}, principal_id="A",
+            )
+            tools = {tool.name: tool for tool in http_tools(
+                store, ToolLimits(), auth_store=auth, proxy=proxy,
+            )}
+            output = tools["http_request"].handler(
+                {"url": f"http://{authority}/me", "auth_context_id": "a"},
+                ToolContext("worker", "identity"),
+            )
+            assert not output.is_error
+            record = store.get("worker", "identity")
+            assert attested_capture(store, auth, "worker", record)
+            auth.update_cookies(
+                "a", f"http://{authority}/me",
+                httpx.Response(
+                    200, request=httpx.Request("GET", f"http://{authority}/me"),
+                    headers={"Set-Cookie": "sid=rotated; Path=/"},
+                ),
+            )
+            assert not attested_capture(store, auth, "worker", record)
 
 
 def test_proxy_forwards_http_strips_internal_headers_and_captures_durably(

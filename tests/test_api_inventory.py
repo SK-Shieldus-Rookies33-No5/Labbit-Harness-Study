@@ -1,17 +1,31 @@
 """API inventory combines captured traffic without making network requests."""
 
 import json
+import shutil
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
 
 import httpx
 import pytest
 
 from base_harness.app import (
+    _bola_post_verifications,
     _bola_read_verifications,
     _completed_js_inventories,
     _extract_bola_api_candidates,
 )
-from base_harness.bola_coverage import candidate_attempted, inventory_gaps
+from base_harness.bola_coverage import (
+    candidate_attempted,
+    candidate_attempts,
+    inventory_gaps,
+    observed_post_candidate_id,
+)
 from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.report.exporter import render_report_json
+from base_harness.run_db import SCHEMA, VERSION, RunDB
+from base_harness.settlement import Criteria, Rule, SettlementStore
 from base_harness.tools import ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools, http_tools
@@ -21,12 +35,20 @@ from base_harness.traffic.store import TrafficStore
 from base_harness.types import (
     BolaApiCandidate,
     BolaJsCapture,
+    BolaPostVerification,
     BolaReadVerification,
+    EngineRunResult,
+    EngineStopReason,
     ExplorationState,
     IntentExecutionSummary,
     IntentTask,
+    ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
+    RunLifecycleStatus,
     StopReason,
     ToolContext,
+    Verdict,
 )
 from base_harness.worker_profiles import select_profile
 
@@ -119,6 +141,116 @@ def test_candidate_attempt_requires_exact_executed_route():
         "javascript", "discover", "worker", "inventory", "bundle",
     )
     assert not candidate_attempted(unrelated, summary)
+
+
+def test_observed_post_candidate_requires_its_source_and_cross_verifier_transactions():
+    candidate = BolaApiCandidate(
+        "case", "POST", "https://bank.example/update", "observed_post",
+        "discover", "worker", "source", "source", location="json",
+        selector_json='{"pointer": "/account_id"}', original_id="B",
+        source_request_sha256="f" * 64,
+    )
+    summary = IntentExecutionSummary(
+        "check", "worker", 1, "check", "https://bank.example", StopReason.COMPLETED,
+        "", 1, 1, transaction_ids=("pre", "own", "cross", "post", "final", "a-me", "b-me"),
+        bola_post_verifications=(BolaPostVerification(
+            "verify", "case", "source", "cross",
+            ("pre", "own", "cross", "post", "final", "a-me", "b-me"),
+            Verdict.PASS, "worker", "f" * 64, candidate.url, True,
+        ),),
+    )
+    assert candidate_attempted(candidate, summary)
+    assert not candidate_attempted(candidate, replace(
+        summary, bola_post_verifications=(replace(
+            summary.bola_post_verifications[0], source_url="https://bank.example/other"
+        ),),
+    ))
+    assert not candidate_attempted(
+        BolaApiCandidate(
+            "other", "POST", candidate.url, "observed_post", "discover", "worker",
+            "source", "source",
+        ), summary,
+    )
+    wrong_cross = IntentExecutionSummary(
+        "check", "worker", 1, "check", "https://bank.example", StopReason.COMPLETED,
+        "", 1, 1, transaction_ids=("pre", "own", "post", "final"),
+        bola_post_verifications=summary.bola_post_verifications,
+    )
+    assert not candidate_attempted(candidate, wrong_cross)
+
+
+def test_transmitted_review_counts_as_attempt_only_for_exact_post_candidate():
+    url = "https://bank.example/update?view=one"
+    selector = '{"pointer": "/account_id"}'
+    digest = "f" * 64
+    case_id = observed_post_candidate_id(url, "source", digest, "json", selector, "B")
+    candidate = BolaApiCandidate(
+        case_id, "POST", url, "observed_post", "discover", "source-worker",
+        "source", "source", location="json", selector_json=selector,
+        original_id="B", source_request_sha256=digest,
+    )
+    ids = ("pre", "own", "cross", "post", "final", "a-me", "b-me")
+    review = BolaPostVerification(
+        "verify", case_id, "source", "cross", ids, Verdict.REVIEW,
+        "source-worker", digest, url, False,
+    )
+    summary = IntentExecutionSummary(
+        "verify", "verifier-worker", 2, "verify", url, StopReason.COMPLETED,
+        "", 1, 1, transaction_ids=ids, bola_post_verifications=(review,),
+    )
+    assert candidate_attempted(candidate, summary)
+    assert not candidate_attempted(
+        replace(candidate, selector_json='{"pointer": "/other"}'), summary
+    )
+    assert not candidate_attempted(replace(candidate, source_request_sha256="e" * 64), summary)
+    assert not candidate_attempted(replace(candidate, url=url + "&other=1"), summary)
+    assert not candidate_attempted(replace(candidate, original_id="A"), summary)
+    assert not candidate_attempted(replace(candidate, source_transaction_id="other"), summary)
+    assert not candidate_attempted(
+        candidate, replace(summary, transaction_ids=("pre", "own", "post", "final"))
+    )
+
+
+@pytest.mark.parametrize("verdict", [Verdict.PASS, Verdict.FAIL])
+def test_post_attempt_counts_cross_worker_verifier_without_selected_intent(verdict):
+    candidate = BolaApiCandidate(
+        "case", "POST", "https://bank.example/update", "observed_post",
+        "discover", "source-worker", "source", "source", location="json",
+        selector_json='{"pointer": "/account_id"}', original_id="B",
+        source_request_sha256="f" * 64,
+    )
+    verification = BolaPostVerification(
+        "verify", "case", "source", "cross",
+        ("pre", "own", "cross", "post", "final", "a-me", "b-me")
+        if verdict is Verdict.PASS else
+        ("pre", "own", "cross", "post", "restore", "final", "a-me", "b-me"),
+        verdict, "source-worker", "f" * 64, candidate.url, True,
+    )
+    verifier = IntentExecutionSummary(
+        "verify", "verifier-worker", 2, "verify", candidate.url,
+        StopReason.COMPLETED, "", 1, 1,
+        transaction_ids=verification.transaction_ids,
+        bola_post_verifications=(verification,),
+    )
+    source = IntentExecutionSummary(
+        "discover", "source-worker", 1, "discover", candidate.url,
+        StopReason.COMPLETED, "", 1, 1, transaction_ids=("source",),
+        discovered_bola_candidates=(candidate,),
+    )
+    broad_intent = IntentTask("verify", "verify BOLA", "verify", "", (), 3, 2)
+    state = ExplorationState(
+        run_id="run", round_index=2,
+        decisions=(PlannerDecision(2, PlannerAction.CONTINUE, "verify", (broad_intent,)),),
+        summaries=(source, verifier),
+        bola_candidates=(candidate,),
+    )
+    assert candidate_attempts(state) == {candidate.candidate_id: verifier}
+    assert candidate_attempts(replace(
+        state, bola_candidates=(replace(candidate, source_worker_run_id="other"),),
+    )) == {}
+    assert candidate_attempts(replace(
+        state, summaries=(source, replace(verifier, transaction_ids=("pre", "own", "final"))),
+    )) == {}
 
 
 def test_inventory_is_registered_and_available_to_bola_profile():
@@ -330,6 +462,33 @@ def test_planner_bola_leads_require_saved_javascript_and_policy_scope():
     ) == ((), 0)
 
 
+def test_planner_post_lead_requires_actual_saved_post_and_exact_selector():
+    source = record("source", "https://bank.example/update?view=full", '{"ok":true}')
+    source["request"].update(
+        method="POST",
+        headers=[{"name": "Content-Type", "value": "application/json"}],
+        body={"state": "captured", "text": '{"account_id":"41","note":"unique"}',
+              "truncated": False},
+    )
+    source["execution"]["prepared_request_sha256"] = "a" * 64
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        [], {"source": source}, PolicyConfig(allowed_hosts=("bank.example",)),
+        intent, "worker",
+    )
+    assert omitted == 0
+    selected = [lead for lead in leads if lead.location == "json" and
+                lead.selector_json == '{"pointer": "/account_id"}']
+    assert len(selected) == 1
+    assert selected[0].source_transaction_id == "source"
+    assert selected[0].source_request_sha256 == "a" * 64
+    source["request"]["method"] = "GET"
+    assert _extract_bola_api_candidates(
+        [], {"source": source}, PolicyConfig(allowed_hosts=("bank.example",)),
+        intent, "worker",
+    ) == ((), 0)
+
+
 def test_planner_promotes_inventory_function_templates_with_saved_source():
     store = TransactionStore()
     bundle = record(
@@ -474,6 +633,212 @@ def test_bola_verification_summary_binds_exact_transactions_and_result():
     events[1]["data"]["status"] = "ok"
     events[0]["data"]["arguments"]["transaction_ids"][2] = "other"
     assert _bola_read_verifications(events, transactions) == ()
+
+
+def test_observed_post_summary_requires_actual_proxy_attested_cross_and_finding():
+    transactions = {
+        tx_id: record(tx_id, "https://bank.example/update", "{}")
+        for tx_id in ("source", "pre", "own", "cross", "post", "final", "a-me", "b-me")
+    }
+    transactions["source"]["request"]["method"] = "POST"
+    transactions["source"]["execution"]["prepared_request_sha256"] = "f" * 64
+    transactions["cross"]["request"]["method"] = "POST"
+    transactions["cross"]["execution"]["proxy_attested"] = True
+    ids = ["pre", "own", "cross", "post", "final", "a-me", "b-me"]
+    events = [
+        {"event": "tool_call", "data": {
+            "name": "bola_observed_post_case", "call_id": "case-call",
+            "arguments": {"case_id": "case"},
+        }},
+        {"event": "tool_result", "data": {
+            "name": "bola_observed_post_case", "call_id": "case-call",
+            "status": "ok", "synthetic": False, "truncated": False,
+            "content": json.dumps({
+                "case_id": "case", "source_transaction_id": "source",
+                "transaction_ids": ids, "status": "REVIEW",
+                "source_worker_run_id": "worker", "source_request_sha256": "f" * 64,
+                "source_url": "https://bank.example/update",
+                "manual_recovery_required": True, "final_state_confirmed": False,
+            }),
+        }},
+        {"event": "finding", "data": {
+            "call_id": "case-call", "finding": {"check": "bola", "verdict": "REVIEW"},
+        }},
+    ]
+    reviewed = _bola_post_verifications(events, transactions)
+    assert len(reviewed) == 1 and reviewed[0].verdict is Verdict.REVIEW
+    assert reviewed[0].final_state_confirmed is False
+    assert reviewed[0].cross_transaction_id == "cross"
+    blocked = json.loads(events[1]["data"]["content"])
+    blocked["transaction_ids"] = ids[:2]
+    events[1]["data"]["content"] = json.dumps(blocked)
+    assert _bola_post_verifications(events, transactions) == ()
+    blocked["transaction_ids"] = ids
+    events[1]["data"]["content"] = json.dumps(blocked)
+    transactions["cross"]["execution"]["proxy_attested"] = False
+    assert _bola_post_verifications(events, transactions) == ()
+    transactions["cross"]["execution"]["proxy_attested"] = True
+    transactions.pop("cross")
+    assert _bola_post_verifications(events, transactions) == ()
+    transactions["cross"] = record("cross", "https://bank.example/update", "{}")
+    transactions["cross"]["request"]["method"] = "POST"
+    transactions["cross"]["execution"]["proxy_attested"] = True
+    events[1]["data"]["content"] = json.dumps({
+        "case_id": "case", "source_transaction_id": "source", "transaction_ids": ids,
+        "status": "PASS", "source_worker_run_id": "worker",
+        "source_request_sha256": "f" * 64,
+        "source_url": "https://bank.example/update",
+        "manual_recovery_required": False, "final_state_confirmed": True,
+    })
+    events[2]["data"]["finding"]["verdict"] = "PASS"
+    assert len(_bola_post_verifications(events, transactions)) == 1
+    mismatched = json.loads(events[1]["data"]["content"])
+    mismatched["source_request_sha256"] = "e" * 64
+    events[1]["data"]["content"] = json.dumps(mismatched)
+    assert _bola_post_verifications(events, transactions) == ()
+    mismatched["source_request_sha256"] = "f" * 64
+    events[1]["data"]["content"] = json.dumps(mismatched)
+    transactions.pop("source")  # normal verifier worker holds the source capsule privately
+    assert len(_bola_post_verifications(events, transactions)) == 1
+    payload = json.loads(events[1]["data"]["content"])
+    payload["source_url"] = "https://bank.example/other"
+    events[1]["data"]["content"] = json.dumps(payload)
+    assert _bola_post_verifications(events, transactions)[0].source_url.endswith("/other")
+    payload["source_url"] = "https://bank.example/update"
+    events[1]["data"]["content"] = json.dumps(payload)
+    transactions["cross"]["execution"]["proxy_attested"] = False
+    assert _bola_post_verifications(events, transactions) == ()
+
+
+def test_closed_sqlite_post_report_binds_exact_source_cross_and_final_restore(tmp_path):
+    run_id = "post-run"
+    source_url = "https://bank.example/update?view=one"
+    candidate = BolaApiCandidate(
+        "case", "POST", source_url, "observed_post", "source-intent",
+        "source-worker", "source", "source", location="json",
+        selector_json='{"pointer": "/account_id"}', original_id="B",
+        source_request_sha256="f" * 64,
+    )
+    ids = [
+        "owner-pre", "b-own", "cross", "owner-post", "restore", "owner-final",
+        "a-me", "b-me",
+    ]
+    transactions = {tx_id: record(tx_id, source_url, "{}") for tx_id in ids}
+    for tx in transactions.values():
+        tx["run_id"] = "verifier-worker"
+    transactions["cross"]["request"]["method"] = "POST"
+    transactions["cross"]["execution"]["proxy_attested"] = True
+    transactions["restore"]["request"]["method"] = "POST"
+    transactions["restore"]["execution"]["proxy_attested"] = True
+    events = [
+        {"event": "tool_call", "data": {
+            "name": "bola_observed_post_case", "call_id": "case-call",
+            "arguments": {"case_id": candidate.candidate_id},
+        }},
+        {"event": "tool_result", "data": {
+            "name": "bola_observed_post_case", "call_id": "case-call", "status": "ok",
+            "synthetic": False, "truncated": False,
+            "content": json.dumps({
+                "case_id": candidate.candidate_id, "source_transaction_id": "source",
+                "source_worker_run_id": "source-worker",
+                "source_request_sha256": "f" * 64, "source_url": source_url,
+                "transaction_ids": ids, "status": "FAIL",
+                "manual_recovery_required": False, "final_state_confirmed": False,
+            }),
+        }},
+        {"event": "finding", "data": {
+            "call_id": "case-call", "finding": {"check": "bola", "verdict": "FAIL"},
+        }},
+    ]
+    assert _bola_post_verifications(events, transactions) == ()
+    result_payload = json.loads(events[1]["data"]["content"])
+    result_payload["final_state_confirmed"] = True
+    events[1]["data"]["content"] = json.dumps(result_payload)
+    verified = _bola_post_verifications(events, transactions)
+    assert len(verified) == 1
+    source_summary = IntentExecutionSummary(
+        "source-intent", "source-worker", 1, "source", source_url,
+        StopReason.COMPLETED, "", 1, 1, transaction_ids=("source",),
+        discovered_bola_candidates=(candidate,),
+    )
+    verifier_summary = IntentExecutionSummary(
+        "verify-intent", "verifier-worker", 2, "verify", source_url,
+        StopReason.COMPLETED, "", 2, 2, transaction_ids=tuple(ids),
+        bola_post_verifications=verified,
+    )
+    selected = IntentTask(
+        "verify-intent", "verify", "verify", "", (), 3, 2,
+        bola_candidate_id=candidate.candidate_id,
+    )
+    state = ExplorationState(
+        run_id=run_id, round_index=2,
+        decisions=(PlannerDecision(2, PlannerAction.CONTINUE, "verify", (selected,)),),
+        summaries=(source_summary, verifier_summary), bola_candidates=(candidate,),
+    )
+    assert candidate_attempts(state)[candidate.candidate_id] is verifier_summary
+    assert not candidate_attempted(replace(candidate, url=source_url + "-other"), verifier_summary)
+    assert not candidate_attempted(
+        candidate, replace(verifier_summary, transaction_ids=tuple(ids[:-1]))
+    )
+    source = tmp_path / "writer" / "run.sqlite3"
+    source.parent.mkdir()
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript(SCHEMA)
+        db.execute(
+            "INSERT INTO archive(singleton,run,version,head) VALUES(1,?,?,0)",
+            (run_id, VERSION),
+        )
+    settlement = SettlementStore(source)
+    criteria = Criteria((Rule("proof", "csv", columns=("id",)),))
+    settlement.start(run_id, criteria)
+    receipt = b"id\ncase\n"
+    settlement.receive(
+        run_id, "proof", origin=run_id, attempt="case-call",
+        sha256=sha256(receipt).hexdigest(), completed=True, data=receipt,
+    )
+    decision = settlement.settle(
+        run_id, "completed", EngineStopReason.PLANNER_COMPLETED.value,
+        coverage_unfinished=(),
+    )
+    assert decision["objective_outcome"] == "achieved"
+    incomplete_db = tmp_path / "missing-final.sqlite3"
+    incomplete = SettlementStore(incomplete_db)
+    incomplete.start("missing-final", criteria)
+    incomplete.receive(
+        "missing-final", "proof", origin="missing-final", attempt="case-call",
+        sha256=sha256(receipt).hexdigest(), completed=True, data=receipt,
+    )
+    blocked = incomplete.settle(
+        "missing-final", "completed", EngineStopReason.PLANNER_COMPLETED.value,
+        coverage_unfinished=(candidate.candidate_id,),
+    )
+    assert blocked["objective_outcome"] == "incomplete"
+    assert blocked["reason"] == "coverage_unfinished"
+    public = render_report_json(EngineRunResult(
+        run_id, ObjectiveSpec("BOLA observed POST"), RunLifecycleStatus.COMPLETED,
+        EngineStopReason.PLANNER_COMPLETED, state, settlement=decision,
+    )).encode()
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(
+            "INSERT INTO public_reports VALUES(?,?,?,?)",
+            (0, json.dumps({"run_id": run_id, "revision": 0}), public, b"# report\n"),
+        )
+    detached = tmp_path / "detached" / "run.sqlite3"
+    detached.parent.mkdir()
+    shutil.copyfile(source, detached)
+    source.unlink()
+    stored = RunDB(detached).report(run_id, "json", 0)
+    assert stored == public
+    report = json.loads(stored)
+    post = report["state"]["summaries"][1]["bola_post_verifications"][0]
+    assert report["settlement"]["objective_outcome"] == "achieved"
+    assert report["state"]["bola_candidates"][0]["url"] == source_url
+    assert report["settlement"]["selected"]["proof"] == sha256(receipt).hexdigest()
+    assert post["source_url"] == source_url
+    assert post["transaction_ids"] == ids
+    assert post["cross_transaction_id"] == "cross"
+    assert post["final_state_confirmed"] is True
+    assert "source" not in report["state"]["summaries"][1]["transaction_ids"]
 
 
 def test_inventory_excludes_redacted_earlier_worker_captures(tmp_path):
