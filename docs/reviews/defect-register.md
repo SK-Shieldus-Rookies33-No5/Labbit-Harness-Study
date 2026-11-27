@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 09:38 KST (UTC+09:00)
+수정 일시: 2026-11-27 09:39 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1804,6 +1804,26 @@ Python 3.12.14·SQLite 3.53.1에서 `git archive 6437b1c src prompts`로 고정�
 PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
   tests/test_approval_traffic_read.py \
   -k 'rejection_survives_late_checkpoint or close_after_busy_without_retry or close_after_initial_write_lock_is_busy' --tb=short
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py \
+  tests/test_run_db_snapshot.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py --tb=short
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+**후속 — 성공 이력과 무관한 일반 거래 작성기의 마지막 종료.** Astra 설계 `e759678`을 `git show`로 읽고 `144ac8f`를 구현 기준으로 삼았다. 즉시 초기화 또는 지연 첫 추가가 성공한 일반 `TrafficStore`에서도 종료 전 경쟁자의 평가 커밋을 체크포인트하면 안 된다. 같은 경합에서 v2가 유지되면 마지막 종료 때 정리하고, 유휴 경쟁 연결이 남으면 그 연결의 종료가 정리한다. K1에서는 첫 경쟁자가 `SQLITE_BUSY`를 유발해 v2로 커밋하고, 두 번째 경쟁자가 별도 연결에서 고유 표식과 최종 규칙셋을 커밋한다. 정상 종료 및 K1의 각 평가 경로에서 마지막 종료 전후의 본체·WAL 바이트와 파일 목록을 비교한다. 별도 디렉터리에 옮긴 본체와 필요한 WAL로 규칙셋·경쟁자 표식·거래·스크립트를 복원하고 캡처 세대와 대조한다.
+
+`144ac8f`에서 집중 사례 16건 가운데 정상 초기화 또는 지연 첫 추가 뒤 평가 전환을 한 2건은 WAL과 SHM이 사라졌다. v2 정상 종료, 유휴 경쟁 연결, K1의 두 규칙셋 대조군을 포함한 13건은 통과했다. 나머지 1건은 지연 첫 쓰기가 busy로 실패한 뒤 경쟁자의 v2 커밋을 쓰기 연결 종료에서 체크포인트했을 때, 복구한 읽기 스냅샷의 변경 검사가 바깥 호출자의 쓰기 오류를 `TrafficStoreBusy`로 바꿨다. 이 순서는 설계의 기존 바깥 busy 탐침과 달리 컨텍스트가 닫히기 전에 실제로 본체를 체크포인트한다.
+
+디스크 작성기의 SQLite 종료 체크포인트는 연결을 열 때부터 계속 끈다. 마지막 종료에 필요한 배타 잠금을 즉시 얻고 같은 스냅샷의 규칙셋이 일반 쓰기를 허용한 경우에만, 잠금을 유지한 채 SQLite 정상 종료를 허용한다. 지연 컨텍스트 밖의 첫 쓰기 busy는 기존 `TrafficSchemaError('invalid or corrupted traffic database: database is locked')`와 SQLite 원인 코드 `SQLITE_BUSY`를 전달한다. 확정된 규칙셋 거부는 `revision_schema_unsupported`를 유지한다. [거래 저장소](../../src/base_harness/traffic/store.py) · [합성 회귀 시험](../../tests/test_approval_traffic_read.py)
+
+Linux, Python 3.12.14, SQLite 3.53.1에서 기준 소스를 `git archive 144ac8f src prompts`로 격리하고 그 `src`를 `PYTHONPATH`에 지정해 아래 첫 명령을 실행했다. 수정 후 집중 16건과 관련 223건, Ruff와 공백 검사가 통과했다. 검증 범위는 일반 `TrafficStore`다. 종료 배타 잠금 중 프로세스 강제 종료, 다른 SQLite 빌드·파일시스템, 전체 스위트와 실제 평가 실행은 미검증이다. 독립 구현 검토는 별도로 배정한다.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py \
+  -k 'last_close_after_success or close_after_busy_without_retry or close_after_initial_write_lock or rejection_survives_late_checkpoint' --tb=short
 PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
   tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py \
   tests/test_run_db_snapshot.py tests/test_traffic_snapshot_copy.py \
