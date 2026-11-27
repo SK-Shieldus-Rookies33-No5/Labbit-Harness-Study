@@ -140,7 +140,7 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 | `api_key_env` | 필수 | 비밀값을 읽을 환경 변수 **이름** |
 | `timeout_s` | 선택 | `600` |
 | `temperature` | 선택 | reasoning effort가 `"none"`인 경우에만 전송 |
-| `max_output_tokens` | 선택 | `2048` |
+| `max_output_tokens` | 선택 | 생략 시 제공자가 모델의 출력 한도를 결정 |
 | `reasoning` | 선택 | `{"effort": "medium"}` 등의 객체; 생략하면 요청에 보내지 않음 |
 | `max_retries` | 선택 | `2` |
 

@@ -781,10 +781,13 @@ def _tunables(cfg: ModelConfig) -> dict[str, Any]:
 
 def _apply_live_smoke_caps(cfg: ModelConfig) -> ModelConfig:
     """Apply the documented live-smoke caps to a strictly parsed ModelConfig."""
+    token_cap = LIVE_SMOKE_CAPS["max_output_tokens"]
     return dataclasses.replace(
         cfg,
         timeout_s=min(cfg.timeout_s, LIVE_SMOKE_CAPS["timeout_s"]),
-        max_output_tokens=min(cfg.max_output_tokens, LIVE_SMOKE_CAPS["max_output_tokens"]),
+        max_output_tokens=(
+            token_cap if cfg.max_output_tokens is None else min(cfg.max_output_tokens, token_cap)
+        ),
         reasoning_effort=LIVE_SMOKE_CAPS["reasoning"]["effort"],
         max_retries=LIVE_SMOKE_CAPS["max_retries"],
     )
