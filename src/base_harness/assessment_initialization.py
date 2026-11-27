@@ -267,7 +267,7 @@ def _public_check(value, encoded, variants, *, replay):
         raise AssessmentSecretRegistryError() from None
 
 
-def _prepare(private, path, request, verify):
+def _prepare(private, path, request, verify, *, require_reserved=False):
     binding = request.binding
     deadline = time.monotonic() + audit._AUDIT_WAIT_SECONDS
     try:
@@ -293,6 +293,8 @@ def _prepare(private, path, request, verify):
                     observed = audit._row(db, binding.key, phase)
                     _require(observed is not None and observed[:3] == observation)
                 prior = audit._initialization_row(db, binding.key, request.operation_key)
+                if require_reserved:
+                    _check(prior is not None, _CONFLICT)
                 scoped = select_assessment_source(
                     fixed.path,
                     run_id=binding.run_id,
@@ -628,6 +630,7 @@ def _verify_snapshot(db, prepared, expected_schema, *, initializing=False):
             and encoded == _PENDING_PHASES
             and db.execute("SELECT count(*) FROM main.receipts").fetchone() == (1,)
         )
+    return head, status, phases
 
 
 def _entry(directory, name):
@@ -679,17 +682,20 @@ def _build(staged, prepared):
         audit._check_source(prepared.fixed_path, prepared.source_fingerprint)
 
 
-def _replay(path, prepared, info):
-    _check(info is not None and stat.S_ISREG(info.st_mode) and info.st_size > 0, _CONFLICT)
-    _check(active_connection(path) is None)
+def _expected_schema():
     with closing(sqlite3.connect(":memory:")) as template:
         template.execute("BEGIN IMMEDIATE")
         _schema(template)
-        expected_schema = _schema_objects(template)
+        return _schema_objects(template)
+
+
+def _replay(path, prepared, info):
+    _check(info is not None and stat.S_ISREG(info.st_mode) and info.st_size > 0, _CONFLICT)
+    _check(active_connection(path) is None)
     try:
         with RunDB(path).connect(private_read=True) as db:
             db.execute("BEGIN")
-            _verify_snapshot(db, prepared, expected_schema)
+            _verify_snapshot(db, prepared, _expected_schema())
     except IntegrityError:
         raise
     except (ValueError, RevisionReadError, TrafficSchemaError):
@@ -785,6 +791,16 @@ def initialize_assessment(
     the exact request and event under the audit lock and holds that authority
     through the audit commit. Omit it only when authorizing initialization alone.
     """
+    return _initialize(
+        private_directory, destination, request, verify_initialization_authority,
+        verify_setup_event_authority=verify_setup_event_authority,
+    ).result
+
+
+def _initialize(
+    private_directory, destination, request, verify_initialization_authority, *,
+    verify_setup_event_authority=None, require_reserved=False,
+):
     _require(
         isinstance(request, ApprovedAssessmentInitialization)
         and isinstance(request.binding, audit.AssessmentInputBinding)
@@ -800,9 +816,16 @@ def initialize_assessment(
     path = destination.parent.resolve() / destination.name
     # Security-sensitive result fields contain only fixed codes on failure.
     try:
-        prepared = _prepare(private, path, request, verify_initialization_authority)
+        prepared = _prepare(
+            private, path, request, verify_initialization_authority,
+            require_reserved=require_reserved,
+        )
     except _ReservedProjectionMismatch:
         _failure(private, request, _MISMATCH)
+        raise
+    except IntegrityError as exc:
+        if require_reserved and str(exc) == _CONFLICT:
+            raise AssessmentSourceError() from None
         raise
     except AssessmentSecretRegistryError:
         _require(verify_setup_event_authority is not None)
@@ -814,7 +837,8 @@ def initialize_assessment(
         )
         raise
     try:
-        return _publish(path, prepared)
+        _publish(path, prepared)
+        return prepared
     except IntegrityError as exc:
         _failure(private, request, str(exc))
         raise

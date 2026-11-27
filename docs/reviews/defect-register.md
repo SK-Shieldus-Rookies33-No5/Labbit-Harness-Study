@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-27 09:39 KST (UTC+09:00)
+수정 일시: 2026-11-27 09:49 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -1886,3 +1886,30 @@ git diff --check
 ```
 
 Linux, Python 3.12.14·SQLite 3.53.1에서 합성 시험 639건과 Ruff 및 공백 검사가 통과했다. 운영 권위 제공자의 철회와 별도 승인 시스템, 실제 전원 손실, F2 취소 호출자, 후속 최초 게시와 정정은 검증 범위 밖이다.
+
+### 11월 27일 — 고정 평가 예약의 취소 복구와 호출 시작 확인
+
+독립 검토에서 `6f155ea`의 F2 취소 호출자는 미완료였다. 예약 커밋 뒤 원 초기화기가 멈추면 설정 사건 취소는 예약과 충돌했고, 고정 입력을 읽어 같은 공개 DB에서 취소를 확정하는 진입점이 없었다. Astra의 보강 설계 `e9540a2`와 `f04371c`를 기준으로 취소와 호출 시작 확인 진입점을 추가했다. 독립 구현 검토는 후속 기록으로 남긴다. [평가 취소·재개 설계](../engineering/settlement-assessment-design.md#초기화-구현-독립-검토의-후속-결정)
+
+권한 있는 호출자는 승인된 고정 입력과 대상 경로를 소유자 전용 저장소에 먼저 기록한다. 취소 호출자는 입력·작업 키로 그 기록을 복원하고 예약에 대한 초기화 권위와 현재 취소 사건의 권위를 따로 확인한다. 평가별 취소 호출자 잠금은 비공개 루트의 `.assessment-cancel-<입력·작업 키 해시>` 파일을 사용한다. 이 잠금 안에서 설치·검증을 마친 뒤 비공개 의도를 커밋하고 공개 SQLite 쓰기 잠금에서 상태와 헤드를 다시 확인한다. 공개 잠금을 해제한 다음 비공개 사건을 확정한다. 비공개 감사 DB의 `cancellation_audit`은 사건 ID와 증가하는 시도 번호로 직전 미적용 시도를 보존하며 평가마다 활성 의도 한 건을 제한한다.
+
+| 계약 | 실제 SQLite 대조 |
+| --- | --- |
+| 예약 전후의 취소와 소유 검증 | 자식 초기화기를 비공개 예약 커밋 직후 종료했다. 입력·작업 키와 사건을 받은 다른 프로세스가 소유자 전용 합성 기록을 읽어 같은 ID·수신증으로 설치하고 130을 반환했다. 예약 전 확정 취소는 설정 감사 한 건을 유지했고 확정 설정 실패는 기존 결과를 보존했다. 다른 예약이 설치한 취소 상태의 본체·활성 WAL·파일 목록, 기존 예약 및 기존 미완료 의도가 보존됐다. |
+| 확정 순서와 실패 재시도 | 두 취소 호출자 중 한 사건만 취소 확정자로 내구화됐다. 쓰기 실패 때 공개 상태는 롤백되고 직전 시도는 재개에서 미적용으로 남았다. 공개 커밋 뒤 감사 장애를 주입하고 합성 게시 상태를 기록했다. 같은 확정 사건을 재전송하면 130을 먼저 반환했고 새 사건은 게시 코드·헤드·두 BLOB을 보존해 늦은 감사 한 건을 남겼다. 합성 실패 선행 상태와 늦은 감사 장애도 재시도로 복구했다. |
+| 평가·검토 시작과 늦은 결과 | 첫 검사 전 취소는 호출 0건이었다. 평가 수신증 수락 후 검토 검사 전 취소는 `(ok,cancelled)`와 원래 인용을 보존했고 검토 호출 0건이었다. 각 검사 직후 취소를 끼운 합성 호출은 통과한 호출 한 건까지 진행했고, 마감 전 결과 재전송은 `receipt_after_evaluation_end` 감사 한 건만 만들었다. 취소 없는 대조군은 두 호출을 시작했다. |
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_cancellation.py --tb=short
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment*.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py \
+  tests/test_portable_run.py tests/test_traffic.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py --tb=short
+```
+
+로컬 Linux, Python 3.12.14·SQLite 3.53.1에서 F2 합성 17건과 통합 회귀 1,383건, Ruff·공백 검사를 통과했다. 아키텍처는 기존 의존 실패 2건을 재현했다. 운영 승인 및 입력 저장소와 실제 모델 호출·일반 평가 수신증 작성기 연결, 최초 게시기와의 실제 경합·정정·분리 리비전 조회 및 전원 손실은 검증 범위 밖이다.

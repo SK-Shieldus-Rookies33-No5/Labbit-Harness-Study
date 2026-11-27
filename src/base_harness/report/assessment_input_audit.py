@@ -38,6 +38,7 @@ _APP_ID = 0x42484149
 _SCHEMA_VERSION = 1
 _SETUP_SCHEMA_VERSION = 2
 _INITIALIZATION_SCHEMA_VERSION = 3
+_CANCELLATION_SCHEMA_VERSION = 4
 _AUDIT_WAIT_SECONDS = _sqlite_timeout(None)
 _PHASES = ("source_fixed", "before_envelope")
 _SCHEMA = """CREATE TABLE input_audit (
@@ -91,6 +92,28 @@ _INITIALIZATION_FAILURE_SCHEMA = """CREATE TABLE initialization_failures (
     code TEXT NOT NULL,
     PRIMARY KEY (input_key, operation_key, code)
 ) WITHOUT ROWID"""
+_CANCELLATION_SCHEMA = """CREATE TABLE cancellation_audit (
+    event_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt > 0),
+    run TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    result TEXT NOT NULL CHECK(result IN (
+        'pending','unapplied','cancelled','late_failed','already_cancelled','late'
+    )),
+    revision INTEGER,
+    CHECK ((result='late') = (revision IS NOT NULL)),
+    PRIMARY KEY (event_id, attempt)
+) WITHOUT ROWID"""
+_CANCELLATION_PENDING = """CREATE UNIQUE INDEX cancellation_pending
+ON cancellation_audit (run) WHERE result='pending'"""
+_AFTER_END_SCHEMA = """CREATE TABLE assessment_after_end (
+    run TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    submission_sha256 TEXT NOT NULL,
+    code TEXT NOT NULL CHECK(code='receipt_after_evaluation_end'),
+    PRIMARY KEY (run, attempt)
+) WITHOUT ROWID"""
 
 
 class AssessmentInputAuditUnavailable(RuntimeError):
@@ -98,6 +121,10 @@ class AssessmentInputAuditUnavailable(RuntimeError):
 
     def __init__(self):
         super().__init__(self.code)
+
+
+class _SetupAlreadyReserved(AssessmentSourceError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,16 +265,22 @@ def _connection(private, root, deadline, *, write=False, create=False):
             _require_store(db.execute("PRAGMA journal_mode").fetchone() == ("delete",))
             _require_store(db.execute("PRAGMA application_id").fetchone() == (_APP_ID,))
             version = _schema_version(db)
-            _require_store(version in (_SCHEMA_VERSION, _SETUP_SCHEMA_VERSION,
-                                       _INITIALIZATION_SCHEMA_VERSION))
+            _require_store(_SCHEMA_VERSION <= version <= _CANCELLATION_SCHEMA_VERSION)
             schema = [("table", "input_audit", _SCHEMA)]
             if version >= _SETUP_SCHEMA_VERSION:
                 schema.append(("table", "setup_audit", _SETUP_SCHEMA))
-            if version == _INITIALIZATION_SCHEMA_VERSION:
+            if version >= _INITIALIZATION_SCHEMA_VERSION:
                 schema.append(("table", "initialization_audit", _INITIALIZATION_SCHEMA))
                 schema.append(("table", "initialization_failures", _INITIALIZATION_FAILURE_SCHEMA))
+            if version >= _CANCELLATION_SCHEMA_VERSION:
+                schema.extend((
+                    ("table", "cancellation_audit", _CANCELLATION_SCHEMA),
+                    ("index", "cancellation_pending", _CANCELLATION_PENDING),
+                    ("table", "assessment_after_end", _AFTER_END_SCHEMA),
+                ))
             _require_store(db.execute(
-                "SELECT type,name,sql FROM main.sqlite_schema WHERE sql IS NOT NULL ORDER BY name",
+                "SELECT type,name,sql FROM main.sqlite_schema "
+                "WHERE sql IS NOT NULL ORDER BY type,name",
             ).fetchall() == sorted(schema))
             yield db
             _check_audit_directory(directory, folder)
@@ -405,6 +438,16 @@ def _require_event_id(event_id):
     _require(isinstance(event_id, str) and re.fullmatch(r"[0-9a-f]{32}", event_id) is not None)
 
 
+def _prepare_cancellation_audit(db):
+    version = _schema_version(db)
+    _require_store(version >= _INITIALIZATION_SCHEMA_VERSION)
+    if version == _INITIALIZATION_SCHEMA_VERSION:
+        db.execute(_CANCELLATION_SCHEMA)
+        db.execute(_CANCELLATION_PENDING)
+        db.execute(_AFTER_END_SCHEMA)
+        db.execute(f"PRAGMA user_version={_CANCELLATION_SCHEMA_VERSION}")
+
+
 def _setup_row(db, event_id):
     row = db.execute(_SELECT_SETUP, (event_id,)).fetchone()
     if row is None:
@@ -454,11 +497,11 @@ def _record_assessment_setup_audit(
                 if existing is not None:
                     _require(existing.event == event)
                     return existing
-                if _schema_version(db) == _INITIALIZATION_SCHEMA_VERSION:
-                    _require(db.execute(
-                        "SELECT 1 FROM main.initialization_audit WHERE setup_event_id=?",
-                        (event_id,),
-                    ).fetchone() is None)
+                if _schema_version(db) >= _INITIALIZATION_SCHEMA_VERSION and db.execute(
+                    "SELECT 1 FROM main.initialization_audit WHERE setup_event_id=?",
+                    (event_id,),
+                ).fetchone() is not None:
+                    raise _SetupAlreadyReserved()
                 when = datetime.now(UTC).isoformat()
                 db.execute(
                     "INSERT INTO main.setup_audit VALUES (?,?,?,?)",
