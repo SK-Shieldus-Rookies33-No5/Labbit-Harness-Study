@@ -1258,6 +1258,7 @@ class ExplorationEngine:
                         "bola_candidate_unassessed",
                         "bola_post_lead_review",
                         "bola_inventory_unfinished",
+                        "bola_inventory_partial",
                         "bola_candidate_limit",
                         "bola_inventory_secret_blocked",
                     }
@@ -2337,6 +2338,14 @@ def _record_bola_omissions(
                 f"{url}: JavaScript capture from {intent_id} not inventoried ({blocker})",
             )
     for summary in acc.summaries:
+        if summary.bola_inventory_partial_count > 0:
+            key = (f"bola-inventory-partial:{summary.worker_run_id}", "bola_inventory_partial")
+            if key not in existing:
+                acc.add_incomplete(
+                    key[0], round_index, key[1],
+                    f"{summary.bola_inventory_partial_count} API inventory result(s) were partial "
+                    f"or exceeded the internal aggregation limit ({blocker})",
+                )
         if summary.bola_candidate_omitted_count <= 0:
             continue
         key = (f"bola-candidate-cap:{summary.worker_run_id}", "bola_candidate_limit")

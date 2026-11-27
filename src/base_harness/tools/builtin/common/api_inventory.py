@@ -169,6 +169,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         max_transactions = args.get("max_transactions", 200)
         max_results = args.get("max_results", 300)
         records: list[tuple[str, dict[str, Any]]] = []
+        skipped_transaction_ids: list[str] = []
         secret_records: list[dict[str, Any]] = []
         issues: list[str] = []
         local_ids = store.ids(context.run_id)
@@ -182,7 +183,12 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                     break
                 secret_records.append(record)
                 if transaction_id in context.evidence_ids:
-                    records.append((transaction_id, record))
+                    request_url = (record.get("request") or {}).get("url", "")
+                    document_url = resolve_http_url(request_url)
+                    if document_url and urlsplit(document_url)[:2] == urlsplit(origin)[:2]:
+                        records.append((transaction_id, record))
+                    else:
+                        skipped_transaction_ids.append(transaction_id)
         index_complete, indexed_count = store.run_secret_index_state(context.run_id)
         secret_coverage_unknown = not index_complete
         sink = store.durable_sink
@@ -343,6 +349,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "endpoints": ordered[:max_results],
             "transactions_examined": len(records),
             "examined_transaction_ids": [transaction_id for transaction_id, _ in records],
+            "skipped_out_of_origin_transaction_ids": skipped_transaction_ids,
             "source_counts": source_counts,
             "next_fetches": [
                 {"method": "GET", "url": url, "reason": "referenced JavaScript not yet captured"}
@@ -358,6 +365,8 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "completeness": "not_guaranteed",
             "limitations": [
                 "Only raw HTTP traffic and documents captured by this worker were examined.",
+                "Examined transaction IDs contain only captures at the requested origin; "
+                "other-origin and invalid-URL captures are listed as skipped.",
                 "Earlier-worker raw captures are not reexamined; a private run-wide "
                 "secret index filters current URLs, and incomplete secret coverage "
                 "withholds all URL output.",

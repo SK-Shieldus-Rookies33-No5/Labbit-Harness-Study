@@ -5,6 +5,7 @@ from uuid import NAMESPACE_DNS, uuid5
 
 import httpx
 import pytest
+from jsonschema import Draft202012Validator
 
 from base_harness.app import _task_tooling
 from base_harness.config import PolicyConfig, ToolLimits
@@ -22,6 +23,60 @@ from base_harness.types import ToolContext
 from base_harness.worker_profiles import load_snapshot
 
 ORIGIN = "https://bank.test"
+
+
+def test_publish_requires_login_context_id_before_identity_state_changes() -> None:
+    auth, traffic = AuthContextStore(), TransactionStore()
+    traffic.bind_worker("worker", "run")
+    auth.begin_account_login("run", ORIGIN, "owner")
+    auth.register("owner", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+    auth.finish_account_login("run", ORIGIN, "owner", "owner")
+    identity = http_tools(
+        traffic,
+        ToolLimits(),
+        auth_store=auth,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"id": str(uuid5(NAMESPACE_DNS, "owner"))}
+            )
+        ),
+    )[0]
+    assert not identity.handler(
+        {"url": ORIGIN + "/api/users/me", "auth_context_id": "owner"},
+        ToolContext("worker", "identity"),
+    ).is_error
+    handoff = auth_context_handoff_tool(auth, traffic)
+    publish = {
+        "action": "publish",
+        "origin": ORIGIN,
+        "account_id": "owner",
+        "transaction_id": "identity",
+        "identity_field": "id",
+    }
+    validator = Draft202012Validator(handoff.parameters)
+    assert any("auth_context_id" in error.message for error in validator.iter_errors(publish))
+    missing = handoff.handler(publish, ToolContext("worker", "publish-missing"))
+    assert missing.is_error
+    assert missing.content == "publish requires auth_context_id from browser_login or revalidate"
+    with pytest.raises(AuthContextError):
+        auth.acquire_account("run", ORIGIN, "owner")
+
+    publish["auth_context_id"] = "owner"
+    assert validator.is_valid(publish)
+    for field in ("auth_context_id", "origin", "account_id", "transaction_id", "identity_field"):
+        blank = {**publish, field: " \t "}
+        assert not validator.is_valid(blank), field
+        rejected = handoff.handler(blank, ToolContext("worker", f"publish-blank-{field}"))
+        assert rejected.is_error
+        assert field in rejected.content
+        with pytest.raises(AuthContextError):
+            auth.acquire_account("run", ORIGIN, "owner")
+
+    # No replacement GET is needed: malformed publish calls left its proof usable.
+    assert not handoff.handler(
+        publish, ToolContext("worker", "publish-valid")
+    ).is_error
+    assert auth.acquire_account("run", ORIGIN, "owner") == "owner"
 
 
 def test_three_accounts_login_once_across_workers_and_refresh_safely(monkeypatch) -> None:

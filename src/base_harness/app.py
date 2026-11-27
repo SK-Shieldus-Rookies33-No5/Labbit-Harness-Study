@@ -2279,6 +2279,9 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
 
 
 class _ForwardingEventSink:
+    _MAX_API_INVENTORIES = 10
+    _MAX_API_INVENTORY_CHARS = 2_000_000
+
     def __init__(
         self,
         jsonl_sink: JsonlEventLog,
@@ -2295,6 +2298,58 @@ class _ForwardingEventSink:
         # surface-map documents in memory until this worker is summarized.
         self.xss_surface_maps: list[tuple[str, dict[str, Any]]] = []
         self.api_inventories: list[tuple[str, dict[str, Any]]] = []
+        self.api_inventory_failures: list[tuple[str, frozenset[str]]] = []
+        self.api_inventory_attempts: list[tuple[str, int]] = []
+        self.api_inventory_omitted_count = 0
+        self._api_inventory_chars = 0
+
+    def capture_tool_result(
+        self, result: ToolResult, context: ToolContext, call: ToolCall
+    ) -> None:
+        """Retain bounded trusted inventory data before public display truncation."""
+        if result.name != "api_inventory" or not result.ok or result.synthetic:
+            return
+        origin = call.arguments.get("origin", "") if isinstance(call.arguments, dict) else ""
+        def failure() -> None:
+            self.api_inventory_failures.append((str(origin), context.evidence_ids))
+            self.api_inventory_attempts.append(("failure", len(self.api_inventory_failures) - 1))
+
+        if result.internal_content_overflow:
+            failure()
+            return
+        if not result.internal_content:
+            failure()
+            return
+        try:
+            document = json.loads(result.internal_content)
+        except (ValueError, RecursionError):
+            failure()
+            return
+        if (
+            not isinstance(document, dict)
+            or not isinstance(document.get("origin"), str)
+            or not isinstance(document.get("endpoints"), list)
+            or len(document["endpoints"]) > 500
+            or document.get("analysis_status") not in {"completed", "partial"}
+            or not isinstance(document.get("truncated"), bool)
+            or not isinstance(document.get("issues"), list)
+            or not isinstance(document.get("examined_transaction_ids"), list)
+            or len(document["examined_transaction_ids"]) > 500
+            or len(document["examined_transaction_ids"])
+            != document.get("transactions_examined")
+        ):
+            failure()
+            return
+        if (
+            len(self.api_inventories) >= self._MAX_API_INVENTORIES
+            or self._api_inventory_chars + len(result.internal_content)
+            > self._MAX_API_INVENTORY_CHARS
+        ):
+            self.api_inventory_omitted_count += 1
+            return
+        self._api_inventory_chars += len(result.internal_content)
+        self.api_inventories.append((result.call_id, document))
+        self.api_inventory_attempts.append(("document", len(self.api_inventories) - 1))
 
     def emit(self, event: EventType, **data: Any) -> None:
         raw_data = to_jsonable(data)
@@ -2303,7 +2358,7 @@ class _ForwardingEventSink:
         if event is EventType.TOOL_RESULT and isinstance(raw_data, dict):
             content = raw_data.get("content")
             if (
-                raw_data.get("name") in {"xss_surface_map", "api_inventory"}
+                raw_data.get("name") == "xss_surface_map"
                 and raw_data.get("status") == ToolStatus.OK.value
                 and raw_data.get("truncated") is False
                 and raw_data.get("synthetic") is not True
@@ -2609,6 +2664,9 @@ class _LoopIntentWorker:
             masked_transactions=masked_transactions,
             surface_maps=sink.xss_surface_maps,
             api_inventories=sink.api_inventories,
+            api_inventory_failures=sink.api_inventory_failures,
+            api_inventory_attempts=sink.api_inventory_attempts,
+            api_inventory_omitted_count=sink.api_inventory_omitted_count,
             candidate_policy=self._candidate_policy,
         )
         if self._observed_post_gate is not None:
@@ -2999,6 +3057,10 @@ def _captured_js_url(record: dict[str, Any]) -> str | None:
     return url if mask_text(url) == url else None
 
 
+def _inventory_record_origin(record: dict[str, Any]) -> tuple[str, str, int] | None:
+    return _xss_source_origin(str((record.get("request") or {}).get("url", "")))
+
+
 def _completed_js_inventories(
     inventories: Sequence[tuple[str, dict[str, Any]]],
     masked_transactions: dict[str, dict[str, Any]],
@@ -3006,8 +3068,10 @@ def _completed_js_inventories(
     completed: set[str] = set()
     for _call_id, document in inventories[:10]:
         ids = document.get("examined_transaction_ids")
+        origin = _xss_candidate_origin(document.get("origin"))
         if (
-            document.get("analysis_status") != "completed"
+            origin is None
+            or document.get("analysis_status") != "completed"
             or document.get("truncated") is not False
             or document.get("issues") != []
             or not isinstance(ids, list)
@@ -3015,6 +3079,10 @@ def _completed_js_inventories(
             or len(ids) != document.get("transactions_examined")
             or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
             or len(set(ids)) != len(ids)
+            or any(
+                _inventory_record_origin(masked_transactions[item]) != origin
+                for item in ids
+            )
         ):
             continue
         for transaction_id in ids:
@@ -3219,6 +3287,9 @@ def _summarize_worker(
     masked_transactions: dict[str, dict[str, Any]],
     surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
     api_inventories: Sequence[tuple[str, dict[str, Any]]] = (),
+    api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
+    api_inventory_attempts: Sequence[tuple[str, int]] = (),
+    api_inventory_omitted_count: int = 0,
     candidate_policy: PolicyConfig | None = None,
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
@@ -3297,6 +3368,57 @@ def _summarize_worker(
         for _call_id, document in api_inventories
         if isinstance(document.get("issues"), list)
     )
+    attempts = list(api_inventory_attempts) or [
+        *(("document", index) for index in range(len(api_inventories))),
+        *(("failure", index) for index in range(len(api_inventory_failures))),
+    ]
+    complete_attempts: list[tuple[int, str, frozenset[str]]] = []
+    partial_attempts: list[tuple[int, str, frozenset[str]]] = []
+    for order, (kind, index) in enumerate(attempts):
+        if kind == "failure":
+            origin, scope = api_inventory_failures[index]
+            failure_origin = _xss_candidate_origin(origin)
+            partial_attempts.append((
+                order, origin, frozenset(
+                    item for item in scope
+                    if item in masked_transactions
+                    and _inventory_record_origin(masked_transactions[item]) == failure_origin
+                )
+            ))
+            continue
+        _call_id, document = api_inventories[index]
+        ids = document.get("examined_transaction_ids")
+        origin = str(document.get("origin", ""))
+        origin_key = _xss_candidate_origin(origin)
+        valid_ids = (
+            origin_key is not None
+            and isinstance(ids, list)
+            and len(ids) <= 500
+            and len(ids) == document.get("transactions_examined")
+            and all(isinstance(item, str) and item in masked_transactions for item in ids)
+            and len(set(ids)) == len(ids)
+            and all(
+                _inventory_record_origin(masked_transactions[item]) == origin_key
+                for item in ids
+            )
+        )
+        scope = frozenset(ids) if valid_ids else frozenset()
+        if (
+            valid_ids
+            and document.get("analysis_status") == "completed"
+            and document.get("truncated") is False
+            and document.get("issues") == []
+        ):
+            complete_attempts.append((order, origin, scope))
+        else:
+            partial_attempts.append((order, origin, scope))
+    bola_inventory_partial_count = api_inventory_omitted_count + sum(
+        not scope or not any(
+            later_order > order and later_origin == origin and scope <= later_scope
+            for later_order, later_origin, later_scope in complete_attempts
+        )
+        for order, origin, scope in partial_attempts
+    )
     bola_read_verifications = _bola_read_verifications(records, masked_transactions)
     bola_post_verifications = _bola_post_verifications(records, masked_transactions)
     candidates = tuple(
@@ -3341,6 +3463,7 @@ def _summarize_worker(
         bola_post_verifications=bola_post_verifications,
         bola_candidate_omitted_count=bola_candidate_omitted_count,
         bola_inventory_secret_blocked=bola_inventory_secret_blocked,
+        bola_inventory_partial_count=bola_inventory_partial_count,
         error=result.error,
         progressed=progressed,
     )

@@ -225,6 +225,13 @@ class ToolResult:
     truncated: bool = False
     approval_ref: str = ""  # 이 실행을 허용한 승인 기록(상태 변경 도구)
     synthetic: bool = False
+    # Bounded, trusted tool data for in-process aggregation; never sent to the model or audit log.
+    internal_content: str = dc_field(
+        default="", repr=False, compare=False, metadata={"serialize": False}
+    )
+    internal_content_overflow: bool = dc_field(
+        default=False, repr=False, compare=False, metadata={"serialize": False}
+    )
 
     @property
     def ok(self) -> bool:
@@ -341,7 +348,10 @@ def to_jsonable(value: Any) -> Any:
         if isinstance(value, Path):
             return str(value)
         if is_dataclass(value) and not isinstance(value, type):
-            return {item.name: to_jsonable(getattr(value, item.name)) for item in fields(value)}
+            return {
+                item.name: to_jsonable(getattr(value, item.name))
+                for item in fields(value) if item.metadata.get("serialize", True)
+            }
         if isinstance(value, Mapping):
             return {str(to_jsonable(key)): to_jsonable(item) for key, item in value.items()}
         if isinstance(value, (set, frozenset)):
@@ -848,6 +858,7 @@ class IntentExecutionSummary:
     bola_post_verifications: tuple[BolaPostVerification, ...] = ()
     bola_candidate_omitted_count: int = 0
     bola_inventory_secret_blocked: bool = False
+    bola_inventory_partial_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

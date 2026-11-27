@@ -433,6 +433,9 @@ def build_decision_messages(
         "bola_candidate_omitted_count": sum(
             summary.bola_candidate_omitted_count for summary in state.summaries
         ),
+        "bola_inventory_partial_count": sum(
+            summary.bola_inventory_partial_count for summary in state.summaries
+        ),
         "bola_inventory_gaps": [
             {
                 "source_intent_id": intent_id,

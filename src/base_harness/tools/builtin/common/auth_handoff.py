@@ -17,6 +17,18 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
     """Publish an identity GET or acquire its short-lived, account-bound context."""
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if args.get("action") == "publish":
+            for field in (
+                "auth_context_id", "origin", "account_id", "transaction_id", "identity_field"
+            ):
+                value = args.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    message = (
+                        "publish requires auth_context_id from browser_login or revalidate"
+                        if field == "auth_context_id"
+                        else f"publish requires nonblank {field}"
+                    )
+                    return ToolOutput(message, is_error=True)
         proof_context_id = ""
         proof_id = ""
         try:
@@ -89,7 +101,8 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
         description=(
             "Share an account's run-local auth context across workers without repeating a login. "
             "After browser_login, GET the observed exact /api/users/me endpoint using "
-            "that auth_context_id, then publish its transaction_id with identity_field=id "
+            "the returned auth_context_id, then publish its transaction_id with "
+            "that same auth_context_id and identity_field=id "
             "and the submitted account_id. The endpoint's UUID id is bound to that account "
             "and must remain stable; distinct accounts cannot share a principal UUID. "
             "Later workers acquire by account_id and origin. "
@@ -102,13 +115,17 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             "type": "object",
             "properties": {
                 "action": {"enum": ["publish", "acquire", "revalidate"]},
-                "origin": {"type": "string"},
-                "account_id": {"type": "string", "minLength": 1},
-                "auth_context_id": {"type": "string"},
-                "transaction_id": {"type": "string"},
-                "identity_field": {"type": "string", "minLength": 1},
+                "origin": {"type": "string", "pattern": "\\S"},
+                "account_id": {"type": "string", "pattern": "\\S"},
+                "auth_context_id": {"type": "string", "pattern": "\\S"},
+                "transaction_id": {"type": "string", "pattern": "\\S"},
+                "identity_field": {"type": "string", "pattern": "\\S"},
             },
             "required": ["action", "origin", "account_id"],
+            "if": {"properties": {"action": {"const": "publish"}}},
+            "then": {
+                "required": ["auth_context_id", "transaction_id", "identity_field"],
+            },
             "additionalProperties": False,
         },
         handler=handler,

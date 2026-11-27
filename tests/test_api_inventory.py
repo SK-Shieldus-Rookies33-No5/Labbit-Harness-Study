@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 
 import httpx
 import pytest
@@ -15,18 +16,24 @@ from base_harness.app import (
     _bola_read_verifications,
     _completed_js_inventories,
     _extract_bola_api_candidates,
+    _ForwardingEventSink,
+    _summarize_worker,
 )
+from base_harness.audit.jsonl import JsonlEventLog
 from base_harness.bola_coverage import (
     candidate_attempted,
     candidate_attempts,
     inventory_gaps,
     observed_post_candidate_id,
 )
-from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
+from base_harness.loop import AgentLoop
+from base_harness.model import ScriptedClient
+from base_harness.policy import DefaultPolicyGuard
 from base_harness.report.exporter import render_report_json
 from base_harness.run_db import SCHEMA, VERSION, RunDB
 from base_harness.settlement import Criteria, Rule, SettlementStore
-from base_harness.tools import ToolRegistry
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools, http_tools
 from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
@@ -39,16 +46,26 @@ from base_harness.types import (
     BolaReadVerification,
     EngineRunResult,
     EngineStopReason,
+    EventType,
     ExplorationState,
+    FinishReason,
     IntentExecutionSummary,
     IntentTask,
+    Message,
+    ModelResponse,
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
     RunLifecycleStatus,
+    RunResult,
     StopReason,
+    ToolCall,
     ToolContext,
+    ToolResult,
+    ToolSpec,
+    ToolStatus,
     Verdict,
+    to_jsonable,
 )
 from base_harness.worker_profiles import select_profile
 
@@ -73,6 +90,289 @@ def record(transaction_id, url, body, media="application/json", status=200):
             "error": None, "timeout": False,
         },
     }
+
+
+def test_large_inventory_reaches_candidates_before_public_truncation(tmp_path: Path):
+    store = TransactionStore()
+    body = "\n".join(
+        [f'"GET /api/public/route{index:03d}";' for index in range(220)]
+        + ['"GET /api/accounts/{object}";', '"POST /api/accounts/{object}/transfer";']
+    )
+    bundle = record("bundle", "https://bank.example/app.js", body, "application/javascript")
+    store.add("worker", bundle)
+    catalog = ToolRegistry()
+    catalog.register(api_inventory_tool(store))
+    catalog.register(ToolSpec(
+        name="seed_capture", description="Use prepared capture", parameters={"type": "object"},
+        handler=lambda _args, _context: "captured",
+    ))
+    executor = DefaultToolExecutor(
+        catalog, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("bank.example",))),
+        ToolLimits(max_output_chars=20_000),
+    )
+    call = ToolCall("inventory", "api_inventory", {"origin": "https://bank.example"})
+    model = ScriptedClient([
+        ModelResponse(Message("assistant", tool_calls=(ToolCall("bundle", "seed_capture", {}),)),
+                      FinishReason.TOOL_CALLS),
+        ModelResponse(Message("assistant", tool_calls=(call,)), FinishReason.TOOL_CALLS),
+        ModelResponse(Message("assistant", "done"), FinishReason.STOP),
+    ])
+    with JsonlEventLog(tmp_path / "events.jsonl", "worker") as log:
+        sink = _ForwardingEventSink(log, "worker", None)
+        run_result = AgentLoop(model, catalog, executor, sink, LoopLimits()).run(
+            "inventory", run_id="worker"
+        )
+    public = [
+        row["data"] for row in sink.records
+        if row["event"] == EventType.TOOL_RESULT.value
+        and row["data"].get("name") == "api_inventory"
+    ][0]
+    assert public["truncated"] is True
+    audit_text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
+    assert "internal_content" not in audit_text
+    assert "internal_content_overflow" not in audit_text
+    audit_result = next(
+        row["data"] for row in map(json.loads, audit_text.splitlines())
+        if row["event"] == EventType.TOOL_RESULT.value
+        and row["data"].get("name") == "api_inventory"
+    )
+    assert audit_result["truncated"] is True
+    assert len(audit_result["content"]) < 21_000
+    assert len(sink.api_inventories) == 1
+    document = sink.api_inventories[0][1]
+    assert len(json.dumps(document)) > 20_000
+    assert document["analysis_status"] == "completed"
+    assert _completed_js_inventories(sink.api_inventories, {"bundle": bundle}) == ("bundle",)
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    leads, omitted = _extract_bola_api_candidates(
+        sink.api_inventories, {"bundle": bundle},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert {(lead.method, lead.url) for lead in leads} == {
+        ("GET", "https://bank.example/api/accounts/{object}"),
+        ("POST", "https://bank.example/api/accounts/{object}/transfer"),
+    }
+    assert omitted == 0
+    summary = _summarize_worker(
+        intent=intent, worker_run_id="worker", round_index=1,
+        result=replace(run_result, stop_reason=StopReason.MAX_TOOL_CALLS),
+        records=sink.records, masked_transactions={"bundle": bundle},
+        api_inventories=sink.api_inventories,
+        candidate_policy=PolicyConfig(allowed_hosts=("bank.example",)),
+    )
+    assert summary.stop_reason == StopReason.MAX_TOOL_CALLS
+    assert {lead.method for lead in summary.discovered_bola_candidates} == {"GET", "POST"}
+    assert summary.completed_js_inventories == ("bundle",)
+    assert summary.bola_inventory_partial_count == 0
+    limited = api_inventory_tool(store).handler(
+        {"origin": "https://bank.example", "max_results": 1},
+        ToolContext("worker", "limited", frozenset({"bundle"})),
+    )
+    partial = json.loads(limited.content)
+    assert partial["truncated"] and partial["analysis_status"] == "partial"
+    assert _completed_js_inventories([("limited", partial)], {"bundle": bundle}) == ()
+    partial_summary = _summarize_worker(
+        intent=intent, worker_run_id="worker", round_index=1, result=run_result,
+        records=sink.records, masked_transactions={"bundle": bundle},
+        api_inventories=[("limited", partial)],
+        candidate_policy=PolicyConfig(allowed_hosts=("bank.example",)),
+    )
+    assert partial_summary.completed_js_inventories == ()
+    assert partial_summary.bola_inventory_partial_count == 1
+    retry_summary = _summarize_worker(
+        intent=intent, worker_run_id="worker", round_index=1, result=run_result,
+        records=sink.records, masked_transactions={"bundle": bundle},
+        api_inventories=[("limited", partial), *sink.api_inventories],
+        candidate_policy=PolicyConfig(allowed_hosts=("bank.example",)),
+    )
+    assert retry_summary.completed_js_inventories == ("bundle",)
+    assert retry_summary.bola_inventory_partial_count == 0
+
+
+def test_inventory_exceeding_internal_bound_is_reported_partial(tmp_path: Path):
+    catalog = ToolRegistry()
+    catalog.register(ToolSpec(
+        name="api_inventory", description="Oversized offline inventory",
+        parameters={"type": "object"},
+        handler=lambda _args, _context: json.dumps({"padding": "x" * 2_000_000}),
+    ))
+    result = DefaultToolExecutor(
+        catalog, DefaultPolicyGuard(PolicyConfig()), ToolLimits(),
+    ).execute(ToolCall("oversized", "api_inventory", {}), ToolContext("worker", "oversized"))
+    with JsonlEventLog(tmp_path / "events.jsonl", "worker") as log:
+        sink = _ForwardingEventSink(log, "worker", None)
+        sink.capture_tool_result(
+            result, ToolContext("worker", "oversized"),
+            ToolCall("oversized", "api_inventory", {"origin": "https://bank.example"}),
+        )
+    assert result.truncated and result.internal_content_overflow
+    assert not result.internal_content
+    assert sink.api_inventories == []
+    assert sink.api_inventory_failures == [("https://bank.example", frozenset())]
+    assert "internal_content" not in to_jsonable(result)
+    assert "internal_content_overflow" not in to_jsonable(result)
+
+
+def test_inventory_malformed_and_aggregate_omission_are_reported(tmp_path: Path):
+    with JsonlEventLog(tmp_path / "events.jsonl", "worker") as log:
+        sink = _ForwardingEventSink(log, "worker", None)
+        scope = ToolContext("worker", "inventory", frozenset({"bundle", "prior_inventory"}))
+        for index, payload in enumerate(("", "{broken", "[]", "{}")):
+            sink.capture_tool_result(ToolResult(
+                f"bad-{index}", "api_inventory", ToolStatus.OK, payload,
+                internal_content=payload,
+            ), scope, ToolCall(f"bad-{index}", "api_inventory", {
+                "origin": "https://bank.example"
+            }))
+        assert sink.api_inventory_failures == [
+            ("https://bank.example", scope.evidence_ids)
+        ] * 4
+        bundle = record("bundle", "https://bank.example/app.js", "", "application/javascript")
+        intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+        run_result = RunResult("worker", "inventory", StopReason.MAX_TOOL_CALLS,
+                               "", (), 1, 1, "", "")
+        failed_summary = _summarize_worker(
+            intent=intent, worker_run_id="worker", round_index=1,
+            result=run_result, records=[], masked_transactions={"bundle": bundle},
+            api_inventory_failures=sink.api_inventory_failures,
+            candidate_policy=PolicyConfig(allowed_hosts=("bank.example",)),
+        )
+        assert failed_summary.bola_inventory_partial_count == 4
+        document = json.dumps({
+            "origin": "https://bank.example",
+            "analysis_status": "completed", "truncated": False, "issues": [],
+            "examined_transaction_ids": ["bundle"], "transactions_examined": 1,
+            "endpoints": [],
+        })
+        for index in range(11):
+            sink.capture_tool_result(ToolResult(
+                f"good-{index}", "api_inventory", ToolStatus.OK, document,
+                internal_content=document,
+            ), scope, ToolCall(f"good-{index}", "api_inventory", {
+                "origin": "https://bank.example"
+            }))
+    assert len(sink.api_inventories) == 10
+    assert sink.api_inventory_omitted_count == 1
+    summary = _summarize_worker(
+        intent=intent, worker_run_id="worker", round_index=1, result=run_result,
+        records=[], masked_transactions={"bundle": bundle},
+        api_inventories=sink.api_inventories,
+        api_inventory_failures=sink.api_inventory_failures,
+        api_inventory_attempts=sink.api_inventory_attempts,
+        api_inventory_omitted_count=sink.api_inventory_omitted_count,
+        candidate_policy=PolicyConfig(allowed_hosts=("bank.example",)),
+    )
+    assert summary.bola_inventory_partial_count == 1
+
+
+def test_inventory_aggregate_character_limit_omits_later_document(tmp_path: Path):
+    payload = json.dumps({
+        "origin": "https://bank.example", "endpoints": [],
+        "analysis_status": "completed", "truncated": False, "issues": [],
+        "examined_transaction_ids": [], "transactions_examined": 0,
+        "padding": "x" * 1_100_000,
+    })
+    with JsonlEventLog(tmp_path / "events.jsonl", "worker") as log:
+        sink = _ForwardingEventSink(log, "worker", None)
+        for index in range(2):
+            sink.capture_tool_result(ToolResult(
+                str(index), "api_inventory", ToolStatus.OK, "", internal_content=payload,
+            ), ToolContext("worker", str(index)), ToolCall(
+                str(index), "api_inventory", {"origin": "https://bank.example"}
+            ))
+    assert len(sink.api_inventories) == 1
+    assert sink.api_inventory_omitted_count == 1
+
+
+def test_inventory_partial_requires_one_later_complete_same_origin_and_scope():
+    transactions = {
+        name: record(name, f"https://bank.example/{name}.js", "", "application/javascript")
+        for name in ("bundle", "other")
+    }
+
+    def document(ids, *, complete, origin="https://bank.example"):
+        return {
+            "origin": origin, "endpoints": [],
+            "analysis_status": "completed" if complete else "partial",
+            "truncated": not complete, "issues": [] if complete else ["limited"],
+            "examined_transaction_ids": ids, "transactions_examined": len(ids),
+        }
+
+    complete_full = document(["bundle", "other"], complete=True)
+    partial_full = document(["bundle", "other"], complete=False)
+    complete_bundle = document(["bundle"], complete=True)
+    complete_other = document(["other"], complete=True)
+    run_result = RunResult("worker", "inventory", StopReason.MAX_TOOL_CALLS,
+                           "", (), 1, 1, "", "")
+
+    def count(inventories):
+        return _summarize_worker(
+            intent=IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0),
+            worker_run_id="worker", round_index=1, result=run_result,
+            records=[], masked_transactions=transactions,
+            api_inventories=[(str(i), doc) for i, doc in enumerate(inventories)],
+        ).bola_inventory_partial_count
+
+    assert count([complete_full, partial_full]) == 1
+    assert count([partial_full, complete_bundle, complete_other]) == 1
+    assert count([partial_full, document(["bundle", "other"], complete=True,
+                                         origin="https://other.example")]) == 2
+    assert count([partial_full, complete_full]) == 0
+
+
+def test_mixed_origin_inventory_does_not_complete_skipped_js_capture():
+    store = TransactionStore()
+    first = record("a", "https://a.example/app.js", '"GET /api/accounts/{object}";',
+                   "application/javascript")
+    second = record("b", "https://b.example/app.js", '"GET /api/accounts/{object}";',
+                    "application/javascript")
+    store.add("worker", first)
+    store.add("worker", second)
+    captures = {"a": first, "b": second}
+    first_doc = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://a.example"},
+        ToolContext("worker", "inventory-a", frozenset({"a", "b"})),
+    ).content)
+    assert first_doc["analysis_status"] == "completed"
+    assert first_doc["examined_transaction_ids"] == ["a"]
+    assert first_doc["skipped_out_of_origin_transaction_ids"] == ["b"]
+    assert _completed_js_inventories([("a", first_doc)], captures) == ("a",)
+    summary = IntentExecutionSummary(
+        "inspect", "worker", 1, "BOLA", "", StopReason.COMPLETED, "", 1, 1,
+        observed_js_captures=(
+            BolaJsCapture("a", "https://a.example/app.js"),
+            BolaJsCapture("b", "https://b.example/app.js"),
+        ),
+        completed_js_inventories=_completed_js_inventories([("a", first_doc)], captures),
+    )
+    assert inventory_gaps(
+        ExplorationState("run", summaries=(summary,)), "Check BOLA"
+    ) == (("inspect", "worker", "b", "https://b.example/app.js"),)
+    forged = {**first_doc, "examined_transaction_ids": ["a", "b"],
+              "transactions_examined": 2}
+    assert _completed_js_inventories([("forged", forged)], captures) == ()
+
+    partial_b = {**first_doc, "origin": "https://b.example",
+                 "examined_transaction_ids": ["b"], "transactions_examined": 1,
+                 "analysis_status": "partial", "truncated": True}
+    second_doc = json.loads(api_inventory_tool(store).handler(
+        {"origin": "https://b.example"},
+        ToolContext("worker", "inventory-b", frozenset({"a", "b"})),
+    ).content)
+    run_result = RunResult("worker", "inventory", StopReason.MAX_TOOL_CALLS,
+                           "", (), 1, 1, "", "")
+
+    def partial_count(inventories):
+        return _summarize_worker(
+            intent=IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0),
+            worker_run_id="worker", round_index=1, result=run_result,
+            records=[], masked_transactions=captures,
+            api_inventories=[(str(i), doc) for i, doc in enumerate(inventories)],
+        ).bola_inventory_partial_count
+
+    assert partial_count([partial_b, first_doc]) == 1
+    assert partial_count([partial_b, forged]) == 2
+    assert partial_count([partial_b, first_doc, second_doc]) == 0
 
 
 def test_inventory_maps_only_q_templates_with_proven_request_helper():
@@ -592,6 +892,7 @@ def test_partial_inventory_does_not_close_saved_javascript_gap():
         "application/javascript",
     )
     incomplete = {
+        "origin": "https://bank.example",
         "analysis_status": "partial", "truncated": False,
         "issues": ["endpoint candidates withheld because earlier raw secrets are unavailable"],
         "examined_transaction_ids": ["bundle"], "transactions_examined": 1,
@@ -623,6 +924,7 @@ def test_js_inventory_closure_is_bound_to_worker_and_transaction_not_url():
     second = record("v2", "https://bank.example/app.js?v=2", 'const route="/api/second"',
                     "application/javascript")
     complete = {
+        "origin": "https://bank.example",
         "analysis_status": "completed", "truncated": False, "issues": [],
         "examined_transaction_ids": ["v1"], "transactions_examined": 1,
     }

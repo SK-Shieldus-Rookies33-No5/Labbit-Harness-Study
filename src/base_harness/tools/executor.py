@@ -38,6 +38,13 @@ class DefaultToolExecutor:
             result = self.catalog.limit_output(result, self.limits.max_output_chars)
             return replace(result, duration_ms=int((monotonic() - started) * 1000))
         content = result.content
+        if call.name == "api_inventory" and result.ok and not result.synthetic:
+            # Keep the complete handler document in process for worker aggregation.
+            # The public result below is still capped for the model and audit log.
+            if len(content) <= 2_000_000:
+                result = replace(result, internal_content=content)
+            else:
+                result = replace(result, internal_content_overflow=True)
         cap = self.limits.public_output_chars
         truncated = len(content) > cap
         if truncated:
