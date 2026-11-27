@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 VERSION = "csv-summary-v2"
+REVIEWED_EVIDENCE_VERSION = "reviewed-evidence-v1"
 XSS_EXECUTION_ARTIFACT = "xss_verified_execution"
 XSS_EXECUTION_COLUMNS = ("worker_run_id", "verifier_call_id")
 _XSS_VERIFIER_NAMES = frozenset({
@@ -260,16 +261,25 @@ def evaluate(criteria, receipts):
     )
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS runs(run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT
- NOT NULL, version TEXT NOT NULL, cutoff INTEGER, current TEXT);
-CREATE TABLE IF NOT EXISTS receipts(seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
+_RUNS_COLUMNS = (
+    "run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT\n NOT NULL, "
+    "version TEXT NOT NULL, cutoff INTEGER, current TEXT"
+)
+SETTLEMENT_SCHEMA_STATEMENTS = (
+    f"CREATE TABLE IF NOT EXISTS main.runs({_RUNS_COLUMNS})",
+    "CREATE TABLE IF NOT EXISTS main.receipts("
+    """seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
  origin TEXT, attempt TEXT, claimed TEXT, completed INTEGER, data BLOB, disposition TEXT,
- PRIMARY KEY(run,seq));
-CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
- body TEXT NOT NULL, UNIQUE(run,parent));
-CREATE TABLE IF NOT EXISTS alerts(run TEXT, decision TEXT, detail TEXT);
-"""
+ PRIMARY KEY(run,seq))""",
+    "CREATE TABLE IF NOT EXISTS main.decisions("
+    """id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
+ body TEXT NOT NULL, UNIQUE(run,parent))""",
+    "CREATE TABLE IF NOT EXISTS main.alerts(run TEXT, decision TEXT, detail TEXT)",
+)
+REVIEWED_RUNS_SCHEMA = (
+    f"CREATE TABLE main.runs({_RUNS_COLUMNS}, source_terminal_facts TEXT NOT NULL, "
+    "evaluation_status TEXT, evaluation_phases TEXT NOT NULL)"
+)
 
 
 class IntegrityError(ValueError):
@@ -362,24 +372,29 @@ class SettlementStore:
 
     @contextmanager
     def _tx(self):
-        from base_harness.run_db import active_connection
+        from base_harness.run_db import RunDB, _require_v2_write, _sqlite_timeout, active_connection
 
         active = active_connection(self.path)
         if active is not None:
+            _require_v2_write(active)
             yield active
             return
-        with closing(sqlite3.connect(self.path)) as db, db:
+        deadline = RunDB(self.path)._check_v2_write_destination()
+        with closing(sqlite3.connect(self.path, timeout=_sqlite_timeout(deadline))) as db, db:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
             yield db
 
     def start(self, run, criteria: Criteria):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.executescript(_SCHEMA)
         with self._tx() as db:
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
                 from base_harness.run_db import RunDB
 
                 RunDB.identity(db, run)
+            for statement in SETTLEMENT_SCHEMA_STATEMENTS:
+                db.execute(statement)
             frozen = canonical(asdict(criteria))
             if len(frozen.encode()) > 65536 or len(criteria.rules) > 128:
                 raise ValueError("settlement criteria exceed public storage limit")

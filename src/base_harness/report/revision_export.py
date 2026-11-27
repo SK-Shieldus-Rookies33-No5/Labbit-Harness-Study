@@ -15,13 +15,16 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from base_harness.errors import RevisionReadError
+from base_harness.settlement import canonical
 from base_harness.types import CSV_COLUMNS
 
+from .approval_validation import APPROVAL_REPORT_SCHEMA
 from .exporter import _dump_json_bytes, _write_zip_member, sanitize_csv_cell, sanitize_zip_token
 from .revision_view import load_revision_view, open_directory
 
 TRACE_SCHEMA = "base-harness-revision-trace-1"
 ZIP_SCHEMA = "base-harness-revision-export-1"
+APPROVAL_TRACE_SCHEMA = "base-harness-revision-trace-2"
 
 
 def _csv_bytes(records: list[dict]) -> bytes:
@@ -142,6 +145,29 @@ def _zip_bytes(trace: dict, limit: int) -> bytes:
     return buf.getvalue()
 
 
+def _approval_zip_bytes(trace: dict, trace_json: bytes, limit: int) -> bytes:
+    buf = io.BytesIO()
+    expanded = len(trace_json)
+    _check_limit(expanded, limit)
+    with ZipFile(buf, "w") as archive:
+        _write_zip_member(
+            archive, arcname="trace.json", kind="revision_trace",
+            record_id=trace["run_id"], data=trace_json,
+        )
+        index = 0
+        for _, record in sorted(trace["work_records"].items()):
+            for copy in sorted(record["evidence"], key=lambda row: row["key"]):
+                data = canonical(copy["data"]).encode()
+                expanded += len(data)
+                _check_limit(expanded, limit)
+                _write_zip_member(
+                    archive, arcname=f"evidence/{index:04d}.json",
+                    kind="work_evidence", record_id=copy["key"], data=data,
+                )
+                index += 1
+    return buf.getvalue()
+
+
 @contextmanager
 def _child(parent: int, name: str):
     with suppress(FileExistsError):
@@ -227,8 +253,15 @@ def export_report_revision(
                 archive_path=archive_path,
             )
             trace["run_loaded"] = None  # Process residency does not belong to a durable artifact.
-            trace["schema_version"] = TRACE_SCHEMA
-            data = _dump_json_bytes(trace) if fmt == "json" else _zip_bytes(trace, limit)
+            if trace["schema_version"] == APPROVAL_REPORT_SCHEMA:
+                trace["schema_version"] = APPROVAL_TRACE_SCHEMA
+                trace_json = _dump_json_bytes(trace)
+                data = (
+                    trace_json if fmt == "json" else _approval_zip_bytes(trace, trace_json, limit)
+                )
+            else:
+                trace["schema_version"] = TRACE_SCHEMA
+                data = _dump_json_bytes(trace) if fmt == "json" else _zip_bytes(trace, limit)
             _check_limit(len(data), limit)
             suffix = "json" if fmt == "json" else "evidence.zip"
             try:

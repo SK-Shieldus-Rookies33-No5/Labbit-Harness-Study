@@ -100,6 +100,20 @@ def _decode_json(data: bytes) -> dict[str, Any]:
     return obj
 
 
+def _json_equal(left: object, right: object) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
 def _unique_keys(pairs: list) -> dict:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -478,6 +492,35 @@ def _file_error(exc: OSError) -> RevisionReadError:
     return _invalid()
 
 
+@contextmanager
+def _sqlite_revision_snapshot(archive):
+    from base_harness.run_db import APPROVAL_WORKFLOW_VERSION
+    from base_harness.settlement import VERSION as V2_RULESET
+
+    from .approval_revision_read import sqlite_revision_ruleset
+
+    with archive.connect(private_read=True) as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        ruleset = sqlite_revision_ruleset(db)
+        if ruleset not in (None, V2_RULESET, APPROVAL_WORKFLOW_VERSION):
+            raise RevisionReadError(422, "revision_schema_unsupported")
+        yield db, ruleset
+
+
+def load_archive_revision_history(archive):
+    """Use the structured approval snapshot while preserving the legacy CLI metadata."""
+    from base_harness.run_db import APPROVAL_WORKFLOW_VERSION
+
+    from .approval_revision_read import read_approval_revision_history
+
+    with _sqlite_revision_snapshot(archive) as (db, ruleset):
+        if ruleset == APPROVAL_WORKFLOW_VERSION:
+            return read_approval_revision_history(db)
+    rows = archive.history(archive.run_id())
+    return {"current_revision": rows[-1]["revision"] if rows else None, "revisions": rows}
+
+
 def load_revision_view(
     run_dir: Path,
     run_id: str,
@@ -493,7 +536,9 @@ def load_revision_view(
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
-        from base_harness.run_db import MAX_REPORT, NAME, RunDB
+        from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, NAME, RunDB
+
+        from .approval_revision_read import read_approval_revision_view
 
         path = Path(".") if run_fd is not None else run_dir
         from contextlib import ExitStack
@@ -503,6 +548,12 @@ def load_revision_view(
             archive = RunDB(archive_path or run_dir / NAME)
             legacy_dir = None
             if archive.path.exists():
+                with _sqlite_revision_snapshot(archive) as (db, ruleset):
+                    if ruleset == APPROVAL_WORKFLOW_VERSION:
+                        return read_approval_revision_view(
+                            db, run_id, revision, item_id, loaded, input_limit,
+                            expand_items=expand_items,
+                        )
                 history = {
                     "run_id": archive.run_id(),
                     "schema_version": REPORT_HISTORY_SCHEMA_VERSION,
@@ -536,7 +587,10 @@ def load_revision_view(
                     raise RevisionReadError(404, "revision_not_found")
                 meta = metas[revision]
                 return _view(
-                    archive.report(run_id, "json", revision, limit=input_limit or MAX_REPORT)
+                    archive.report(
+                        run_id, "json", revision, limit=input_limit or MAX_REPORT,
+                        validate_traffic=True,
+                    )
                     if legacy_dir is None
                     else _archive_bytes(legacy_dir, run_dir, meta, input_limit),
                     meta,
