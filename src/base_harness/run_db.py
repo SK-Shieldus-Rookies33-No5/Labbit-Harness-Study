@@ -748,20 +748,35 @@ def _bounded(data, limit):
     return data
 
 
+class RunReportNotPublished(KeyError):
+    """The archive exists and its current publication head is empty."""
+
+
 class RunDB:
-    def __init__(self, path, *, live=False):
+    def __init__(self, path, *, live=False, standalone=False):
         self.path = Path(path)
         self.live = live
+        self._standalone = standalone
+
+    def _has_sidecars(self):
+        return any(
+            os.path.lexists(f"{self.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
+        )
 
     @contextmanager
     def connect(self, *, write=False, live=False, private_read=False, deadline=None):
-        active = active_connection(self.path)
+        if self._standalone and (write or live or self.live):
+            raise ValueError("standalone archives require read-only connections")
+        active = None if self._standalone else active_connection(self.path)
         if active is not None:
             yield active
             return
-        if self.path.parent.is_symlink() or any(
-            Path(str(self.path) + suffix).is_symlink()
-            for suffix in ("", "-wal", "-shm", "-journal")
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise ValueError("unsafe run database path")
+        if self._standalone and self._has_sidecars():
+            raise TrafficStoreBusy("standalone archive snapshot required")
+        if not self._standalone and any(
+            Path(f"{self.path}{suffix}").is_symlink() for suffix in ("-wal", "-shm", "-journal")
         ):
             raise ValueError("unsafe run database path")
         journal = Path(f"{self.path}-journal")
@@ -777,7 +792,7 @@ class RunDB:
         before = None
         if not (write or live or self.live):
             baseline = self.path.stat()
-            if private_read:
+            if private_read and not self._standalone:
                 wal = Path(f"{self.path}-wal")
                 try:
                     wal_size = wal.stat().st_size
@@ -790,7 +805,7 @@ class RunDB:
                         with RunDB(copy).connect(deadline=deadline) as db:
                             yield db
                     return
-            if private_read or not any(
+            if self._standalone or private_read or not any(
                 Path(str(self.path) + s).exists() for s in ("-wal", "-journal")
             ):
                 before = baseline
@@ -816,7 +831,9 @@ class RunDB:
                     after = self.path.stat()
                 except FileNotFoundError as exc:
                     raise TrafficStoreBusy("archive replaced during snapshot read") from exc
-                if (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns) != (
+                if (self._standalone and self._has_sidecars()) or (
+                    before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns
+                ) != (
                     after.st_dev,
                     after.st_ino,
                     after.st_size,
@@ -1401,6 +1418,10 @@ class RunDB:
                 (MAX_REPORT, revision),
             ).fetchone()
             if row is None:
+                if revision is None and db.execute("SELECT head FROM archive").fetchone() == (
+                    None,
+                ):
+                    raise RunReportNotPublished("report revision not published")
                 raise KeyError("report revision not published")
             if row[0] is None:
                 raise ValueError("report exceeds read limit")

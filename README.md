@@ -15,6 +15,8 @@
 | [prompts/](prompts/README.md) | 시스템 프롬프트 원문 (`base_harness.prompts.load_prompt`) |
 | `runs/` | 생성되는 산출물 (git 비추적) |
 | `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
+| [artex-web/](docs/artex-ui.md#전체-artex-ui-시작하기) | 로컬 Artex 대시보드, 작업 추적, 모델 프로필 설정 |
+| [web/](docs/artex-ui.md#실제-하네스-보관본-연결하기) | 실행 목록·보고서·활동·마스킹 트래픽·인텐트 그래프를 보는 조회 전용 UI |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/runtime/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/runtime/planner.md), [traffic](docs/api/traffic.md), [reporter](docs/api/reporter.md), [server](docs/api/server.md), [adapters](docs/runtime/adapters.md), [backend-example](docs/api/backend-example.md), [day4-integration-contract](docs/engineering/day4-integration-contract.md) |
@@ -29,6 +31,8 @@ uv run run-plan check experiments/local-baseline.json
                                                            # 실험 설정 검증 + 마스킹된 유효 설정 출력 (모델·네트워크 없음)
 uv run python app.py check experiments/local-baseline.json # 루트 진입점으로 설정 검증
 ```
+
+Artex UI는 `npm --prefix artex-web run dev`로 시작한다. 최초 의존성 설치, 운영 빌드, 로컬 작업 관리와 게시된 실행 기록을 연결하는 방법은 [Artex UI 사용법](docs/artex-ui.md)에 있다.
 
 모델이 필요한 실행(선택)의 준비물:
 

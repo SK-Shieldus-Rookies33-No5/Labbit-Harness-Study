@@ -1440,7 +1440,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {
                 "run_id": page.run_id,
-                "events": [_serialize_event(ev) for ev in page.events],
+                "events": [self._event_payload(ev, run_id) for ev in page.events],
                 "next_cursor": page.next_cursor,
                 "has_more": page.has_more,
             },
@@ -1470,11 +1470,17 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             else 0
         )
 
+    def _event_payload(self, event: EngineEvent, run_id: str) -> dict[str, Any]:
+        return _serialize_event(event)
+
+    def _validate_stream_start(self, run_id: str, cursor: int) -> None:
+        self.server.manager.get_snapshot(run_id)
+
     def _handle_stream_events(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query, {"after_seq", "cursor", "intent_id"})
         cursor = self._parse_stream_cursor(query)
         intent_id = self._query_one(query, "intent_id") or None
-        self.server.manager.get_snapshot(run_id)
+        self._validate_stream_start(run_id, cursor)
         if not self.server.stream_sem.acquire(blocking=False):
             raise _HttpApiError(
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -1567,13 +1573,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 self.server.stop_event.wait(
                     min(cfg.stream_poll_interval_s, max(0.005, deadline - now))
                 )
-        except (
-            BrokenPipeError,
-            ConnectionResetError,
-            ConnectionAbortedError,
-            TimeoutError,
-            OSError,
-        ):
+        except Exception:
+            # The HTTP response has started. A read or transport failure ends the
+            # stream without a terminal frame or a second HTTP response.
             return
         finally:
             self.server.stream_sem.release()
@@ -1615,20 +1617,24 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         deadline: float,
     ) -> tuple[int, bool, bool, bool]:
         batch_limit = min(limit, 32)
-        page = self.server.manager.get_events(
-            run_id, after_seq=cursor, limit=batch_limit, intent_id=intent_id
-        )
+        page = self._stream_page(run_id, cursor, batch_limit, intent_id)
         for ev in page.events:
             if self.server.stop_event.is_set() or self._is_client_disconnected():
                 return cursor, False, False, True
             if time.monotonic() >= deadline:
                 return cursor, True, True, False
             self._set_remaining_socket_timeout(deadline)
-            self._write_sse_frame(ev.event, _serialize_event(ev), event_id=ev.seq)
+            payload = self._event_payload(ev, run_id)
+            self._write_sse_frame(payload["event"], payload, event_id=ev.seq)
             cursor = ev.seq
         if time.monotonic() >= deadline:
             return cursor, page.has_more, True, False
         return cursor, page.has_more, False, False
+
+    def _stream_page(self, run_id, cursor, limit, intent_id):
+        return self.server.manager.get_events(
+            run_id, after_seq=cursor, limit=limit, intent_id=intent_id
+        )
 
     def _write_sse_frame(self, event_name: str, data: Mapping[str, Any], *, event_id: int) -> None:
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -1944,6 +1950,8 @@ class LocalRunServer:
     Caller retains ownership of `manager` by default (`owns_manager=False`).
     """
 
+    _handler_class = _RunHttpHandler
+
     def __init__(
         self,
         manager: RunManager | RunManagerProtocol,
@@ -2005,7 +2013,7 @@ class LocalRunServer:
             self._stop_event.clear()
             httpd = _BoundedHTTPServer(
                 (self._config.host, self._config.port),
-                _RunHttpHandler,
+                self._handler_class,
                 manager=self._manager,
                 config=self._config,
                 exporter=self._exporter,

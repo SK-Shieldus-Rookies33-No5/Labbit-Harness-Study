@@ -533,6 +533,7 @@ def load_revision_view(
     input_limit: int | None = None,
     receipt_public_key: bytes | None = None,
     archive_path: Path | None = None,
+    standalone: bool = False,
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
@@ -545,7 +546,7 @@ def load_revision_view(
 
         with ExitStack() as stack:
             parent = stack.enter_context(open_directory(path, parent_fd=run_fd))
-            archive = RunDB(archive_path or run_dir / NAME)
+            archive = RunDB(archive_path or run_dir / NAME, standalone=standalone)
             legacy_dir = None
             if archive.path.exists():
                 with _sqlite_revision_snapshot(archive) as (db, ruleset):
