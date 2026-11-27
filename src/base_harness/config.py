@@ -66,7 +66,7 @@ class ModelConfig:
     api_key: str = field(default="lm-studio", repr=False)
     timeout_s: float = 600.0
     temperature: float = 0.0
-    max_output_tokens: int = 2048
+    max_output_tokens: int | None = None
     reasoning_effort: str = "none"  # 빈 문자열이면 요청에 넣지 않는다
     max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
@@ -406,9 +406,9 @@ def _provider_number(
     return float(value)
 
 
-def _provider_integer(
-    document: Mapping[str, object], where: str, key: str, default: int, *, minimum: int
-) -> int:
+def _provider_integer[T](
+    document: Mapping[str, object], where: str, key: str, default: T, *, minimum: int
+) -> int | T:
     if key not in document:
         return default
     value = document[key]
