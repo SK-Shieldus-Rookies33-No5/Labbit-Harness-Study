@@ -102,7 +102,7 @@ def closed_archive(
                                      if populated else []},
     }).encode() + b"\n"
     if published:
-        if mode == "approval-workflow-v1":
+        if mode in ("approval-workflow-v1", "reviewed-evidence-v1"):
             _seed_approval_revision(archive, 0, report, MARKDOWN)
         else:
             archive.publish(RUN, 0, {"revision": 0, "run_id": RUN}, report, MARKDOWN, previous=None)
@@ -133,8 +133,9 @@ def stored_state(path):
 
 
 @pytest.mark.parametrize(("populated", "journal_mode"), [(False, "delete"), (True, "wal")])
-def test_approval_traffic_rejects_direct_and_delayed_writes(tmp_path, populated, journal_mode):
-    archive, _ = closed_archive(tmp_path, populated=populated, published=populated)
+@pytest.mark.parametrize("mode", ["approval-workflow-v1", "reviewed-evidence-v1"])
+def test_frozen_traffic_rejects_direct_and_delayed_writes(tmp_path, populated, journal_mode, mode):
+    archive, _ = closed_archive(tmp_path, populated=populated, published=populated, mode=mode)
     with closing(sqlite3.connect(archive.path, isolation_level=None)) as db:
         assert db.execute(f"PRAGMA journal_mode={journal_mode}").fetchone() == (journal_mode,)
     before, state = file_bytes(archive.path), stored_state(archive.path)
@@ -187,7 +188,8 @@ def test_v2_traffic_still_writes_fixed_record(tmp_path, mode, deferred):
         ]
 
 
-def test_open_traffic_rechecks_committed_ruleset_under_append_lock(tmp_path):
+@pytest.mark.parametrize("mode", ["approval-workflow-v1", "reviewed-evidence-v1"])
+def test_open_traffic_rechecks_committed_ruleset_under_append_lock(tmp_path, mode):
     archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
     with (
         TrafficStore(archive.path) as store,
@@ -203,7 +205,7 @@ def test_open_traffic_rechecks_committed_ruleset_under_append_lock(tmp_path):
 
         store._conn.set_trace_callback(at_begin)
         owner.execute("BEGIN IMMEDIATE")
-        owner.execute("UPDATE runs SET version='approval-workflow-v1'")
+        owner.execute("UPDATE runs SET version=?", (mode,))
         future = pool.submit(append_public_traffic, store)
         try:
             assert entering_lock.wait(timeout=5)
@@ -219,14 +221,15 @@ def test_open_traffic_rechecks_committed_ruleset_under_append_lock(tmp_path):
         assert append_public_traffic(store).seq == 1
 
 
-def test_delayed_traffic_detects_approval_committed_only_in_live_wal(tmp_path):
+@pytest.mark.parametrize("mode", ["approval-workflow-v1", "reviewed-evidence-v1"])
+def test_delayed_traffic_detects_frozen_ruleset_committed_only_in_live_wal(tmp_path, mode):
     archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
     with (
         TrafficStore(archive.path, open_on_append=True) as store,
         closing(sqlite3.connect(archive.path, isolation_level=None)) as owner,
     ):
         main = archive.path.read_bytes()
-        owner.execute("UPDATE runs SET version='approval-workflow-v1'")
+        owner.execute("UPDATE runs SET version=?", (mode,))
         before = file_bytes(archive.path)
         assert archive.path.read_bytes() == main
         assert before["run.sqlite3-wal"]

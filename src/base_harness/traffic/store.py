@@ -265,7 +265,7 @@ def _is_approval_archive(db: sqlite3.Connection) -> bool:
 
 
 def _require_general_traffic_write(db: sqlite3.Connection) -> None:
-    if _is_approval_archive(db):
+    if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, "reviewed-evidence-v1"):
         raise TrafficSchemaError("revision_schema_unsupported")
 
 
