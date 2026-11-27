@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from base_harness.app import Harness, ReportReviewCoordinator, ReviewInvocation
+from base_harness.capture_generation import capture_generation
 from base_harness.config import HarnessConfig
 from base_harness.errors import (
     RevisionReadError,
@@ -165,18 +166,25 @@ def test_approval_traffic_rejects_write_before_repairing_missing_schema(tmp_path
     assert file_bytes(archive.path) == before
 
 
-@pytest.mark.parametrize(("mode", "deferred"), [("csv-summary-v2", False), (None, True)])
-def test_v2_traffic_still_writes_fixed_record(tmp_path, mode, deferred):
+@pytest.mark.parametrize(("mode", "deferred", "drop_runs"), [
+    ("csv-summary-v2", False, False), (None, True, False), (None, True, True),
+])
+def test_v2_traffic_still_writes_fixed_record(tmp_path, mode, deferred, drop_runs):
     archive, _ = closed_archive(tmp_path, mode=mode, damage="report-only")
     with closing(sqlite3.connect(archive.path, isolation_level=None)) as db:
         assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
         if mode is not None:
-            db.execute("INSERT INTO runs(run,version) VALUES ('other','approval-workflow-v1')")
+            db.execute("INSERT INTO runs(run,version) VALUES ('other','reviewed-evidence-v1')")
+        if drop_runs:
+            db.execute("DROP TABLE runs")
+    generation = capture_generation(archive.path)
     with TrafficStore(archive.path, open_on_append=deferred) as store:
         first = append_public_traffic(store)
         with pytest.raises(ValueError, match="duplicate traffic entry"):
             append_public_traffic(store)
         assert store.search(run_id=RUN) == (first,)
+    assert generation.current() == 1
+    assert set(file_bytes(archive.path)) == {archive.path.name}
     with closing(sqlite3.connect(archive.path)) as db:
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert db.execute("SELECT seq,run_id,worker_run_id,transaction_id,created_at "
@@ -243,6 +251,207 @@ def test_delayed_traffic_detects_frozen_ruleset_committed_only_in_live_wal(tmp_p
         assert owner.execute("SELECT * FROM capture_script_elements").fetchall() == []
         owner.execute("UPDATE runs SET version='csv-summary-v2'")
         assert append_public_traffic(store).seq == 1
+
+
+def assert_denied_wal_preserved(archive, before, generation):
+    current = file_bytes(archive.path)
+    assert set(current) == set(before)
+    # SQLite may update SHM read marks while acquiring the write lock.
+    for name in (archive.path.name, f"{archive.path.name}-wal"):
+        assert current[name] == before[name]
+    with archive.connect(private_read=True) as reader:
+        assert reader.execute("SELECT version FROM runs").fetchone() == ("reviewed-evidence-v1",)
+        assert reader.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert reader.execute("SELECT * FROM capture_script_elements").fetchall() == []
+    assert file_bytes(archive.path) == current
+    assert generation.current() == 0
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_traffic_late_wal_transition_survives_rejected_open(tmp_path, monkeypatch, deferred):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    generation = capture_generation(archive.path)
+    original_main = archive.path.read_bytes()
+    preflight = TrafficStore._check_write_destination
+    before = {}
+
+    def transition_after_preflight(self, path):
+        preflight(self, path)
+        # The competing process commits and releases its locks without checkpointing.
+        subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("UPDATE runs SET version='reviewed-evidence-v1'")
+os._exit(0)
+""", str(path)], check=True, timeout=5)
+        before.update(file_bytes(path))
+        assert before[path.name] == original_main
+        assert before[f"{path.name}-wal"]
+
+    monkeypatch.setattr(TrafficStore, "_check_write_destination", transition_after_preflight)
+    if deferred:
+        with TrafficStore(archive.path, open_on_append=True) as store:
+            with pytest.raises(TrafficSchemaError, match=DENIED):
+                append_public_traffic(store)
+            assert store.search(run_id=RUN) == ()
+    else:
+        with pytest.raises(TrafficSchemaError, match=DENIED):
+            TrafficStore(archive.path)
+    assert_denied_wal_preserved(archive, before, generation)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_traffic_rejection_survives_late_checkpoint(tmp_path, monkeypatch, deferred):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    path = archive.path
+    original_main = path.read_bytes()
+    generation = capture_generation(path)
+    preflight = TrafficStore._check_write_destination
+    peer_state = []
+
+    def checkpoint_after_preflight(self, destination):
+        preflight(self, destination)
+        with closing(sqlite3.connect(path, isolation_level=None)) as peer:
+            peer.execute("UPDATE runs SET version='reviewed-evidence-v1'")
+            pending = file_bytes(path)
+            assert pending[path.name] == original_main
+            assert pending[f"{path.name}-wal"]
+            assert peer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        checkpointed = file_bytes(path)
+        assert set(checkpointed) == {path.name}
+        assert checkpointed[path.name] != original_main
+        peer_state.append(checkpointed[path.name])
+
+    monkeypatch.setattr(TrafficStore, "_check_write_destination", checkpoint_after_preflight)
+    with (
+        pytest.raises(TrafficSchemaError, match=DENIED),
+        TrafficStore(path, open_on_append=deferred) as store,
+    ):
+        append_public_traffic(store)
+
+    after = file_bytes(path)
+    assert peer_state == [after[path.name]]
+    assert set(after) <= {path.name, f"{path.name}-wal", f"{path.name}-shm"}
+    assert not after.get(f"{path.name}-wal")
+    with archive.connect(private_read=True) as reader:
+        assert reader.execute("SELECT version FROM runs").fetchone() == ("reviewed-evidence-v1",)
+        assert reader.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert reader.execute("SELECT * FROM capture_script_elements").fetchall() == []
+    assert file_bytes(path) == after
+    assert generation.current() == 0
+
+
+def test_traffic_busy_then_denied_append_preserves_wal_on_final_close(tmp_path):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    generation = capture_generation(archive.path)
+    original_main = archive.path.read_bytes()
+    with TrafficStore(archive.path) as store:
+        with closing(sqlite3.connect(archive.path, isolation_level=None)) as owner:
+            store._conn.execute("PRAGMA busy_timeout=0")
+            owner.execute("BEGIN IMMEDIATE")
+            owner.execute("UPDATE runs SET version='reviewed-evidence-v1'")
+            with pytest.raises(sqlite3.OperationalError) as busy:
+                append_public_traffic(store)
+            assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            owner.execute("COMMIT")
+        before = file_bytes(archive.path)
+        assert before[archive.path.name] == original_main
+        assert before[f"{archive.path.name}-wal"]
+        with pytest.raises(TrafficSchemaError, match=DENIED):
+            append_public_traffic(store)
+        assert not store._conn.in_transaction
+    assert_denied_wal_preserved(archive, before, generation)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("mode", ["csv-summary-v2", "reviewed-evidence-v1"])
+def test_traffic_close_after_busy_without_retry(tmp_path, deferred, mode):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    path = archive.path
+    original_main = path.read_bytes()
+    generation = capture_generation(path)
+    with TrafficStore(path, open_on_append=deferred) as store:
+        assert append_public_traffic(store).seq == 1
+        with closing(sqlite3.connect(path, isolation_level=None)) as owner:
+            store._conn.execute("PRAGMA busy_timeout=0")
+            owner.execute("BEGIN IMMEDIATE")
+            owner.execute("UPDATE runs SET version=?, current='peer'", (mode,))
+            with pytest.raises(sqlite3.OperationalError) as busy:
+                append_public_traffic(store)
+            assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            owner.execute("COMMIT")
+        before = file_bytes(path)
+        assert before[path.name] == original_main
+        assert before[f"{path.name}-wal"]
+
+    after = file_bytes(path)
+    if mode == "csv-summary-v2":
+        assert set(after) == {path.name}
+        assert after[path.name] != original_main
+    else:
+        assert set(after) == set(before)
+        for name in (path.name, f"{path.name}-wal"):
+            assert after[name] == before[name]
+    with archive.connect(private_read=True) as reader:
+        assert reader.execute("SELECT version, current FROM runs").fetchone() == (mode, "peer")
+        assert reader.execute("SELECT seq, transaction_id FROM traffic_entries").fetchall() == [
+            (1, "new-receipt"),
+        ]
+        assert reader.execute("SELECT seq FROM capture_script_elements").fetchall() == [(1,)]
+    assert file_bytes(path) == after
+    assert generation.current() == 1
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("mode", ["csv-summary-v2", "reviewed-evidence-v1"])
+def test_traffic_close_after_initial_write_lock_is_busy(tmp_path, monkeypatch, deferred, mode):
+    archive, _ = closed_archive(tmp_path, mode="csv-summary-v2")
+    path = archive.path
+    original_main = path.read_bytes()
+    generation = capture_generation(path)
+    initialize = TrafficStore._init_and_verify_schema
+    before = {}
+
+    def initialize_with_competing_writer(self):
+        with closing(sqlite3.connect(path, isolation_level=None)) as owner:
+            self._conn.execute("PRAGMA busy_timeout=0")
+            owner.execute("BEGIN IMMEDIATE")
+            owner.execute("UPDATE runs SET version=?, current='peer'", (mode,))
+            with pytest.raises(sqlite3.OperationalError) as blocked:
+                initialize(self)
+            assert blocked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            owner.execute("COMMIT")
+        before.update(file_bytes(path))
+        assert before[path.name] == original_main
+        assert before[f"{path.name}-wal"]
+        raise blocked.value
+
+    monkeypatch.setattr(TrafficStore, "_init_and_verify_schema", initialize_with_competing_writer)
+    if deferred:
+        with (
+            TrafficStore(path, open_on_append=True) as store,
+            pytest.raises(TrafficSchemaError) as busy,
+        ):
+            append_public_traffic(store)
+    else:
+        with pytest.raises(TrafficSchemaError) as busy:
+            TrafficStore(path)
+    assert busy.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+
+    after = file_bytes(path)
+    if mode == "csv-summary-v2":
+        assert set(after) == {path.name}
+        assert after[path.name] != original_main
+    else:
+        assert set(after) == set(before)
+        for name in (path.name, f"{path.name}-wal"):
+            assert after[name] == before[name]
+    with archive.connect(private_read=True) as reader:
+        assert reader.execute("SELECT version, current FROM runs").fetchone() == (mode, "peer")
+        assert reader.execute("SELECT * FROM traffic_entries").fetchall() == []
+        assert reader.execute("SELECT * FROM capture_script_elements").fetchall() == []
+    assert file_bytes(path) == after
+    assert generation.current() == 0
 
 
 @pytest.mark.parametrize("deferred", [False, True])
