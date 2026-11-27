@@ -431,13 +431,18 @@ class TrafficStore:
 
     def _connect(self, destination: str, *, read_only: bool, memory: bool) -> None:
         def connect() -> sqlite3.Connection:
-            return sqlite3.connect(
+            db = sqlite3.connect(
                 destination,
                 uri=read_only and not memory,
                 timeout=0 if read_only and not memory else 5.0,
                 check_same_thread=False,
                 isolation_level=None,
             )
+            if not read_only and not memory:
+                # A peer can commit a protected ruleset after the read-only preflight.
+                # Closing a rejected writer must preserve those pending WAL frames.
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            return db
 
         self._conn = connect()
         try:
@@ -467,6 +472,8 @@ class TrafficStore:
                     self._conn.close()
                     self._conn = connect()
                 self._init_and_verify_schema()
+                if not memory:
+                    self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
         except Exception as exc:
             self._conn.close()
             if read_only and not memory:
@@ -657,9 +664,13 @@ class TrafficStore:
                 reader.close()
                 if snapshot is not None:
                     snapshot.cleanup()
+            if not self._is_memory:
+                self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 _require_general_traffic_write(self._conn)
+                if not self._is_memory:
+                    self._conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
                 if self._conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
                 ).fetchone() and self._conn.execute(
