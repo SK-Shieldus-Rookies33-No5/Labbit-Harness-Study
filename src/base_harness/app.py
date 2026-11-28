@@ -2355,6 +2355,7 @@ class Harness:
                         guard=proxy_guard,
                         bola_post_gate=run_post_gate,
                         bola_read_gate=run_read_gate,
+                        secret_capture_observer=run_store.observe_proxy_secret_capture,
                         config=effective_proxy_cfg,
                     ).start()
                     active_proxy_url = proxy_server

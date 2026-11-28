@@ -110,6 +110,15 @@ class _RunSecretIndex:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class _ProxySecretCapture:
+    parent_run_id: str
+    method: str
+    url: str
+    request_sha256: str
+    status: int | None
+
+
 class PointerError(LookupError):
     """JSON Pointer가 문서의 값을 가리키지 않는다."""
 
@@ -170,6 +179,9 @@ class TransactionStore:
         # Keep only a capture-presence marker after raw worker records are discarded.
         self._run_capture_workers: dict[str, tuple[str, bool]] = {}
         self._run_secret_indices: dict[str, _RunSecretIndex] = {}
+        # A trusted proxy may fingerprint its raw capture before durable redaction.
+        # Keep only request identity and coverage, never raw proxy data or digests of secrets.
+        self._proxy_secret_captures: dict[tuple[str, str], _ProxySecretCapture] = {}
         # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
         self._references: dict[str, dict[str, Record]] = {}
         self._persisted_references: set[tuple[str, str]] = set()
@@ -321,6 +333,65 @@ class TransactionStore:
         with self._lock:
             self._run_secret_indices.pop(run_id, None)
             self._run_capture_workers.pop(run_id, None)
+            self._proxy_secret_captures = {
+                key: capture for key, capture in self._proxy_secret_captures.items()
+                if capture.parent_run_id != run_id
+            }
+
+    def observe_proxy_secret_capture(
+        self, parent_run_id: str, worker_run_id: str, record: Record
+    ) -> None:
+        """Index a trusted proxy's raw, durably saved capture before it is discarded."""
+        transaction_id = record.get("transaction_id")
+        with self._lock:
+            index = self._run_secret_indices.setdefault(parent_run_id, _RunSecretIndex())
+            if (
+                not isinstance(transaction_id, str) or not transaction_id
+                or not worker_run_id or not parent_run_id
+                or (binding := self._worker_bindings.get(worker_run_id)) is not None
+                and binding[0] != parent_run_id
+                or (worker_run_id, transaction_id) in self._proxy_secret_captures
+            ):
+                index.complete = False
+                return
+            sink = self._durable_sink
+            try:
+                entry = sink.get(
+                    run_id=parent_run_id, worker_run_id=worker_run_id,
+                    transaction_id=transaction_id,
+                ) if sink is not None else None
+                request = record["request"]
+                response = record["response"]
+                execution = record["execution"]
+                digest = execution["proxy_request_sha256"]
+                status = response["status"] if response is not None else None
+                if (
+                    entry is None or entry.source != "proxy"
+                    or entry.method != request["method"]
+                    or entry.url != request["url"]
+                    or entry.status_code != status
+                    or entry.record["execution"]["proxy_request_sha256"] != digest
+                    or not isinstance(digest, str) or len(digest) != 64
+                ):
+                    index.complete = False
+                    return
+                index.add(record)
+                if (
+                    response is None or execution.get("error") is not None
+                    or response.get("body", {}).get("truncated") is not False
+                    or request.get("body", {}).get("truncated") is not False
+                    or "\ufffd" in str(request.get("body", {}).get("text", ""))
+                    or "\ufffd" in str(response.get("body", {}).get("text", ""))
+                ):
+                    index.complete = False
+                self._proxy_secret_captures[(worker_run_id, transaction_id)] = (
+                    _ProxySecretCapture(
+                        parent_run_id, request["method"], request["url"],
+                        digest, status,
+                    )
+                )
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError):
+                index.complete = False
 
     def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
         """Fingerprint browser-login credentials without retaining raw values or adding captures."""
@@ -431,8 +502,28 @@ class TransactionStore:
             if index is None:
                 index = _RunSecretIndex()
                 self._run_secret_indices[parent_run_id] = index
-            index.add(record)
-            if already_proxied or secret_capture_provenance != "raw":
+            proxy_capture = self._proxy_secret_captures.get((run_id, transaction_id))
+            if already_proxied and proxy_capture is not None:
+                try:
+                    index.add_values(harvest_record_secrets((record,), min_length=4))
+                except (TypeError, ValueError, RecursionError, UnicodeError):
+                    index.complete = False
+                request = record.get("request") or {}
+                response = record.get("response")
+                execution = record.get("execution") or {}
+                proxy_matches = (
+                    proxy_capture.parent_run_id == parent_run_id
+                    and proxy_capture.method == request.get("method")
+                    and proxy_capture.url == request.get("url")
+                    and proxy_capture.request_sha256 == execution.get("prepared_request_sha256")
+                    and proxy_capture.status == (
+                        response.get("status") if isinstance(response, dict) else None
+                    )
+                )
+            else:
+                index.add(record)
+                proxy_matches = False
+            if (already_proxied and not proxy_matches) or secret_capture_provenance != "raw":
                 # The proxy captured the actual wire request first. This tool record
                 # can lack proxy-visible credentials, including injected auth headers.
                 # Sanitized and unattested records also cannot certify raw secrets.

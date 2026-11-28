@@ -94,6 +94,7 @@ class ProxyCookieObservation:
 
 
 CookieHandoff = Callable[[ProxyCookieObservation], None]
+SecretCaptureObserver = Callable[[str, str, dict[str, Any]], None]
 
 
 class ProxyConfigError(TrafficError, ValueError):
@@ -397,6 +398,7 @@ class _ProxyState:
         default_intent_id: str,
         default_worker_run_id: str,
         cookie_handoff: CookieHandoff | None,
+        secret_capture_observer: SecretCaptureObserver | None,
         network_budget: _NetworkRequestBudget | None,
         bola_post_gate: BolaPostGate | None,
         bola_read_gate: BolaReadGate | None,
@@ -408,6 +410,7 @@ class _ProxyState:
         self.has_host_allowlist = has_host_allowlist
         self.guard = guard
         self.cookie_handoff = cookie_handoff
+        self.secret_capture_observer = secret_capture_observer
         self.network_budget = network_budget
         self.bola_post_gate = bola_post_gate
         self.bola_read_gate = bola_read_gate
@@ -1082,6 +1085,14 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(409, str(exc))
             return
 
+        # The durable row is redacted. Fingerprint raw values while they still
+        # exist in this handler; a missing callback keeps inventory fail-closed.
+        if state.secret_capture_observer is not None:
+            with suppress(Exception):
+                state.secret_capture_observer(
+                    effective_run_id, effective_worker_run_id, record,
+                )
+
         # The durable traffic record is redacted. An explicitly configured,
         # run-local handoff may inspect a successful request before the raw
         # headers leave this handler; it must never alter proxy forwarding.
@@ -1171,6 +1182,7 @@ class HttpForwardProxy:
         worker_run_id: str = "",
         config: ProxyConfig | None = None,
         cookie_handoff: CookieHandoff | None = None,
+        secret_capture_observer: SecretCaptureObserver | None = None,
         network_budget: _NetworkRequestBudget | None = None,
         bola_post_gate: BolaPostGate | None = None,
         bola_read_gate: BolaReadGate | None = None,
@@ -1210,6 +1222,7 @@ class HttpForwardProxy:
             default_intent_id=intent_id,
             default_worker_run_id=worker_run_id,
             cookie_handoff=cookie_handoff,
+            secret_capture_observer=secret_capture_observer,
             network_budget=network_budget,
             bola_post_gate=bola_post_gate,
             bola_read_gate=bola_read_gate,
