@@ -941,9 +941,11 @@ class Harness:
         ):
             raise ValueError("reviewer verification requires a 32-byte Ed25519 public key")
         if (
-            observed_post_cases or observed_post_grant_reviewer or observed_post_source_pinner
+            observed_post_cases or observed_post_grant_reviewer
             or observed_post_case_reviewer or observed_post_audit_public_key
             or observed_post_server_audit_reviewer
+            or (observed_post_source_pinner is not None
+                and operator_post_review_provider is None)
         ) and bola_post_gate is None:
             raise ValueError("observed POST cases require the exact sender/proxy gate")
         if (operator_post_reviews is not None or operator_post_review_provider is not None) and (
