@@ -26,8 +26,7 @@ be blank, and a changed list can also be normal application behavior.
 - `FAIL`: The verifier found a stable HTTP response difference between the true and false
   cases, with the true case matching the baseline and restoration. Report the response
   feature that differed. The result alone does not establish which SQL expression the
-  database evaluated or whether data was disclosed. If source or DB traces do not connect
-  the difference to SQL execution, say that the cause remains unverified.
+  database evaluated or whether data was disclosed.
 - `PASS`: The verifier found no true/false difference in the selected response feature
   for this input and request context. It does not rule out SQLi in other contexts.
 - `REVIEW`: The verifier could not decide because the evidence was missing, unstable,
@@ -36,3 +35,22 @@ be blank, and a changed list can also be normal application behavior.
 
 The verifier ignores response timing. Its verdict applies only to the Boolean response
 comparison; it does not establish results for other techniques.
+
+**Attribution of an observed HTTP difference**
+
+- Use approved existing evidence. When available, cite a dependable link between the
+  HTTP transaction, the corresponding application event, and the relevant DB call,
+  such as a request or trace ID whose provenance and scope are known. Explain how the
+  evidence connects the call's outcome to the response feature that changed. A nearby
+  timestamp or a matching ID that only shows the request reached a DB call is insufficient
+  to explain the difference. The harness has no default access to server logs or the database.
+- Report the observed difference with an unverified cause if the request cannot be
+  dependably linked to the relevant DB call, or if the evidence fails to connect the
+  call's outcome to the changed response feature even when the request and call can be
+  linked. Note plausible alternatives supported by the context, such as input validation,
+  filtering, caching, or ordinary application branching. A construction defect established
+  in source can coexist with an unverified cause for the HTTP difference.
+- For a claim about SQL structure, cite source that shows how external input reaches SQL
+  construction and the final DB call, or a trustworthy DB-call record that distinguishes
+  statement structure from bound values. A rendered log line may combine the two for display.
+  A guessed query supplies no evidence about what the database executed.

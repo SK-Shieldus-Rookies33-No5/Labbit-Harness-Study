@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-28 21:15 KST (UTC+09:00)
+수정 일시: 2026-11-28 22:37 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -126,6 +126,13 @@
 - **증거 인계:** 원본은 수집 워커의 실행 트래픽 저장소에 남는다. 플래너는 이전 워커 요약에서 출처 intent·워커·트랜잭션 ID를 골라 후속 작업 지시에 쓰고, 후속 워커는 배정된 읽기 전용 도구가 반환한 마스킹 사본의 출처를 대조한다. 요약 인용은 신규 캡처나 기존 Finding의 증거 갱신을 뜻하지 않는다.
 - **독립 검토:** Claude 설계 검토의 지적(직접 노출과 간접 신호 분리, 미확인 기준, 운영자 표본 승인)을 반영했다. 이후 변경분의 별도 구현 검토에서 확인한 플래너·README 표본 기준 누락과 양쪽 스킬의 참조 필드·신호 귀속 불일치를 수정했고, Claude가 최종 문구를 승인했다.
 - **검증:** Linux, Python 3.12.14에서 `.venv/bin/python -m pytest -o addopts='' -q tests/test_prompts.py tests/test_cross_worker_traffic.py` 58건 통과. 프롬프트 로드·문구 계약과 모의 HTTP 환경에서의 참조·출처 검증을 확인했다. 실제 모델의 SQLi 과제 위임과 실대상 실행은 미검증이다.
+
+### 11월 28일 — SQLi 응답 차이의 원인과 직접 노출 판정 기준 보완
+
+기준 `6e22867`. Codex GPT-6.2 Sol이 [OWASP의 이벤트 상관관계 지침](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#event-attributes), [NIST SP 800-115 §7.3–7.4, §8.2](https://csrc.nist.gov/pubs/sp/800/115/final), [MITRE CWE-89](https://cwe.mitre.org/data/definitions/89.html)를 하네스의 증거 계약과 대조했다. 기존 자료를 검토하는 워커가 HTTP 관찰, SQL 실행 원인, 직접 노출을 각각 어떤 근거로 보고할 수 있는지 [Boolean 판정 프롬프트](../../prompts/tools/sqli/blind_verdict.md)와 [증거 프롬프트](../../prompts/tools/sqli/evidence.md)에 명시했다.
+
+- **독립 검토:** Claude가 같은 기준에서 설계와 구현을 별도로 검토했다. 설계는 승인했고, 구현에는 비교 캡처·결함 경로 연결 누락 시 `미확인` 처리, DB 호출 결과와 응답 간 연결이 없을 때의 원인 미확인 처리, 읽기 전용 인용이 새 HTTP 캡처가 아니라는 표현을 요청했다. Codex가 세 항목을 반영했고 Claude가 수정본을 승인했다.
+- **검증:** Linux에서 Codex가 `git diff --check`와 `.venv/bin/python -m pytest -o addopts='' -q tests/test_prompts.py tests/test_cross_worker_traffic.py`를 실행해 통과했다(58건, 모의 HTTP). Claude의 첫 검토에서 `uv run --offline pytest -q tests/test_prompts.py`도 통과했다(33건). 실대상 원인 확인과 실제 모델이 영문 프롬프트와 한국어 스킬을 일관되게 해석하는지는 미검증이다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 
