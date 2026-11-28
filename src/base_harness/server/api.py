@@ -229,6 +229,7 @@ def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     for artifact in payload.get("worker_artifacts", {}).values():
         if isinstance(artifact, dict) and isinstance(artifact.get("result"), dict):
             artifact["result"].pop("verified_xss_executions", None)
+            artifact["result"].pop("verified_file_download_executions", None)
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code

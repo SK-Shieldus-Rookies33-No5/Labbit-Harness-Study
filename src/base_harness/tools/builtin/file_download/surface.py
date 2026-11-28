@@ -13,6 +13,8 @@ from base_harness.redaction import is_sensitive_name
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .coverage import VerifiedDownloadSurfaces, surface_keys
+
 
 @dataclass(frozen=True)
 class MutationPoint:
@@ -106,7 +108,9 @@ def inspect_download_url(url: str) -> tuple[MutationPoint, ...]:
     return tuple(result)
 
 
-def file_download_find_candidates_tool(store: TransactionStore) -> ToolSpec:
+def file_download_find_candidates_tool(
+    store: TransactionStore, coverage: VerifiedDownloadSurfaces | None = None
+) -> ToolSpec:
     """Find actual downloads in same-worker HTTP evidence, without exposing file values."""
 
     def find(arguments: dict, context: ToolContext) -> ToolOutput:
@@ -142,7 +146,18 @@ def file_download_find_candidates_tool(store: TransactionStore) -> ToolSpec:
             except (KeyError, TypeError, ValueError):
                 rejected.append({"transaction_id": cid, "reason": "uninspectable_download_url"})
                 continue
-            if points:
+            available = [
+                p for p in points
+                if coverage is None
+                or not coverage.covered(
+                    store, context.run_id, *surface_keys(record, p.location, p.parameter)
+                )
+            ]
+            if points and not available:
+                rejected.append(
+                    {"transaction_id": cid, "reason": "equivalent_surface_already_verified"}
+                )
+            elif available:
                 candidates.append(
                     {
                         "baseline_transaction_id": cid,
@@ -159,7 +174,7 @@ def file_download_find_candidates_tool(store: TransactionStore) -> ToolSpec:
                                 ),
                                 "basis": p.basis,
                             }
-                            for p in points
+                            for p in available
                         ],
                         "confirmed_selector": False,
                     }

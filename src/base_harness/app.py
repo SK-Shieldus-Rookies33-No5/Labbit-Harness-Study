@@ -857,6 +857,7 @@ class Harness:
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                     trusted_xss_verifiers=self._custom_tools is None,
+                    trusted_file_download_verifiers=self._custom_tools is None,
                 )
                 result = loop.run(
                     task,
@@ -1489,6 +1490,7 @@ class Harness:
                 candidate_policy=scoped_policy,
                 document_hashes=spec.document_hashes,
                 trusted_xss_verifiers=False,
+                trusted_file_download_verifiers=False,
                 provider_keys=capture.keys if capture is not None else (),
             )
             return _ResourceScopedEngine(
@@ -1570,6 +1572,7 @@ class Harness:
                 self._worker_auth_header[0] if self._worker_auth_header is not None else None
             ),
             trusted_xss_verifiers=True,
+            trusted_file_download_verifiers=True,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -2204,6 +2207,7 @@ class _LoopIntentWorker:
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
+        trusted_file_download_verifiers: bool = False,
         provider_keys: Sequence[str] = (),
     ) -> None:
         self._snapshot = snapshot
@@ -2221,6 +2225,7 @@ class _LoopIntentWorker:
         self._document_hashes = dict(document_hashes or {})
         self._experiment_auth_name = experiment_auth_name
         self._trusted_xss_verifiers = trusted_xss_verifiers
+        self._trusted_file_download_verifiers = trusted_file_download_verifiers
         self._provider_keys = provider_keys
 
     def enable_operator_php_session(self, origin: str) -> None:
@@ -2332,6 +2337,7 @@ class _LoopIntentWorker:
                     system_prompt=system_prompt,
                     output_guard=self._output_guard,
                     trusted_xss_verifiers=self._trusted_xss_verifiers,
+                    trusted_file_download_verifiers=self._trusted_file_download_verifiers,
                 )
                 result = _mask_worker_result(
                     loop.run(
@@ -2354,6 +2360,7 @@ class _LoopIntentWorker:
                 ),
                 findings=(),
                 verified_xss_executions=(),
+                verified_file_download_executions=(),
                 error="document_worker_failed" if result.error else "",
             )
             sink.records.clear()

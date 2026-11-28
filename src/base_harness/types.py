@@ -271,6 +271,15 @@ class VerifiedXssExecution:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedFileDownloadExecution:
+    """Code-owned verifier result tied to ordered HTTP calls in one worker."""
+
+    verifier_call_id: str
+    finding_index: int
+    evidence_call_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """Agent Loop 1회 실행의 결과. Reporter의 입력이다."""
 
@@ -290,6 +299,7 @@ class RunResult:
     # Internal provenance from a deterministic XSS verifier. This is not a
     # model-authored finding or a public report field.
     verified_xss_executions: tuple[VerifiedXssExecution, ...] = ()
+    verified_file_download_executions: tuple[VerifiedFileDownloadExecution, ...] = ()
 
 
 # --------------------------------------------------------------------------- 이벤트

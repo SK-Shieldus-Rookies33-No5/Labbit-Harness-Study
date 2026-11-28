@@ -32,6 +32,7 @@ from base_harness.types import (
     ToolResult,
     ToolStatus,
     Verdict,
+    VerifiedFileDownloadExecution,
     VerifiedXssExecution,
 )
 
@@ -70,6 +71,9 @@ class _RunState:
     evidence_ids: set[str] = field(default_factory=set)
     successful_tool_names: dict[str, str] = field(default_factory=dict)
     verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
+    verified_file_download_executions: list[VerifiedFileDownloadExecution] = field(
+        default_factory=list
+    )
     repeats: dict[tuple[str, str], int] = field(default_factory=dict)
     usage: dict[str, int] = field(default_factory=dict)
     model: str = ""
@@ -97,6 +101,7 @@ class AgentLoop:
         output_guard: OutputGuard | None = None,
         clock: Callable[[], datetime] = _utc_now,
         trusted_xss_verifiers: bool = False,
+        trusted_file_download_verifiers: bool = False,
     ) -> None:
         self._model = model
         self._catalog = catalog
@@ -108,6 +113,7 @@ class AgentLoop:
         self._clock = clock
         # Only the code-owned default tool registry may attest verifier findings.
         self._trusted_xss_verifiers = trusted_xss_verifiers
+        self._trusted_file_download_verifiers = trusted_file_download_verifiers
 
     def run(
         self,
@@ -353,9 +359,58 @@ class AgentLoop:
                         evidence_call_ids=tuple(ref.call_id for ref in finding.evidence),
                     )
                 )
+            if self._trusted_file_download_verifiers and self._verified_file_download_execution(
+                state, call, result, finding
+            ):
+                state.verified_file_download_executions.append(
+                    VerifiedFileDownloadExecution(
+                        verifier_call_id=call.id,
+                        finding_index=len(state.findings),
+                        evidence_call_ids=tuple(call.arguments["transaction_ids"]),
+                    )
+                )
             state.findings.append(finding)
             self._sink.emit(EventType.FINDING, call_id=call.id, finding=finding)
         return result
+
+    @staticmethod
+    def _verified_file_download_execution(
+        state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> bool:
+        """Attest a code-owned download verifier and its same-worker HTTP evidence."""
+        args = call.arguments
+        if (
+            call.name != "file_download_verify"
+            or not isinstance(args, dict)
+            or set(args) != {"transaction_ids"}
+            or result.call_id != call.id
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or result.truncated
+            or len(result.findings) != 1
+            or finding.check != "file-download-path-traversal"
+            or finding.verdict not in {Verdict.FAIL, Verdict.PASS}
+            or finding.missing_evidence
+        ):
+            return False
+        ids = args["transaction_ids"]
+        if (
+            not isinstance(ids, list)
+            or len(ids) < 3
+            or any(not isinstance(value, str) or not value for value in ids)
+            or len(set(ids)) != len(ids)
+            or list(dict.fromkeys(ref.call_id for ref in finding.evidence)) != ids
+            or any(state.successful_tool_names.get(value) not in {"http_request", "http_send"}
+                   for value in ids)
+            or "file_download_find_candidates" not in state.successful_tool_names.values()
+            or "file_download_plan" not in state.successful_tool_names.values()
+        ):
+            return False
+        try:
+            return json.loads(result.content) == json.loads(json.dumps(asdict(finding)))
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def _verified_xss_execution(
@@ -464,6 +519,7 @@ class AgentLoop:
             usage=state.usage,
             error=state.error,
             verified_xss_executions=tuple(state.verified_xss_executions),
+            verified_file_download_executions=tuple(state.verified_file_download_executions),
         )
         self._sink.emit(
             EventType.RUN_END,
