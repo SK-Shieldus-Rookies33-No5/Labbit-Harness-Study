@@ -23,9 +23,12 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { updateLocalTracking, useLocalTracking } from "@/hooks/use-local-tracking";
 import { type LocalProfile, PROFILE_FORMATS, type ProfileFields } from "@/lib/local-tracking";
 import { cn } from "@/lib/utils";
+
+import { HarnessProvidersPanel } from "./_components/harness-providers";
 
 function ProfileSheet({ profile }: { profile?: LocalProfile }) {
   const t = useTranslations("localTracking");
@@ -113,67 +116,80 @@ export default function LLMPage() {
   }
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="font-semibold text-xl tracking-tight">{t("profiles")}</h1>
-          <p className="text-muted-foreground text-sm">{t("profileDescription")}</p>
-        </div>
-        {state === "ready" && <ProfileSheet />}
-      </div>
-      {state === "unavailable" && <p role="alert">{t("storageError")}</p>}
-      {state === "loading" && <p role="status">{t("loading")}</p>}
-      {state === "ready" && records.profiles.length === 0 && (
-        <div className="rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
-          {t("emptyProfiles")}
-        </div>
-      )}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {records.profiles.map((profile) => {
-          const isDefault = records.defaultProfileId === profile.id;
-          return (
-            <Card key={profile.id} className={cn("gap-0 py-4", isDefault && "border-amber-400/50 bg-amber-400/5")}>
-              <CardContent className="grid gap-3 px-4">
-                <div className="flex items-start gap-2">
-                  <StarIcon
-                    aria-hidden="true"
-                    className={cn(
-                      "mt-0.5 size-4 shrink-0",
-                      isDefault ? "fill-amber-400 text-amber-400" : "text-muted-foreground",
-                    )}
-                  />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="break-all font-medium text-sm">{profile.name}</h2>
-                      <Badge variant="outline">{profile.format === "other" ? t("otherFormat") : profile.format}</Badge>
-                      {isDefault && <Badge variant="secondary">{t("defaultProfile")}</Badge>}
+    <Tabs defaultValue="harness" className="gap-4">
+      <TabsList>
+        <TabsTrigger value="harness">하네스 제공자 (provider-1)</TabsTrigger>
+        <TabsTrigger value="local">{t("profiles")}</TabsTrigger>
+      </TabsList>
+      <TabsContent value="harness">
+        <HarnessProvidersPanel />
+      </TabsContent>
+      <TabsContent value="local">
+        <div className="flex flex-1 flex-col gap-4 md:gap-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h1 className="font-semibold text-xl tracking-tight">{t("profiles")}</h1>
+              <p className="text-muted-foreground text-sm">{t("profileDescription")}</p>
+            </div>
+            {state === "ready" && <ProfileSheet />}
+          </div>
+          {state === "unavailable" && <p role="alert">{t("storageError")}</p>}
+          {state === "loading" && <p role="status">{t("loading")}</p>}
+          {state === "ready" && records.profiles.length === 0 && (
+            <div className="rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
+              {t("emptyProfiles")}
+            </div>
+          )}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {records.profiles.map((profile) => {
+              const isDefault = records.defaultProfileId === profile.id;
+              return (
+                <Card key={profile.id} className={cn("gap-0 py-4", isDefault && "border-amber-400/50 bg-amber-400/5")}>
+                  <CardContent className="grid gap-3 px-4">
+                    <div className="flex items-start gap-2">
+                      <StarIcon
+                        aria-hidden="true"
+                        className={cn(
+                          "mt-0.5 size-4 shrink-0",
+                          isDefault ? "fill-amber-400 text-amber-400" : "text-muted-foreground",
+                        )}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="break-all font-medium text-sm">{profile.name}</h2>
+                          <Badge variant="outline">
+                            {profile.format === "other" ? t("otherFormat") : profile.format}
+                          </Badge>
+                          {isDefault && <Badge variant="secondary">{t("defaultProfile")}</Badge>}
+                        </div>
+                        <code className="mt-1 block break-all text-muted-foreground text-xs">{profile.model}</code>
+                      </div>
                     </div>
-                    <code className="mt-1 block break-all text-muted-foreground text-xs">{profile.model}</code>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <ProfileSheet profile={profile} />
-                  {!isDefault && (
-                    <Button size="sm" variant="outline" onClick={() => void makeDefault(profile.id)}>
-                      {t("setDefault")}
-                    </Button>
-                  )}
-                  <DeleteLocalRecord
-                    command={{ type: "deleteProfile", id: profile.id }}
-                    title={t("deleteProfile")}
-                    description={t("deleteProfileMessage")}
-                    trigger={
-                      <Button size="icon-sm" variant="outline" aria-label={t("deleteProfile")}>
-                        <Trash2Icon className="text-destructive" />
-                      </Button>
-                    }
-                  />
-                </div>
-              </CardContent>
-            </Card>
-          );
-        })}
-      </div>
-    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <ProfileSheet profile={profile} />
+                      {!isDefault && (
+                        <Button size="sm" variant="outline" onClick={() => void makeDefault(profile.id)}>
+                          {t("setDefault")}
+                        </Button>
+                      )}
+                      <DeleteLocalRecord
+                        command={{ type: "deleteProfile", id: profile.id }}
+                        title={t("deleteProfile")}
+                        description={t("deleteProfileMessage")}
+                        trigger={
+                          <Button size="icon-sm" variant="outline" aria-label={t("deleteProfile")}>
+                            <Trash2Icon className="text-destructive" />
+                          </Button>
+                        }
+                      />
+                    </div>
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        </div>
+      </TabsContent>
+    </Tabs>
   );
 }

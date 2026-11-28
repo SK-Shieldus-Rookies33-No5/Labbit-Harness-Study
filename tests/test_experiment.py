@@ -643,14 +643,15 @@ def test_run_with_injected_model_and_redacted_effective_config(tmp_path, monkeyp
     assert not (tmp_path / "out").exists()  # out_dir 인자가 output.dir 을 덮어쓴다
 
 
-def test_auto_approve_adopts_supported_criteria_before_run(tmp_path):
-    objective = "Produce a nonempty inventory of evidence snapshot IDs for this run."
-    cfg = load_experiment(write(tmp_path, mutated(objective=objective)))
-    original = cfg.source.read_bytes()
-    result = run_experiment(
-        cfg, capture_model_exchanges=False, model=Scripted(), auto_approve_in_scope=True
+def test_auto_criteria_flag_adopts_inventory_criteria_before_run(tmp_path):
+    cfg = load_experiment(
+        write(tmp_path, mutated(objective="Audit {base_url}/", auto_criteria=True))
     )
+    assert cfg.auto_criteria is True
+    original = cfg.source.read_bytes()
+    result = run_experiment(cfg, capture_model_exchanges=False, model=Scripted())
     record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert record["auto_criteria"] is True
     assert record["criteria_approval"] == "auto_proposed:evidence-inventory-v1"
     assert record["criteria"]["rules"][0]["artifact"] == "evidence_inventory"
     archived = RunDB(result.run_dir / "run.sqlite3")
@@ -663,12 +664,34 @@ def test_auto_approve_adopts_supported_criteria_before_run(tmp_path):
     assert cfg.source.read_bytes() == original
 
 
-def test_supported_criteria_remain_unset_without_auto_approve(tmp_path):
+@pytest.mark.parametrize("auto_criteria_value", [None, False])
+def test_inventory_objective_without_auto_criteria_remains_unset(tmp_path, auto_criteria_value):
     objective = "Produce a nonempty inventory of evidence snapshot IDs for this run."
-    cfg = load_experiment(write(tmp_path, mutated(objective=objective)))
-    result = run_experiment(cfg, capture_model_exchanges=False, model=Scripted())
+    data = mutated(objective=objective)
+    if auto_criteria_value is not None:
+        data["auto_criteria"] = auto_criteria_value
+    cfg = load_experiment(write(tmp_path, data))
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), auto_approve_in_scope=True
+    )
+    record = json.loads(result.effective_config_path.read_text("utf-8"))
+    assert "criteria_approval" not in record
+    assert "auto_criteria" not in record
     decision = RunDB(result.run_dir / "run.sqlite3").outcome(result.run_id)
     assert decision["reason"] == "criteria_unspecified"
+
+
+@pytest.mark.parametrize("bad_value", ["true", 1, None, []])
+def test_auto_criteria_requires_strict_boolean(tmp_path, bad_value):
+    with pytest.raises(ExperimentError, match=r"\$\.auto_criteria"):
+        load_experiment(write(tmp_path, mutated(auto_criteria=bad_value)))
+
+
+def test_auto_criteria_rejects_explicit_criteria_conflict(tmp_path):
+    with pytest.raises(ExperimentError, match=r"\$\.auto_criteria"):
+        load_experiment(
+            write(tmp_path, mutated(auto_criteria=True, criteria={"rules": []}))
+        )
 
 
 @pytest.mark.parametrize("objective,criteria", [

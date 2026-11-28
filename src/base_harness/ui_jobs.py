@@ -1,0 +1,2124 @@
+"""Shared CLI job catalog, idempotent UI run starter, and loopback HTTP server."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import signal
+import sqlite3
+import tempfile
+import threading
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+from base_harness.app import Harness
+from base_harness.config import (
+    Approval,
+    HarnessConfig,
+    PolicyConfig,
+    load_model_config,
+    read_experiment_env,
+)
+from base_harness.engine import RunManager
+from base_harness.errors import ConfigError, HarnessError, RevisionReadError
+from base_harness.protocols import ModelClient
+from base_harness.redaction import sanitize_output, sanitize_output_text
+from base_harness.report.approval_revision_read import read_verified_approval_revision
+from base_harness.report.publication_markdown import validate_v2_publication_markdown
+from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
+from base_harness.report.revision_view import _json_equal, verified_archive_report
+from base_harness.run_db import (
+    APPROVAL_WORKFLOW_VERSION,
+    MAX_EVENT,
+    RunDB,
+)
+from base_harness.run_db import NAME as RUN_DB_NAME
+from base_harness.run_plan import (
+    EFFECTIVE_CONFIG_NAME,
+    ExperimentConfig,
+    apply_auto_criteria,
+    effective_config,
+    load_experiment,
+)
+from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.types import (
+    ObjectiveOutcome,
+    ObjectiveSpec,
+    RunLifecycleStatus,
+    RunSnapshot,
+    ScopeSpec,
+    to_jsonable,
+)
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
+_MAX_BODY_BYTES = 65_536
+_MAX_EXPORT_BYTES = 10_485_760
+_MAX_PERMISSION_EVENTS = 5_000
+_VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
+_VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+_PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
+_JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
+_JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
+_START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
+_RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
+_RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
+_RUN_PERMS_RE = re.compile(r"^/runs/([^/]+)/permissions$")
+_RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
+_RUN_PUBLISHED_RE = re.compile(
+    r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown)$"
+)
+
+_RUNTIME_ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
+
+
+class UiJobApiError(HarnessError):
+    """Structured HTTP API error for UI job operations."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _validate_id(value: str, pattern: re.Pattern[str], label: str) -> str:
+    if not isinstance(value, str) or ".." in value or pattern.fullmatch(value) is None:
+        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_identifier", f"invalid {label}")
+    return value
+
+
+def _public_id(value: Any) -> str:
+    return value if isinstance(value, str) and _VALID_PUBLIC_ID.fullmatch(value) else ""
+
+
+def list_jobs(experiments_dir: Path) -> list[dict[str, Any]]:
+    """Return secret-free summaries of all valid experiment-1 CLI jobs in `experiments_dir`."""
+    root = experiments_dir.resolve()
+    if not root.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in sorted(root.iterdir()):
+        if path.is_symlink() or not path.is_file() or path.suffix != ".json":
+            continue
+        job_id = path.stem
+        if ".." in job_id or _ID_RE.fullmatch(job_id) is None:
+            continue
+        try:
+            cfg = load_experiment(path)
+        except (ConfigError, OSError, ValueError):
+            continue
+        items.append(public_job_summary(job_id, cfg))
+    return items
+
+
+def load_job(experiments_dir: Path, job_id: str) -> ExperimentConfig:
+    """Load a single CLI job definition by `job_id` without exposing host paths."""
+    safe_id = _validate_id(job_id, _ID_RE, "job_id")
+    root = experiments_dir.resolve()
+    path = root / f"{safe_id}.json"
+    if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
+        raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
+    try:
+        return load_experiment(path)
+    except (ConfigError, OSError, ValueError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_job_config", "job definition is invalid"
+        ) from exc
+
+
+def _atomic_write_json(target: Path, document: Mapping[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _provider_summary(provider_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    api_key_env = str(raw["api_key_env"])
+    reasoning = raw.get("reasoning")
+    summary: dict[str, Any] = {
+        "provider_id": provider_id,
+        "schema_version": "provider-1",
+        "base_url": str(raw["base_url"]),
+        "model": str(raw["model"]),
+        "api_key_env": api_key_env,
+        "env_configured": bool(read_experiment_env(api_key_env)),
+        "timeout_s": raw.get("timeout_s"),
+        "temperature": raw.get("temperature"),
+        "max_output_tokens": raw.get("max_output_tokens"),
+        "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
+        "max_retries": raw.get("max_retries"),
+    }
+    return sanitize_output(summary)
+
+
+def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
+    """Return secret-free summaries of all valid provider-1 files in `providers_dir`."""
+    root = providers_dir.resolve()
+    if not root.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for path in sorted(root.iterdir()):
+        if path.is_symlink() or not path.is_file() or path.suffix != ".json":
+            continue
+        provider_id = path.stem
+        if ".." in provider_id or _ID_RE.fullmatch(provider_id) is None:
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("schema_version") != "provider-1":
+                continue
+            api_key_env = raw.get("api_key_env")
+            if not isinstance(api_key_env, str) or not api_key_env.strip():
+                continue
+            load_model_config(path, {api_key_env: "validation-placeholder"})
+        except (ConfigError, OSError, ValueError):
+            continue
+        items.append(_provider_summary(provider_id, raw))
+    return items
+
+
+def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
+    """Read and validate a single provider-1 JSON file without exposing secrets."""
+    safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
+    root = providers_dir.resolve()
+    path = root / f"{safe_id}.json"
+    if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
+        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("api_key_env"), str):
+            raise ConfigError("invalid provider-1 document")
+        load_model_config(path, {raw["api_key_env"]: "validation-placeholder"})
+    except (ConfigError, OSError, ValueError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_provider_config", "provider is invalid"
+        ) from exc
+    return _provider_summary(safe_id, raw)
+
+
+def save_provider(
+    providers_dir: Path,
+    provider_id: str,
+    payload: Mapping[str, Any],
+    *,
+    create_only: bool,
+) -> dict[str, Any]:
+    """Validate and atomically write a strict provider-1 JSON file (no secret values)."""
+    safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
+    root = providers_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / f"{safe_id}.json"
+    if target.is_symlink():
+        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
+    exists = target.is_file()
+    if create_only and exists:
+        raise UiJobApiError(HTTPStatus.CONFLICT, "provider_exists", "provider already exists")
+    if not create_only and not exists:
+        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
+
+    if "api_key" in payload:
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_provider_config",
+            "field 'api_key' is forbidden; use 'api_key_env' instead",
+        )
+    allowed_keys = {
+        "schema_version",
+        "base_url",
+        "model",
+        "api_key_env",
+        "timeout_s",
+        "temperature",
+        "max_output_tokens",
+        "reasoning",
+        "max_retries",
+    }
+    unknown = sorted(set(payload) - allowed_keys)
+    if unknown:
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_provider_config",
+            f"unknown field(s): {unknown}",
+        )
+    doc: dict[str, Any] = {
+        "schema_version": "provider-1",
+        "base_url": payload.get("base_url"),
+        "model": payload.get("model"),
+        "api_key_env": payload.get("api_key_env"),
+    }
+    if payload.get("schema_version") not in (None, "provider-1"):
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_provider_config", "schema_version must be 'provider-1'"
+        )
+    for opt in ("timeout_s", "temperature", "max_output_tokens", "reasoning", "max_retries"):
+        if opt in payload and payload[opt] is not None:
+            doc[opt] = payload[opt]
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(root))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+        env_name = doc.get("api_key_env")
+        placeholder = {env_name: "validation-placeholder"} if isinstance(env_name, str) else {}
+        load_model_config(tmp_path, placeholder)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except ConfigError as exc:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_provider_config", sanitize_output_text(str(exc))
+        ) from exc
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return _provider_summary(safe_id, doc)
+
+
+def delete_provider(providers_dir: Path, provider_id: str) -> None:
+    safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
+    root = providers_dir.resolve()
+    target = root / f"{safe_id}.json"
+    if target.is_symlink():
+        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
+    if not target.is_file() or target.parent.resolve() != root:
+        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
+    target.unlink()
+
+
+def public_job_summary(
+    job_id: str, cfg: ExperimentConfig, *, providers_dir: Path | None = None
+) -> dict[str, Any]:
+    """Project an `ExperimentConfig` into a secret-free, host-path-free UI summary."""
+    eff = effective_config(cfg)
+    provider_sel = eff.get("provider_selection") or {}
+    provider_file = provider_sel.get("file")
+    provider_id: str | None = None
+    if provider_file and providers_dir is not None:
+        resolved_p = Path(provider_file).resolve()
+        resolved_dir = providers_dir.resolve()
+        if resolved_p.parent == resolved_dir and resolved_p.suffix == ".json":
+            provider_id = resolved_p.stem
+    output_subdir = cfg.output_dir.name if cfg.output_dir else cfg.name
+    summary: dict[str, Any] = {
+        "job_id": job_id,
+        "name": cfg.name,
+        "schema_version": eff["schema_version"],
+        "objective": cfg.objective,
+        "target": eff["target"],
+        "budgets": eff["budgets"],
+        "loop": eff["loop"],
+        "timeouts": eff["timeouts"],
+        "required_work": eff.get("required_work", {}),
+        "has_criteria": bool(cfg.criteria.rules),
+        "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
+        "auto_criteria": cfg.auto_criteria,
+        "output_subdir": output_subdir,
+        "provider_id": provider_id,
+        "provider": {
+            "source": provider_sel.get("source", "env"),
+            "file_name": Path(provider_file).name if provider_file else None,
+            "exists": provider_sel.get("exists"),
+        },
+        "auth_header": (
+            {"name": cfg.auth_header.name, "value_env": cfg.auth_header.value_env}
+            if cfg.auth_header is not None
+            else None
+        ),
+        "file_download": eff.get("file_download"),
+        "private_tools": (
+            {
+                "sqlmap_sqli_scan": {
+                    "max_requests": cfg.private_sqlmap.max_requests,
+                    "timeout_s": cfg.private_sqlmap.timeout_s,
+                    "approval_url": cfg.private_sqlmap.approval_url,
+                    "methods": list(cfg.private_sqlmap.methods),
+                    "max_calls": cfg.private_sqlmap.max_calls,
+                }
+            }
+            if cfg.private_sqlmap is not None
+            else None
+        ),
+    }
+    sanitized = sanitize_output(summary)
+    if cfg.auth_header is not None:
+        sanitized["auth_header"] = {
+            "name": sanitize_output_text(cfg.auth_header.name),
+            "value_env": sanitize_output_text(cfg.auth_header.value_env),
+        }
+    return sanitized
+
+
+def save_job(
+    experiments_dir: Path,
+    providers_dir: Path,
+    job_id: str,
+    payload: Mapping[str, Any],
+    *,
+    create_only: bool,
+) -> dict[str, Any]:
+    """Validate and atomically write an `experiment-1` CLI JSON file via `load_experiment`."""
+    safe_id = _validate_id(job_id, _ID_RE, "job_id")
+    exp_root = experiments_dir.resolve()
+    exp_root.mkdir(parents=True, exist_ok=True)
+    target = exp_root / f"{safe_id}.json"
+    if target.is_symlink():
+        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
+    exists = target.is_file()
+    if create_only and exists:
+        raise UiJobApiError(HTTPStatus.CONFLICT, "job_exists", "job definition already exists")
+    if not create_only and not exists:
+        raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
+
+    allowed_top = {
+        "schema_version",
+        "name",
+        "objective",
+        "target",
+        "budgets",
+        "loop",
+        "timeouts",
+        "provider_id",
+        "output_subdir",
+        "file_download",
+        "auth_header",
+        "required_work",
+        "criteria",
+        "auto_criteria",
+        "private_tools",
+    }
+    unknown = sorted(set(payload) - allowed_top)
+    if unknown:
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown field(s): {unknown}"
+        )
+    if payload.get("schema_version") not in (None, "experiment-1"):
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_job_config", "schema_version must be 'experiment-1'"
+        )
+
+    doc: dict[str, Any] = {
+        "schema_version": "experiment-1",
+        "name": payload.get("name") or safe_id,
+        "objective": payload.get("objective"),
+        "target": payload.get("target"),
+    }
+    for key in (
+        "budgets",
+        "loop",
+        "timeouts",
+        "file_download",
+        "auth_header",
+        "required_work",
+        "criteria",
+        "auto_criteria",
+    ):
+        val = payload.get(key)
+        if val is not None:
+            doc[key] = val
+
+    raw_provider_id = payload.get("provider_id")
+    if isinstance(raw_provider_id, str) and raw_provider_id.strip():
+        safe_pid = _validate_id(raw_provider_id.strip(), _ID_RE, "provider_id")
+        prov_root = providers_dir.resolve()
+        prov_path = prov_root / f"{safe_pid}.json"
+        if (
+            prov_path.is_symlink()
+            or not prov_path.is_file()
+            or prov_path.parent.resolve() != prov_root
+        ):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown provider_id: {safe_pid}"
+            )
+        doc["provider_file"] = os.path.relpath(prov_path, exp_root)
+
+    raw_out = payload.get("output_subdir")
+    if isinstance(raw_out, str) and raw_out.strip():
+        safe_out = _validate_id(raw_out.strip(), _ID_RE, "output_subdir")
+        doc["output"] = {"dir": f"../runs/experiments/{safe_out}"}
+
+    raw_private = payload.get("private_tools")
+    if raw_private is not None:
+        if not isinstance(raw_private, Mapping) or set(raw_private) != {"sqlmap_sqli_scan"}:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_job_config",
+                "private_tools must contain only sqlmap_sqli_scan",
+            )
+        scan = raw_private["sqlmap_sqli_scan"]
+        if not isinstance(scan, Mapping):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_job_config", "sqlmap_sqli_scan must be an object"
+            )
+        sqlmap_path = (exp_root.parent / ".local-tools" / "sqlmap" / "sqlmap.py").resolve()
+        scan_doc = {
+            k: v
+            for k, v in scan.items()
+            if k in {"max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
+            and v is not None
+        }
+        scan_doc["executable"] = os.path.relpath(sqlmap_path, exp_root)
+        doc["private_tools"] = {"sqlmap_sqli_scan": scan_doc}
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(exp_root))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+        cfg = load_experiment(tmp_path)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except (ConfigError, OSError, ValueError) as exc:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_job_config", sanitize_output_text(str(exc))
+        ) from exc
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return public_job_summary(safe_id, cfg, providers_dir=providers_dir)
+
+
+class _StartStore:
+    """Durable SQLite store for idempotent UI starts, run ownership, and start audits."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.path = db_path.resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._initialize()
+
+    @contextmanager
+    def _connect(self, *, write: bool = False):
+        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            if write and conn.in_transaction:
+                conn.execute("COMMIT")
+        except BaseException:
+            if write and conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def _initialize(self) -> None:
+        with self._lock:
+            if not self.path.exists():
+                self.path.touch(mode=0o600, exist_ok=True)
+            with self._connect(write=True) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS start_requests (
+                        owner TEXT NOT NULL,
+                        start_request_id TEXT NOT NULL,
+                        job_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        run_id TEXT,
+                        reason_code TEXT,
+                        public_objective TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (owner, start_request_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_owners (
+                        run_id TEXT PRIMARY KEY,
+                        owner TEXT NOT NULL,
+                        job_id TEXT NOT NULL,
+                        start_request_id TEXT NOT NULL,
+                        run_dir TEXT NOT NULL,
+                        public_objective TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS start_audit (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts TEXT NOT NULL,
+                        owner TEXT NOT NULL,
+                        job_id TEXT NOT NULL,
+                        start_request_id TEXT NOT NULL,
+                        outcome TEXT NOT NULL,
+                        run_id TEXT,
+                        reason_code TEXT
+                    )
+                    """
+                )
+                for table in ("start_requests", "run_owners"):
+                    cols = {
+                        row["name"]
+                        for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                    }
+                    if "public_objective" not in cols:
+                        conn.execute(
+                            f"ALTER TABLE {table} "
+                            "ADD COLUMN public_objective TEXT NOT NULL DEFAULT ''"
+                        )
+            with suppress(OSError):
+                os.chmod(self.path, 0o600)
+
+    def reserve_start(
+        self, owner: str, start_request_id: str, job_id: str, run_id: str
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically reserve `(owner, start_request_id)` as `pending` before side effects."""
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
+                (owner, start_request_id),
+            ).fetchone()
+            if row is not None:
+                return "existing", dict(row)
+            conn.execute(
+                """
+                INSERT INTO start_requests(
+                    owner, start_request_id, job_id, status, run_id,
+                    reason_code, public_objective, created_at
+                ) VALUES (?, ?, ?, 'pending', ?, NULL, '', ?)
+                """,
+                (owner, start_request_id, job_id, run_id, now),
+            )
+            created = conn.execute(
+                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
+                (owner, start_request_id),
+            ).fetchone()
+            return "reserved", dict(created)
+
+    def mark_started(
+        self,
+        owner: str,
+        start_request_id: str,
+        job_id: str,
+        run_id: str,
+        run_dir: Path,
+        public_objective: str,
+    ) -> None:
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE start_requests
+                   SET status='started', run_id=?, reason_code=NULL, public_objective=?
+                 WHERE owner=? AND start_request_id=? AND status='pending' AND run_id=?
+                """,
+                (run_id, public_objective, owner, start_request_id, run_id),
+            )
+            if cur.rowcount != 1:
+                raise UiJobApiError(
+                    HTTPStatus.CONFLICT,
+                    "start_state_changed",
+                    "start reservation state changed",
+                )
+            conn.execute(
+                """
+                INSERT INTO run_owners(
+                    run_id, owner, job_id, start_request_id, run_dir,
+                    public_objective, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, owner, job_id, start_request_id, str(run_dir), public_objective, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO start_audit(
+                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                ) VALUES (?, ?, ?, ?, 'started', ?, NULL)
+                """,
+                (now, owner, job_id, start_request_id, run_id),
+            )
+
+    def mark_denied(self, owner: str, start_request_id: str, job_id: str, reason_code: str) -> None:
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO start_requests(
+                    owner, start_request_id, job_id, status, run_id,
+                    reason_code, public_objective, created_at
+                ) VALUES (?, ?, ?, 'denied', NULL, ?, '', ?)
+                ON CONFLICT(owner, start_request_id) DO UPDATE
+                    SET status='denied', run_id=NULL, reason_code=excluded.reason_code
+                """,
+                (owner, start_request_id, job_id, reason_code, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO start_audit(
+                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                ) VALUES (?, ?, ?, ?, 'denied', NULL, ?)
+                """,
+                (now, owner, job_id, start_request_id, reason_code),
+            )
+
+    def mark_failed_before_start(
+        self, owner: str, start_request_id: str, job_id: str, reason_code: str
+    ) -> None:
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO start_requests(
+                    owner, start_request_id, job_id, status, run_id,
+                    reason_code, public_objective, created_at
+                ) VALUES (?, ?, ?, 'failed_before_start', NULL, ?, '', ?)
+                ON CONFLICT(owner, start_request_id) DO UPDATE
+                    SET status='failed_before_start', run_id=NULL, reason_code=excluded.reason_code
+                """,
+                (owner, start_request_id, job_id, reason_code, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO start_audit(
+                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                ) VALUES (?, ?, ?, ?, 'failed', NULL, ?)
+                """,
+                (now, owner, job_id, start_request_id, reason_code),
+            )
+
+    def lookup_or_fence_absent(self, owner: str, start_request_id: str) -> dict[str, Any] | None:
+        """Return existing start row, or insert an `abandoned` tombstone before returning None."""
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
+                (owner, start_request_id),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+            conn.execute(
+                """
+                INSERT INTO start_requests(
+                    owner, start_request_id, job_id, status, run_id,
+                    reason_code, public_objective, created_at
+                ) VALUES (?, ?, '', 'abandoned', NULL, 'lookup_confirmed_absent', '', ?)
+                """,
+                (owner, start_request_id, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO start_audit(
+                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                ) VALUES (?, ?, '', ?, 'abandoned', NULL, 'lookup_confirmed_absent')
+                """,
+                (now, owner, start_request_id),
+            )
+            return None
+
+    def reconcile_pending(self, out_dir: Path) -> None:
+        """Promote or fail any `pending` rows left by an interrupted process."""
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            pending_rows = conn.execute(
+                "SELECT * FROM start_requests WHERE status='pending'"
+            ).fetchall()
+            for row in pending_rows:
+                run_id = row["run_id"]
+                run_dir = (out_dir / run_id) if run_id else None
+                if run_id and run_dir is not None and (run_dir / RUN_DB_NAME).is_file():
+                    conn.execute(
+                        "UPDATE start_requests SET status='started' "
+                        "WHERE owner=? AND start_request_id=?",
+                        (row["owner"], row["start_request_id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO run_owners(
+                            run_id, owner, job_id, start_request_id, run_dir,
+                            public_objective, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            row["owner"],
+                            row["job_id"],
+                            row["start_request_id"],
+                            str(run_dir),
+                            row["public_objective"],
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO start_audit(
+                            ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                        ) VALUES (?, ?, ?, ?, 'reconciled_started', ?, NULL)
+                        """,
+                        (now, row["owner"], row["job_id"], row["start_request_id"], run_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE start_requests
+                           SET status='failed_before_start', run_id=NULL,
+                               reason_code='interrupted_before_start'
+                         WHERE owner=? AND start_request_id=?
+                        """,
+                        (row["owner"], row["start_request_id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO start_audit(
+                            ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                        ) VALUES (?, ?, ?, ?, 'reconciled_failed', NULL, 'interrupted_before_start')
+                        """,
+                        (now, row["owner"], row["job_id"], row["start_request_id"]),
+                    )
+
+    def record_audit(
+        self,
+        owner: str,
+        job_id: str,
+        start_request_id: str,
+        outcome: str,
+        run_id: str | None = None,
+        reason_code: str | None = None,
+    ) -> None:
+        now = _now_iso()
+        with self._lock, self._connect(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO start_audit(
+                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, owner, job_id, start_request_id, outcome, run_id, reason_code),
+            )
+
+    def list_runs_for_owner(self, owner: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM run_owners WHERE owner=? ORDER BY created_at DESC, rowid DESC",
+                (owner,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_run_owner(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM run_owners WHERE run_id=?", (run_id,)).fetchone()
+            return dict(row) if row else None
+
+    def audit_rows(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM start_audit ORDER BY seq ASC").fetchall()
+            return [dict(r) for r in rows]
+
+
+def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
+    base_url = cfg.target.base_url.rstrip("/")
+
+    def replace_env(match: re.Match[str]) -> str:
+        name = match.group(1)
+        val = read_experiment_env(name)
+        if not val:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "missing_objective_env",
+                f"objective environment variable {name} is missing",
+            )
+        return val
+
+    return _RUNTIME_ENV_PLACEHOLDER.sub(replace_env, cfg.objective.replace("{base_url}", base_url))
+
+
+def _prepare_worker_auth(cfg: ExperimentConfig) -> tuple[str, str, str] | None:
+    if cfg.auth_header is None:
+        return None
+    value = read_experiment_env(cfg.auth_header.value_env)
+    if not value or any(ord(c) < 32 or ord(c) > 126 for c in value):
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_worker_auth",
+            "declared auth_header environment value is missing or invalid",
+        )
+    parts = urlsplit(cfg.target.base_url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    try:
+        AuthContextStore().register(
+            "experiment_auth", origin=origin, headers={cfg.auth_header.name: value}
+        )
+    except AuthContextError as exc:
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_worker_auth", "invalid worker authentication"
+        ) from exc
+    return (cfg.auth_header.name, value, origin)
+
+
+def _serialize_ui_snapshot(
+    snap: RunSnapshot,
+    *,
+    job_id: str,
+    public_objective: str,
+    settlement_missing: bool,
+) -> dict[str, Any]:
+    is_terminal = snap.status in (
+        RunLifecycleStatus.COMPLETED,
+        RunLifecycleStatus.CANCELLED,
+        RunLifecycleStatus.FAILED,
+    )
+    outcome = snap.objective_outcome.value if snap.objective_outcome is not None else None
+    if snap.status is RunLifecycleStatus.COMPLETED and snap.settlement is None:
+        outcome = ObjectiveOutcome.INCOMPLETE.value
+        settlement_missing = True
+    payload = {
+        "run_id": snap.run_id,
+        "job_id": job_id,
+        "status": snap.status.value,
+        "is_terminal": is_terminal,
+        "stop_reason": snap.stop_reason.value if snap.stop_reason is not None else None,
+        "objective_outcome": outcome,
+        "settlement_missing": settlement_missing,
+        "objective": sanitize_output_text(public_objective),
+        "started_at": snap.started_at,
+        "ended_at": snap.ended_at,
+        "last_event_seq": snap.last_event_seq,
+    }
+    return sanitize_output(payload)
+
+
+class UiJobService:
+    """Coordinates CLI job definitions, idempotent UI starts, ownership, and read queries."""
+
+    def __init__(
+        self,
+        *,
+        experiments_dir: Path,
+        out_dir: Path,
+        providers_dir: Path | None = None,
+        state_dir: Path | None = None,
+        model_factory: Callable[[ExperimentConfig], ModelClient] | None = None,
+        start_authorizer: Callable[[str, str, ExperimentConfig], tuple[bool, str]] | None = None,
+        permission_reviewer: Callable[..., Any] | None = None,
+        auto_approve_in_scope: bool = False,
+        receipt_public_key: bytes | None = None,
+    ) -> None:
+        self._experiments_dir = experiments_dir.resolve()
+        self._providers_dir = (
+            providers_dir.resolve()
+            if providers_dir is not None
+            else (self._experiments_dir.parent / "providers").resolve()
+        )
+        self._out_dir = out_dir.resolve()
+        self._out_dir.mkdir(parents=True, exist_ok=True)
+        resolved_state = state_dir.resolve() if state_dir is not None else self._out_dir
+        self._store = _StartStore(resolved_state / "ui_job_starts.sqlite3")
+        self._lock_fd: int | None = None
+        lock_path = resolved_state / ".ui_jobs.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock_fd = fd
+            self._store.reconcile_pending(self._out_dir)
+        except OSError:
+            os.close(fd)
+        self._model_factory = model_factory
+        self._start_authorizer = start_authorizer
+        self._permission_reviewer = permission_reviewer
+        self._auto_approve_in_scope = auto_approve_in_scope
+        self._receipt_public_key = receipt_public_key
+        self._lock = threading.RLock()
+        self._managers: dict[str, RunManager] = {}
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            managers = list(self._managers.values())
+            self._managers.clear()
+            lock_fd = self._lock_fd
+            self._lock_fd = None
+        for manager in managers:
+            with suppress(Exception):
+                manager.shutdown(wait=True)
+        if lock_fd is not None:
+            with suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(lock_fd)
+
+    def list_providers(self) -> dict[str, Any]:
+        providers = list_providers(self._providers_dir)
+        return {"providers": providers, "total": len(providers)}
+
+    def get_provider(self, provider_id: str) -> dict[str, Any]:
+        return get_provider(self._providers_dir, provider_id)
+
+    def create_provider(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        pid = payload.get("provider_id")
+        if not isinstance(pid, str):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_identifier", "provider_id string is required"
+            )
+        body = {k: v for k, v in payload.items() if k != "provider_id"}
+        return save_provider(self._providers_dir, pid, body, create_only=True)
+
+    def update_provider(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in payload.items() if k != "provider_id"}
+        return save_provider(self._providers_dir, provider_id, body, create_only=False)
+
+    def delete_provider(self, provider_id: str) -> dict[str, Any]:
+        delete_provider(self._providers_dir, provider_id)
+        return {"deleted": provider_id}
+
+    def list_jobs(self) -> dict[str, Any]:
+        root = self._experiments_dir
+        if not root.is_dir():
+            return {"jobs": [], "total": 0}
+        jobs: list[dict[str, Any]] = []
+        for path in sorted(root.iterdir()):
+            if path.is_symlink() or not path.is_file() or path.suffix != ".json":
+                continue
+            job_id = path.stem
+            if ".." in job_id or _ID_RE.fullmatch(job_id) is None:
+                continue
+            try:
+                cfg = load_experiment(path)
+            except (ConfigError, OSError, ValueError):
+                continue
+            jobs.append(public_job_summary(job_id, cfg, providers_dir=self._providers_dir))
+        return {"jobs": jobs, "total": len(jobs)}
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        cfg = load_job(self._experiments_dir, job_id)
+        return public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
+
+    def create_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        jid = payload.get("job_id")
+        if not isinstance(jid, str):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_identifier", "job_id string is required"
+            )
+        body = {k: v for k, v in payload.items() if k != "job_id"}
+        return save_job(self._experiments_dir, self._providers_dir, jid, body, create_only=True)
+
+    def update_job(self, job_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        body = {k: v for k, v in payload.items() if k != "job_id"}
+        return save_job(self._experiments_dir, self._providers_dir, job_id, body, create_only=False)
+
+    def start_job(
+        self, owner: str, job_id: str, start_request_id: str
+    ) -> tuple[int, dict[str, Any]]:
+        safe_job = _validate_id(job_id, _ID_RE, "job_id")
+        safe_req = _validate_id(start_request_id, _START_REQ_RE, "start_request_id")
+        prefix = safe_job[:55].rstrip("._-") or "run"
+        provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
+
+        state, row = self._store.reserve_start(owner, safe_req, safe_job, provisional_run_id)
+        if state == "existing":
+            return self._handle_existing_start(owner, safe_job, safe_req, row)
+
+        run_id = row["run_id"] or provisional_run_id
+        try:
+            cfg = load_job(self._experiments_dir, safe_job)
+            cfg, auto_criteria = apply_auto_criteria(cfg)
+            if self._start_authorizer is not None:
+                allowed, reason_code = self._start_authorizer(owner, safe_job, cfg)
+                if not allowed:
+                    code = reason_code or "start_permission_denied"
+                    self._store.mark_denied(owner, safe_req, safe_job, code)
+                    return HTTPStatus.FORBIDDEN, {
+                        "error": {"code": code, "message": "start request denied"}
+                    }
+
+            sqlmap_approvals = (
+                tuple(
+                    Approval(
+                        approval_ref=f"EXPERIMENT-SQLMAP-{method}",
+                        tool="sqlmap_sqli_scan",
+                        method=method,
+                        url=cfg.private_sqlmap.approval_url,
+                        max_calls=cfg.private_sqlmap.max_calls,
+                    )
+                    for method in cfg.private_sqlmap.methods
+                )
+                if cfg.private_sqlmap is not None
+                else ()
+            )
+            if (
+                sqlmap_approvals
+                and not self._auto_approve_in_scope
+                and (
+                    self._permission_reviewer is None
+                    or not self._permission_reviewer(sqlmap_approvals)
+                )
+            ):
+                self._store.mark_denied(owner, safe_req, safe_job, "sqlmap_approval_denied")
+                return HTTPStatus.FORBIDDEN, {
+                    "error": {
+                        "code": "sqlmap_approval_denied",
+                        "message": "private sqlmap approval was not granted",
+                    }
+                }
+
+            model = self._model_factory(cfg) if self._model_factory is not None else None
+            try:
+                base_config = (
+                    HarnessConfig()
+                    if model is not None
+                    else HarnessConfig.from_env(provider_file=cfg.provider_file)
+                )
+            except ConfigError as exc:
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "provider_config_error",
+                    "provider configuration is invalid or unavailable",
+                ) from exc
+
+            worker_auth = _prepare_worker_auth(cfg)
+            objective = _resolve_runtime_objective(cfg)
+            base_url = cfg.target.base_url.rstrip("/")
+            hosts = cfg.target.allowed_hosts
+            harness_config = dataclasses.replace(
+                base_config,
+                loop=cfg.loop,
+                tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
+                policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
+                log_dir=self._out_dir,
+                file_download_profile=cfg.file_download,
+            )
+            harness = Harness(
+                harness_config,
+                model=model,
+                private_sqlmap=(
+                    (
+                        cfg.private_sqlmap.executable,
+                        cfg.private_sqlmap.max_requests,
+                        cfg.private_sqlmap.timeout_s,
+                    )
+                    if cfg.private_sqlmap is not None
+                    else None
+                ),
+                worker_auth_header=worker_auth,
+            )
+            spec = ObjectiveSpec(
+                objective=objective,
+                scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
+                constraints=cfg.constraints,
+                metadata={
+                    "experiment": cfg.name,
+                    "ui_job_id": safe_job,
+                    **(
+                        {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
+                        if auto_criteria
+                        else {}
+                    ),
+                    **(
+                        {
+                            "declared_auth_header": cfg.auth_header.name,
+                            "auth_header_status": "declared_only",
+                        }
+                        if cfg.auth_header
+                        else {}
+                    ),
+                },
+                required_work=cfg.required_work,
+                criteria=cfg.criteria,
+            )
+
+            run_dir = self._out_dir / run_id
+            run_dir.mkdir(parents=True, exist_ok=False)
+            record = effective_config(cfg, out_dir=self._out_dir, provider_file=cfg.provider_file)
+            if auto_criteria:
+                record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
+            record["permission_approval"] = (
+                "auto_in_scope"
+                if self._auto_approve_in_scope
+                else "interactive"
+                if self._permission_reviewer is not None
+                else "none"
+            )
+            if model is None:
+                record["provider_selection"]["model"] = base_config.model.model
+            (run_dir / EFFECTIVE_CONFIG_NAME).write_text(
+                json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            reviewer = (
+                (lambda _requests: True)
+                if self._auto_approve_in_scope
+                else self._permission_reviewer
+            )
+            manager = harness.create_manager(
+                planner_model=model,
+                out_dir=self._out_dir,
+                permission_reviewer=reviewer,
+                permission_approval_mode=(
+                    "auto_in_scope" if self._auto_approve_in_scope else "interactive"
+                ),
+            )
+            with self._lock:
+                if self._closed:
+                    manager.shutdown(wait=False)
+                    raise UiJobApiError(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "service_closing",
+                        "service is shutting down",
+                    )
+                self._managers[run_id] = manager
+        except UiJobApiError as exc:
+            self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
+            raise
+        except Exception as exc:
+            self._store.mark_failed_before_start(
+                owner, safe_req, safe_job, "start_preparation_failed"
+            )
+            raise UiJobApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "start_preparation_failed",
+                "failed to prepare run",
+            ) from exc
+
+        try:
+            snap = manager.start_run(spec, run_id=run_id, background=True)
+        except Exception as exc:
+            with self._lock:
+                self._managers.pop(run_id, None)
+            manager.shutdown(wait=False)
+            self._store.mark_failed_before_start(owner, safe_req, safe_job, "start_failed")
+            raise UiJobApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "start_failed", "failed to start run"
+            ) from exc
+
+        try:
+            self._store.mark_started(owner, safe_req, safe_job, run_id, run_dir, cfg.objective)
+        except Exception as exc:
+            with self._lock:
+                self._managers.pop(run_id, None)
+            manager.cancel_run(run_id, reason="start registration failed")
+            manager.shutdown(wait=False)
+            raise UiJobApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "start_record_failed",
+                "failed to persist start registration",
+            ) from exc
+
+        serialized = _serialize_ui_snapshot(
+            snap,
+            job_id=safe_job,
+            public_objective=cfg.objective,
+            settlement_missing=False,
+        )
+        return HTTPStatus.CREATED, {
+            "idempotent_replay": False,
+            "start_request_id": safe_req,
+            "job_id": safe_job,
+            "run_id": run_id,
+            "run": serialized,
+        }
+
+    def _handle_existing_start(
+        self, owner: str, safe_job: str, safe_req: str, row: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        status = row["status"]
+        if status == "abandoned":
+            self._store.record_audit(
+                owner, safe_job, safe_req, "abandoned_replay", reason_code="start_request_abandoned"
+            )
+            return HTTPStatus.CONFLICT, {
+                "error": {
+                    "code": "start_request_abandoned",
+                    "message": "start_request_id was already confirmed absent",
+                }
+            }
+        if row["job_id"] and row["job_id"] != safe_job:
+            self._store.record_audit(
+                owner, safe_job, safe_req, "conflict", reason_code="start_request_conflict"
+            )
+            return HTTPStatus.CONFLICT, {
+                "error": {
+                    "code": "start_request_conflict",
+                    "message": "start_request_id belongs to a different job",
+                }
+            }
+        if status == "pending":
+            return HTTPStatus.CONFLICT, {
+                "error": {
+                    "code": "start_in_progress",
+                    "message": "start request is currently being processed",
+                }
+            }
+        if status == "started" and row["run_id"]:
+            run_id = row["run_id"]
+            self._store.record_audit(owner, row["job_id"], safe_req, "replayed", run_id=run_id)
+            snap = self.get_run(owner, run_id)
+            return HTTPStatus.OK, {
+                "idempotent_replay": True,
+                "start_request_id": safe_req,
+                "job_id": row["job_id"],
+                "run_id": run_id,
+                "run": snap,
+            }
+        if status == "denied":
+            reason = row.get("reason_code") or "start_permission_denied"
+            self._store.record_audit(
+                owner, row["job_id"], safe_req, "denied_replay", reason_code=reason
+            )
+            return HTTPStatus.FORBIDDEN, {
+                "error": {"code": reason, "message": "start request was denied"}
+            }
+        reason = row.get("reason_code") or "start_failed"
+        return HTTPStatus.CONFLICT, {
+            "error": {"code": reason, "message": "prior start request failed before creating run"}
+        }
+
+    def lookup_start(self, owner: str, start_request_id: str) -> tuple[int, dict[str, Any]]:
+        safe_req = _validate_id(start_request_id, _START_REQ_RE, "start_request_id")
+        row = self._store.lookup_or_fence_absent(owner, safe_req)
+        if row is None or row["status"] == "abandoned":
+            return HTTPStatus.NOT_FOUND, {
+                "error": {"code": "start_request_not_found", "message": "start request not found"}
+            }
+        if row["status"] == "pending":
+            return HTTPStatus.OK, {
+                "status": "pending",
+                "start_request_id": safe_req,
+                "job_id": row["job_id"],
+            }
+        if row["status"] == "denied":
+            return HTTPStatus.OK, {
+                "status": "denied",
+                "start_request_id": safe_req,
+                "job_id": row["job_id"],
+                "reason_code": row.get("reason_code") or "start_permission_denied",
+            }
+        if row["status"] == "failed_before_start":
+            return HTTPStatus.OK, {
+                "status": "failed_before_start",
+                "start_request_id": safe_req,
+                "job_id": row["job_id"],
+                "reason_code": row.get("reason_code") or "start_failed",
+            }
+        run_id = row["run_id"]
+        snap = self.get_run(owner, run_id)
+        return HTTPStatus.OK, {
+            "status": "created",
+            "start_request_id": safe_req,
+            "job_id": row["job_id"],
+            "run_id": run_id,
+            "run": snap,
+        }
+
+    def _authorize_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        safe_run = _validate_id(run_id, _ID_RE, "run_id")
+        record = self._store.get_run_owner(safe_run)
+        if record is None:
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "run_not_found", "run not found")
+        if record["owner"] != owner:
+            self._store.record_audit(
+                owner,
+                record["job_id"],
+                record["start_request_id"],
+                "read_denied",
+                run_id=safe_run,
+                reason_code="forbidden",
+            )
+            raise UiJobApiError(HTTPStatus.FORBIDDEN, "forbidden", "access denied")
+        return record
+
+    def _manager_for(self, run_id: str) -> RunManager | None:
+        with self._lock:
+            return self._managers.get(run_id)
+
+    def _public_objective_for(self, owner_record: dict[str, Any]) -> str:
+        stored = owner_record.get("public_objective")
+        if isinstance(stored, str) and stored:
+            return stored
+        eff_path = Path(owner_record["run_dir"]) / EFFECTIVE_CONFIG_NAME
+        if eff_path.is_file():
+            with suppress(OSError, ValueError):
+                eff_data = json.loads(eff_path.read_text(encoding="utf-8"))
+                if isinstance(eff_data.get("objective"), str):
+                    return eff_data["objective"]
+        return owner_record["job_id"]
+
+    def _read_run_snapshot(self, owner_record: dict[str, Any]) -> dict[str, Any]:
+        run_id = owner_record["run_id"]
+        job_id = owner_record["job_id"]
+        run_dir = Path(owner_record["run_dir"])
+        public_objective = self._public_objective_for(owner_record)
+        manager = self._manager_for(run_id)
+        if manager is not None:
+            snap = manager.get_snapshot(run_id)
+            return _serialize_ui_snapshot(
+                snap,
+                job_id=job_id,
+                public_objective=public_objective,
+                settlement_missing=(
+                    snap.status is RunLifecycleStatus.COMPLETED and snap.settlement is None
+                ),
+            )
+
+        db_path = run_dir / RUN_DB_NAME
+        if not db_path.is_file():
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "run_not_found", "run archive not found")
+        archive = RunDB(db_path)
+        summary = archive.summary(run_id)
+        outcome_doc = archive.outcome(run_id)
+        if outcome_doc is None and summary.get("ended_at"):
+            with archive.connect() as db:
+                row = db.execute(
+                    "SELECT body FROM main.public_events "
+                    "WHERE event='engine_run_finished' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+            if row is None:
+                return sanitize_output(
+                    {
+                        "run_id": run_id,
+                        "job_id": job_id,
+                        "status": "read_error",
+                        "read_error": True,
+                        "is_terminal": False,
+                        "stop_reason": None,
+                        "objective_outcome": None,
+                        "settlement_missing": False,
+                        "objective": sanitize_output_text(public_objective),
+                        "started_at": summary.get("started_at"),
+                        "ended_at": summary.get("ended_at"),
+                        "last_event_seq": summary.get("last_event_seq", 0),
+                    }
+                )
+            ev_body = json.loads(row[0]) if isinstance(row[0], str) else {}
+            ev_data = ev_body.get("data") if isinstance(ev_body.get("data"), dict) else ev_body
+            ev_status = ev_data.get("status") if isinstance(ev_data, dict) else None
+            stop_reason = ev_data.get("stop_reason") if isinstance(ev_data, dict) else None
+            if ev_status in (
+                RunLifecycleStatus.FAILED.value,
+                RunLifecycleStatus.CANCELLED.value,
+            ):
+                status = ev_status
+                is_terminal = True
+                outcome = ev_status
+                settlement_missing = False
+            else:
+                status = RunLifecycleStatus.COMPLETED.value
+                is_terminal = True
+                outcome = ObjectiveOutcome.INCOMPLETE.value
+                settlement_missing = True
+        else:
+            status = str(summary.get("status") or RunLifecycleStatus.RUNNING.value)
+            is_terminal = status in ("completed", "cancelled", "failed")
+            outcome = summary.get("objective_outcome")
+            stop_reason = summary.get("stop_reason")
+            settlement_missing = outcome_doc is None and status == "completed"
+            if settlement_missing:
+                outcome = ObjectiveOutcome.INCOMPLETE.value
+        return sanitize_output(
+            {
+                "run_id": run_id,
+                "job_id": job_id,
+                "status": status,
+                "is_terminal": is_terminal,
+                "stop_reason": stop_reason,
+                "objective_outcome": outcome,
+                "settlement_missing": settlement_missing,
+                "objective": sanitize_output_text(public_objective),
+                "started_at": summary.get("started_at"),
+                "ended_at": summary.get("ended_at"),
+                "last_event_seq": summary.get("last_event_seq", 0),
+            }
+        )
+
+    def list_runs(self, owner: str) -> dict[str, Any]:
+        records = self._store.list_runs_for_owner(owner)
+        runs: list[dict[str, Any]] = []
+        for rec in records:
+            try:
+                runs.append(self._read_run_snapshot(rec))
+            except (UiJobApiError, RevisionReadError, sqlite3.Error, OSError, ValueError):
+                runs.append(
+                    sanitize_output(
+                        {
+                            "run_id": rec["run_id"],
+                            "job_id": rec["job_id"],
+                            "status": "read_error",
+                            "read_error": True,
+                            "is_terminal": False,
+                            "stop_reason": None,
+                            "objective_outcome": None,
+                            "settlement_missing": False,
+                            "objective": sanitize_output_text(self._public_objective_for(rec)),
+                            "started_at": None,
+                            "ended_at": None,
+                            "last_event_seq": 0,
+                        }
+                    )
+                )
+        return {"runs": runs, "total": len(runs)}
+
+    def get_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        try:
+            return self._read_run_snapshot(rec)
+        except RevisionReadError as exc:
+            raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "run_unreadable", "run archive is unreadable"
+            ) from exc
+
+    def wait_run(self, run_id: str, timeout_s: float = 10.0) -> RunSnapshot | None:
+        """Helper for tests or local callers to wait on a background run."""
+        manager = self._manager_for(run_id)
+        if manager is None:
+            return None
+        return manager.wait(run_id, timeout_s=timeout_s)
+
+    def get_events(
+        self, owner: str, run_id: str, *, after_seq: int = 0, limit: int = 100
+    ) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        if after_seq < 0 or not 1 <= limit <= 500:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_query_param", "invalid cursor/limit"
+            )
+        manager = self._manager_for(run_id)
+        if manager is not None:
+            page = manager.get_events(run_id, after_seq=after_seq, limit=limit)
+            raw_events = [
+                {
+                    "seq": ev.seq,
+                    "ts": ev.ts,
+                    "run_id": ev.run_id,
+                    "event": (
+                        ev.event if _VALID_EVENT_NAME.fullmatch(ev.event) else "unrecognized_event"
+                    ),
+                    "round_index": ev.round_index,
+                    "intent_id": _public_id(ev.intent_id),
+                    "worker_run_id": _public_id(ev.worker_run_id),
+                }
+                for ev in page.events
+            ]
+            return {
+                "run_id": run_id,
+                "events": raw_events,
+                "next_cursor": page.next_cursor,
+                "has_more": page.has_more,
+            }
+        db_path = Path(rec["run_dir"]) / RUN_DB_NAME
+        if not db_path.is_file():
+            return {"run_id": run_id, "events": [], "next_cursor": after_seq, "has_more": False}
+        fetched = RunDB(db_path).events(run_id, after=after_seq, limit=limit + 1)
+        has_more = len(fetched) > limit
+        sliced = fetched[:limit]
+        raw_events = [
+            {
+                "seq": ev["seq"],
+                "ts": ev.get("ts", ""),
+                "run_id": ev.get("run_id", run_id),
+                "event": (
+                    ev["event"]
+                    if isinstance(ev.get("event"), str) and _VALID_EVENT_NAME.fullmatch(ev["event"])
+                    else "unrecognized_event"
+                ),
+                "round_index": ev.get("round_index", 0),
+                "intent_id": _public_id(ev.get("intent_id")),
+                "worker_run_id": _public_id(ev.get("worker_run_id")),
+            }
+            for ev in sliced
+        ]
+        next_cursor = raw_events[-1]["seq"] if raw_events else after_seq
+        return {
+            "run_id": run_id,
+            "events": raw_events,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }
+
+    def get_permissions(self, owner: str, run_id: str) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        run_dir = Path(rec["run_dir"])
+        review_path = run_dir / ".permission-review.jsonl"
+        records: list[dict[str, Any]] = []
+        if review_path.is_file() and not review_path.is_symlink():
+            for line in review_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                with suppress(ValueError):
+                    raw = json.loads(line)
+                    if isinstance(raw, dict) and raw.get("run_id") == run_id:
+                        status = str(raw.get("status") or "unknown")
+                        records.append(
+                            sanitize_output(
+                                {
+                                    "status": status,
+                                    "approved": status == "approved",
+                                    "round": raw.get("round"),
+                                    "denial_seq": raw.get("denial_seq"),
+                                    "request_index": raw.get("request_index"),
+                                    "reason_code": raw.get("reason_code"),
+                                    "intent_ids": raw.get("intent_ids") or [],
+                                    "original": raw.get("original"),
+                                    "candidate": raw.get("candidate"),
+                                    "comparison": raw.get("comparison"),
+                                }
+                            )
+                        )
+        activity_events: list[dict[str, Any]] = []
+        cursor = 0
+        total_scanned = 0
+        truncated = False
+        while True:
+            page = self.get_events(owner, run_id, after_seq=cursor, limit=500)
+            batch = page["events"]
+            total_scanned += len(batch)
+            for ev in batch:
+                if ev["event"] in {
+                    "permission_decision",
+                    "intent_started",
+                    "intent_completed",
+                    "intent_skipped",
+                }:
+                    activity_events.append(ev)
+            cursor = page["next_cursor"]
+            if not page["has_more"]:
+                break
+            if total_scanned >= _MAX_PERMISSION_EVENTS:
+                truncated = True
+                break
+        return {
+            "run_id": run_id,
+            "records": records,
+            "events": activity_events,
+            "events_truncated": truncated,
+        }
+
+    def list_report_revisions(self, owner: str, run_id: str) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        db_path = Path(rec["run_dir"]) / RUN_DB_NAME
+        if not db_path.is_file():
+            if self._manager_for(run_id) is not None:
+                return {"run_id": run_id, "published": False, "revisions": []}
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "archive_missing", "run archive is missing"
+            )
+        archive = RunDB(db_path)
+        try:
+            with archive.revision_snapshot(run_id, consider_legacy=False) as (db, _ruleset, head):
+                if head is None:
+                    return {"run_id": run_id, "published": False, "revisions": []}
+                rows = db.execute(
+                    "SELECT revision, meta FROM main.public_reports ORDER BY revision DESC"
+                ).fetchall()
+                revisions: list[dict[str, Any]] = []
+                for rev_num, raw_meta in rows:
+                    meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
+                    if meta.get("run_id") != run_id or meta.get("revision") != rev_num:
+                        raise RevisionReadError(409, "revision_identity_mismatch")
+                    revisions.append(
+                        sanitize_output(
+                            {
+                                "run_id": run_id,
+                                "revision": rev_num,
+                                "registered": True,
+                                "created_at": meta.get("created_at", ""),
+                                "note": meta.get("note", ""),
+                            }
+                        )
+                    )
+                return {"run_id": run_id, "published": True, "revisions": revisions}
+        except RevisionReadError as exc:
+            raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "revision_unreadable", "archive is unreadable"
+            ) from exc
+
+    def get_published_report(
+        self, owner: str, run_id: str, revision: int, fmt: str
+    ) -> tuple[bytes, str, str]:
+        rec = self._authorize_run(owner, run_id)
+        if not 0 <= revision <= 9999 or fmt not in ("json", "markdown"):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_query_param", "invalid revision/format"
+            )
+        db_path = Path(rec["run_dir"]) / RUN_DB_NAME
+        if not db_path.is_file():
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "revision_not_found", "report not published")
+        archive = RunDB(db_path)
+        try:
+            with archive.revision_snapshot(run_id, consider_legacy=False) as (db, ruleset, head):
+                if head is None or revision > head:
+                    raise RevisionReadError(404, "revision_not_found")
+                if ruleset == APPROVAL_WORKFLOW_VERSION:
+                    _, document, _ = read_verified_approval_revision(db, run_id, revision)
+                    row = db.execute(
+                        f"SELECT {fmt} FROM main.public_reports WHERE revision=?", (revision,)
+                    ).fetchone()
+                    if row is None or not isinstance(row[0], bytes):
+                        raise RevisionReadError(422, "revision_unreadable")
+                    content = row[0]
+                    if fmt == "json" and sanitize_output(document) != document:
+                        raise RevisionReadError(500, "invalid_export")
+                    if fmt == "markdown":
+                        text = content.decode("utf-8")
+                        if sanitize_output_text(text) != text:
+                            raise RevisionReadError(500, "invalid_export")
+                else:
+                    row = db.execute(
+                        "SELECT CAST(meta AS BLOB), json, markdown "
+                        "FROM main.public_reports WHERE revision=?",
+                        (revision,),
+                    ).fetchone()
+                    if row is None:
+                        raise RevisionReadError(404, "revision_not_found")
+                    raw_meta, json_blob, md_blob = row
+                    if not isinstance(json_blob, bytes) or (
+                        fmt == "markdown" and not isinstance(md_blob, bytes)
+                    ):
+                        raise RevisionReadError(422, "revision_unreadable")
+                    if len(json_blob) > _MAX_EXPORT_BYTES or (
+                        isinstance(md_blob, bytes) and len(md_blob) > _MAX_EXPORT_BYTES
+                    ):
+                        raise RevisionReadError(413, "export_too_large")
+                    if raw_meta is None or len(raw_meta) > MAX_EVENT:
+                        raise RevisionReadError(422, "revision_unreadable")
+                    report, _ = verified_archive_report(
+                        json_blob, raw_meta, run_id, revision, self._receipt_public_key
+                    )
+                    result = archive.result(run_id, revision=revision, _db=db)
+                    decision = to_jsonable(result.settlement)
+                    if (
+                        not isinstance(decision, dict)
+                        or decision.get("run") != run_id
+                        or not decision.get("id")
+                    ):
+                        raise RevisionReadError(422, "revision_unreadable")
+                    public_decision = sanitize_output(decision)
+                    if "settlement" not in report or not _json_equal(
+                        report["settlement"], public_decision
+                    ):
+                        raise RevisionReadError(422, "revision_unreadable")
+                    detailed = report.get("schema_version") == REPORT_REVISION_SCHEMA_VERSION
+                    has_correction = "operator_correction" in report
+                    corrected = has_correction or (not detailed and revision > 0)
+                    if fmt == "markdown":
+                        validate_v2_publication_markdown(
+                            md_blob,
+                            run_id,
+                            revision,
+                            detailed=detailed,
+                            correction=public_decision if corrected else None,
+                        )
+                        content = md_blob
+                    else:
+                        content = json_blob
+        except RevisionReadError as exc:
+            raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
+        except (sqlite3.Error, ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "revision_unreadable",
+                "report verification failed",
+            ) from exc
+
+        mime = (
+            "application/json; charset=utf-8" if fmt == "json" else "text/markdown; charset=utf-8"
+        )
+        suffix = "json" if fmt == "json" else "md"
+        filename = f"{run_id}.rev-{revision:04d}.{suffix}"
+        return content, mime, filename
+
+    def audit_rows(self) -> list[dict[str, Any]]:
+        return self._store.audit_rows()
+
+
+class _UiJobHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+        *,
+        service: UiJobService,
+        token_principals: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(server_address, handler_class)
+        self.service = service
+        self.token_principals = dict(token_principals) if token_principals is not None else None
+
+
+class _UiJobHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_attachment(self, content: bytes, content_type: str, filename: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _send_error_json(self, status: int, code: str, message: str) -> None:
+        self._send_json(status, {"error": {"code": code, "message": message}})
+
+    def _check_host(self) -> bool:
+        port = self.server.server_port
+        expected = "127.0.0.1" if port == 80 else f"127.0.0.1:{port}"
+        if self.headers.get_all("Host") != [expected]:
+            self._send_error_json(HTTPStatus.FORBIDDEN, "invalid_host", "loopback Host required")
+            return False
+        return True
+
+    def _authenticate(self) -> str | None:
+        principals = self.server.token_principals
+        if principals is None:
+            return "local"
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "unauthorized", "bearer token required")
+            return None
+        token = auth.removeprefix("Bearer ").strip()
+        owner = principals.get(token)
+        if not owner:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "unauthorized", "invalid bearer token")
+            return None
+        return owner
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not raw_len.isdigit():
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length required"
+            )
+        length = int(raw_len)
+        if length > _MAX_BODY_BYTES:
+            raise UiJobApiError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "payload_too_large", "body too large"
+            )
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            raise UiJobApiError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "application/json required",
+            )
+        raw = self.rfile.read(length)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_json", "malformed JSON body"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_json", "JSON object required")
+        return obj
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._check_host():
+            return
+        owner = self._authenticate()
+        if owner is None:
+            return
+        path, _, query = self.path.partition("?")
+        svc: UiJobService = self.server.service
+        try:
+            if path == "/providers":
+                return self._send_json(HTTPStatus.OK, svc.list_providers())
+            if m := _PROVIDER_DETAIL_RE.fullmatch(path):
+                return self._send_json(HTTPStatus.OK, svc.get_provider(m.group(1)))
+            if path == "/jobs":
+                return self._send_json(HTTPStatus.OK, svc.list_jobs())
+            if m := _JOB_DETAIL_RE.fullmatch(path):
+                return self._send_json(HTTPStatus.OK, svc.get_job(m.group(1)))
+            if m := _START_LOOKUP_RE.fullmatch(path):
+                status, body = svc.lookup_start(owner, m.group(1))
+                return self._send_json(status, body)
+            if path == "/runs":
+                return self._send_json(HTTPStatus.OK, svc.list_runs(owner))
+            if m := _RUN_DETAIL_RE.fullmatch(path):
+                return self._send_json(HTTPStatus.OK, svc.get_run(owner, m.group(1)))
+            if m := _RUN_EVENTS_RE.fullmatch(path):
+                qs = parse_qs(query, keep_blank_values=True)
+                if set(qs) - {"after_seq", "limit"}:
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
+                    )
+                after_seq = int(qs["after_seq"][0]) if "after_seq" in qs else 0
+                limit = int(qs["limit"][0]) if "limit" in qs else 100
+                return self._send_json(
+                    HTTPStatus.OK,
+                    svc.get_events(owner, m.group(1), after_seq=after_seq, limit=limit),
+                )
+            if m := _RUN_PERMS_RE.fullmatch(path):
+                return self._send_json(HTTPStatus.OK, svc.get_permissions(owner, m.group(1)))
+            if m := _RUN_REVISIONS_RE.fullmatch(path):
+                return self._send_json(HTTPStatus.OK, svc.list_report_revisions(owner, m.group(1)))
+            if m := _RUN_PUBLISHED_RE.fullmatch(path):
+                content, ctype, filename = svc.get_published_report(
+                    owner, m.group(1), int(m.group(2)), m.group(3)
+                )
+                return self._send_attachment(content, ctype, filename)
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        except UiJobApiError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_query_param", str(exc))
+        except Exception:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
+            )
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._check_host():
+            return
+        owner = self._authenticate()
+        if owner is None:
+            return
+        path, _, _ = self.path.partition("?")
+        svc: UiJobService = self.server.service
+        try:
+            if path == "/providers":
+                body = self._read_json_body()
+                created = svc.create_provider(body)
+                return self._send_json(HTTPStatus.CREATED, created)
+            if path == "/jobs":
+                body = self._read_json_body()
+                created = svc.create_job(body)
+                return self._send_json(HTTPStatus.CREATED, created)
+            m = _JOB_START_RE.fullmatch(path)
+            if m is None:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+                return
+            body = self._read_json_body()
+            if set(body) != {"start_request_id"} or not isinstance(body["start_request_id"], str):
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_request",
+                    "body must contain only string start_request_id",
+                )
+            status, payload = svc.start_job(owner, m.group(1), body["start_request_id"])
+            self._send_json(status, payload)
+        except UiJobApiError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+        except Exception:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
+            )
+
+    def do_PUT(self) -> None:  # noqa: N802
+        if not self._check_host():
+            return
+        owner = self._authenticate()
+        if owner is None:
+            return
+        path, _, _ = self.path.partition("?")
+        svc: UiJobService = self.server.service
+        try:
+            if m := _PROVIDER_DETAIL_RE.fullmatch(path):
+                body = self._read_json_body()
+                return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
+            if m := _JOB_DETAIL_RE.fullmatch(path):
+                body = self._read_json_body()
+                return self._send_json(HTTPStatus.OK, svc.update_job(m.group(1), body))
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        except UiJobApiError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+        except Exception:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
+            )
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if not self._check_host():
+            return
+        owner = self._authenticate()
+        if owner is None:
+            return
+        path, _, _ = self.path.partition("?")
+        svc: UiJobService = self.server.service
+        try:
+            if m := _PROVIDER_DETAIL_RE.fullmatch(path):
+                return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
+        except UiJobApiError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+        except Exception:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
+            )
+
+
+class UiJobServer:
+    """Bounded loopback-only HTTP server wrapping `UiJobService`."""
+
+    def __init__(
+        self,
+        service: UiJobService,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8766,
+        token_principals: Mapping[str, str] | None = None,
+    ) -> None:
+        if not ipaddress.ip_address(host).is_loopback:
+            raise ValueError("UiJobServer requires a loopback host")
+        self._service = service
+        self._host = host
+        self._port = port
+        self._token_principals = token_principals
+        self._httpd: _UiJobHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def port(self) -> int:
+        if self._httpd is None:
+            raise RuntimeError("server not started")
+        return int(self._httpd.server_address[1])
+
+    @property
+    def url(self) -> str:
+        return f"http://{self._host}:{self.port}"
+
+    def start(self) -> UiJobServer:
+        if self._httpd is not None:
+            return self
+        httpd = _UiJobHTTPServer(
+            (self._host, self._port),
+            _UiJobHandler,
+            service=self._service,
+            token_principals=self._token_principals,
+        )
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name=f"ui-job-server-{httpd.server_address[1]}",
+            daemon=True,
+        )
+        self._httpd = httpd
+        self._thread = thread
+        thread.start()
+        return self
+
+    def close(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+    def __enter__(self) -> UiJobServer:
+        return self.start()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Start the Labbit Loop UI jobs HTTP server.")
+    parser.add_argument("--experiments-dir", type=Path, default=Path("experiments"))
+    parser.add_argument("--providers-dir", type=Path, default=Path("providers"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/ui"))
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--auto-approve-in-scope", action="store_true")
+    parser.add_argument(
+        "--token-principals-file",
+        type=Path,
+        help="Optional JSON mapping bearer tokens to owner names",
+    )
+    parser.add_argument(
+        "--allowed-start-owners",
+        help="Optional comma-separated owner names permitted to start jobs",
+    )
+    args = parser.parse_args(argv)
+    principals: dict[str, str] | None = None
+    if args.token_principals_file is not None:
+        raw_map = json.loads(args.token_principals_file.read_text(encoding="utf-8"))
+        if not isinstance(raw_map, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_map.items()
+        ):
+            raise ValueError("token principals file must map string tokens to owner names")
+        principals = dict(raw_map)
+    allowed_owners = (
+        {item.strip() for item in args.allowed_start_owners.split(",") if item.strip()}
+        if args.allowed_start_owners
+        else None
+    )
+    authorizer = (
+        (lambda owner, _job_id, _cfg: (owner in allowed_owners, "start_permission_denied"))
+        if allowed_owners is not None
+        else None
+    )
+    service = UiJobService(
+        experiments_dir=args.experiments_dir,
+        providers_dir=args.providers_dir,
+        out_dir=args.out_dir,
+        auto_approve_in_scope=args.auto_approve_in_scope,
+        start_authorizer=authorizer,
+    )
+    stopped = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda _s, _f: stopped.set())
+    try:
+        with UiJobServer(service, port=args.port, token_principals=principals) as server:
+            print(server.url, flush=True)
+            stopped.wait()
+    finally:
+        service.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

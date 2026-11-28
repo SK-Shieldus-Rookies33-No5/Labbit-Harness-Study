@@ -1,6 +1,8 @@
-import { createServer } from "node:http";
-import { fileURLToPath } from "node:url";
 import next from "next";
+
+import { createServer, request as httpRequest } from "node:http";
+import { fileURLToPath } from "node:url";
+
 import { loadTaskCatalog } from "./task-catalog.mjs";
 
 const host = "127.0.0.1";
@@ -8,6 +10,11 @@ const portValue = process.env.ARTEX_UI_PORT ?? "3000";
 const port = Number(portValue);
 if (!/^\d+$/.test(portValue) || port < 1 || port > 65535) {
   throw new Error("ARTEX_UI_PORT must be a port between 1 and 65535");
+}
+const jobsPortValue = process.env.HARNESS_JOBS_PORT ?? "8766";
+const jobsPort = Number(jobsPortValue);
+if (!/^\d+$/.test(jobsPortValue) || jobsPort < 1 || jobsPort > 65535) {
+  throw new Error("HARNESS_JOBS_PORT must be a port between 1 and 65535");
 }
 
 const dev = process.argv.includes("--dev");
@@ -28,13 +35,203 @@ function reply(res, status, body, headers) {
   res.end(body);
 }
 
+function replyJsonError(res, status, code, message, headers) {
+  const body = JSON.stringify({ error: { code, message } });
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...headers,
+  });
+  res.end(body);
+}
+
+const HARNESS_SAFE_ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+const HARNESS_GET_ROUTES = [
+  /^\/providers$/,
+  new RegExp(`^/providers/${HARNESS_SAFE_ID}$`),
+  /^\/jobs$/,
+  new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`),
+  new RegExp(`^/starts/${HARNESS_SAFE_ID}$`),
+  /^\/runs$/,
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}$`),
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}/events$`),
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}/permissions$`),
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions$`),
+  new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown)$`),
+];
+const HARNESS_POST_ROUTES = [/^\/providers$/, /^\/jobs$/, new RegExp(`^/jobs/${HARNESS_SAFE_ID}/start$`)];
+const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`)];
+const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`)];
+const MAX_HARNESS_BODY_BYTES = 65_536;
+const MAX_HARNESS_RESP_BYTES = 16 * 1024 * 1024;
+
+async function proxyHarnessApi(req, res, rawPath, query) {
+  const endpoint = rawPath.slice("/api/harness".length);
+  if (endpoint.includes("..")) {
+    return replyJsonError(res, 403, "unsafe_path", "path traversal is not allowed");
+  }
+  const isPost = req.method === "POST";
+  const isPut = req.method === "PUT";
+  const isDelete = req.method === "DELETE";
+  const isGet = req.method === "GET";
+  if (!isGet && !isPost && !isPut && !isDelete) {
+    return replyJsonError(res, 405, "method_not_allowed", "GET, POST, PUT, or DELETE required", {
+      Allow: "GET, POST, PUT, DELETE",
+    });
+  }
+  if (isPost || isPut) {
+    const allowed = isPost ? HARNESS_POST_ROUTES : HARNESS_PUT_ROUTES;
+    if (!allowed.some((pattern) => pattern.test(endpoint)) || query) {
+      return replyJsonError(
+        res,
+        query ? 400 : 404,
+        query ? "invalid_query_param" : "not_found",
+        "harness endpoint not found",
+      );
+    }
+    const ctype = String(req.headers["content-type"] ?? "")
+      .split(";", 1)[0]
+      .trim()
+      .toLowerCase();
+    if (ctype !== "application/json") {
+      return replyJsonError(res, 415, "unsupported_media_type", "application/json required");
+    }
+  } else if (isDelete) {
+    if (!HARNESS_DELETE_ROUTES.some((pattern) => pattern.test(endpoint)) || query) {
+      return replyJsonError(
+        res,
+        query ? 400 : 404,
+        query ? "invalid_query_param" : "not_found",
+        "harness endpoint not found",
+      );
+    }
+  } else {
+    if (!HARNESS_GET_ROUTES.some((pattern) => pattern.test(endpoint))) {
+      return replyJsonError(res, 404, "not_found", "harness endpoint not found");
+    }
+    if (query) {
+      const isEvents = new RegExp(`^/runs/${HARNESS_SAFE_ID}/events$`).test(endpoint);
+      const validEventsQuery =
+        /^(?:after_seq=(?:0|[1-9][0-9]*)|limit=(?:[1-9][0-9]{0,2}))(?:&(?:after_seq=(?:0|[1-9][0-9]*)|limit=(?:[1-9][0-9]{0,2})))?$/.test(
+          query,
+        );
+      if (!isEvents || !validEventsQuery) {
+        return replyJsonError(res, 400, "invalid_query_param", "query parameter is not allowed");
+      }
+    }
+  }
+
+  const hasBody = isPost || isPut;
+  const bodyChunks = [];
+  if (hasBody) {
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > MAX_HARNESS_BODY_BYTES) {
+        return replyJsonError(res, 413, "payload_too_large", "request body exceeds limit");
+      }
+      bodyChunks.push(chunk);
+    }
+  }
+  const body = hasBody ? Buffer.concat(bodyChunks) : undefined;
+  const upstreamPath = query ? `${endpoint}?${query}` : endpoint;
+  const headers = {
+    Host: jobsPort === 80 ? host : `${host}:${jobsPort}`,
+    Connection: "close",
+  };
+  if (hasBody) {
+    headers["Content-Type"] = "application/json";
+    headers["Content-Length"] = String(body.length);
+  }
+  if (typeof req.headers.authorization === "string") {
+    headers.Authorization = req.headers.authorization;
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return false;
+      settled = true;
+      return true;
+    };
+    const upstream = httpRequest(
+      {
+        hostname: host,
+        port: jobsPort,
+        path: upstreamPath,
+        method: req.method,
+        headers,
+        timeout: isPost ? 60_000 : 15_000,
+      },
+      (upRes) => {
+        const chunks = [];
+        let size = 0;
+        const failUpstream = () => {
+          if (!finish()) return;
+          upRes.destroy();
+          if (!res.headersSent) {
+            replyJsonError(res, 502, "upstream_unavailable", "harness job server response interrupted");
+          } else {
+            res.destroy();
+          }
+          resolve();
+        };
+        upRes.on("error", failUpstream);
+        upRes.on("aborted", failUpstream);
+        upRes.on("close", () => {
+          if (!upRes.complete) failUpstream();
+        });
+        upRes.on("data", (chunk) => {
+          size += chunk.length;
+          if (size > MAX_HARNESS_RESP_BYTES) {
+            upRes.destroy();
+            if (finish()) {
+              if (!res.headersSent) replyJsonError(res, 502, "upstream_unavailable", "upstream response too large");
+              else res.destroy();
+              resolve();
+            }
+            return;
+          }
+          chunks.push(chunk);
+        });
+        upRes.on("end", () => {
+          if (!finish()) return;
+          if (res.headersSent) return resolve();
+          const outHeaders = { "Cache-Control": "no-store" };
+          if (upRes.headers["content-type"]) outHeaders["Content-Type"] = upRes.headers["content-type"];
+          if (upRes.headers["content-disposition"]) {
+            outHeaders["Content-Disposition"] = upRes.headers["content-disposition"];
+          }
+          res.writeHead(upRes.statusCode ?? 502, outHeaders);
+          res.end(Buffer.concat(chunks));
+          resolve();
+        });
+      },
+    );
+    upstream.on("timeout", () => {
+      upstream.destroy(new Error("timeout"));
+    });
+    upstream.on("error", () => {
+      if (!finish()) return;
+      if (!res.headersSent) {
+        replyJsonError(res, 502, "upstream_unavailable", "harness job server unavailable");
+      } else {
+        res.destroy();
+      }
+      resolve();
+    });
+    if (body) upstream.write(body);
+    upstream.end();
+  });
+}
+
 async function dispatch(req, res) {
   try {
     const hostHeaders = req.headersDistinct.host;
     if (hostHeaders?.length !== 1 || hostHeaders[0] !== allowedHost) {
       return reply(res, 403, "Loopback Host required");
     }
-    const path = req.url.split("?", 1)[0];
+    const [path, query = ""] = req.url.split("?", 2);
     if (path === "/api/task-catalog") {
       if (req.method !== "GET") return reply(res, 405, "GET required", { Allow: "GET" });
       return reply(res, 200, JSON.stringify(await loadTaskCatalog()), {
@@ -57,6 +254,9 @@ async function dispatch(req, res) {
         return reply(res, 503, "Build the archive viewer with npm --prefix web run build:mounted.");
       }
       return await serve(req, res);
+    }
+    if (path.startsWith("/api/harness/")) {
+      return await proxyHarnessApi(req, res, path, query);
     }
     if (path === "/api" || path.startsWith("/api/")) return reply(res, 404, "Endpoint not found");
     if (req.method !== "GET" && req.method !== "HEAD") {

@@ -11,7 +11,7 @@
 3. 운영자가 채택할 때 `run-plan adopt-criteria SOURCE PROPOSAL --output NEW_CONFIG`를 실행한다. 명령은 현재 원본으로 초안 바이트를 다시 계산하여 제출 초안과 정확히 대조한다. 원본이 변경됐거나 초안에 편집이 들어갔으면 초안을 다시 작성해 검토해야 한다. 채택 명령은 원본 JSON의 모든 기존 필드를 복사하고 `criteria`만 추가한다. 새 설정은 상대 경로 해석을 보존하기 위해 실제 원본과 같은 디렉터리에 쓴다. 출력 경로가 이미 존재하면 두 명령 모두 거부한다.
 4. 운영자는 채택 뒤 별도로 새 설정을 실행할 수 있다. 기존 실행기는 명시적 `criteria`를 읽고 현재 `start_run` 계약으로 고정한다. 원본 및 초안 경로는 일반 실행의 입력이 아니다. 설정 파일 이력과 운영자가 보관하는 초안을 사용해 출처를 대조할 수 있다.
 
-`run --auto-approve-in-scope`는 지원하는 목표의 설정에 `criteria` 키가 없으면 같은 고정 템플릿을 실행 전에 자동 채택한다. 이때 운영자가 별도 초안 파일을 만들거나 채택 명령을 실행할 필요가 없다. 실행기는 채택된 기준을 실행 명세와 `experiment.effective.json`에 기록하고, 유효 설정과 실행 명세의 메타데이터에 `criteria_approval: auto_proposed:evidence-inventory-v1`을 남긴다. 실행 명세는 공개 보고서에도 기록된다. 원본 설정은 수정하지 않는다. 지원하지 않는 목표와 명시적 `criteria`는 자동 채택 대상이 아니다.
+실행 시 자동 채택은 `experiment-1` 설정의 불리언 `auto_criteria` 필드(`true`/`false`, 기본값 `false`)로 제어한다. `auto_criteria: true`이면 목표 문구와 무관하게 `criteria`가 없을 때 `evidence-inventory-v1` 고정 템플릿을 실행 전에 자동 채택한다(`auto_criteria: true`와 명시적 `criteria`의 동시 선언은 검증에서 거부한다). 이때 운영자가 별도 초안 파일을 만들거나 채택 명령을 실행할 필요가 없다. 실행기는 채택된 기준을 실행 명세와 `experiment.effective.json`에 기록하고, 유효 설정과 실행 명세의 메타데이터에 `criteria_approval: auto_proposed:evidence-inventory-v1`을 남긴다. 실행 명세는 공개 보고서에도 기록된다. 원본 설정은 수정하지 않는다. `auto_criteria`가 `false`이거나 생략된 경우(지원 목표 문구 포함)와 명시적 `criteria`는 자동 채택 대상이 아니다.
 
 ## 표현 가능한 범위
 

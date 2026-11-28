@@ -5,6 +5,7 @@
     "displayOnly": "시뮬레이션 화면입니다. 이 화면의 작업은 실행할 수 없습니다."
   },
   "localTracking": {
+    "harness": "하네스 작업",
     "local": "로컬 작업",
     "demo": "데모 작업",
     "demoLabel": "데모 데이터",
