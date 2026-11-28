@@ -5,6 +5,7 @@
     "displayOnly": "此页面展示模拟数据，操作不可执行。"
   },
   "localTracking": {
+    "harness": "Harness 任务",
     "local": "本地任务",
     "demo": "演示任务",
     "demoLabel": "演示数据",

@@ -42,6 +42,7 @@ import { api } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LLMProfile, Task } from "@/lib/types";
 
+import { HarnessRunDetail } from "../_components/harness-jobs";
 import { LocalTaskDetail } from "../_components/local-tasks";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -456,7 +457,10 @@ function DemoTaskDetail({ id }: { id: string }) {
 }
 
 function TaskDetailInner() {
-  const id = useSearchParams().get("id") ?? "";
+  const params = useSearchParams();
+  const runId = params.get("run_id") ?? "";
+  if (runId) return <HarnessRunDetail key={runId} runId={runId} />;
+  const id = params.get("id") ?? "";
   if (MOCK && id && !id.startsWith("local-")) return <DemoTaskDetail key={id} id={id} />;
   return <LocalTaskDetail id={id} />;
 }

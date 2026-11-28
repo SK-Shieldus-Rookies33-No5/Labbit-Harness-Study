@@ -116,6 +116,7 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { HarnessJobsPanel } from "./_components/harness-jobs";
 import { LocalTasks } from "./_components/local-tasks";
 
 const POLL_MS = 10_000;
@@ -259,14 +260,18 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 export default function TasksPage() {
   const t = useTranslations("localTracking");
   return (
-    <Tabs defaultValue="local" className="gap-4">
+    <Tabs defaultValue="harness" className="gap-4">
       <div className="mx-4 flex flex-wrap items-center justify-between gap-2 lg:mx-6">
         <TabsList>
+          <TabsTrigger value="harness">{t("harness")}</TabsTrigger>
           <TabsTrigger value="local">{t("local")}</TabsTrigger>
           {MOCK && <TabsTrigger value="demo">{t("demo")}</TabsTrigger>}
         </TabsList>
         <HarnessArchiveLink />
       </div>
+      <TabsContent value="harness">
+        <HarnessJobsPanel />
+      </TabsContent>
       <TabsContent value="local">
         <LocalTasks />
       </TabsContent>
