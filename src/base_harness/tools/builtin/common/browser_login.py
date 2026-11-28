@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from http.cookies import SimpleCookie
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,8 +21,11 @@ from .login_activation import activation_selectors
 
 
 class BrowserLoginError(RuntimeError):
-    def __init__(self, stage: str, reason: str) -> None:
+    def __init__(
+        self, stage: str, reason: str, *, retry_class: str | None = None,
+    ) -> None:
         self.stage = stage
+        self.retry_class = retry_class
         super().__init__(reason)
 
 
@@ -31,6 +35,76 @@ _DIAGNOSTIC_STAGES = frozenset({
     "session_token_read",
 })
 
+_DIAGNOSTIC_ROUTE_SEGMENTS = frozenset({
+    "api", "auth", "login", "password", "security", "e2e-keys", "session",
+    "token", "oauth", "signin", "sign-in", "me", "csrf", "key", "keys",
+    "v1", "v2", "v3", "v4", "v5",
+})
+_DIAGNOSTIC_BLOCK_REASONS = frozenset({
+    "request_limit", "write_limit", "outside_scope", "unexpected_post_target",
+    "write_before_submit",
+})
+
+
+def _safe_route_path(target: str, origin: str) -> str:
+    """Expose only known static login-route words, never raw dynamic URL segments."""
+    try:
+        if _origin(target) != origin:
+            return "[outside-origin]"
+        path = urlsplit(target).path or "/"
+    except ValueError:
+        return "[invalid-url]"
+    parts = path.strip("/").split("/") if path != "/" else []
+    if len(parts) > 6 or any(part not in _DIAGNOSTIC_ROUTE_SEGMENTS for part in parts):
+        return "[redacted]"
+    return path
+
+
+def _safe_diagnostic_path(path: str) -> str:
+    if path in {"[redacted]", "[outside-origin]", "[invalid-url]"}:
+        return path
+    if not path.startswith("/") or len(path) > 160:
+        return "[redacted]"
+    parts = path.strip("/").split("/") if path != "/" else []
+    return (
+        path if len(parts) <= 6 and all(part in _DIAGNOSTIC_ROUTE_SEGMENTS
+                                        for part in parts)
+        else "[redacted]"
+    )
+
+
+def _query_present(target: str) -> bool:
+    try:
+        return bool(urlsplit(target).query)
+    except ValueError:
+        return True
+
+
+def _bounded_route_diagnostics(diagnostic: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    rows = diagnostic.get(key)
+    if not isinstance(rows, list):
+        return []
+    result = []
+    for row in rows[:4]:
+        if not isinstance(row, dict):
+            continue
+        path = row.get("path")
+        if not isinstance(path, str) or len(path) > 160:
+            continue
+        path = _safe_diagnostic_path(path)
+        if key == "blocked_requests":
+            if (row.get("method") not in {"GET", "HEAD", "OPTIONS", "POST"}
+                    or row.get("reason") not in _DIAGNOSTIC_BLOCK_REASONS
+                    or row.get("phase") not in {"before_submit", "after_submit"}):
+                continue
+            result.append({"method": row["method"], "path": path,
+                           "reason": row["reason"], "phase": row["phase"],
+                           "query_present": row.get("query_present") is True})
+        elif (row.get("method") == "GET" and type(row.get("status")) is int
+              and 100 <= row["status"] <= 599):
+            result.append({"method": "GET", "path": path, "status": row["status"]})
+    return result
+
 
 def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError) -> dict[str, Any]:
     """Project only bounded status, timing and presence signals into public tool output."""
@@ -38,6 +112,10 @@ def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError)
     cause = type(error.__cause__).__name__ if error.__cause__ is not None else ""
     return {
         "approved_login_post_count": min(2, max(0, int(diagnostic.get("approved_post_count", 0)))),
+        "attempted_post_count": min(2, max(0, int(diagnostic.get("attempted_post_count", 0)))),
+        "submit_started": diagnostic.get("submit_started") is True,
+        "blocked_requests": _bounded_route_diagnostics(diagnostic, "blocked_requests"),
+        "get_responses": _bounded_route_diagnostics(diagnostic, "get_responses"),
         "login_post_response_status": diagnostic.get("login_post_response_status")
         if type(diagnostic.get("login_post_response_status")) is int
         and 100 <= diagnostic["login_post_response_status"] <= 599
@@ -268,6 +346,16 @@ def _browser_login(
     durations = diagnostic.setdefault("stage_durations_ms", {})
     counts = {"requests": 0, "writes": 0, "approved_posts": 0, "submit_started": False}
     diagnostic["approved_post_count"] = 0
+    diagnostic["attempted_post_count"] = 0
+    diagnostic["submit_started"] = False
+    diagnostic["blocked_requests"] = []
+    diagnostic["get_responses"] = []
+
+    def append_bounded(key: str, entry: dict[str, Any]) -> None:
+        rows = diagnostic[key]
+        rows.append(entry)
+        if len(rows) > 4:
+            del rows[0]
 
     def timed(stage: str, action: Callable[[], Any]) -> Any:
         started = time.monotonic()
@@ -310,6 +398,15 @@ def _browser_login(
                 try:
                     request = response.request
                     if (
+                        request.method == "GET" and type(response.status) is int
+                        and _origin(request.url) == origin
+                    ):
+                        append_bounded("get_responses", {
+                            "method": "GET",
+                            "path": _safe_route_path(request.url, origin),
+                            "status": response.status,
+                        })
+                    if (
                         counts["approved_posts"] > 0
                         and request.method == "POST" and request.url == login_url
                         and type(response.status) is int
@@ -338,16 +435,41 @@ def _browser_login(
                 counts["requests"] += 1
                 if request.method == "POST":
                     counts["writes"] += 1
+                    diagnostic["attempted_post_count"] = min(2, counts["writes"])
                 try:
                     allowed = _allowed_request(
                         request.method, request.url, origin, login_url, policy
                     )
                 except ValueError:
                     allowed = False
-                if (
-                    counts["requests"] > 60 or counts["writes"] > 1 or not allowed
-                    or (request.method == "POST" and not counts["submit_started"])
-                ):
+                reason = ""
+                if counts["requests"] > 60:
+                    reason = "request_limit"
+                elif counts["writes"] > 1:
+                    reason = "write_limit"
+                elif not allowed:
+                    try:
+                        same_origin = _origin(request.url) == origin
+                    except ValueError:
+                        same_origin = False
+                    reason = (
+                        "unexpected_post_target"
+                        if request.method == "POST" and same_origin
+                        else "outside_scope"
+                    )
+                elif request.method == "POST" and not counts["submit_started"]:
+                    reason = "write_before_submit"
+                if reason:
+                    append_bounded("blocked_requests", {
+                        "method": request.method,
+                        "path": _safe_route_path(request.url, origin),
+                        "reason": reason,
+                        "phase": (
+                            "after_submit" if counts["submit_started"]
+                            else "before_submit"
+                        ),
+                        "query_present": _query_present(request.url),
+                    })
                     route.abort()
                 else:
                     if request.method == "POST":
@@ -408,7 +530,10 @@ def _browser_login(
                             )
                         else:
                             reason = f"activation selector matched {count} controls"
-                        raise BrowserLoginError("login_form_activation", reason)
+                        raise BrowserLoginError(
+                            "login_form_activation", reason,
+                            retry_class="ambiguous_activation" if count > 1 else None,
+                        )
                     if not _at_stage("login_form_activation", locator.is_visible):
                         reason = (
                             "TimeoutError (element present but not visible)"
@@ -457,6 +582,7 @@ def _browser_login(
             ):
                 raise BrowserLoginError("session_token", "invalid session storage snapshot")
             counts["submit_started"] = True
+            diagnostic["submit_started"] = True
             def submit_and_capture() -> None:
                 try:
                     with page.expect_response(
@@ -571,14 +697,38 @@ def browser_login_tool(
 ) -> ToolSpec:
     """Register a browser UI login with one approved POST and run-local token handoff."""
 
+    failed_attempts: set[tuple[Any, ...]] = set()
+    failed_lock = RLock()
+
+    def attempt_key(args: dict[str, Any], run_id: str) -> tuple[Any, ...]:
+        selectors = args.get("form_activation_selectors")
+        activations = (
+            tuple(selectors) if isinstance(selectors, list)
+            else (args.get("form_activation_selector") or args.get("pre_click_selector") or "",)
+        )
+        return (
+            run_id, args.get("user_id"), args.get("page_url"), args.get("url"),
+            activations, args.get("user_selector"), args.get("password_selector"),
+            args.get("submit_selector"),
+        )
+
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
-        context_id = f"{context.run_id}-{args['context_id']}"
-        if auth_store.exists(context_id):
-            return ToolOutput("Authentication context already exists", is_error=True)
         run_id = (
             transaction_store.cookie_run_id(context.run_id)
             if transaction_store is not None else context.run_id
         )
+        key = attempt_key(args, run_id)
+        with failed_lock:
+            if key in failed_attempts:
+                return ToolOutput(
+                    "Browser login was already rejected with the same endpoint and selectors; "
+                    "inspect the observed transport request or select one unique form control "
+                    "before retrying; no authentication context was registered",
+                    is_error=True,
+                )
+        context_id = f"{context.run_id}-{args['context_id']}"
+        if auth_store.exists(context_id):
+            return ToolOutput("Authentication context already exists", is_error=True)
         try:
             origin = _origin(args["url"])
         except (AuthContextError, ValueError):
@@ -630,6 +780,20 @@ def browser_login_tool(
                 ),
             )
         except BrowserLoginError as exc:
+            blocked_wrong_target = any(
+                row.get("method") == "POST"
+                and row.get("reason") == "unexpected_post_target"
+                and row.get("phase") == "after_submit"
+                for row in diagnostic.get("blocked_requests", [])
+                if isinstance(row, dict)
+            )
+            ambiguous_activation = (
+                exc.stage == "login_form_activation"
+                and exc.retry_class == "ambiguous_activation"
+            )
+            if blocked_wrong_target or ambiguous_activation:
+                with failed_lock:
+                    failed_attempts.add(key)
             return ToolOutput(
                 f"Browser login failed at {exc.stage}: {exc}; "
                 "no authentication context was registered; diagnostic: "
@@ -671,6 +835,8 @@ def browser_login_tool(
             "Stores the resulting sessionStorage bearer token "
             "in a run-local auth context and returns only its ID for later http_request/http_send "
             "calls. pre_click_selector is supported as an alias for form_activation_selector. "
+            "On failure, bounded diagnostics distinguish no POST from an observed blocked "
+            "same-origin POST path, but do not approve that path or expose request secrets. "
             "Requires an explicit browser_login POST permission."
         ),
         parameters={
