@@ -36,11 +36,22 @@ from base_harness.types import (
     EvidenceSnapshot,
     ExportArtifact,
     ExportFormat,
+    Verdict,
     VulnerabilityRecord,
     to_jsonable,
 )
 
-from .summary import impact_lines, impact_scope, planner_diagnostic_rows, summarize_findings
+from .summary import (
+    FAIL_TALLY_LABEL,
+    denied_sqli_qualifier,
+    fail_revalidation_summary,
+    impact_lines,
+    impact_scope,
+    linked_http_evidence,
+    planner_diagnostic_rows,
+    sqli_finding_evidence_notes,
+    summarize_findings,
+)
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 RUN_REPORT_JSON_NAME = "run-report.json"
@@ -510,7 +521,12 @@ def render_report_markdown(
         f"- **총 도구 호출 수 (계획기 + 워커):** {result.state.tool_calls_used} "
         f"(계획기={result.state.planner_tool_calls_used})",
         f"- **기록된 취약점:** {summary.total_vulnerabilities}",
-        f"- **확정 취약점 (FAIL):** {summary.confirmed_findings}",
+        f"- **{FAIL_TALLY_LABEL}:** {summary.confirmed_findings}",
+        *(
+            [f"- **FAIL 재검증 상태:** {reval_summary}"]
+            if (reval_summary := fail_revalidation_summary(result))
+            else []
+        ),
         f"- **추가 확인 필요 (REVIEW):** {summary.review_findings}",
         f"- **증거 스냅샷:** {len(result.evidence_snapshots)}",
     ]
@@ -528,6 +544,7 @@ def render_report_markdown(
             lines.append(
                 f"- 라운드 {work.round_index} `{cell(work.intent_id)}` "
                 f"({cell(work.reason)}): {cell(work.detail)}"
+                f"{denied_sqli_qualifier(result, work)}"
             )
     lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
     lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
@@ -544,6 +561,15 @@ def render_report_markdown(
                 f"(상태={v.status.value}, 재검증={v.revalidation_status.value}, "
                 f"스냅샷={len(v.snapshot_ids)})"
             )
+            if v.finding.reason_code:
+                lines.append(f"  - 사유 코드: `{cell(v.finding.reason_code)}`")
+            if v.finding.check == "sqli" and v.finding.verdict is Verdict.FAIL:
+                basis, attr_exp = sqli_finding_evidence_notes(
+                    v.finding,
+                    has_http=linked_http_evidence(result, v),
+                )
+                lines.append(f"  - 관측 근거: {cell(basis)}")
+                lines.append(f"  - 귀속·노출 확인: {cell(attr_exp)}")
             lines.append("  - 저장된 HTTP 증거:")
             if not v.snapshot_ids:
                 lines.append("    - 이 판정에 연결된 저장 HTTP 증거 없음")

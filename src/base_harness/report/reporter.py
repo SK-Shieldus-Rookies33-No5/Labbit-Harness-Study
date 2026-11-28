@@ -49,7 +49,17 @@ from .revalidation import (
     _mask_target_or_text,
     _utc_now_iso,
 )
-from .summary import impact_lines, impact_scope, planner_diagnostic_rows, summarize_findings
+from .summary import (
+    FAIL_TALLY_LABEL,
+    denied_sqli_qualifier,
+    fail_revalidation_summary,
+    impact_lines,
+    impact_scope,
+    linked_http_evidence,
+    planner_diagnostic_rows,
+    sqli_finding_evidence_notes,
+    summarize_findings,
+)
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -778,7 +788,12 @@ def _render_revision_markdown(
             f"({result.state.planner_tool_calls_used}) |"
         ),
         f"| 취약점 | {findings_summary.total_vulnerabilities} |",
-        f"| 확정 취약점 (FAIL) | {findings_summary.confirmed_findings} |",
+        f"| {FAIL_TALLY_LABEL} | {findings_summary.confirmed_findings} |",
+        *(
+            [f"| FAIL 재검증 상태 | {_cell(reval_summary)} |"]
+            if (reval_summary := fail_revalidation_summary(result))
+            else []
+        ),
         f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
         f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
     ]
@@ -815,6 +830,7 @@ def _render_revision_markdown(
             lines.append(
                 f"- 라운드 {work.round_index} `{_cell(work.intent_id)}` "
                 f"({_cell(work.reason)}): {_cell(mask_text(work.detail))}"
+                f"{denied_sqli_qualifier(result, work)}"
             )
     lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
     lines.append(
@@ -864,6 +880,13 @@ def _render_revision_markdown(
             )
             if finding.reason_code:
                 lines.append(f"- **사유 코드:** `{finding.reason_code}`")
+            if finding.check == "sqli" and finding.verdict is Verdict.FAIL:
+                basis, attr_exp = sqli_finding_evidence_notes(
+                    finding,
+                    has_http=linked_http_evidence(result, vuln),
+                )
+                lines.append(f"- **관측 근거:** {_cell(basis)}")
+                lines.append(f"- **귀속·노출 확인:** {_cell(attr_exp)}")
             if finding.remediation:
                 lines.append(f"- **개선 방안:** {_cell(finding.remediation)}")
             if finding.missing_evidence:

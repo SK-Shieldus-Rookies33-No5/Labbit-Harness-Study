@@ -14,6 +14,7 @@ from base_harness.types import Finding, RunResult, ScanRequest, Verdict, to_json
 
 from .json_reporter import JsonReporter
 from .markdown_reporter import MarkdownReporter, _cell
+from .summary import FAIL_TALLY_LABEL
 from .writer import _stored_transactions
 
 
@@ -1287,6 +1288,7 @@ def write_scan_report(
     markdown.extend(
         [
             f"전체 판정: **{overall}**",
+            f"{FAIL_TALLY_LABEL}: {payload['summary']['FAIL']}",
             "",
             "## 계획 대비 수행 결과",
             "",

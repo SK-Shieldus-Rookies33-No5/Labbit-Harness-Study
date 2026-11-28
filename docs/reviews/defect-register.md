@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-28 22:37 KST (UTC+09:00)
+수정 일시: 2026-11-28 23:49 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -133,6 +133,14 @@
 
 - **독립 검토:** Claude가 같은 기준에서 설계와 구현을 별도로 검토했다. 설계는 승인했고, 구현에는 비교 캡처·결함 경로 연결 누락 시 `미확인` 처리, DB 호출 결과와 응답 간 연결이 없을 때의 원인 미확인 처리, 읽기 전용 인용이 새 HTTP 캡처가 아니라는 표현을 요청했다. Codex가 세 항목을 반영했고 Claude가 수정본을 승인했다.
 - **검증:** Linux에서 Codex가 `git diff --check`와 `.venv/bin/python -m pytest -o addopts='' -q tests/test_prompts.py tests/test_cross_worker_traffic.py`를 실행해 통과했다(58건, 모의 HTTP). Claude의 첫 검토에서 `uv run --offline pytest -q tests/test_prompts.py`도 통과했다(33건). 실대상 원인 확인과 실제 모델이 영문 프롬프트와 한국어 스킬을 일관되게 해석하는지는 미검증이다.
+
+### 11월 28일 — SQLi HTTP 관측과 결함 확정을 Markdown에서 구분
+
+기준 `6b6830d`. Markdown의 `확정 취약점 (FAIL)`은 Finding의 `FAIL`을 전부 세므로 HTTP 차이만 기록된 SQLi 결과도 소스 결함이나 직접 노출이 확정된 것처럼 읽힐 수 있었다. 인수 기준은 기존 JSON 집계·판정값을 보존하면서, Markdown에서 `FAIL` 건수와 기록된 재검증 상태를 함께 표시하고, 증거의 종류와 미수행 사유는 구조화된 기록으로 연결할 수 있는 범위까지만 설명하는 것이다.
+
+- **표시 근거:** 수집 워커가 남긴 HTTP 응답은 Finding에 연결된 트랜잭션이나 증거 스냅샷을 통해 렌더러가 확인한다. 링크가 없거나 응답이 저장되지 않았으면 HTTP 여부를 미확인으로 표시한다. 미완료 작업의 SQLi 표시는 같은 라운드의 `sqli_proof` 작업과 `permission_denied` 기록이 확인되고 해당 작업에 SQLi Finding이 없는 경우에만 기존 행에 붙인다.
+- **독립 검토:** Antigravity의 초안에 대해 Claude는 공통 집계의 검증기 귀속, HTTP가 아닌 참조의 분류, 보조 도구 차단의 SQLi 오분류를 지적했다. Codex GPT-6 Astra가 중립적인 집계명과 구조화된 근거 확인으로 범위를 축소하고 로그 재파싱을 제거했다. Claude는 `6b6830d` 대비 수정본의 설계와 구현을 각각 승인했다. 정확히 일치하는 `sqli` 및 출처를 요구하므로 별칭이나 마스킹된 대상 차이의 경우 새 표시가 생략될 수 있다.
+- **검증:** Linux에서 `.venv/bin/python -m pytest -q -o addopts='' tests/test_auth_incomplete.py tests/test_report.py tests/test_scan.py tests/test_exports.py tests/test_reporter.py tests/test_reporter_workflow.py tests/test_revalidation.py tests/test_revision_exports.py tests/test_revision_export_limits.py tests/test_retrospective_review.py` 196건 통과. Claude의 별도 오프라인 검토 81건 통과. 합성 자료의 JSON 4종(`export-1`, `report-v2`, `rev-1`, `scan-v1`)은 기준본과 바이트 단위로 일치했다. 전체 아키텍처 검사에서 실패한 두 모듈 경계 검사는 격리한 기준본에서도 동일하게 실패했다. 전체 테스트와 실대상 실행은 미검증이다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 

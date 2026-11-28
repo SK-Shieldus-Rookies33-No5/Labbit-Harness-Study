@@ -100,7 +100,7 @@ def test_markdown_order_and_content() -> None:
         "completed",
         "runs/run-1.jsonl",
         "양호 PASS | 1",
-        "취약 FAIL | 2",
+        "FAIL 판정 수 (Finding verdict 집계) | 2",
         "확인 필요 REVIEW | 1",
         "call-1 — 응답 확인",
         "판단 근거",
@@ -278,3 +278,53 @@ def test_markdown_shows_reason_quote_and_follow_ups() -> None:
     assert "- 부족한 증거:\n  - 정상 기준 응답" in text
     assert "- 후속 확인:\n  - 기준 요청 수집" in text
     assert "- 한계:" not in text
+
+
+def test_worker_markdown_qualifies_sqli_boolean_fail_and_keeps_report_v2_json() -> None:
+    schema_path = Path(__file__).parents[1] / "schemas" / "report-v2.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    finding = Finding(
+        check="sqli",
+        verdict=Verdict.FAIL,
+        title="Boolean-only blind SQL injection differential",
+        target="http://localhost/items?id=1",
+        rationale="Three stable true/false predicate differentials reproduced.",
+        evidence=(EvidenceRef("call-1", "differential", "/response/body/text", "row-a"),),
+        reason_code="BOOLEAN_BLIND_SQLI_STABLE_TRUE_FALSE_DIFFERENTIAL",
+    )
+    run = replace(
+        result(),
+        findings=(finding,),
+        final_text="Source SQLi confirmed in db.py:12 with 0 other exposures.",
+    )
+    rendered_json = json.loads(JsonReporter().render(run))
+    Draft202012Validator(schema).validate(rendered_json)
+    assert rendered_json["summary"] == {"total": 1, "PASS": 0, "FAIL": 1, "REVIEW": 0}
+    assert (
+        rendered_json["findings"][0]["reason_code"]
+        == "BOOLEAN_BLIND_SQLI_STABLE_TRUE_FALSE_DIFFERENTIAL"
+    )
+
+    markdown = MarkdownReporter().render(run)
+    assert "| FAIL 판정 수 (Finding verdict 집계) | 1 |" in markdown
+    assert "- 판정: FAIL (BOOLEAN_BLIND_SQLI_STABLE_TRUE_FALSE_DIFFERENTIAL)" in markdown
+    assert "- 관측 근거: 증거 참조 있음 (HTTP 여부 미확인)" in markdown
+    assert "- 재검증 상태: 미기록 (단일 워커 RunResult에는 재검증 필드가 없음)" in markdown
+    assert (
+        "- 귀속·노출 확인: FAIL 판정만으로 소스 결함 귀속이나 직접 정보 노출을 확정하지 않습니다."
+    ) in markdown
+
+    stored = {"call-1": {"request": {"method": "GET"}, "response": {"status": 200}}}
+    assert "기록된 판정 사유: 불리언" in MarkdownReporter().render(run, stored)
+    for transactions in ({"call-1": {}}, {"other": stored["call-1"]},
+                         {"call-1": {**stored["call-1"], "run_id": "other"}}):
+        text = MarkdownReporter().render(run, transactions)
+        assert "HTTP 여부 미확인" in text
+        assert "기록된 판정 사유: 불리언" not in text
+    for check, verdict in (("xss", Verdict.FAIL), ("SQL-Injection", Verdict.FAIL),
+                           ("sqli", Verdict.REVIEW), ("sqli", Verdict.PASS)):
+        text = MarkdownReporter().render(
+            replace(run, findings=(replace(finding, check=check, verdict=verdict),)), stored
+        )
+        assert "귀속·노출 확인" not in text
+        assert "기록된 판정 사유: 불리언" not in text

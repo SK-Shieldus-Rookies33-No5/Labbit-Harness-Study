@@ -7,6 +7,7 @@ from base_harness.redaction import public_log_path, sanitize_output_text
 from base_harness.types import RunResult, StopReason, Verdict
 
 from .exporter import escape_markdown_controls, mask_export_text, render_http_evidence_lines
+from .summary import FAIL_TALLY_LABEL, has_http_response, sqli_finding_evidence_notes
 
 
 def _cell(value: object, *, redact_paths: bool = True) -> str:
@@ -50,7 +51,7 @@ class MarkdownReporter:
         lines.extend(["", "## 판정 요약", "", "| 판정 | 개수 |", "| --- | --- |"])
         for verdict, label in (
             (Verdict.PASS, "양호 PASS"),
-            (Verdict.FAIL, "취약 FAIL"),
+            (Verdict.FAIL, FAIL_TALLY_LABEL),
             (Verdict.REVIEW, "확인 필요 REVIEW"),
         ):
             count = sum(f.verdict == verdict for f in result.findings)
@@ -85,6 +86,24 @@ class MarkdownReporter:
                     f"- 판단 근거: {_cell(finding.rationale)}",
                 ]
             )
+            if finding.check == "sqli" and finding.verdict is Verdict.FAIL:
+                basis, attr_exp = sqli_finding_evidence_notes(
+                    finding,
+                    has_http=any(
+                        has_http_response(
+                            (masked_transactions or {}).get(ref.call_id),
+                            worker_run_id=result.run_id, transaction_id=ref.call_id,
+                        )
+                        for ref in finding.evidence
+                    ),
+                )
+                lines.extend(
+                    [
+                        f"- 관측 근거: {_cell(basis)}",
+                        "- 재검증 상태: 미기록 (단일 워커 RunResult에는 재검증 필드가 없음)",
+                        f"- 귀속·노출 확인: {_cell(attr_exp)}",
+                    ]
+                )
             if finding.confirmed_impact and finding.verdict is Verdict.FAIL and finding.evidence:
                 lines.append(f"- 확인된 영향 범위: {_cell(finding.confirmed_impact)}")
             if finding.potential_impact:
