@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from threading import Lock, Thread, current_thread
 from typing import Any, Protocol
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlsplit
 from uuid import uuid4
 
 import certifi
@@ -281,6 +281,18 @@ def _host_covered_by(host: str, port: int | None, allowed_entries: Sequence[str]
 def _format_authority(hostname: str, port: int) -> str:
     host = f"[{hostname}]" if ":" in hostname else hostname
     return f"{host}:{port}" if port != 80 else host
+
+
+def _canonical_target_url(parts: SplitResult, port: int) -> str:
+    """Use one authority spelling before exact policy, gate, digest, and capture checks."""
+    host = parts.hostname
+    if host is None:
+        raise ValueError("target URL is missing host")
+    default_port = 443 if parts.scheme == "https" else 80
+    authority = f"[{host}]" if ":" in host else host
+    if port != default_port:
+        authority += f":{port}"
+    return parts._replace(netloc=authority, path=parts.path or "/", fragment="").geturl()
 
 
 def _resolve_allowed_hosts(
@@ -824,7 +836,13 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         tls_target = getattr(self, "_tls_target", None)
         if tls_target and target.startswith("/") and not target.startswith("//"):
             host, port = tls_target
-            authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            # CONNECT names the transport endpoint.  The request URL inside
+            # that tunnel has no explicit default HTTPS port, and the exact
+            # BOLA gates, request digest, and durable capture must all inspect
+            # that same application URL.
+            authority = f"[{host}]" if ":" in host else host
+            if port != 443:
+                authority += f":{port}"
             target = f"https://{authority}{target}"
         parsed = urlsplit(target)
         if tls_target:
@@ -854,6 +872,9 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         if parsed.username is not None or parsed.password is not None:
             self._send_json_error(403, "credentials in URL userinfo are denied by proxy policy")
+            return
+        if parsed.netloc.endswith(":"):
+            self._send_json_error(400, "target URL has an empty port")
             return
 
         try:
@@ -902,7 +923,11 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json_error(400, "Host header does not match target URL authority")
                 return
 
-        normalized_target_url = parsed._replace(fragment="").geturl()
+        # HTTP clients can spell the same authority with an explicit default
+        # port (including leading zeroes), while their prepared request URL
+        # omits it.  Canonicalize before every exact gate, approval, digest,
+        # and durable capture check.  The path and query remain untouched.
+        normalized_target_url = _canonical_target_url(parsed, target_port)
         deny_reason = state.check_target_allowed(
             method, normalized_target_url, target_host, target_port
         )

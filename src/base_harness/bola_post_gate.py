@@ -8,8 +8,10 @@ observation completes a tool reservation without consuming a second call.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from threading import Lock
@@ -41,6 +43,28 @@ def prepared_request_digest(
         ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(serialized).hexdigest()
+
+
+def _route_key(url: str) -> tuple[str, str, str]:
+    """Identify a protected HTTP route across default-port/host-case spellings."""
+    parts = urlsplit(url)
+    raw = (parts.scheme, parts.netloc, parts.path)
+    if parts.scheme not in {"http", "https"}:
+        return raw
+    try:
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return raw
+    if not host or parts.username is not None or parts.password is not None:
+        return raw
+    with suppress(ValueError):
+        host = ipaddress.ip_address(host).compressed
+    default_port = 443 if parts.scheme == "https" else 80
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None and port != default_port:
+        authority += f":{port}"
+    return (parts.scheme, authority, parts.path or "/")
 
 
 def _connection_hides_application_header(headers: tuple[tuple[str, str], ...]) -> bool:
@@ -141,10 +165,7 @@ class BolaPostGate:
         ) = None,
     ) -> None:
         self._urls = frozenset(guarded_urls)
-        self._routes = frozenset(
-            (parts.scheme, parts.netloc, parts.path)
-            for url in self._urls for parts in (urlsplit(url),)
-        )
+        self._routes = frozenset(_route_key(url) for url in self._urls)
         self._lock = Lock()
         self._grants: dict[tuple[str, str], ExactPostGrant] = {}
         self._issued_at: dict[tuple[str, str], str] = {}
@@ -203,7 +224,7 @@ class BolaPostGate:
             raise ValueError("invalid observed POST URL")
         with self._lock:
             self._urls = self._urls | {url}
-            self._routes = self._routes | {(parts.scheme, parts.netloc, parts.path)}
+            self._routes = self._routes | {_route_key(url)}
 
     def grant_cross_pair(
         self, cross: ExactPostGrant, restore: ExactPostGrant
@@ -236,8 +257,7 @@ class BolaPostGate:
         principal_id: str = "",
         reserve_proxy: bool = False,
     ) -> bool:
-        parts = urlsplit(url)
-        if method.upper() != "POST" or (parts.scheme, parts.netloc, parts.path) not in self._routes:
+        if method.upper() != "POST" or _route_key(url) not in self._routes:
             return True
         if channel not in {"tool", "proxy"}:
             raise ValueError("unknown POST gate channel")
