@@ -17,6 +17,7 @@ def attested_capture(
     *,
     fresh_before: datetime | None = None,
     max_age: timedelta = timedelta(minutes=5),
+    allow_pending_preview: bool = False,
 ) -> bool:
     """Require the same actual request hash at sender and proxy, and live auth snapshot."""
     request = record.get("request") or {}
@@ -28,6 +29,9 @@ def attested_capture(
     snapshot = execution.get("auth_snapshot_id")
     if (
         record.get("run_id") != run_id
+        or (
+            not allow_pending_preview and store.normal_preview_source_status(run_id, tx_id) is False
+        )
         or not all(isinstance(v, str) and v for v in (tx_id, context_id, url, prepared, snapshot))
         or execution.get("error") is not None
         or execution.get("timeout") is not False

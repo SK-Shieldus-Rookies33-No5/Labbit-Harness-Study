@@ -11,6 +11,7 @@ from base_harness.types import (
     BolaApiCandidate,
     ExplorationState,
     IntentExecutionSummary,
+    ToolStatus,
     Verdict,
 )
 
@@ -27,6 +28,76 @@ def observed_post_candidate_id(
     return "bola_" + hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
+def observed_get_candidate_id(
+    url: str, source_transaction_id: str, source_request_sha256: str,
+    location: str, selector_json: str, original_id: str,
+) -> str:
+    """Bind one normal GET object's selector to its actual saved request."""
+    material = json.dumps(
+        ["GET", url, source_transaction_id, source_request_sha256,
+         location, selector_json, original_id],
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    return "bola_" + hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def observed_get_source_ready(candidate: BolaApiCandidate) -> bool:
+    """A script route or browser preview cannot become a read-case source."""
+    return bool(
+        candidate.method == "GET"
+        and candidate.source_kind == "observed_get"
+        and candidate.source_transaction_id
+        and candidate.source_worker_run_id
+        and candidate.location == "path"
+        and candidate.selector_json
+        and candidate.original_id
+        and re.fullmatch(r"[0-9a-f]{64}", candidate.source_request_sha256)
+        and candidate.candidate_id == observed_get_candidate_id(
+            candidate.url, candidate.source_transaction_id,
+            candidate.source_request_sha256, candidate.location,
+            candidate.selector_json, candidate.original_id,
+        )
+    )
+
+
+def get_read_investigated(
+    candidate: BolaApiCandidate, state: ExplorationState,
+) -> bool:
+    """A bound object GET can end scheduling without completing coverage.
+
+    Tool availability, list-only traffic, and worker prose are not attempts.
+    The response may have been 403 or inconclusive; the result remains REVIEW.
+    """
+    if candidate.method != "GET":
+        return False
+    template = urlsplit(candidate.url)
+    route = re.escape(template.path).replace(r"\{object\}", r"[^/]+")
+    summaries = {summary.intent_id: summary for summary in state.summaries}
+    for decision in state.decisions:
+        for intent in decision.intents:
+            if (intent.bola_candidate_id != candidate.candidate_id
+                    or "bola_verify_case" not in intent.tools):
+                continue
+            summary = summaries.get(intent.id)
+            if summary is None:
+                continue
+            for activity in summary.tool_activities:
+                if (activity.tool_name != "http_request"
+                        or activity.status is not ToolStatus.OK
+                        or activity.call_id not in summary.transaction_ids):
+                    continue
+                try:
+                    actual = urlsplit(activity.target)
+                except ValueError:
+                    continue
+                if (actual.scheme == template.scheme
+                        and actual.netloc == template.netloc
+                        and re.fullmatch(route, actual.path) is not None
+                        and actual.query == template.query):
+                    return True
+    return False
+
+
 def post_lead_matches_source(lead: BolaApiCandidate, source: BolaApiCandidate) -> bool:
     """Match a script route to a separately captured, complete normal POST source."""
     if (lead.method != "POST" or lead.source_kind != "javascript"
@@ -38,10 +109,14 @@ def post_lead_matches_source(lead: BolaApiCandidate, source: BolaApiCandidate) -
     template = urlsplit(lead.url)
     observed = urlsplit(source.url)
     route = re.escape(template.path).replace(r"\{object\}", r"[^/]+")
+    # The raw query is part of the route: distinct actions and parameter order
+    # can select different handlers. Expand only an explicit object placeholder.
+    query = re.escape(template.query).replace(r"\{object\}", r"[^&#]+")
     return (
         observed.scheme == template.scheme
         and observed.netloc == template.netloc
         and re.fullmatch(route, observed.path) is not None
+        and re.fullmatch(query, observed.query) is not None
     )
 
 

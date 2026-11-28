@@ -36,6 +36,30 @@ def approval_url_matches(pattern: str, url: str) -> bool:
     )
 
 
+def exact_post_preview_url_matches(approved: str, actual: str) -> bool:
+    """The reviewed POST preview binds its full URL, including raw query bytes."""
+    return approved == actual and "*" not in approved
+
+
+def is_exact_query_post_approval(approval: Approval) -> bool:
+    """Identify an operator-reviewed, one-call POST approval for a raw query URL."""
+    return approval.approval_ref.startswith("RUN-POST-EXACT-")
+
+
+def interactive_permission_url_matches(
+    approval: Approval, tool_name: str, actual_url: str,
+) -> bool:
+    """Query-bearing interactive POSTs need their own reviewed raw URL."""
+    if tool_name == "bola_send_normal_post_preview":
+        return exact_post_preview_url_matches(approval.url, actual_url)
+    if tool_name == "http_send" and urlsplit(actual_url).query:
+        return (
+            is_exact_query_post_approval(approval)
+            and exact_post_preview_url_matches(approval.url, actual_url)
+        )
+    return approval_url_matches(approval.url, actual_url)
+
+
 class ApprovalLedger:
     """승인 기록과 남은 호출 횟수. 하네스 인스턴스 하나가 실행들에 걸쳐 공유한다.
 
@@ -66,12 +90,33 @@ class ApprovalLedger:
         method = str(arguments.get("method", "")).upper()
         raw_url = arguments.get(spec.url_params[0], "") if spec.url_params else ""
         url = normalize_url(raw_url) if isinstance(raw_url, str) and raw_url else ""
+        exact_query_scope = (
+            spec.name in {"http_send", "http_proxy"}
+            and isinstance(raw_url, str)
+            and bool(urlsplit(raw_url).query)
+            and any(
+                approval.tool == spec.name
+                and approval.method == method
+                and is_exact_query_post_approval(approval)
+                and approval_url_matches(approval.url, raw_url)
+                for approval in self._approvals
+            )
+        )
         matches = [
             a
             for a in self._approvals
             if a.tool == spec.name
             and a.method == method
-            and (approval_url_matches(a.url, url) if a.url else not url)
+            and (not exact_query_scope or is_exact_query_post_approval(a))
+            and (
+                exact_post_preview_url_matches(a.url, raw_url)
+                if (
+                    spec.name == "bola_send_normal_post_preview"
+                    or (spec.name == "http_proxy" and a.approval_ref.startswith("BOLA-POST-"))
+                    or is_exact_query_post_approval(a)
+                )
+                else approval_url_matches(a.url, url) if a.url else not url
+            )
         ]
         if not matches:
             return PolicyDecision.deny(

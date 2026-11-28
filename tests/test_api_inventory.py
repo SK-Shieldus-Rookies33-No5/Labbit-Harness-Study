@@ -25,6 +25,7 @@ from base_harness.bola_coverage import (
     candidate_attempts,
     effective_inventory_partial_counts,
     inventory_gaps,
+    observed_get_source_ready,
     observed_post_candidate_id,
 )
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
@@ -93,6 +94,25 @@ def record(transaction_id, url, body, media="application/json", status=200):
             "error": None, "timeout": False,
         },
     }
+
+
+def test_observed_get_requires_private_eligible_sender_marker():
+    source = record("observed", "https://bank.example/api/cards/card-42", '{"id":"card-42"}')
+    source["execution"]["prepared_request_sha256"] = "a" * 64
+    intent = IntentTask("inspect", "inspect", "inspect", "inspect", (), 1, 0)
+    args = ([], {"observed": source}, PolicyConfig(allowed_hosts=("bank.example",)),
+            intent, "worker")
+    assert _extract_bola_api_candidates(*args) == ((), 0)
+    leads, omitted = _extract_bola_api_candidates(
+        *args, eligible_normal_get_ids=frozenset({"observed"})
+    )
+    assert omitted == 0 and len(leads) == 1
+    lead = leads[0]
+    assert lead.url == "https://bank.example/api/cards/{object}"
+    assert lead.source_kind == "observed_get"
+    assert lead.source_transaction_id == "observed"
+    assert lead.original_id == "card-42"
+    assert observed_get_source_ready(lead)
 
 
 def test_large_inventory_reaches_candidates_before_public_truncation(tmp_path: Path):

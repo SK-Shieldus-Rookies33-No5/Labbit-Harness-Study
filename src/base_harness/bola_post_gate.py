@@ -78,6 +78,7 @@ class ExactPostGrant:
     max_calls: int = 1
     required_restore_call_id: str = ""
     source_side_effect_free: bool = False
+    expires_at: str = ""  # UTC operator-review deadline; empty is legacy test-only
 
     def __post_init__(self) -> None:
         if (
@@ -99,6 +100,13 @@ class ExactPostGrant:
             raise ValueError(
                 "source POST needs a preapproved B restore or trusted no-change policy"
             )
+        if self.expires_at:
+            try:
+                expiry = datetime.fromisoformat(self.expires_at)
+            except ValueError as exc:
+                raise ValueError("POST grant expiry must be ISO 8601") from exc
+            if expiry.tzinfo is None:
+                raise ValueError("POST grant expiry must have a timezone")
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +134,11 @@ class BolaPostGate:
         source_grant_reviewer: (
             Callable[[SourcePostPreview], tuple[ExactPostGrant, ...] | None] | None
         ) = None,
+        on_completed_dispatch: (
+            Callable[
+                [ExactPostGrant, tuple[tuple[str, str, str], tuple[str, str]]], bool
+            ] | None
+        ) = None,
     ) -> None:
         self._urls = frozenset(guarded_urls)
         self._routes = frozenset(
@@ -141,9 +154,39 @@ class BolaPostGate:
         self._proxy_pending: dict[tuple[str, str], str] = {}
         self._tool_receipts: dict[tuple[str, str], tuple[str, str, str]] = {}
         self._proxy_receipts: dict[tuple[str, str], tuple[str, str]] = {}
+        self._audit_failed: set[tuple[str, str]] = set()
         self._source_grant_reviewer = source_grant_reviewer
+        self._on_completed_dispatch = on_completed_dispatch
         for grant in grants:
             self.grant(grant)
+
+    def set_dispatch_auditor(
+        self,
+        callback: Callable[
+            [ExactPostGrant, tuple[tuple[str, str, str], tuple[str, str]]], bool
+        ],
+    ) -> None:
+        """Attach the run-private ledger callback before any POST is reserved."""
+        with self._lock:
+            if self._on_completed_dispatch is not None or self._used or not callable(callback):
+                raise ValueError("POST dispatch auditor must be installed before use")
+            self._on_completed_dispatch = callback
+
+    def _audit_completed_dispatch(
+        self, key: tuple[str, str], grant: ExactPostGrant,
+        sender: tuple[str, str, str], proxy: tuple[str, str],
+    ) -> bool:
+        callback = self._on_completed_dispatch
+        if callback is None:
+            return True
+        try:
+            accepted = callback(grant, (sender, proxy)) is True
+        except Exception:
+            accepted = False
+        if not accepted:
+            with self._lock:
+                self._audit_failed.add(key)
+        return accepted
 
     def grant(self, grant: ExactPostGrant) -> None:
         key = (grant.run_id, grant.call_id)
@@ -203,6 +246,7 @@ class BolaPostGate:
         if channel == "proxy" and _connection_hides_application_header(header_pairs):
             return False
         digest = prepared_request_digest(method, url, header_pairs, body)
+        audit: tuple[ExactPostGrant, tuple[str, str, str], tuple[str, str]] | None = None
         with self._lock:
             missing = key not in self._grants
         if missing and channel == "tool" and self._source_grant_reviewer is not None:
@@ -222,6 +266,9 @@ class BolaPostGate:
                 grant is None or grant.method != method.upper() or grant.url != url
                 or grant.body_sha256 != hashlib.sha256(body).hexdigest()
                 or grant.request_sha256 != digest
+                or (grant.expires_at and datetime.now(UTC) >= datetime.fromisoformat(
+                    grant.expires_at
+                ).astimezone(UTC))
                 or (channel == "tool" and (
                     grant.auth_context_id != auth_context_id
                     or grant.auth_snapshot_id != auth_snapshot_id
@@ -259,17 +306,31 @@ class BolaPostGate:
             if reserve_proxy:
                 self._proxy_pending[key] = digest
             else:
-                self._proxy_receipts[key] = (digest, datetime.now(UTC).isoformat())
-            return True
+                proxy_receipt = (digest, datetime.now(UTC).isoformat())
+                self._proxy_receipts[key] = proxy_receipt
+                sender_receipt = self._tool_receipts.get(key)
+                if sender_receipt is not None:
+                    audit = grant, sender_receipt, proxy_receipt
+        if audit is not None:
+            return self._audit_completed_dispatch(key, *audit)
+        return True
 
     def attest_proxy_dispatch(self, run_id: str, call_id: str, digest: str) -> None:
         """Complete a checked proxy reservation at the upstream send boundary."""
         key = (run_id, call_id)
+        audit: tuple[ExactPostGrant, tuple[str, str, str], tuple[str, str]] | None = None
         with self._lock:
             if self._proxy_pending.get(key) != digest:
                 raise ValueError("proxy dispatch has no matching exact POST reservation")
             del self._proxy_pending[key]
-            self._proxy_receipts[key] = (digest, datetime.now(UTC).isoformat())
+            proxy_receipt = (digest, datetime.now(UTC).isoformat())
+            self._proxy_receipts[key] = proxy_receipt
+            sender_receipt = self._tool_receipts.get(key)
+            grant = self._grants.get(key)
+            if sender_receipt is not None and grant is not None:
+                audit = grant, sender_receipt, proxy_receipt
+        if audit is not None:
+            self._audit_completed_dispatch(key, *audit)
 
     def _install_source_bundle(
         self, key: tuple[str, str], proposed: tuple[ExactPostGrant, ...]
@@ -284,16 +345,25 @@ class BolaPostGate:
             return
         with self._lock:
             keys = [(grant.run_id, grant.call_id) for grant in proposed]
+            expected_purposes = (
+                {"source", "requester_restore"}
+                if source.required_restore_call_id else {"source"}
+            )
             if (
-                len(set(keys)) != len(keys)
+                len(proposed) != len(expected_purposes)
+                or {grant.purpose for grant in proposed} != expected_purposes
+                or len(set(keys)) != len(keys)
                 or any(item in self._grants for item in keys)
                 or any(grant.url not in self._urls for grant in proposed)
+                or any(grant.run_id != source.run_id for grant in proposed)
                 or any(grant.candidate_id != source.candidate_id for grant in proposed)
-                or any(grant.purpose not in {"source", "requester_restore"} for grant in proposed)
                 or (source.required_restore_call_id and not any(
                     grant.call_id == source.required_restore_call_id
                     and grant.purpose == "requester_restore"
                     and grant.auth_context_id == source.auth_context_id
+                    and grant.auth_snapshot_id == source.auth_snapshot_id
+                    and grant.principal_id == source.principal_id
+                    and grant.selector == source.selector
                     and grant.source_transaction_id == source.call_id
                     and grant.source_sha256 == source.request_sha256
                     for grant in proposed
@@ -308,7 +378,8 @@ class BolaPostGate:
 
     def proxy_attested(self, run_id: str, call_id: str) -> bool:
         with self._lock:
-            return (run_id, call_id) in self._proxy_receipts
+            key = run_id, call_id
+            return key in self._proxy_receipts and key not in self._audit_failed
 
     def receipts(
         self, run_id: str, call_id: str
@@ -316,7 +387,8 @@ class BolaPostGate:
         """Private sender/proxy attestations for a verifier in the same run."""
         key = (run_id, call_id)
         with self._lock:
-            return self._tool_receipts.get(key), self._proxy_receipts.get(key)
+            proxy = None if key in self._audit_failed else self._proxy_receipts.get(key)
+            return self._tool_receipts.get(key), proxy
 
     def grant_for(self, run_id: str, call_id: str) -> ExactPostGrant | None:
         with self._lock:

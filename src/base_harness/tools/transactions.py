@@ -158,6 +158,11 @@ class TransactionStore:
         # Raw request bodies stay private and die with the worker capture. They
         # must not be embedded in a record that can be projected or exported.
         self._raw_request_bodies: dict[str, dict[str, bytes]] = {}
+        # A browser-aborted preview cannot become replay evidence merely because
+        # the common sender stored a REVIEW transaction. Absent means ordinary HTTP.
+        self._normal_preview_sources: dict[
+            tuple[str, str], tuple[str, str, str, bool]
+        ] = {}
         self._pinned_observed_posts: dict[str, PinnedObservedPost] = {}
         self._pinned_observed_claims: dict[str, str] = {}
         self._worker_bindings: dict[str, tuple[str, str]] = {}
@@ -229,6 +234,59 @@ class TransactionStore:
         """워커 실행 ID에 바인딩된 `(run_id, intent_id)`를 반환한다."""
         with self._lock:
             return self._worker_bindings.get(worker_run_id)
+
+    def register_normal_preview_attempt(
+        self, worker_run_id: str, transaction_id: str, request_sha256: str
+    ) -> None:
+        """Mark a reviewed preview transaction ineligible before its HTTP call."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            key = (worker_run_id, transaction_id)
+            if (
+                binding is None or not transaction_id or len(request_sha256) != 64
+                or key in self._normal_preview_sources
+                or transaction_id in self._runs.get(worker_run_id, {})
+                or transaction_id in self._references.get(worker_run_id, {})
+            ):
+                raise ValueError("invalid or duplicate normal preview attempt")
+            self._normal_preview_sources[key] = (*binding, request_sha256, False)
+
+    def promote_normal_preview_source(
+        self, worker_run_id: str, transaction_id: str, request_sha256: str
+    ) -> None:
+        """Trusted sender promotes only its complete, matching private capture."""
+        with self._lock:
+            key = (worker_run_id, transaction_id)
+            marked = self._normal_preview_sources.get(key)
+            record = self._runs.get(worker_run_id, {}).get(transaction_id)
+            if (
+                marked is None or marked[3] or marked[2] != request_sha256
+                or self._worker_bindings.get(worker_run_id) != marked[:2]
+                or record is None
+                or (record.get("execution") or {}).get("prepared_request_sha256")
+                != request_sha256
+                or (record.get("response") or {}).get("status") != 200
+                or (record.get("response") or {}).get("body", {}).get("truncated") is not False
+            ):
+                raise ValueError("normal preview source is not complete and matching")
+            self._normal_preview_sources[key] = (*marked[:3], True)
+
+    def normal_preview_source_status(
+        self, worker_run_id: str, transaction_id: str
+    ) -> bool | None:
+        """None for ordinary HTTP; False for pending/REVIEW; True for promoted."""
+        with self._lock:
+            marked = self._normal_preview_sources.get((worker_run_id, transaction_id))
+            if marked is None:
+                return None
+            record = self._runs.get(worker_run_id, {}).get(transaction_id)
+            return bool(
+                marked[3]
+                and self._worker_bindings.get(worker_run_id) == marked[:2]
+                and record is not None
+                and (record.get("execution") or {}).get("prepared_request_sha256")
+                == marked[2]
+            )
 
     def has_other_worker_captures(self, worker_run_id: str) -> bool:
         """Whether this store has seen captures by another worker in the same planner run."""

@@ -4,6 +4,8 @@ import hashlib
 import json
 import shutil
 import sqlite3
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 
@@ -19,6 +21,8 @@ from base_harness.tools.builtin.bola.list_receipts import (
     BolaListReceiptRegistry,
     bola_pin_account_list_tool,
 )
+from base_harness.tools.builtin.bola.operator_proof import ScopedOperatorProof
+from base_harness.tools.builtin.bola.policy_review_ledger import PolicyReviewLedger
 from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
 from base_harness.tools.builtin.common.http import http_tools
 from base_harness.tools.transactions import TransactionStore
@@ -175,6 +179,57 @@ def test_observed_lists_claim_exact_reads_verify_and_restore(tmp_path):
     assert finding.verdict is Verdict.REVIEW
     assert finding.reason_code == "AUTHENTICATION_UNVERIFIED"
 
+    policy_path = tmp_path / "bola_policy_reviews.sqlite3"
+    policy_ledger = PolicyReviewLedger(policy_path, "run")
+
+    def review_policy(selected, ids):
+        proof = ScopedOperatorProof(
+            "f" * 64, selected.run_id, selected.candidate_id, selected.intent_id,
+            "accounts", "GET", template,
+            selected.owner_context_id, selected.requester_context_id,
+            "principal-a", "principal-b",
+            selected.owner_object_id, selected.requester_object_id,
+            datetime.now(UTC) + timedelta(minutes=2),
+            SimpleNamespace(
+                owned_object_ids=frozenset({"A1"}),
+                delegated_object_ids=frozenset(), shared_object_ids=frozenset(),
+            ),
+            SimpleNamespace(
+                owned_object_ids=frozenset({"B2"}),
+                delegated_object_ids=frozenset(), shared_object_ids=frozenset(),
+            ),
+            "reviewer-ref",
+        )
+        return proof, policy_ledger.record(selected, proof, proof.review_ref, ids)
+
+    reviewed = bola_case_tools(
+        traffic, auth, read_gate=gate, operator_read_proof_reviewer=review_policy,
+    )[0].handler(
+        {"operation": "read", "case_id": candidate,
+         "owner_receipt_id": pinned["a"], "requester_receipt_id": pinned["b"],
+         "transaction_ids": ["owner", "own", "cross"],
+         "owner_context_id": "ctx-a", "requester_context_id": "ctx-b",
+         "location": "path", "path_index": 2, "object_pointer": "/id"},
+        ToolContext("case-worker", "review-proof", frozenset({"owner", "own", "cross"})),
+    )
+    assert reviewed.findings[0].verdict is Verdict.REVIEW
+    assert any("운영자 정책 근거" in item for item in reviewed.findings[0].limitations)
+    audit_id = reviewed.findings[0].collection["operator_policy_review"]["audit_sha256"]
+    assert len(audit_id) == 64
+    detached_policy = tmp_path / "detached-policy.sqlite3"
+    shutil.copy2(policy_path, detached_policy)
+    with sqlite3.connect(detached_policy) as db:
+        row = db.execute(
+            "SELECT run_id, candidate_id, intent_id, manifest_sha256, reviewer_ref_sha256, "
+            "evidence_ids_sha256 FROM policy_reviews WHERE audit_id = ?", (audit_id,),
+        ).fetchone()
+    assert row[:4] == ("run", candidate, "case", "f" * 64)
+    assert row[4] == hashlib.sha256(b"reviewer-ref").hexdigest()
+    assert row[5] == hashlib.sha256(
+        json.dumps(("owner", "own", "cross"), sort_keys=True,
+                   separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+
     # The private receipts and the public revision are copied after writers close.
     detached_private = tmp_path / "detached-private.sqlite3"
     shutil.copy2(private_path, detached_private)
@@ -199,13 +254,13 @@ def test_observed_lists_claim_exact_reads_verify_and_restore(tmp_path):
     summary = IntentExecutionSummary(
         "case", "case-worker", 2, "verify selected GET", template,
         StopReason.COMPLETED, "Object reads require policy review", 4, 4,
-        findings=(finding,), transaction_ids=("owner", "own", "cross"),
+        findings=(reviewed.findings[0],), transaction_ids=("owner", "own", "cross"),
         bola_read_verifications=(BolaReadVerification(
             "verify", ("owner", "own", "cross"), (owner_url, own_url, owner_url)
         ),),
     )
     state = ExplorationState(
-        "run", round_index=2, summaries=(summary,), findings=(finding,),
+        "run", round_index=2, summaries=(summary,), findings=(reviewed.findings[0],),
         bola_candidates=(BolaApiCandidate(
             candidate, "GET", template, "javascript", "discover", "discover-worker",
             "inventory", "bundle",
@@ -234,3 +289,5 @@ def test_observed_lists_claim_exact_reads_verify_and_restore(tmp_path):
         "request_urls"
     ] == [owner_url, own_url, owner_url]
     assert restored["state"]["findings"][0]["verdict"] == "REVIEW"
+    public_review = restored["state"]["findings"][0]["collection"]["operator_policy_review"]
+    assert public_review["audit_sha256"] == audit_id

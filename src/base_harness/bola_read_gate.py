@@ -14,7 +14,19 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 
 if TYPE_CHECKING:
+    from base_harness.tools.builtin.bola.family_receipts import (
+        BolaFamilyClaim,
+        BolaFamilyReceipt,
+        BolaFamilyReceiptRegistry,
+    )
     from base_harness.tools.builtin.bola.list_receipts import BolaListReceiptRegistry
+
+
+def _is_family_claim(claim: Any) -> bool:
+    # Import only after the built-in tool package has finished initializing.
+    from base_harness.tools.builtin.bola.family_receipts import BolaFamilyClaim
+
+    return isinstance(claim, BolaFamilyClaim)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,10 +50,12 @@ class BolaReadGate:
     def __init__(
         self, store: TransactionStore, auth_store: AuthContextStore,
         receipt_registry: BolaListReceiptRegistry,
+        *, family_receipts: BolaFamilyReceiptRegistry | None = None,
     ) -> None:
         self._store = store
         self._auth = auth_store
         self._receipts = receipt_registry
+        self._family_receipts = family_receipts
         self._lock = RLock()
         self._claims: dict[str, Any] = {}
         self._pending: dict[tuple[str, str], ReadDispatch] = {}
@@ -52,29 +66,11 @@ class BolaReadGate:
         self._dispatched: dict[str, list[str]] = {}
 
     def arm(self, worker_run_id: str, claim: Any) -> None:
-        if (
-            not worker_run_id or not self._receipts.validate_claim(claim)
-            or self._receipts.claim_for(worker_run_id) != claim
-            or dict(claim.approved_calls) != {
-                claim.owner_url: 2, claim.requester_url: 1,
-            }
-            or len(getattr(claim, "approved_grants", ())) != 2
-            or any(len(item) != 4 for item in claim.approved_grants)
-            or tuple(item[:3] for item in claim.approved_grants) != (
-                (claim.owner_url, "GET", 2),
-                (claim.requester_url, "GET", 1),
-            )
-            or claim.approved_grants[0][3] != claim.approval_id
-            or not claim.approved_grants[1][3]
-            or claim.approved_grants[1][3] == claim.approval_id
-            or not all((
-            claim.run_id, claim.candidate_id, claim.intent_id, claim.approval_id,
-            claim.owner_url, claim.requester_url, claim.owner_receipt_id,
-            claim.requester_receipt_id, claim.owner_context_id,
-            claim.requester_context_id, claim.owner_snapshot_id,
-            claim.requester_snapshot_id,
-            ))
-        ):
+        if _is_family_claim(claim):
+            valid = self._valid_family_claim(worker_run_id, claim)
+        else:
+            valid = self._valid_account_claim(worker_run_id, claim)
+        if not valid:
             raise ValueError("complete claimed read case required")
         with self._lock:
             if worker_run_id in self._claims:
@@ -82,12 +78,108 @@ class BolaReadGate:
             self._claims[worker_run_id] = claim
             self._dispatched[worker_run_id] = []
 
+    def _valid_account_claim(self, worker_run_id: str, claim: Any) -> bool:
+        return bool(
+            worker_run_id
+            and self._receipts.validate_claim(claim)
+            and self._receipts.claim_for(worker_run_id) == claim
+            and dict(claim.approved_calls) == {
+                claim.owner_url: 2, claim.requester_url: 1,
+            }
+            and len(getattr(claim, "approved_grants", ())) == 2
+            and all(len(item) == 4 for item in claim.approved_grants)
+            and tuple(item[:3] for item in claim.approved_grants) == (
+                (claim.owner_url, "GET", 2),
+                (claim.requester_url, "GET", 1),
+            )
+            and claim.approved_grants[0][3] == claim.approval_id
+            and bool(claim.approved_grants[1][3])
+            and claim.approved_grants[1][3] != claim.approval_id
+            and all((
+                claim.run_id, claim.candidate_id, claim.intent_id, claim.approval_id,
+                claim.owner_url, claim.requester_url, claim.owner_receipt_id,
+                claim.requester_receipt_id, claim.owner_context_id,
+                claim.requester_context_id, claim.owner_snapshot_id,
+                claim.requester_snapshot_id,
+            ))
+        )
+
+    def _valid_family_claim(self, worker_run_id: str, claim: BolaFamilyClaim) -> bool:
+        registry = self._family_receipts
+        if registry is None or not worker_run_id:
+            return False
+        if not registry.validate_claim(claim) or registry.claim_for(worker_run_id) != claim:
+            return False
+        owner = registry.receipt(claim.owner_receipt_id)
+        requester = registry.receipt(claim.requester_receipt_id)
+        source = registry.source_for_candidate(claim.run_id, claim.candidate_id)
+        if owner is None or requester is None or source is None:
+            return False
+        expected = (
+            (claim.owner_url, "GET", 2),
+            (claim.requester_url, "GET", 1),
+        )
+        return bool(
+            claim.family != "accounts"
+            and claim.route_template.count("{object}") == 1
+            and claim.route_template.replace("{object}", claim.owner_object_id)
+            == claim.owner_url
+            and claim.route_template.replace("{object}", claim.requester_object_id)
+            == claim.requester_url
+            and claim.owner_url != claim.requester_url
+            and len(claim.approved_grants) == 2
+            and all(len(item) == 4 for item in claim.approved_grants)
+            and tuple(item[:3] for item in claim.approved_grants) == expected
+            and bool(claim.approved_grants[0][3])
+            and bool(claim.approved_grants[1][3])
+            and claim.approved_grants[0][3] != claim.approved_grants[1][3]
+            and owner.claimed_intent_id == claim.intent_id
+            and requester.claimed_intent_id == claim.intent_id
+            and owner.family == requester.family == claim.family == source.family
+            and owner.candidate_id == requester.candidate_id == claim.candidate_id
+            and owner.route_template == requester.route_template == claim.route_template
+            and owner.reviewed_read_ref == requester.reviewed_read_ref
+            == source.reviewed_read_ref
+            and owner.source_sha256 == requester.source_sha256 == source.source_sha256
+            and owner.detail_url == claim.owner_url
+            and requester.detail_url == claim.requester_url
+            and owner.object_id == claim.owner_object_id
+            and requester.object_id == claim.requester_object_id
+            and owner.auth_context_id == claim.owner_context_id
+            and requester.auth_context_id == claim.requester_context_id
+            and owner.auth_snapshot_id == claim.owner_snapshot_id
+            and requester.auth_snapshot_id == claim.requester_snapshot_id
+            and owner.source_worker_id != requester.source_worker_id
+            and owner.account_id != requester.account_id
+            and owner.observed_uuid != requester.observed_uuid
+            and owner.detail_id_pointer == requester.detail_id_pointer
+        )
+
     def claim_for(self, worker_run_id: str) -> Any | None:
         return self._claims.get(worker_run_id)
 
     def valid_claim(self, worker_run_id: str) -> bool:
         claim = self.claim_for(worker_run_id)
-        return claim is not None and self._receipts.validate_claim(claim)
+        if claim is None:
+            return False
+        if _is_family_claim(claim):
+            return self._valid_family_claim(worker_run_id, claim)
+        return self._valid_account_claim(worker_run_id, claim)
+
+    def family_receipts_for(
+        self, worker_run_id: str,
+    ) -> tuple[BolaFamilyReceipt, BolaFamilyReceipt] | None:
+        claim = self.claim_for(worker_run_id)
+        if not _is_family_claim(claim) or not self.valid_claim(worker_run_id):
+            return None
+        registry = self._family_receipts
+        if registry is None:
+            return None
+        owner = registry.receipt(claim.owner_receipt_id)
+        requester = registry.receipt(claim.requester_receipt_id)
+        if owner is None or requester is None:
+            return None
+        return owner, requester
 
     def check_tool(
         self, worker_run_id: str, call_id: str, method: str, url: str,
@@ -98,7 +190,7 @@ class BolaReadGate:
             claim = self._claims.get(worker_run_id)
             if claim is None:
                 return True
-            if not self._receipts.validate_claim(claim):
+            if not self.valid_claim(worker_run_id):
                 return False
             key = (worker_run_id, call_id)
             if allow_reserved and key in self._pending:
@@ -172,7 +264,7 @@ class BolaReadGate:
             key = (worker_run_id, call_id)
             reservation = self._pending.get(key)
             allowed = bool(
-                self._receipts.validate_claim(self._claims[worker_run_id])
+                self.valid_claim(worker_run_id)
                 and reservation and method == "GET" and url == reservation.url
                 and key not in self._proxy_reserved
                 and (not reserve or not _connection_hides_application_header(headers))

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import sqlite3
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -15,13 +17,20 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from base_harness import worker_profiles
-from base_harness.app import Harness, _LoopIntentWorker, _summarize_worker
+from base_harness.app import (
+    Harness,
+    _LoopIntentWorker,
+    _post_operator_audit_refs,
+    _summarize_worker,
+)
 from base_harness.bola_coverage import candidate_attempted, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant, prepared_request_digest
 from base_harness.config import Approval, HarnessConfig, PolicyConfig, ToolLimits
 from base_harness.engine import ExplorationEngine
 from base_harness.model import ScriptedClient
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.report.exporter import render_report_json
+from base_harness.run_db import SCHEMA, VERSION, RunDB
 from base_harness.safety import PatternOutputGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
@@ -30,6 +39,8 @@ from base_harness.tools.builtin.bola.case import bola_case_tools
 from base_harness.tools.builtin.bola.observed_post import (
     ObservedPostCase,
     ObservedPostRegistry,
+    OperatorCrossApproval,
+    OperatorPostReviewBook,
     ServerAuditProof,
     _digest,
     _preflight,
@@ -38,9 +49,13 @@ from base_harness.tools.builtin.bola.observed_post import (
     bola_observed_post_case_tool,
 )
 from base_harness.tools.builtin.bola.provenance import attested_capture
+from base_harness.tools.builtin.common.http import http_tools
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
     BolaApiCandidate,
+    EngineRunResult,
+    EngineStopReason,
+    ExplorationState,
     FinishReason,
     IntentTask,
     Message,
@@ -50,6 +65,7 @@ from base_harness.types import (
     PlannerDecision,
     PlannerFinalization,
     RunConstraints,
+    RunLifecycleStatus,
     RunResult,
     StopReason,
     ToolCall,
@@ -1060,3 +1076,297 @@ def test_source_b_restore_requires_reviewed_version_audit_and_exact_success():
     assert transferred_result["status"] == "REVIEW"
     assert transferred_result["manual_recovery_required"] is True
     assert store.get("verify", "cross") is None
+
+
+@pytest.mark.parametrize("mode", ("success", "missing_cross_grant", "restore_failure"))
+def test_reviewed_post_source_restore_handoff_cross_and_detached_report(tmp_path, mode):
+    """A changing normal POST remains auditable after its worker is discarded."""
+    parent, source_worker, case_worker = "parent", "source-worker", "case-worker"
+    auth = AuthContextStore()
+    for context_id, principal in (("a", "A"), ("b", "B")):
+        auth.register(
+            context_id, origin="https://site.test",
+            headers={"Authorization": f"Bearer {principal}"},
+            principal_id=principal, owned_object_ids=frozenset({principal}),
+            delegated_object_ids=frozenset(),
+        )
+    sink = _ProxyReceiptSink()
+    store = TransactionStore(durable_sink=sink)
+    store.bind_worker(source_worker, parent, "collect")
+    book_path = tmp_path / "private" / "post-review.sqlite3"
+    book_path.parent.mkdir()
+    book = OperatorPostReviewBook(book_path, run_id=parent)
+    source_body = '{"account_id":"B","value":"unique-case-value"}'
+    b_restore_body = '{"account_id":"B","value":"old"}'
+    cross_body = '{"account_id":"A","value":"unique-case-value"}'
+    a_restore_body = '{"account_id":"A","value":"old"}'
+    expiry = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    source_request = _prepared(
+        auth, "b", "POST", URL, source_body, {"Content-Type": "application/json"}
+    )
+    candidate_id = observed_post_candidate_id(
+        URL, "source", prepared_request_digest(
+            "POST", URL, source_request.headers.multi_items(), source_request.content,
+        ), "json", json.dumps({"pointer": "/account_id"}, sort_keys=True), "B",
+    )
+    source_grant = replace(
+        _grant(auth, "b", "source", "source", source_body, URL, candidate_id,
+               run_id=source_worker),
+        source_side_effect_free=False, required_restore_call_id="b-restore",
+        expires_at=expiry,
+    )
+    b_restore_grant = replace(
+        _grant(
+            auth, "b", "b-restore", "requester_restore", b_restore_body,
+            URL, candidate_id, source_grant.request_sha256, run_id=source_worker,
+        ), expires_at=expiry,
+    )
+    book.add_source_bundle(
+        source_grant, b_restore_grant, approval_ref="review-source",
+        reviewer_digest="d" * 64, expires_at=datetime.fromisoformat(expiry),
+    )
+    gate = BolaPostGate(
+        [URL], source_grant_reviewer=book.review_source,
+    )
+    gate.set_dispatch_auditor(
+        lambda grant, _: book.record_gate_dispatch(
+            "source" if grant.purpose in {"source", "requester_restore"}
+            else "cross", grant, gate,
+        )
+    )
+    a_state = {"id": "A", "value": "old", "version": 1, "audit": []}
+    b_state = {"id": "B", "value": "old", "version": 1, "audit": []}
+    sent: list[tuple[str, str]] = []
+    active_call = [source_worker, ""]
+    runner_calls = iter(())
+    case_running = False
+
+    def respond(request):
+        worker, call_id = (
+            (case_worker, next(runner_calls)) if case_running else active_call
+        )
+        actor = request.headers["Authorization"].split()[-1]
+        digest = prepared_request_digest(
+            request.method, str(request.url), request.headers.multi_items(), request.content,
+        )
+        sink.records[(parent, worker, call_id)] = SimpleNamespace(
+            source="proxy", method=request.method, url=str(request.url),
+            record={"execution": {
+                "proxy_request_sha256": digest, "upstream_dispatched": True,
+            }},
+        )
+        if request.method == "POST":
+            assert gate.check(
+                channel="proxy", run_id=worker, call_id=call_id, method="POST",
+                url=str(request.url), headers=request.headers.multi_items(),
+                body=request.content, reserve_proxy=True,
+            )
+            if mode == "restore_failure" and call_id == "a-restore":
+                gate.attest_proxy_dispatch(worker, call_id, digest)
+                sent.append((actor, call_id))
+                return httpx.Response(503, json={"error": "restore failed"},
+                                      headers={"Cache-Control": "no-store"})
+            if call_id == "a-inverse":
+                # A reviewed normal inverse is sent before the case. This mock
+                # endpoint treats the same-value request as side-effect-free.
+                gate.attest_proxy_dispatch(worker, call_id, digest)
+                sent.append((actor, call_id))
+                return httpx.Response(200, json={"ok": True},
+                                      headers={"Cache-Control": "no-store"})
+            value = json.loads(request.content)["value"]
+            state = a_state if json.loads(request.content)["account_id"] == "A" else b_state
+            state.update(value=value, version=state["version"] + 1,
+                         audit=[*state["audit"], call_id])
+            gate.attest_proxy_dispatch(worker, call_id, digest)
+        elif request.url.path == "/me":
+            return httpx.Response(200, json={"principal": actor},
+                                  headers={"Cache-Control": "no-store"})
+        sent.append((actor, call_id))
+        state = a_state if request.url.path == "/objects/A" else b_state
+        return httpx.Response(200, json={"ok": True} if request.method == "POST" else state,
+                              headers={"Cache-Control": "no-store"})
+
+    read_tool, send_tool, *_ = http_tools(
+        store, ToolLimits(), auth_store=auth,
+        transport=httpx.MockTransport(respond), bola_post_gate=gate,
+    )
+
+    def read(worker, call_id, context_id, url):
+        active_call[:] = [worker, call_id]
+        result = read_tool.handler(
+            {"url": url, "auth_context_id": context_id}, ToolContext(worker, call_id)
+        )
+        assert not result.is_error, result.content
+        return store.get(worker, call_id)
+
+    def send(worker, call_id, context_id, body):
+        active_call[:] = [worker, call_id]
+        result = send_tool.handler(
+            {"url": URL, "method": "POST", "auth_context_id": context_id,
+             "headers": {"Content-Type": "application/json"}, "body": body},
+            ToolContext(worker, call_id),
+        )
+        assert not result.is_error, result.content
+        return store.get(worker, call_id)
+
+    read(source_worker, "b-pre", "b", OWN)
+    source_record = send(source_worker, "source", "b", source_body)
+    read(source_worker, "b-post", "b", OWN)
+    send(source_worker, "b-restore", "b", b_restore_body)
+    b_final = read(source_worker, "b-final", "b", OWN)
+    assert b_final["response"]["status"] == 200
+    assert b_state["value"] == "old"
+    source_hash = _digest(source_record)
+    store.pin_observed_post(
+        source_worker, "source",
+        source_sha256=source_hash, b_pre_id="b-pre", b_post_id="b-post",
+        b_restore_id="b-restore", b_final_id="b-final", auth=auth, gate=gate,
+        b_context_id="b", b_object_id="B", b_object_url=OWN,
+        b_object_pointer="/id",
+    )
+    store.discard(source_worker)
+    assert store.get(source_worker, "source") is None
+    store.bind_worker(case_worker, parent, "verify")
+    assert store.designate_pinned_observed_post(case_worker, candidate_id)
+    read(case_worker, "a-me", "a", "https://site.test/me")
+    read(case_worker, "b-me", "b", "https://site.test/me")
+    read(case_worker, "a-get", "a", OWNER)
+    read(case_worker, "b-get", "b", OWN)
+    # Observe A's inverse through the same reviewed sender before cross approval.
+    inverse_grant = replace(
+        _grant(auth, "a", "a-inverse", "source", a_restore_body, URL,
+               "inverse-evidence", run_id=case_worker),
+        expires_at=expiry,
+    )
+    book.add_source_bundle(
+        inverse_grant, None, approval_ref="review-owner-inverse",
+        reviewer_digest="d" * 64, expires_at=datetime.fromisoformat(expiry),
+    )
+    inverse = send(case_worker, "a-inverse", "a", a_restore_body)
+    b_versions = (1, 2, 3)
+    b_audits = ([], ["source"], ["source", "b-restore"])
+    expected_final = {"id": "A", "value": "old", "version": 3,
+                      "audit": ["cross", "a-restore"]}
+    case = ObservedPostCase(
+        case_id=candidate_id, run_id=case_worker,
+        source_transaction_id="source", source_sha256=source_hash,
+        owner_read_transaction_id="a-get", requester_read_transaction_id="b-get",
+        owner_restore_transaction_id="a-inverse",
+        owner_restore_sha256=_digest(inverse),
+        owner_identity_transaction_id="a-me", requester_identity_transaction_id="b-me",
+        owner_principal_id="A", requester_principal_id="B", identity_pointer="/principal",
+        owner_context_id="a", requester_context_id="b", owner_object_id="A",
+        requester_object_id="B", object_pointer="/id", version_pointer="/version",
+        audit_pointer="/audit", mutation={"location": "json", "pointer": "/account_id"},
+        cross_call_id="cross", restore_call_id="a-restore",
+        policy_evidence_ref="operator-reviewed-policy", policy_complete=True,
+        isolated_object=True, unique_test_value="unique-case-value",
+        expected_final_sha256=_digest(expected_final),
+        source_b_pre_id="b-pre", source_b_post_id="b-post",
+        source_b_final_id="b-final", source_b_restore_id="b-restore",
+        source_b_expected_final_sha256=_digest(b_state), source_may_change=True,
+        source_b_reviewed_version_hashes=tuple(_digest(item) for item in b_versions),
+        source_b_reviewed_audit_hashes=tuple(_digest(item) for item in b_audits),
+        requester_object_url=OWN, source_worker_run_id=source_worker,
+    )
+    book.add_case(
+        case, approval_ref="review-case", reviewer_digest="d" * 64,
+        expires_at=datetime.fromisoformat(expiry),
+    )
+    cross = replace(
+        _grant(auth, "b", "cross", "cross", cross_body, URL, candidate_id,
+               source_hash, run_id=case_worker), expires_at=expiry,
+    )
+    owner_restore = replace(
+        _grant(auth, "a", "a-restore", "owner_restore", a_restore_body, URL,
+               candidate_id, source_hash, run_id=case_worker), expires_at=expiry,
+    )
+
+    def review_cross(preview):
+        if mode == "missing_cross_grant":
+            return None
+        book.add_cross_approval(
+            OperatorCrossApproval(
+                candidate_id, preview.owner_pre_call_id, preview.requester_own_call_id,
+                _digest(preview.owner_state), _digest(preview.requester_state),
+                cross, owner_restore, "review-cross",
+            ), reviewer_digest="d" * 64, expires_at=datetime.fromisoformat(expiry),
+        )
+        return book.review_cross(preview)
+
+    registry = ObservedPostRegistry(
+        (), case_reviewer=book.review_case, grant_reviewer=review_cross,
+    )
+    registry.bind_selected_candidate(case_worker, candidate_id)
+    policy = PolicyConfig(
+        allowed_hosts=("site.test",),
+        approvals=(Approval("reviewed", "http_send", "POST", URL, max_calls=2),),
+    )
+    tool = bola_observed_post_case_tool(
+        registry, store, auth, ToolLimits(), DefaultPolicyGuard(policy), gate,
+        transport=httpx.MockTransport(respond),
+    )
+    # The case runner itself sends cross/restoration through the common sender.
+    runner_calls = iter((
+        "case-owner-pre", "case-requester-own", "cross", "case-owner-post",
+        "a-restore", "case-owner-final", "case-owner-identity-post",
+        "case-requester-identity-post",
+    ))
+    case_running = True
+    result = tool.handler(
+        {"case_id": candidate_id},
+        ToolContext(case_worker, "case", frozenset(store.ids(case_worker))),
+    )
+    payload = json.loads(result.content)
+    if mode == "missing_cross_grant":
+        assert payload["status"] == "REVIEW"
+        assert payload["reason"] == "cross_approval_missing"
+        assert "cross" not in store.ids(case_worker)
+        assert not any(call_id == "cross" for _, call_id in sent)
+        with sqlite3.connect(book_path) as db:
+            assert db.execute("SELECT count(*) FROM post_gate_dispatches").fetchone()[0] == 3
+        return
+    if mode == "restore_failure":
+        assert payload["status"] == "REVIEW"
+        assert payload["manual_recovery_required"] is True
+        assert payload["final_state_confirmed"] is False
+        assert a_state["value"] == "unique-case-value"
+        assert "a-restore" in store.ids(case_worker)
+        return
+    assert payload["status"] == "FAIL", payload
+    assert payload["manual_recovery_required"] is False
+    assert a_state == expected_final
+    ids = tuple(payload["transaction_ids"])
+    assert "cross" in ids and "a-restore" in ids
+    public = _post_operator_audit_refs(
+        book, registry, case_worker, candidate_id, ids, "source",
+    )
+    assert public is not None
+    assert set(public["dispatches"]) == {
+        "source", "requester_restore", "cross", "owner_restore",
+    }
+    finding = replace(result.findings[0], collection={"operator_post_audit": public})
+    report_bytes = render_report_json(EngineRunResult(
+        parent, ObjectiveSpec("offline BOLA POST"),
+        RunLifecycleStatus.COMPLETED, EngineStopReason.PLANNER_COMPLETED,
+        ExplorationState(parent, findings=(finding,)),
+    )).encode()
+    public_path = tmp_path / "public.sqlite3"
+    with sqlite3.connect(public_path) as db:
+        db.executescript(SCHEMA)
+        db.execute("INSERT INTO archive(singleton,run,version,head) VALUES(1,?,?,0)",
+                   (parent, VERSION))
+        db.execute("INSERT INTO public_reports VALUES(?,?,?,?)", (
+            0, json.dumps({"run_id": parent, "revision": 0}), report_bytes,
+            b"# POST audit\n",
+        ))
+    detached_private = tmp_path / "detached-private.sqlite3"
+    detached_public = tmp_path / "detached-public.sqlite3"
+    shutil.copy2(book_path, detached_private)
+    shutil.copy2(public_path, detached_public)
+    assert RunDB(detached_public).report(parent, "json", 0) == report_bytes
+    with sqlite3.connect(detached_private) as db:
+        assert db.execute("SELECT count(*) FROM post_operator_reviews").fetchone()[0] == 4
+        assert db.execute("SELECT count(*) FROM post_gate_dispatches").fetchone()[0] == 5
+    assert b"Bearer A" not in detached_private.read_bytes()
+    assert b"Bearer B" not in report_bytes

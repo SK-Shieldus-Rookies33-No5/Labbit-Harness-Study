@@ -7,6 +7,8 @@ import json
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from threading import Lock
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -20,11 +22,13 @@ from base_harness.bola_post_gate import (
     CORRELATION_HEADERS,
     BolaPostGate,
     ExactPostGrant,
+    SourcePostPreview,
 )
 from base_harness.config import ToolLimits
 from base_harness.protocols import PolicyGuard
 from base_harness.redaction import is_sensitive_name
 from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.bola.post_review_ledger import PostReviewLedger
 from base_harness.tools.builtin.bola.provenance import attested_capture
 from base_harness.tools.builtin.bola.replay import _json_scalar_span, _replace_form_value, _replay
 from base_harness.tools.builtin.common.http import ProxySource, http_tools
@@ -120,6 +124,396 @@ class ServerAuditPreview:
     cross_record: dict[str, Any] = field(repr=False)
     after_state: Any = field(repr=False)
     sent_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorCrossApproval:
+    """One operator-reviewed pair, bound to the fresh A/B baseline observations."""
+
+    case_id: str
+    owner_pre_call_id: str
+    requester_own_call_id: str
+    owner_state_sha256: str
+    requester_state_sha256: str
+    cross: ExactPostGrant
+    owner_restore: ExactPostGrant
+    approval_ref: str
+
+
+class OperatorPostReviewBook:
+    """Out-of-model review inputs for the existing POST callbacks.
+
+    Application code may register an exact source bundle, an observed case, and
+    a fresh cross approval after an operator has reviewed each one. This class
+    does not ask for approval or infer it from a model, JavaScript, or HTTP 2xx.
+    An empty book grants nothing. Its three callbacks can be passed directly to
+    BolaPostGate(source_grant_reviewer=...) and Harness's observed POST hooks.
+    """
+
+    def __init__(self, ledger_path: Path | None = None, *, run_id: str = "") -> None:
+        self._lock = Lock()
+        self._ledger = (
+            PostReviewLedger(ledger_path, run_id) if ledger_path is not None else None
+        )
+        self._source: dict[tuple[str, str], tuple[ExactPostGrant, ...]] = {}
+        self._cases: dict[tuple[str, str], ObservedPostCase] = {}
+        self._cross: dict[tuple[str, str], OperatorCrossApproval] = {}
+        self._review_refs: set[str] = set()
+        self._audit_ids: dict[tuple[str, str, str], str] = {}
+
+    def audit_id_for(self, stage: str, worker_run_id: str, identifier: str) -> str:
+        """Return the private durable review ID for a Harness callback/audit event."""
+        with self._lock:
+            return self._audit_ids.get((stage, worker_run_id, identifier), "")
+
+    def source_dispatch_ref(self, grant: ExactPostGrant) -> dict[str, str] | None:
+        """Return only a durable exact source/restore dispatch receipt."""
+        with self._lock:
+            audit_id = self._audit_ids.get(("source", grant.run_id, grant.call_id), "")
+        if not audit_id or self._ledger is None:
+            return None
+        return self._ledger.public_dispatch_ref(audit_id, grant)
+
+    @staticmethod
+    def _same_expiry(grant: ExactPostGrant, expiry: datetime | None) -> bool:
+        if expiry is None or expiry.tzinfo is None or not grant.expires_at:
+            return False
+        try:
+            return datetime.fromisoformat(grant.expires_at).astimezone(
+                UTC
+            ) == expiry.astimezone(UTC)
+        except ValueError:
+            return False
+
+    def record_gate_dispatch(
+        self, stage: str, grant: ExactPostGrant, gate: BolaPostGate,
+    ) -> bool:
+        """Append a dispatch reference only after both exact gate receipts exist."""
+        if self._ledger is None:
+            return False
+        audit_id = self.audit_id_for(stage, grant.run_id, grant.call_id)
+        if not audit_id and stage == "cross":
+            audit_id = self.audit_id_for(stage, grant.run_id, grant.candidate_id)
+        return bool(
+            audit_id and self._ledger.record_gate_dispatch(audit_id, grant, gate)
+        )
+
+    def public_audit_refs(
+        self, run_id: str, case_id: str, source_worker_id: str,
+        source_call_id: str, cross_call_id: str, restore_call_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Expose only current reviewed IDs and exact dispatched request digests."""
+        with self._lock:
+            source_bundle = self._source.get((source_worker_id, source_call_id))
+            case = self._cases.get((run_id, case_id))
+            cross_approval = self._cross.get((run_id, case_id))
+            source_audit = self._audit_ids.get(
+                ("source", source_worker_id, source_call_id), "",
+            )
+            case_audit = self._audit_ids.get(("case", run_id, case_id), "")
+            cross_audit = self._audit_ids.get(("cross", run_id, case_id), "")
+        if (
+            self._ledger is None or source_bundle is None or case is None
+            or cross_approval is None or not all((
+                source_audit, case_audit, cross_audit,
+            ))
+            or case.run_id != run_id or case.case_id != case_id
+            or case.source_worker_run_id != source_worker_id
+            or case.source_transaction_id != source_call_id
+            or cross_approval.case_id != case_id
+            or cross_approval.cross.call_id != cross_call_id
+            or (restore_call_id and
+                cross_approval.owner_restore.call_id != restore_call_id)
+            or not self._ledger.active(
+                source_audit, stage="source", candidate_id=case_id,
+                grants=source_bundle,
+            )
+            or not self._ledger.active(
+                case_audit, stage="case", candidate_id=case_id, grants=(),
+            )
+            or not self._ledger.active(
+                cross_audit, stage="cross", candidate_id=case_id,
+                grants=(cross_approval.cross, cross_approval.owner_restore),
+            )
+        ):
+            return None
+        dispatches: dict[str, dict[str, str]] = {}
+        for purpose, audit_id, grant in (
+            ("source", source_audit, source_bundle[0]),
+            ("cross", cross_audit, cross_approval.cross),
+        ):
+            reference = self._ledger.public_dispatch_ref(audit_id, grant)
+            if reference is None:
+                return None
+            dispatches[purpose] = reference
+        if len(source_bundle) == 2:
+            reference = self._ledger.public_dispatch_ref(
+                source_audit, source_bundle[1],
+            )
+            if reference is None:
+                return None
+            dispatches["requester_restore"] = reference
+        if restore_call_id:
+            reference = self._ledger.public_dispatch_ref(
+                cross_audit, cross_approval.owner_restore,
+            )
+            if reference is None:
+                return None
+            dispatches["owner_restore"] = reference
+        return {
+            "source_review_id": source_audit,
+            "case_review_id": case_audit,
+            "cross_review_id": cross_audit,
+            "dispatches": dispatches,
+        }
+
+    def add_source_bundle(
+        self, source: ExactPostGrant, requester_restore: ExactPostGrant | None,
+        *, approval_ref: str, reviewer_digest: str = "",
+        expires_at: datetime | None = None,
+    ) -> None:
+        """Install a prepared B source and, if it may change state, B restore."""
+        if (
+            not approval_ref or source.purpose != "source"
+            or source.method != "POST" or source.max_calls != 1
+            or not self._same_expiry(source, expires_at)
+            or bool(requester_restore) != bool(source.required_restore_call_id)
+            or (requester_restore is None and not source.source_side_effect_free)
+        ):
+            raise ValueError("source needs exact operator review and B recovery")
+        if requester_restore is not None and (
+            requester_restore.purpose != "requester_restore"
+            or requester_restore.method != "POST"
+            or requester_restore.max_calls != 1
+            or not self._same_expiry(requester_restore, expires_at)
+            or requester_restore.call_id != source.required_restore_call_id
+            or requester_restore.run_id != source.run_id
+            or requester_restore.candidate_id != source.candidate_id
+            or requester_restore.selector != source.selector
+            or requester_restore.auth_context_id != source.auth_context_id
+            or requester_restore.auth_snapshot_id != source.auth_snapshot_id
+            or requester_restore.principal_id != source.principal_id
+            or requester_restore.source_transaction_id != source.call_id
+            or requester_restore.source_sha256 != source.request_sha256
+        ):
+            raise ValueError("B recovery grant is not bound to the source")
+        key = source.run_id, source.call_id
+        with self._lock:
+            if (
+                self._ledger is None or expires_at is None
+                or key in self._source or approval_ref in self._review_refs
+            ):
+                raise ValueError("source review already registered")
+            bundle = (
+                (source, requester_restore) if requester_restore is not None else (source,)
+            )
+            audit_id = self._ledger.append_review(
+                stage="source", candidate_id=source.candidate_id,
+                case_id=source.candidate_id,
+                source_transaction_id=source.call_id, approval_ref=approval_ref,
+                reviewer_digest=reviewer_digest, expires_at=expires_at,
+                grants=bundle,
+            )
+            self._source[key] = bundle
+            self._review_refs.add(approval_ref)
+            self._audit_ids["source", source.run_id, source.call_id] = audit_id
+            if requester_restore is not None:
+                self._audit_ids[
+                    "source", requester_restore.run_id, requester_restore.call_id
+                ] = audit_id
+
+    def review_source(self, preview: SourcePostPreview) -> tuple[ExactPostGrant, ...] | None:
+        with self._lock:
+            bundle = self._source.get((preview.run_id, preview.call_id))
+            audit_id = self._audit_ids.get(("source", preview.run_id, preview.call_id), "")
+        if bundle is None:
+            return None
+        source = bundle[0]
+        if (
+            self._ledger is None
+            or not self._ledger.active(
+                audit_id, stage="source", candidate_id=source.candidate_id,
+                grants=bundle,
+            )
+            or preview.method != "POST" or source.method != preview.method
+            or source.url != preview.url
+            or source.body_sha256 != preview.body_sha256
+            or source.request_sha256 != preview.request_sha256
+            or source.auth_context_id != preview.auth_context_id
+            or source.auth_snapshot_id != preview.auth_snapshot_id
+        ):
+            return None
+        return bundle
+
+    def add_case(
+        self, case: ObservedPostCase, *, approval_ref: str,
+        reviewer_digest: str = "", expires_at: datetime | None = None,
+    ) -> None:
+        """Register a policy-reviewed case after its normal source was observed."""
+        source_key = case.source_worker_run_id or case.run_id, case.source_transaction_id
+        with self._lock:
+            source_bundle = self._source.get(source_key)
+            if (
+                self._ledger is None or expires_at is None
+                or not approval_ref or approval_ref in self._review_refs
+                or (case.run_id, case.case_id) in self._cases
+                or source_bundle is None
+            ):
+                raise ValueError("case needs a distinct reviewed source")
+            source = source_bundle[0]
+            if (
+                source.candidate_id != case.case_id
+                or source.principal_id != case.requester_principal_id
+                or source.auth_context_id != case.requester_context_id
+                or not case.policy_complete or not case.policy_evidence_ref
+                or not case.owner_restore_transaction_id
+                or not case.owner_restore_sha256
+                or not case.owner_read_transaction_id
+                or not case.requester_read_transaction_id
+                or not case.owner_identity_transaction_id
+                or not case.requester_identity_transaction_id
+                or not case.unique_test_value
+                or not case.expected_final_sha256
+                or (case.source_may_change and (
+                    source.required_restore_call_id != case.source_b_restore_id
+                    or len(source_bundle) != 2
+                ))
+                or (not case.source_may_change and not source.source_side_effect_free)
+            ):
+                raise ValueError("case lacks policy, baseline, or restoration proof")
+            audit_id = self._ledger.append_review(
+                stage="case", candidate_id=case.case_id, case_id=case.case_id,
+                source_transaction_id=case.source_transaction_id,
+                approval_ref=approval_ref, reviewer_digest=reviewer_digest,
+                expires_at=expires_at, grants=(),
+                extra={
+                    "source_record_sha256": case.source_sha256,
+                    "owner_inverse_sha256": case.owner_restore_sha256,
+                    "policy_ref_sha256": hashlib.sha256(
+                        case.policy_evidence_ref.encode()
+                    ).hexdigest(),
+                    "owner_read_transaction_id": case.owner_read_transaction_id,
+                    "requester_read_transaction_id": case.requester_read_transaction_id,
+                },
+            )
+            self._cases[case.run_id, case.case_id] = case
+            self._review_refs.add(approval_ref)
+            self._audit_ids["case", case.run_id, case.case_id] = audit_id
+
+    def review_case(self, review: ObservedPostCaseReview) -> ObservedPostCase | None:
+        with self._lock:
+            case = self._cases.get((review.worker_run_id, review.selected_candidate_id))
+            audit_id = self._audit_ids.get(
+                ("case", review.worker_run_id, review.selected_candidate_id), ""
+            )
+        if case is None or (
+            self._ledger is None
+            or not self._ledger.active(
+                audit_id, stage="case", candidate_id=case.case_id, grants=(),
+            )
+            or case.source_worker_run_id != review.capsule.source_worker_id
+            or case.source_transaction_id != review.capsule.source_call_id
+            or case.source_sha256 != review.capsule.source_sha256
+            or case.owner_restore_transaction_id not in review.evidence_ids
+            or case.owner_read_transaction_id not in review.evidence_ids
+            or case.requester_read_transaction_id not in review.evidence_ids
+        ):
+            return None
+        return case
+
+    def add_cross_approval(
+        self, approval: OperatorCrossApproval, *, reviewer_digest: str = "",
+        expires_at: datetime | None = None,
+    ) -> None:
+        """Add one distinct exact cross and A restore pair after operator review."""
+        key = approval.cross.run_id, approval.case_id
+        with self._lock:
+            case = self._cases.get(key)
+            if (
+                self._ledger is None or expires_at is None
+                or case is None or key in self._cross or not approval.approval_ref
+                or approval.approval_ref in self._review_refs
+                or not approval.owner_pre_call_id or not approval.requester_own_call_id
+                or len(approval.owner_state_sha256) != 64
+                or len(approval.requester_state_sha256) != 64
+            ):
+                raise ValueError("cross review needs a distinct current case and baseline")
+            cross, restore = approval.cross, approval.owner_restore
+            if (
+                cross.purpose != "cross" or restore.purpose != "owner_restore"
+                or cross.method != "POST" or restore.method != "POST"
+                or cross.max_calls != 1 or restore.max_calls != 1
+                or not self._same_expiry(cross, expires_at)
+                or not self._same_expiry(restore, expires_at)
+                or cross.run_id != restore.run_id or cross.run_id != case.run_id
+                or cross.candidate_id != case.case_id
+                or restore.candidate_id != case.case_id
+                or cross.call_id != case.cross_call_id
+                or restore.call_id != case.restore_call_id
+                or cross.source_transaction_id != case.source_transaction_id
+                or restore.source_transaction_id != case.source_transaction_id
+                or cross.source_sha256 != case.source_sha256
+                or restore.source_sha256 != case.source_sha256
+                or cross.auth_context_id != case.requester_context_id
+                or restore.auth_context_id != case.owner_context_id
+                or cross.principal_id != case.requester_principal_id
+                or restore.principal_id != case.owner_principal_id
+                or cross.selector != restore.selector
+            ):
+                raise ValueError("cross and A restore grants are not case-bound")
+            audit_id = self._ledger.append_review(
+                stage="cross", candidate_id=case.case_id, case_id=case.case_id,
+                source_transaction_id=case.source_transaction_id,
+                approval_ref=approval.approval_ref,
+                reviewer_digest=reviewer_digest, expires_at=expires_at,
+                grants=(cross, restore),
+                extra={
+                    "owner_pre_call_id": approval.owner_pre_call_id,
+                    "requester_own_call_id": approval.requester_own_call_id,
+                    "owner_state_sha256": approval.owner_state_sha256,
+                    "requester_state_sha256": approval.requester_state_sha256,
+                    "source_record_sha256": case.source_sha256,
+                },
+            )
+            self._cross[key] = approval
+            self._review_refs.add(approval.approval_ref)
+            self._audit_ids["cross", case.run_id, case.case_id] = audit_id
+            self._audit_ids["cross", cross.run_id, cross.call_id] = audit_id
+            self._audit_ids["cross", restore.run_id, restore.call_id] = audit_id
+
+    def review_cross(
+        self, preview: CrossPostPreview,
+    ) -> tuple[ExactPostGrant, ExactPostGrant] | None:
+        with self._lock:
+            approval = self._cross.get((preview.case.run_id, preview.case.case_id))
+            audit_id = self._audit_ids.get(
+                ("cross", preview.case.run_id, preview.case.case_id), ""
+            )
+        if approval is None or (
+            self._ledger is None
+            or not self._ledger.active(
+                audit_id, stage="cross", candidate_id=preview.case.case_id,
+                grants=(approval.cross, approval.owner_restore),
+            )
+            or approval.owner_pre_call_id != preview.owner_pre_call_id
+            or approval.requester_own_call_id != preview.requester_own_call_id
+            or approval.owner_state_sha256 != _digest(preview.owner_state)
+            or approval.requester_state_sha256 != _digest(preview.requester_state)
+            or approval.cross.url != preview.cross_args.get("url")
+            or approval.owner_restore.url != preview.restore_args.get("url")
+            or approval.cross.body_sha256 != hashlib.sha256(
+                str(preview.cross_args.get("body", "")).encode()
+            ).hexdigest()
+            or approval.owner_restore.body_sha256 != hashlib.sha256(
+                str(preview.restore_args.get("body", "")).encode()
+            ).hexdigest()
+            or preview.cross_args.get("method") != "POST"
+            or preview.restore_args.get("method") != "POST"
+            or preview.cross_args.get("auth_context_id") != preview.case.requester_context_id
+            or preview.restore_args.get("auth_context_id") != preview.case.owner_context_id
+        ):
+            return None
+        return approval.cross, approval.owner_restore
 
 
 class ObservedPostRegistry:
@@ -608,6 +1002,15 @@ def _preflight(
     *, require_derived_grants: bool = True,
     trusted_audit_available: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    own_parts = urlsplit(case.requester_object_url)
+    own_segments = own_parts.path.strip("/").split("/")
+    family = (
+        own_segments[1] if len(own_segments) == 3
+        and own_segments[0] == "api"
+        and own_segments[2] == case.requester_object_id
+        and not own_parts.query and not own_parts.fragment else ""
+    )
+    origin = f"{own_parts.scheme}://{own_parts.netloc}"
     if (
         context.run_id != case.run_id
         or not case.policy_complete
@@ -618,10 +1021,19 @@ def _preflight(
         or auth.credential_relation(case.owner_context_id, case.requester_context_id) != "distinct"
         or auth.principal_id(case.owner_context_id) != case.owner_principal_id
         or auth.principal_id(case.requester_context_id) != case.requester_principal_id
-        or auth.object_access(case.owner_context_id, case.owner_object_id) != "owner"
-        or auth.object_access(case.requester_context_id, case.requester_object_id) != "owner"
+        or auth.case_object_access(
+            case.owner_context_id, case.owner_object_id, run_id=case.run_id,
+            family=family, policy_ref=case.policy_evidence_ref, origin=origin,
+        ) != "owner"
+        or auth.case_object_access(
+            case.requester_context_id, case.requester_object_id, run_id=case.run_id,
+            family=family, policy_ref=case.policy_evidence_ref, origin=origin,
+        ) != "owner"
         or not case.requester_object_url
-        or auth.object_access(case.requester_context_id, case.owner_object_id) != "none"
+        or auth.case_object_access(
+            case.requester_context_id, case.owner_object_id, run_id=case.run_id,
+            family=family, policy_ref=case.policy_evidence_ref, origin=origin,
+        ) != "none"
     ):
         raise ValueError("trusted principals or complete access policy missing")
     local_required = (

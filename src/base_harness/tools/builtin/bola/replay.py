@@ -35,6 +35,8 @@ def bola_replay_plan_tool(store: TransactionStore, auth_store: AuthContextStore)
             or record.get("run_id") != context.run_id
             or record.get("transaction_id") != args["base_transaction_id"]
             or REFERENCE_KEY in record
+            or store.normal_preview_source_status(context.run_id, args["base_transaction_id"])
+            is False
         ):
             return ToolOutput("Use a successful local HTTP capture from this run", is_error=True)
         try:
@@ -44,7 +46,8 @@ def bola_replay_plan_tool(store: TransactionStore, auth_store: AuthContextStore)
             if f"{parts.scheme}://{parts.netloc}" != registered_origin:
                 raise ValueError("auth context origin differs from the stored request")
             planned = _replay(
-                record, args,
+                record,
+                args,
                 store.raw_request_body(context.run_id, args["base_transaction_id"]),
             )
         except (
@@ -268,9 +271,7 @@ def _replay(
     body = request.get("body", {}).get("text", "")
     if not isinstance(body, str):
         raise ValueError("invalid body")
-    if method in _WRITE and (
-        raw_request_body is None or raw_request_body != body.encode("utf-8")
-    ):
+    if method in _WRITE and (raw_request_body is None or raw_request_body != body.encode("utf-8")):
         raise ValueError("original request bytes are unavailable or not UTF-8")
     headers: dict[str, str] = {}
     seen_headers: set[str] = set()

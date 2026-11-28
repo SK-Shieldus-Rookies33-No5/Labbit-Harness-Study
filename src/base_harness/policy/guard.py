@@ -9,7 +9,10 @@ from typing import Any
 from base_harness.config import Approval, PolicyConfig
 from base_harness.types import PolicyDecision, ToolSpec
 
-from .approvals import ApprovalLedger, approval_url_matches
+from .approvals import (
+    ApprovalLedger,
+    interactive_permission_url_matches,
+)
 from .rules import path_scope, url_scope
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
@@ -60,7 +63,7 @@ class DefaultPolicyGuard:
         approval_ref = ""
         for name, rule in self._rules:
             if name == "approval" and self._require_http_permissions and spec.name in {
-                "http_request", "http_send"
+                "http_request", "http_send", "bola_send_normal_post_preview",
             }:
                 method = str(arguments.get("method", "GET")).upper()
                 url = arguments.get("url", "")
@@ -69,7 +72,7 @@ class DefaultPolicyGuard:
                         item for item in self._http_permissions
                         if item.tool == spec.name
                         and item.method == method
-                        and approval_url_matches(item.url, url)
+                        and interactive_permission_url_matches(item, spec.name, url)
                     )
                 if not matching_permissions:
                     return PolicyDecision.deny(

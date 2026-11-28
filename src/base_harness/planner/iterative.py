@@ -13,7 +13,9 @@ from base_harness.bola_coverage import (
     candidate_attempts,
     candidate_route_mismatches,
     effective_inventory_partial_counts,
+    get_read_investigated,
     inventory_gaps,
+    observed_get_source_ready,
     post_lead_investigated,
     post_lead_skip_reason,
 )
@@ -91,7 +93,9 @@ def decision_schema(
     """Return the JSON Schema for an iterative PlannerDecision."""
     tool_names = catalog.names()
     permission_tool_names = [
-        name for name in tool_names if name in {"http_request", "http_send", "browser_login"}
+        name for name in tool_names if name in {
+            "http_request", "http_send", "browser_login", "bola_send_normal_post_preview",
+        }
     ]
     return {
         "type": "object",
@@ -341,6 +345,17 @@ def build_decision_messages(
             "selector_json": candidate.selector_json,
             "original_id": candidate.original_id,
             "source_request_sha256": candidate.source_request_sha256,
+            "evidence_stage": (
+                "verifier_recorded"
+                if candidate.candidate_id in selected_bola
+                else "object_get_attempted_review"
+                if get_read_investigated(candidate, state)
+                else "normal_request_captured"
+                if observed_get_source_ready(candidate)
+                or (candidate.method == "POST" and candidate.source_kind == "observed_post"
+                    and candidate.source_transaction_id and candidate.source_request_sha256)
+                else "route_lead"
+            ),
             "status": (
                 "attempted_error"
                 if candidate.candidate_id in selected_bola
@@ -353,6 +368,8 @@ def build_decision_messages(
                 if post_lead_skip_reason(candidate)
                 else "investigated_review"
                 if post_lead_investigated(candidate, state)
+                else "investigated_review"
+                if get_read_investigated(candidate, state)
                 else "unassessed"
             ),
         }

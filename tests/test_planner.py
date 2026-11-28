@@ -9,6 +9,7 @@ import pytest
 
 from base_harness.app import Harness
 from base_harness.audit import MemoryEventLog, read_events
+from base_harness.bola_coverage import observed_get_candidate_id
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
 from base_harness.errors import ModelError, PermissionRequestDenied
@@ -83,11 +84,22 @@ def planner(responses=(), **kwargs):
     return Planner(ScriptedClient(responses), registry, **kwargs)
 
 
-def test_selected_get_two_round_list_then_receipt_urls():
-    route = BolaApiCandidate(
-        "bola_aaaaaaaaaaaaaaaa", "GET", "https://bank.example/api/accounts/{object}",
-        "javascript", "discover", "w-discover", "inventory", "bundle",
+def observed_account_route():
+    url = "https://bank.example/api/accounts/{object}"
+    transaction_id = "normal-owner-detail"
+    request_hash = "a" * 64
+    selector = '{"path_index": 2}'
+    original_id = "owner-id"
+    return BolaApiCandidate(
+        observed_get_candidate_id(url, transaction_id, request_hash,
+                                  "path", selector, original_id),
+        "GET", url, "observed_get", "normal", "w-normal", "http-normal",
+        transaction_id, "path", selector, original_id, request_hash,
     )
+
+
+def test_selected_get_two_round_list_then_receipt_urls():
+    route = observed_account_route()
     seen = []
     def respond(request):
         seen.append(str(request.url))
@@ -200,11 +212,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
 @pytest.mark.parametrize("extra_inventory_tool", [False, True])
 def test_initial_get_replays_run08ce_list_plan_shape(extra_inventory_tool):
     """The saved planner plans named a candidate but copied only its relative route."""
-    route = BolaApiCandidate(
-        "bola_93c68ddd4f24772c", "GET",
-        "https://bank.example/api/accounts/{object}",
-        "javascript", "discover", "w-discover", "inventory", "bundle",
-    )
+    route = observed_account_route()
     names = ("http_request", "auth_context_handoff", "bola_pin_account_list",
              "api_inventory")
     executed = []
@@ -255,11 +263,7 @@ def test_initial_get_replays_run08ce_list_plan_shape(extra_inventory_tool):
     "wildcard", "extra_grant", "duplicate_grant", "over_limit",
 ])
 def test_initial_get_relative_route_keeps_structured_permission_checks(invalid):
-    route = BolaApiCandidate(
-        "bola_93c68ddd4f24772c", "GET",
-        "https://bank.example/api/accounts/{object}",
-        "javascript", "discover", "w-discover", "inventory", "bundle",
-    )
+    route = observed_account_route()
     registry = ToolRegistry()
     registry.register_all(ToolSpec(
         name, name, {"type": "object"}, lambda _args, _ctx: "unused",
@@ -362,7 +366,10 @@ def test_read_case_failed_permission_commit_does_not_claim(tmp_path, monkeypatch
     claims = []
     approvals = []
     monkeypatch.setattr(BolaListReceiptRegistry, "claim_pair",
-                        lambda self, *args: claims.append(args))
+                        lambda self, *args: (claims.append(args), SimpleNamespace(
+                            owner_receipt_id="blr_owner",
+                            requester_receipt_id="blr_requester",
+                        ))[1])
     harness = Harness(HarnessConfig(
         log_dir=tmp_path, capture_model_exchanges=False,
         policy=PolicyConfig(allowed_hosts=("bank.example",)),
@@ -402,10 +409,7 @@ def test_read_case_failed_permission_commit_does_not_claim(tmp_path, monkeypatch
 
 
 def test_prior_selected_list_only_can_collect_pinned_lists_once():
-    route = BolaApiCandidate(
-        "bola_bbbbbbbbbbbbbbbb", "GET", "https://bank.example/api/accounts/{object}",
-        "javascript", "discover", "w-discover", "inventory", "bundle",
-    )
+    route = observed_account_route()
     prior = IntentTask(
         "old_list", "inspect", "Fetch list", "Use observed list", ("http_request",),
         3, 2, bola_candidate_id=route.candidate_id,
@@ -473,10 +477,7 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
 
 
 def test_selected_get_list_only_receives_one_case_specific_continuation():
-    route = BolaApiCandidate(
-        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}",
-        "javascript", "discover", "w-discover", "inventory", "bundle",
-    )
+    route = observed_account_route()
     selected = IntentTask(
         "list_only", "inspect", "Fetch list", "Use observed list", ("http_request",),
         3, 2, bola_candidate_id=route.candidate_id,
@@ -634,10 +635,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
 
 
 def test_selected_get_with_no_object_evidence_stops_after_one_correction():
-    route = BolaApiCandidate(
-        "bola_2222222222222222", "GET", "https://bank.example/api/accounts/{object}",
-        "javascript", "discover", "w-discover", "inventory", "bundle",
-    )
+    route = observed_account_route()
     selected = IntentTask("list_only", "inspect", "Fetch list", "Inspect", (), 2, 1,
                           bola_candidate_id=route.candidate_id)
     summary = IntentExecutionSummary(
@@ -653,7 +651,7 @@ def test_selected_get_with_no_object_evidence_stops_after_one_correction():
     model = ScriptedClient([
         text('{"action":"complete","summary":"done","intents":[]}'),
         text(json.dumps({"action": "complete",
-                         "summary": ("REVIEW bola_2222222222222222: no observed owner "
+                         "summary": (f"REVIEW {route.candidate_id}: no observed owner "
                                      "or requester object IDs"),
                          "intents": []})),
     ])

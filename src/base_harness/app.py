@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import re
 import sqlite3
 from collections import deque
@@ -27,7 +28,7 @@ from uuid import uuid4
 
 from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
-from base_harness.bola_coverage import observed_post_candidate_id
+from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
@@ -120,14 +121,40 @@ from base_harness.tools.auth import (
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
 from base_harness.tools.builtin.bola.candidates import record_candidates
-from base_harness.tools.builtin.bola.list_receipts import BolaListReceiptRegistry
+from base_harness.tools.builtin.bola.family_receipts import (
+    BolaFamilyClaim,
+    BolaFamilyReceiptRegistry,
+    BolaFamilySourceReview,
+)
+from base_harness.tools.builtin.bola.list_receipts import (
+    BolaListClaim,
+    BolaListReceiptRegistry,
+)
+from base_harness.tools.builtin.bola.normal_capture import (
+    NormalFlowApprovalLedger,
+    NormalRequestPreview,
+    NormalRequestPreviewRegistry,
+    browser_observe_normal_request_tool,
+)
 from base_harness.tools.builtin.bola.observed_post import (
     CrossPostPreview,
     ObservedPostCase,
     ObservedPostCaseReview,
     ObservedPostRegistry,
+    OperatorPostReviewBook,
     ServerAuditPreview,
     ServerAuditProof,
+)
+from base_harness.tools.builtin.bola.operator_proof import (
+    OperatorProofRegistry,
+    ScopedOperatorProof,
+)
+from base_harness.tools.builtin.bola.policy_review_ledger import PolicyReviewLedger
+from base_harness.tools.builtin.bola.preview_sender import (
+    ExactPreviewReadGrant,
+    PostBundleProvider,
+    bola_send_normal_post_preview_tool,
+    bola_send_normal_preview_tool,
 )
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
@@ -166,6 +193,7 @@ from base_harness.types import (
     ToolActivitySummary,
     ToolCall,
     ToolContext,
+    ToolOutput,
     ToolResult,
     ToolSpec,
     ToolStatus,
@@ -697,6 +725,138 @@ _TEXT_QUERY_MAX_SCAN = 5000
 _TEXT_QUERY_MAX_MATCHES = 500
 
 
+def _write_bola_operator_review_packet(
+    run_dir: Path, claim: BolaListClaim, receipts: BolaListReceiptRegistry,
+    route_template: str,
+) -> Path | None:
+    """Save observed identifiers for an external reviewer, never as an approval."""
+    owner = receipts.receipt(claim.owner_receipt_id)
+    requester = receipts.receipt(claim.requester_receipt_id)
+    if owner is None or requester is None:
+        return None
+    packet = {
+        "schema_version": 1,
+        "status": "observations_only_operator_review_required",
+        "run_id": claim.run_id,
+        "candidate_id": claim.candidate_id,
+        "intent_id": claim.intent_id,
+        "route_template": route_template,
+        "owner_url": claim.owner_url,
+        "requester_url": claim.requester_url,
+        "approved_grants": [list(item) for item in claim.approved_grants],
+        "accounts": [
+            {
+                "account_id": item.account_id,
+                "receipt_id": item.receipt_id,
+                "observed_uuid": item.observed_uuid,
+                "identity_transaction_id": item.identity_transaction_id,
+                "list_transaction_id": item.list_transaction_id,
+                "object_id": item.object_id,
+                "source_sha256": item.source_sha256,
+                "response_sha256": item.response_sha256,
+                "expires_at": item.expires_at.isoformat(),
+            }
+            for item in (owner, requester)
+        ],
+    }
+    directory = run_dir / "bola_operator_review"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise OSError("operator review directory is accessible to other users")
+    path = directory / f"{uuid4().hex}.json"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(packet, stream, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
+    return path
+
+
+def _write_bola_family_review_packet(
+    run_dir: Path, claim: BolaFamilyClaim, receipts: BolaFamilyReceiptRegistry,
+) -> Path | None:
+    """Save reviewed normal GET lineage without asserting object ownership."""
+    owner = receipts.receipt(claim.owner_receipt_id)
+    requester = receipts.receipt(claim.requester_receipt_id)
+    source = receipts.source_for_candidate(claim.run_id, claim.candidate_id)
+    if owner is None or requester is None or source is None or source.review is None:
+        return None
+    packet = {
+        "schema_version": 2,
+        "status": "observations_only_operator_review_required",
+        "run_id": claim.run_id,
+        "candidate_id": claim.candidate_id,
+        "intent_id": claim.intent_id,
+        "family": claim.family,
+        "method": "GET",
+        "route_template": claim.route_template,
+        "list_url": source.list_url,
+        "list_pointer": source.list_pointer,
+        "list_id_pointer": source.list_id_pointer,
+        "detail_id_pointer": source.detail_id_pointer,
+        "source_review_ref": source.reviewed_read_ref,
+        "approved_grants": [list(item) for item in claim.approved_grants],
+        "accounts": [
+            {
+                "role": role,
+                "account_id": item.account_id,
+                "receipt_id": item.receipt_id,
+                "observed_uuid": item.observed_uuid,
+                "identity_transaction_id": item.identity_transaction_id,
+                "list_transaction_id": item.list_transaction_id,
+                "detail_transaction_id": item.detail_transaction_id,
+                "object_id": item.object_id,
+                "list_url": item.list_url,
+                "detail_url": item.detail_url,
+                "source_sha256": item.source_sha256,
+                "source_capture_sha256": item.source_capture_sha256,
+                "list_sha256": item.list_sha256,
+                "detail_sha256": item.detail_sha256,
+                "list_response_sha256": item.list_response_sha256,
+                "detail_response_sha256": item.detail_response_sha256,
+                "expires_at": item.expires_at.isoformat(),
+            }
+            for role, item in (("owner", owner), ("requester", requester))
+        ],
+    }
+    directory = run_dir / "bola_operator_review"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise OSError("operator review directory is accessible to other users")
+    path = directory / f"{uuid4().hex}.json"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(packet, stream, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
+    return path
+
+
+def _post_operator_audit_refs(
+    book: OperatorPostReviewBook | None,
+    registry: ObservedPostRegistry,
+    worker_run_id: str,
+    case_id: str,
+    evidence_ids: tuple[str, ...],
+    source_transaction_id: str,
+) -> dict[str, Any] | None:
+    """Copy only book-validated durable refs for the exact executed POST case."""
+    case = registry.cases.get(case_id) if book is not None else None
+    if (
+        case is None
+        or case.run_id != worker_run_id
+        or case.source_transaction_id != source_transaction_id
+        or evidence_ids != registry.executed_ids(worker_run_id, case_id)
+        or case.cross_call_id not in evidence_ids
+    ):
+        return None
+    restore_id = case.restore_call_id if case.restore_call_id in evidence_ids else ""
+    return book.public_audit_refs(
+        worker_run_id, case_id, case.source_worker_run_id or case.run_id,
+        source_transaction_id, case.cross_call_id, restore_id,
+    )
+
+
 class Harness:
     """설정 하나로 조립된 하네스. `run`을 여러 번 불러도 실행끼리 상태를 공유하지 않는다."""
 
@@ -731,6 +891,40 @@ class Harness:
         observed_post_server_audit_reviewer: (
             Callable[[ServerAuditPreview], ServerAuditProof | None] | None
         ) = None,
+        operator_post_reviews: OperatorPostReviewBook | None = None,
+        operator_post_review_provider: (
+            Callable[[Path, str], OperatorPostReviewBook | None] | None
+        ) = None,
+        operator_read_proof_provider: (
+            Callable[[Path], OperatorProofRegistry | None] | None
+        ) = None,
+        operator_family_source_reviewer: (
+            Callable[[BolaFamilySourceReview], bool] | None
+        ) = None,
+        operator_family_role_provider: (
+            Callable[[str, str], tuple[str, str] | None] | None
+        ) = None,
+        operator_family_source_pinner: (
+            Callable[[BolaFamilyReceiptRegistry, TransactionStore, AuthContextStore,
+                      str, str, str], None] | None
+        ) = None,
+        operator_normal_flow_approval_provider: (
+            Callable[[Path, str], tuple[NormalFlowApprovalLedger, Callable[..., bool]] | None]
+            | None
+        ) = None,
+        operator_normal_preview_read_reviewer: (
+            Callable[[NormalRequestPreview, str], ExactPreviewReadGrant | None] | None
+        ) = None,
+        operator_trusted_principal_binder: (
+            Callable[[Path, str, TransactionStore, AuthContextStore], Callable[..., bool] | None]
+            | None
+        ) = None,
+        operator_post_preview_bundle_provider: (
+            Callable[
+                [Path, str, TransactionStore, AuthContextStore, OperatorPostReviewBook],
+                PostBundleProvider | None,
+            ] | None
+        ) = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -752,6 +946,14 @@ class Harness:
             or observed_post_server_audit_reviewer
         ) and bola_post_gate is None:
             raise ValueError("observed POST cases require the exact sender/proxy gate")
+        if (operator_post_reviews is not None or operator_post_review_provider is not None) and (
+            bola_post_gate is not None or observed_post_cases
+            or observed_post_grant_reviewer is not None
+            or observed_post_case_reviewer is not None
+        ):
+            raise ValueError("operator POST review book conflicts with explicit POST reviewers")
+        if operator_post_reviews is not None:
+            raise ValueError("operator POST review book must be supplied by a run provider")
         self._original_receipt_public_key = original_receipt_public_key
         self._private_sqlmap = private_sqlmap
         self._traffic_pages = TrafficPageSnapshots()
@@ -763,9 +965,19 @@ class Harness:
         # inferred from an HTTP response or from a model proposal.
         self._bola_post_gate = bola_post_gate or BolaPostGate(())
         self._observed_post_source_pinner = observed_post_source_pinner
+        self._operator_read_proof_provider = operator_read_proof_provider
+        self._operator_post_review_provider = operator_post_review_provider
+        self._operator_family_source_reviewer = operator_family_source_reviewer
+        self._operator_family_role_provider = operator_family_role_provider
+        self._operator_family_source_pinner = operator_family_source_pinner
+        self._operator_normal_flow_approval_provider = operator_normal_flow_approval_provider
+        self._operator_normal_preview_read_reviewer = operator_normal_preview_read_reviewer
+        self._operator_trusted_principal_binder = operator_trusted_principal_binder
+        self._operator_post_preview_bundle_provider = operator_post_preview_bundle_provider
         self._observed_post_registry = (
             ObservedPostRegistry(
-                observed_post_cases, grant_reviewer=observed_post_grant_reviewer,
+                observed_post_cases,
+                grant_reviewer=observed_post_grant_reviewer,
                 case_reviewer=observed_post_case_reviewer,
                 trusted_audit_public_key=observed_post_audit_public_key,
                 server_audit_reviewer=observed_post_server_audit_reviewer,
@@ -1567,6 +1779,37 @@ class Harness:
         run_list_registry: BolaListReceiptRegistry | None = None
         run_read_gate: BolaReadGate | None = None
         planner: Planner | None = None
+        operator_review_packets: dict[str, Path] = {}
+        run_post_gate = self._bola_post_gate
+        run_post_registry = self._observed_post_registry
+        run_post_book: OperatorPostReviewBook | None = None
+        run_post_provider = self._operator_post_review_provider
+        if run_post_provider is not None:
+            book = run_post_provider(run_dir, run_dir.name)
+            if book is not None:
+                ledger = getattr(book, "_ledger", None)
+                if (
+                    not isinstance(book, OperatorPostReviewBook)
+                    or ledger is None
+                    or ledger.run_id != run_dir.name
+                    or ledger.db_path.parent.resolve() != run_dir.resolve()
+                ):
+                    raise ValueError("operator POST review book must belong to this run")
+                run_post_book = book
+                run_post_gate = BolaPostGate(
+                    (), source_grant_reviewer=book.review_source,
+                )
+                run_post_gate.set_dispatch_auditor(
+                    lambda grant, _receipts: book.record_gate_dispatch(
+                        "source" if grant.purpose in {"source", "requester_restore"}
+                        else "cross", grant, run_post_gate,
+                    )
+                )
+                run_post_registry = ObservedPostRegistry(
+                    (),
+                    grant_reviewer=book.review_cross,
+                    case_reviewer=book.review_case,
+                )
 
         def permission_gate(
             requests: tuple[dict[str, Any], ...],
@@ -1585,8 +1828,13 @@ class Harness:
                     "http_request",
                     "http_send",
                     "browser_login",
+                    "bola_send_normal_post_preview",
                 }:
                     raise PermissionRequestDenied("unsupported_tool", index)
+                if request["tool"] == "bola_send_normal_post_preview" and (
+                    request["method"] != "POST" or request["max_calls"] != 1
+                ):
+                    raise PermissionRequestDenied("method_not_allowed", index)
                 methods = (
                     {"POST", "PUT", "PATCH", "DELETE"}
                     if tool.mutating
@@ -1606,15 +1854,38 @@ class Harness:
                     or "*" in parsed.netloc
                     or parsed.username is not None
                     or parsed.password is not None
-                    or parsed.query
+                    or (
+                        parsed.query
+                        and request["tool"] not in {
+                            "bola_send_normal_post_preview", "http_send",
+                        }
+                    )
                     or parsed.fragment
                 ):
+                    raise PermissionRequestDenied("invalid_url", index)
+                exact_query_post = request["tool"] == "http_send" and bool(parsed.query)
+                if exact_query_post and (
+                    request["method"] != "POST"
+                    or request["max_calls"] != 1
+                ):
+                    raise PermissionRequestDenied("method_not_allowed", index)
+                if request["tool"] == "bola_send_normal_post_preview" and (
+                    "*" in parsed.path or "*" in parsed.query
+                ):
+                    raise PermissionRequestDenied("invalid_url", index)
+                if exact_query_post and ("*" in parsed.path or "*" in parsed.query):
                     raise PermissionRequestDenied("invalid_url", index)
                 if scoped_policy.url_scope_error("url", raw_url) is not None:
                     raise PermissionRequestDenied("url_scope_rejected", index)
                 proposals.append(
                     Approval(
-                        approval_ref=f"RUN-{uuid4().hex[:12]}",
+                        approval_ref=(
+                            f"BOLA-POST-{uuid4().hex[:12]}"
+                            if request["tool"] == "bola_send_normal_post_preview"
+                            else f"RUN-POST-EXACT-{uuid4().hex[:12]}"
+                            if exact_query_post
+                            else f"RUN-{uuid4().hex[:12]}"
+                        ),
                         tool=request["tool"],
                         method=request["method"],
                         url=raw_url,
@@ -1636,11 +1907,18 @@ class Harness:
                 raise PermissionRequestDenied("reviewer_declined")
 
             read_case = planner.pending_read_case if planner is not None else None
+            family_case = (
+                getattr(planner, "pending_family_read_case", None)
+                if planner is not None else None
+            )
+            if read_case is not None and family_case is not None:
+                raise PermissionRequestDenied("read_case_ambiguous")
             expected_read_calls: dict[str, int] | None = None
-            if read_case is not None and run_list_registry is not None:
+            active_read_case = read_case or family_case
+            if active_read_case is not None:
                 expected_read_calls = {
-                    read_case["owner_url"]: 2,
-                    read_case["requester_url"]: 1,
+                    active_read_case["owner_url"]: 2,
+                    active_read_case["requester_url"]: 1,
                 }
                 actual = {request["url"]: request["max_calls"] for request in requests}
                 if len(requests) != 2 or actual != expected_read_calls or not all(
@@ -1658,7 +1936,7 @@ class Harness:
                     approvals_by_url = {approval.url: approval for approval in proposals}
                     owner_approval = approvals_by_url[read_case["owner_url"]]
                     try:
-                        run_list_registry.claim_pair(
+                        claim = run_list_registry.claim_pair(
                             read_case["run_id"], read_case["candidate_id"],
                             read_case["intent_id"], owner_approval.approval_ref,
                             read_case["template"], read_case["owner_receipt_id"],
@@ -1672,13 +1950,74 @@ class Harness:
                         )
                     except ValueError as exc:
                         raise PermissionRequestDenied("read_receipt_unavailable") from exc
+                    if claim is None:
+                        raise PermissionRequestDenied("read_receipt_unavailable")
+                    with suppress(OSError):
+                        packet_path = _write_bola_operator_review_packet(
+                            run_dir, claim, run_list_registry, read_case["template"]
+                        )
+                        if packet_path is not None:
+                            operator_review_packets[claim.intent_id] = packet_path
+                elif family_case is not None and expected_read_calls is not None:
+                    owner = run_family_registry.receipt(family_case["owner_receipt_id"])
+                    requester = run_family_registry.receipt(
+                        family_case["requester_receipt_id"]
+                    )
+                    source = run_family_registry.source_for_candidate(
+                        family_case["run_id"], family_case["candidate_id"]
+                    )
+                    if (
+                        owner is None or requester is None or source is None
+                        or source.review is None
+                        or owner.account_id != family_case["owner_account_id"]
+                        or requester.account_id != family_case["requester_account_id"]
+                        or owner.family != family_case["family"]
+                        or requester.family != family_case["family"]
+                        or source.reviewed_read_ref != family_case["reviewed_read_ref"]
+                        or source.route_template != family_case["template"]
+                    ):
+                        raise PermissionRequestDenied("family_read_receipt_unavailable")
+                    approvals_by_url = {approval.url: approval for approval in proposals}
+                    grants = tuple(
+                        (url, approvals_by_url[url].method,
+                         approvals_by_url[url].max_calls, approvals_by_url[url].approval_ref)
+                        for url in (family_case["owner_url"], family_case["requester_url"])
+                    )
+                    try:
+                        family_claim = run_family_registry.claim_pair(
+                            family_case["run_id"], family_case["candidate_id"],
+                            family_case["intent_id"], family_case["owner_receipt_id"],
+                            family_case["requester_receipt_id"], grants,
+                        )
+                    except ValueError as exc:
+                        raise PermissionRequestDenied(
+                            "family_read_receipt_unavailable"
+                        ) from exc
+                    if not isinstance(family_claim, BolaFamilyClaim):
+                        raise PermissionRequestDenied("family_read_receipt_unavailable")
+                    with suppress(OSError):
+                        packet_path = _write_bola_family_review_packet(
+                            run_dir, family_claim, run_family_registry
+                        )
+                        if packet_path is not None:
+                            operator_review_packets[family_claim.intent_id] = packet_path
                 for approval in proposals:
-                    if approval.tool in {"http_send", "browser_login"}:
+                    if approval.tool in {
+                        "http_send", "browser_login", "bola_send_normal_post_preview",
+                    }:
                         guard.grant_approval(approval)
                     else:
                         guard.grant_http_permission(approval)
-                    if proxy_guard is not None and approval.tool == "http_send":
-                        proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+                    if proxy_guard is not None and approval.tool in {
+                        "http_send", "bola_send_normal_post_preview",
+                    }:
+                        proxy_guard.grant_approval(replace(
+                            approval, tool="http_proxy",
+                            max_calls=(
+                                2 if approval.tool == "bola_send_normal_post_preview"
+                                else approval.max_calls
+                            ),
+                        ))
 
             if commit_grant is not None:
                 if not commit_grant(grant_all):
@@ -1745,12 +2084,119 @@ class Harness:
         run_auth_store = AuthContextStore(
             secret_observer=lambda values: run_store.register_run_secrets(
                 run_dir.name, *values
-            )
+            ),
+            transaction_store=run_store,
         )
+        trusted_principal_binder: Callable[..., bool] | None = None
+        if self._operator_trusted_principal_binder is not None:
+            trusted_principal_binder = self._operator_trusted_principal_binder(
+                run_dir, run_dir.name, run_store, run_auth_store,
+            )
+            if trusted_principal_binder is not None and not callable(trusted_principal_binder):
+                raise ValueError("principal binder provider must return a callable")
         run_list_registry = BolaListReceiptRegistry(
             run_store, run_auth_store, db_path=run_dir / "bola_list_receipts.sqlite3"
         )
-        run_read_gate = BolaReadGate(run_store, run_auth_store, run_list_registry)
+        run_family_registry = BolaFamilyReceiptRegistry(
+            run_store, run_auth_store,
+            source_reviewer=self._operator_family_source_reviewer,
+            db_path=run_dir / "bola_family_receipts.sqlite3",
+        )
+        run_read_gate = BolaReadGate(
+            run_store, run_auth_store, run_list_registry,
+            family_receipts=run_family_registry,
+        )
+        normal_flow_tool: ToolSpec | None = None
+        previews: NormalRequestPreviewRegistry | None = None
+        normal_flow_provider = self._operator_normal_flow_approval_provider
+        if normal_flow_provider is not None:
+            normal_flow_review = normal_flow_provider(run_dir, run_dir.name)
+            if normal_flow_review is not None:
+                if (
+                    not isinstance(normal_flow_review, tuple)
+                    or len(normal_flow_review) != 2
+                    or not isinstance(normal_flow_review[0], NormalFlowApprovalLedger)
+                    or not callable(normal_flow_review[1])
+                ):
+                    raise ValueError("normal flow review provider needs a run-scoped ledger")
+                flow_ledger, flow_reviewer = normal_flow_review
+                previews = NormalRequestPreviewRegistry()
+                prototype = browser_observe_normal_request_tool(
+                    run_store, run_auth_store, scoped_policy,
+                    approval_ledger=flow_ledger, run_id=run_dir.name,
+                    worker_run_id="unbound", intent_id="unbound",
+                    operator_review_provider=flow_reviewer, previews=previews,
+                )
+
+                def observe_normal_flow(
+                    args: dict[str, Any], context: ToolContext,
+                ) -> ToolOutput:
+                    binding = run_store.get_worker_binding(context.run_id)
+                    if (
+                        binding is None or binding[0] != run_dir.name
+                        or not isinstance(args.get("user_id"), str)
+                        or args.get("user_id") != args.get("account_id")
+                    ):
+                        return ToolOutput(
+                            "Trusted worker and account login binding required",
+                            is_error=True,
+                        )
+                    bound = browser_observe_normal_request_tool(
+                        run_store, run_auth_store, scoped_policy,
+                        approval_ledger=flow_ledger, run_id=binding[0],
+                        worker_run_id=context.run_id, intent_id=binding[1],
+                        operator_review_provider=flow_reviewer, previews=previews,
+                    )
+                    return bound.handler(args, context)
+
+                # Exact, reviewed browser requests are enforced inside the tool's
+                # run/worker lease. The outer guard still checks every URL scope.
+                normal_flow_tool = replace(
+                    prototype, handler=observe_normal_flow, mutating=False,
+                )
+
+        def review_read_claim(
+            claim: BolaListClaim | BolaFamilyClaim, evidence_ids: tuple[str, ...]
+        ) -> tuple[ScopedOperatorProof, str] | None:
+            provider = self._operator_read_proof_provider
+            packet = operator_review_packets.get(claim.intent_id)
+            if provider is None or packet is None:
+                return None
+            try:
+                registry = provider(packet)
+                if not isinstance(registry, OperatorProofRegistry):
+                    return None
+                proof = (
+                    registry.attest_family_claim(
+                        claim, run_auth_store, run_family_registry
+                    )
+                    if isinstance(claim, BolaFamilyClaim)
+                    else registry.attest_read_claim(
+                        claim, run_auth_store, run_list_registry
+                    )
+                )
+                reviewer_ref = proof.review_ref if proof is not None else ""
+                if proof is None or not isinstance(reviewer_ref, str) or not reviewer_ref:
+                    return None
+                ledger = PolicyReviewLedger(
+                    run_dir / "bola_policy_reviews.sqlite3", run_dir.name
+                )
+                audit_id = ledger.record(claim, proof, reviewer_ref, evidence_ids)
+                return proof, audit_id
+            except Exception:
+                # An operator integration error must never turn unreviewed model
+                # evidence into a trusted authorization decision.
+                return None
+
+        def review_post_audit(
+            worker_run_id: str, case_id: str, evidence_ids: tuple[str, ...],
+            source_transaction_id: str,
+        ) -> dict[str, Any] | None:
+            return _post_operator_audit_refs(
+                run_post_book, run_post_registry, worker_run_id, case_id,
+                evidence_ids, source_transaction_id,
+            )
+
         run_xss_observations = XssObservationStore()
         if self._worker_auth_header is not None:
             name, value, origin = self._worker_auth_header
@@ -1759,6 +2205,44 @@ class Harness:
 
         def proxy_url_source() -> HttpForwardProxy | None:
             return active_proxy_url
+
+        preview_sender_tool: ToolSpec | None = None
+        post_preview_sender_tool: ToolSpec | None = None
+        post_bundle_provider: PostBundleProvider | None = None
+        if (
+            effective_proxy and permission_reviewer is not None
+            and run_post_book is not None
+            and trusted_principal_binder is not None
+            and self._operator_post_preview_bundle_provider is not None
+        ):
+            post_bundle_provider = self._operator_post_preview_bundle_provider(
+                run_dir, run_dir.name, run_store, run_auth_store, run_post_book,
+            )
+            if post_bundle_provider is not None and not callable(post_bundle_provider):
+                raise ValueError("POST preview provider must return a callable")
+        if (
+            normal_flow_tool is not None
+            and previews is not None
+            and self._operator_normal_preview_read_reviewer is not None
+        ):
+            preview_sender_tool = bola_send_normal_preview_tool(
+                run_store, run_auth_store, previews, scoped_policy, self._config.tools,
+                reviewer=self._operator_normal_preview_read_reviewer,
+                proxy=proxy_url_source,
+                require_proxy_receipt=True,
+            )
+        if (
+            normal_flow_tool is not None and previews is not None
+            and post_bundle_provider is not None
+        ):
+            post_preview_sender_tool = bola_send_normal_post_preview_tool(
+                run_store, run_auth_store, previews, scoped_policy, self._config.tools,
+                bola_post_gate=run_post_gate,
+                post_review_book=run_post_book,
+                post_bundle_provider=post_bundle_provider,
+                trusted_principal_binder=trusted_principal_binder,
+                proxy=proxy_url_source,
+            )
 
         run_guard = DefaultPolicyGuard(
             scoped_policy, require_http_permissions=permission_reviewer is not None
@@ -1771,8 +2255,13 @@ class Harness:
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,
-                bola_post_gate=self._bola_post_gate,
-                observed_post_registry=self._observed_post_registry,
+                operator_read_proof_reviewer=review_read_claim,
+                operator_post_audit_reviewer=review_post_audit,
+                normal_flow_tool=normal_flow_tool,
+                preview_sender_tool=preview_sender_tool,
+                post_preview_sender_tool=post_preview_sender_tool,
+                bola_post_gate=run_post_gate,
+                observed_post_registry=run_post_registry,
                 observed_post_guard=run_guard,
                 credentials=self._config.credentials,
                 proxy=proxy_url_source,
@@ -1795,7 +2284,22 @@ class Harness:
             snapshot=snapshot,
             loop_limits=self._config.loop,
             bola_list_registry=run_list_registry,
+            bola_family_registry=run_family_registry,
+            operator_family_role_provider=self._operator_family_role_provider,
         )
+
+        def pin_observed_sources(worker_id: str, parent_run: str, intent_id: str) -> None:
+            if self._observed_post_source_pinner is not None:
+                self._observed_post_source_pinner(
+                    run_store, run_auth_store, run_post_gate,
+                    worker_id, parent_run, intent_id,
+                )
+            if self._operator_family_source_pinner is not None:
+                self._operator_family_source_pinner(
+                    run_family_registry, run_store, run_auth_store,
+                    worker_id, parent_run, intent_id,
+                )
+
         worker = _LoopIntentWorker(
             snapshot=snapshot,
             model=worker_model,
@@ -1815,16 +2319,15 @@ class Harness:
             ) if self._private_sqlmap else None),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
-            observed_post_registry=self._observed_post_registry,
-            observed_post_gate=self._bola_post_gate,
+            observed_post_registry=run_post_registry,
+            observed_post_gate=run_post_gate,
             bola_list_registry=run_list_registry,
+            bola_family_registry=run_family_registry,
             bola_read_gate=run_read_gate,
             source_pin_callback=(
-                lambda worker_id, parent_run, intent_id: self._observed_post_source_pinner(
-                    run_store, run_auth_store, self._bola_post_gate,
-                    worker_id, parent_run, intent_id,
-                )
-                if self._observed_post_source_pinner is not None else None
+                pin_observed_sources
+                if self._observed_post_source_pinner is not None
+                or self._operator_family_source_pinner is not None else None
             ),
             experiment_auth_name=(
                 self._worker_auth_header[0] if self._worker_auth_header is not None else None
@@ -1848,7 +2351,7 @@ class Harness:
                         policy=proxy_policy,
                         scope=spec.scope,
                         guard=proxy_guard,
-                        bola_post_gate=self._bola_post_gate,
+                        bola_post_gate=run_post_gate,
                         bola_read_gate=run_read_gate,
                         config=effective_proxy_cfg,
                     ).start()
@@ -2533,6 +3036,7 @@ class _LoopIntentWorker:
         observed_post_registry: ObservedPostRegistry | None = None,
         observed_post_gate: BolaPostGate | None = None,
         bola_list_registry: BolaListReceiptRegistry | None = None,
+        bola_family_registry: BolaFamilyReceiptRegistry | None = None,
         bola_read_gate: BolaReadGate | None = None,
     ) -> None:
         self._snapshot = snapshot
@@ -2555,6 +3059,7 @@ class _LoopIntentWorker:
         self._observed_post_registry = observed_post_registry
         self._observed_post_gate = observed_post_gate
         self._bola_list_registry = bola_list_registry
+        self._bola_family_registry = bola_family_registry
         self._bola_read_gate = bola_read_gate
 
     def enable_operator_php_session(self, origin: str) -> None:
@@ -2662,6 +3167,8 @@ class _LoopIntentWorker:
                         worker_run_id, intent.bola_candidate_id
                     )
                     claim = self._bola_list_registry.claim_for(worker_run_id)
+                    if claim is None and self._bola_family_registry is not None:
+                        claim = self._bola_family_registry.claim_for(worker_run_id)
                     if claim is not None and self._bola_read_gate is not None:
                         self._bola_read_gate.arm(worker_run_id, claim)
                 if (
@@ -2700,6 +3207,10 @@ class _LoopIntentWorker:
                 if self._source_pin_callback is not None:
                     self._source_pin_callback(worker_run_id, run_id, intent.id)
             masked_transactions = self._store.records(worker_run_id)
+            eligible_normal_get_ids = frozenset(
+                tx_id for tx_id in masked_transactions
+                if self._store.normal_preview_source_status(worker_run_id, tx_id) is True
+            )
         finally:
             if self._bola_list_registry is not None:
                 self._bola_list_registry.clear_selected_candidate(worker_run_id)
@@ -2729,6 +3240,7 @@ class _LoopIntentWorker:
             result=result,
             records=sink.records,
             masked_transactions=masked_transactions,
+            eligible_normal_get_ids=eligible_normal_get_ids,
             surface_maps=sink.xss_surface_maps,
             api_inventories=sink.api_inventories,
             api_inventory_failures=sink.api_inventory_failures,
@@ -2941,6 +3453,7 @@ def _extract_bola_api_candidates(
     policy: PolicyConfig | None,
     intent: IntentTask,
     worker_run_id: str,
+    eligible_normal_get_ids: frozenset[str] = frozenset(),
 ) -> tuple[tuple[BolaApiCandidate, ...], int]:
     """Keep bounded API leads only when a saved capture backs inventory provenance."""
     if policy is None:
@@ -2957,6 +3470,73 @@ def _extract_bola_api_candidates(
     # Keep the existing global cap while ensuring newly admitted POST leads cannot
     # crowd out previously covered GET routes, even across separate inventory calls.
     inventory_rows.sort(key=lambda item: item[1].get("method") != "GET")
+    for transaction_id in sorted(eligible_normal_get_ids):
+        record = masked_transactions.get(transaction_id)
+        if not isinstance(record, dict):
+            continue
+        request = record.get("request") or {}
+        response = record.get("response") or {}
+        execution = record.get("execution") or {}
+        url = request.get("url")
+        request_sha = execution.get("prepared_request_sha256")
+        if (
+            request.get("method") != "GET"
+            or not isinstance(url, str)
+            or mask_text(url) != url
+            or policy.url_scope_error("bola candidate", url) is not None
+            or not isinstance(request_sha, str)
+            or re.fullmatch(r"[0-9a-f]{64}", request_sha) is None
+            or response.get("status") != 200
+            or (response.get("body") or {}).get("state") != "captured"
+            or (response.get("body") or {}).get("truncated") is not False
+            or execution.get("error") is not None
+        ):
+            continue
+        try:
+            parts = urlsplit(url)
+            identifiers = record_candidates(record)
+            segments = [segment for segment in parts.path.split("/") if segment]
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+        if parts.fragment or not segments:
+            continue
+        for item in identifiers:
+            selector = item.get("selector") or {}
+            index = selector.get("path_index")
+            if (
+                item.get("source") != "request" or item.get("location") != "path"
+                or not isinstance(index, int) or isinstance(index, bool)
+                or index < 0 or index >= len(segments)
+                or segments[index] != item.get("value")
+            ):
+                continue
+            original = segments[index]
+            if not original or mask_text(original) != original:
+                continue
+            template_segments = segments.copy()
+            template_segments[index] = "{object}"
+            template_path = "/" + "/".join(template_segments)
+            if parts.path.endswith("/"):
+                template_path += "/"
+            template_url = urlunsplit(parts._replace(path=template_path))
+            selector_json = json.dumps(selector, sort_keys=True)
+            candidate_id = observed_get_candidate_id(
+                template_url, transaction_id, request_sha, "path", selector_json, original,
+            )
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
+            if len(found) >= 50:
+                omitted += 1
+                continue
+            found[candidate_id] = BolaApiCandidate(
+                candidate_id=candidate_id, method="GET", url=template_url,
+                source_kind="observed_get", source_intent_id=intent.id,
+                source_worker_run_id=worker_run_id, source_call_id=transaction_id,
+                source_transaction_id=transaction_id, location="path",
+                selector_json=selector_json, original_id=original,
+                source_request_sha256=request_sha,
+            )
     for call_id, row in inventory_rows:
         if row.get("method") not in {"GET", "POST"}:
             continue
@@ -3352,6 +3932,7 @@ def _summarize_worker(
     result: RunResult,
     records: list[dict[str, Any]],
     masked_transactions: dict[str, dict[str, Any]],
+    eligible_normal_get_ids: frozenset[str] = frozenset(),
     surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
     api_inventories: Sequence[tuple[str, dict[str, Any]]] = (),
     api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
@@ -3419,7 +4000,8 @@ def _summarize_worker(
 
     candidates = _extract_xss_input_candidates(surface_maps, masked_transactions, candidate_policy)
     bola_candidates, bola_candidate_omitted_count = _extract_bola_api_candidates(
-        api_inventories, masked_transactions, candidate_policy, intent, worker_run_id
+        api_inventories, masked_transactions, candidate_policy, intent, worker_run_id,
+        eligible_normal_get_ids,
     )
     observed_js_captures = tuple(
         BolaJsCapture(transaction_id, url)

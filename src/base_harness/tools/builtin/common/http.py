@@ -141,6 +141,36 @@ def http_tools(
     ]
 
 
+def send_private_post_bytes(
+    *, store: TransactionStore, limits: ToolLimits, auth_store: AuthContextStore,
+    bola_post_gate: BolaPostGate, context: ToolContext, auth_context_id: str,
+    url: str, headers: dict[str, str], raw_body: bytes,
+    transport: httpx.BaseTransport | None = None,
+    proxy: ProxySource | None = None,
+    network_budget: NetworkRequestBudget | None = None,
+) -> ToolOutput:
+    """Internal exact-byte POST; deliberately absent from model-callable ToolSpecs.
+
+    UTF-8 is required to preserve the existing text transaction contract;
+    unsupported binary bodies fail before any request budget or gate use.
+    """
+    if (
+        not isinstance(raw_body, bytes) or len(raw_body) > 65_536
+        or not isinstance(headers, dict)
+    ):
+        return ToolOutput("Unsupported private POST body", is_error=True)
+    try:
+        raw_body.decode("utf-8")
+    except UnicodeDecodeError:
+        return ToolOutput("Binary POST body is not supported", is_error=True)
+    return _capture(
+        {"method": "POST", "url": url, "headers": headers,
+         "auth_context_id": auth_context_id},
+        raw_body, context, store, limits, transport, proxy, auth_store,
+        network_budget, bola_post_gate,
+    )
+
+
 # --------------------------------------------------------------------------- 전송
 
 
@@ -247,7 +277,7 @@ _active_auth: set[tuple[AuthContextStore, str]] = set()
 
 def _capture(
     arguments: dict[str, Any],
-    body: str | None,
+    body: str | bytes | None,
     context: ToolContext,
     store: TransactionStore,
     limits: ToolLimits,
@@ -296,7 +326,10 @@ def _capture(
         attested = record["response"] is not None and record["execution"]["error"] is None
         store.add(
             context.run_id, record,
-            raw_request_body=body.encode("utf-8") if body is not None else None,
+            raw_request_body=(
+                body if isinstance(body, bytes)
+                else body.encode("utf-8") if body is not None else None
+            ),
             secret_capture_provenance=(
                 "unattested" if credentialed and not attested else "raw"
             ),
@@ -344,7 +377,7 @@ def _session_header_conflict(arguments: dict[str, Any]) -> ToolOutput | None:
 
 def _exchange(
     arguments: dict[str, Any],
-    body: str | None,
+    body: str | bytes | None,
     context: ToolContext,
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
@@ -397,7 +430,9 @@ def _exchange(
             "query": _query(url),
             "body": {"state": "not_applicable", "text": "", "truncated": False}
             if body is None
-            else {"state": "captured", "text": body, "truncated": False},
+            else {"state": "captured", "text": (
+                body.decode("utf-8") if isinstance(body, bytes) else body
+            ), "truncated": False},
         },
         "response": None,
         "timing": {"duration_ms": 0, "definition": TIMING_DEFINITION},
@@ -537,7 +572,7 @@ def _exchange(
 
 
 def _send_prepared(
-    client: httpx.Client, method: str, url: str, headers: dict[str, str], body: str | None,
+    client: httpx.Client, method: str, url: str, headers: dict[str, str], body: str | bytes | None,
     gate: BolaPostGate | None, run_id: str, call_id: str, auth_context_id: str,
     auth_snapshot_id: str, principal_id: str, record: Record,
     *, reject_host_override: bool = False,

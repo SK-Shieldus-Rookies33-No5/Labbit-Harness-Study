@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator
 
-from base_harness.bola_coverage import candidate_attempts
+from base_harness.bola_coverage import (
+    candidate_attempts,
+    get_read_investigated,
+    observed_get_source_ready,
+)
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
@@ -64,7 +69,9 @@ def _unfinished_selected_get(state: ExplorationState, budgets: tuple[int, int, i
     attempted = candidate_attempts(state)
     summaries = {summary.intent_id: summary for summary in state.summaries}
     for candidate in state.bola_candidates:
-        if candidate.method != "GET" or candidate.candidate_id in attempted:
+        if (not observed_get_source_ready(candidate)
+                or candidate.candidate_id in attempted
+                or get_read_investigated(candidate, state)):
             continue
         selected = [
             summaries[intent.id]
@@ -81,6 +88,15 @@ def _unfinished_selected_get(state: ExplorationState, budgets: tuple[int, int, i
         ):
             return candidate
     return None
+
+
+def _account_read_candidate(candidate: Any) -> bool:
+    """Only account-scoped observed requests can use account list receipts."""
+    return bool(
+        observed_get_source_ready(candidate)
+        and re.fullmatch(r"/api/accounts/\{object\}(?:/[^{}]*)?",
+                         urlsplit(candidate.url).path) is not None
+    )
 
 
 def _selected_get_issue(
@@ -249,6 +265,8 @@ class Planner:
         loop_limits: LoopLimits | None = None,
         snapshot: CapabilitySnapshot | None = None,
         bola_list_registry: Any | None = None,
+        bola_family_registry: Any | None = None,
+        operator_family_role_provider: Callable[[str, str], tuple[str, str] | None] | None = None,
     ) -> None:
         self._model = model
         self.snapshot = snapshot if snapshot is not None else load_snapshot()
@@ -257,11 +275,55 @@ class Planner:
         loop_limits = loop_limits if loop_limits is not None else LoopLimits()
         self._loop_limits = loop_limits
         self._bola_list_registry = bola_list_registry
+        self._bola_family_registry = bola_family_registry
+        self._operator_family_role_provider = operator_family_role_provider
         self.pending_read_case: dict[str, Any] | None = None
+        self.pending_family_read_case: dict[str, Any] | None = None
         for name, minimum in (("max_steps", 1), ("max_tool_calls", 0)):
             value = getattr(loop_limits, name)
             if type(value) is not int or value < minimum:
                 raise ValueError(f"loop {name} must be an integer >= {minimum}")
+
+    def _ready_family_case(self, run_id: str, candidate: Any) -> dict[str, Any] | None:
+        """Read only reviewed source, explicit roles and a fresh A/B receipt pair."""
+        registry = self._bola_family_registry
+        provider = self._operator_family_role_provider
+        if registry is None or provider is None or not observed_get_source_ready(candidate):
+            return None
+        try:
+            roles = provider(run_id, candidate.candidate_id)
+            if (not isinstance(roles, tuple) or len(roles) != 2
+                    or not all(isinstance(item, str) and item for item in roles)
+                    or roles[0] == roles[1]):
+                return None
+            source = registry.source_for_candidate(run_id, candidate.candidate_id)
+            pair = registry.ready_pair(run_id, candidate.candidate_id, roles[0], roles[1])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (source is None or source.review is None or pair is None
+                or source.family == "accounts"
+                or source.route_template != candidate.url
+                or source.review.detail_transaction_id != candidate.source_transaction_id
+                or source.review.worker_run_id != candidate.source_worker_run_id
+                or source.review.object_id != candidate.original_id
+                or pair.route_template != candidate.url
+                or pair.family != source.family
+                or pair.reviewed_read_ref != source.reviewed_read_ref
+                or pair.owner_url == pair.requester_url):
+            return None
+        return {
+            "run_id": run_id,
+            "candidate_id": candidate.candidate_id,
+            "template": candidate.url,
+            "owner_receipt_id": pair.owner_receipt_id,
+            "requester_receipt_id": pair.requester_receipt_id,
+            "owner_url": pair.owner_url,
+            "requester_url": pair.requester_url,
+            "owner_account_id": roles[0],
+            "requester_account_id": roles[1],
+            "family": pair.family,
+            "reviewed_read_ref": pair.reviewed_read_ref,
+        }
 
     def _schema(self) -> dict:
         text = {"type": "string", "minLength": 1, "pattern": r"\S"}
@@ -419,6 +481,33 @@ class Planner:
         previous_error: PlannerError | None = None
         pending_get = _unfinished_selected_get(normalized_state, budgets)
         self.pending_read_case = None
+        self.pending_family_read_case = None
+        attempted_bola = candidate_attempts(normalized_state)
+        completed_intents = {summary.intent_id for summary in normalized_state.summaries}
+        family_candidate = None
+        family_receipt_case = None
+        if min(budgets[0], budgets[3]) >= 1 and budgets[1] >= 8 and budgets[2] >= 8:
+            for candidate in normalized_state.bola_candidates:
+                if (candidate.candidate_id in attempted_bola
+                        or get_read_investigated(candidate, normalized_state)
+                        or not observed_get_source_ready(candidate)
+                        or _account_read_candidate(candidate)):
+                    continue
+                prior_case_rounds = sum(
+                    intent.bola_candidate_id == candidate.candidate_id
+                    and "bola_verify_case" in intent.tools
+                    and intent.id in completed_intents
+                    for prior in normalized_state.decisions for intent in prior.intents
+                )
+                if prior_case_rounds >= 2:
+                    continue
+                case = self._ready_family_case(normalized_state.run_id, candidate)
+                if case is not None:
+                    family_candidate = candidate
+                    family_receipt_case = case
+                    break
+        if family_candidate is not None:
+            pending_get = None  # a reviewed family case is the next bounded task
         receipt_case: dict[str, Any] | None = None
         list_collection_needed = False
         if pending_get is not None and self._bola_list_registry is not None:
@@ -474,6 +563,18 @@ class Planner:
                     "requester GET once. Acquire both account contexts and collect the "
                     "owner, own, cross sequence in one worker, then bola_verify_case."
                 ))
+        if family_candidate is not None and family_receipt_case is not None:
+            messages.append(Message(
+                "user", f"Reviewed normal GET candidate {family_candidate.candidate_id} "
+                f"for exact route {family_candidate.url} has a fresh, family-scoped A/B "
+                "receipt pair. Select this candidate as the first bola_idor intent; "
+                "request only the exact owner GET twice and requester GET once: "
+                f"{family_receipt_case['owner_url']} and "
+                f"{family_receipt_case['requester_url']}. Acquire both authenticated "
+                "contexts, collect owner baseline, requester-own baseline, cross GET "
+                "in one worker, then call bola_verify_case with the original receipts. "
+                "A failed baseline forbids the cross request."
+            ))
         observed_http_urls = {
             activity.target
             for summary in normalized_state.summaries
@@ -576,13 +677,19 @@ class Planner:
                 )
             else:
                 initial_get = next((candidate for candidate in normalized_state.bola_candidates
-                    if candidate.method == "GET" and any(
+                    if _account_read_candidate(candidate) and any(
                         intent.bola_candidate_id == candidate.candidate_id
                         for intent in decision.intents)
                     and not any(intent.bola_candidate_id == candidate.candidate_id
                                 for prior in normalized_state.decisions for intent in prior.intents)
                 ), None) if self._bola_list_registry is not None else None
                 issue = ""
+                if family_candidate is not None and family_receipt_case is not None:
+                    issue = _selected_get_issue(
+                        decision, family_candidate, observed_http_urls,
+                        (family_receipt_case["owner_url"],
+                         family_receipt_case["requester_url"]),
+                    )
                 if pending_get:
                     if receipt_case is not None:
                         issue = _selected_get_issue(
@@ -602,10 +709,29 @@ class Planner:
                         ))
                     ):
                         issue = "missing pinned owner/requester account-list receipts"
-                if initial_get is not None:
+                if initial_get is not None and not issue:
                     issue = _list_collection_issue(decision, initial_get)
+                js_selected = next((candidate for candidate in normalized_state.bola_candidates
+                    if candidate.source_kind == "javascript" and any(
+                        intent.bola_candidate_id == candidate.candidate_id
+                        for intent in decision.intents
+                    )), None)
+                if js_selected is not None:
+                    issue = "JavaScript route is a lead without a saved normal request"
+                unready_family = next((candidate for candidate in normalized_state.bola_candidates
+                    if candidate.method == "GET"
+                    and not _account_read_candidate(candidate)
+                    and candidate != family_candidate
+                    and any(intent.bola_candidate_id == candidate.candidate_id
+                            for intent in decision.intents)
+                ), None)
+                if unready_family is not None:
+                    issue = "GET candidate lacks a reviewed family source and exact A/B receipts"
                 if issue:
-                    blocked_candidate = pending_get or initial_get
+                    blocked_candidate = (
+                        family_candidate or pending_get or initial_get or js_selected
+                        or unready_family
+                    )
                     decision_outcome(self._model, "valid", "rejected")
                     if (
                         attempt < _MAX_DECISION_ATTEMPTS
@@ -640,6 +766,35 @@ class Planner:
                                  "cross GET, and bola_verify_case evidence"),
                         proposed_outcome="incomplete",
                     )
+                elif (family_candidate is not None and family_receipt_case is not None
+                      and decision.action is PlannerAction.CONTINUE):
+                    decision = _bind_get_case(decision, family_candidate)
+                    decision = replace(decision, intents=tuple(
+                        replace(intent, instructions=(
+                            intent.instructions + "\nReviewed normal GET source: "
+                            f"candidate={family_candidate.candidate_id}, "
+                            f"family={family_receipt_case['family']}, "
+                            f"source_transaction={family_candidate.source_transaction_id}, "
+                            f"source_request_sha256={family_candidate.source_request_sha256}, "
+                            f"review_ref={family_receipt_case['reviewed_read_ref']}. "
+                            "Pinned family receipts: "
+                            f"owner={family_receipt_case['owner_receipt_id']}, "
+                            f"requester={family_receipt_case['requester_receipt_id']}. "
+                            f"Exact owner URL {family_receipt_case['owner_url']}; "
+                            f"exact requester URL {family_receipt_case['requester_url']}. "
+                            f"Use case_id={family_candidate.candidate_id} and these original "
+                            "receipt IDs in bola_verify_case. Do not infer ownership "
+                            "from the normal source or receipts."
+                        )) if intent.bola_candidate_id == family_candidate.candidate_id
+                        else intent for intent in decision.intents
+                    ))
+                    self.pending_family_read_case = {
+                        **family_receipt_case,
+                        "intent_id": next(
+                            intent.id for intent in decision.intents
+                            if intent.bola_candidate_id == family_candidate.candidate_id
+                        ),
+                    }
                 elif pending_get and decision.action is PlannerAction.CONTINUE and receipt_case:
                     decision = _bind_get_case(decision, pending_get)
                     decision = replace(decision, intents=tuple(

@@ -47,6 +47,25 @@ def test_inject_rejects_cross_origin_and_secret_override():
         store.inject("owner", "https://example.test", {"Authorization": "other"})
 
 
+def test_invalidated_generic_bearer_context_cannot_inject_or_snapshot():
+    store = AuthContextStore()
+    store.register(
+        "browser-observed",
+        origin="https://example.test",
+        headers={"Authorization": "Bearer private-token"},
+    )
+    assert (
+        store.inject("browser-observed", "https://example.test/api/items", {})["Authorization"]
+        == "Bearer private-token"
+    )
+    assert store.snapshot_id("browser-observed", "https://example.test/api/items")
+    store.invalidate("browser-observed")
+    with pytest.raises(AuthContextError, match="invalidated"):
+        store.inject("browser-observed", "https://example.test/api/items", {})
+    with pytest.raises(AuthContextError, match="invalidated"):
+        store.snapshot_id("browser-observed", "https://example.test/api/items")
+
+
 def test_concurrent_declarations_preserve_union():
     from concurrent.futures import ThreadPoolExecutor
 

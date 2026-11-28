@@ -10,10 +10,13 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
 from secrets import token_bytes
 from threading import RLock
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 
@@ -24,6 +27,9 @@ from base_harness.auth_contract import (
     validate_php_session_value,
 )
 from base_harness.redaction import is_sensitive_name
+
+if TYPE_CHECKING:
+    from base_harness.tools.transactions import TransactionStore
 
 _FORBIDDEN = {"host", "content-length", "transfer-encoding", "connection"}
 _SECRET = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
@@ -61,6 +67,27 @@ class _AuthContext:
     identity_proof_id: str = ""
     identity_reserved_at: float = 0.0
     identity_ready: bool = False
+    verified_identity_proof_id: str = ""
+    trusted_snapshot_id: str = ""
+    trusted_until: datetime | None = None
+    reviewed_roster_digest: str = ""
+    reviewed_inventories: dict[str, _ReviewedInventory] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewedInventory:
+    run_id: str
+    case_run_id: str
+    origin: str
+    account_id: str
+    principal_id: str
+    snapshot_id: str
+    family: str
+    policy_ref: str
+    expires_at: datetime
+    owned: frozenset[str]
+    delegated: frozenset[str]
+    shared: frozenset[str]
 
 
 def _origin(url: str) -> str:
@@ -71,16 +98,19 @@ class AuthContextStore:
     """Harness 인스턴스가 소유하는 메모리 전용 인증 컨텍스트 저장소."""
 
     def __init__(
-        self, *, secret_observer: Callable[[tuple[str, ...]], None] | None = None
+        self, *, secret_observer: Callable[[tuple[str, ...]], None] | None = None,
+        transaction_store: TransactionStore | None = None,
     ) -> None:
         self._lock = RLock()
         self._contexts: dict[str, _AuthContext] = {}
         self._secret_observer = secret_observer
+        self._transaction_store = transaction_store
         self._snapshot_key = token_bytes(32)
         self._account_contexts: dict[tuple[str, str, str], str] = {}
         self._login_counts: dict[tuple[str, str, str], int] = {}
         self._logins_in_progress: set[tuple[str, str, str]] = set()
         self._identity_proofs: set[tuple[str, str, str]] = set()
+        self._trusted_bindings_used: set[tuple[str, str, str]] = set()
         self._principal_accounts: dict[tuple[str, str, str], str] = {}
 
     def begin_account_login(self, run_id: str, origin: str, account_id: str) -> None:
@@ -108,6 +138,7 @@ class AuthContextStore:
             if context_id is not None:
                 context = self._get(context_id)
                 context.run_id, context.account_id = run_id, account_id
+                self._clear_trusted_principal(context)
                 self._account_contexts[key] = context_id
                 self._login_counts[key] = self._login_counts.get(key, 0) + 1
 
@@ -138,9 +169,11 @@ class AuthContextStore:
                 raise AuthContextError("principal is bound to another account")
             self._identity_proofs.add(proof_key)
             self._principal_accounts[principal_key] = account_id
+            self._clear_trusted_principal(context)
             # The site's /me response is an observed token identity. It is not an
             # operator-trusted account roster or ownership attestation for BOLA.
             context.observed_principal_id = principal_id
+            context.verified_identity_proof_id = proof_id
             context.verified_until = time.monotonic() + lease_seconds
             context.revalidation_pending = False
             context.identity_attempts = 0
@@ -184,6 +217,7 @@ class AuthContextStore:
             if context.revalidation_pending:
                 raise AuthContextError("account revalidation already in progress")
             context.revalidation_pending = True
+            self._clear_trusted_principal(context)
             return context_id
 
     def is_identity_url(self, context_id: str, url: str) -> bool:
@@ -202,7 +236,244 @@ class AuthContextStore:
 
     def invalidate(self, context_id: str) -> None:
         with self._lock:
-            self._get(context_id).invalidated = True
+            context = self._get(context_id)
+            context.invalidated = True
+            self._clear_trusted_principal(context)
+
+    @staticmethod
+    def _clear_trusted_principal(context: _AuthContext) -> None:
+        context.principal_id = ""
+        context.trusted_snapshot_id = ""
+        context.trusted_until = None
+        context.reviewed_roster_digest = ""
+        context.reviewed_inventories.clear()
+
+    def bind_reviewed_inventory_pair(
+        self, *, run_id: str, case_run_id: str, origin: str, family: str, policy_ref: str,
+        expires_at: datetime, owner_context_id: str, requester_context_id: str,
+        owner_account_id: str, requester_account_id: str,
+        owner_principal_id: str, requester_principal_id: str,
+        owner_object_id: str, requester_object_id: str,
+        owner_owned: frozenset[str], owner_delegated: frozenset[str],
+        owner_shared: frozenset[str], requester_owned: frozenset[str],
+        requester_delegated: frozenset[str], requester_shared: frozenset[str],
+    ) -> None:
+        """Install a complete operator-reviewed A/B policy atomically, outside worker tools.
+
+        The caller must first validate saved list/detail/identity receipts and the
+        operator's exact manifest. This method binds that decision to current
+        credentials and rejects an expired or cross-family reuse.
+        """
+        canonical = _origin(origin)
+        now = datetime.now(UTC)
+        if (
+            not run_id or not case_run_id or not family
+            or not family.replace("_", "").replace("-", "").isalnum()
+            or len(policy_ref) != 64
+            or any(char not in "0123456789abcdef" for char in policy_ref)
+            or expires_at.tzinfo is None or not now < expires_at <= now + timedelta(minutes=5)
+            or owner_context_id == requester_context_id
+            or owner_account_id == requester_account_id
+            or owner_principal_id == requester_principal_id
+            or owner_object_id == requester_object_id
+        ):
+            raise AuthContextError("invalid reviewed inventory scope")
+        sets = (
+            (owner_owned, owner_delegated, owner_shared),
+            (requester_owned, requester_delegated, requester_shared),
+        )
+        if any(
+            not isinstance(group, frozenset) or any(not isinstance(v, str) or not v for v in group)
+            for triple in sets for group in triple
+        ) or any(a & b or a & c or b & c for a, b, c in sets):
+            raise AuthContextError("ambiguous reviewed object inventory")
+        if (
+            owner_object_id not in owner_owned
+            or requester_object_id not in requester_owned
+            or owner_object_id in requester_owned | requester_delegated | requester_shared
+        ):
+            raise AuthContextError("reviewed owner or nondelegation proof missing")
+        with self._lock:
+            scoped = (
+                (owner_context_id, owner_account_id, owner_principal_id, *sets[0]),
+                (requester_context_id, requester_account_id, requester_principal_id, *sets[1]),
+            )
+            pending: list[tuple[_AuthContext, _ReviewedInventory]] = []
+            for context_id, account_id, principal_id, owned, delegated, shared in scoped:
+                context = self._get(context_id)
+                if (
+                    context.run_id != run_id or context.origin != canonical
+                    or context.account_id != account_id
+                    or self._account_contexts.get((run_id, canonical, account_id)) != context_id
+                    or self.trusted_principal_for(context_id, run_id, account_id, canonical)
+                    != principal_id
+                    or context.trusted_until is None
+                    or expires_at > context.trusted_until
+                ):
+                    raise AuthContextError("reviewed inventory credentials changed")
+                snapshot = self.snapshot_id(context_id, canonical + "/api/users/me")
+                pending.append((context, _ReviewedInventory(
+                    run_id, case_run_id, canonical, account_id, principal_id, snapshot, family,
+                    policy_ref, expires_at.astimezone(UTC), owned, delegated, shared,
+                )))
+            for context, inventory in pending:
+                context.reviewed_inventories[policy_ref] = inventory
+
+    def reviewed_object_access(
+        self, context_id: str, object_id: str, *, run_id: str,
+        family: str, policy_ref: str, origin: str,
+    ) -> str:
+        """Return a decision only from the current exact reviewed family policy."""
+        with self._lock:
+            context = self._get(context_id)
+            inventory = context.reviewed_inventories.get(policy_ref)
+            if inventory is None or not isinstance(object_id, str):
+                return "unknown"
+            if (
+                inventory.case_run_id != run_id or inventory.origin != _origin(origin)
+                or inventory.family != family
+            ):
+                return "unknown"
+            if (
+                datetime.now(UTC) >= inventory.expires_at
+                or self.trusted_principal_for(
+                    context_id, inventory.run_id, inventory.account_id, inventory.origin
+                ) != inventory.principal_id
+                or self.snapshot_id(context_id, inventory.origin + "/api/users/me")
+                != inventory.snapshot_id
+            ):
+                context.reviewed_inventories.pop(policy_ref, None)
+                return "unknown"
+            if object_id in inventory.owned:
+                return "owner"
+            if object_id in inventory.delegated:
+                return "delegated"
+            if object_id in inventory.shared:
+                return "shared"
+            return "none"
+
+    def case_object_access(
+        self, context_id: str, object_id: str, *, run_id: str,
+        family: str, policy_ref: str, origin: str,
+    ) -> str:
+        """POST cases require scoped policy for a login context.
+
+        Explicit non-login fixture registrations retain their legacy inventory.
+        """
+        with self._lock:
+            if not self._get(context_id).account_id:
+                return self.object_access(context_id, object_id)
+        if not family or not origin or not policy_ref:
+            return "unknown"
+        return self.reviewed_object_access(
+            context_id, object_id, run_id=run_id, family=family,
+            policy_ref=policy_ref, origin=origin,
+        )
+
+    def bind_trusted_principal(
+        self, run_id: str, origin: str, account_id: str, context_id: str,
+        expected_principal_id: str, fresh_identity_transaction_id: str,
+        reviewed_roster_digest: str, expires_at: datetime,
+    ) -> None:
+        """Bind an independently reviewed roster to a fresh, saved /me capture.
+
+        Harness-side operator API only; never expose it as a worker tool. The
+        caller must independently review the roster represented by its digest.
+        """
+        canonical = _origin(origin)
+        try:
+            if (
+                not run_id or not account_id or not context_id
+                or str(UUID(expected_principal_id)) != expected_principal_id
+                or len(reviewed_roster_digest) != 64
+                or any(c not in "0123456789abcdef" for c in reviewed_roster_digest)
+                or expires_at.tzinfo is None
+            ):
+                raise ValueError("invalid binding")
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise AuthContextError("invalid operator binding") from exc
+        with self._lock:
+            context = self._get(context_id)
+            key = (run_id, canonical, account_id)
+            now = datetime.now(UTC)
+            expiry = expires_at.astimezone(UTC)
+            if (
+                self._transaction_store is None
+                or self._account_contexts.get(key) != context_id
+                or context.run_id != run_id or context.origin != canonical
+                or context.account_id != account_id or context.invalidated
+                or context.revalidation_pending
+                or context.verified_until <= time.monotonic()
+                or context.observed_principal_id != expected_principal_id
+                or not now < expiry <= now + timedelta(minutes=5)
+            ):
+                raise AuthContextError("trusted principal prerequisites are missing")
+            proof_suffix = ":" + fresh_identity_transaction_id
+            proof_id = context.verified_identity_proof_id
+            if (
+                not fresh_identity_transaction_id or not proof_id.endswith(proof_suffix)
+                or len(proof_id) <= len(proof_suffix)
+            ):
+                raise AuthContextError("identity transaction was not verified")
+            worker_id = proof_id[:-len(proof_suffix)]
+            binding_key = (run_id, context_id, proof_id)
+            if binding_key in self._trusted_bindings_used:
+                raise AuthContextError("identity capture was already bound")
+            traffic = self._transaction_store
+            binding = traffic.get_worker_binding(worker_id)
+            if binding is not None and binding[0] != run_id:
+                raise AuthContextError("identity capture belongs to another run")
+            record = traffic.get(worker_id, fresh_identity_transaction_id)
+            if record is None:
+                raise AuthContextError("identity capture is unavailable")
+            request = record.get("request") or {}
+            response = record.get("response") or {}
+            execution = record.get("execution") or {}
+            body = response.get("body") or {}
+            identity_url = canonical + "/api/users/me"
+            snapshot = self.snapshot_id(context_id, identity_url)
+            try:
+                sent = datetime.fromisoformat(execution["sent_at"])
+                if sent.tzinfo is None or not timedelta(0) <= now - sent <= timedelta(minutes=1):
+                    raise ValueError("stale capture")
+
+                def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                    result = dict(pairs)
+                    if len(result) != len(pairs):
+                        raise ValueError("ambiguous identity")
+                    return result
+
+                identity = json.loads(body["text"], object_pairs_hook=unique_pairs)
+                if not isinstance(identity, dict) or identity.get("id") != expected_principal_id:
+                    raise ValueError("identity differs")
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise AuthContextError("identity capture is incomplete or stale") from exc
+            if (
+                record.get("run_id") != worker_id
+                or record.get("transaction_id") != fresh_identity_transaction_id
+                or request.get("method") != "GET" or request.get("url") != identity_url
+                or request.get("auth_context_id") != context_id
+                or response.get("status") != 200
+                or body.get("state") != "captured" or body.get("truncated") is not False
+                or execution.get("auth_snapshot_id") != snapshot
+                or execution.get("error") is not None
+                or execution.get("timeout") is not False
+                or execution.get("redirects") != []
+            ):
+                raise AuthContextError("identity capture does not match current credentials")
+            for other in self._contexts.values():
+                if (
+                    other is not context and other.run_id == run_id
+                    and other.origin == canonical and other.account_id != account_id
+                    and other.observed_principal_id == expected_principal_id
+                    and not other.invalidated
+                ):
+                    raise AuthContextError("principal is bound to another account")
+            context.principal_id = expected_principal_id
+            context.trusted_snapshot_id = snapshot
+            context.trusted_until = expiry
+            context.reviewed_roster_digest = reviewed_roster_digest
+            self._trusted_bindings_used.add(binding_key)
 
     def register(
         self,
@@ -265,7 +536,56 @@ class AuthContextStore:
 
     def principal_id(self, context_id: str) -> str:
         """Return the trusted principal registered for an auth context."""
-        return self._get(context_id).principal_id
+        with self._lock:
+            context = self._get(context_id)
+            if not context.account_id:
+                return context.principal_id if not context.invalidated else ""
+            if (
+                context.invalidated or context.revalidation_pending
+                or context.verified_until <= time.monotonic()
+                or context.trusted_until is None
+                or datetime.now(UTC) >= context.trusted_until
+                or self._account_contexts.get(
+                    (context.run_id, context.origin, context.account_id)
+                ) != context_id
+            ):
+                self._clear_trusted_principal(context)
+                return ""
+            try:
+                current_snapshot = self.snapshot_id(
+                    context_id, context.origin + "/api/users/me"
+                )
+                if current_snapshot != context.trusted_snapshot_id:
+                    self._clear_trusted_principal(context)
+                    return ""
+            except AuthContextError:
+                self._clear_trusted_principal(context)
+                return ""
+            return context.principal_id
+
+    def trusted_principal_for(
+        self, context_id: str, run_id: str, account_id: str, origin: str
+    ) -> str:
+        """Return current operator-bound principal for this exact account scope."""
+        canonical = _origin(origin)
+        with self._lock:
+            context = self._get(context_id)
+            if (
+                not account_id or not run_id or context.run_id != run_id
+                or context.account_id != account_id or context.origin != canonical
+                or self._account_contexts.get((run_id, canonical, account_id)) != context_id
+            ):
+                return ""
+            return self.principal_id(context_id)
+
+    def trusted_principal_binding(self, context_id: str) -> tuple[str, str, str]:
+        """Current operator-bound (principal, roster digest, auth snapshot)."""
+        with self._lock:
+            context = self._get(context_id)
+            principal = self.principal_id(context_id) if context.account_id else ""
+            if not principal:
+                return ("", "", "")
+            return (principal, context.reviewed_roster_digest, context.trusted_snapshot_id)
 
     def observed_principal_id(self, context_id: str) -> str:
         """Return the UUID observed under this context, without a trust assertion."""
@@ -292,9 +612,10 @@ class AuthContextStore:
 
         if left == right or credentials(a) == credentials(b):
             return "same"
-        if not a.principal_id or not b.principal_id:
+        a_principal, b_principal = self.principal_id(left), self.principal_id(right)
+        if not a_principal or not b_principal:
             return "unverified"
-        return "distinct" if a.principal_id != b.principal_id else "same"
+        return "distinct" if a_principal != b_principal else "same"
 
     def object_access(self, context_id: str, object_id: object) -> str:
         """신뢰된 객체 인벤토리 기준 ``owner``/``delegated``/``none``/``unknown``."""
@@ -334,8 +655,8 @@ class AuthContextStore:
         identity_proof_id: str = "",
     ) -> dict[str, str]:
         context = self._get(context_id)
-        if context.account_id and context.invalidated:
-            raise AuthContextError("account context was invalidated")
+        if context.invalidated:
+            raise AuthContextError("auth context was invalidated")
         if context.account_id and context.verified_until <= time.monotonic():
             if method != "GET" or not self.is_identity_url(context_id, url):
                 raise AuthContextError("identity GET is required before account reuse")
@@ -393,13 +714,15 @@ class AuthContextStore:
             "origin": context.origin,
             "header_names": sorted(name.lower() for name in context.headers),
             "cookie_names": sorted(context.cookies),
-            "principal_declared": bool(context.principal_id),
+            "principal_declared": bool(self.principal_id(context_id)),
             "authorization_inventory_declared": context.delegated_object_ids is not None,
         }
 
     def snapshot_id(self, context_id: str, url: str) -> str:
         """Opaque fingerprint of the current credential set for this destination."""
         context = self._get(context_id)
+        if context.invalidated:
+            raise AuthContextError("auth context was invalidated")
         if _origin(url) != context.origin:
             raise AuthContextError("auth context origin does not match request origin")
         with self._lock:
@@ -421,6 +744,7 @@ class AuthContextStore:
             self._login_counts.clear()
             self._logins_in_progress.clear()
             self._identity_proofs.clear()
+            self._trusted_bindings_used.clear()
             self._principal_accounts.clear()
 
     def _get(self, context_id: str) -> _AuthContext:

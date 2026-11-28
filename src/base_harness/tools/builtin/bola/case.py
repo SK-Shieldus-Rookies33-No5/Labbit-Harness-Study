@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -23,7 +24,10 @@ from base_harness.tools.transactions import (
 from base_harness.tools.urls import resolve_http_url
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
+from .family_receipts import BolaFamilyClaim
+from .list_receipts import BolaListClaim
 from .observed_post import ObservedPostRegistry
+from .operator_proof import ScopedOperatorProof
 
 DENIED = {401, 403, 404}
 CHALLENGE_STATUS = {429, 503}
@@ -55,6 +59,16 @@ def bola_case_tools(
     *, observed_post_registry: ObservedPostRegistry | None = None,
     observed_post_gate: BolaPostGate | None = None,
     read_gate: BolaReadGate | None = None,
+    operator_read_proof_reviewer: (
+        Callable[
+            [BolaListClaim | BolaFamilyClaim, tuple[str, ...]],
+            tuple[ScopedOperatorProof, str] | None,
+        ]
+        | None
+    ) = None,
+    operator_post_audit_reviewer: (
+        Callable[[str, str, tuple[str, ...], str], dict[str, Any] | None] | None
+    ) = None,
 ) -> list[ToolSpec]:
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not validator.is_valid(args):
@@ -67,6 +81,19 @@ def bola_case_tools(
                 args["case_id"], ids, context, store, auth_store, observed_post_gate,
                 source_transaction_id=args["source_transaction_id"],
             )
+            if operator_post_audit_reviewer is not None:
+                audit = operator_post_audit_reviewer(
+                    context.run_id, args["case_id"], tuple(ids),
+                    args["source_transaction_id"],
+                )
+                if audit is not None:
+                    finding = replace(
+                        finding,
+                        collection={
+                            **(finding.collection or {}),
+                            "operator_post_audit": audit,
+                        },
+                    )
             return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
         if args["operation"] == "read" and len(ids) not in {3, 4}:
             return ToolOutput(
@@ -79,6 +106,7 @@ def bola_case_tools(
                 is_error=True,
             )
         records = [store.get(context.run_id, item) for item in ids]
+        attested_claim: BolaListClaim | BolaFamilyClaim | None = None
         if args["operation"] == "read" and read_gate is not None:
             claim = read_gate.claim_for(context.run_id)
             if claim is not None and (
@@ -107,6 +135,26 @@ def bola_case_tools(
                 return ToolOutput(
                     json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
                 )
+            attested_claim = claim
+            if isinstance(claim, BolaFamilyClaim):
+                family_pair = read_gate.family_receipts_for(context.run_id)
+                path_segments = [
+                    value for value in urlsplit(claim.route_template).path.split("/") if value
+                ]
+                if (
+                    family_pair is None
+                    or path_segments.count("{object}") != 1
+                    or args.get("location") != "path"
+                    or args.get("path_index") != path_segments.index("{object}")
+                    or args.get("object_pointer") != family_pair[0].detail_id_pointer
+                    or family_pair[0].detail_id_pointer
+                    != family_pair[1].detail_id_pointer
+                    or args.get("evidence_mode", "json_object") != "json_object"
+                ):
+                    finding = _read_claim_review()
+                    return ToolOutput(
+                        json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
+                    )
         if any(
             item not in context.evidence_ids
             or record is None
@@ -144,6 +192,101 @@ def bola_case_tools(
                     *finding.missing_evidence,
                 ),
             )
+        if isinstance(attested_claim, BolaFamilyClaim):
+            assert family_pair is not None
+            finding = replace(
+                finding,
+                collection={
+                    **(finding.collection or {}),
+                    "family_read_claim": {
+                        "candidate_id": attested_claim.candidate_id,
+                        "family": attested_claim.family,
+                        "route_template": attested_claim.route_template,
+                        "owner_receipt_id": attested_claim.owner_receipt_id,
+                        "requester_receipt_id": attested_claim.requester_receipt_id,
+                        "source_transaction_ids": [
+                            family_pair[0].detail_transaction_id,
+                            family_pair[1].detail_transaction_id,
+                        ],
+                        "source_capture_sha256": [
+                            family_pair[0].source_capture_sha256,
+                            family_pair[1].source_capture_sha256,
+                        ],
+                        "evidence_transaction_ids": list(ids),
+                    },
+                },
+            )
+        if isinstance(attested_claim, (BolaListClaim, BolaFamilyClaim)) and (
+            operator_read_proof_reviewer is not None
+        ):
+            reviewed = operator_read_proof_reviewer(attested_claim, tuple(ids))
+            proof, policy_audit_id = reviewed if reviewed is not None else (None, "")
+            expected_family = (
+                attested_claim.family
+                if isinstance(attested_claim, BolaFamilyClaim) else "accounts"
+            )
+            if isinstance(proof, ScopedOperatorProof) and (
+                isinstance(policy_audit_id, str)
+                and len(policy_audit_id) == 64
+                and all(char in "0123456789abcdef" for char in policy_audit_id)
+                and proof.manifest_sha256 != policy_audit_id
+                and proof.run_id == attested_claim.run_id
+                and proof.candidate_id == attested_claim.candidate_id
+                and proof.intent_id == attested_claim.intent_id
+                and proof.owner_context_id == attested_claim.owner_context_id
+                and proof.requester_context_id == attested_claim.requester_context_id
+                and proof.owner_object_id == attested_claim.owner_object_id
+                and proof.requester_object_id == attested_claim.requester_object_id
+                and proof.family == expected_family
+                and proof.method == "GET"
+                and (
+                    not isinstance(attested_claim, BolaFamilyClaim)
+                    or proof.route_template == attested_claim.route_template
+                )
+                and proof.route_template.count("{object}") == 1
+                and proof.route_template.replace("{object}", proof.owner_object_id)
+                == attested_claim.owner_url
+                and proof.route_template.replace("{object}", proof.requester_object_id)
+                == attested_claim.requester_url
+                and proof.access(
+                    family=expected_family, method="GET",
+                    route_template=proof.route_template,
+                    context_id=attested_claim.owner_context_id,
+                    object_id=attested_claim.owner_object_id,
+                ) == "owner"
+                and proof.access(
+                    family=expected_family, method="GET",
+                    route_template=proof.route_template,
+                    context_id=attested_claim.requester_context_id,
+                    object_id=attested_claim.owner_object_id,
+                ) == "none"
+            ):
+                # Policy evidence does not independently attest the prepared wire
+                # principal, so the generic verifier still returns REVIEW.
+                finding = replace(
+                    finding,
+                    collection={
+                        **(finding.collection or {}),
+                        "operator_policy_review": {
+                            "audit_sha256": policy_audit_id,
+                            "manifest_sha256": proof.manifest_sha256,
+                            "family": expected_family,
+                            "route_template": proof.route_template,
+                            "evidence_transaction_ids": list(ids),
+                        },
+                    },
+                    evidence=(
+                        *finding.evidence,
+                        EvidenceRef(
+                            call_id=ids[0],
+                            note=f"operator_policy_review_sha256:{policy_audit_id}",
+                        ),
+                    ),
+                    limitations=(
+                        *finding.limitations,
+                        "운영자 정책 근거가 이 사례에 결합됨; 요청 주체 독립 검증은 대기",
+                    ),
+                )
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
     spec = ToolSpec(

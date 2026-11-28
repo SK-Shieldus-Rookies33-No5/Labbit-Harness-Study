@@ -1,6 +1,7 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import httpx
 
@@ -16,9 +17,15 @@ from .auth.e2e_login import e2e_encrypt_login_password_tool
 from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
+from .bola.family_receipts import BolaFamilyClaim
 from .bola.inventory import bola_register_inventory_tool
-from .bola.list_receipts import BolaListReceiptRegistry, bola_pin_account_list_tool
+from .bola.list_receipts import (
+    BolaListClaim,
+    BolaListReceiptRegistry,
+    bola_pin_account_list_tool,
+)
 from .bola.observed_post import ObservedPostRegistry, bola_observed_post_case_tool
+from .bola.operator_proof import ScopedOperatorProof
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
 from .common.api_checks import (
@@ -135,6 +142,19 @@ def default_tools(
     observed_post_registry: ObservedPostRegistry | None = None,
     observed_post_guard: PolicyGuard | None = None,
     bola_list_registry: BolaListReceiptRegistry | None = None,
+    operator_read_proof_reviewer: (
+        Callable[
+            [BolaListClaim | BolaFamilyClaim, tuple[str, ...]],
+            tuple[ScopedOperatorProof, str] | None,
+        ]
+        | None
+    ) = None,
+    operator_post_audit_reviewer: (
+        Callable[[str, str, tuple[str, ...], str], dict[str, Any] | None] | None
+    ) = None,
+    normal_flow_tool: ToolSpec | None = None,
+    preview_sender_tool: ToolSpec | None = None,
+    post_preview_sender_tool: ToolSpec | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -144,6 +164,9 @@ def default_tools(
         raise ValueError("xss_live_browser requires a network-confined operator observer")
     download_plans = DownloadPlans()
     return [
+        *([normal_flow_tool] if normal_flow_tool is not None else []),
+        *([preview_sender_tool] if preview_sender_tool is not None else []),
+        *([post_preview_sender_tool] if post_preview_sender_tool is not None else []),
         *http_tools(
             store,
             limits,
@@ -214,6 +237,8 @@ def default_tools(
                 observed_post_registry=observed_post_registry,
                 observed_post_gate=bola_post_gate,
                 read_gate=bola_read_gate,
+                operator_read_proof_reviewer=operator_read_proof_reviewer,
+                operator_post_audit_reviewer=operator_post_audit_reviewer,
             )
             if auth_store is not None
             else []
