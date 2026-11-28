@@ -32,7 +32,7 @@ from base_harness.config import (
     read_experiment_env,
 )
 from base_harness.engine import RunManager
-from base_harness.errors import ConfigError, HarnessError, RevisionReadError
+from base_harness.errors import ConfigError, EngineError, HarnessError, RevisionReadError
 from base_harness.protocols import ModelClient
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import read_verified_approval_revision
@@ -43,6 +43,7 @@ from base_harness.run_db import (
     APPROVAL_WORKFLOW_VERSION,
     MAX_EVENT,
     RunDB,
+    RunReportNotPublished,
 )
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_plan import (
@@ -54,11 +55,13 @@ from base_harness.run_plan import (
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.types import (
+    ExplorationState,
     ObjectiveOutcome,
     ObjectiveSpec,
     RunLifecycleStatus,
     RunSnapshot,
     ScopeSpec,
+    StopReason,
     to_jsonable,
 )
 
@@ -67,6 +70,7 @@ _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = 10_485_760
 _MAX_PERMISSION_EVENTS = 5_000
+_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -75,6 +79,7 @@ _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
+_RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
 _RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
 _RUN_PERMS_RE = re.compile(r"^/runs/([^/]+)/permissions$")
 _RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
@@ -105,8 +110,72 @@ def _validate_id(value: str, pattern: re.Pattern[str], label: str) -> str:
     return value
 
 
+_PUBLIC_STOP_REASONS = frozenset(reason.value for reason in StopReason)
+
+
 def _public_id(value: Any) -> str:
     return value if isinstance(value, str) and _VALID_PUBLIC_ID.fullmatch(value) else ""
+
+
+def _public_number(value: Any) -> int:
+    return value if type(value) is int and 0 <= value <= _MAX_SAFE_INTEGER else 0
+
+
+def _project_public_state(state: ExplorationState, run_id: str) -> dict[str, Any]:
+    if state.run_id != run_id:
+        raise UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            "state_identity_mismatch",
+            "run state identity mismatch",
+        )
+    objective = f"objective:{run_id}"
+    nodes: dict[str, dict[str, str]] = {}
+    for node in state.nodes:
+        is_objective = node.kind == "objective" and node.node_id == objective
+        is_intent = (
+            node.kind == "intent"
+            and node.node_id.startswith("intent:")
+            and bool(_public_id(node.node_id.removeprefix("intent:")))
+        )
+        if is_objective or is_intent:
+            nodes[node.node_id] = {"node_id": node.node_id, "kind": node.kind}
+    edges: dict[str, dict[str, str]] = {}
+    for edge in state.edges:
+        if (
+            edge.relation == "scheduled"
+            and edge.source_id == objective
+            and objective in nodes
+            and nodes.get(edge.target_id, {}).get("kind") == "intent"
+        ):
+            edges[edge.target_id] = {
+                "source_id": objective,
+                "target_id": edge.target_id,
+                "relation": "scheduled",
+            }
+    summaries: list[dict[str, Any]] = []
+    for summary in state.summaries:
+        intent = _public_id(summary.intent_id)
+        worker = _public_id(summary.worker_run_id)
+        if intent or worker:
+            raw_reason = (
+                summary.stop_reason.value
+                if hasattr(summary.stop_reason, "value")
+                else str(summary.stop_reason)
+            )
+            summaries.append(
+                {
+                    "intent_id": intent,
+                    "worker_run_id": worker,
+                    "round_index": _public_number(summary.round_index),
+                    "stop_reason": raw_reason if raw_reason in _PUBLIC_STOP_REASONS else "",
+                }
+            )
+    return {
+        "run_id": run_id,
+        "nodes": list(nodes.values()),
+        "edges": list(edges.values()),
+        "summaries": summaries,
+    }
 
 
 def list_jobs(experiments_dir: Path) -> list[dict[str, Any]]:
@@ -1508,6 +1577,35 @@ class UiJobService:
             return None
         return manager.wait(run_id, timeout_s=timeout_s)
 
+    def get_state(self, owner: str, run_id: str) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        manager = self._manager_for(run_id)
+        try:
+            if manager is not None:
+                state = manager.get_state(run_id)
+            else:
+                db_path = Path(rec["run_dir"]) / RUN_DB_NAME
+                if not db_path.is_file():
+                    raise UiJobApiError(
+                        HTTPStatus.CONFLICT,
+                        "run_not_finished",
+                        "run state is not yet published",
+                    )
+                state = RunDB(db_path).result(run_id).state
+            return _project_public_state(state, run_id)
+        except UiJobApiError:
+            raise
+        except RunReportNotPublished as exc:
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT, "run_not_finished", "run state is not yet published"
+            ) from exc
+        except RevisionReadError as exc:
+            raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
+        except (sqlite3.Error, KeyError, ValueError, TypeError, OSError, EngineError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "state_unreadable", "run state is unreadable"
+            ) from exc
+
     def get_events(
         self, owner: str, run_id: str, *, after_seq: int = 0, limit: int = 100
     ) -> dict[str, Any]:
@@ -1889,6 +1987,12 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, svc.list_runs(owner))
             if m := _RUN_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.get_run(owner, m.group(1)))
+            if m := _RUN_STATE_RE.fullmatch(path):
+                if query:
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
+                    )
+                return self._send_json(HTTPStatus.OK, svc.get_state(owner, m.group(1)))
             if m := _RUN_EVENTS_RE.fullmatch(path):
                 qs = parse_qs(query, keep_blank_values=True)
                 if set(qs) - {"after_seq", "limit"}:

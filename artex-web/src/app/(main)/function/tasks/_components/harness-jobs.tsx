@@ -13,6 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { createInFlightGuard, isLiveRunStatus } from "@/lib/harness-intent-graph";
 import {
   beginStart,
   canSubmitNewStart,
@@ -37,6 +38,7 @@ import {
 } from "@/lib/harness-jobs";
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
+import { HarnessIntentGraphCard } from "./harness-intent-graph";
 
 const PENDING_START_STORAGE_KEY = "labbit-harness-pending-start-v1";
 
@@ -454,7 +456,9 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
   const [selectedRevision, setSelectedRevision] = React.useState<number | null>(null);
   const [revisionsVerifiedSeq, setRevisionsVerifiedSeq] = React.useState(0);
   const [publication, setPublication] = React.useState<PublicationView | null>(null);
-  const loadAbortRef = React.useRef<AbortController | null>(null);
+  const [pollWarning, setPollWarning] = React.useState<string | null>(null);
+  const [refreshToken, setRefreshToken] = React.useState(0);
+  const guardRef = React.useRef(createInFlightGuard());
   const loadSeqRef = React.useRef(0);
 
   const clearProtectedState = React.useCallback(() => {
@@ -468,104 +472,132 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
     setPublication(null);
   }, []);
 
-  const loadRun = React.useCallback(async () => {
-    loadAbortRef.current?.abort();
-    const controller = new AbortController();
-    loadAbortRef.current = controller;
-    const seq = ++loadSeqRef.current;
+  const loadRun = React.useCallback(
+    async (options?: { background?: boolean }) => {
+      const background = options?.background === true;
+      const controller = guardRef.current.tryEnter(!background);
+      if (!controller) return;
 
-    setError(null);
-    setPermissionsError(null);
-    try {
-      const [runRes, permsRes, revRes] = await Promise.all([
-        fetch(`/api/harness/runs/${encodeURIComponent(runId)}`, {
-          credentials: "omit",
-          signal: controller.signal,
-        }),
-        fetch(`/api/harness/runs/${encodeURIComponent(runId)}/permissions`, {
-          credentials: "omit",
-          signal: controller.signal,
-        }),
-        fetch(`/api/harness/runs/${encodeURIComponent(runId)}/report/revisions`, {
-          credentials: "omit",
-          signal: controller.signal,
-        }),
-      ]);
-      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-      if (runRes.status === 403) {
-        clearProtectedState();
-        setError("이 실행 기록을 조회할 권한이 없습니다.");
-        return;
-      }
-      if (runRes.status === 404) {
-        clearProtectedState();
-        setError("해당 실행 기록을 찾을 수 없습니다.");
-        return;
-      }
-      if (!runRes.ok) {
-        clearProtectedState();
-        setError("실행 상태를 조회할 수 없습니다.");
-        return;
-      }
-      const runJson = (await runRes.json()) as unknown;
-      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-      if (!isHarnessRunSnapshot(runJson) || runJson.run_id !== runId) {
-        clearProtectedState();
-        setError("실행 응답을 검증할 수 없습니다.");
-        return;
-      }
-      setRun(runJson);
+      const seq = ++loadSeqRef.current;
 
-      if (permsRes.ok) {
-        const permsJson = (await permsRes.json()) as {
-          records?: PermissionRecord[];
-          events?: PermissionActivityEvent[];
-          events_truncated?: boolean;
-        };
+      if (!background) {
+        setError(null);
+        setPermissionsError(null);
+      }
+      try {
+        const [runRes, permsRes, revRes] = await Promise.all([
+          fetch(`/api/harness/runs/${encodeURIComponent(runId)}`, {
+            credentials: "omit",
+            signal: controller.signal,
+          }),
+          fetch(`/api/harness/runs/${encodeURIComponent(runId)}/permissions`, {
+            credentials: "omit",
+            signal: controller.signal,
+          }),
+          fetch(`/api/harness/runs/${encodeURIComponent(runId)}/report/revisions`, {
+            credentials: "omit",
+            signal: controller.signal,
+          }),
+        ]);
         if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-        setPermissions(Array.isArray(permsJson.records) ? permsJson.records : []);
-        setPermissionEvents(Array.isArray(permsJson.events) ? permsJson.events : []);
-        setPermissionsTruncated(permsJson.events_truncated === true);
-      } else {
-        setPermissions([]);
-        setPermissionEvents([]);
-        setPermissionsTruncated(false);
-        setPermissionsError("권한 및 활동 기록을 조회할 수 없습니다.");
-      }
+        if (runRes.status === 403) {
+          clearProtectedState();
+          setPollWarning(null);
+          setError("이 실행 기록을 조회할 권한이 없습니다.");
+          return;
+        }
+        if (runRes.status === 404) {
+          clearProtectedState();
+          setPollWarning(null);
+          setError("해당 실행 기록을 찾을 수 없습니다.");
+          return;
+        }
+        if (!runRes.ok) {
+          if (background) {
+            setPollWarning("실시간 상태 갱신에 일시적으로 실패했습니다. 다음 주기에 다시 시도합니다.");
+          } else {
+            clearProtectedState();
+            setError("실행 상태를 조회할 수 없습니다.");
+          }
+          return;
+        }
+        const runJson = (await runRes.json()) as unknown;
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        if (!isHarnessRunSnapshot(runJson) || runJson.run_id !== runId) {
+          if (background) {
+            setPollWarning("실시간 상태 응답을 검증하지 못해 이전 상태를 유지합니다.");
+          } else {
+            clearProtectedState();
+            setError("실행 응답을 검증할 수 없습니다.");
+          }
+          return;
+        }
+        setRun(runJson);
+        setPollWarning(null);
 
-      const revData = (await revRes.json().catch(() => null)) as {
-        published?: boolean;
-        revisions?: RevisionEntry[];
-      } | null;
-      if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-      if (!revRes.ok || !revData || !Array.isArray(revData.revisions)) {
-        setRevisions([]);
-        setSelectedRevision(null);
-        setPublication(classifyPublication({ status: revRes.status, data: revData }, null, null, runId, null));
-        return;
+        if (permsRes.ok) {
+          const permsJson = (await permsRes.json()) as {
+            records?: PermissionRecord[];
+            events?: PermissionActivityEvent[];
+            events_truncated?: boolean;
+          };
+          if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+          setPermissions(Array.isArray(permsJson.records) ? permsJson.records : []);
+          setPermissionEvents(Array.isArray(permsJson.events) ? permsJson.events : []);
+          setPermissionsTruncated(permsJson.events_truncated === true);
+        } else {
+          setPermissions([]);
+          setPermissionEvents([]);
+          setPermissionsTruncated(false);
+          setPermissionsError("권한 및 활동 기록을 조회할 수 없습니다.");
+        }
+
+        const revData = (await revRes.json().catch(() => null)) as {
+          published?: boolean;
+          revisions?: RevisionEntry[];
+        } | null;
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        if (!revRes.ok || !revData || !Array.isArray(revData.revisions)) {
+          setRevisions([]);
+          setSelectedRevision(null);
+          setPublication(classifyPublication({ status: revRes.status, data: revData }, null, null, runId, null));
+          return;
+        }
+        setRevisions(revData.revisions);
+        if (revData.published === false || revData.revisions.length === 0) {
+          setSelectedRevision(null);
+          setPublication({ state: "unpublished", label: "아직 게시되지 않음" });
+          return;
+        }
+        setSelectedRevision((prev) =>
+          prev !== null && revData.revisions!.some((r) => r.revision === prev) ? prev : revData.revisions![0].revision,
+        );
+        setRevisionsVerifiedSeq((s) => s + 1);
+      } catch {
+        if (!controller.signal.aborted && seq === loadSeqRef.current) {
+          if (background) {
+            setPollWarning("실시간 상태 갱신 중 일시적인 네트워크 오류가 발생했습니다. 다음 주기에 다시 시도합니다.");
+          } else {
+            clearProtectedState();
+            setError("실행 조회 중 오류가 발생했습니다.");
+          }
+        }
+      } finally {
+        if (guardRef.current.leave(controller)) {
+          void loadRun();
+        }
       }
-      setRevisions(revData.revisions);
-      if (revData.published === false || revData.revisions.length === 0) {
-        setSelectedRevision(null);
-        setPublication({ state: "unpublished", label: "아직 게시되지 않음" });
-        return;
-      }
-      setSelectedRevision((prev) =>
-        prev !== null && revData.revisions!.some((r) => r.revision === prev) ? prev : revData.revisions![0].revision,
-      );
-      setRevisionsVerifiedSeq((s) => s + 1);
-    } catch {
-      if (!controller.signal.aborted && seq === loadSeqRef.current) {
-        clearProtectedState();
-        setError("실행 조회 중 오류가 발생했습니다.");
-      }
-    }
-  }, [runId, clearProtectedState]);
+    },
+    [runId, clearProtectedState],
+  );
 
   React.useEffect(() => {
+    const controller = new AbortController();
+    guardRef.current.mount(controller);
     void loadRun();
     return () => {
-      loadAbortRef.current?.abort();
+      guardRef.current.unmount(controller);
+      controller.abort();
     };
   }, [loadRun]);
 
@@ -606,6 +638,24 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
   }, [runId, selectedRevision, revisionsVerifiedSeq]);
 
   const outcome = run ? classifyRunOutcome(run) : null;
+  const isLive = Boolean(run && !run.is_terminal && isLiveRunStatus(run.status));
+
+  React.useEffect(() => {
+    if (!isLive) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      timer = setTimeout(async () => {
+        await loadRun({ background: true });
+        if (!cancelled) schedule();
+      }, 3000);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [isLive, loadRun]);
 
   return (
     <div className="flex flex-1 flex-col gap-4">
@@ -623,6 +673,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           size="sm"
           variant="outline"
           onClick={() => {
+            setRefreshToken((t) => t + 1);
             void loadRun();
           }}
         >
@@ -636,6 +687,13 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           <Alert variant="destructive">
             <AlertTitle>조회 불가</AlertTitle>
             <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        {pollWarning && (
+          <Alert>
+            <AlertTitle>실시간 갱신 주의</AlertTitle>
+            <AlertDescription>{pollWarning}</AlertDescription>
           </Alert>
         )}
 
@@ -664,6 +722,8 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                 </div>
               </CardContent>
             </Card>
+
+            <HarnessIntentGraphCard key={runId} runId={runId} isLive={isLive} refreshToken={refreshToken} />
 
             <Card>
               <CardHeader>

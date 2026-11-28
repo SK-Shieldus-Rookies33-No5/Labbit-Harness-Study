@@ -10,13 +10,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from base_harness.model.scripted import ScriptedClient
 from base_harness.redaction import sanitize_output
 from base_harness.report.exporter import EXPORT_SCHEMA_VERSION
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import RunDB, publication
 from base_harness.run_plan import load_experiment, run_experiment
 from base_harness.settlement import VERSION as V2_RULESET
-from base_harness.types import ModelResponse
+from base_harness.types import FinishReason, Message, ModelResponse, RunLifecycleStatus
 from base_harness.ui_jobs import UiJobServer, UiJobService
 
 
@@ -955,3 +956,144 @@ def test_job_auto_criteria_crud_and_start_roundtrip(tmp_path: Path) -> None:
             assert updated["auto_criteria"] is False
     finally:
         svc.close()
+
+
+def test_run_state_live_and_persisted_and_authz(tmp_path: Path) -> None:
+    exp_dir = tmp_path / "experiments"
+    prov_dir = tmp_path / "providers"
+    out_dir = tmp_path / "runs"
+    _write_cli_job(exp_dir, name="live-state-job")
+
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+
+    class _BlockingResponses:
+        def __iter__(self):
+            yield ModelResponse(
+                Message(
+                    "assistant",
+                    json.dumps(
+                        {
+                            "action": "continue",
+                            "summary": "schedule live intent",
+                            "intents": [
+                                {
+                                    "id": "intent-live-1",
+                                    "intent": "Inspect headers",
+                                    "task": "Inspect headers on target",
+                                    "instructions": "Inspect security headers.",
+                                    "tools": [],
+                                    "max_steps": 1,
+                                    "max_tool_calls": 0,
+                                    "target": "http://127.0.0.1:18080/",
+                                }
+                            ],
+                        }
+                    ),
+                ),
+                FinishReason.STOP,
+            )
+            worker_entered.set()
+            release_worker.wait(timeout=5.0)
+            yield ModelResponse(Message("assistant", "worker finished"), FinishReason.STOP)
+            yield ModelResponse(
+                Message(
+                    "assistant",
+                    json.dumps({"action": "complete", "summary": "done", "intents": []}),
+                ),
+                FinishReason.STOP,
+            )
+
+    principals = {"tok-alice": "alice", "tok-bob": "bob"}
+    svc = UiJobService(
+        experiments_dir=exp_dir,
+        providers_dir=prov_dir,
+        out_dir=out_dir,
+        model_factory=lambda _cfg: ScriptedClient(_BlockingResponses()),  # type: ignore[arg-type]
+    )
+    try:
+        with UiJobServer(svc, port=0, token_principals=principals) as srv:
+            st_start, started = _http_json(
+                f"{srv.url}/jobs/live-state-job/start",
+                method="POST",
+                body={"start_request_id": "req-livestate-0001"},
+                token="tok-alice",
+            )
+            assert st_start == 201
+            run_id = started["run_id"]
+            assert worker_entered.wait(timeout=5.0), "worker did not start in time"
+
+            # Live state while run is still active
+            st_live, live_state = _http_json(f"{srv.url}/runs/{run_id}/state", token="tok-alice")
+            assert st_live == 200
+            assert live_state["run_id"] == run_id
+            assert {"node_id": f"objective:{run_id}", "kind": "objective"} in live_state["nodes"]
+            assert {"node_id": "intent:intent-live-1", "kind": "intent"} in live_state["nodes"]
+            assert {
+                "source_id": f"objective:{run_id}",
+                "target_id": "intent:intent-live-1",
+                "relation": "scheduled",
+            } in live_state["edges"]
+            assert all(n["kind"] in {"objective", "intent"} for n in live_state["nodes"])
+            assert "127.0.0.1:18080" not in json.dumps(live_state)
+
+            # Authorization and query validation
+            st_unauth, _ = _http_json(f"{srv.url}/runs/{run_id}/state")
+            assert st_unauth == 401
+            st_forbidden, _ = _http_json(f"{srv.url}/runs/{run_id}/state", token="tok-bob")
+            assert st_forbidden == 403
+            st_missing, _ = _http_json(f"{srv.url}/runs/no-such-run/state", token="tok-alice")
+            assert st_missing == 404
+            st_bad_q, bad_q_body = _http_json(
+                f"{srv.url}/runs/{run_id}/state?foo=bar", token="tok-alice"
+            )
+            assert st_bad_q == 400
+            assert bad_q_body["error"]["code"] == "invalid_query_param"
+
+            release_worker.set()
+            snap = svc.wait_run(run_id, timeout_s=5.0)
+            assert snap is not None and snap.status == RunLifecycleStatus.COMPLETED
+
+            st_done, done_state = _http_json(f"{srv.url}/runs/{run_id}/state", token="tok-alice")
+            assert st_done == 200
+            assert len(done_state["summaries"]) == 1
+            assert set(done_state["summaries"][0]) == {
+                "intent_id",
+                "worker_run_id",
+                "round_index",
+                "stop_reason",
+            }
+            assert done_state["summaries"][0]["intent_id"] == "intent-live-1"
+            assert done_state["summaries"][0]["worker_run_id"]
+            assert "worker finished" not in json.dumps(done_state)
+    finally:
+        release_worker.set()
+        svc.close()
+
+    # After service restart (no in-memory RunManager), state is served from run.sqlite3
+    restarted = UiJobService(
+        experiments_dir=exp_dir,
+        providers_dir=prov_dir,
+        out_dir=out_dir,
+        model_factory=lambda _cfg: _ScriptedModel(),
+    )
+    try:
+        with UiJobServer(restarted, port=0, token_principals=principals) as srv2:
+            st_persisted, persisted = _http_json(
+                f"{srv2.url}/runs/{run_id}/state", token="tok-alice"
+            )
+            assert st_persisted == 200
+            assert persisted["run_id"] == run_id
+            assert any(n["node_id"] == "intent:intent-live-1" for n in persisted["nodes"])
+            assert len(persisted["summaries"]) == 1
+
+            # Unpublished/missing DB after restart returns 409 run_not_finished
+            (out_dir / run_id / RUN_DB_NAME).unlink()
+            st_unpub, unpub_body = _http_json(
+                f"{srv2.url}/runs/{run_id}/state", token="tok-alice"
+            )
+            assert st_unpub == 409
+            assert unpub_body["error"]["code"] == "run_not_finished"
+    finally:
+        restarted.close()
+
