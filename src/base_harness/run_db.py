@@ -108,6 +108,94 @@ def check_unpublished_approval(db, run):
         raise RevisionReadError(422, "revision_unreadable")
 
 
+_VERDICT_KEYS = ("id", "assessment", "objective_outcome")
+
+
+def validate_published_verdict(fmt, content, decision):
+    """Reject a v2 publication whose stated verdict differs from its settlement.
+
+    Fields an earlier writer omitted stay optional; every verdict the bytes state must
+    equal the public decision that ``RunDB.result`` selected for that revision.
+    """
+    from base_harness.types import ObjectiveOutcome
+
+    if not isinstance(decision, dict):
+        raise ValueError("publication settlement unavailable")
+    outcome = ObjectiveOutcome(decision["objective_outcome"])
+    if fmt == "json":
+        _validate_json_verdict(json.loads(content), decision, outcome)
+    elif fmt == "markdown":
+        _validate_markdown_verdict(content, decision, outcome)
+    else:
+        raise ValueError("unsupported publication format")
+
+
+def _validate_json_verdict(doc, decision, outcome):
+    from base_harness.types import ObjectiveOutcome, objective_exit_code
+
+    if not isinstance(doc, dict):
+        raise ValueError("invalid publication JSON")
+    expected = {
+        "objective_outcome": outcome.value,
+        "exit_code": objective_exit_code(outcome),
+        "completed": outcome is ObjectiveOutcome.ACHIEVED,
+    }
+    for key, value in expected.items():
+        if key in doc and (type(doc[key]) is not type(value) or doc[key] != value):
+            raise ValueError(f"publication {key} does not match the settlement")
+    summary = doc.get("summary")
+    if isinstance(summary, dict) and "objective_outcome" in summary and (
+        summary["objective_outcome"] != outcome.value
+    ):
+        raise ValueError("publication summary outcome does not match the settlement")
+    if "settlement" in doc:
+        embedded = doc["settlement"]
+        if not isinstance(embedded, dict) or any(
+            embedded.get(key) != decision.get(key) for key in _VERDICT_KEYS
+        ):
+            raise ValueError("embedded settlement does not match the selected decision")
+
+
+def _validate_markdown_verdict(content, decision, outcome):
+    from base_harness.report.publication_markdown import (
+        _V2_CORRECTION_FOOTER,
+        decision_anchor,
+        decision_header_lines,
+        decision_row_matches,
+    )
+    from base_harness.types import objective_exit_code
+
+    raw = content.decode("utf-8").splitlines()
+    seen = set()
+    for _, line in decision_header_lines(raw):
+        anchor = decision_anchor(line)
+        if anchor is None:
+            continue
+        field, prefix, suffix = anchor
+        if field in seen:
+            raise ValueError("duplicate Markdown decision row")
+        seen.add(field)
+        if field == "outcome":
+            valid = decision_row_matches(line, anchor, decision, None)
+        else:
+            # Writers escape the reason differently; the decision ID and assessment are fixed.
+            head = f"{prefix} `{decision['id']}` · `{decision['assessment']}` · "
+            row = line.lstrip(" \t")
+            valid = row.startswith(head) and row.endswith(suffix)
+        if not valid:
+            raise ValueError("Markdown decision header does not match the settlement")
+    # Same trailing block that validate_v2_publication_markdown recognizes.
+    if _V2_CORRECTION_FOOTER.fullmatch("\n".join(raw[-7:]) + "\n") is not None:
+        footer = raw[-4:-1]
+        expected = [
+            f"- 이전 판정: `{decision.get('parent')}`",
+            f"- 정정 판정: `{decision['id']}` · `{outcome.value}`",
+            f"- 종료 코드: `{objective_exit_code(outcome)}`",
+        ]
+        if footer != expected:
+            raise ValueError("Markdown correction footer does not match the settlement")
+
+
 def validate_revision_traffic_schema(db):
     try:
         validate_approval_traffic_schema(db)

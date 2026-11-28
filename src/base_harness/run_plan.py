@@ -52,7 +52,12 @@ from base_harness.errors import ConfigError
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
-from base_harness.settlement import Criteria, digest
+from base_harness.settlement import (
+    FILE_DOWNLOAD_VERIFICATION_ARTIFACT,
+    FILE_DOWNLOAD_VERIFICATION_COLUMNS,
+    Criteria,
+    digest,
+)
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.types import (
@@ -686,9 +691,12 @@ def _run_lifecycle(
 
 
 def apply_auto_criteria(cfg: ExperimentConfig) -> tuple[ExperimentConfig, bool]:
-    """Apply the default inventory criteria when `cfg.auto_criteria` is enabled."""
+    """Choose the fixed criterion for the declared experiment capability."""
     if cfg.auto_criteria and not cfg.criteria_declared and not cfg.criteria.rules:
-        return dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria())), True
+        template = (
+            _file_download_criteria() if cfg.file_download is not None else _inventory_criteria()
+        )
+        return dataclasses.replace(cfg, criteria=Criteria.parse(template)), True
     return cfg, False
 
 
@@ -709,6 +717,13 @@ def run_experiment(
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
     cfg, auto_criteria = apply_auto_criteria(cfg)
+    criteria_approval = (
+        (
+            "auto_proposed:file-download-verification-v1"
+            if cfg.file_download is not None
+            else "auto_proposed:evidence-inventory-v1"
+        ) if auto_criteria else ""
+    )
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
@@ -760,8 +775,8 @@ def run_experiment(
         record["permission_approval"] = "interactive"
     else:
         record["permission_approval"] = "none"
-    if auto_criteria:
-        record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
+    if criteria_approval:
+        record["criteria_approval"] = criteria_approval
     if model is None:
         record["provider_selection"]["model"] = base_config.model.model
         record["provider_selection"]["file"] = (
@@ -798,10 +813,7 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={
             "experiment": cfg.name,
-            **(
-                {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
-                if auto_criteria else {}
-            ),
+            **({"criteria_approval": criteria_approval} if criteria_approval else {}),
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
         },
@@ -850,6 +862,21 @@ def _inventory_criteria() -> dict[str, Any]:
                 "allow_empty": False,
                 "columns": ["snapshot_id"],
                 "producer": "evidence_inventory",
+            }
+        ],
+    }
+
+
+def _file_download_criteria() -> dict[str, Any]:
+    return {
+        "rules": [
+            {
+                "artifact": FILE_DOWNLOAD_VERIFICATION_ARTIFACT,
+                "kind": "csv",
+                "required": True,
+                "allow_empty": False,
+                "columns": list(FILE_DOWNLOAD_VERIFICATION_COLUMNS),
+                "producer": "file_download_verifier",
             }
         ],
     }

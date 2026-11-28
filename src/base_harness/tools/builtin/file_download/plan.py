@@ -10,6 +10,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .case import TraversalCase
+from .coverage import VerifiedDownloadSurfaces, surface_keys
 from .observed import ObservedDownloadCase, TraversalProfile
 
 DownloadCase = TraversalCase | ObservedDownloadCase
@@ -37,6 +38,7 @@ def file_download_plan_tool(
     plans: DownloadPlans | None = None,
     store: TransactionStore | None = None,
     profile: TraversalProfile | None = None,
+    coverage: VerifiedDownloadSurfaces | None = None,
 ) -> ToolSpec:
     """검증된 케이스의 순서 있는 요청 목록을 읽기 전용으로 제공한다."""
 
@@ -87,6 +89,15 @@ def file_download_plan_tool(
                 )
             except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
                 return ToolOutput("Invalid observed download evidence or selector", is_error=True)
+            if coverage is not None and coverage.covered(
+                store,
+                context.run_id,
+                *surface_keys(record, selected.mutation_location, selected.parameter),
+            ):
+                return ToolOutput(
+                    "An equivalent download surface was already verified in this run",
+                    is_error=True,
+                )
         if not plans.put(context.run_id, selected):
             return ToolOutput("This run already has a different download plan", is_error=True)
         requests = selected.plan()
@@ -107,10 +118,17 @@ def file_download_plan_tool(
                     ),
                     "target": selected.baseline_url,
                     "requests": requests,
+                    "required_http_evidence_count": (
+                        len(requests) + 1
+                        if isinstance(selected, ObservedDownloadCase)
+                        else len(requests)
+                    ),
                     "instructions": (
-                        "Execute all requests in this worker and verify with every related "
-                        "HTTP transaction ID in order. The verifier uses captured response "
-                        "content and returns REVIEW when disclosure evidence is insufficient."
+                        "Execute every request in the listed order, including probes that "
+                        "return 400 or 404. Do not skip a probe or the final restoration. "
+                        "Include the original observed GET plus every planned HTTP ID in "
+                        "collection order when verifying. The verifier rejects an omitted "
+                        "observed-case request without recording a finding."
                     ),
                 },
                 ensure_ascii=False,

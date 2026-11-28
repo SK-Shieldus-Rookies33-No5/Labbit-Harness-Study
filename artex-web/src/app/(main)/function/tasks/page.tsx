@@ -116,6 +116,7 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { FileTasks } from "./_components/file-tasks";
 import { HarnessJobsPanel } from "./_components/harness-jobs";
 import { LocalTasks } from "./_components/local-tasks";
 
@@ -264,6 +265,7 @@ export default function TasksPage() {
       <div className="mx-4 flex flex-wrap items-center justify-between gap-2 lg:mx-6">
         <TabsList>
           <TabsTrigger value="harness">{t("harness")}</TabsTrigger>
+          <TabsTrigger value="files">파일 작업</TabsTrigger>
           <TabsTrigger value="local">{t("local")}</TabsTrigger>
           {MOCK && <TabsTrigger value="demo">{t("demo")}</TabsTrigger>}
         </TabsList>
@@ -271,6 +273,9 @@ export default function TasksPage() {
       </div>
       <TabsContent value="harness">
         <HarnessJobsPanel />
+      </TabsContent>
+      <TabsContent value="files">
+        <FileTasks />
       </TabsContent>
       <TabsContent value="local">
         <LocalTasks />

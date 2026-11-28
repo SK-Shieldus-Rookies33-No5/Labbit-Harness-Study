@@ -43,6 +43,7 @@ from base_harness.redaction import (
     sanitize_output_markdown,
     sanitize_output_text,
 )
+from base_harness.run_db import validate_published_verdict
 from base_harness.types import (
     CSV_COLUMNS,
     EngineEvent,
@@ -228,6 +229,7 @@ def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     for artifact in payload.get("worker_artifacts", {}).values():
         if isinstance(artifact, dict) and isinstance(artifact.get("result"), dict):
             artifact["result"].pop("verified_xss_executions", None)
+            artifact["result"].pop("verified_file_download_executions", None)
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code
@@ -1739,8 +1741,11 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
     def _verify_published(self, fmt, content, load_result, **verification):
         try:
+            result = load_result()
+            # The published verdict must be the ledger decision selected for this revision.
+            validate_published_verdict(fmt, content, result.settlement)
             clean, _, _ = self._prepare_served_export(
-                ExportFormat(fmt), content, load_result(), **verification,
+                ExportFormat(fmt), content, result, **verification,
             )
             # JSON formatting belongs to the publication. Check the public projection
             # semantically, and return the original bytes only if nothing needed removing.

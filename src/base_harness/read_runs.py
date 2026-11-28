@@ -38,6 +38,7 @@ from base_harness.run_db import (
 )
 from base_harness.server import ServerConfig
 from base_harness.server.readonly import LocalReadOnlyRunServer, is_readable_run_id
+from base_harness.settlement import VERSION as V2_RULESET
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.traffic.search import search_traffic_page
 from base_harness.types import (
@@ -170,7 +171,8 @@ def _read_portable_attachment(
         if (
             not isinstance(decision, dict)
             or decision.get("run") != run_id
-            or decision.get("version") != ruleset
+            # Archives without runs.version use the earlier v2 read path (lookup design).
+            or decision.get("version") != (V2_RULESET if ruleset is None else ruleset)
         ):
             raise ValueError("invalid archive settlement")
         # The writer projects the ledger decision before embedding it in either format.

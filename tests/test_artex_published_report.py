@@ -618,64 +618,243 @@ def test_portable_reader_preserves_frozen_publications(
             assert snapshot(tmp_path) == before
 
 
+def _replace_once(data, old, new):
+    assert data.count(old) == 1
+    return data.replace(old, new)
+
+
+def _json_field(data, path, value):
+    doc = json.loads(data)
+    target = doc
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return json.dumps(doc, ensure_ascii=False).encode()
+
+
+# Each case states one verdict that differs from the revision's ledger decision.
+_VERDICT_MISMATCHES = {
+    "json-outcome": (1, "json", lambda b: _json_field(b, ["objective_outcome"], "failed")),
+    "json-exit-code": (1, "json", lambda b: _json_field(b, ["exit_code"], 1)),
+    "json-completed": (1, "json", lambda b: _json_field(b, ["completed"], False)),
+    "json-settlement": (
+        1, "json", lambda b: _json_field(b, ["settlement", "objective_outcome"], "failed"),
+    ),
+    "json-revision-0": (0, "json", lambda b: _json_field(b, ["objective_outcome"], "achieved")),
+    "markdown-header": (
+        1, "markdown",
+        lambda b: _replace_once(b, "- **목표 결과:** `achieved`".encode(),
+                                "- **목표 결과:** `failed`".encode()),
+    ),
+    "markdown-duplicate": (
+        1, "markdown",
+        lambda b: _replace_once(
+            b, "- **목표 결과:** `achieved`\n".encode(),
+            "- **목표 결과:** `achieved`\n- **목표 결과:** `failed`\n".encode(),
+        ),
+    ),
+    "markdown-footer": (
+        1, "markdown",
+        lambda b: _replace_once(b, "` · `achieved`\n".encode(), "` · `failed`\n".encode()),
+    ),
+    "markdown-revision-0": (
+        0, "markdown",
+        lambda b: _replace_once(b, "- **목표 결과:** `incomplete`".encode(),
+                                "- **목표 결과:** `achieved`".encode()),
+    ),
+}
+
+
+def _set_report(mount, revision, fmt, data):
+    with closing(connect(mount)) as db, db:
+        db.execute(f"UPDATE public_reports SET {fmt}=? WHERE revision=?", (data, revision))
+
+
+def _assert_served(client, revisions):
+    for revision, formats in revisions.items():
+        for fmt, expected in formats.items():
+            response = client.get(f"{BASE}/{revision}/published/{fmt}")
+            assert response.status_code == 200, response.text
+            assert response.content == expected
+
+
+def _assert_rejected(client, revision, fmt):
+    response = client.get(f"{BASE}/{revision}/published/{fmt}")
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "invalid_export"
+    assert "content-disposition" not in response.headers
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["versioned", "no-runs-version"])
 @pytest.mark.parametrize("portable", [False, True], ids=["directory", "portable"])
-def test_published_verdict_matches_settlement_and_legacy_schema(tmp_path, portable):
+def test_published_verdict_matches_settlement_and_legacy_schema(tmp_path, portable, legacy):
     root, mount, published = archive_reports(tmp_path)
     frozen = published[RUN]
+    # Fixed writer bytes: the correction states the settlement's achieved verdict.
+    assert json.loads(frozen[1]["json"])["settlement"]["objective_outcome"] == "achieved"
+    assert json.loads(frozen[1]["json"])["objective_outcome"] == "achieved"
+    assert "- **목표 결과:** `achieved`".encode() in frozen[1]["markdown"]
+    if legacy:
+        with closing(connect(mount)) as db, db:
+            db.execute("ALTER TABLE runs DROP COLUMN version")
     serve = portable_reader if portable else read_service
     with (
         serve(root, "--mount", str(mount)) as (api, _),
         httpx.Client(base_url=api, trust_env=False) as client,
     ):
         before = snapshot(tmp_path)
-        for revision, formats in frozen.items():
-            for fmt, expected in formats.items():
-                response = client.get(f"{BASE}/{revision}/published/{fmt}")
-                assert response.status_code == 200, response.text
-                assert response.content == expected
+        listing = client.get(BASE)
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["revisions"][-1]["revision"] == 1
+        _assert_served(client, frozen)
         assert snapshot(tmp_path) == before
 
-        report = json.loads(frozen[1]["json"])
-        assert report["settlement"]["objective_outcome"] == "achieved"
-        report["objective_outcome"] = "failed"
-        markdown = frozen[1]["markdown"]
-        outcome = "- **목표 결과:** `achieved`".encode()
-        assert outcome in markdown
-        wrong_markdown = markdown.replace(outcome, "- **목표 결과:** `failed`".encode(), 1)
-        with closing(connect(mount)) as db, db:
-            db.execute(
-                "UPDATE public_reports SET json=?,markdown=? WHERE revision=1",
-                (json.dumps(report).encode(), wrong_markdown),
-            )
+        for case, (revision, fmt, mutate) in _VERDICT_MISMATCHES.items():
+            _set_report(mount, revision, fmt, mutate(frozen[revision][fmt]))
+            before = snapshot(tmp_path)
+            _assert_rejected(client, revision, fmt)
+            assert snapshot(tmp_path) == before, case
+            # The paired original remains readable, so the reader is not rejecting everything.
+            _set_report(mount, revision, fmt, frozen[revision][fmt])
+            _assert_served(client, {revision: {fmt: frozen[revision][fmt]}})
+
+        # An earlier writer's bytes without the optional verdict fields are still served.
+        older = {
+            "json": json.dumps(
+                {k: v for k, v in json.loads(frozen[0]["json"]).items()
+                 if k != "objective_outcome"},
+                ensure_ascii=False,
+            ).encode(),
+            "markdown": _replace_once(
+                frozen[0]["markdown"], "- **목표 결과:** `incomplete`\n".encode(), b"",
+            ),
+        }
+        for fmt, data in older.items():
+            _set_report(mount, 0, fmt, data)
         before = snapshot(tmp_path)
-        for fmt in ("json", "markdown"):
-            response = client.get(f"{BASE}/1/published/{fmt}")
-            assert response.status_code == 500, response.text
-            assert response.json()["error"]["code"] == "invalid_export"
-            assert "content-disposition" not in response.headers
+        _assert_served(client, {0: older, 1: frozen[1]})
         assert snapshot(tmp_path) == before
 
-        with closing(connect(mount)) as db, db:
-            db.execute("ALTER TABLE runs DROP COLUMN version")
-            db.execute(
-                "UPDATE public_reports SET json=?,markdown=? WHERE revision=1",
-                (frozen[1]["json"], frozen[1]["markdown"]),
-            )
-            legacy_report = json.loads(frozen[0]["json"])
-            del legacy_report["objective_outcome"]
-            legacy_markdown = frozen[0]["markdown"].replace("- **목표 결과:** `incomplete`\n".encode(), b"")
-            legacy = {"json": json.dumps(legacy_report).encode(), "markdown": legacy_markdown}
-            db.execute(
-                "UPDATE public_reports SET json=?,markdown=? WHERE revision=0",
-                (legacy["json"], legacy["markdown"]),
-            )
+
+_SUMMARY_ROW = "- **목표 결과:** `incomplete`\n"
+_TABLE_ROW = "| 목표 결과 | `incomplete` |\n"
+# (run, revision, stored row, replacement, served). Revision 0's settlement is incomplete;
+# rows the renderer shows as verdicts must match it, while code and body text are kept.
+_DISPLAYED_ROWS = {
+    "list-one-space": (RUN, 0, _SUMMARY_ROW, " - **목표 결과:** `achieved`\n", False),
+    "list-three-spaces": (RUN, 0, _SUMMARY_ROW, "   - **목표 결과:** `achieved`\n", False),
+    "list-nested": (RUN, 0, _SUMMARY_ROW, "    - **목표 결과:** `achieved`\n", False),
+    "list-other-marker": (RUN, 0, _SUMMARY_ROW, "* **목표 결과:** `achieved`\n", False),
+    "list-duplicate": (
+        RUN, 0, _SUMMARY_ROW, _SUMMARY_ROW + " - **목표 결과:** `incomplete`\n", False,
+    ),
+    "list-duplicate-mismatch": (
+        RUN, 0, _SUMMARY_ROW, _SUMMARY_ROW + "  - **목표 결과:** `achieved`\n", False,
+    ),
+    "list-after-inline-code": (
+        RUN, 0, _SUMMARY_ROW, "``` `표본`\n- **목표 결과:** `achieved`\n", False,
+    ),
+    "list-after-html-heading": (
+        RUN, 0, _SUMMARY_ROW, "<div>\n## 숨김\n</div>\n\n- **목표 결과:** `achieved`\n", False,
+    ),
+    "table-indented": (
+        "reporter-case", 1, _TABLE_ROW, "  | 목표 결과 | `achieved` |\n", False,
+    ),
+    "table-duplicate": (
+        "reporter-case", 1, _TABLE_ROW, _TABLE_ROW + " | 목표 결과 | `achieved` |\n", False,
+    ),
+    "list-indented-match": (RUN, 0, _SUMMARY_ROW, " - **목표 결과:** `incomplete`\n", True),
+    "list-nested-match": (RUN, 0, _SUMMARY_ROW, "    - **목표 결과:** `incomplete`\n", True),
+    "table-indented-match": (
+        "reporter-case", 1, _TABLE_ROW, "  | 목표 결과 | `incomplete` |\n", True,
+    ),
+    "header-code-block": (
+        RUN, 0, _SUMMARY_ROW,
+        _SUMMARY_ROW + "\n```text\n## 코드\n- **목표 결과:** `achieved`\n```\n", True,
+    ),
+    "header-html-block": (RUN, 0, _SUMMARY_ROW, "<div>\n## 숨김\n</div>\n\n" + _SUMMARY_ROW, True),
+    "body-free-text": (
+        RUN, 0, "```text\n코드 표본\n```\n",
+        "- **목표 결과:** `achieved`\n| 판정 | 서술 |\n\n"
+        "```text\n- **목표 결과:** `failed`\n```\n",
+        True,
+    ),
+}
+
+
+def _variant_db(root, mount, run_id):
+    return mount if run_id == RUN else root / run_id / NAME
+
+
+@pytest.mark.parametrize("portable", [False, True], ids=["directory", "portable"])
+def test_displayed_verdict_rows_follow_markdown_rendering(tmp_path, portable):
+    root, mount, published = archive_reports(tmp_path)
+    serve = portable_reader if portable else read_service
+    with (
+        serve(root, "--mount", str(mount)) as (api, _),
+        httpx.Client(base_url=api, trust_env=False) as client,
+    ):
+        for case, (run_id, revision, row, replacement, served) in _DISPLAYED_ROWS.items():
+            original = published[run_id][revision]["markdown"]
+            changed = _replace_once(original, row.encode(), replacement.encode())
+            database = _variant_db(root, mount, run_id)
+            url = f"/runs/{run_id}/report/revisions/{revision}/published/markdown"
+            with closing(connect(database)) as db, db:
+                db.execute(
+                    "UPDATE public_reports SET markdown=? WHERE revision=?", (changed, revision),
+                )
+            before = snapshot(tmp_path)
+            response = client.get(url)
+            if served:
+                assert response.status_code == 200, (case, response.text)
+                assert response.content == changed, case
+            else:
+                assert response.status_code == 500, (case, response.text)
+                assert response.json()["error"]["code"] == "invalid_export", case
+                assert "content-disposition" not in response.headers, case
+            assert snapshot(tmp_path) == before, case
+            with closing(connect(database)) as db, db:
+                db.execute(
+                    "UPDATE public_reports SET markdown=? WHERE revision=?", (original, revision),
+                )
+            restored = client.get(url)
+            assert restored.status_code == 200, (case, restored.text)
+            assert restored.content == original, case
+        # Current writers omit some verdict fields: rev-1 JSON has no `completed`, export-1
+        # JSON no summary outcome, and the fallback summary Markdown no decision row.
+        assert "completed" not in json.loads(published["reporter-case"][1]["json"])
+        assert "summary" not in json.loads(published[RUN][0]["json"])
+        assert "**판정:**".encode() not in published["fallback-case"][0]["markdown"]
+        for run_id in (RUN, "reporter-case", "fallback-case"):
+            prefix = BASE if run_id == RUN else f"/runs/{run_id}/report/revisions"
+            for revision, formats in published[run_id].items():
+                for fmt, expected in formats.items():
+                    response = client.get(f"{prefix}/{revision}/published/{fmt}")
+                    assert response.status_code == 200, (run_id, revision, fmt, response.text)
+                    assert response.content == expected
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["approval-workflow-v1", "future-ruleset", None],
+    ids=["approval", "future", "absent"],
+)
+def test_portable_reader_rejects_unsupported_decision_without_runs_version(tmp_path, version):
+    root, mount, published = archive_reports(tmp_path)
+    update = (
+        "json_remove(body,'$.version')" if version is None else "json_set(body,'$.version',?)"
+    )
+    with closing(connect(mount)) as db, db:
+        db.execute("ALTER TABLE runs DROP COLUMN version")
+        db.execute(f"UPDATE decisions SET body={update}", () if version is None else (version,))
+    with (
+        portable_reader(root, "--mount", str(mount)) as (api, _),
+        httpx.Client(base_url=api, trust_env=False) as client,
+    ):
         before = snapshot(tmp_path)
-        assert client.get(BASE).status_code == 200
-        for revision, formats in ((0, legacy), (1, frozen[1])):
-            for fmt, expected in formats.items():
-                response = client.get(f"{BASE}/{revision}/published/{fmt}")
-                assert response.status_code == 200, response.text
-                assert response.content == expected
+        for revision in published[RUN]:
+            for fmt in ("json", "markdown"):
+                _assert_rejected(client, revision, fmt)
         assert snapshot(tmp_path) == before
 
 

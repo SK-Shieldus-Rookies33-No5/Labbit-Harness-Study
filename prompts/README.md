@@ -23,6 +23,7 @@
 | `tools/xss_discover_inputs/description.md` | xss_discover_inputs 도구 설명 | 없음 |
 | `tools/xss_js_discover_inputs/description.md` | xss_js_discover_inputs 도구 설명 | 없음 |
 | `tools/file_download_find_candidates/description.md` | 저장된 HTTP 기록에서 다운로드 후보를 찾는 도구 설명 | 없음 |
+| `tools/file_download_discover_urls/description.md` | 관찰한 HTML·JSON에서 완전한 다운로드 URL 후보를 추출하는 도구 설명 | 없음 |
 | `tools/file_download_plan/description.md` | 기본 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
 | `tools/file_download_verify/description.md` | 기본 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |

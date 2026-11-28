@@ -534,15 +534,6 @@ class ExplorationEngine:
             final_error = ModelExchangeCaptureError.code
             return True
 
-        def capture_failed() -> bool:
-            nonlocal final_status, final_reason, final_error
-            if self._model_capture is None or not self._model_capture.failed:
-                return False
-            final_status = RunLifecycleStatus.FAILED
-            final_reason = EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
-            final_error = ModelExchangeCaptureError.code
-            return True
-
         def handle_cancel() -> None:
             nonlocal final_status, final_reason, final_error, cancel_emitted
             final_status = RunLifecycleStatus.CANCELLED
@@ -1122,6 +1113,10 @@ class ExplorationEngine:
             ),
         )
         with publication(settlement_store.path):
+            file_download_goal = any(
+                rule.producer == "file_download_verifier"
+                for rule in objective_spec.criteria.rules
+            )
             decision = settlement_store.settle(
                 effective_run_id,
                 final_status.value,
@@ -1129,7 +1124,7 @@ class ExplorationEngine:
                 unfinished=[
                     w.intent_id
                     for w in final_state.incomplete_work
-                    if w.reason == "required_work_unfinished"
+                    if w.reason == "required_work_unfinished" or file_download_goal
                 ],
             )
             result = replace(result, settlement=decision)

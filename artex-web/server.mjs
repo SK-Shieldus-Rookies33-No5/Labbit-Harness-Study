@@ -3,6 +3,8 @@ import next from "next";
 import { createServer, request as httpRequest } from "node:http";
 import { fileURLToPath } from "node:url";
 
+import { loadTaskCatalog } from "./task-catalog.mjs";
+
 const host = "127.0.0.1";
 const portValue = process.env.ARTEX_UI_PORT ?? "3000";
 const port = Number(portValue);
@@ -231,6 +233,13 @@ async function dispatch(req, res) {
       return reply(res, 403, "Loopback Host required");
     }
     const [path, query = ""] = req.url.split("?", 2);
+    if (path === "/api/task-catalog") {
+      if (req.method !== "GET") return reply(res, 405, "GET required", { Allow: "GET" });
+      return reply(res, 200, JSON.stringify(await loadTaskCatalog()), {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+      });
+    }
     if (isViewerPath(path)) {
       if (req.method !== "GET") {
         console.error(JSON.stringify({ event: "read_request_denied", status: 405, code: "method_not_allowed" }));
