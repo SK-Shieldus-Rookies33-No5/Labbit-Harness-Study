@@ -711,24 +711,16 @@ def run_experiment(
     if bola_proxy_upstream_ca_file is not None and not bola_use_http_proxy:
         raise ExperimentError("BOLA upstream CA requires --bola-use-http-proxy")
     proxy_config = None
-    if bola_use_http_proxy:
-        ca_file = None
-        if bola_proxy_upstream_ca_file is not None:
-            try:
-                path = Path(bola_proxy_upstream_ca_file).expanduser().resolve(strict=True)
-                if not path.is_file():
-                    raise ValueError("not a regular file")
-                ssl.create_default_context(cafile=str(path))
-                ca_file = str(path)
-            except (OSError, ValueError, ssl.SSLError) as exc:
-                raise ExperimentError(f"invalid BOLA upstream CA file: {exc}") from exc
+    ca_file = None
+    if bola_use_http_proxy and bola_proxy_upstream_ca_file is not None:
         try:
-            proxy_config = ProxyConfig(
-                bind_host="127.0.0.1", bind_port=0, allow_non_loopback=False,
-                upstream_ca_file=ca_file,
-            )
-        except ProxyConfigError as exc:
-            raise ExperimentError(f"invalid BOLA proxy configuration: {exc}") from exc
+            path = Path(bola_proxy_upstream_ca_file).expanduser().resolve(strict=True)
+            if not path.is_file():
+                raise ValueError("not a regular file")
+            ssl.create_default_context(cafile=str(path))
+            ca_file = str(path)
+        except (OSError, ValueError, ssl.SSLError) as exc:
+            raise ExperimentError(f"invalid BOLA upstream CA file: {exc}") from exc
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
@@ -756,6 +748,17 @@ def run_experiment(
     base_config = (
         HarnessConfig() if model is not None else HarnessConfig.from_env(provider_file=chosen)
     )
+    if bola_use_http_proxy:
+        try:
+            proxy_config = ProxyConfig(
+                bind_host="127.0.0.1", bind_port=0, allow_non_loopback=False,
+                upstream_ca_file=ca_file,
+                # api_inventory accepts at most 1 MiB of text. The generic
+                # 256 KiB proxy cap truncates ordinary JavaScript bundles.
+                max_response_body_bytes=min(base_config.tools.max_response_bytes, 1_000_000),
+            )
+        except ProxyConfigError as exc:
+            raise ExperimentError(f"invalid BOLA proxy configuration: {exc}") from exc
     if capture_model_exchanges is not None:
         base_config = dataclasses.replace(
             base_config, capture_model_exchanges=capture_model_exchanges

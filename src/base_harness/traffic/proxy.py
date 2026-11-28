@@ -11,6 +11,7 @@ import math
 import socket
 import ssl
 import time
+import zlib
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -95,6 +96,101 @@ class ProxyCookieObservation:
 
 CookieHandoff = Callable[[ProxyCookieObservation], None]
 SecretCaptureObserver = Callable[[str, str, dict[str, Any]], None]
+
+
+_OPAQUE_BINARY_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "application/pdf": (b"%PDF-",),
+    "font/woff": (b"wOFF",),
+    "font/woff2": (b"wOF2",),
+    "font/ttf": (b"\x00\x01\x00\x00",),
+    "font/otf": (b"OTTO",),
+}
+
+
+def _opaque_binary_body(body: bytes, media_type: str) -> bool:
+    if media_type == "image/webp":
+        return len(body) >= 12 and body.startswith(b"RIFF") and body[8:12] == b"WEBP"
+    signatures = _OPAQUE_BINARY_SIGNATURES.get(media_type)
+    return signatures is not None and any(body.startswith(magic) for magic in signatures)
+
+
+def _looks_like_opaque_binary(body: bytes) -> bool:
+    return any(_opaque_binary_body(body, media_type) for media_type in (
+        *_OPAQUE_BINARY_SIGNATURES, "image/webp",
+    ))
+
+
+def _response_text(
+    wire_body: bytes, headers: Sequence[tuple[str, str]], charset: str,
+    max_decoded_bytes: int,
+) -> tuple[str, int, bool]:
+    """Decode a complete response for redaction without changing forwarded wire bytes.
+
+    The gzip trailer is checked by zlib. An unknown encoding, corrupt stream,
+    invalid text, or decompression beyond the configured cap is not evidence of
+    complete secret coverage.
+    """
+    encodings = [value.strip().lower() for name, value in headers
+                 if name.lower() == "content-encoding"]
+    if len(encodings) > 1 or (encodings and encodings[0] not in {"identity", "gzip"}):
+        return "", 0, True
+    decoded = wire_body
+    if encodings == ["gzip"]:
+        decoder = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        output = bytearray()
+        try:
+            for offset in range(0, len(wire_body), 16_384):
+                pending = wire_body[offset : offset + 16_384]
+                while pending:
+                    piece = decoder.decompress(
+                        pending, max_decoded_bytes - len(output) + 1,
+                    )
+                    output.extend(piece)
+                    if len(output) > max_decoded_bytes:
+                        return "", 0, True
+                    pending = decoder.unconsumed_tail
+                    if not pending:
+                        break
+            if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                return "", 0, True
+            decoded = bytes(output)
+        except zlib.error:
+            return "", 0, True
+    if len(decoded) > max_decoded_bytes:
+        return "", 0, True
+    content_types = [value.lower().split(";", 1)[0].strip()
+                     for name, value in headers if name.lower() == "content-type"]
+    # Binary media are not candidate sources and secret harvesting has no binary
+    # body fields. Accept only an unambiguous type with matching file signature;
+    # request and response headers still enter the run-wide secret index.
+    if len(content_types) > 1:
+        return "", 0, True
+    if content_types and (
+        content_types[0] in _OPAQUE_BINARY_SIGNATURES
+        or content_types[0] == "image/webp"
+    ):
+        if _opaque_binary_body(decoded, content_types[0]):
+            return "", len(decoded), False
+        return "", 0, True
+    if content_types and content_types[0] in {
+        "image/svg+xml", "application/svg+xml",
+    } and charset.lower().replace("_", "-") not in {"utf-8", "utf8"}:
+        return "", 0, True
+    if _looks_like_opaque_binary(decoded) or (
+        content_types and (
+            (content_types[0].startswith(("image/", "font/"))
+             and content_types[0] != "image/svg+xml")
+            or content_types[0] == "application/octet-stream"
+        )
+    ):
+        return "", 0, True
+    try:
+        return decoded.decode(charset, errors="strict"), len(decoded), False
+    except (LookupError, UnicodeError):
+        return "", 0, True
 
 
 class ProxyConfigError(TrafficError, ValueError):
@@ -991,6 +1087,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_body = b""
         upstream_content_length: str | None = None
         upstream_succeeded = False
+        unsafe_encoded_response = False
         response: http.client.HTTPResponse | None = None
         wire_started = False
 
@@ -1031,12 +1128,34 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     continue
                 relay_headers.append((name, value))
 
+            no_body_status = upstream_status in {204, 205, 304} or 100 <= upstream_status < 200
+            body_expected = method != "HEAD" and not no_body_status
             resp_truncated = False
-            if method != "HEAD":
+            if body_expected:
                 upstream_body, resp_truncated = self._read_capped_response(
                     response, config.max_response_body_bytes
                 )
             resp_charset = response.headers.get_content_charset() or "utf-8"
+            if body_expected:
+                body_text, decoded_bytes, decode_incomplete = _response_text(
+                    upstream_body, resp_headers_raw, resp_charset,
+                    config.max_response_body_bytes,
+                )
+                # A capped or invalid compressed wire body must not reach an
+                # auto-decompressing client: a tiny wire body can expand far
+                # beyond that client's response limit before it can stop.
+                unsafe_encoded_response = (
+                    state.secret_capture_observer is not None
+                    and (resp_truncated or decode_incomplete)
+                ) and any(
+                    name.lower() == "content-encoding"
+                    and value.strip().lower() != "identity"
+                    for name, value in resp_headers_raw
+                )
+            else:
+                # Content-Encoding describes a representation, not an on-wire
+                # body for HEAD or a status that forbids one.
+                body_text, decoded_bytes, decode_incomplete = "", 0, False
             record["response"] = {
                 "status": upstream_status,
                 "reason": upstream_reason,
@@ -1044,9 +1163,9 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "headers": [{"name": name, "value": value} for name, value in resp_headers_raw],
                 "body": {
                     "state": "captured",
-                    "text": upstream_body.decode(resp_charset, errors="replace"),
-                    "bytes": len(upstream_body),
-                    "truncated": resp_truncated,
+                    "text": body_text,
+                    "bytes": decoded_bytes,
+                    "truncated": resp_truncated or decode_incomplete,
                 },
             }
             upstream_succeeded = True
@@ -1127,10 +1246,17 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json_error(upstream_status, record["execution"]["error"] or upstream_reason)
             return
 
+        if unsafe_encoded_response:
+            # The original partial response remains durable and makes the
+            # run-wide secret index incomplete. The client receives a small
+            # unencoded error instead of unverified compressed bytes.
+            self._send_json_error(502, "upstream encoded response could not be verified")
+            return
+
         self.send_response_only(upstream_status, upstream_reason)
         for name, value in relay_headers:
             self.send_header(name, value)
-        no_body_status = upstream_status in {204, 304} or 100 <= upstream_status < 200
+        no_body_status = upstream_status in {204, 205, 304} or 100 <= upstream_status < 200
         if method == "HEAD":
             if upstream_content_length is not None and not no_body_status:
                 self.send_header("Content-Length", upstream_content_length)

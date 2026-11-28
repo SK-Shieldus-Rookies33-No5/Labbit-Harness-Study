@@ -346,6 +346,17 @@ def test_experiment_run_injects_providers_only_with_explicit_opt_in(tmp_path, mo
     proxy = captured[-1]["proxy_config"]
     assert proxy.bind_host == "127.0.0.1" and proxy.bind_port == 0
     assert proxy.allow_non_loopback is False
+    assert proxy.max_response_body_bytes == 1_000_000
+    base_config = run_plan.HarnessConfig()
+    limited_config = replace(
+        base_config, tools=replace(base_config.tools, max_response_bytes=128_000),
+    )
+    monkeypatch.setattr(run_plan, "HarnessConfig", lambda: limited_config)
+    run_experiment(
+        cfg, model=object(), bola_operator_review_dir=tmp_path / "reviews",
+        operator_review_prompt=lambda _message: "", bola_use_http_proxy=True,
+    )
+    assert captured[-1]["proxy_config"].max_response_body_bytes == 128_000
 
 
 def test_proxy_requires_review_dir_and_valid_ca_before_harness(tmp_path, monkeypatch):
