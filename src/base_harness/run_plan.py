@@ -116,6 +116,7 @@ class ExperimentConfig:
     required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     criteria: Criteria = dataclasses.field(default_factory=Criteria)
     criteria_declared: bool = False
+    auto_criteria: bool = False
     auth_header: AuthHeaderDeclaration | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -140,6 +141,7 @@ class ExperimentConfig:
             "objective": self.objective,
             **({"required_work": dict(self.required_work)} if self.required_work else {}),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
+            **({"auto_criteria": True} if self.auto_criteria else {}),
             "target": target,
             "budgets": c,
             "loop": lp,
@@ -340,6 +342,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "auth_header",
             "required_work",
             "criteria",
+            "auto_criteria",
             "private_tools",
         ),
     )
@@ -503,6 +506,13 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     try:
         required_work = normalize_required_work(top.get("required_work", {}))
         criteria = Criteria.parse(top.get("criteria", {}))
+        auto_criteria = (
+            r.boolean(top["auto_criteria"], "$.auto_criteria")
+            if "auto_criteria" in top
+            else False
+        )
+        if auto_criteria and "criteria" in top:
+            raise r.fail("$.auto_criteria", "cannot be true when criteria is explicitly set")
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -523,6 +533,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         required_work=required_work,
         criteria=criteria,
         criteria_declared="criteria" in top,
+        auto_criteria=auto_criteria,
         target=target,
         constraints=constraints,
         loop=loop,
@@ -674,6 +685,13 @@ def _run_lifecycle(
             return manager.get_snapshot(run_id)
 
 
+def apply_auto_criteria(cfg: ExperimentConfig) -> tuple[ExperimentConfig, bool]:
+    """Apply the default inventory criteria when `cfg.auto_criteria` is enabled."""
+    if cfg.auto_criteria and not cfg.criteria_declared and not cfg.criteria.rules:
+        return dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria())), True
+    return cfg, False
+
+
 def run_experiment(
     cfg: ExperimentConfig,
     *,
@@ -690,14 +708,7 @@ def run_experiment(
     모델은 provider JSON(`HarnessConfig.from_env(provider_file=...)`)에서만 온다. 모든 설정·
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
-    auto_criteria = (
-        auto_approve_in_scope
-        and not cfg.criteria_declared
-        and not cfg.criteria.rules
-        and cfg.objective == _INVENTORY_OBJECTIVE
-    )
-    if auto_criteria:
-        cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))
+    cfg, auto_criteria = apply_auto_criteria(cfg)
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
@@ -745,12 +756,12 @@ def run_experiment(
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
     if auto_approve_in_scope:
         record["permission_approval"] = "auto_in_scope"
-        if auto_criteria:
-            record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
     elif permission_reviewer is not None:
         record["permission_approval"] = "interactive"
     else:
         record["permission_approval"] = "none"
+    if auto_criteria:
+        record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
     if model is None:
         record["provider_selection"]["model"] = base_config.model.model
         record["provider_selection"]["file"] = (
