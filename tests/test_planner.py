@@ -121,7 +121,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
     collect = {
         "action": "continue", "summary": "collect pinned lists", "intents": [{
             "id": "collect", "profile_id": "bola_idor", "intent": "collect lists",
-            "task": "Collect lists", "instructions": route.url,
+            "task": "Collect lists", "instructions": "Use observed /api/accounts/{object} route",
             "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
             "max_steps": 8, "max_tool_calls": 8, "bola_candidate_id": route.candidate_id,
         }],
@@ -142,6 +142,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
     )
     assert first.intents[0].bola_candidate_id == route.candidate_id
     assert "does not complete object" in first.intents[0].instructions
+    assert route.url in first.intents[0].instructions
 
     summary = IntentExecutionSummary(
         "collect", "w-collect", 1, "collect lists", "", StopReason.COMPLETED,
@@ -161,7 +162,8 @@ def test_selected_get_two_round_list_then_receipt_urls():
     case = {
         "action": "continue", "summary": "verify selected GET", "intents": [{
             "id": "case", "profile_id": "bola_idor", "intent": "verify object",
-            "task": "Collect read case", "instructions": route.url,
+            "task": "Collect read case",
+            "instructions": "Use observed /api/accounts/{object} route",
             "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
             "max_steps": 8, "max_tool_calls": 8, "bola_candidate_id": route.candidate_id,
         }],
@@ -185,6 +187,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
         "intent_id": "case", "run_id": "run",
     }
     assert "owner=blr_owner" in second.intents[0].instructions
+    assert route.url in second.intents[0].instructions
 
     receipts.available = ()
     missing = Planner(ScriptedClient([text(json.dumps(case))] * 3), registry,
@@ -192,6 +195,128 @@ def test_selected_get_two_round_list_then_receipt_urls():
     assert missing.action is PlannerAction.COMPLETE
     assert missing.proposed_outcome == "incomplete"
     assert "REVIEW" in missing.summary
+
+
+@pytest.mark.parametrize("extra_inventory_tool", [False, True])
+def test_initial_get_replays_run08ce_list_plan_shape(extra_inventory_tool):
+    """The saved planner plans named a candidate but copied only its relative route."""
+    route = BolaApiCandidate(
+        "bola_93c68ddd4f24772c", "GET",
+        "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    names = ("http_request", "auth_context_handoff", "bola_pin_account_list",
+             "api_inventory")
+    executed = []
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"},
+        lambda _args, _ctx, name=name: executed.append(name),
+    ) for name in names)
+
+    class NoReceipts:
+        def list_receipts(self, _run_id, _candidate_id):
+            return ()
+
+    tools = list(names[:3]) + (["api_inventory"] if extra_inventory_tool else [])
+    decision = {
+        "action": "continue", "summary": "collect accounts for selected GET",
+        "intents": [{
+            "id": "collect", "profile_id": "bola_idor", "intent": "pin account lists",
+            "task": "Collect owner and requester account lists",
+            "instructions": "Use observed /api/accounts/{object}; pin both lists",
+            "tools": tools, "max_steps": 12, "max_tool_calls": 10,
+            "bola_candidate_id": route.candidate_id,
+        }],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/accounts", "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/users/me", "max_calls": 2},
+        ],
+        "permission_intents": {"0": ["collect"], "1": ["collect"]},
+    }
+    model = ScriptedClient([text(json.dumps(decision))])
+    result = Planner(model, registry, bola_list_registry=NoReceipts()).decide(
+        ObjectiveSpec("Check BOLA", constraints=RunConstraints(
+            max_planner_steps_per_round=3,
+        )), ExplorationState("run", bola_candidates=(route,)),
+    )
+    assert result.action is PlannerAction.CONTINUE
+    assert len(model.calls) == 1
+    assert result.intents[0].bola_candidate_id == route.candidate_id
+    assert route.url in result.intents[0].instructions
+    assert result.permission_requests == tuple(decision["permission_requests"])
+    assert executed == []  # planning grants no HTTP execution or approval
+
+
+@pytest.mark.parametrize("invalid", [
+    "unknown_candidate", "wrong_profile", "missing_pin_tool", "post",
+    "wildcard", "extra_grant", "duplicate_grant", "over_limit",
+])
+def test_initial_get_relative_route_keeps_structured_permission_checks(invalid):
+    route = BolaApiCandidate(
+        "bola_93c68ddd4f24772c", "GET",
+        "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "w-discover", "inventory", "bundle",
+    )
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "unused",
+    ) for name in ("http_request", "auth_context_handoff", "bola_pin_account_list"))
+
+    class NoReceipts:
+        def list_receipts(self, _run_id, _candidate_id):
+            return ()
+
+    valid = {
+        "action": "continue", "summary": "pin accounts", "intents": [{
+            "id": "collect", "profile_id": "bola_idor", "intent": "pin lists",
+            "task": "Collect lists", "instructions": "Use /api/accounts/{object}",
+            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
+            "max_steps": 12, "max_tool_calls": 10,
+            "bola_candidate_id": route.candidate_id,
+        }],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/accounts", "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/users/me", "max_calls": 2},
+        ],
+        "permission_intents": {"0": ["collect"], "1": ["collect"]},
+    }
+    bad = json.loads(json.dumps(valid))
+    if invalid == "unknown_candidate":
+        bad["intents"][0]["bola_candidate_id"] = "bola_0000000000000000"
+    elif invalid == "wrong_profile":
+        bad["intents"][0]["profile_id"] = "general"
+    elif invalid == "missing_pin_tool":
+        bad["intents"][0]["tools"].remove("bola_pin_account_list")
+    elif invalid == "post":
+        bad["permission_requests"][0]["method"] = "POST"
+    elif invalid == "wildcard":
+        bad["permission_requests"][0]["url"] = "https://bank.example/api/*"
+    elif invalid == "extra_grant":
+        bad["permission_requests"].append({
+            "tool": "http_request", "method": "GET",
+            "url": "https://bank.example/api/extra", "max_calls": 1,
+        })
+        bad["permission_intents"]["2"] = ["collect"]
+    elif invalid == "duplicate_grant":
+        bad["permission_requests"].append(dict(bad["permission_requests"][0]))
+        bad["permission_intents"]["2"] = ["collect"]
+    elif invalid == "over_limit":
+        bad["permission_requests"][0]["max_calls"] = 99
+    model = ScriptedClient([text(json.dumps(bad)), text(json.dumps(valid))])
+    result = Planner(model, registry, bola_list_registry=NoReceipts()).decide(
+        ObjectiveSpec("Check BOLA", constraints=RunConstraints(
+            max_planner_steps_per_round=3,
+        )), ExplorationState("run", bola_candidates=(route,)),
+    )
+    assert len(model.calls) == 2, invalid
+    assert result.action is PlannerAction.CONTINUE
+    assert result.intents[0].bola_candidate_id == route.candidate_id
+    assert route.url in result.intents[0].instructions
 
 
 def test_read_case_operator_denial_prevents_claim_and_worker_arm(tmp_path, monkeypatch):
@@ -392,7 +517,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
             "id": "verify_accounts", "profile_id": "bola_idor",
             "intent": "verify account object", "task": "Check selected GET",
             "instructions": (
-                            "Use https://bank.example/api/accounts/{object} "
+                            "Use observed /api/accounts/{object} "
                             "with observed IDs owner-id and own-id from owner_list "
                             "and requester_list only; "
                             "acquire owner and requester, capture baselines and cross GET, "
@@ -420,6 +545,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     assert result.action is PlannerAction.CONTINUE
     assert result.intents[0].bola_candidate_id == route.candidate_id
     assert all(request["method"] == "GET" for request in result.permission_requests)
+    assert route.url in result.intents[0].instructions
     assert route.url in model.calls[1][0][-1].content
     assert "Never guess IDs" in model.calls[1][0][-1].content
 

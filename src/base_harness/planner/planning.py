@@ -105,9 +105,8 @@ def _selected_get_issue(
     intent = matching[0]
     if decision.intents[0].id != intent.id:
         return "selected GET intent must be first so aggregate budget fitting cannot drop it"
-    if (intent.profile_id != "bola_idor" or not required.issubset(intent.tools)
-            or candidate.url not in intent.instructions):
-        return "selected GET intent needs bola_idor, required read tools, and exact route"
+    if intent.profile_id != "bola_idor" or not required.issubset(intent.tools):
+        return "selected GET intent needs bola_idor and required read tools"
     if "http_send" in intent.tools:
         return "selected GET intent cannot include http_send"
     if intent.max_steps < 8 or intent.max_tool_calls < 8:
@@ -167,16 +166,19 @@ def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
     required = {"http_request", "auth_context_handoff", "bola_pin_account_list"}
     if (decision.intents[0].id != intent.id or intent.profile_id != "bola_idor"
         or not required.issubset(intent.tools) or "http_send" in intent.tools
-        or candidate.url not in intent.instructions
         or intent.max_steps < 8 or intent.max_tool_calls < 8):
         return "selected GET list collection needs bounded bola_idor and pin tools"
     origin = urlsplit(candidate.url)
     root = f"{origin.scheme}://{origin.netloc}"
     expected = {root + "/api/accounts": 2, root + "/api/users/me": 2}
+    selected_requests = [
+        request for index, request in enumerate(decision.permission_requests)
+        if intent.id in decision.permission_intents.get(index, ())
+    ]
+    if len(selected_requests) != 2:
+        return "selected GET list collection needs exactly two narrow GET grants"
     grants = {}
-    for index, request in enumerate(decision.permission_requests):
-        if intent.id not in decision.permission_intents.get(index, ()):
-            continue
+    for request in selected_requests:
         if request["tool"] != "http_request" or request["method"] != "GET":
             return "selected GET list collection has non-read permission"
         grants[request["url"]] = request["max_calls"]
@@ -669,7 +671,10 @@ class Planner:
                     collection_candidate = initial_get or pending_get
                     decision = replace(decision, intents=tuple(
                         replace(intent, instructions=(
-                            intent.instructions + "\nCollect exact GET /api/users/me and "
+                            intent.instructions + "\nSelected GET BOLA candidate "
+                            f"{collection_candidate.candidate_id}; exact route "
+                            f"{collection_candidate.url}. "
+                            "Collect exact GET /api/users/me and "
                             "GET /api/accounts under each of the two separately acquired "
                             "accounts. Call bola_pin_account_list for each account using "
                             "this worker's identity and list transaction IDs. Pin before "
@@ -678,6 +683,9 @@ class Planner:
                         )) if intent.bola_candidate_id == collection_candidate.candidate_id
                         else intent for intent in decision.intents
                     ))
+                elif (pending_get is not None and decision.action is PlannerAction.CONTINUE
+                      and self._bola_list_registry is None):
+                    decision = _bind_get_case(decision, pending_get)
                 elif pending_get is not None and decision.action is not PlannerAction.CONTINUE:
                     decision = replace(decision, proposed_outcome="incomplete")
                 if event_sink is None:
