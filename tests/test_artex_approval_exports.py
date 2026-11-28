@@ -9,6 +9,7 @@ import httpx
 import pytest
 from test_approval_publication_roundtrip import _build_public_copies
 from test_approval_revision_view import _fixed_item_candidate
+from test_artex_published_report import portable_reader
 from test_read_runs import NODE, audit_codes, read_service, request, snapshot, web_service
 
 from base_harness.server import ServerConfig
@@ -110,6 +111,44 @@ def test_approval_attachments_match_frozen_bytes(tmp_path, gateway):
             "not_found",
         }
         assert snapshot(tmp_path) == before
+
+
+def test_portable_reader_verifies_approval_head_and_attachments(tmp_path):
+    copies, initial, correction, _ = _build_public_copies(tmp_path)
+    root = tmp_path / "reader"
+    root.mkdir()
+    database = _move_into_root(copies[0], root, initial.run)
+    path = f"/runs/{initial.run}/report/revisions"
+    before = snapshot(tmp_path)
+    with portable_reader(root) as (api, _), httpx.Client(base_url=api, trust_env=False) as client:
+        listing = client.get(path).json()
+        assert listing["latest_only"] is True
+        assert [row["revision"] for row in listing["revisions"]] == [correction.revision]
+        formats = {"json": correction.json_blob, "markdown": correction.markdown_blob}
+        for fmt, expected in formats.items():
+            response = client.get(f"{path}/{correction.revision}/published/{fmt}")
+            assert response.status_code == 200, response.text
+            assert response.content == expected
+    assert snapshot(tmp_path) == before
+
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE archive SET head=NULL")
+        db.execute("DELETE FROM public_reports")
+    before = snapshot(tmp_path)
+    with portable_reader(root) as (api, _), httpx.Client(base_url=api, trust_env=False) as client:
+        for suffix in ("", "/1/published/json", "/1/published/markdown"):
+            response = client.get(path + suffix)
+            assert response.status_code == 422
+            assert response.json()["error"]["code"] == "revision_unreadable"
+    assert snapshot(tmp_path) == before
+
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE runs SET current=NULL, cutoff=NULL")
+        db.execute("DELETE FROM decisions")
+    with portable_reader(root) as (api, _), httpx.Client(base_url=api, trust_env=False) as client:
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.json() == {"run_id": initial.run, "latest_only": True, "revisions": []}
 
 
 @pytest.mark.parametrize(

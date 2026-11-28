@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { publishedConclusion, revisionNumbers } from "../lib/report-view.mjs";
+import { publishedConclusion, reportError, revisionNumbers } from "../lib/report-view.mjs";
 
 const runId = "007";
 const seed = {
@@ -28,6 +28,16 @@ test("history keeps zero and declines duplicate, foreign or malformed registrati
   for (const rows of [[row(0), row(0)], [row("0")], [row(10000)], [{ ...row(0), run_id: "7" }]]) {
     assert.equal(revisionNumbers(history(rows), runId), null);
   }
+});
+
+test("latest-only history admits an empty list or a single registered SQLite head", () => {
+  const row = (revision) => ({ run_id: runId, revision, registered: true });
+  const head = (revisions) => ({ run_id: runId, latest_only: true, revisions });
+  assert.deepEqual(revisionNumbers(head([]), runId), []);
+  assert.deepEqual(revisionNumbers(head([row(0)]), runId), [0]);
+  assert.deepEqual(revisionNumbers(head([row(1)]), runId), [1]);
+  assert.equal(revisionNumbers(head([row(0), row(1)]), runId), null);
+  assert.match(reportError({ status: 501, code: "revision_unavailable" }), /파일 기반/);
 });
 
 test("published conclusions check identity, schema and settlement before confirming a verdict", () => {

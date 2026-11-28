@@ -15,6 +15,10 @@ from typing import Any
 from base_harness.errors import RevisionReadError
 from base_harness.original_receipts import reference_record
 from base_harness.redaction import sanitize_output
+from base_harness.run_db import (
+    APPROVAL_WORKFLOW_VERSION,
+    sqlite_revision_ruleset,
+)
 
 from .exporter import EXPORT_SCHEMA_VERSION
 from .reporter import (
@@ -350,6 +354,23 @@ def _validate_revision_identity(raw: dict, run_id: str, revision: int) -> str:
     return expected
 
 
+def _verified_original_reference(raw, run_id, receipt_public_key):
+    if "original_evidence" not in raw:
+        return None
+    reference = raw["original_evidence"]
+    if not isinstance(reference, dict) or "ids" not in reference:
+        raise _invalid()
+    try:
+        checked = reference_record(
+            run_id, reference["ids"], reference.get("reason"), receipt_public_key
+        )
+    except ValueError as exc:
+        raise RevisionReadError(422, "original_reference_unverifiable") from exc
+    if reference != checked:
+        raise _invalid()
+    return checked
+
+
 def _view(
     data: bytes,
     meta: dict,
@@ -361,19 +382,7 @@ def _view(
     revision, run_id = meta["revision"], meta["run_id"]
     raw = _decode_json(data)
     expected = _validate_revision_identity(raw, run_id, revision)
-
-    if "original_evidence" in raw:
-        reference = raw["original_evidence"]
-        if not isinstance(reference, dict) or "ids" not in reference:
-            raise _invalid()
-        try:
-            checked = reference_record(
-                run_id, reference["ids"], reference.get("reason"), receipt_public_key
-            )
-        except ValueError as exc:
-            raise RevisionReadError(422, "original_reference_unverifiable") from exc
-        if reference != checked:
-            raise _invalid()
+    _verified_original_reference(raw, run_id, receipt_public_key)
     _strings(
         raw,
         "note",
@@ -496,10 +505,7 @@ def _file_error(exc: OSError) -> RevisionReadError:
 
 @contextmanager
 def _sqlite_revision_snapshot(archive):
-    from base_harness.run_db import APPROVAL_WORKFLOW_VERSION
     from base_harness.settlement import VERSION as V2_RULESET
-
-    from .approval_revision_read import sqlite_revision_ruleset
 
     with archive.connect(private_read=True) as db:
         if not db.in_transaction:
@@ -512,8 +518,6 @@ def _sqlite_revision_snapshot(archive):
 
 def load_archive_revision_history(archive):
     """Use the structured approval snapshot while preserving the legacy CLI metadata."""
-    from base_harness.run_db import APPROVAL_WORKFLOW_VERSION
-
     from .approval_revision_read import read_approval_revision_history
 
     with _sqlite_revision_snapshot(archive) as (db, ruleset):
@@ -521,6 +525,23 @@ def load_archive_revision_history(archive):
             return read_approval_revision_history(db)
     rows = archive.history(archive.run_id())
     return {"current_revision": rows[-1]["revision"] if rows else None, "revisions": rows}
+
+
+def verified_archive_report(data, raw_meta, run_id, revision, receipt_public_key):
+    """Check the registered SQLite JSON's identity, provenance and original reference."""
+    if raw_meta is None:
+        raise _invalid()
+    meta = _decode_json(raw_meta)
+    if meta.get("run_id") != run_id or (
+        type(meta.get("revision")) is not int or meta["revision"] != revision
+    ):
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    _strings(meta, "created_at", "note")
+    raw = _decode_json(data)
+    _validate_revision_identity(raw, run_id, revision)
+    reference = _verified_original_reference(raw, run_id, receipt_public_key)
+    _prepare_owned_records(raw, run_id)
+    return raw, reference
 
 
 def load_revision_view(
@@ -539,7 +560,7 @@ def load_revision_view(
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
-        from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, NAME, RunDB
+        from base_harness.run_db import MAX_REPORT, NAME, RunDB
 
         from .approval_revision_read import read_approval_revision_view
 

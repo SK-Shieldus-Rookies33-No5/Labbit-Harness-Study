@@ -15,17 +15,27 @@ from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import (
     _archive_head,
     read_verified_approval_revision,
-    sqlite_revision_ruleset,
 )
 from base_harness.report.approval_work_projection import _ITEM_FIELDS
-from base_harness.report.publication_markdown import validate_approval_correction_markdown
-from base_harness.report.reporter import load_report_history
+from base_harness.report.publication_markdown import (
+    validate_approval_correction_markdown,
+    validate_v2_publication_markdown,
+)
+from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION, load_report_history
 from base_harness.report.revision_view import (
     _json_equal,
     _sqlite_revision_snapshot,
     load_revision_view,
+    verified_archive_report,
 )
-from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, RunDB, RunReportNotPublished
+from base_harness.run_db import (
+    APPROVAL_WORKFLOW_VERSION,
+    MAX_EVENT,
+    MAX_REPORT,
+    RunDB,
+    RunReportNotPublished,
+    sqlite_revision_ruleset,
+)
 from base_harness.server import ServerConfig
 from base_harness.server.readonly import LocalReadOnlyRunServer, is_readable_run_id
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
@@ -38,6 +48,7 @@ from base_harness.types import (
     RunLifecycleStatus,
     RunSnapshot,
     objective_exit_code,
+    to_jsonable,
 )
 
 _APPROVAL_REPORT_FIELDS = frozenset(
@@ -118,6 +129,76 @@ def _read_approval_attachment(archive_for, run_id, revision, fmt, *, limit):
         if sqlite_revision_ruleset(db) != APPROVAL_WORKFLOW_VERSION:
             return None
         return _verified_approval_attachment(db, run_id, revision, fmt, min(limit, MAX_REPORT))
+
+
+def _read_portable_attachment(
+    receipt_public_key, archive, db, ruleset, run_id, revision, fmt, *, limit,
+):
+    limit = min(limit, MAX_REPORT)
+    if ruleset == APPROVAL_WORKFLOW_VERSION:
+        return _verified_approval_attachment(db, run_id, revision, fmt, limit), None, None
+
+    sql = (
+        "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
+        "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
+        "CASE WHEN typeof(json)='blob' THEN length(json) END"
+    )
+    params = (MAX_EVENT, limit)
+    if fmt == "markdown":
+        sql += (
+            ", CASE WHEN typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END, "
+            "CASE WHEN typeof(markdown)='blob' THEN length(markdown) END"
+        )
+        params += (limit,)
+    row = db.execute(
+        sql + " FROM main.public_reports WHERE revision=?", (*params, revision),
+    ).fetchone()
+    if row is None:
+        raise RevisionReadError(404, "revision_not_found")
+    raw_meta, json_blob, json_size, *markdown = row
+    content, content_size = markdown or (json_blob, json_size)
+    if any(size is not None and size > limit for size in (json_size, content_size)):
+        raise RevisionReadError(413, "export_too_large")
+    if json_blob is None or content is None:
+        raise RevisionReadError(422, "revision_unreadable")
+
+    report, ref = verified_archive_report(json_blob, raw_meta, run_id, revision, receipt_public_key)
+
+    def load_result():
+        result = archive.result(run_id, revision=revision, _db=db)
+        decision = to_jsonable(result.settlement)
+        if (
+            not isinstance(decision, dict)
+            or decision.get("run") != run_id
+            or decision.get("version") != ruleset
+        ):
+            raise ValueError("invalid archive settlement")
+        # The writer projects the ledger decision before embedding it in either format.
+        public_decision = sanitize_output(decision)
+        if "settlement" in report and not _json_equal(report["settlement"], public_decision):
+            raise ValueError("publication settlement does not match the public archive decision")
+        detailed = report["schema_version"] == REPORT_REVISION_SCHEMA_VERSION
+        has_correction = "operator_correction" in report
+        corrected = has_correction or (not detailed and revision > 0)
+        if corrected and (
+            not decision.get("parent")
+            or (
+                has_correction
+                and not _json_equal(
+                    report["operator_correction"],
+                    {"parent": decision["parent"], "reason": public_decision["reason"]},
+                )
+            )
+        ):
+            raise ValueError("invalid publication correction")
+        if fmt == "markdown":
+            validate_v2_publication_markdown(
+                content, run_id, revision, detailed=detailed,
+                correction=public_decision if corrected else None,
+            )
+        return result
+
+    return content, load_result, ref
 
 
 def _verified_approval_attachment(db, run_id, revision, fmt, limit):
@@ -293,6 +374,7 @@ def main(argv=None):
             manager,
             port=args.port,
             read_approval_attachment=partial(_read_approval_attachment, manager.archive),
+            read_portable_attachment=partial(_read_portable_attachment, args.receipt_public_key),
         ) as server:
             print(server.url, flush=True)
             stopped.wait()

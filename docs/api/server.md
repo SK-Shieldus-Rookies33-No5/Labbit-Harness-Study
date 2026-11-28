@@ -1,6 +1,6 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-27 13:26 KST (UTC+09:00)
+수정 일시: 2026-11-27 14:53 KST (UTC+09:00)
 
 현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
@@ -166,6 +166,37 @@ fields denote an unchecked archive. Clients can use the revision GET to check a 
 archive. A missing, replaced or damaged archive remains listed until its registration changes.
 The built-in manager also returns `run_loaded`. After restart a stored report can be available
 while its execution-status endpoint returns 404.
+
+The standalone `read_runs` server checks directory-read support at startup. Where the
+directory primitives are unavailable, the list includes `"latest_only": true`. The server
+reads the publication head recorded by the publisher in `run.sqlite3` and returns a single
+row with `run_id`, `revision`, `registered: true`, `readable: null`, and
+`unreadable_reason: null`. A consistent unpublished archive returns an empty list.
+The viewer opens the listed revision directly and hides the revision picker.
+
+In that mode the reader validates the archive identity, supported ruleset and head before
+using the SQLite registration. A mismatched run ID returns `409 revision_identity_mismatch`,
+an unsupported version returns `422 revision_schema_unsupported`, and an inconsistent head
+returns `422 revision_unreadable`. Unsafe paths return `403 unsafe_revision_path`.
+Unreadable SQLite databases return `500 internal_error`, and temporary contention or a
+standalone archive with sidecars returns `503 traffic_store_busy`. An unknown run returns
+`404 run_not_found`, a recognized file-only history returns `501 revision_unavailable`, and
+a custom manager without a SQLite archive lookup returns `501 not_implemented`.
+
+The standalone server still serves explicitly requested registered SQLite publications
+through `published/json` and `published/markdown`. It checks the selected report and
+decision in the same snapshot. For v2 publications, both formats use the selected JSON
+to verify original references with the configured Ed25519 public key or to verify a
+declared absence reason. The selected JSON determines the Markdown format. A detailed
+report must identify its run and revision exactly once in its metadata table. A correction
+keeps the original format and ends with the publisher's correction block. The reader checks
+the revision, parent and corrected decision IDs, outcome, exit code and reason against the
+selected publication. It validates the stored decision before applying the publisher's public
+projection to compare the JSON settlement, correction metadata and Markdown footer. Ordinary
+reports can contain similar headings in their body.
+Approval attachments retain their publication and decision checks. The structured revision
+URL returns `501 revision_unavailable` in this mode. The standalone server's route allowlist
+returns `404` for item and trace export URLs.
 
 ### Stored revision and item GETs
 

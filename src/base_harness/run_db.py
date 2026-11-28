@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hmac
 import json
 import os
@@ -12,7 +13,7 @@ import stat
 import struct
 import tempfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,6 +32,9 @@ from base_harness.settlement import (
     SETTLEMENT_SCHEMA_STATEMENTS,
     IntegrityError,
 )
+from base_harness.settlement import (
+    VERSION as V2_RULESET,
+)
 from base_harness.sqlite_snapshot import copy_wal_snapshot
 from base_harness.traffic.store import (
     APPROVAL_WORKFLOW_VERSION,
@@ -46,6 +50,62 @@ MAX_EVENT = 1 << 20
 _SQLITE_WAIT_SECONDS = 5.0
 MAX_BACKUP = 4 << 30
 _PUBLICATION = ContextVar("archive_publication", default=None)
+
+
+# Capture the reader's primitives before instrumentation can wrap os.open.
+REVISION_DIRECTORY_READ_SUPPORTED = (
+    all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
+    and os.open in os.supports_dir_fd
+)
+
+
+def sqlite_revision_ruleset(db, *, expected_run=None):
+    """Resolve an explicit ruleset, preserving archives without the legacy column."""
+    columns = {row[1] for row in db.execute("PRAGMA main.table_info(runs)")}
+    if not {"run", "version"} <= columns:
+        return None
+    if expected_run is not None and db.execute(
+        "SELECT 1 FROM main.runs WHERE run IS NOT ? COLLATE BINARY LIMIT 1", (expected_run,),
+    ).fetchone():
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    row = db.execute(
+        "SELECT r.version FROM main.archive AS a JOIN main.runs AS r "
+        "ON r.run=a.run COLLATE BINARY WHERE a.singleton=1",
+    ).fetchone()
+    if row is not None:
+        if expected_run is not None and not isinstance(row[0], str):
+            raise RevisionReadError(422, "revision_schema_unsupported")
+        return row[0]
+    if db.execute(
+        "SELECT 1 FROM main.runs WHERE version=? LIMIT 1", (APPROVAL_WORKFLOW_VERSION,),
+    ).fetchone():
+        raise RevisionReadError(422, "revision_unreadable")
+    return None
+
+
+def archive_revision_head(db, run):
+    row = db.execute("SELECT run,version,head FROM main.archive WHERE singleton=1").fetchone()
+    if row is None:
+        raise RevisionReadError(422, "revision_unreadable")
+    owner, version, head = row
+    if run is not None and owner != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    if type(version) is not int or version != VERSION:
+        raise RevisionReadError(422, "revision_schema_unsupported")
+    if not isinstance(owner, str) or not owner or (
+        head is not None and (type(head) is not int or not 0 <= head <= 9999)
+    ):
+        raise RevisionReadError(422, "revision_unreadable")
+    return owner, head
+
+
+def check_unpublished_approval(db, run):
+    pointers = db.execute("SELECT current,cutoff FROM main.runs WHERE run=?", (run,))
+    if pointers.fetchone() != (None, None) or any(
+        db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone()
+        for table in ("public_reports", "decisions")
+    ):
+        raise RevisionReadError(422, "revision_unreadable")
 
 
 def validate_revision_traffic_schema(db):
@@ -752,6 +812,19 @@ class RunReportNotPublished(KeyError):
     """The archive exists and its current publication head is empty."""
 
 
+class _UnsafeRunDatabasePath(ValueError):
+    pass
+
+
+def _revision_path_stat(path, accepts):
+    info = path.lstat()
+    if not accepts(info.st_mode) or getattr(info, "st_file_attributes", 0) & (
+        stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise _UnsafeRunDatabasePath("unsafe run database path")
+    return info.st_dev, info.st_ino
+
+
 class RunDB:
     def __init__(self, path, *, live=False, standalone=False):
         self.path = Path(path)
@@ -763,6 +836,61 @@ class RunDB:
             os.path.lexists(f"{self.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
         )
 
+    def _check_revision_path(self, *, legacy_available=False):
+        identity = [
+            _revision_path_stat(parent, stat.S_ISDIR)
+            for parent in reversed(self.path.absolute().parents)
+        ]
+        try:
+            identity.append(_revision_path_stat(self.path, stat.S_ISREG))
+        except FileNotFoundError:
+            if legacy_available:
+                revisions = self.path.parent / "revisions"
+                _revision_path_stat(revisions, stat.S_ISDIR)
+                _revision_path_stat(revisions / "report.history.json", stat.S_ISREG)
+                raise RevisionReadError(501, "revision_unavailable") from None
+            raise
+        for suffix in ("-wal", "-shm", "-journal"):
+            with suppress(FileNotFoundError):
+                _revision_path_stat(Path(f"{self.path}{suffix}"), stat.S_ISREG)
+        return identity
+
+    @contextmanager
+    def revision_snapshot(self, run, *, consider_legacy=False):
+        """Read the SQLite publication registration without opening revision directories."""
+        try:
+            path_identity = self._check_revision_path(legacy_available=consider_legacy)
+            with self.connect(private_read=True) as db:
+                if not db.in_transaction:
+                    db.execute("BEGIN")
+                _, head = archive_revision_head(db, run)
+                ruleset = sqlite_revision_ruleset(db, expected_run=run)
+                if ruleset not in (None, V2_RULESET, APPROVAL_WORKFLOW_VERSION):
+                    raise RevisionReadError(422, "revision_schema_unsupported")
+                if head is None and ruleset == APPROVAL_WORKFLOW_VERSION:
+                    check_unpublished_approval(db, run)
+                registered = db.execute(
+                    "SELECT revision FROM main.public_reports ORDER BY revision DESC LIMIT 1"
+                ).fetchone()
+                expected = None if head is None else (head,)
+                if registered != expected or (
+                    registered is not None and type(registered[0]) is not int
+                ):
+                    raise RevisionReadError(422, "revision_unreadable")
+                yield db, ruleset, head
+            if self._check_revision_path() != path_identity:
+                raise TrafficStoreBusy("archive replaced during report read")
+        except _UnsafeRunDatabasePath as exc:
+            raise RevisionReadError(403, "unsafe_revision_path") from exc
+        except FileNotFoundError as exc:
+            raise RevisionReadError(404, "run_not_found") from exc
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+                raise RevisionReadError(403, "unsafe_revision_path") from exc
+            raise RevisionReadError(500, "internal_error") from exc
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            raise RevisionReadError(500, "internal_error") from exc
+
     @contextmanager
     def connect(self, *, write=False, live=False, private_read=False, deadline=None):
         if self._standalone and (write or live or self.live):
@@ -772,13 +900,13 @@ class RunDB:
             yield active
             return
         if self.path.parent.is_symlink() or self.path.is_symlink():
-            raise ValueError("unsafe run database path")
+            raise _UnsafeRunDatabasePath("unsafe run database path")
         if self._standalone and self._has_sidecars():
             raise TrafficStoreBusy("standalone archive snapshot required")
         if not self._standalone and any(
             Path(f"{self.path}{suffix}").is_symlink() for suffix in ("-wal", "-shm", "-journal")
         ):
-            raise ValueError("unsafe run database path")
+            raise _UnsafeRunDatabasePath("unsafe run database path")
         journal = Path(f"{self.path}-journal")
         try:
             journal_size = journal.stat().st_size
@@ -1375,7 +1503,7 @@ class RunDB:
                 validate_revision_traffic_schema(db)
             return row[1]
 
-    def result(self, run, *, revision=None):
+    def result(self, run, *, revision=None, _db=None):
         """Rehydrate only public value objects; never restore executable workers or file handles."""
         from dataclasses import fields, is_dataclass
         from enum import Enum
@@ -1408,7 +1536,7 @@ class RunDB:
 
         # Select report and verdict from the same read snapshot. A past revision
         # must never borrow a later operator correction from the current head.
-        with self.connect() as db:
+        with (self.connect() if _db is None else nullcontext(_db)) as db:
             if not db.in_transaction:
                 db.execute("BEGIN")
             self.identity(db, run)

@@ -856,16 +856,25 @@ class RunManager:
             raise EngineError(f"unknown run_id: {run_id}")
         return entry
 
-    def archive(self, run_id):
+    def _archive_location(self, run_id):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id):
             raise EngineError("invalid run identifier")
         with self._table_lock:
             entry = self._runs.get(run_id)
             mounted = self._archives.get(run_id)
         path = mounted or (entry.run_dir if entry else self._out_dir / run_id) / NAME
+        return path, entry is not None, mounted is not None
+
+    def archive(self, run_id):
+        path, live, _ = self._archive_location(run_id)
         if not path.is_file():
             raise EngineError(f"unknown run_id: {run_id}")
-        return RunDB(path, live=entry is not None, standalone=self._read_only)
+        return RunDB(path, live=live, standalone=self._read_only)
+
+    def report_archive(self, run_id):
+        """Locate the configured SQLite report and identify earlier file-only runs."""
+        path, live, mounted = self._archive_location(run_id)
+        return RunDB(path, live=live, standalone=self._read_only), not mounted
 
     def mount_archive(self, database: Path) -> str:
         """Mount a copied DB read-only by its own recorded ID, irrespective of filename."""

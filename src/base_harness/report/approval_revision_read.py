@@ -6,11 +6,12 @@ from contextlib import contextmanager
 from base_harness.errors import RevisionReadError
 from base_harness.redaction import sanitize_output
 from base_harness.run_db import (
-    APPROVAL_WORKFLOW_VERSION,
     MAX_EVENT,
-    VERSION,
+    archive_revision_head,
+    check_unpublished_approval,
     validate_revision_traffic_schema,
 )
+from base_harness.run_db import sqlite_revision_ruleset as sqlite_revision_ruleset
 from base_harness.settlement import digest
 
 from .approval_validation import (
@@ -32,24 +33,6 @@ from .approval_validation import (
 from .revision_view import _META_DEFAULTS, _decode_json, _invalid, _strings
 
 _HISTORY_SCHEMA = 2
-
-
-def sqlite_revision_ruleset(db):
-    """Resolve an explicit ruleset, preserving archives without the legacy column."""
-    columns = {row[1] for row in db.execute("PRAGMA main.table_info(runs)")}
-    if not {"run", "version"} <= columns:
-        return None
-    row = db.execute(
-        "SELECT r.version FROM main.archive AS a JOIN main.runs AS r "
-        "ON r.run=a.run COLLATE BINARY WHERE a.singleton=1",
-    ).fetchone()
-    if row is not None:
-        return row[0]
-    if db.execute("SELECT 1 FROM main.runs WHERE version=? LIMIT 1", (
-        APPROVAL_WORKFLOW_VERSION,
-    )).fetchone():
-        raise _invalid()
-    return None
 
 
 def _check_identity(record, run, revision):
@@ -74,25 +57,9 @@ def _metadata(raw, run, revision):
 
 
 def _archive_head(db, run):
-    row = db.execute("SELECT run,version,head FROM main.archive WHERE singleton=1").fetchone()
-    if row is None:
-        raise _invalid()
-    owner, version, head = row
-    if run is not None and owner != run:
-        raise RevisionReadError(409, "revision_identity_mismatch")
-    if version != VERSION:
-        raise RevisionReadError(422, "revision_schema_unsupported")
-    if not isinstance(owner, str) or not owner:
-        raise _invalid()
-    if head is not None and (type(head) is not int or not 0 <= head <= 9999):
-        raise _invalid()
+    owner, head = archive_revision_head(db, run)
     if head is None:
-        pointers = db.execute("SELECT current,cutoff FROM main.runs WHERE run=?", (owner,))
-        if pointers.fetchone() != (None, None) or any(
-            db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone()
-            for table in ("public_reports", "decisions")
-        ):
-            raise _invalid()
+        check_unpublished_approval(db, owner)
     return owner, head
 
 

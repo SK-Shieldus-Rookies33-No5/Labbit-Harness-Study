@@ -1732,9 +1732,16 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             raise _HttpApiError(404, "revision_not_found", "report unavailable") from None
         if candidate is not None and candidate != content:
             raise _HttpApiError(500, "invalid_export", "unreadable export")
+        self._verify_published(fmt, content, lambda: archive.result(run_id, revision=number))
+        ctype, suffix = ("application/json", "json") if fmt == "json" else ("text/markdown", "md")
+        label = run_id if revision is None else f"{run_id}.rev-{revision:04d}"
+        self._send_attachment(content, ctype + "; charset=utf-8", f"{label}.{suffix}")
+
+    def _verify_published(self, fmt, content, load_result, **verification):
         try:
-            result = archive.result(run_id, revision=number)
-            clean, _, _ = self._prepare_served_export(ExportFormat(fmt), content, result)
+            clean, _, _ = self._prepare_served_export(
+                ExportFormat(fmt), content, load_result(), **verification,
+            )
             # JSON formatting belongs to the publication. Check the public projection
             # semantically, and return the original bytes only if nothing needed removing.
             unchanged = (
@@ -1753,9 +1760,6 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             RecursionError,
         ) as exc:
             raise _HttpApiError(500, "invalid_export", "unreadable export") from exc
-        ctype, suffix = ("application/json", "json") if fmt == "json" else ("text/markdown", "md")
-        label = run_id if revision is None else f"{run_id}.rev-{revision:04d}"
-        self._send_attachment(content, ctype + "; charset=utf-8", f"{label}.{suffix}")
 
     def _send_attachment(self, safe_bytes: bytes, ctype: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)
@@ -1815,7 +1819,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         return reader(run_id, number)["report"]["original_evidence"]
 
     def _prepare_served_export(
-        self, fmt: ExportFormat, raw_bytes: bytes, result: EngineRunResult
+        self, fmt: ExportFormat, raw_bytes: bytes, result: EngineRunResult, *,
+        verified_revision: int | None = None, verified_reference: dict | None = None,
     ) -> tuple[bytes, str, str]:
         try:
             if fmt is ExportFormat.CSV:
@@ -1834,11 +1839,22 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 if not lines or expected_identity.get(lines[0]) not in lines[1:8]:
                     raise ValueError("unknown Markdown report")
                 rows = [line for line in lines if line.startswith("| 별도 보관 원본 참조 |")]
-                if rows and rows != ["| 별도 보관 원본 참조 | 제출 참조 없음 |"]:
+                has_reference = verified_reference and (
+                    verified_reference["ids"] or verified_reference.get("reason")
+                )
+                if has_reference or (rows and rows != ["| 별도 보관 원본 참조 | 제출 참조 없음 |"]):
                     number = re.search(r"^\| 개정 번호 \| ([0-9]{1,4}) \|$", source, re.MULTILINE)
-                    if number is None:
+                    if number is None or (
+                        verified_revision is not None and int(number[1]) != verified_revision
+                    ):
                         raise ValueError("missing revision number for original evidence")
-                    ref = self._saved_original_reference(result.run_id, int(number[1]))
+                    ref = (
+                        self._saved_original_reference(result.run_id, int(number[1]))
+                        if verified_revision is None
+                        else verified_reference
+                    )
+                    if ref is None:
+                        raise ValueError("unverified original evidence reference")
                     ids = ", ".join(f"`{v}`" for v in ref["ids"]) or ref.get(
                         "reason", "제출 참조 없음"
                     )
@@ -1859,11 +1875,14 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     ref = doc["original_evidence"]
                     if not isinstance(ref, dict):
                         raise ValueError("invalid original evidence reference")
-                    expected = (
-                        self._saved_original_reference(result.run_id, doc.get("revision"))
-                        if ref.get("ids")
-                        else reference_record(result.run_id, [], ref.get("reason"), None)
-                    )
+                    if verified_revision is not None:
+                        expected = verified_reference
+                    elif ref.get("ids"):
+                        expected = self._saved_original_reference(
+                            result.run_id, doc.get("revision"),
+                        )
+                    else:
+                        expected = reference_record(result.run_id, [], ref.get("reason"), None)
                     if ref != expected:
                         raise ValueError("unverified original evidence reference")
                 data = (

@@ -1,6 +1,9 @@
-"""Shared decision anchors and approval report Markdown checks."""
+"""Shared decision anchors and published report Markdown checks."""
 
 import re
+
+from base_harness.redaction import sanitize_output_text
+from base_harness.types import ObjectiveOutcome, objective_exit_code
 
 _ANCHORS = (
     ("outcome", "- **목표 결과:**", ""),
@@ -9,6 +12,14 @@ _ANCHORS = (
     ("decision", "| 판정 |", " |"),
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_REVISION_FIELD = re.compile(r"^[ \t]*\|?[ \t]*(실행 ID|개정 번호)[ \t]*\|")
+_V2_CORRECTION_FOOTER = re.compile(
+    r"\n## 운영자 정정 · [0-9]{1,4}\n\n"
+    r"- 이전 판정: `[0-9a-f]{64}`\n"
+    r"- 정정 판정: `[0-9a-f]{64}` · `[a-z_]+`\n"
+    r"- 종료 코드: `[0-9]+`\n"
+    r"- 정정 사유: [^\n]*\n\Z"
+)
 
 
 def decision_header_lines(lines):
@@ -42,6 +53,52 @@ def _visible_rows(lines):
             fence = marker[1]
         else:
             yield index, line.rstrip(" \t")
+
+
+def validate_v2_publication_markdown(markdown, run, revision, *, detailed, correction):
+    """Match the selected JSON publication's Markdown form and metadata."""
+    lines = markdown.decode("utf-8").splitlines()
+    heading = "# 반복 탐색 상세 보안 보고서" if detailed else "# 반복 탐색 보고서"
+    if not lines or lines[0] != heading:
+        raise ValueError("Markdown form does not match the selected publication")
+    visible = [line for _, line in _visible_rows(lines)]
+    if detailed:
+        expected = {
+            "실행 ID": f"| 실행 ID | `{run}` |",
+            "개정 번호": f"| 개정 번호 | {revision} |",
+        }
+        seen = set()
+        table_started = table_ended = False
+        for _, line in decision_header_lines(visible):
+            if line.startswith("|"):
+                table_started = True
+            elif table_started:
+                table_ended = True
+            if (field := _REVISION_FIELD.match(line)) is not None:
+                name = field[1]
+                if table_ended or name in seen or line != expected[name]:
+                    raise ValueError("invalid Markdown revision metadata")
+                seen.add(name)
+        if seen != expected.keys():
+            raise ValueError("missing Markdown revision metadata")
+    # The writer appends this block after the report body. Titles in the body are free text.
+    ending = "\n".join(lines[-7:]) + "\n"
+    footer = _V2_CORRECTION_FOOTER.fullmatch(ending)
+    if correction is None:
+        if footer is not None:
+            raise ValueError("unexpected Markdown correction footer")
+        return
+    outcome = ObjectiveOutcome(correction["objective_outcome"])
+    reason = " ".join(sanitize_output_text(correction["reason"]).splitlines())
+    expected_footer = (
+        f"\n## 운영자 정정 · {revision}\n\n"
+        f"- 이전 판정: `{correction['parent']}`\n"
+        f"- 정정 판정: `{correction['id']}` · `{outcome.value}`\n"
+        f"- 종료 코드: `{objective_exit_code(outcome)}`\n"
+        f"- 정정 사유: {reason}\n"
+    )
+    if footer is None or ending != expected_footer:
+        raise ValueError("Markdown correction footer does not match the selected publication")
 
 
 def validate_approval_markdown(markdown, decision, revision):

@@ -9,8 +9,8 @@ from functools import partial
 from urllib.parse import unquote_plus
 
 from base_harness.engine import RunManager
-from base_harness.errors import TrafficStoreBusy
-from base_harness.run_db import RunReportNotPublished
+from base_harness.errors import RevisionReadError, TrafficStoreBusy
+from base_harness.run_db import REVISION_DIRECTORY_READ_SUPPORTED, RunDB, RunReportNotPublished
 from base_harness.types import RunLifecycleStatus
 
 from .api import _RUN_ID_RE, LocalRunServer, ServerConfig, _HttpApiError, _RunHttpHandler
@@ -100,8 +100,13 @@ def _archive_stamp(path):
 
 
 class _ReadOnlyRunHandler(_RunHttpHandler):
-    def __init__(self, *args, read_approval_attachment=None):
+    def __init__(
+        self, *args, revision_files=True, read_approval_attachment=None,
+        read_portable_attachment=None,
+    ):
+        self._revision_files = revision_files
         self._read_approval_attachment = read_approval_attachment
+        self._read_portable_attachment = read_portable_attachment
         super().__init__(*args)
 
     def parse_request(self) -> bool:
@@ -139,6 +144,8 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
             query in _STATUS_QUERIES if path == "/runs" else _valid_query(query, resource)
         ):
             return self._deny(400, "invalid_query_param", "query is not allowed")
+        if not self._revision_files and re.fullmatch(r"report/revisions/[0-9]+", resource or ""):
+            return self._deny(501, "revision_unavailable", "revision files unsupported")
         return True
 
     def _handle_get_snapshot(self, run_id, query):
@@ -147,7 +154,59 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
     def _handle_get_events(self, run_id, query):
         return _archive_read(super()._handle_get_events, run_id, query)
 
+    def _report_archive(self, run_id):
+        manager = self.server.manager
+        if type(manager) is RunManager:
+            return manager.report_archive(run_id)
+        lookup = getattr(manager, "archive", None)
+        if not callable(lookup):
+            raise NotImplementedError("public archive not configured")
+        archive = _archive_read(lookup, run_id)
+        if not isinstance(archive, RunDB):
+            raise NotImplementedError("SQLite public archive not configured")
+        return archive, False
+
+    def _handle_report_revisions(self, run_id, query):
+        if self._revision_files:
+            return super()._handle_report_revisions(run_id, query)
+        self._require_query(query)
+        archive, consider_legacy = self._report_archive(run_id)
+        with archive.revision_snapshot(run_id, consider_legacy=consider_legacy) as (_, _, head):
+            rows = [] if head is None else [{
+                "run_id": run_id, "revision": head, "registered": True,
+                "readable": None, "unreadable_reason": None,
+            }]
+        self._send_json(200, {"run_id": run_id, "latest_only": True, "revisions": rows})
+
     def _send_published(self, run_id, fmt, revision=None, *, candidate=None):
+        if (
+            not self._revision_files
+            and revision is not None
+            and fmt in _PUBLISHED_FORMATS
+            and candidate is None
+        ):
+            reader = self._read_portable_attachment
+            if reader is None:
+                raise NotImplementedError("SQLite public attachment reader not configured")
+            archive, consider_legacy = self._report_archive(run_id)
+            with archive.revision_snapshot(run_id, consider_legacy=consider_legacy) as (
+                db, ruleset, head,
+            ):
+                if head is None or revision > head:
+                    raise RevisionReadError(404, "revision_not_found")
+                content, load_result, ref = reader(
+                    archive, db, ruleset, run_id, revision, fmt,
+                    limit=self.server.config.max_export_bytes,
+                )
+                if load_result is not None:
+                    self._verify_published(
+                        fmt, content, load_result,
+                        verified_revision=revision, verified_reference=ref,
+                    )
+            mime, suffix = _PUBLISHED_FORMATS[fmt]
+            filename = f"{run_id}.rev-{revision:04d}.{suffix}"
+            self._send_attachment(content, f"{mime}; charset=utf-8", filename)
+            return
         reader = self._read_approval_attachment
         if reader and revision is not None and fmt in _PUBLISHED_FORMATS and candidate is None:
             content = reader(run_id, revision, fmt, limit=self.server.config.max_export_bytes)
@@ -276,8 +335,14 @@ class LocalReadOnlyRunServer(LocalRunServer):
 
     _handler_class = _ReadOnlyRunHandler
 
-    def __init__(self, manager: RunManager, *, port: int, read_approval_attachment=None):
+    def __init__(
+        self, manager: RunManager, *, port: int, read_approval_attachment=None,
+        read_portable_attachment=None,
+    ):
         super().__init__(manager, ServerConfig(port=port, owns_manager=True))
         self._handler_class = partial(
-            _ReadOnlyRunHandler, read_approval_attachment=read_approval_attachment
+            _ReadOnlyRunHandler,
+            revision_files=REVISION_DIRECTORY_READ_SUPPORTED,
+            read_approval_attachment=read_approval_attachment,
+            read_portable_attachment=read_portable_attachment,
         )

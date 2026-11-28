@@ -12,6 +12,8 @@ export function reportError({ status, code }) {
       return "아직 보고서가 게시되지 않았습니다.";
     case "revision_file_missing":
       return "등록된 리비전 파일이 없습니다.";
+    case "revision_unavailable":
+      return "이 조회 환경에서는 파일 기반 보고서 기록을 열 수 없습니다.";
     case "original_reference_unverifiable":
       return "원본 보존 영수증을 검증할 수 없습니다. 신뢰 공개키를 확인하세요.";
     case "invalid_export":
@@ -71,6 +73,7 @@ export async function readReportResource(path, kind, signal, filename) {
 
 export function revisionNumbers(history, runId) {
   if (history?.run_id !== runId || !Array.isArray(history.revisions)) return null;
+  if (history.latest_only === true && history.revisions.length > 1) return null;
   const numbers = new Set();
   for (const entry of history.revisions) {
     const number = entry?.revision;

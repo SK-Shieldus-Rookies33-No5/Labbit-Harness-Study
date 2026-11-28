@@ -124,7 +124,7 @@ export function ReportTab({ runId }) {
           setHistory({ error: "게시 리비전 목록을 검증할 수 없습니다." });
           return;
         }
-        setHistory({ numbers });
+        setHistory({ numbers, latestOnly: response.data.latest_only === true });
         setSelected(numbers[0] ?? null);
       } catch {
         if (!controller.signal.aborted) setHistory({ error: "게시 리비전 목록을 읽을 수 없습니다." });
@@ -143,7 +143,7 @@ export function ReportTab({ runId }) {
         {history?.numbers?.length === 0 && <ReportStatus>아직 보고서가 게시되지 않았습니다.</ReportStatus>}
         {selected !== null && (
           <>
-            <label className="revision-picker">
+            {!history?.latestOnly && <label className="revision-picker">
               게시 리비전
               <select value={selected} onChange={(event) => {
                 const number = Number(event.target.value);
@@ -153,7 +153,7 @@ export function ReportTab({ runId }) {
                   <option key={number} value={number}>리비전 {number}{i === 0 ? " (조회 시점 최신)" : ""}</option>
                 ))}
               </select>
-            </label>
+            </label>}
             <SelectedReport key={selected} runId={runId} path={path} revision={selected} />
           </>
         )}
