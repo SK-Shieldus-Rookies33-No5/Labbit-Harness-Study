@@ -9,8 +9,10 @@ import ipaddress
 import json
 import os
 import re
+import select
 import signal
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -25,6 +27,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
+from dotenv import dotenv_values
 
 from base_harness.app import Harness
 from base_harness.config import (
@@ -95,10 +98,15 @@ _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = 10_485_760
 _MAX_PERMISSION_EVENTS = 5_000
+_MAX_PROVIDER_APPROVAL_BYTES = 65_536
 _PRIVATE_PROVIDER_NETWORKS = tuple(
     ipaddress.ip_network(network)
     for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
+_DEFAULT_PROVIDER_PROBES = {
+    "https://api.openai.com/v1": "OPENAI_API_KEY",
+    "https://basalt.ctype.cloud/v1": "BASALT_API_KEY",
+}
 _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -251,14 +259,18 @@ def load_job(experiments_dir: Path, job_id: str) -> ExperimentConfig:
         ) from exc
 
 
-def _atomic_write_json(target: Path, document: Mapping[str, Any]) -> None:
+def _atomic_write_json(target: Path, document: Mapping[str, Any], *, max_bytes: int) -> None:
+    content = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(content) > max_bytes:
+        raise UiJobApiError(
+            HTTPStatus.CONFLICT, "provider_approval_limit", "The provider approval file is full."
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(tmp_path, 0o600)
@@ -342,7 +354,7 @@ def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
     return _provider_summary(safe_id, raw, validated.api_key_env, validated.max_output_tokens)
 
 
-def _provider_models(payload: Mapping[str, Any]) -> dict[str, list[str]]:
+def _provider_probe_pair(payload: Mapping[str, Any]) -> tuple[str, str]:
     base_url = payload.get("base_url")
     api_key_env = payload.get("api_key_env")
     if (
@@ -353,19 +365,6 @@ def _provider_models(payload: Mapping[str, Any]) -> dict[str, list[str]]:
     ):
         raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_provider_probe", "Invalid provider settings.")
     base_url = base_url.rstrip("/")
-    # This mapping comes from the operator's process environment, never UI-writable provider files.
-    try:
-        allowed = json.loads(os.environ.get("HARNESS_PROVIDER_PROBES", "{}"))
-        if not isinstance(allowed, dict):
-            raise ValueError("expected object")
-    except ValueError as exc:
-        raise UiJobApiError(
-            HTTPStatus.SERVICE_UNAVAILABLE, "invalid_probe_configuration", "Invalid server probe allowlist."
-        ) from exc
-    if allowed.get(base_url) != api_key_env:
-        raise UiJobApiError(
-            HTTPStatus.FORBIDDEN, "provider_probe_not_allowed", "Base URL and key name are not enabled for probing."
-        )
     try:
         url = urlsplit(base_url)
         host = url.hostname
@@ -382,7 +381,100 @@ def _provider_models(payload: Mapping[str, Any]) -> dict[str, list[str]]:
             raise ValueError("invalid URL")
     except ValueError as exc:
         raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_probe_url", "Invalid provider URL.") from exc
-    key = read_experiment_env(api_key_env)
+    return base_url, api_key_env
+
+
+def _check_private_file(fd: int) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError("not an operator-owned regular file")
+
+
+def _provider_probe_approvals(path: Path) -> dict[str, str]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            _check_private_file(stream.fileno())
+            raw = stream.read(_MAX_PROVIDER_APPROVAL_BYTES + 1)
+        if len(raw) > _MAX_PROVIDER_APPROVAL_BYTES:
+            raise ValueError("approval file too large")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not all(isinstance(value, str) for value in data.values()):
+            raise ValueError("expected URL-to-key-name mapping")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE, "invalid_probe_configuration", "Invalid server probe allowlist."
+        ) from exc
+
+
+def _confirm_provider_probe(base_url: str, api_key_env: str) -> bool:
+    challenge = uuid4().hex[:8]
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NONBLOCK)
+        try:
+            if not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp():
+                return False
+            prompt = (
+                f"\nLLM key destination approval (expires in 25 seconds)\n"
+                f"  Destination: {ascii(base_url + '/models')}\n"
+                f"  Key variable: {api_key_env}\n"
+                f"This saves or replaces approval for this URL. Type {challenge} to approve, or press Enter to deny: "
+            )
+            os.write(fd, prompt.encode("ascii"))
+            ready, _, _ = select.select([fd], [], [], 25)
+            return bool(ready) and os.read(fd, 256).decode("ascii", errors="replace").strip() == challenge
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _approve_provider_probe(payload: Mapping[str, Any], path: Path) -> dict[str, bool]:
+    base_url, api_key_env = _provider_probe_pair(payload)
+    if _DEFAULT_PROVIDER_PROBES.get(base_url) == api_key_env:
+        return {"approved": True}
+    try:
+        fd = os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            _check_private_file(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise UiJobApiError(
+                    HTTPStatus.CONFLICT, "provider_approval_pending", "An operator approval is already pending."
+                ) from exc
+            allowed = _provider_probe_approvals(path)
+            if allowed.get(base_url) == api_key_env:
+                return {"approved": True}
+            if not _confirm_provider_probe(base_url, api_key_env):
+                raise UiJobApiError(
+                    HTTPStatus.FORBIDDEN, "provider_approval_denied", "No local operator confirmation was received."
+                )
+            _atomic_write_json(path, {**allowed, base_url: api_key_env}, max_bytes=_MAX_PROVIDER_APPROVAL_BYTES)
+            return {"approved": True}
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE, "invalid_probe_configuration", "Could not save server probe approval."
+        ) from exc
+
+
+def _provider_models(payload: Mapping[str, Any], approvals_file: Path) -> dict[str, list[str]]:
+    base_url, api_key_env = _provider_probe_pair(payload)
+    if (
+        _DEFAULT_PROVIDER_PROBES.get(base_url) != api_key_env
+        and _provider_probe_approvals(approvals_file).get(base_url) != api_key_env
+    ):
+        raise UiJobApiError(
+            HTTPStatus.FORBIDDEN, "provider_probe_not_allowed", "Base URL and key name are not enabled for probing."
+        )
+    key = read_experiment_env(api_key_env) or dotenv_values(
+        approvals_file.parent / ".env", interpolate=False,
+    ).get(api_key_env)
     if not key:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "provider_probe_key_missing", "The server key is not configured."
@@ -1345,6 +1437,12 @@ class UiJobService:
 
     def get_provider(self, provider_id: str) -> dict[str, Any]:
         return get_provider(self._providers_dir, provider_id)
+
+    def probe_provider_models(self, payload: Mapping[str, Any]) -> dict[str, list[str]]:
+        return _provider_models(payload, self._providers_dir.parent / ".provider-probes.json")
+
+    def approve_provider_probe(self, payload: Mapping[str, Any]) -> dict[str, bool]:
+        return _approve_provider_probe(payload, self._providers_dir.parent / ".provider-probes.json")
 
     def create_provider(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         pid = payload.get("provider_id")
@@ -2528,7 +2626,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         try:
             if path == "/provider-models":
                 body = self._read_json_body(max_bytes=4096, unique_keys=True)
-                return self._send_json(HTTPStatus.OK, _provider_models(body))
+                return self._send_json(HTTPStatus.OK, svc.probe_provider_models(body))
+            if path == "/provider-models/approve":
+                body = self._read_json_body(max_bytes=4096, unique_keys=True)
+                return self._send_json(HTTPStatus.OK, svc.approve_provider_probe(body))
             if path == "/providers":
                 body = self._read_json_body()
                 created = svc.create_provider(body)

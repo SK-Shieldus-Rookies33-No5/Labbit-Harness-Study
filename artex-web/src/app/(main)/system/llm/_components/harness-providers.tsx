@@ -81,21 +81,29 @@ async function readProviderList(): Promise<ProviderList> {
   return issues.length > 0 ? { status: "partial", providers, issues } : { status: "ready", providers };
 }
 
-async function readModels(baseUrl: string, keyName: string, signal: AbortSignal): Promise<string[]> {
-  const response = await fetch("/api/harness/provider-models", {
+class ProviderProbeNotAllowed extends Error {}
+
+async function requestProviderProbe(path: string, baseUrl: string, keyName: string, signal?: AbortSignal) {
+  return fetch(path, {
     method: "POST",
     credentials: "omit",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ base_url: baseUrl.trim(), api_key_env: keyName.trim() }),
     signal,
   });
+}
+
+async function readModels(baseUrl: string, keyName: string, signal: AbortSignal): Promise<string[]> {
+  const response = await requestProviderProbe("/api/harness/provider-models", baseUrl, keyName, signal);
   const payload = (await response.json().catch(() => null)) as { models?: unknown; error?: { code?: string } } | null;
   if (response.ok && Array.isArray(payload?.models) && payload.models.every((item) => typeof item === "string")) {
     return payload.models;
   }
   switch (payload?.error?.code) {
     case "provider_probe_not_allowed":
-      throw new Error("작업 서버의 HARNESS_PROVIDER_PROBES에 이 주소와 키 환경변수 이름을 등록하세요.");
+      throw new ProviderProbeNotAllowed();
+    case "invalid_probe_configuration":
+      throw new Error("작업 서버의 .provider-probes.json 형식을 확인하세요.");
     case "provider_probe_key_missing":
       throw new Error("작업 서버에 API 키 환경변수가 설정되지 않았습니다.");
     case "provider_probe_auth_failed":
@@ -114,36 +122,51 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
   const [baseUrl, setBaseUrl] = React.useState(provider?.base_url ?? "");
   const [keyName, setKeyName] = React.useState(provider?.api_key_env ?? "LLM_API_KEY");
   const [model, setModel] = React.useState(provider?.model ?? "");
-  const [models, setModels] = React.useState<string[]>([]);
+  const [models, setModels] = React.useState<string[] | null>(null);
   const [lookupError, setLookupError] = React.useState("");
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [testResult, setTestResult] = React.useState<{ error: boolean; text: string } | null>(null);
   const [testing, setTesting] = React.useState(false);
+  const [approvalAction, setApprovalAction] = React.useState<"lookup" | "test" | null>(null);
+  const [approving, setApproving] = React.useState(false);
+  const [approvalError, setApprovalError] = React.useState("");
+  const declineApproval = React.useRef<HTMLButtonElement>(null);
+  const modelRequest = React.useRef<AbortController | null>(null);
   const testRequest = React.useRef<AbortController | null>(null);
   const formId = React.useId();
   const isEdit = Boolean(provider);
   const canProbe = Boolean(baseUrl.trim()) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(keyName.trim());
 
   React.useEffect(() => {
-    if (!open || !canProbe) return;
+    if (approvalAction) declineApproval.current?.focus();
+  }, [approvalAction]);
+
+  React.useEffect(
+    () => () => {
+      modelRequest.current?.abort();
+      testRequest.current?.abort();
+    },
+    [],
+  );
+
+  async function loadModels() {
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
-      setLoadingModels(true);
-      try {
-        const ids = await readModels(baseUrl, keyName, controller.signal);
-        if (!controller.signal.aborted) setModels(ids);
-      } catch (err) {
-        if (!controller.signal.aborted)
-          setLookupError(err instanceof Error ? err.message : "모델 조회에 실패했습니다.");
-      } finally {
-        if (!controller.signal.aborted) setLoadingModels(false);
-      }
-    }, 400);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [open, canProbe, baseUrl, keyName]);
+    modelRequest.current?.abort();
+    modelRequest.current = controller;
+    setLoadingModels(true);
+    setLookupError("");
+    setModels(null);
+    try {
+      const ids = await readModels(baseUrl, keyName, controller.signal);
+      if (!controller.signal.aborted) setModels(ids);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof ProviderProbeNotAllowed) setApprovalAction("lookup");
+      else setLookupError(err instanceof Error ? err.message : "모델 조회에 실패했습니다.");
+    } finally {
+      if (!controller.signal.aborted) setLoadingModels(false);
+    }
+  }
 
   function resetTest() {
     testRequest.current?.abort();
@@ -153,7 +176,10 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
 
   function resetProbe() {
     resetTest();
-    setModels([]);
+    modelRequest.current?.abort();
+    setApprovalAction(null);
+    setApprovalError("");
+    setModels(null);
     setLookupError("");
     setLoadingModels(false);
   }
@@ -176,10 +202,39 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
       });
     } catch (err) {
       if (!controller.signal.aborted) {
-        setTestResult({ error: true, text: err instanceof Error ? err.message : "연결을 확인할 수 없습니다." });
+        if (err instanceof ProviderProbeNotAllowed) setApprovalAction("test");
+        else setTestResult({ error: true, text: err instanceof Error ? err.message : "연결을 확인할 수 없습니다." });
       }
     } finally {
       if (!controller.signal.aborted) setTesting(false);
+    }
+  }
+
+  async function requestApproval() {
+    if (!approvalAction || approving) return;
+    setApproving(true);
+    setApprovalError("");
+    try {
+      const response = await requestProviderProbe("/api/harness/provider-models/approve", baseUrl, keyName);
+      const result = (await response.json().catch(() => null)) as {
+        approved?: boolean;
+        error?: { code?: string };
+      } | null;
+      if (!response.ok || result?.approved !== true) {
+        setApprovalError(
+          result?.error?.code === "provider_approval_limit"
+            ? "허용 목록이 가득 찼습니다. 작업 서버 관리자에게 기존 목록을 정리해 달라고 요청하세요."
+            : "승인을 저장하지 못했습니다. 작업 서버를 실행한 터미널에서 승인 안내를 확인하세요.",
+        );
+        return;
+      }
+      setApprovalAction(null);
+      if (approvalAction === "lookup") void loadModels();
+      else void testConnection();
+    } catch {
+      setApprovalError("작업 서버에 승인 요청을 보내지 못했습니다.");
+    } finally {
+      setApproving(false);
     }
   }
 
@@ -246,6 +301,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
     <Sheet
       open={open}
       onOpenChange={(next) => {
+        if (approving) return;
         resetProbe();
         setError(null);
         setBaseUrl(provider?.base_url ?? "");
@@ -267,7 +323,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
             API 키 평문은 저장하지 않고 환경변수 이름(`api_key_env`)만 `providers/*.json`에 저장합니다.
           </SheetDescription>
         </SheetHeader>
-        <form id={formId} onSubmit={save} className="grid gap-3 px-4 py-2">
+        <form id={formId} onSubmit={save} className={approvalAction ? "hidden" : "grid gap-3 px-4 py-2"}>
           {error && (
             <Alert variant="destructive">
               <AlertTitle>검증 오류</AlertTitle>
@@ -314,7 +370,15 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                 placeholder="gpt-4.1"
                 required
               />
-              {models.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!canProbe || loadingModels || testing || saving}
+                onClick={() => void loadModels()}
+              >
+                {loadingModels ? "모델 조회 중…" : "모델 조회"}
+              </Button>
+              {models && models.length > 0 && (
                 <>
                   <FieldLabel htmlFor={`${formId}-model-list`}>제공자 모델 목록</FieldLabel>
                   <NativeSelect
@@ -336,9 +400,10 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                 </>
               )}
               <FieldDescription aria-live="polite">
-                {loadingModels
-                  ? "모델 목록 불러오는 중…"
-                  : lookupError || "목록에 없는 모델 ID는 직접 입력할 수 있습니다."}
+                {lookupError ||
+                  (models?.length === 0
+                    ? "제공자가 빈 모델 목록을 반환했습니다."
+                    : "모델 ID는 직접 입력할 수도 있습니다.")}
               </FieldDescription>
             </Field>
             <Field>
@@ -420,11 +485,11 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
             </Field>
           </FieldGroup>
         </form>
-        <div className="grid gap-2 px-4">
+        <div className={approvalAction ? "hidden" : "grid gap-2 px-4"}>
           <Button
             type="button"
             variant="outline"
-            disabled={!canProbe || testing || saving}
+            disabled={!canProbe || testing || loadingModels || saving}
             onClick={() => void testConnection()}
           >
             {testing ? "연결 테스트 중…" : "연결 테스트"}
@@ -438,7 +503,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
             </p>
           )}
         </div>
-        <SheetFooter className="flex-row justify-end">
+        <SheetFooter className={approvalAction ? "hidden" : "flex-row justify-end"}>
           <SheetClose asChild>
             <Button type="button" variant="outline">
               취소
@@ -448,6 +513,36 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
             {saving ? "저장 중…" : "저장"}
           </Button>
         </SheetFooter>
+        {approvalAction && (
+          <section aria-labelledby={`${formId}-approval`} className="grid gap-3 px-4 py-2 text-sm">
+            <h2 id={`${formId}-approval`} className="font-semibold">
+              미승인 LLM 제공자
+            </h2>
+            <p>서버 키를 아래 주소로 전송하도록 저장할까요? 예를 누른 뒤 작업 서버 터미널에서도 확인해야 합니다.</p>
+            <p className="break-all">요청 주소: {`${baseUrl.trim().replace(/\/+$/, "")}/models`}</p>
+            <p className="break-all">키 환경변수: {keyName.trim()}</p>
+            <p>승인은 이후에도 유지되며, 이 주소의 이전 키 승인을 대체할 수 있습니다.</p>
+            {approving && <p role="status">작업 서버 터미널에서 승인 코드를 입력하세요.</p>}
+            {approvalError && <p role="alert">{approvalError}</p>}
+            <div className="flex justify-end gap-2">
+              <Button
+                ref={declineApproval}
+                type="button"
+                variant="outline"
+                disabled={approving}
+                onClick={() => {
+                  setApprovalAction(null);
+                  setApprovalError("");
+                }}
+              >
+                아니오
+              </Button>
+              <Button type="button" disabled={approving} onClick={() => void requestApproval()}>
+                예
+              </Button>
+            </div>
+          </section>
+        )}
       </SheetContent>
     </Sheet>
   );

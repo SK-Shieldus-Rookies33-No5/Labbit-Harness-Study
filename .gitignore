@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .env
+.provider-probes.json
+.provider-probes.lock
 experiments/bank-idor-bola.json
 runs/
 work/

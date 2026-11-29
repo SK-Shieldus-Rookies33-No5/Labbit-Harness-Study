@@ -65,6 +65,7 @@ const HARNESS_CANCEL_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/cancel$`);
 const HARNESS_ANALYSIS_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/documents/d(?:0[1-9]|1[0-9]|20)/analyze$`);
 const HARNESS_POST_ROUTES = [
   /^\/provider-models$/,
+  /^\/provider-models\/approve$/,
   /^\/providers$/,
   /^\/jobs$/,
   HARNESS_START_ROUTE,
