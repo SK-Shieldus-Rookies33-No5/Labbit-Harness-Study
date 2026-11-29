@@ -8,7 +8,7 @@ from threading import Lock
 
 from base_harness.capture_generation import capture_generation
 from base_harness.run_db import RunDB, review_summary
-from base_harness.traffic.store import validate_approval_traffic_schema
+from base_harness.traffic_schema import validate_approval_traffic_schema
 from base_harness.types import EngineEventType, ToolOutput, ToolSpec
 
 _PAGE = {

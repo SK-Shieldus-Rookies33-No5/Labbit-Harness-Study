@@ -131,8 +131,19 @@ def test_journal_during_wal_copy_reaches_http_reason(stack, tmp_path, monkeypatc
 # --- 2. busy raised after the report reader opened the store (mid-read) ---------------
 
 
-def _make_journal(root):
-    (root / f"{NAME}-journal").write_bytes(JOURNAL_BYTES)
+def _copied_publication(directory, data):
+    directory.mkdir()
+    db = directory / NAME
+    db.write_bytes(data)
+    archive = RunDB(db)
+    with archive.revision_snapshot("run_one") as (_, _, head):
+        pass
+    return (
+        head,
+        archive.history("run_one"),
+        archive.report("run_one", "json", 0),
+        archive.report("run_one", "markdown", 0),
+    )
 
 
 def _checkpoint_write(root):
@@ -148,26 +159,73 @@ def _checkpoint_write(root):
     ("interfere", "expected"),
     [
         (None, None),
-        (_make_journal, ("rollback_journal_present", "consult_store_owner")),
-        (_checkpoint_write, ("snapshot_unavailable", "retry_after_writes_settle")),
+        ("journal", ("rollback_journal_present", "consult_store_owner")),
+        ("checkpoint", ("snapshot_unavailable", "retry_after_writes_settle")),
+        ("transient-journal", ("rollback_journal_present", "consult_store_owner")),
     ],
-    ids=["control", "journal", "checkpoint"],
+    ids=["control", "journal", "checkpoint", "transient-journal"],
 )
-def test_report_busy_raised_mid_read_keeps_reason(stack, monkeypatch, interfere, expected):
+def test_report_busy_raised_mid_read_keeps_reason(
+    stack, tmp_path, monkeypatch, interfere, expected
+):
     _, client, root = stack
     db = root / NAME
     # Precondition: no WAL content, so the report reader uses the sidecar-free snapshot path.
     wal = root / f"{NAME}-wal"
     assert not wal.exists() or wal.stat().st_size == 0
     assert db.exists()
+    journal = root / f"{NAME}-journal"
+    assert not journal.exists()
+    if interfere == "journal":
+        initial_db = db.read_bytes()
+        previous = _copied_publication(tmp_path / "before-request", initial_db)
+        assert previous[0] == 0
+        assert [meta["revision"] for meta in previous[1]] == [0]
+
     original = TrafficStore.last_seq
+    original_check = TrafficStore._check_rollback_journal
     opened = []
+    injected = []
+    detected = []
+    frozen = {}
+
+    def archive_files():
+        return {path.name: path.read_bytes() for path in root.glob(f"{NAME}*")}
+
+    def check_and_remove_fixture_journal(path):
+        try:
+            original_check(path)
+        except TrafficStoreBusy as exc:
+            if path == db and exc.reason is TrafficReadWait.ROLLBACK_JOURNAL_PRESENT:
+                assert not detected
+                assert journal.read_bytes() == JOURNAL_BYTES
+                journal.unlink()
+                detected.append(exc)
+                monkeypatch.setattr(
+                    TrafficStore, "_check_rollback_journal", staticmethod(original_check)
+                )
+            raise
 
     def interfere_after_open(store, run_id):
         opened.append(run_id)  # the store is already open and pinned here
-        if interfere is not None:
-            interfere(root)
-        return original(store, run_id)
+        if interfere == "checkpoint":
+            _checkpoint_write(root)
+        elif interfere in {"journal", "transient-journal"}:
+            assert not injected
+            if interfere == "journal":
+                assert db.read_bytes() == initial_db
+            journal.write_bytes(JOURNAL_BYTES)
+            injected.append(run_id)
+            if interfere == "journal":
+                frozen.update(archive_files())
+        sequence = original(store, run_id)
+        if interfere == "transient-journal":
+            # Arm only the opened reader's upcoming verify_snapshot check.
+            monkeypatch.setattr(
+                TrafficStore, "_check_rollback_journal",
+                staticmethod(check_and_remove_fixture_journal),
+            )
+        return sequence
 
     monkeypatch.setattr(TrafficStore, "last_seq", interfere_after_open)
     response = client.post(
@@ -177,9 +235,31 @@ def test_report_busy_raised_mid_read_keeps_reason(stack, monkeypatch, interfere,
             "bindings": {"v-none": [{"transaction_id": "absent"}]},
         },
     )
-    assert response.status_code == 200, response.text
     assert opened, "interference must happen after the reader opened the store"
+    if interfere == "journal":
+        assert response.status_code == 503, response.text
+        error = response.json()["error"]
+        assert (error["code"], error["reason"], error["next_action"]) == (
+            "traffic_store_busy",
+            "rollback_journal_present",
+            "consult_store_owner",
+        )
+        assert injected == ["run_one"]
+        assert frozen[NAME] == initial_db
+        assert frozen.get(wal.name, b"") == b""
+        assert frozen[journal.name] == JOURNAL_BYTES
+        after = archive_files()
+        assert after == frozen
+        assert _copied_publication(tmp_path / "after-request", after[NAME]) == previous
+        return
+
+    assert response.status_code == 200, response.text
+    if interfere == "transient-journal":
+        assert injected == ["run_one"]
+        assert len(detected) == 1
+        assert not journal.exists()
     body = response.json()
+    assert body["report_revision"]["revision"] == 1
     search = _outcomes(body)["v-none"]["search"]
     binding = body["report_revision"]["binding_outcomes"][0]
     archive = RunDB(db)
@@ -197,5 +277,3 @@ def test_report_busy_raised_mid_read_keeps_reason(stack, monkeypatch, interfere,
         assert binding["reason_code"] == "TRAFFIC_STORE_BUSY" and not binding["accepted"]
         assert f'"reason": "{reason}"' in persisted and f'"next_action": "{action}"' in persisted
         assert f"저장소 대기 사유: {reason}, 후속 조치: {action}" in markdown
-    if interfere is _make_journal:
-        assert (root / f"{NAME}-journal").read_bytes() == JOURNAL_BYTES

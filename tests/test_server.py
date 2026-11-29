@@ -115,6 +115,7 @@ def _make_http_harness(tmp_path: Path, model: Any) -> Harness:
     config = HarnessConfig(
         log_dir=tmp_path,
         policy=PolicyConfig(allowed_hosts=("127.0.0.1:18081",)),
+        capture_model_exchanges=False,
     )
     store = TransactionStore()
     tools = default_tools(store, config.tools, transport=httpx.MockTransport(transport_handler))

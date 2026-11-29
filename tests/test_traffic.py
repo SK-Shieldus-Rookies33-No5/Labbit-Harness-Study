@@ -749,4 +749,5 @@ def test_traffic_and_redaction_respect_architecture_boundaries() -> None:
         illegal = found - shared - {"traffic"}
         if path == traffic_dir / "store.py":
             illegal.discard("sqlite_snapshot")
+            illegal.discard("traffic_schema")
         assert not illegal, f"{path.name} imports {sorted(illegal)}"
