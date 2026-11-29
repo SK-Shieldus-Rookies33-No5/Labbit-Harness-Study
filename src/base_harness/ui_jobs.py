@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
+
+import httpx
 
 from base_harness.app import Harness
 from base_harness.config import (
@@ -92,6 +95,10 @@ _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = 10_485_760
 _MAX_PERMISSION_EVENTS = 5_000
+_PRIVATE_PROVIDER_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
 _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -333,6 +340,85 @@ def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_provider_config", "provider is invalid"
         ) from exc
     return _provider_summary(safe_id, raw, validated.api_key_env, validated.max_output_tokens)
+
+
+def _provider_models(payload: Mapping[str, Any]) -> dict[str, list[str]]:
+    base_url = payload.get("base_url")
+    api_key_env = payload.get("api_key_env")
+    if (
+        set(payload) != {"base_url", "api_key_env"}
+        or not isinstance(base_url, str)
+        or not isinstance(api_key_env, str)
+        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env) is None
+    ):
+        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_provider_probe", "Invalid provider settings.")
+    base_url = base_url.rstrip("/")
+    # This mapping comes from the operator's process environment, never UI-writable provider files.
+    try:
+        allowed = json.loads(os.environ.get("HARNESS_PROVIDER_PROBES", "{}"))
+        if not isinstance(allowed, dict):
+            raise ValueError("expected object")
+    except ValueError as exc:
+        raise UiJobApiError(
+            HTTPStatus.SERVICE_UNAVAILABLE, "invalid_probe_configuration", "Invalid server probe allowlist."
+        ) from exc
+    if allowed.get(base_url) != api_key_env:
+        raise UiJobApiError(
+            HTTPStatus.FORBIDDEN, "provider_probe_not_allowed", "Base URL and key name are not enabled for probing."
+        )
+    try:
+        url = urlsplit(base_url)
+        host = url.hostname
+        private_http = host == "localhost"
+        if url.scheme == "http" and host and not private_http:
+            with suppress(ValueError):
+                address = ipaddress.ip_address(host)
+                private_http = address.is_loopback or any(address in network for network in _PRIVATE_PROVIDER_NETWORKS)
+        if (
+            not host or url.username is not None or "?" in base_url or "#" in base_url
+            or "\\" in base_url or any(char.isspace() or not char.isprintable() for char in base_url)
+            or (url.scheme != "https" and not (url.scheme == "http" and private_http))
+        ):
+            raise ValueError("invalid URL")
+    except ValueError as exc:
+        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_probe_url", "Invalid provider URL.") from exc
+    key = read_experiment_env(api_key_env)
+    if not key:
+        raise UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY, "provider_probe_key_missing", "The server key is not configured."
+        )
+    # Reuse the OpenAI-compatible list endpoint; do not send a generation request.
+    deadline = time.monotonic() + 10
+    try:
+        with httpx.stream(
+            "GET", f"{base_url}/models", headers={"Authorization": f"Bearer {key}"},
+            timeout=5, follow_redirects=False, trust_env=False,
+        ) as response:
+            if response.status_code in (401, 403):
+                raise UiJobApiError(
+                    HTTPStatus.BAD_GATEWAY, "provider_probe_auth_failed", "The provider rejected the key."
+                )
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if len(body) > 1_048_576 or time.monotonic() > deadline:
+                    raise ValueError("model list exceeded the response size or time limit")
+        rows = json.loads(body)["data"]
+        if not isinstance(rows, list):
+            raise ValueError("invalid model list")
+        models = {
+            model for row in rows if isinstance(row, dict)
+            and isinstance(model := row.get("id"), str)
+            and 0 < len(model) <= 256 and model.isprintable() and key not in model
+        }
+        if rows and not models:
+            raise ValueError("no valid model IDs")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.BAD_GATEWAY, "provider_probe_failed", "The provider model list could not be retrieved."
+        ) from exc
+    return {"models": sorted(models)}
 
 
 def save_provider(
@@ -2440,6 +2526,9 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         path, _, _ = self.path.partition("?")
         svc: UiJobService = self.server.service
         try:
+            if path == "/provider-models":
+                body = self._read_json_body(max_bytes=4096, unique_keys=True)
+                return self._send_json(HTTPStatus.OK, _provider_models(body))
             if path == "/providers":
                 body = self._read_json_body()
                 created = svc.create_provider(body)

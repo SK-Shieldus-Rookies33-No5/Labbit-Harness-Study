@@ -81,12 +81,107 @@ async function readProviderList(): Promise<ProviderList> {
   return issues.length > 0 ? { status: "partial", providers, issues } : { status: "ready", providers };
 }
 
+async function readModels(baseUrl: string, keyName: string, signal: AbortSignal): Promise<string[]> {
+  const response = await fetch("/api/harness/provider-models", {
+    method: "POST",
+    credentials: "omit",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ base_url: baseUrl.trim(), api_key_env: keyName.trim() }),
+    signal,
+  });
+  const payload = (await response.json().catch(() => null)) as { models?: unknown; error?: { code?: string } } | null;
+  if (response.ok && Array.isArray(payload?.models) && payload.models.every((item) => typeof item === "string")) {
+    return payload.models;
+  }
+  switch (payload?.error?.code) {
+    case "provider_probe_not_allowed":
+      throw new Error("작업 서버의 HARNESS_PROVIDER_PROBES에 이 주소와 키 환경변수 이름을 등록하세요.");
+    case "provider_probe_key_missing":
+      throw new Error("작업 서버에 API 키 환경변수가 설정되지 않았습니다.");
+    case "provider_probe_auth_failed":
+      throw new Error("제공자가 API 키를 거부했습니다.");
+    case "upstream_unavailable":
+      throw new Error("하네스 작업 서버에 연결할 수 없습니다.");
+    default:
+      throw new Error("제공자의 /models 응답을 확인할 수 없습니다.");
+  }
+}
+
 function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummary; onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [baseUrl, setBaseUrl] = React.useState(provider?.base_url ?? "");
+  const [keyName, setKeyName] = React.useState(provider?.api_key_env ?? "LLM_API_KEY");
+  const [model, setModel] = React.useState(provider?.model ?? "");
+  const [models, setModels] = React.useState<string[]>([]);
+  const [lookupError, setLookupError] = React.useState("");
+  const [loadingModels, setLoadingModels] = React.useState(false);
+  const [testResult, setTestResult] = React.useState<{ error: boolean; text: string } | null>(null);
+  const [testing, setTesting] = React.useState(false);
+  const testRequest = React.useRef<AbortController | null>(null);
   const formId = React.useId();
   const isEdit = Boolean(provider);
+  const canProbe = Boolean(baseUrl.trim()) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(keyName.trim());
+
+  React.useEffect(() => {
+    if (!open || !canProbe) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setLoadingModels(true);
+      try {
+        const ids = await readModels(baseUrl, keyName, controller.signal);
+        if (!controller.signal.aborted) setModels(ids);
+      } catch (err) {
+        if (!controller.signal.aborted)
+          setLookupError(err instanceof Error ? err.message : "모델 조회에 실패했습니다.");
+      } finally {
+        if (!controller.signal.aborted) setLoadingModels(false);
+      }
+    }, 400);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, canProbe, baseUrl, keyName]);
+
+  function resetTest() {
+    testRequest.current?.abort();
+    setTesting(false);
+    setTestResult(null);
+  }
+
+  function resetProbe() {
+    resetTest();
+    setModels([]);
+    setLookupError("");
+    setLoadingModels(false);
+  }
+
+  async function testConnection() {
+    const controller = new AbortController();
+    testRequest.current?.abort();
+    testRequest.current = controller;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const ids = await readModels(baseUrl, keyName, controller.signal);
+      if (controller.signal.aborted) return;
+      const missing = Boolean(model.trim()) && !ids.includes(model.trim());
+      setTestResult({
+        error: missing,
+        text: missing
+          ? "연결은 성공했지만 선택한 모델이 목록에 없습니다."
+          : "연결 성공: 제공자의 모델 목록을 조회했습니다.",
+      });
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setTestResult({ error: true, text: err instanceof Error ? err.message : "연결을 확인할 수 없습니다." });
+      }
+    } finally {
+      if (!controller.signal.aborted) setTesting(false);
+    }
+  }
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -137,6 +232,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
         setError(json?.error?.message ?? `저장 실패 (${res.status})`);
         return;
       }
+      resetProbe();
       setOpen(false);
       onSaved();
     } catch {
@@ -147,7 +243,17 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
   }
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet
+      open={open}
+      onOpenChange={(next) => {
+        resetProbe();
+        setError(null);
+        setBaseUrl(provider?.base_url ?? "");
+        setKeyName(provider?.api_key_env ?? "LLM_API_KEY");
+        setModel(provider?.model ?? "");
+        setOpen(next);
+      }}
+    >
       <SheetTrigger asChild>
         <Button size="sm" variant={isEdit ? "outline" : "default"}>
           {isEdit ? <PencilIcon /> : <PlusIcon />}
@@ -186,7 +292,11 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
               <Input
                 id={`${formId}-base-url`}
                 name="base_url"
-                defaultValue={provider?.base_url ?? ""}
+                value={baseUrl}
+                onChange={(event) => {
+                  resetProbe();
+                  setBaseUrl(event.target.value);
+                }}
                 placeholder="https://api.example.com/v1"
                 required
               />
@@ -196,17 +306,51 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
               <Input
                 id={`${formId}-model`}
                 name="model"
-                defaultValue={provider?.model ?? ""}
+                value={model}
+                onChange={(event) => {
+                  resetTest();
+                  setModel(event.target.value);
+                }}
                 placeholder="gpt-4.1"
                 required
               />
+              {models.length > 0 && (
+                <>
+                  <FieldLabel htmlFor={`${formId}-model-list`}>제공자 모델 목록</FieldLabel>
+                  <NativeSelect
+                    id={`${formId}-model-list`}
+                    value={models.includes(model) ? model : ""}
+                    onChange={(event) => {
+                      if (!event.target.value) return;
+                      resetTest();
+                      setModel(event.target.value);
+                    }}
+                  >
+                    <NativeSelectOption value="">모델 선택</NativeSelectOption>
+                    {models.map((id) => (
+                      <NativeSelectOption key={id} value={id}>
+                        {id}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                </>
+              )}
+              <FieldDescription aria-live="polite">
+                {loadingModels
+                  ? "모델 목록 불러오는 중…"
+                  : lookupError || "목록에 없는 모델 ID는 직접 입력할 수 있습니다."}
+              </FieldDescription>
             </Field>
             <Field>
               <FieldLabel htmlFor={`${formId}-env`}>API Key 환경변수 이름 (`api_key_env`)</FieldLabel>
               <Input
                 id={`${formId}-env`}
                 name="api_key_env"
-                defaultValue={provider?.api_key_env ?? "LLM_API_KEY"}
+                value={keyName}
+                onChange={(event) => {
+                  resetProbe();
+                  setKeyName(event.target.value);
+                }}
                 pattern="[A-Za-z_][A-Za-z0-9_]*"
                 required
               />
@@ -276,6 +420,24 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
             </Field>
           </FieldGroup>
         </form>
+        <div className="grid gap-2 px-4">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!canProbe || testing || saving}
+            onClick={() => void testConnection()}
+          >
+            {testing ? "연결 테스트 중…" : "연결 테스트"}
+          </Button>
+          <FieldDescription>
+            현재 입력으로 모델 목록을 확인합니다. 모델 응답 생성이나 설정 저장은 하지 않습니다.
+          </FieldDescription>
+          {testResult && (
+            <p role={testResult.error ? "alert" : "status"} className="text-sm">
+              {testResult.text}
+            </p>
+          )}
+        </div>
         <SheetFooter className="flex-row justify-end">
           <SheetClose asChild>
             <Button type="button" variant="outline">
