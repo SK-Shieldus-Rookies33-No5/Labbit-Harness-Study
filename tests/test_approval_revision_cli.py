@@ -39,6 +39,12 @@ def test_approval_cli_lists_fixed_metadata_and_exports_original_bytes(published_
     for path in copies:
         before = snapshot(path.parent)
         assert set(before) == {path.name}
+        archive = RunDB(path)
+        published = json.loads(correction.json_blob)["settlement"]
+        assert archive.outcome(first.run) == published
+        assert json.loads(cli("summary", path).stdout)["objective_outcome"] == published[
+            "objective_outcome"
+        ]
         assert _read_list(path) == {
             "schema_version": 2, "current_revision": 1, "revisions": expected,
         }

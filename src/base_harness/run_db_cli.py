@@ -296,12 +296,6 @@ def main(argv=None):
         run = archive.run_id()
         if args.command == "summary":
             result = archive.summary(run)
-            decision = archive.outcome(run)
-            result["missing_criteria"] = (
-                sorted(k for k, v in decision["validations"].items() if v == "missing")
-                if decision is not None
-                else None
-            )
         elif args.command == "capture-graph":
             result = archive.capture_graph(run, after=args.after, limit=args.limit)
         elif args.command == "capture-graph-review":

@@ -1547,15 +1547,68 @@ class RunDB:
                 for row in db.execute("SELECT meta FROM public_reports ORDER BY revision")
             ]
 
+    @staticmethod
+    def _current_decision(db, run, head):
+        row = None
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
+            row = db.execute(
+                "SELECT r.version,r.current,r.cutoff,d.body FROM main.runs r "
+                "LEFT JOIN main.decisions d ON d.run=r.run AND d.id=r.current WHERE r.run=?",
+                (run,),
+            ).fetchone()
+        if head is not None:
+            report = db.execute(
+                "SELECT CASE WHEN length(json)<=? THEN json END FROM main.public_reports "
+                "WHERE revision=?", (MAX_REPORT, head),
+            ).fetchone()
+            if report is None or report[0] is None:
+                raise ValueError("published report missing or exceeds read limit")
+        if row is None:
+            if head is not None:
+                document = json.loads(report[0])
+                if not isinstance(document, dict):
+                    raise ValueError("invalid published report")
+                if document.get("settlement") is not None:
+                    raise ValueError("published decision missing")
+            return None
+        version, current, cutoff, raw = row
+        if version == REVIEWED_EVIDENCE_VERSION:
+            if head is None:
+                raise ValueError("published decision missing")
+            # Keep the same supported published rulesets as revision_snapshot().
+            # The reviewed initializer creates a manifest, not a publication.
+            raise RevisionReadError(422, "revision_schema_unsupported")
+        if version == APPROVAL_WORKFLOW_VERSION and head is not None:
+            from base_harness.report.approval_revision_read import read_verified_approval_revision
+
+            _, document, _ = read_verified_approval_revision(db, run, head)
+            return document["settlement"]
+        if current is None and cutoff is None and head is None:
+            return None
+        if raw is None:
+            raise ValueError("published decision missing")
+        decision = json.loads(raw)
+        if (
+            type(decision) is not dict
+            or decision.get("id") != current
+            or decision.get("run") != run
+            or type(decision.get("validations")) is not dict
+            or not all(isinstance(decision.get(key), str) for key in (
+                "status", "objective_outcome", "stop_reason", "reason",
+            ))
+        ):
+            raise ValueError("invalid archived settlement decision")
+        if head is not None and version == V2_RULESET:
+            validate_published_verdict("json", report[0], decision)
+        return decision
+
     def outcome(self, run):
         with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
-            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
-                return None
-            row = db.execute(
-                "SELECT body FROM decisions JOIN runs ON current=id WHERE runs.run=?", (run,)
-            ).fetchone()
-            return json.loads(row[0]) if row else None
+            head = db.execute("SELECT head FROM archive").fetchone()[0]
+            return self._current_decision(db, run, head)
 
     def summary(self, run):
         with self.connect() as db:
@@ -1566,18 +1619,13 @@ class RunDB:
                 validate_revision_traffic_schema(db)
             (last,) = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
             status = outcome = stop = missing = reason = None
-            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
-                row = db.execute(
-                    "SELECT body,criteria FROM decisions JOIN runs ON current=id WHERE runs.run=?",
-                    (run,),
-                ).fetchone()
-                if row:
-                    d = json.loads(row[0])
-                    status, outcome, stop = d["status"], d["objective_outcome"], d["stop_reason"]
-                    reason = d["reason"]
-                    missing = sorted(
-                        key for key, state in d["validations"].items() if state == "missing"
-                    )
+            d = self._current_decision(db, run, head)
+            if d is not None:
+                status, outcome, stop = d["status"], d["objective_outcome"], d["stop_reason"]
+                reason = d["reason"]
+                missing = sorted(
+                    key for key, state in d.get("validations", {}).items() if state == "missing"
+                )
             return dict(
                 run_id=run,
                 revision=head,

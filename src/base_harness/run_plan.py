@@ -1105,6 +1105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("interrupted: criteria preparation cancelled", file=sys.stderr)
             return 130
     if args.command == "status":
+        from base_harness.errors import RevisionReadError
+
         try:
             directory = args.run_dir.resolve()
             database = directory / NAME if directory.is_dir() else directory
@@ -1115,7 +1117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             code = objective_exit_code(ObjectiveOutcome(decision["objective_outcome"]))
             print(json.dumps(decision, ensure_ascii=True))
             return code
-        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+        except (sqlite3.Error, ValueError, KeyError, TypeError, RevisionReadError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return CONFIG_ERROR_EXIT
     try:

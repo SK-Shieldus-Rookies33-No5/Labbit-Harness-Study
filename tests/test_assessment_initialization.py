@@ -1062,3 +1062,21 @@ def test_backup_rejects_broken_assessment_traffic_metadata(fixture, tmp_path):
     with pytest.raises(TrafficSchemaError):
         RunDB(path).backup(backup)
     assert not backup.exists()
+
+
+def test_initialized_evaluation_has_no_public_decision(fixture, tmp_path):
+    from test_run_db_cli import cli
+
+    private, path, request, _, _ = fixture
+    result = _initialize(private, path, request)
+    detached = tmp_path / "detached-summary" / "run.sqlite3"
+    detached.parent.mkdir()
+    RunDB(path).backup(detached)
+    before = detached.read_bytes()
+    archive = RunDB(detached)
+    for read in (archive.summary, archive.outcome):
+        with pytest.raises(ValueError, match="published decision missing"):
+            read(result.run_id)
+    proc = cli("summary", detached)
+    assert proc.returncode == 1 and not proc.stdout
+    assert detached.read_bytes() == before

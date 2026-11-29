@@ -1,6 +1,7 @@
 """Offline subprocess tests using synthetic publications and the real archive writer/reader."""
 
 import json
+import sqlite3
 import subprocess
 import sys
 
@@ -143,3 +144,48 @@ def test_sidecar_refused_without_writes(archive, suffix):
     proc = cli("export", archive)
     assert proc.returncode == 1 and not proc.stdout and b"sidecars" in proc.stderr
     assert snapshot(archive.parent) == before
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "unlinked", "wrong_id", "bad_json", "no_run", "diverged"]
+)
+def test_settled_summary_never_reports_damaged_decision_as_running(tmp_path, damage):
+    path = tmp_path / "run.sqlite3"
+    archive = RunDB(path)
+    archive.initialize("sample")
+    ledger = SettlementStore(path)
+    ledger.start("sample", Criteria(()))
+    decision = ledger.settle("sample", "completed", "max_rounds")
+    fixed_json = json.dumps({"run_id": "sample", "settlement": decision}).encode()
+    fixed_md = b"# Public decision\n"
+    archive.publish(
+        "sample", 0, {"run_id": "sample", "revision": 0}, fixed_json, fixed_md, previous=None,
+    )
+    detached = tmp_path / "detached" / "run.sqlite3"
+    detached.parent.mkdir()
+    archive.backup(detached)
+    path = detached
+    archive = RunDB(detached)
+    assert archive.report("sample", "json", 0) == fixed_json
+    assert archive.report("sample", "markdown", 0) == fixed_md
+    assert archive.outcome("sample") == decision
+    with sqlite3.connect(path) as db:
+        if damage == "missing":
+            db.execute("DELETE FROM decisions")
+        elif damage == "unlinked":
+            db.execute("UPDATE runs SET current=NULL")
+        elif damage == "wrong_id":
+            db.execute("UPDATE decisions SET body=?", (json.dumps({**decision, "id": "other"}),))
+        elif damage == "no_run":
+            db.execute("DELETE FROM runs")
+        elif damage == "diverged":
+            db.execute(
+                "UPDATE public_reports SET json=?",
+                (json.dumps({"settlement": {**decision, "objective_outcome": "achieved"}}),),
+            )
+        else:
+            db.execute("UPDATE decisions SET body='{'")
+    for read in (archive.summary, archive.outcome):
+        with pytest.raises(ValueError):
+            read("sample")
+    proc = cli("summary", path)
+    assert proc.returncode == 1 and proc.stdout == b""
