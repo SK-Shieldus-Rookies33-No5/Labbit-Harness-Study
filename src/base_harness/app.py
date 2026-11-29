@@ -9,24 +9,29 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import re
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from secrets import token_bytes
 from threading import Condition, Lock, RLock
 from time import monotonic
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
 
 from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
+from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
+from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -116,6 +121,54 @@ from base_harness.tools.auth import (
     validate_php_session_value,
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
+from base_harness.tools.builtin.bola.candidates import record_candidates
+from base_harness.tools.builtin.bola.discovery_seed import (
+    AccountDiscoverySeedRegistry,
+    ApprovedSeedDetail,
+    ApprovedSeedList,
+    bola_discovery_seed_tools,
+)
+from base_harness.tools.builtin.bola.family_receipts import (
+    BolaFamilyClaim,
+    BolaFamilyReceiptRegistry,
+    BolaFamilySourceReview,
+)
+from base_harness.tools.builtin.bola.inquiry_discovery import (
+    ApprovedInquiryFamily,
+    CompositeDiscoverySeedRegistry,
+    InquiryDiscoverySeedRegistry,
+    bola_inquiry_discovery_tools,
+)
+from base_harness.tools.builtin.bola.list_receipts import (
+    BolaListClaim,
+    BolaListReceiptRegistry,
+)
+from base_harness.tools.builtin.bola.normal_capture import (
+    NormalFlowApprovalLedger,
+    NormalRequestPreview,
+    NormalRequestPreviewRegistry,
+    browser_observe_normal_request_tool,
+)
+from base_harness.tools.builtin.bola.observed_post import (
+    CrossPostPreview,
+    ObservedPostCase,
+    ObservedPostCaseReview,
+    ObservedPostRegistry,
+    OperatorPostReviewBook,
+    ServerAuditPreview,
+    ServerAuditProof,
+)
+from base_harness.tools.builtin.bola.operator_proof import (
+    OperatorProofRegistry,
+    ScopedOperatorProof,
+)
+from base_harness.tools.builtin.bola.policy_review_ledger import PolicyReviewLedger
+from base_harness.tools.builtin.bola.preview_sender import (
+    ExactPreviewReadGrant,
+    PostBundleProvider,
+    bola_send_normal_post_preview_tool,
+    bola_send_normal_preview_tool,
+)
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
@@ -132,6 +185,10 @@ from base_harness.traffic.store import TrafficSchemaError
 from base_harness.types import (
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
+    BolaApiCandidate,
+    BolaJsCapture,
+    BolaPostVerification,
+    BolaReadVerification,
     CitedObservation,
     EngineEvent,
     EngineRunResult,
@@ -150,9 +207,11 @@ from base_harness.types import (
     ToolActivitySummary,
     ToolCall,
     ToolContext,
+    ToolOutput,
     ToolResult,
     ToolSpec,
     ToolStatus,
+    Verdict,
     WorkerExecutionArtifact,
     XssInputCandidate,
     redact_event_data,
@@ -620,7 +679,12 @@ def _task_tooling(
             raise ValueError("private tool is not eligible for this profile")
         catalog = PrivateTextCatalog(tools)
         return catalog, executor.with_catalog(catalog)
-    restricted = RestrictedCatalog(public, profile.tools_for(names))
+    assigned = profile.tools_for(names)
+    if (profile.id == "bola_idor" and "auth_context_handoff" in public.names()
+        and "auth_context_handoff" in (profile.allowed_tools or ())
+        and "auth_context_handoff" not in assigned):
+        assigned = (*assigned, "auth_context_handoff")
+    restricted = RestrictedCatalog(public, assigned)
     if profile.id == "sqli_proof" and budget > 0 and private_sqlmap_tool is not None:
         combined = ToolRegistry(allow_run_archive=True)
         combined.register_all(public.get(name) for name in restricted.names())
@@ -673,6 +737,138 @@ class PlanOutput:
 
 
 
+def _write_bola_operator_review_packet(
+    run_dir: Path, claim: BolaListClaim, receipts: BolaListReceiptRegistry,
+    route_template: str,
+) -> Path | None:
+    """Save observed identifiers for an external reviewer, never as an approval."""
+    owner = receipts.receipt(claim.owner_receipt_id)
+    requester = receipts.receipt(claim.requester_receipt_id)
+    if owner is None or requester is None:
+        return None
+    packet = {
+        "schema_version": 1,
+        "status": "observations_only_operator_review_required",
+        "run_id": claim.run_id,
+        "candidate_id": claim.candidate_id,
+        "intent_id": claim.intent_id,
+        "route_template": route_template,
+        "owner_url": claim.owner_url,
+        "requester_url": claim.requester_url,
+        "approved_grants": [list(item) for item in claim.approved_grants],
+        "accounts": [
+            {
+                "account_id": item.account_id,
+                "receipt_id": item.receipt_id,
+                "observed_uuid": item.observed_uuid,
+                "identity_transaction_id": item.identity_transaction_id,
+                "list_transaction_id": item.list_transaction_id,
+                "object_id": item.object_id,
+                "source_sha256": item.source_sha256,
+                "response_sha256": item.response_sha256,
+                "expires_at": item.expires_at.isoformat(),
+            }
+            for item in (owner, requester)
+        ],
+    }
+    directory = run_dir / "bola_operator_review"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise OSError("operator review directory is accessible to other users")
+    path = directory / f"{uuid4().hex}.json"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(packet, stream, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
+    return path
+
+
+def _write_bola_family_review_packet(
+    run_dir: Path, claim: BolaFamilyClaim, receipts: BolaFamilyReceiptRegistry,
+) -> Path | None:
+    """Save reviewed normal GET lineage without asserting object ownership."""
+    owner = receipts.receipt(claim.owner_receipt_id)
+    requester = receipts.receipt(claim.requester_receipt_id)
+    source = receipts.source_for_candidate(claim.run_id, claim.candidate_id)
+    if owner is None or requester is None or source is None or source.review is None:
+        return None
+    packet = {
+        "schema_version": 2,
+        "status": "observations_only_operator_review_required",
+        "run_id": claim.run_id,
+        "candidate_id": claim.candidate_id,
+        "intent_id": claim.intent_id,
+        "family": claim.family,
+        "method": "GET",
+        "route_template": claim.route_template,
+        "list_url": source.list_url,
+        "list_pointer": source.list_pointer,
+        "list_id_pointer": source.list_id_pointer,
+        "detail_id_pointer": source.detail_id_pointer,
+        "source_review_ref": source.reviewed_read_ref,
+        "approved_grants": [list(item) for item in claim.approved_grants],
+        "accounts": [
+            {
+                "role": role,
+                "account_id": item.account_id,
+                "receipt_id": item.receipt_id,
+                "observed_uuid": item.observed_uuid,
+                "identity_transaction_id": item.identity_transaction_id,
+                "list_transaction_id": item.list_transaction_id,
+                "detail_transaction_id": item.detail_transaction_id,
+                "object_id": item.object_id,
+                "list_url": item.list_url,
+                "detail_url": item.detail_url,
+                "source_sha256": item.source_sha256,
+                "source_capture_sha256": item.source_capture_sha256,
+                "list_sha256": item.list_sha256,
+                "detail_sha256": item.detail_sha256,
+                "list_response_sha256": item.list_response_sha256,
+                "detail_response_sha256": item.detail_response_sha256,
+                "expires_at": item.expires_at.isoformat(),
+            }
+            for role, item in (("owner", owner), ("requester", requester))
+        ],
+    }
+    directory = run_dir / "bola_operator_review"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise OSError("operator review directory is accessible to other users")
+    path = directory / f"{uuid4().hex}.json"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(packet, stream, ensure_ascii=False, sort_keys=True)
+        stream.write("\n")
+    return path
+
+
+def _post_operator_audit_refs(
+    book: OperatorPostReviewBook | None,
+    registry: ObservedPostRegistry,
+    worker_run_id: str,
+    case_id: str,
+    evidence_ids: tuple[str, ...],
+    source_transaction_id: str,
+) -> dict[str, Any] | None:
+    """Copy only book-validated durable refs for the exact executed POST case."""
+    case = registry.cases.get(case_id) if book is not None else None
+    if (
+        case is None
+        or case.run_id != worker_run_id
+        or case.source_transaction_id != source_transaction_id
+        or evidence_ids != registry.executed_ids(worker_run_id, case_id)
+        or case.cross_call_id not in evidence_ids
+    ):
+        return None
+    restore_id = case.restore_call_id if case.restore_call_id in evidence_ids else ""
+    return book.public_audit_refs(
+        worker_run_id, case_id, case.source_worker_run_id or case.run_id,
+        source_transaction_id, case.cross_call_id, restore_id,
+    )
+
+
 class Harness:
     """설정 하나로 조립된 하네스. `run`을 여러 번 불러도 실행끼리 상태를 공유하지 않는다."""
 
@@ -691,6 +887,56 @@ class Harness:
         private_sqlmap: tuple[Path, int, float] | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
         xss_browser_observer: BrowserObserver | None = None,
+        bola_post_gate: BolaPostGate | None = None,
+        observed_post_cases: tuple[ObservedPostCase, ...] = (),
+        observed_post_grant_reviewer: (
+            Callable[[CrossPostPreview], tuple[ExactPostGrant, ExactPostGrant] | None] | None
+        ) = None,
+        observed_post_source_pinner: (
+            Callable[[TransactionStore, AuthContextStore, BolaPostGate, str, str, str], None]
+            | None
+        ) = None,
+        observed_post_case_reviewer: (
+            Callable[[ObservedPostCaseReview], ObservedPostCase | None] | None
+        ) = None,
+        observed_post_audit_public_key: bytes | None = None,
+        observed_post_server_audit_reviewer: (
+            Callable[[ServerAuditPreview], ServerAuditProof | None] | None
+        ) = None,
+        operator_post_reviews: OperatorPostReviewBook | None = None,
+        operator_post_review_provider: (
+            Callable[[Path, str], OperatorPostReviewBook | None] | None
+        ) = None,
+        operator_read_proof_provider: (
+            Callable[[Path], OperatorProofRegistry | None] | None
+        ) = None,
+        operator_family_source_reviewer: (
+            Callable[[BolaFamilySourceReview], bool] | None
+        ) = None,
+        operator_family_role_provider: (
+            Callable[[str, str], tuple[str, str] | None] | None
+        ) = None,
+        operator_family_source_pinner: (
+            Callable[[BolaFamilyReceiptRegistry, TransactionStore, AuthContextStore,
+                      str, str, str], None] | None
+        ) = None,
+        operator_normal_flow_approval_provider: (
+            Callable[[Path, str], tuple[NormalFlowApprovalLedger, Callable[..., bool]] | None]
+            | None
+        ) = None,
+        operator_normal_preview_read_reviewer: (
+            Callable[[NormalRequestPreview, str], ExactPreviewReadGrant | None] | None
+        ) = None,
+        operator_trusted_principal_binder: (
+            Callable[[Path, str, TransactionStore, AuthContextStore], Callable[..., bool] | None]
+            | None
+        ) = None,
+        operator_post_preview_bundle_provider: (
+            Callable[
+                [Path, str, TransactionStore, AuthContextStore, OperatorPostReviewBook],
+                PostBundleProvider | None,
+            ] | None
+        ) = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -706,38 +952,101 @@ class Harness:
             or len(original_receipt_public_key) != 32
         ):
             raise ValueError("reviewer verification requires a 32-byte Ed25519 public key")
+        if (
+            observed_post_cases or observed_post_grant_reviewer
+            or observed_post_case_reviewer or observed_post_audit_public_key
+            or observed_post_server_audit_reviewer
+            or (observed_post_source_pinner is not None
+                and operator_post_review_provider is None)
+        ) and bola_post_gate is None:
+            raise ValueError("observed POST cases require the exact sender/proxy gate")
+        if (operator_post_reviews is not None or operator_post_review_provider is not None) and (
+            bola_post_gate is not None or observed_post_cases
+            or observed_post_grant_reviewer is not None
+            or observed_post_case_reviewer is not None
+        ):
+            raise ValueError("operator POST review book conflicts with explicit POST reviewers")
+        if operator_post_reviews is not None:
+            raise ValueError("operator POST review book must be supplied by a run provider")
         self._original_receipt_public_key = original_receipt_public_key
         self._private_sqlmap = private_sqlmap
         self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
         self._worker_auth_header = worker_auth_header
         self._xss_browser_observer = xss_browser_observer
+        # Ordinary planner runs must expose the private case tool. Its empty gate
+        # acquires only routes actually observed as POST candidates; no grant is
+        # inferred from an HTTP response or from a model proposal.
+        self._bola_post_gate = bola_post_gate or BolaPostGate(())
+        self._observed_post_source_pinner = observed_post_source_pinner
+        self._operator_read_proof_provider = operator_read_proof_provider
+        self._operator_post_review_provider = operator_post_review_provider
+        self._operator_family_source_reviewer = operator_family_source_reviewer
+        self._operator_family_role_provider = operator_family_role_provider
+        self._operator_family_source_pinner = operator_family_source_pinner
+        self._operator_normal_flow_approval_provider = operator_normal_flow_approval_provider
+        self._operator_normal_preview_read_reviewer = operator_normal_preview_read_reviewer
+        self._operator_trusted_principal_binder = operator_trusted_principal_binder
+        self._operator_post_preview_bundle_provider = operator_post_preview_bundle_provider
+        self._observed_post_registry = (
+            ObservedPostRegistry(
+                observed_post_cases,
+                grant_reviewer=observed_post_grant_reviewer,
+                case_reviewer=observed_post_case_reviewer,
+                trusted_audit_public_key=observed_post_audit_public_key,
+                server_audit_reviewer=observed_post_server_audit_reviewer,
+            )
+        )
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
         self._model = model if model is not None else OpenAICompatClient(
             config.model, capture_transport=config.capture_model_exchanges
         )
+        # Planner decisions are JSON documents, while worker replies may be ordinary
+        # text or tool calls. Keep the format hint on a separate client so it cannot
+        # constrain worker output. Unknown OpenAI-compatible endpoints retain the
+        # prompt-only path and the same strict local decision validation.
+        self._planner_model = (
+            OpenAICompatClient(
+                config.model,
+                response_format={"type": "json_object"},
+                capture_transport=config.capture_model_exchanges,
+            )
+            if model is None and config.model.base_url.rstrip("/") == "https://api.openai.com/v1"
+            else self._model
+        )
         self._store = store if store is not None else TransactionStore()
         self._xss_observations = (
             xss_observations if xss_observations is not None else XssObservationStore()
         )
         self._registry = ToolRegistry()
+        base_guard = DefaultPolicyGuard(config.policy)
         self._registry.register_all(
             tools
             if tools is not None
             else default_tools(
                 self._store,
                 config.tools,
+                credentials=config.credentials,
                 xss_observations=self._xss_observations,
                 file_download_profile=config.file_download_profile,
+                bola_post_gate=self._bola_post_gate,
+                observed_post_registry=self._observed_post_registry,
+                observed_post_guard=base_guard,
             )
         )
         self._executor = DefaultToolExecutor(
-            self._registry, DefaultPolicyGuard(config.policy), config.tools
+            self._registry, base_guard, config.tools
         )
         self._output_guard = PatternOutputGuard()
         self._system_prompt = system_prompt
+
+    def register_observed_post_case(self, case: ObservedPostCase) -> None:
+        """Trusted integration may bind a reviewed case after worker IDs are assigned."""
+        if self._observed_post_registry is None:
+            raise ValueError("observed POST case requires an exact sender/proxy gate")
+        self._observed_post_registry.register(case)
 
     def open_traffic_store(self, path: Path | str) -> TrafficStore:
         """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
@@ -765,6 +1074,7 @@ class Harness:
                     guard=DefaultPolicyGuard(proxy_policy),
                     run_id=run_id,
                     config=self._proxy_config,
+                    bola_post_gate=self._bola_post_gate,
                 ).start()
                 run_store = TransactionStore(durable_sink=traffic_store)
                 run_observations = self._xss_observations
@@ -773,9 +1083,11 @@ class Harness:
                     default_tools(
                         run_store,
                         self._config.tools,
+                        credentials=self._config.credentials,
                         proxy=proxy,
                         xss_observations=run_observations,
                         file_download_profile=self._config.file_download_profile,
+                        bola_post_gate=self._bola_post_gate,
                     )
                 )
                 run_executor = DefaultToolExecutor(
@@ -892,7 +1204,7 @@ class Harness:
         run_dir: Path | None = None,
     ) -> Plan:
         """Generate a validated plan from the injected tool registry, without executing tools."""
-        model = planner_model if planner_model is not None else self._model
+        model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges,
             run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
@@ -1028,7 +1340,7 @@ class Harness:
         scoped_executor = DefaultToolExecutor(
             self._registry, DefaultPolicyGuard(scoped_policy), self._config.tools
         )
-        model = planner_model if planner_model is not None else self._model
+        model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges,
             run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
@@ -1099,7 +1411,7 @@ class Harness:
             return ()
         return tuple({
             model.exchange_api_key
-            for model in (self._model, planner_model)
+            for model in (self._model, self._planner_model, planner_model)
             if type(model) is OpenAICompatClient and model.can_capture_exchanges
         })
 
@@ -1302,6 +1614,7 @@ class Harness:
                         scope=result.objective.scope,
                         guard=DefaultPolicyGuard(proxy_policy),
                         config=effective_proxy_cfg,
+                        bola_post_gate=self._bola_post_gate,
                     ).start()
                 reval_store = TransactionStore(durable_sink=traffic_store)
                 reval_registry = ToolRegistry()
@@ -1311,6 +1624,7 @@ class Harness:
                         self._config.tools,
                         proxy=proxy_server if proxy_server is not None else None,
                         file_download_profile=self._config.file_download_profile,
+                        bola_post_gate=self._bola_post_gate,
                     )
                 )
                 reval_guard = DefaultPolicyGuard(scoped_policy)
@@ -1354,7 +1668,7 @@ class Harness:
         snapshot: CapabilitySnapshot | None = None,
     ) -> ExplorationEngine:
         snapshot = snapshot or worker_profiles.load_snapshot()
-        planning_model = planner_model if planner_model is not None else self._model
+        planning_model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges, run_dir, planning_model, self._model
         )
@@ -1379,12 +1693,50 @@ class Harness:
             if self._custom_tools is None else None
         )
 
+        run_list_registry: BolaListReceiptRegistry | None = None
+        run_read_gate: BolaReadGate | None = None
+        planner: Planner | None = None
+        discovery_grants: dict[tuple[str, str, str, str], datetime] = {}
+        run_discovery_registry: AccountDiscoverySeedRegistry | None = None
+        operator_review_packets: dict[str, Path] = {}
+        run_post_gate = self._bola_post_gate
+        run_post_registry = self._observed_post_registry
+        run_post_book: OperatorPostReviewBook | None = None
+        run_post_provider = self._operator_post_review_provider
+        if run_post_provider is not None:
+            book = run_post_provider(run_dir, run_dir.name)
+            if book is not None:
+                ledger = getattr(book, "_ledger", None)
+                if (
+                    not isinstance(book, OperatorPostReviewBook)
+                    or ledger is None
+                    or ledger.run_id != run_dir.name
+                    or ledger.db_path.parent.resolve() != run_dir.resolve()
+                ):
+                    raise ValueError("operator POST review book must belong to this run")
+                run_post_book = book
+                run_post_gate = BolaPostGate(
+                    (), source_grant_reviewer=book.review_source,
+                )
+                run_post_gate.set_dispatch_auditor(
+                    lambda grant, _receipts: book.record_gate_dispatch(
+                        "source" if grant.purpose in {"source", "requester_restore"}
+                        else "cross", grant, run_post_gate,
+                    )
+                )
+                run_post_registry = ObservedPostRegistry(
+                    (),
+                    grant_reviewer=book.review_cross,
+                    case_reviewer=book.review_case,
+                )
+
         def permission_gate(
             requests: tuple[dict[str, Any], ...],
             guard: DefaultPolicyGuard,
             proxy_guard: DefaultPolicyGuard | None = None,
             commit_grant: Callable[[Callable[[], None]], bool] | None = None,
             review_details: Mapping[str, Any] | None = None,
+            permission_intents: Mapping[int, tuple[str, ...]] | None = None,
         ) -> bool | _ReviewedPermission:
             if permission_reviewer is None:
                 raise PermissionRequestDenied("reviewer_unavailable")
@@ -1396,8 +1748,13 @@ class Harness:
                     "http_request",
                     "http_send",
                     "browser_login",
+                    "bola_send_normal_post_preview",
                 }:
                     raise PermissionRequestDenied("unsupported_tool", index)
+                if request["tool"] == "bola_send_normal_post_preview" and (
+                    request["method"] != "POST" or request["max_calls"] != 1
+                ):
+                    raise PermissionRequestDenied("method_not_allowed", index)
                 methods = (
                     {"POST", "PUT", "PATCH", "DELETE"}
                     if tool.mutating
@@ -1417,21 +1774,117 @@ class Harness:
                     or "*" in parsed.netloc
                     or parsed.username is not None
                     or parsed.password is not None
-                    or parsed.query
+                    or (
+                        parsed.query
+                        and request["tool"] not in {
+                            "bola_send_normal_post_preview", "http_send",
+                        }
+                    )
                     or parsed.fragment
                 ):
+                    raise PermissionRequestDenied("invalid_url", index)
+                exact_query_post = request["tool"] == "http_send" and bool(parsed.query)
+                if exact_query_post and (
+                    request["method"] != "POST"
+                    or request["max_calls"] != 1
+                ):
+                    raise PermissionRequestDenied("method_not_allowed", index)
+                if request["tool"] == "bola_send_normal_post_preview" and (
+                    "*" in parsed.path or "*" in parsed.query
+                ):
+                    raise PermissionRequestDenied("invalid_url", index)
+                if exact_query_post and ("*" in parsed.path or "*" in parsed.query):
                     raise PermissionRequestDenied("invalid_url", index)
                 if scoped_policy.url_scope_error("url", raw_url) is not None:
                     raise PermissionRequestDenied("url_scope_rejected", index)
                 proposals.append(
                     Approval(
-                        approval_ref=f"RUN-{uuid4().hex[:12]}",
+                        approval_ref=(
+                            f"BOLA-POST-{uuid4().hex[:12]}"
+                            if request["tool"] == "bola_send_normal_post_preview"
+                            else f"RUN-POST-EXACT-{uuid4().hex[:12]}"
+                            if exact_query_post
+                            else f"RUN-GET-EXACT-{uuid4().hex[:12]}"
+                            if request["tool"] == "http_request"
+                            and request["method"] == "GET"
+                            else f"RUN-{uuid4().hex[:12]}"
+                        ),
                         tool=request["tool"],
                         method=request["method"],
                         url=raw_url,
                         max_calls=request["max_calls"],
                     )
                 )
+            all_pending_cases = (
+                getattr(planner, "pending_bola_cases", {}) if planner is not None else {}
+            ) or {}
+            mapped_ids = {
+                intent_id for ids in (permission_intents or {}).values()
+                for intent_id in ids
+            }
+            if all_pending_cases and permission_intents is None:
+                raise PermissionRequestDenied("bola_intent_mapping_missing")
+            pending_cases = {
+                intent_id: case for intent_id, case in all_pending_cases.items()
+                if intent_id in mapped_ids
+            }
+            case_requests: dict[str, dict[str, Approval]] = {}
+            if pending_cases:
+                if permission_intents is None:
+                    raise PermissionRequestDenied("bola_intent_mapping_missing")
+                if (
+                    set(permission_intents) != set(range(len(requests)))
+                    or any(
+                        any(identifier in pending_cases for identifier in ids)
+                        and (len(ids) != 1 or ids[0] not in pending_cases)
+                        for ids in permission_intents.values()
+                    )
+                ):
+                    raise PermissionRequestDenied("bola_intent_mapping_mismatch")
+                assigned: dict[tuple[str, str, str], str] = {}
+                for intent_id, case in pending_cases.items():
+                    if case.get("intent_id") != intent_id:
+                        raise PermissionRequestDenied("bola_intent_mapping_mismatch")
+                    indices = [
+                        index for index, ids in permission_intents.items()
+                        if intent_id in ids
+                    ]
+                    if not indices or any(
+                        permission_intents[index] != (intent_id,) for index in indices
+                    ):
+                        raise PermissionRequestDenied("bola_intent_mapping_mismatch")
+                    scoped = [requests[index] for index in indices]
+                    if any(
+                        item["tool"] != "http_request" or item["method"] != "GET"
+                        or "*" in item["url"]
+                        for item in scoped
+                    ):
+                        raise PermissionRequestDenied("bola_permission_mismatch")
+                    actual = {item["url"]: item["max_calls"] for item in scoped}
+                    kind = case.get("kind")
+                    if kind == "discovery":
+                        expected = case["exact_urls"]
+                    elif kind in {"read", "family_read"}:
+                        expected = {case["owner_url"]: 2, case["requester_url"]: 1}
+                    else:
+                        raise PermissionRequestDenied("bola_case_kind_invalid")
+                    if len(scoped) != len(expected) or actual != expected:
+                        raise PermissionRequestDenied("bola_permission_mismatch")
+                    for index in indices:
+                        key = (requests[index]["tool"], requests[index]["method"],
+                               requests[index]["url"])
+                        if key in assigned and assigned[key] != intent_id:
+                            raise PermissionRequestDenied("bola_permission_overlap")
+                        assigned[key] = intent_id
+                    case_requests[intent_id] = {
+                        proposals[index].url: proposals[index] for index in indices
+                    }
+                for index, request in enumerate(requests):
+                    key = (request["tool"], request["method"], request["url"])
+                    if key in assigned and permission_intents.get(index) != (
+                        assigned[key],
+                    ):
+                        raise PermissionRequestDenied("bola_permission_overlap")
             try:
                 accepts_details = len(inspect.signature(permission_reviewer).parameters) >= 2
             except (TypeError, ValueError):
@@ -1446,14 +1899,243 @@ class Harness:
             if reviewer_result is not True:
                 raise PermissionRequestDenied("reviewer_declined")
 
+            read_case = planner.pending_read_case if planner is not None else None
+            family_case = (
+                getattr(planner, "pending_family_read_case", None)
+                if planner is not None else None
+            )
+            if not all_pending_cases and read_case is not None and family_case is not None:
+                raise PermissionRequestDenied("read_case_ambiguous")
+            discovery_case = (
+                getattr(planner, "pending_discovery_case", None)
+                if planner is not None else None
+            )
+            if not all_pending_cases and discovery_case is not None:
+                expected = discovery_case["exact_urls"]
+                actual = {request["url"]: request["max_calls"] for request in requests}
+                if (len(requests) != len(expected) or actual != expected
+                        or not all(request["tool"] == "http_request"
+                                   and request["method"] == "GET"
+                                   for request in requests)):
+                    raise PermissionRequestDenied("discovery_permission_mismatch")
+            expected_read_calls: dict[str, int] | None = None
+            active_read_case = read_case or family_case
+            if not all_pending_cases and active_read_case is not None:
+                expected_read_calls = {
+                    active_read_case["owner_url"]: 2,
+                    active_read_case["requester_url"]: 1,
+                }
+                actual = {request["url"]: request["max_calls"] for request in requests}
+                if len(requests) != 2 or actual != expected_read_calls or not all(
+                    request["tool"] == "http_request" and request["method"] == "GET"
+                    for request in requests
+                ):
+                    raise PermissionRequestDenied("read_case_permission_mismatch")
+
             def grant_all() -> None:
-                for approval in proposals:
-                    if approval.tool in {"http_send", "browser_login"}:
-                        guard.grant_approval(approval)
+                # PermissionWindow.commit invokes this callback only while the
+                # review window is still open. Claiming here leaves both receipts
+                # unspent when a late approval cannot be committed.
+                if pending_cases:
+                    for intent_id, case in pending_cases.items():
+                        approvals_by_url = case_requests[intent_id]
+                        if case["kind"] == "read":
+                            if run_list_registry is None:
+                                raise PermissionRequestDenied("read_receipt_unavailable")
+                            calls = {
+                                case["owner_url"]: 2, case["requester_url"]: 1,
+                            }
+                            owner_approval = approvals_by_url[case["owner_url"]]
+                            grants = tuple(
+                                (url, approvals_by_url[url].method,
+                                 approvals_by_url[url].max_calls,
+                                 approvals_by_url[url].approval_ref)
+                                for url in (case["owner_url"], case["requester_url"])
+                            )
+                            try:
+                                claim = run_list_registry.claim_pair(
+                                    case["run_id"], case["candidate_id"], intent_id,
+                                    owner_approval.approval_ref, case["template"],
+                                    case["owner_receipt_id"],
+                                    case["requester_receipt_id"], calls, grants,
+                                )
+                            except ValueError as exc:
+                                raise PermissionRequestDenied(
+                                    "read_receipt_unavailable"
+                                ) from exc
+                            if claim is None:
+                                raise PermissionRequestDenied("read_receipt_unavailable")
+                            with suppress(OSError):
+                                packet_path = _write_bola_operator_review_packet(
+                                    run_dir, claim, run_list_registry, case["template"]
+                                )
+                                if packet_path is not None:
+                                    operator_review_packets[intent_id] = packet_path
+                        elif case["kind"] == "family_read":
+                            owner = run_family_registry.receipt(case["owner_receipt_id"])
+                            requester = run_family_registry.receipt(
+                                case["requester_receipt_id"]
+                            )
+                            source = run_family_registry.source_for_candidate(
+                                case["run_id"], case["candidate_id"]
+                            )
+                            if (
+                                owner is None or requester is None or source is None
+                                or source.review is None
+                                or owner.account_id != case["owner_account_id"]
+                                or requester.account_id != case["requester_account_id"]
+                                or owner.family != case["family"]
+                                or requester.family != case["family"]
+                                or source.reviewed_read_ref != case["reviewed_read_ref"]
+                                or source.route_template != case["template"]
+                            ):
+                                raise PermissionRequestDenied(
+                                    "family_read_receipt_unavailable"
+                                )
+                            grants = tuple(
+                                (url, approvals_by_url[url].method,
+                                 approvals_by_url[url].max_calls,
+                                 approvals_by_url[url].approval_ref)
+                                for url in (case["owner_url"], case["requester_url"])
+                            )
+                            try:
+                                claim = run_family_registry.claim_pair(
+                                    case["run_id"], case["candidate_id"], intent_id,
+                                    case["owner_receipt_id"],
+                                    case["requester_receipt_id"], grants,
+                                )
+                            except ValueError as exc:
+                                raise PermissionRequestDenied(
+                                    "family_read_receipt_unavailable"
+                                ) from exc
+                            if not isinstance(claim, BolaFamilyClaim):
+                                raise PermissionRequestDenied(
+                                    "family_read_receipt_unavailable"
+                                )
+                            with suppress(OSError):
+                                packet_path = _write_bola_family_review_packet(
+                                    run_dir, claim, run_family_registry
+                                )
+                                if packet_path is not None:
+                                    operator_review_packets[intent_id] = packet_path
+                elif (
+                    not all_pending_cases and read_case is not None
+                    and expected_read_calls is not None
+                ):
+                    assert run_list_registry is not None
+                    approvals_by_url = {approval.url: approval for approval in proposals}
+                    owner_approval = approvals_by_url[read_case["owner_url"]]
+                    try:
+                        claim = run_list_registry.claim_pair(
+                            read_case["run_id"], read_case["candidate_id"],
+                            read_case["intent_id"], owner_approval.approval_ref,
+                            read_case["template"], read_case["owner_receipt_id"],
+                            read_case["requester_receipt_id"], expected_read_calls,
+                            tuple(
+                                (url, approvals_by_url[url].method,
+                                 approvals_by_url[url].max_calls,
+                                 approvals_by_url[url].approval_ref)
+                                for url in (read_case["owner_url"], read_case["requester_url"])
+                            ),
+                        )
+                    except ValueError as exc:
+                        raise PermissionRequestDenied("read_receipt_unavailable") from exc
+                    if claim is None:
+                        raise PermissionRequestDenied("read_receipt_unavailable")
+                    with suppress(OSError):
+                        packet_path = _write_bola_operator_review_packet(
+                            run_dir, claim, run_list_registry, read_case["template"]
+                        )
+                        if packet_path is not None:
+                            operator_review_packets[claim.intent_id] = packet_path
+                elif (
+                    not all_pending_cases and family_case is not None
+                    and expected_read_calls is not None
+                ):
+                    owner = run_family_registry.receipt(family_case["owner_receipt_id"])
+                    requester = run_family_registry.receipt(
+                        family_case["requester_receipt_id"]
+                    )
+                    source = run_family_registry.source_for_candidate(
+                        family_case["run_id"], family_case["candidate_id"]
+                    )
+                    if (
+                        owner is None or requester is None or source is None
+                        or source.review is None
+                        or owner.account_id != family_case["owner_account_id"]
+                        or requester.account_id != family_case["requester_account_id"]
+                        or owner.family != family_case["family"]
+                        or requester.family != family_case["family"]
+                        or source.reviewed_read_ref != family_case["reviewed_read_ref"]
+                        or source.route_template != family_case["template"]
+                    ):
+                        raise PermissionRequestDenied("family_read_receipt_unavailable")
+                    approvals_by_url = {approval.url: approval for approval in proposals}
+                    grants = tuple(
+                        (url, approvals_by_url[url].method,
+                         approvals_by_url[url].max_calls, approvals_by_url[url].approval_ref)
+                        for url in (family_case["owner_url"], family_case["requester_url"])
+                    )
+                    try:
+                        family_claim = run_family_registry.claim_pair(
+                            family_case["run_id"], family_case["candidate_id"],
+                            family_case["intent_id"], family_case["owner_receipt_id"],
+                            family_case["requester_receipt_id"], grants,
+                        )
+                    except ValueError as exc:
+                        raise PermissionRequestDenied(
+                            "family_read_receipt_unavailable"
+                        ) from exc
+                    if not isinstance(family_claim, BolaFamilyClaim):
+                        raise PermissionRequestDenied("family_read_receipt_unavailable")
+                    with suppress(OSError):
+                        packet_path = _write_bola_family_review_packet(
+                            run_dir, family_claim, run_family_registry
+                        )
+                        if packet_path is not None:
+                            operator_review_packets[family_claim.intent_id] = packet_path
+                for approval_index, approval in enumerate(proposals):
+                    mapped_intents = (
+                        permission_intents.get(approval_index, ())
+                        if permission_intents is not None else ()
+                    )
+                    bound_intent = mapped_intents[0] if len(mapped_intents) == 1 else ""
+                    if approval.tool in {
+                        "http_send", "browser_login", "bola_send_normal_post_preview",
+                    }:
+                        guard.grant_approval(approval, intent_id=bound_intent)
                     else:
-                        guard.grant_http_permission(approval)
-                    if proxy_guard is not None and approval.tool == "http_send":
-                        proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
+                        guard.grant_http_permission(
+                            approval, intent_id=bound_intent,
+                        )
+                    if pending_cases and approval.tool == "http_request":
+                        for intent_id, case in pending_cases.items():
+                            if (
+                                case["kind"] == "discovery"
+                                and approval.url in case_requests[intent_id]
+                            ):
+                                discovery_grants[(
+                                    intent_id, approval.method, approval.url,
+                                    approval.approval_ref,
+                                )] = datetime.now(UTC)
+                    elif (
+                        not all_pending_cases and discovery_case is not None
+                        and approval.tool == "http_request"
+                    ):
+                        discovery_grants[(
+                            discovery_case["intent_id"], approval.method,
+                            approval.url, approval.approval_ref,
+                        )] = datetime.now(UTC)
+                    if proxy_guard is not None and approval.tool in {
+                        "http_send", "bola_send_normal_post_preview",
+                    }:
+                        proxy_guard.grant_approval(replace(
+                            approval, tool="http_proxy",
+                            max_calls=(
+                                2 if approval.tool == "bola_send_normal_post_preview"
+                                else approval.max_calls
+                            ),
+                        ), intent_id=bound_intent)
 
             if commit_grant is None:
                 return _ReviewedPermission(grant_all)
@@ -1463,11 +2145,23 @@ class Harness:
 
         if self._custom_tools is not None:
             run_store = self._store
+
+            def close_custom_resources() -> None:
+                run_store.cookie_sessions.discard(run_dir.name)
+                run_store.clear_run_secret_index(run_dir.name)
+
             run_registry = ToolRegistry(allow_run_archive=True)
             run_registry.register_all(self._custom_tools)
             run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
             run_guard = DefaultPolicyGuard(
                 scoped_policy, require_http_permissions=permission_reviewer is not None
+            )
+            run_guard.set_worker_intent_resolver(
+                lambda worker_run_id: (
+                    binding[1] if (binding := run_store.get_worker_binding(
+                        worker_run_id
+                    )) is not None else None
+                )
             )
             run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
             planner = Planner(
@@ -1498,7 +2192,9 @@ class Harness:
                 worker=worker,
                 model_capture=capture,
                 planner_executor=run_executor,
-                permission_gate=lambda requests: permission_gate(requests, run_guard),
+                permission_gate=lambda requests, mapping=None: permission_gate(
+                    requests, run_guard, permission_intents=mapping,
+                ),
                 permission_recovery_gate=lambda requests, commit, details: permission_gate(
                     requests, run_guard, commit_grant=commit, review_details=details
                 ),
@@ -1508,11 +2204,306 @@ class Harness:
                 permission_approval_mode=permission_approval_mode,
                 revalidator=revalidator,
                 exporter=exporter,
-                on_open_resources=lambda: lambda: run_store.cookie_sessions.discard(run_dir.name),
+                on_open_resources=lambda: close_custom_resources,
             )
 
         run_store = TransactionStore()
-        run_auth_store = AuthContextStore()
+        run_auth_store = AuthContextStore(
+            secret_observer=lambda values: run_store.register_run_secrets(
+                run_dir.name, *values
+            ),
+            transaction_store=run_store,
+        )
+
+        def discovery_approval_lookup(
+            root_run_id: str, worker_run_id: str, method: str,
+            exact_url: str, approval_ref: str,
+        ) -> datetime | None:
+            binding = run_store.get_worker_binding(worker_run_id)
+            if binding is None or binding[0] != root_run_id:
+                return None
+            return discovery_grants.get((binding[1], method, exact_url, approval_ref))
+
+        run_discovery_registry = AccountDiscoverySeedRegistry(
+            run_store, run_auth_store, discovery_approval_lookup,
+            db_path=run_dir / "bola_discovery_seeds.sqlite3",
+        )
+        run_inquiry_registry = InquiryDiscoverySeedRegistry(
+            run_store, run_auth_store, discovery_approval_lookup,
+            db_path=run_dir / "bola_inquiry_seeds.sqlite3",
+        )
+        combined_discovery_registry = CompositeDiscoverySeedRegistry(
+            run_discovery_registry, run_inquiry_registry,
+        )
+
+        def discovery_list_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedSeedList | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] != "list"
+                    or binding[1] != phase["intent_id"]
+                    or args.get("account_id") not in phase["accounts"]
+                    or args.get("js_source_worker_run_id")
+                    != phase["lead"].source_worker_run_id
+                    or args.get("js_transaction_id")
+                    != phase["lead"].source_transaction_id):
+                return None
+            origin = phase["origin"]
+            refs = {}
+            for path in ("/api/users/me", "/api/accounts"):
+                matching = [ref for intent, method, url, ref in discovery_grants
+                            if intent == binding[1] and method == "GET"
+                            and url == origin + path]
+                if len(matching) != 1:
+                    return None
+                refs[path] = matching[0]
+            try:
+                return ApprovedSeedList(
+                    root_run_id=binding[0], worker_run_id=context.run_id,
+                    account_id=args["account_id"],
+                    auth_context_id=args["auth_context_id"],
+                    js_source_worker_run_id=args["js_source_worker_run_id"],
+                    js_transaction_id=args["js_transaction_id"],
+                    identity_transaction_id=args["identity_transaction_id"],
+                    list_transaction_id=args["list_transaction_id"],
+                    identity_approval_ref=refs["/api/users/me"],
+                    list_approval_ref=refs["/api/accounts"],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        def discovery_detail_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedSeedDetail | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] not in {"detail", "transactions"}
+                    or binding[1] != phase["intent_id"]
+                    or args.get("receipt_id") not in phase.get("receipt_ids", (
+                        phase.get("receipt_id"),
+                    ))):
+                return None
+            if phase["phase"] == "transactions":
+                receipt = run_discovery_registry.get_list_receipt(args["receipt_id"])
+                if receipt is None:
+                    return None
+                exact_url = receipt.transactions_url
+            else:
+                exact_url = next(iter(phase["exact_urls"]))
+            matching = [ref for intent, method, url, ref in discovery_grants
+                        if intent == binding[1] and method == "GET" and url == exact_url]
+            if len(matching) != 1:
+                return None
+            try:
+                return ApprovedSeedDetail(
+                    receipt_id=args["receipt_id"], worker_run_id=context.run_id,
+                    detail_transaction_id=args["detail_transaction_id"],
+                    detail_approval_ref=matching[0],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        discovery_tools = bola_discovery_seed_tools(
+            run_discovery_registry, discovery_list_review, discovery_detail_review,
+        )
+        trusted_principal_binder: Callable[..., bool] | None = None
+        if self._operator_trusted_principal_binder is not None:
+            trusted_principal_binder = self._operator_trusted_principal_binder(
+                run_dir, run_dir.name, run_store, run_auth_store,
+            )
+            if trusted_principal_binder is not None and not callable(trusted_principal_binder):
+                raise ValueError("principal binder provider must return a callable")
+        run_list_registry = BolaListReceiptRegistry(
+            run_store, run_auth_store, db_path=run_dir / "bola_list_receipts.sqlite3"
+        )
+        run_family_registry = BolaFamilyReceiptRegistry(
+            run_store, run_auth_store,
+            source_reviewer=self._operator_family_source_reviewer,
+            db_path=run_dir / "bola_family_receipts.sqlite3",
+        )
+
+        def inquiry_list_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedSeedList | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] != "inquiry_list"
+                    or binding[1] != phase["intent_id"]
+                    or args.get("account_id") not in phase["accounts"]
+                    or args.get("js_source_worker_run_id")
+                    != phase["lead"].source_worker_run_id
+                    or args.get("js_transaction_id")
+                    != phase["lead"].source_transaction_id):
+                return None
+            origin = phase["origin"]
+            refs = {}
+            for path in ("/api/users/me", "/api/inquiries"):
+                matching = [ref for intent, method, url, ref in discovery_grants
+                            if intent == binding[1] and method == "GET"
+                            and url == origin + path]
+                if len(matching) != 1:
+                    return None
+                refs[path] = matching[0]
+            try:
+                return ApprovedSeedList(
+                    root_run_id=binding[0], worker_run_id=context.run_id,
+                    account_id=args["account_id"],
+                    auth_context_id=args["auth_context_id"],
+                    js_source_worker_run_id=args["js_source_worker_run_id"],
+                    js_transaction_id=args["js_transaction_id"],
+                    identity_transaction_id=args["identity_transaction_id"],
+                    list_transaction_id=args["list_transaction_id"],
+                    identity_approval_ref=refs["/api/users/me"],
+                    list_approval_ref=refs["/api/inquiries"],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        def inquiry_family_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedInquiryFamily | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] != "inquiry_family"
+                    or binding[1] != phase["intent_id"]
+                    or args.get("receipt_id") != phase["receipt_id"]):
+                return None
+            receipt = run_inquiry_registry.get_list_receipt(args["receipt_id"])
+            if receipt is None:
+                return None
+            refs = {}
+            for url in (
+                receipt.origin + "/api/users/me",
+                receipt.origin + "/api/inquiries",
+                receipt.detail_url,
+            ):
+                matching = [ref for intent, method, exact_url, ref in discovery_grants
+                            if intent == binding[1] and method == "GET" and exact_url == url]
+                if len(matching) != 1:
+                    return None
+                refs[url] = matching[0]
+            try:
+                return ApprovedInquiryFamily(
+                    receipt_id=receipt.receipt_id, worker_run_id=context.run_id,
+                    identity_transaction_id=args["identity_transaction_id"],
+                    list_transaction_id=args["list_transaction_id"],
+                    detail_transaction_id=args["detail_transaction_id"],
+                    identity_approval_ref=refs[receipt.origin + "/api/users/me"],
+                    list_approval_ref=refs[receipt.origin + "/api/inquiries"],
+                    detail_approval_ref=refs[receipt.detail_url],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        discovery_tools += bola_inquiry_discovery_tools(
+            run_inquiry_registry, inquiry_list_review,
+            lambda _args, _context: None,
+            run_family_registry, inquiry_family_review,
+        )
+        run_read_gate = BolaReadGate(
+            run_store, run_auth_store, run_list_registry,
+            family_receipts=run_family_registry,
+        )
+        normal_flow_tool: ToolSpec | None = None
+        previews: NormalRequestPreviewRegistry | None = None
+        normal_flow_provider = self._operator_normal_flow_approval_provider
+        if normal_flow_provider is not None:
+            normal_flow_review = normal_flow_provider(run_dir, run_dir.name)
+            if normal_flow_review is not None:
+                if (
+                    not isinstance(normal_flow_review, tuple)
+                    or len(normal_flow_review) != 2
+                    or not isinstance(normal_flow_review[0], NormalFlowApprovalLedger)
+                    or not callable(normal_flow_review[1])
+                ):
+                    raise ValueError("normal flow review provider needs a run-scoped ledger")
+                flow_ledger, flow_reviewer = normal_flow_review
+                previews = NormalRequestPreviewRegistry()
+                prototype = browser_observe_normal_request_tool(
+                    run_store, run_auth_store, scoped_policy,
+                    approval_ledger=flow_ledger, run_id=run_dir.name,
+                    worker_run_id="unbound", intent_id="unbound",
+                    operator_review_provider=flow_reviewer, previews=previews,
+                )
+
+                def observe_normal_flow(
+                    args: dict[str, Any], context: ToolContext,
+                ) -> ToolOutput:
+                    binding = run_store.get_worker_binding(context.run_id)
+                    if (
+                        binding is None or binding[0] != run_dir.name
+                        or not isinstance(args.get("user_id"), str)
+                        or args.get("user_id") != args.get("account_id")
+                    ):
+                        return ToolOutput(
+                            "Trusted worker and account login binding required",
+                            is_error=True,
+                        )
+                    bound = browser_observe_normal_request_tool(
+                        run_store, run_auth_store, scoped_policy,
+                        approval_ledger=flow_ledger, run_id=binding[0],
+                        worker_run_id=context.run_id, intent_id=binding[1],
+                        operator_review_provider=flow_reviewer, previews=previews,
+                    )
+                    return bound.handler(args, context)
+
+                # Exact, reviewed browser requests are enforced inside the tool's
+                # run/worker lease. The outer guard still checks every URL scope.
+                normal_flow_tool = replace(
+                    prototype, handler=observe_normal_flow, mutating=False,
+                )
+
+        def review_read_claim(
+            claim: BolaListClaim | BolaFamilyClaim, evidence_ids: tuple[str, ...]
+        ) -> tuple[ScopedOperatorProof, str] | None:
+            provider = self._operator_read_proof_provider
+            packet = operator_review_packets.get(claim.intent_id)
+            if provider is None or packet is None:
+                return None
+            try:
+                registry = provider(packet)
+                if not isinstance(registry, OperatorProofRegistry):
+                    return None
+                proof = (
+                    registry.attest_family_claim(
+                        claim, run_auth_store, run_family_registry
+                    )
+                    if isinstance(claim, BolaFamilyClaim)
+                    else registry.attest_read_claim(
+                        claim, run_auth_store, run_list_registry
+                    )
+                )
+                reviewer_ref = proof.review_ref if proof is not None else ""
+                if proof is None or not isinstance(reviewer_ref, str) or not reviewer_ref:
+                    return None
+                ledger = PolicyReviewLedger(
+                    run_dir / "bola_policy_reviews.sqlite3", run_dir.name
+                )
+                audit_id = ledger.record(claim, proof, reviewer_ref, evidence_ids)
+                return proof, audit_id
+            except Exception:
+                # An operator integration error must never turn unreviewed model
+                # evidence into a trusted authorization decision.
+                return None
+
+        def review_post_audit(
+            worker_run_id: str, case_id: str, evidence_ids: tuple[str, ...],
+            source_transaction_id: str,
+        ) -> dict[str, Any] | None:
+            return _post_operator_audit_refs(
+                run_post_book, run_post_registry, worker_run_id, case_id,
+                evidence_ids, source_transaction_id,
+            )
+
         run_xss_observations = XssObservationStore()
         if self._worker_auth_header is not None:
             name, value, origin = self._worker_auth_header
@@ -1522,12 +2513,72 @@ class Harness:
         def proxy_url_source() -> HttpForwardProxy | None:
             return active_proxy_url
 
+        preview_sender_tool: ToolSpec | None = None
+        post_preview_sender_tool: ToolSpec | None = None
+        post_bundle_provider: PostBundleProvider | None = None
+        if (
+            effective_proxy and permission_reviewer is not None
+            and run_post_book is not None
+            and trusted_principal_binder is not None
+            and self._operator_post_preview_bundle_provider is not None
+        ):
+            post_bundle_provider = self._operator_post_preview_bundle_provider(
+                run_dir, run_dir.name, run_store, run_auth_store, run_post_book,
+            )
+            if post_bundle_provider is not None and not callable(post_bundle_provider):
+                raise ValueError("POST preview provider must return a callable")
+        if (
+            normal_flow_tool is not None
+            and previews is not None
+            and self._operator_normal_preview_read_reviewer is not None
+        ):
+            preview_sender_tool = bola_send_normal_preview_tool(
+                run_store, run_auth_store, previews, scoped_policy, self._config.tools,
+                reviewer=self._operator_normal_preview_read_reviewer,
+                proxy=proxy_url_source,
+                require_proxy_receipt=True,
+            )
+        if (
+            normal_flow_tool is not None and previews is not None
+            and post_bundle_provider is not None
+        ):
+            post_preview_sender_tool = bola_send_normal_post_preview_tool(
+                run_store, run_auth_store, previews, scoped_policy, self._config.tools,
+                bola_post_gate=run_post_gate,
+                post_review_book=run_post_book,
+                post_bundle_provider=post_bundle_provider,
+                trusted_principal_binder=trusted_principal_binder,
+                proxy=proxy_url_source,
+            )
+
+        run_guard = DefaultPolicyGuard(
+            scoped_policy, require_http_permissions=permission_reviewer is not None
+        )
+        run_guard.set_worker_intent_resolver(
+            lambda worker_run_id: (
+                binding[1] if (binding := run_store.get_worker_binding(
+                    worker_run_id
+                )) is not None else None
+            )
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
                 run_store,
                 self._config.tools,
                 auth_store=run_auth_store,
+                bola_list_registry=run_list_registry,
+                bola_read_gate=run_read_gate,
+                operator_read_proof_reviewer=review_read_claim,
+                operator_post_audit_reviewer=review_post_audit,
+                normal_flow_tool=normal_flow_tool,
+                preview_sender_tool=preview_sender_tool,
+                post_preview_sender_tool=post_preview_sender_tool,
+                discovery_seed_tools=discovery_tools,
+                bola_post_gate=run_post_gate,
+                observed_post_registry=run_post_registry,
+                observed_post_guard=run_guard,
+                credentials=self._config.credentials,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
                 xss_observations=run_xss_observations,
@@ -1538,17 +2589,34 @@ class Harness:
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
-        run_guard = DefaultPolicyGuard(
-            scoped_policy, require_http_permissions=permission_reviewer is not None
+        run_executor = DefaultToolExecutor(
+            run_registry, run_guard, self._config.tools, bola_read_gate=run_read_gate,
         )
-        run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
             planning_model,
             run_registry,
             snapshot=snapshot,
             loop_limits=self._config.loop,
+            bola_list_registry=run_list_registry,
+            bola_family_registry=run_family_registry,
+            bola_discovery_registry=combined_discovery_registry,
+            auth_store=run_auth_store,
+            operator_family_role_provider=self._operator_family_role_provider,
         )
+
+        def pin_observed_sources(worker_id: str, parent_run: str, intent_id: str) -> None:
+            if self._observed_post_source_pinner is not None:
+                self._observed_post_source_pinner(
+                    run_store, run_auth_store, run_post_gate,
+                    worker_id, parent_run, intent_id,
+                )
+            if self._operator_family_source_pinner is not None:
+                self._operator_family_source_pinner(
+                    run_family_registry, run_store, run_auth_store,
+                    worker_id, parent_run, intent_id,
+                )
+
         worker = _LoopIntentWorker(
             snapshot=snapshot,
             model=worker_model,
@@ -1568,6 +2636,17 @@ class Harness:
             ) if self._private_sqlmap else None),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
+            observed_post_registry=run_post_registry,
+            observed_post_gate=run_post_gate,
+            bola_list_registry=run_list_registry,
+            bola_family_registry=run_family_registry,
+            bola_discovery_registry=combined_discovery_registry,
+            bola_read_gate=run_read_gate,
+            source_pin_callback=(
+                pin_observed_sources
+                if self._observed_post_source_pinner is not None
+                or self._operator_family_source_pinner is not None else None
+            ),
             experiment_auth_name=(
                 self._worker_auth_header[0] if self._worker_auth_header is not None else None
             ),
@@ -1586,11 +2665,21 @@ class Harness:
                 if effective_proxy:
                     proxy_policy = _proxy_policy(scoped_policy)
                     proxy_guard = DefaultPolicyGuard(proxy_policy)
+                    proxy_guard.set_worker_intent_resolver(
+                        lambda worker_run_id: (
+                            binding[1] if (binding := run_store.get_worker_binding(
+                                worker_run_id
+                            )) is not None else None
+                        )
+                    )
                     proxy_server = HttpForwardProxy(
                         traffic_store,
                         policy=proxy_policy,
                         scope=spec.scope,
                         guard=proxy_guard,
+                        bola_post_gate=run_post_gate,
+                        bola_read_gate=run_read_gate,
+                        secret_capture_observer=run_store.observe_proxy_secret_capture,
                         config=effective_proxy_cfg,
                     ).start()
                     active_proxy_url = proxy_server
@@ -1611,6 +2700,7 @@ class Harness:
                 active_proxy_url = None
                 run_store.set_durable_sink(None)
                 run_store.cookie_sessions.discard(run_dir.name)
+                run_store.clear_run_secret_index(run_dir.name)
                 run_auth_store.clear()
                 try:
                     if proxy_server is not None:
@@ -1634,7 +2724,9 @@ class Harness:
             worker=worker,
             model_capture=capture,
             planner_executor=run_executor,
-            permission_gate=lambda requests: permission_gate(requests, run_guard, proxy_guard),
+            permission_gate=lambda requests, mapping=None: permission_gate(
+                requests, run_guard, proxy_guard, permission_intents=mapping,
+            ),
             permission_recovery_gate=lambda requests, commit, details: permission_gate(
                 requests, run_guard, proxy_guard, commit, details
             ),
@@ -2073,6 +3165,9 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
 
 
 class _ForwardingEventSink:
+    _MAX_API_INVENTORIES = 10
+    _MAX_API_INVENTORY_CHARS = 2_000_000
+
     def __init__(
         self,
         jsonl_sink: JsonlEventLog,
@@ -2088,6 +3183,59 @@ class _ForwardingEventSink:
         # The audit preview is intentionally short. Keep only successful, bounded
         # surface-map documents in memory until this worker is summarized.
         self.xss_surface_maps: list[tuple[str, dict[str, Any]]] = []
+        self.api_inventories: list[tuple[str, dict[str, Any]]] = []
+        self.api_inventory_failures: list[tuple[str, frozenset[str]]] = []
+        self.api_inventory_attempts: list[tuple[str, int]] = []
+        self.api_inventory_omitted_count = 0
+        self._api_inventory_chars = 0
+
+    def capture_tool_result(
+        self, result: ToolResult, context: ToolContext, call: ToolCall
+    ) -> None:
+        """Retain bounded trusted inventory data before public display truncation."""
+        if result.name != "api_inventory" or not result.ok or result.synthetic:
+            return
+        origin = call.arguments.get("origin", "") if isinstance(call.arguments, dict) else ""
+        def failure() -> None:
+            self.api_inventory_failures.append((str(origin), context.evidence_ids))
+            self.api_inventory_attempts.append(("failure", len(self.api_inventory_failures) - 1))
+
+        if result.internal_content_overflow:
+            failure()
+            return
+        if not result.internal_content:
+            failure()
+            return
+        try:
+            document = json.loads(result.internal_content)
+        except (ValueError, RecursionError):
+            failure()
+            return
+        if (
+            not isinstance(document, dict)
+            or not isinstance(document.get("origin"), str)
+            or not isinstance(document.get("endpoints"), list)
+            or len(document["endpoints"]) > 500
+            or document.get("analysis_status") not in {"completed", "partial"}
+            or not isinstance(document.get("truncated"), bool)
+            or not isinstance(document.get("issues"), list)
+            or not isinstance(document.get("examined_transaction_ids"), list)
+            or len(document["examined_transaction_ids"]) > 500
+            or len(document["examined_transaction_ids"])
+            != document.get("transactions_examined")
+        ):
+            failure()
+            return
+        if (
+            len(self.api_inventories) >= self._MAX_API_INVENTORIES
+            or self._api_inventory_chars + len(result.internal_content)
+            > self._MAX_API_INVENTORY_CHARS
+        ):
+            self.api_inventory_omitted_count += 1
+            return
+        self._api_inventory_chars += len(result.internal_content)
+        self.api_inventories.append((result.call_id, document))
+        self.api_inventory_attempts.append(("document", len(self.api_inventories) - 1))
 
     def emit(self, event: EventType, **data: Any) -> None:
         raw_data = to_jsonable(data)
@@ -2109,7 +3257,12 @@ class _ForwardingEventSink:
                     pass
                 else:
                     if isinstance(document, dict):
-                        self.xss_surface_maps.append((str(raw_data.get("call_id", "")), document))
+                        destination = (
+                            self.xss_surface_maps
+                            if raw_data.get("name") == "xss_surface_map"
+                            else self.api_inventories
+                        )
+                        destination.append((str(raw_data.get("call_id", "")), document))
         if isinstance(raw_data, dict):
             self._jsonl.emit(event, **raw_data)
         else:
@@ -2209,6 +3362,13 @@ class _LoopIntentWorker:
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
         provider_keys: Sequence[str] = (),
+        source_pin_callback: Callable[[str, str, str], None] | None = None,
+        observed_post_registry: ObservedPostRegistry | None = None,
+        observed_post_gate: BolaPostGate | None = None,
+        bola_list_registry: BolaListReceiptRegistry | None = None,
+        bola_family_registry: BolaFamilyReceiptRegistry | None = None,
+        bola_discovery_registry: AccountDiscoverySeedRegistry | None = None,
+        bola_read_gate: BolaReadGate | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._scope = scope
@@ -2227,6 +3387,13 @@ class _LoopIntentWorker:
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
         self._provider_keys = provider_keys
+        self._source_pin_callback = source_pin_callback
+        self._observed_post_registry = observed_post_registry
+        self._observed_post_gate = observed_post_gate
+        self._bola_list_registry = bola_list_registry
+        self._bola_family_registry = bola_family_registry
+        self._bola_discovery_registry = bola_discovery_registry
+        self._bola_read_gate = bola_read_gate
 
     def enable_operator_php_session(self, origin: str) -> None:
         """Tell workers the non-secret context ID without exposing the session value."""
@@ -2298,6 +3465,13 @@ class _LoopIntentWorker:
                 "identify where the candidate was discovered. Do not infer PASS or FAIL "
                 "from a candidate URL, response text, or another parameter's test."
             )
+        if intent.bola_candidate_id:
+            prompt_parts.append(
+                f"Selected BOLA candidate: {intent.bola_candidate_id}. "
+                "For an observed POST, use only the private operator-bound case tool if it "
+                "is present; its absence or REVIEW result does not authorize a generic write. "
+                "Do not count a plan or approval as an executed verification."
+            )
         prompt_parts.append(intent.instructions)
         if pinned_texts:
             prompt_parts.append(
@@ -2321,6 +3495,25 @@ class _LoopIntentWorker:
                 ),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):
+                if intent.bola_candidate_id and self._bola_list_registry is not None:
+                    self._bola_list_registry.bind_selected_candidate(
+                        worker_run_id, intent.bola_candidate_id
+                    )
+                    claim = self._bola_list_registry.claim_for(worker_run_id)
+                    if claim is None and self._bola_family_registry is not None:
+                        claim = self._bola_family_registry.claim_for(worker_run_id)
+                    if claim is not None and self._bola_read_gate is not None:
+                        self._bola_read_gate.arm(worker_run_id, claim)
+                if (
+                    intent.bola_candidate_id
+                    and self._observed_post_registry is not None
+                    and self._store.designate_pinned_observed_post(
+                        worker_run_id, intent.bola_candidate_id
+                    )
+                ):
+                    self._observed_post_registry.bind_selected_candidate(
+                        worker_run_id, intent.bola_candidate_id
+                    )
                 known_secrets = _WorkerSecrets(self._store, worker_run_id, self._provider_keys)
                 sink = _ForwardingEventSink(
                     raw_sink,
@@ -2345,8 +3538,22 @@ class _LoopIntentWorker:
                     ),
                     known_secrets(),
                 )
+                if self._source_pin_callback is not None:
+                    self._source_pin_callback(worker_run_id, run_id, intent.id)
             masked_transactions = self._store.records(worker_run_id)
+            eligible_normal_get_ids = frozenset(
+                tx_id for tx_id in masked_transactions
+                if self._store.normal_preview_source_status(worker_run_id, tx_id) is True
+            )
+            eligible_discovery_get_ids = (
+                self._bola_discovery_registry.eligible_ids(worker_run_id)
+                if self._bola_discovery_registry is not None else frozenset()
+            )
         finally:
+            if self._bola_list_registry is not None:
+                self._bola_list_registry.clear_selected_candidate(worker_run_id)
+            if self._observed_post_registry is not None:
+                self._observed_post_registry.clear_selected_candidate(worker_run_id)
             self._store.discard(worker_run_id)
 
         if intent.inputs:
@@ -2372,9 +3579,19 @@ class _LoopIntentWorker:
             result=result,
             records=sink.records,
             masked_transactions=masked_transactions,
+            eligible_normal_get_ids=eligible_normal_get_ids,
+            eligible_discovery_get_ids=eligible_discovery_get_ids,
             surface_maps=sink.xss_surface_maps,
+            api_inventories=sink.api_inventories,
+            api_inventory_failures=sink.api_inventory_failures,
+            api_inventory_attempts=sink.api_inventory_attempts,
+            api_inventory_omitted_count=sink.api_inventory_omitted_count,
             candidate_policy=self._candidate_policy,
         )
+        if self._observed_post_gate is not None:
+            for candidate in summary.discovered_bola_candidates:
+                if candidate.method == "POST" and candidate.source_kind == "observed_post":
+                    self._observed_post_gate.guard_url(candidate.url)
         return WorkerExecutionArtifact(
             intent_id=intent.id,
             worker_run_id=worker_run_id,
@@ -2570,6 +3787,492 @@ def _extract_xss_input_candidates(
     return tuple(found.values())
 
 
+def _extract_bola_api_candidates(
+    inventories: Sequence[tuple[str, dict[str, Any]]],
+    masked_transactions: dict[str, dict[str, Any]],
+    policy: PolicyConfig | None,
+    intent: IntentTask,
+    worker_run_id: str,
+    eligible_normal_get_ids: frozenset[str] = frozenset(),
+    eligible_discovery_get_ids: frozenset[str] = frozenset(),
+) -> tuple[tuple[BolaApiCandidate, ...], int]:
+    """Keep bounded API leads only when a saved capture backs inventory provenance."""
+    if policy is None:
+        return (), 0
+    found: dict[str, BolaApiCandidate] = {}
+    seen: set[str] = set()
+    omitted = 0
+    inventory_rows: list[tuple[str, dict[str, Any]]] = []
+    for call_id, document in inventories[:10]:
+        rows = document.get("endpoints")
+        if not call_id or not isinstance(rows, list) or len(rows) > 500:
+            continue
+        inventory_rows.extend((call_id, row) for row in rows if isinstance(row, dict))
+    # Keep the existing global cap while ensuring newly admitted POST leads cannot
+    # crowd out previously covered GET routes, even across separate inventory calls.
+    inventory_rows.sort(key=lambda item: item[1].get("method") != "GET")
+    for transaction_id in sorted(eligible_normal_get_ids | eligible_discovery_get_ids):
+        source_kind = (
+            "approved_discovery_get"
+            if transaction_id in eligible_discovery_get_ids else "observed_get"
+        )
+        record = masked_transactions.get(transaction_id)
+        if not isinstance(record, dict):
+            continue
+        request = record.get("request") or {}
+        response = record.get("response") or {}
+        execution = record.get("execution") or {}
+        url = request.get("url")
+        request_sha = execution.get("prepared_request_sha256")
+        if (
+            request.get("method") != "GET"
+            or not isinstance(url, str)
+            or mask_text(url) != url
+            or policy.url_scope_error("bola candidate", url) is not None
+            or not isinstance(request_sha, str)
+            or re.fullmatch(r"[0-9a-f]{64}", request_sha) is None
+            or response.get("status") != 200
+            or (response.get("body") or {}).get("state") != "captured"
+            or (response.get("body") or {}).get("truncated") is not False
+            or execution.get("error") is not None
+        ):
+            continue
+        try:
+            parts = urlsplit(url)
+            identifiers = record_candidates(record)
+            segments = [segment for segment in parts.path.split("/") if segment]
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+        if parts.fragment or not segments:
+            continue
+        for item in identifiers:
+            selector = item.get("selector") or {}
+            index = selector.get("path_index")
+            if (
+                item.get("source") != "request" or item.get("location") != "path"
+                or not isinstance(index, int) or isinstance(index, bool)
+                or index < 0 or index >= len(segments)
+                or segments[index] != item.get("value")
+            ):
+                continue
+            original = segments[index]
+            if not original or mask_text(original) != original:
+                continue
+            template_segments = segments.copy()
+            template_segments[index] = "{object}"
+            template_path = "/" + "/".join(template_segments)
+            if parts.path.endswith("/"):
+                template_path += "/"
+            template_url = urlunsplit(parts._replace(path=template_path))
+            selector_json = json.dumps(selector, sort_keys=True)
+            candidate_id = observed_get_candidate_id(
+                template_url, transaction_id, request_sha, "path", selector_json, original,
+            )
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
+            if len(found) >= 50:
+                omitted += 1
+                continue
+            found[candidate_id] = BolaApiCandidate(
+                candidate_id=candidate_id, method="GET", url=template_url,
+                source_kind=source_kind, source_intent_id=intent.id,
+                source_worker_run_id=worker_run_id, source_call_id=transaction_id,
+                source_transaction_id=transaction_id, location="path",
+                selector_json=selector_json, original_id=original,
+                source_request_sha256=request_sha,
+            )
+    for call_id, row in inventory_rows:
+        if row.get("method") not in {"GET", "POST"}:
+            continue
+        method = row["method"]
+        url = row.get("url")
+        try:
+            path = urlsplit(url).path if isinstance(url, str) else ""
+        except ValueError:
+            continue
+        segments = [segment for segment in path.split("/") if segment]
+        object_parents = [
+            segments[index - 1]
+            for index, segment in enumerate(segments)
+            if segment == "{object}" and index > 0
+        ]
+        if (
+            not isinstance(url, str)
+            or _xss_candidate_origin(url) is None
+            or mask_text(url) != url
+            or policy.url_scope_error("bola candidate", url) is not None
+            or (method == "GET" and (
+                re.search(r"/\{[A-Za-z_][A-Za-z0-9_]*\}(?:/|$)", path)
+                is None or not object_parents
+            ))
+            or (method == "POST" and len(segments) < 2)
+            or (method == "GET" and any(
+                is_sensitive_name(parent)
+                or parent.lower() in {
+                    "auth", "login", "session", "sessions", "tokens", "credentials",
+                    "passwords", "secrets", "keys",
+                }
+                for parent in object_parents
+            ))
+        ):
+            continue
+        for source in row.get("sources", [])[:10]:
+            if not isinstance(source, dict) or source.get("kind") != "javascript":
+                continue
+            transaction_id = source.get("transaction_id")
+            record = masked_transactions.get(transaction_id)
+            if (
+                not isinstance(transaction_id, str)
+                or not isinstance(record, dict)
+                or not _xss_source_record_usable(record)
+                or _xss_source_origin(str((record.get("request") or {}).get("url", "")))
+                != _xss_candidate_origin(url)
+            ):
+                continue
+            headers = (record.get("response") or {}).get("headers") or []
+            media_types = [
+                str(header.get("value", "")).split(";", 1)[0].strip().lower()
+                for header in headers
+                if isinstance(header, dict)
+                and str(header.get("name", "")).lower() == "content-type"
+            ]
+            if len(media_types) != 1 or media_types[0] not in {
+                "application/javascript", "text/javascript", "application/x-javascript"
+            }:
+                continue
+            candidate_id = "bola_" + hashlib.sha256(
+                (method + "\x00" + url).encode("utf-8")
+            ).hexdigest()[:16]
+            if candidate_id not in seen:
+                seen.add(candidate_id)
+                if len(found) < 50:
+                    found[candidate_id] = BolaApiCandidate(
+                        candidate_id=candidate_id,
+                        method=method,
+                        url=url,
+                        source_kind="javascript",
+                        source_intent_id=intent.id,
+                        source_worker_run_id=worker_run_id,
+                        source_call_id=call_id,
+                        source_transaction_id=transaction_id,
+                    )
+                else:
+                    omitted += 1
+            break
+    for transaction_id, record in masked_transactions.items():
+        request = record.get("request") or {}
+        response = record.get("response") or {}
+        execution = record.get("execution") or {}
+        url = request.get("url")
+        request_sha = execution.get("prepared_request_sha256")
+        try:
+            parts = urlsplit(url) if isinstance(url, str) else None
+            safe_route = (
+                parts is not None
+                and not parts.fragment
+                and _xss_candidate_origin(urlunsplit(parts._replace(query=""))) is not None
+                and not any(is_sensitive_name(name) for name, _ in parse_qsl(parts.query))
+            )
+        except ValueError:
+            safe_route = False
+        if (
+            request.get("method") != "POST"
+            or not isinstance(url, str)
+            or not safe_route
+            or mask_text(url) != url
+            or policy.url_scope_error("bola candidate", url) is not None
+            or not isinstance(request_sha, str) or len(request_sha) != 64
+            or not 200 <= response.get("status", 0) < 300
+            or execution.get("error") is not None
+            or execution.get("timeout") is not False
+            or execution.get("redirects") != []
+            or (request.get("body") or {}).get("truncated") is not False
+        ):
+            continue
+        try:
+            identifiers = record_candidates(record)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+        for item in identifiers:
+            if item.get("source") != "request" or item.get("location") not in {
+                "path", "query", "form", "json", "graphql", "header"
+            }:
+                continue
+            original = str(item.get("value", ""))
+            if not original or mask_text(original) != original:
+                continue
+            selector_json = json.dumps(item["selector"], sort_keys=True)
+            candidate_id = observed_post_candidate_id(
+                url, transaction_id, request_sha, item["location"], selector_json, original
+            )
+            if candidate_id in seen:
+                continue
+            seen.add(candidate_id)
+            if len(found) >= 50:
+                omitted += 1
+                continue
+            found[candidate_id] = BolaApiCandidate(
+                candidate_id=candidate_id, method="POST", url=url,
+                source_kind="observed_post", source_intent_id=intent.id,
+                source_worker_run_id=worker_run_id, source_call_id=transaction_id,
+                source_transaction_id=transaction_id, location=item["location"],
+                selector_json=selector_json, original_id=original,
+                source_request_sha256=request_sha,
+            )
+    return tuple(found.values()), omitted
+
+
+def _captured_js_url(record: dict[str, Any]) -> str | None:
+    if not _xss_source_record_usable(record):
+        return None
+    response = record.get("response") or {}
+    media_types = [
+        str(header.get("value", "")).split(";", 1)[0].strip().lower()
+        for header in response.get("headers") or []
+        if isinstance(header, dict) and str(header.get("name", "")).lower() == "content-type"
+    ]
+    if len(media_types) != 1 or media_types[0] not in {
+        "application/javascript", "text/javascript", "application/x-javascript"
+    }:
+        return None
+    raw_url = (record.get("request") or {}).get("url")
+    if not isinstance(raw_url, str):
+        return None
+    try:
+        parts = urlsplit(raw_url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            return None
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except ValueError:
+        return None
+    return url if mask_text(url) == url else None
+
+
+def _inventory_record_origin(record: dict[str, Any]) -> tuple[str, str, int] | None:
+    return _xss_source_origin(str((record.get("request") or {}).get("url", "")))
+
+
+def _completed_js_inventories(
+    inventories: Sequence[tuple[str, dict[str, Any]]],
+    masked_transactions: dict[str, dict[str, Any]],
+) -> tuple[str, ...]:
+    completed: set[str] = set()
+    for _call_id, document in inventories[:10]:
+        ids = document.get("examined_transaction_ids")
+        origin = _xss_candidate_origin(document.get("origin"))
+        if (
+            origin is None
+            or document.get("analysis_status") != "completed"
+            or document.get("truncated") is not False
+            or document.get("issues") != []
+            or not isinstance(ids, list)
+            or len(ids) > 500
+            or len(ids) != document.get("transactions_examined")
+            or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
+            or len(set(ids)) != len(ids)
+            or any(
+                _inventory_record_origin(masked_transactions[item]) != origin
+                for item in ids
+            )
+        ):
+            continue
+        for transaction_id in ids:
+            if _captured_js_url(masked_transactions[transaction_id]):
+                completed.add(transaction_id)
+    return tuple(sorted(completed))
+
+
+def _bola_read_verifications(
+    records: Sequence[dict[str, Any]],
+    masked_transactions: dict[str, dict[str, Any]],
+) -> tuple[BolaReadVerification, ...]:
+    calls: dict[str, dict[str, Any]] = {}
+    results: set[str] = set()
+    findings: set[str] = set()
+    for record in records:
+        data = record.get("data") or {}
+        call_id = str(data.get("call_id", ""))
+        if (
+            record.get("event") == EventType.TOOL_CALL.value
+            and data.get("name") == "bola_verify_case"
+        ):
+            args = data.get("arguments")
+            if isinstance(args, dict):
+                calls[call_id] = args
+        elif (
+            record.get("event") == EventType.TOOL_RESULT.value
+            and data.get("name") == "bola_verify_case"
+            and data.get("status") == ToolStatus.OK.value
+            and data.get("synthetic") is not True
+            and data.get("truncated") is False
+        ):
+            results.add(call_id)
+        elif record.get("event") == EventType.FINDING.value:
+            finding = data.get("finding") or {}
+            if isinstance(finding, dict) and finding.get("check") == "bola":
+                findings.add(call_id)
+    verified: list[BolaReadVerification] = []
+    for call_id, args in calls.items():
+        ids = args.get("transaction_ids")
+        if (
+            call_id not in results
+            or call_id not in findings
+            or args.get("operation") != "read"
+            or not isinstance(ids, list)
+            or len(ids) not in {3, 4}
+            or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            continue
+        urls: list[str] = []
+        for transaction_id in ids:
+            request = (masked_transactions[transaction_id].get("request") or {})
+            url = request.get("url")
+            if request.get("method") != "GET" or not isinstance(url, str):
+                break
+            urls.append(url)
+        if len(urls) == len(ids):
+            case_id = args.get("case_id")
+            if isinstance(case_id, str) and case_id:
+                verified.append(BolaReadVerification(
+                    call_id, tuple(ids), tuple(urls), case_id,
+                ))
+    return tuple(verified)
+
+
+def _bola_post_verifications(
+    records: Sequence[dict[str, Any]],
+    masked_transactions: dict[str, dict[str, Any]],
+) -> tuple[BolaPostVerification, ...]:
+    calls: dict[str, dict[str, Any]] = {}
+    results: set[str] = set()
+    case_calls: dict[str, str] = {}
+    case_results: dict[str, dict[str, Any]] = {}
+    findings: dict[str, Verdict] = {}
+    for record in records:
+        data = record.get("data") or {}
+        call_id = str(data.get("call_id", ""))
+        if (
+            record.get("event") == EventType.TOOL_CALL.value
+            and data.get("name") == "bola_verify_case"
+        ):
+            args = data.get("arguments")
+            if isinstance(args, dict):
+                calls[call_id] = args
+        elif (
+            record.get("event") == EventType.TOOL_CALL.value
+            and data.get("name") == "bola_observed_post_case"
+        ):
+            args = data.get("arguments") or {}
+            if isinstance(args, dict) and isinstance(args.get("case_id"), str):
+                case_calls[call_id] = args["case_id"]
+        elif (
+            record.get("event") == EventType.TOOL_RESULT.value
+            and data.get("name") == "bola_verify_case"
+            and data.get("status") == ToolStatus.OK.value
+            and data.get("synthetic") is not True
+            and data.get("truncated") is False
+        ):
+            results.add(call_id)
+        elif (
+            record.get("event") == EventType.TOOL_RESULT.value
+            and data.get("name") == "bola_observed_post_case"
+            and data.get("status") == ToolStatus.OK.value
+            and data.get("synthetic") is not True
+            and data.get("truncated") is False
+        ):
+            try:
+                payload = json.loads(data.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                case_results[call_id] = payload
+        elif record.get("event") == EventType.FINDING.value:
+            finding = data.get("finding") or {}
+            if isinstance(finding, dict) and finding.get("check") == "bola":
+                with suppress(ValueError):
+                    findings[call_id] = Verdict(finding.get("verdict"))
+    verified: list[BolaPostVerification] = []
+    candidates = [
+        (call_id, args.get("case_id"), args.get("source_transaction_id"),
+         args.get("transaction_ids"), {})
+        for call_id, args in calls.items()
+        if call_id in results and args.get("operation") == "observed_post"
+    ]
+    candidates.extend(
+        (call_id, payload.get("case_id"), payload.get("source_transaction_id"),
+         payload.get("transaction_ids"), payload)
+        for call_id, payload in case_results.items()
+        if case_calls.get(call_id) == payload.get("case_id")
+    )
+    for call_id, case_id, source, ids, payload in candidates:
+        verdict = findings.get(call_id)
+        if (
+            verdict not in {Verdict.PASS, Verdict.FAIL, Verdict.REVIEW}
+            or (verdict is Verdict.REVIEW and not payload)
+            or not isinstance(case_id, str) or not case_id
+            or not isinstance(source, str) or not source
+            or not isinstance(ids, list) or len(ids) not in {7, 8}
+            or any(not isinstance(item, str) or item not in masked_transactions for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            continue
+        cross = masked_transactions[ids[2]]
+        final = masked_transactions[ids[-3]]
+        identities = (masked_transactions[ids[-2]], masked_transactions[ids[-1]])
+        restore = masked_transactions[ids[4]] if len(ids) == 8 else None
+        source_record = masked_transactions.get(source)
+        source_request = (source_record or {}).get("request") or {}
+        source_execution = (source_record or {}).get("execution") or {}
+        source_worker = (
+            str(source_record.get("run_id", "")) if source_record else
+            payload.get("source_worker_run_id")
+        )
+        source_sha = (
+            source_execution.get("prepared_request_sha256") if source_record else
+            payload.get("source_request_sha256")
+        )
+        source_url = source_request.get("url") if source_record else payload.get("source_url")
+        if (
+            (source_record is not None and source_request.get("method") != "POST")
+            or (source_record is not None and payload and (
+                payload.get("source_worker_run_id") != source_worker
+                or payload.get("source_request_sha256") != source_sha
+                or payload.get("source_url") != source_url
+            ))
+            or not isinstance(source_worker, str) or not source_worker
+            or not isinstance(source_sha, str) or len(source_sha) != 64
+            or not isinstance(source_url, str) or not source_url
+            or (cross.get("request") or {}).get("method") != "POST"
+            or (cross.get("execution") or {}).get("proxy_attested") is not True
+            or any(
+                (masked_transactions[tx_id].get("request") or {}).get("method") != "GET"
+                for tx_id in (ids[0], ids[1], ids[3])
+            )
+            or (final.get("request") or {}).get("method") != "GET"
+            or any((item.get("request") or {}).get("method") != "GET" for item in identities)
+            or (restore is not None and (
+                (restore.get("request") or {}).get("method") != "POST"
+                or (restore.get("execution") or {}).get("proxy_attested") is not True
+            ))
+            or (payload and (
+                payload.get("status") != verdict.value
+                or (verdict is not Verdict.REVIEW and (
+                    payload.get("manual_recovery_required") is not False
+                    or payload.get("final_state_confirmed") is not True
+                ))
+            ))
+        ):
+            continue
+        verified.append(BolaPostVerification(
+            call_id, case_id, source, ids[2], tuple(ids), verdict,
+            source_worker, source_sha, source_url,
+            payload.get("final_state_confirmed") is True if payload else True,
+        ))
+    return tuple(verified)
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -2578,7 +4281,13 @@ def _summarize_worker(
     result: RunResult,
     records: list[dict[str, Any]],
     masked_transactions: dict[str, dict[str, Any]],
+    eligible_normal_get_ids: frozenset[str] = frozenset(),
+    eligible_discovery_get_ids: frozenset[str] = frozenset(),
     surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
+    api_inventories: Sequence[tuple[str, dict[str, Any]]] = (),
+    api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
+    api_inventory_attempts: Sequence[tuple[str, int]] = (),
+    api_inventory_omitted_count: int = 0,
     candidate_policy: PolicyConfig | None = None,
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
@@ -2640,6 +4349,112 @@ def _summarize_worker(
             add_asset(finding.target.strip())
 
     candidates = _extract_xss_input_candidates(surface_maps, masked_transactions, candidate_policy)
+    bola_candidates, bola_candidate_omitted_count = _extract_bola_api_candidates(
+        api_inventories, masked_transactions, candidate_policy, intent, worker_run_id,
+        eligible_normal_get_ids,
+        eligible_discovery_get_ids,
+    )
+    observed_js_captures = tuple(
+        BolaJsCapture(transaction_id, url)
+        for transaction_id, tx in sorted(masked_transactions.items())
+        if (url := _captured_js_url(tx))
+    )
+    completed_js_inventories = _completed_js_inventories(
+        api_inventories, masked_transactions
+    )
+    completed_script_urls = tuple(sorted({
+        url for transaction_id in completed_js_inventories
+        if isinstance(
+            url := (masked_transactions[transaction_id].get("request") or {}).get("url"),
+            str,
+        )
+        and _inventory_record_origin(masked_transactions[transaction_id]) is not None
+        and mask_text(url) == url
+    }))
+    bola_inventory_secret_blocked = any(
+        "endpoint candidates withheld because run-wide secret coverage is incomplete"
+        in document.get("issues", ())
+        for _call_id, document in api_inventories
+        if isinstance(document.get("issues"), list)
+    )
+    attempts = list(api_inventory_attempts) or [
+        *(("document", index) for index in range(len(api_inventories))),
+        *(("failure", index) for index in range(len(api_inventory_failures))),
+    ]
+    complete_attempts: list[tuple[int, str, frozenset[str]]] = []
+    partial_attempts: list[tuple[int, str, frozenset[str]]] = []
+    pending_attempts: dict[int, tuple[str, ...]] = {}
+    for order, (kind, index) in enumerate(attempts):
+        if kind == "failure":
+            origin, scope = api_inventory_failures[index]
+            failure_origin = _xss_candidate_origin(origin)
+            partial_attempts.append((
+                order, origin, frozenset(
+                    item for item in scope
+                    if item in masked_transactions
+                    and _inventory_record_origin(masked_transactions[item]) == failure_origin
+                )
+            ))
+            continue
+        _call_id, document = api_inventories[index]
+        ids = document.get("examined_transaction_ids")
+        origin = str(document.get("origin", ""))
+        origin_key = _xss_candidate_origin(origin)
+        valid_ids = (
+            origin_key is not None
+            and isinstance(ids, list)
+            and len(ids) <= 500
+            and len(ids) == document.get("transactions_examined")
+            and all(isinstance(item, str) and item in masked_transactions for item in ids)
+            and len(set(ids)) == len(ids)
+            and all(
+                _inventory_record_origin(masked_transactions[item]) == origin_key
+                for item in ids
+            )
+        )
+        scope = frozenset(ids) if valid_ids else frozenset()
+        if (
+            valid_ids
+            and document.get("analysis_status") == "completed"
+            and document.get("truncated") is False
+            and document.get("issues") == []
+        ):
+            complete_attempts.append((order, origin, scope))
+        else:
+            partial_attempts.append((order, origin, scope))
+            fetches = document.get("next_fetches")
+            if (
+                valid_ids and scope
+                and document.get("analysis_status") == "partial"
+                and document.get("truncated") is False
+                and document.get("issues") == []
+                and isinstance(fetches, list) and 0 < len(fetches) <= 50
+                and all(
+                    isinstance(fetch, dict)
+                    and fetch.get("method") == "GET"
+                    and fetch.get("reason") == "referenced JavaScript not yet captured"
+                    and isinstance(fetch.get("url"), str)
+                    and _xss_source_origin(fetch["url"]) == origin_key
+                    and not urlsplit(fetch["url"]).fragment
+                    and mask_text(fetch["url"]) == fetch["url"]
+                    for fetch in fetches
+                )
+            ):
+                pending_attempts[order] = tuple(fetch["url"] for fetch in fetches)
+    unresolved_attempts = [
+        (order, pending_attempts.get(order))
+        for order, origin, scope in partial_attempts
+        if not scope or not any(
+            later_order > order and later_origin == origin and scope <= later_scope
+            for later_order, later_origin, later_scope in complete_attempts
+        )
+    ]
+    bola_inventory_partial_count = api_inventory_omitted_count + len(unresolved_attempts)
+    pending_fetches = tuple(
+        fetches for _order, fetches in unresolved_attempts if fetches is not None
+    )
+    bola_read_verifications = _bola_read_verifications(records, masked_transactions)
+    bola_post_verifications = _bola_post_verifications(records, masked_transactions)
     candidates = tuple(
         replace(
             item,
@@ -2675,6 +4490,16 @@ def _summarize_worker(
         transaction_ids=tuple(masked_transactions.keys()),
         discovered_assets=tuple(discovered_assets),
         discovered_input_candidates=candidates,
+        discovered_bola_candidates=bola_candidates,
+        observed_js_captures=observed_js_captures,
+        completed_js_inventories=completed_js_inventories,
+        bola_read_verifications=bola_read_verifications,
+        bola_post_verifications=bola_post_verifications,
+        bola_candidate_omitted_count=bola_candidate_omitted_count,
+        bola_inventory_secret_blocked=bola_inventory_secret_blocked,
+        bola_inventory_partial_count=bola_inventory_partial_count,
+        bola_inventory_pending_fetches=pending_fetches,
+        bola_completed_script_urls=completed_script_urls,
         error=result.error,
         progressed=progressed,
     )

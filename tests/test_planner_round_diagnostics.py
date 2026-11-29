@@ -341,6 +341,31 @@ def test_validation_retry_budget_stop_keeps_total_usage_and_existing_error_event
         manager.shutdown()
 
 
+def test_trailing_json_characters_are_rejected_then_retried_without_repair(tmp_path):
+    valid = _decision_json("complete", "finished")
+    manager, planner, _, executed = _manager(
+        tmp_path,
+        [_text(valid.message.content + "]}"), valid],
+    )
+    try:
+        result = manager.run(_spec(configured=3), run_id=RUN)
+        assert result.stop_reason.value == "planner_completed"
+        assert result.state.steps_used == 2
+        assert len(planner.calls) == 2 and not executed
+        retry_messages = planner.calls[1][0]
+        assert retry_messages[-2].content == valid.message.content + "]}"
+        assert "trailing characters" in retry_messages[-1].content
+        errors = [
+            event["data"] for event in manager.archive(RUN).events(RUN)
+            if event["event"] == "model_error"
+        ]
+        assert len(errors) == 1
+        assert errors[0]["phase"] == "planner_decision_validation"
+        assert "Extra data" in errors[0]["error"]
+    finally:
+        manager.shutdown()
+
+
 def test_defensive_conversation_fallthrough_is_not_typed_as_exhaustion(tmp_path, monkeypatch):
     # Positive validated limits normally make this branch unreachable; force only this module's
     # loop to fall through so the same error text cannot accidentally drive classification.

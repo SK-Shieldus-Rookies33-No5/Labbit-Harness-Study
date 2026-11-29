@@ -9,7 +9,10 @@ from typing import Any
 from base_harness.config import Approval, PolicyConfig
 from base_harness.types import PolicyDecision, ToolSpec
 
-from .approvals import ApprovalLedger, approval_url_matches
+from .approvals import (
+    ApprovalLedger,
+    interactive_permission_url_matches,
+)
 from .rules import path_scope, url_scope
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
@@ -32,6 +35,8 @@ class DefaultPolicyGuard:
         self._clock = clock
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
+        self._permission_intents: dict[str, str] = {}
+        self._worker_intent_resolver: Callable[[str], str | None] | None = None
         self._permission_used: dict[str, int] = {}
         self._permission_lock = Lock()
         self._ledger = ApprovalLedger(config.approvals, clock=clock)
@@ -41,42 +46,89 @@ class DefaultPolicyGuard:
             ("approval", self._ledger.check),
         )
 
-    def grant_approval(self, approval: Approval) -> None:
+    def grant_approval(self, approval: Approval, *, intent_id: str = "") -> None:
         self._ledger.grant(approval)
-        self.grant_http_permission(approval)
+        self.grant_http_permission(approval, intent_id=intent_id)
 
-    def grant_http_permission(self, permission: Approval) -> None:
+    def set_worker_intent_resolver(
+        self, resolver: Callable[[str], str | None],
+    ) -> None:
+        """Bind a worker's trusted run ID to its parent intent for scoped grants."""
+        self._worker_intent_resolver = resolver
+
+    def grant_http_permission(
+        self, permission: Approval, *, intent_id: str = "",
+    ) -> None:
         with self._permission_lock:
             self._http_permissions = (*self._http_permissions, permission)
+            if intent_id:
+                self._permission_intents[permission.approval_ref] = intent_id
 
-    def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision:
+    def refund_read_permission(self, approval_ref: str) -> None:
+        """Return a read call proven to have stopped before transport dispatch."""
+        with self._permission_lock:
+            used = self._permission_used.get(approval_ref, 0)
+            if used > 0:
+                self._permission_used[approval_ref] = used - 1
+
+    def check(
+        self, spec: ToolSpec, arguments: dict[str, Any], *, worker_run_id: str = "",
+    ) -> PolicyDecision:
         matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""
         for name, rule in self._rules:
-            if (
-                name == "approval"
-                and self._require_http_permissions
-                and spec.name in {"http_request", "http_send"}
-            ):
+            allowed_refs: frozenset[str] | None = None
+            interactive_tool = spec.name in {
+                "http_request", "http_send", "bola_send_normal_post_preview",
+            }
+            if name == "approval" and (interactive_tool or spec.name == "http_proxy"):
                 try:
                     method = str(arguments.get("method", "GET")).upper()
                     url = arguments.get("url", "")
+                    bound = False
                     if isinstance(url, str):
-                        matching_permissions = tuple(
-                            item
-                            for item in self._http_permissions
-                            if item.tool == spec.name
-                            and item.method == method
-                            and approval_url_matches(item.url, url)
-                        )
+                        with self._permission_lock:
+                            matching = tuple(
+                                item for item in self._http_permissions
+                                if item.tool == spec.name
+                                and item.method == method
+                                and interactive_permission_url_matches(item, spec.name, url)
+                            )
+                            bound = any(
+                                item.approval_ref in self._permission_intents
+                                for item in matching
+                            )
+                            if bound:
+                                intent_id = (
+                                    self._worker_intent_resolver(worker_run_id)
+                                    if worker_run_id and self._worker_intent_resolver else None
+                                )
+                                matching_permissions = tuple(
+                                    item for item in matching
+                                    if intent_id and self._permission_intents.get(
+                                        item.approval_ref
+                                    ) == intent_id
+                                )
+                            else:
+                                matching_permissions = matching
+                        if bound:
+                            allowed_refs = frozenset(
+                                item.approval_ref for item in matching_permissions
+                            )
                 except Exception as exc:
                     return PolicyDecision.deny("permission", f"{type(exc).__name__}: {exc}")
-                if not matching_permissions:
+                if (
+                    (self._require_http_permissions and interactive_tool) or bound
+                ) and not matching_permissions:
                     return PolicyDecision.deny(
                         "permission", "HTTP target and method need interactive approval"
                     )
             try:
-                decision = rule(spec, arguments)
+                decision = (
+                    self._ledger.check(spec, arguments, allowed_refs=allowed_refs)
+                    if name == "approval" and spec.mutating
+                    else rule(spec, arguments)
+                )
             except Exception as exc:
                 return PolicyDecision.deny(name, f"{type(exc).__name__}: {exc}")
             if decision is None:

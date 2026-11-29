@@ -28,6 +28,7 @@ finalize gets a fresh finalize_reserve_s after work stops (see RunConstraints).
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -42,6 +43,16 @@ from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
+from base_harness.bola_coverage import (
+    bola_assessment_active,
+    candidate_attempts,
+    candidate_route_mismatches,
+    effective_inventory_partial_counts,
+    inventory_gaps,
+    post_lead_investigated,
+    post_lead_matches_source,
+    post_lead_skip_reason,
+)
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
     Clock,
@@ -184,8 +195,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
-        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool | _ReviewedPermission]
-        | None = None,
+        permission_gate: Callable[..., bool | _ReviewedPermission] | None = None,
         permission_recovery_gate: Callable[
             [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
             bool,
@@ -264,13 +274,31 @@ class ExplorationEngine:
         return "ok", box["value"], box["returned_at"]
 
     def _initial_permission(
-        self, requests: tuple[dict[str, Any], ...], deadline: Deadline, token: CancellationToken
+        self,
+        requests: tuple[dict[str, Any], ...],
+        deadline: Deadline,
+        token: CancellationToken,
+        permission_intents: Mapping[int, tuple[str, ...]] | None = None,
     ) -> tuple[bool | None, dict[str, Any], bool]:
         """Return the reviewer's answer, denial details, and whether the run must stop."""
         if self._permission_gate is None:
             return False, {"reason_code": "gate_unavailable"}, False
+        gate_parameters = inspect.signature(self._permission_gate).parameters.values()
+        accepts_mapping = any(
+            item.kind is inspect.Parameter.VAR_POSITIONAL for item in gate_parameters
+        ) or sum(
+            item.kind in {
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            }
+            for item in gate_parameters
+        ) >= 2
+        gate_call = (
+            partial(self._permission_gate, requests, permission_intents)
+            if accepts_mapping else partial(self._permission_gate, requests)
+        )
         outcome, answer, returned_at = self._call_bounded(
-            partial(self._permission_gate, requests), deadline, token, abandon_on_expiry=True
+            gate_call, deadline, token, abandon_on_expiry=True
         )
         if outcome in {"cancelled", "timeout"} or _expired_at(deadline, returned_at):
             return None, {}, True
@@ -418,6 +446,9 @@ class ExplorationEngine:
         cancel_emitted = False
         permission_round_handled = False
         xss_replans = 0
+        bola_replans = 0
+        blocked_bola_decisions = 0
+        last_bola_pending: tuple[str, ...] = ()
 
         def capture_failed() -> bool:
             nonlocal final_status, final_reason, final_error
@@ -668,17 +699,105 @@ class ExplorationEngine:
                 handle_cancel()
                 break
 
-            if decision.action is not PlannerAction.CONTINUE:
-                acc.record_decision(decision)
             if decision.action is PlannerAction.COMPLETE:
+                bola_active = bola_assessment_active(
+                    acc.build_state(), objective_spec.objective
+                )
+                pending = _pending_bola_candidates(acc) if bola_active else ()
+                inventory_pending = (
+                    inventory_gaps(acc.build_state(), objective_spec.objective)
+                    if bola_active else ()
+                )
+                open_work = pending + tuple(
+                    f"inventory:{worker_id}:{transaction_id}"
+                    for _intent_id, worker_id, transaction_id, _url in inventory_pending
+                )
+                progress_signature = open_work + tuple(
+                    f"attempt:{intent.bola_candidate_id}:{intent.id}"
+                    for prior in acc.decisions
+                    for intent in prior.intents
+                    if intent.bola_candidate_id
+                    and any(summary.intent_id == intent.id for summary in acc.summaries)
+                )
+                can_replan = (
+                    open_work
+                    and bola_replans < max(10, len(acc.bola_candidates) + len(inventory_pending))
+                    and (not last_bola_pending or progress_signature != last_bola_pending)
+                    and (constraints.max_rounds == 0 or round_index < constraints.max_rounds)
+                    and constraints.max_total_intents - acc.intents_executed > 0
+                    and work_step_limit - acc.steps_used > 1
+                    and constraints.max_total_tool_calls - acc.tool_calls_used > 0
+                    and not work_deadline.insufficient()
+                )
+                if can_replan:
+                    bola_replans += 1
+                    last_bola_pending = progress_signature
+                    acc.record_decision(replace(decision, action=PlannerAction.CONTINUE))
+                    notify_state()
+                    continue
+                acc.record_decision(decision)
                 final_status = RunLifecycleStatus.COMPLETED
                 final_reason = EngineStopReason.PLANNER_COMPLETED
                 break
             if decision.action is PlannerAction.ABORT:
+                acc.record_decision(decision)
                 final_status = RunLifecycleStatus.FAILED
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
                 break
+
+            blocked_routes = {
+                candidate_id for candidate_id, count in
+                candidate_route_mismatches(acc.build_state()).items()
+                if count >= 2
+            }
+            blocked_intents = tuple(
+                intent for intent in decision.intents
+                if intent.bola_candidate_id in blocked_routes
+            )
+            if blocked_intents:
+                active_intents = tuple(
+                    intent for intent in decision.intents
+                    if intent.bola_candidate_id not in blocked_routes
+                )
+                active_ids = {intent.id for intent in active_intents}
+                requests = []
+                request_intents = {}
+                for index, request in enumerate(decision.permission_requests):
+                    ids = tuple(
+                        identifier
+                        for identifier in decision.permission_intents.get(index, ())
+                        if identifier in active_ids
+                    )
+                    if ids:
+                        request_intents[len(requests)] = ids
+                        requests.append(request)
+                decision = replace(
+                    decision, intents=active_intents,
+                    permission_requests=tuple(requests),
+                    permission_intents=request_intents,
+                )
+                for intent in blocked_intents:
+                    acc.skipped_intent_ids.append(intent.id)
+                    acc.add_incomplete(
+                        intent.id, round_index, "bola_candidate_route_mismatch",
+                        "selected route had two successful verifications using different URLs",
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=intent.id,
+                        reason="bola_candidate_route_mismatch",
+                    )
+                if not active_intents:
+                    blocked_bola_decisions += 1
+                    acc.record_decision(decision)
+                    if blocked_bola_decisions >= 2:
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        break
+                    notify_state()
+                    continue
+            blocked_bola_decisions = 0
 
             # Reject an XSS verifier that would be clipped below its complete evidence chain.
             # The preview precedes the permission gate so a one-GET or underbudget proposal
@@ -704,9 +823,100 @@ class ExplorationEngine:
                 break
 
             review_stopped = False
-            if decision.permission_requests:
+            gate_already_handled = False
+            by_intent = {item.id: item for item in decision.intents}
+            bola_permission_groups: dict[str, list[int]] = {}
+            if (
+                len(decision.permission_requests) > 1
+                and any(
+                    item.profile_id == "bola_idor" and item.bola_candidate_id
+                    for item in decision.intents
+                )
+                and set(decision.permission_intents)
+                == set(range(len(decision.permission_requests)))
+                and all(
+                    len(ids) == 1 and ids[0] in by_intent
+                    for ids in decision.permission_intents.values()
+                )
+            ):
+                for index, ids in decision.permission_intents.items():
+                    bola_permission_groups.setdefault(ids[0], []).append(index)
+            route_owners: dict[tuple[str, str, str], str] = {}
+            overlapping_bola_grants = False
+            for intent_id, indices in bola_permission_groups.items():
+                for index in indices:
+                    request = decision.permission_requests[index]
+                    key = (request["tool"], request["method"], request["url"])
+                    if key in route_owners and route_owners[key] != intent_id:
+                        overlapping_bola_grants = True
+                    route_owners[key] = intent_id
+            if len(bola_permission_groups) > 1 and not overlapping_bola_grants:
+                gate_already_handled = True
+                approved_indices: set[int] = set()
+                denied_ids: set[str] = set()
+                for intent_id, indices in bola_permission_groups.items():
+                    subset = tuple(decision.permission_requests[index] for index in indices)
+                    mapping = {local: (intent_id,) for local in range(len(subset))}
+                    permitted, diagnostic, review_stopped = self._initial_permission(
+                        subset, work_deadline, token, mapping
+                    )
+                    if review_stopped or token.is_cancelled():
+                        break
+                    emit(
+                        EngineEventType.PERMISSION_DECISION,
+                        round_index=round_index,
+                        request_hash=_permission_digest(subset),
+                        approved=permitted,
+                        intent_id=intent_id,
+                        **diagnostic,
+                    )
+                    if permitted:
+                        approved_indices.update(indices)
+                    else:
+                        denied_ids.add(intent_id)
+                if not review_stopped and not token.is_cancelled() and denied_ids:
+                    changed = True
+                    while changed:
+                        prior = len(denied_ids)
+                        denied_ids.update(
+                            item.id for item in decision.intents
+                            if any(dep in denied_ids for dep in item.depends_on)
+                        )
+                        changed = len(denied_ids) != prior
+                    for item in decision.intents:
+                        if item.id in denied_ids:
+                            acc.skipped_intent_ids.append(item.id)
+                            acc.add_incomplete(
+                                item.id, round_index, "permission_denied",
+                                "candidate-specific HTTP approval declined",
+                            )
+                            emit(
+                                EngineEventType.INTENT_SKIPPED,
+                                round_index=round_index, intent_id=item.id,
+                                reason="permission_denied",
+                            )
+                    retained_requests = []
+                    retained_mapping = {}
+                    for index in sorted(approved_indices):
+                        intent_id = decision.permission_intents[index][0]
+                        if intent_id not in denied_ids:
+                            retained_mapping[len(retained_requests)] = (intent_id,)
+                            retained_requests.append(decision.permission_requests[index])
+                    decision = replace(
+                        decision,
+                        intents=tuple(item for item in decision.intents
+                                      if item.id not in denied_ids),
+                        permission_requests=tuple(retained_requests),
+                        permission_intents=retained_mapping,
+                    )
+                    if not decision.intents:
+                        acc.record_decision(decision)
+                        notify_state()
+                        continue
+            if decision.permission_requests and not gate_already_handled:
                 permitted, diagnostic, review_stopped = self._initial_permission(
-                    decision.permission_requests, work_deadline, token
+                    decision.permission_requests, work_deadline, token,
+                    decision.permission_intents,
                 )
                 if permitted is not None:
                     if (
@@ -898,6 +1108,32 @@ class ExplorationEngine:
                 notify_state()
                 break
 
+            recent_inventory_summaries = [
+                summary
+                for summary in acc.summaries
+                if summary.round_index in {round_index - 1, round_index}
+            ]
+            if (
+                bola_assessment_active(acc.build_state(), objective_spec.objective)
+                and not round_outcome.progressed
+                and not _pending_bola_candidates(acc)
+                and {summary.round_index for summary in recent_inventory_summaries}
+                == {round_index - 1, round_index}
+                and all(
+                    summary.bola_inventory_secret_blocked and not summary.progressed
+                    for summary in recent_inventory_summaries
+                )
+            ):
+                acc.add_incomplete(
+                    "bola-inventory", round_index, "bola_inventory_secret_blocked",
+                    "Two consecutive API inventories lacked complete run-wide secret coverage; "
+                    "further route disclosure is blocked",
+                )
+                final_status = RunLifecycleStatus.COMPLETED
+                final_reason = EngineStopReason.NO_PROGRESS
+                notify_state()
+                break
+
             if round_outcome.progressed:
                 acc.no_progress_rounds = 0
                 acc.last_no_progress_candidates = None
@@ -921,6 +1157,7 @@ class ExplorationEngine:
 
         if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
+        _record_bola_omissions(acc, objective_spec, acc.round_index, final_reason.value)
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
         if (
@@ -999,6 +1236,19 @@ class ExplorationEngine:
                     w.intent_id
                     for w in final_state.incomplete_work
                     if w.reason == "required_work_unfinished" or file_download_goal
+                ],
+                coverage_unfinished=[
+                    w.intent_id
+                    for w in final_state.incomplete_work
+                    if bola_assessment_active(final_state, objective_spec.objective)
+                    and w.reason in {
+                        "bola_candidate_unassessed",
+                        "bola_post_lead_review",
+                        "bola_inventory_unfinished",
+                        "bola_inventory_partial",
+                        "bola_candidate_limit",
+                        "bola_inventory_secret_blocked",
+                    }
                 ],
             )
             result = replace(result, settlement=decision)
@@ -2009,6 +2259,120 @@ def _with_tool_error_count(summary: IntentExecutionSummary) -> IntentExecutionSu
     if count == summary.tool_error_count:
         return summary
     return replace(summary, tool_error_count=count)
+
+
+def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
+    """Tool activity happened, at least one tool errored, and nothing useful came out."""
+    return (
+        summary.tool_error_count > 0
+        and not summary.findings
+        and not any(act.status is ToolStatus.OK for act in summary.tool_activities)
+    )
+
+
+def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
+    """Keep script POST leads open until a trustworthy normal source exists."""
+    state = acc.build_state()
+    attempted = candidate_attempts(state)
+    blocked = candidate_route_mismatches(state)
+    return tuple(
+        candidate.candidate_id
+        for candidate in acc.bola_candidates
+        if candidate.candidate_id not in attempted
+        and blocked.get(candidate.candidate_id, 0) < 2
+        and not post_lead_skip_reason(candidate)
+        and not post_lead_investigated(candidate, state)
+    )
+
+
+def _record_bola_omissions(
+    acc: Any, spec: ObjectiveSpec, round_index: int, blocker: str
+) -> None:
+    if not bola_assessment_active(acc.build_state(), spec.objective):
+        return
+    existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
+    attempted = candidate_attempts(acc.build_state())
+    pending = set(_pending_bola_candidates(acc))
+    blocked = candidate_route_mismatches(acc.build_state())
+    for candidate in acc.bola_candidates:
+        route_mismatch = blocked.get(candidate.candidate_id, 0) >= 2
+        script_post = candidate.method == "POST" and candidate.source_kind == "javascript"
+        skip_reason = post_lead_skip_reason(candidate)
+        investigated = post_lead_investigated(candidate, acc.build_state())
+        if (candidate.candidate_id not in pending and not route_mismatch
+                and not (script_post and candidate.candidate_id not in attempted
+                         and (skip_reason or investigated))):
+            continue
+        key = (
+            candidate.candidate_id,
+            "bola_post_lead_review" if script_post and (skip_reason or investigated)
+            else "bola_candidate_unassessed",
+        )
+        if key not in existing:
+            reason = (
+                "verified requests used a different route twice"
+                if route_mismatch else blocker
+            )
+            if script_post:
+                if skip_reason:
+                    detail = f"{candidate.url}: REVIEW; skipped ({skip_reason})"
+                elif investigated:
+                    observed_source = any(
+                        post_lead_matches_source(candidate, other)
+                        for other in acc.bola_candidates
+                    )
+                    detail = (
+                        f"{candidate.url}: REVIEW; observed normal POST exists, but no "
+                        "verified safe case. Ownership, inverse restoration, exact approval, "
+                        "or verification result remains unestablished"
+                        if observed_source else
+                        f"{candidate.url}: REVIEW; investigation produced no trustworthy "
+                        "observed normal POST source body; ownership, inverse restoration, "
+                        "and exact approval remain unestablished"
+                    )
+                else:
+                    detail = (
+                        f"{candidate.url}: REVIEW; JavaScript POST lead not investigated "
+                        f"({blocker}); no trustworthy source body or verified case"
+                    )
+            else:
+                detail = (
+                    f"{candidate.url}: read route unassessed ({reason}); "
+                    "endpoint and authorization unverified"
+                )
+            acc.add_incomplete(
+                candidate.candidate_id, round_index, key[1],
+                detail,
+            )
+    for intent_id, worker_id, transaction_id, url in inventory_gaps(
+        acc.build_state(), spec.objective
+    ):
+        key = (f"{worker_id}:{transaction_id}", "bola_inventory_unfinished")
+        if key not in existing:
+            acc.add_incomplete(
+                key[0], round_index, key[1],
+                f"{url}: JavaScript capture from {intent_id} not inventoried ({blocker})",
+            )
+    for summary, partial_count in zip(
+        acc.summaries, effective_inventory_partial_counts(acc.build_state()), strict=True
+    ):
+        if partial_count > 0:
+            key = (f"bola-inventory-partial:{summary.worker_run_id}", "bola_inventory_partial")
+            if key not in existing:
+                acc.add_incomplete(
+                    key[0], round_index, key[1],
+                    f"{partial_count} API inventory result(s) were partial "
+                    f"or exceeded the internal aggregation limit ({blocker})",
+                )
+        if summary.bola_candidate_omitted_count <= 0:
+            continue
+        key = (f"bola-candidate-cap:{summary.worker_run_id}", "bola_candidate_limit")
+        if key not in existing:
+            acc.add_incomplete(
+                key[0], round_index, key[1],
+                f"{summary.bola_candidate_omitted_count} distinct observed API route leads "
+                f"omitted by the 50-candidate limit ({blocker})",
+            )
 
 
 def _candidate_text(value: str, intent_id: str) -> str:

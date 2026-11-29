@@ -34,7 +34,9 @@ from base_harness.types import (
     PlannerDecision,
     RunConstraints,
     StopReason,
+    ToolActivitySummary,
     ToolSpec,
+    ToolStatus,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,7 +71,10 @@ def _registry(*, with_capture_graph: bool = False) -> ToolRegistry:
                 },
                 handler=lambda args: None,
             )
-            for name in (("read", "fetch", "capture_graph") if with_capture_graph else ("read", "fetch"))
+            for name in (
+                ("read", "fetch", "capture_graph")
+                if with_capture_graph else ("read", "fetch")
+            )
         ]
     )
     return registry
@@ -148,7 +153,9 @@ def test_capture_graph_instructions_follow_planner_tools(planner_tools):
     )[0].content
     instructions = "\n".join(
         line for line in prompt.splitlines()
-        if not line.startswith(("Schema: ", "Worker tool schemas (data): ", "Planner tool schemas: "))
+        if not line.startswith((
+            "Schema: ", "Worker tool schemas (data): ", "Planner tool schemas: "
+        ))
     )
     if "capture_graph" not in planner_tools:
         assert "capture_graph" not in instructions
@@ -293,6 +300,36 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     budgets = compute_budgets(spec, state, None, None, None)
     prompt = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)[0].content
     assert guidance in prompt
+
+
+def test_planner_guides_login_gate_reinspection_before_authentication():
+    spec = ObjectiveSpec("check BOLA access")
+    summary = IntentExecutionSummary(
+        intent_id="inspect-login", worker_run_id="worker-1", round_index=1,
+        intent="Inspect login form", target="https://bank.test/login",
+        stop_reason=StopReason.COMPLETED, final_text="No inputs until login activation",
+        steps=1, tool_calls=1,
+        tool_activities=(ToolActivitySummary(
+            call_id="inspect-1", tool_name="prepare_e2e_body", status=ToolStatus.OK,
+            preview='{"inputs":[],"controls":[{"tag":"button","text":"로그인"},'
+            '{"tag":"button","text":"로그인하고 시작하기"}]}',
+        ),),
+    )
+    state = ExplorationState(run_id="r1", summaries=(summary,))
+    messages = build_decision_messages(
+        spec, state, _registry(), LoopLimits(), 1,
+        compute_budgets(spec, state, None, None, None),
+    )
+    prompt = messages[0].content
+    assert "If login form inspection returns no inputs" in prompt
+    assert "form_activation_selector grounded in that control" in prompt
+    assert "exact 로그인 button" in prompt
+    assert "Preserve an independently observed login POST URL" in prompt
+    assert "Do not dispatch browser_login until the activated inspection" in prompt
+    prior = json.loads(messages[1].content)["prior_summaries"][0]
+    preview = prior["tool_activities"][0]["preview"]
+    assert '"text":"로그인"' in preview
+    assert '"text":"로그인하고 시작하기"' in preview
 
 
 def test_repeat_call_limit_wording_separates_run_plan_owner_from_worker():

@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from jsonschema import Draft202012Validator
 
+from base_harness.bola_coverage import (
+    approved_discovery_get_source_ready,
+    candidate_attempts,
+    get_read_investigated,
+    observed_get_source_ready,
+)
 from base_harness.config import LoopLimits
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
@@ -29,15 +38,22 @@ from base_harness.types import (
     EventType,
     ExplorationState,
     FinishReason,
+    IntentTask,
     Message,
     ObjectiveOutcome,
     ObjectiveSpec,
+    PlannerAction,
     PlannerDecision,
     PlannerFinalization,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
 from base_harness.xss_workflow import xss_workflow_issue
 
+from .bola_queue import (
+    distinct_bola_candidates,
+    functional_route,
+    rejected_same_source_ids,
+)
 from .iterative import (
     build_decision_messages,
     build_finalize_messages,
@@ -50,6 +66,231 @@ from .iterative import (
 )
 
 _MAX_DECISION_ATTEMPTS = 3
+_DISCOVERY_BUDGETS = {
+    "list": (8, 8), "detail": (5, 4), "transactions": (8, 8),
+    "inquiry_list": (8, 8), "inquiry_family": (8, 8),
+}
+
+
+def _unfinished_selected_get(
+    state: ExplorationState, budgets: tuple[int, int, int, int],
+    discovery_registry: Any | None = None,
+):
+    """Find one selected read lead eligible for a single case-specific continuation."""
+    intents, steps, calls, round_intents = budgets
+    if min(intents, round_intents) < 1 or steps < 8 or calls < 8:
+        return None
+    attempted = candidate_attempts(state)
+    summaries = {summary.intent_id: summary for summary in state.summaries}
+    for candidate in state.bola_candidates:
+        if (not (observed_get_source_ready(candidate)
+                 or approved_discovery_get_source_ready(candidate, discovery_registry))
+                or candidate.candidate_id in attempted
+                or get_read_investigated(candidate, state)):
+            continue
+        selected = [
+            summaries[intent.id]
+            for decision in state.decisions for intent in decision.intents
+            if intent.bola_candidate_id == candidate.candidate_id and intent.id in summaries
+        ]
+        if not selected:
+            continue
+        if any(summary.bola_read_verifications for summary in selected):
+            continue  # a verifier already ran; its result, including REVIEW, is the evidence
+        if any(
+            activity.tool_name in {"http_request", "http_send"}
+            for summary in selected for activity in summary.tool_activities
+        ):
+            return candidate
+    return None
+
+
+def _account_read_candidate(candidate: Any, discovery_registry: Any | None = None) -> bool:
+    """Require an ordinary observed GET or a privately pinned discovery GET."""
+    return bool(
+        (observed_get_source_ready(candidate)
+         or approved_discovery_get_source_ready(candidate, discovery_registry))
+        and re.fullmatch(r"/api/accounts/\{object\}(?:/[^{}]*)?",
+                         urlsplit(candidate.url).path) is not None
+    )
+
+
+def _selected_get_issue(
+    decision: PlannerDecision, candidate, observed_urls: set[str],
+    receipt_urls: tuple[str, str] | None = None,
+    *, require_first: bool = True,
+) -> str:
+    """Require a real read-case assignment or a route-specific REVIEW blocker."""
+    if decision.action is not PlannerAction.CONTINUE:
+        summary = decision.summary.lower()
+        named = candidate.candidate_id in decision.summary or candidate.url in decision.summary
+        blocked = any(
+            word in summary for word in ("missing", "unavailable", "blocked", "no observed")
+        )
+        if named and "review" in summary and blocked:
+            return ""
+        return "terminal lacks a specific REVIEW blocker"
+    required = {"http_request", "auth_context_handoff", "bola_verify_case"}
+    matching = [intent for intent in decision.intents
+                if intent.bola_candidate_id == candidate.candidate_id]
+    if len(matching) != 1:
+        return "continue must select the exact pending GET candidate once"
+    intent = matching[0]
+    if require_first and decision.intents[0].id != intent.id:
+        return "selected GET intent must be first so aggregate budget fitting cannot drop it"
+    if intent.profile_id != "bola_idor" or not required.issubset(intent.tools):
+        return "selected GET intent needs bola_idor and required read tools"
+    if "http_send" in intent.tools:
+        return "selected GET intent cannot include http_send"
+    if intent.max_steps < 8 or intent.max_tool_calls < 8:
+        return (
+            "selected GET intent needs enough steps and calls for two contexts, "
+            "normal lists, three GETs, and verifier"
+        )
+    selected_indexes = [index for index in range(len(decision.permission_requests))
+                        if intent.id in decision.permission_intents.get(index, ())]
+    if receipt_urls is not None and len(selected_indexes) != 2:
+        return "selected GET case needs only its two derived exact URL grants"
+    candidate_url = urlsplit(candidate.url)
+    concrete_pattern = re.escape(candidate_url.path).replace(r"\{object\}", r"[^/]+")
+    concrete_permissions: dict[str, int] = {}
+    for index, request in enumerate(decision.permission_requests):
+        if (request["tool"] != "http_request"
+                or intent.id not in decision.permission_intents.get(index, ())):
+            continue
+        permission_url = urlsplit(request["url"])
+        same_origin = (permission_url.scheme == candidate_url.scheme
+                       and permission_url.netloc == candidate_url.netloc)
+        candidate_path = re.fullmatch(concrete_pattern, permission_url.path) is not None
+        observed_path = any(
+            urlsplit(url).scheme == permission_url.scheme
+            and urlsplit(url).netloc == permission_url.netloc
+            and urlsplit(url).path == permission_url.path
+            for url in observed_urls
+        ) and "*" not in permission_url.path
+        if receipt_urls is not None:
+            observed_path = request["url"] in receipt_urls
+        if request["method"] != "GET" or not same_origin or not (
+            observed_path
+        ):
+            return "selected GET intent has an unobserved or overbroad HTTP permission"
+        if candidate_path and observed_path:
+            concrete_permissions[request["url"]] = request["max_calls"]
+    concrete_pair = (
+        concrete_permissions == {receipt_urls[0]: 2, receipt_urls[1]: 1}
+        if receipt_urls is not None else
+        len(concrete_permissions) >= 2
+        and sum(count >= 2 for count in concrete_permissions.values()) >= 1
+    )
+    if not concrete_pair:
+        return (
+            "selected GET intent needs two distinct exact previously captured object "
+            "GET grants (owner twice, requester once); list prose and wildcard "
+            "grants cannot authorize object IDs"
+        )
+    return ""
+
+
+def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
+    """The first selected worker may collect only exact identity and list GETs."""
+    matching = [intent for intent in decision.intents
+                if intent.bola_candidate_id == candidate.candidate_id]
+    if len(matching) != 1 or decision.action is not PlannerAction.CONTINUE:
+        return "selected GET needs one account-list collection intent"
+    intent = matching[0]
+    required = {"http_request", "auth_context_handoff", "bola_pin_account_list"}
+    if (decision.intents[0].id != intent.id or intent.profile_id != "bola_idor"
+        or not required.issubset(intent.tools) or "http_send" in intent.tools
+        or intent.max_steps < 8 or intent.max_tool_calls < 8):
+        return "selected GET list collection needs bounded bola_idor and pin tools"
+    origin = urlsplit(candidate.url)
+    root = f"{origin.scheme}://{origin.netloc}"
+    expected = {root + "/api/accounts": 2, root + "/api/users/me": 2}
+    selected_requests = [
+        request for index, request in enumerate(decision.permission_requests)
+        if intent.id in decision.permission_intents.get(index, ())
+    ]
+    if len(selected_requests) != 2:
+        return "selected GET list collection needs exactly two narrow GET grants"
+    grants = {}
+    for request in selected_requests:
+        if request["tool"] != "http_request" or request["method"] != "GET":
+            return "selected GET list collection has non-read permission"
+        grants[request["url"]] = request["max_calls"]
+    if grants != expected:
+        return "selected GET list collection needs exact /api/accounts and /api/users/me GET grants"
+    return ""
+
+
+def _discovery_issue(
+    decision: PlannerDecision, candidate: Any, phase: str,
+    exact_urls: dict[str, int],
+) -> str:
+    """Constrain JS-grounded bootstrap to one explicitly approved read stage."""
+    if decision.action is not PlannerAction.CONTINUE:
+        named = candidate.candidate_id in decision.summary
+        blocked = any(term in decision.summary.lower() for term in (
+            "missing", "unavailable", "blocked", "denied", "expired",
+        ))
+        return (
+            "" if named and "REVIEW" in decision.summary and blocked
+            else "discovery needs a bounded intent or a specific REVIEW blocker"
+        )
+    matching = [intent for intent in decision.intents
+                if intent.bola_candidate_id == candidate.candidate_id]
+    if len(matching) != 1 or decision.intents[0].id != matching[0].id:
+        return "discovery must select the exact JS lead once as the first intent"
+    intent = matching[0]
+    tool = {
+        "list": "bola_seed_account_list",
+        "detail": "bola_seed_account_detail",
+        "transactions": "bola_seed_account_transactions",
+        "inquiry_list": "bola_seed_inquiry_list",
+        "inquiry_family": "bola_pin_inquiry_family",
+    }[phase]
+    min_steps, min_calls = _DISCOVERY_BUDGETS[phase]
+    if (intent.profile_id != "bola_idor"
+            or not {"http_request", "auth_context_handoff", tool}.issubset(intent.tools)
+            or "http_send" in intent.tools
+            or intent.max_steps < min_steps
+            or intent.max_tool_calls < min_calls):
+        return (f"{phase} discovery needs bola_idor with http_request, "
+                f"auth_context_handoff, {tool}, max_steps >= {min_steps}, "
+                f"max_tool_calls >= {min_calls}, and no http_send")
+    selected = [request for index, request in enumerate(decision.permission_requests)
+                if intent.id in decision.permission_intents.get(index, ())]
+    if len(selected) != len(exact_urls) or len(decision.permission_requests) != len(exact_urls):
+        return "discovery needs only its exact stage GET grants"
+    actual: dict[str, int] = {}
+    for request in selected:
+        if request["tool"] != "http_request" or request["method"] != "GET":
+            return "discovery cannot request a mutation"
+        url = request["url"]
+        if url in actual or "*" in url or urlsplit(url).query or urlsplit(url).fragment:
+            return "discovery needs unique queryless exact URLs"
+        actual[url] = request["max_calls"]
+    if actual != exact_urls:
+        return "discovery approval does not match the attested stage URLs and limits"
+    return ""
+
+
+def _bind_get_case(decision: PlannerDecision, candidate) -> PlannerDecision:
+    """Carry the required evidence sequence into the selected worker's task."""
+    appendix = (
+        f"\nSelected GET BOLA route: {candidate.url}. Acquire verified owner and requester "
+        "auth contexts. Use only object IDs observed in normal account lists or other "
+        "trustworthy captures; never infer IDs from this route template. In this worker "
+        "capture owner GET of the owner's object, requester GET of the requester's own "
+        "object, and requester cross GET of the owner's object, in that order. Call "
+        "bola_verify_case with those same-worker transaction IDs. If any prerequisite "
+        "is missing or verification cannot run, report REVIEW with the specific missing "
+        "evidence. Do not claim PASS or FAIL without verifier evidence."
+    )
+    return replace(decision, intents=tuple(
+        replace(intent, instructions=intent.instructions + appendix)
+        if intent.bola_candidate_id == candidate.candidate_id else intent
+        for intent in decision.intents
+    ))
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +335,11 @@ class Planner:
         limits: PlannerLimits | None = None,
         loop_limits: LoopLimits | None = None,
         snapshot: CapabilitySnapshot | None = None,
+        bola_list_registry: Any | None = None,
+        bola_family_registry: Any | None = None,
+        bola_discovery_registry: Any | None = None,
+        auth_store: Any | None = None,
+        operator_family_role_provider: Callable[[str, str], tuple[str, str] | None] | None = None,
     ) -> None:
         self._model = model
         self.snapshot = snapshot if snapshot is not None else load_snapshot()
@@ -101,10 +347,159 @@ class Planner:
         self._limits = limits if limits is not None else PlannerLimits()
         loop_limits = loop_limits if loop_limits is not None else LoopLimits()
         self._loop_limits = loop_limits
+        self._bola_list_registry = bola_list_registry
+        self._bola_family_registry = bola_family_registry
+        self._bola_discovery_registry = bola_discovery_registry
+        self._auth_store = auth_store
+        self._operator_family_role_provider = operator_family_role_provider
+        self.pending_read_case: dict[str, Any] | None = None
+        self.pending_family_read_case: dict[str, Any] | None = None
+        self.pending_discovery_case: dict[str, Any] | None = None
+        self.pending_bola_cases: dict[str, dict[str, Any]] = {}
         for name, minimum in (("max_steps", 1), ("max_tool_calls", 0)):
             value = getattr(loop_limits, name)
             if type(value) is not int or value < minimum:
                 raise ValueError(f"loop {name} must be an integer >= {minimum}")
+
+    def _ready_family_case(self, run_id: str, candidate: Any) -> dict[str, Any] | None:
+        """Read only reviewed source, explicit roles and a fresh A/B receipt pair."""
+        registry = self._bola_family_registry
+        provider = self._operator_family_role_provider
+        if (registry is None or provider is None
+                or not (observed_get_source_ready(candidate)
+                        or approved_discovery_get_source_ready(
+                            candidate, self._bola_discovery_registry,
+                        ))):
+            return None
+        try:
+            roles = provider(run_id, candidate.candidate_id)
+            if (not isinstance(roles, tuple) or len(roles) != 2
+                    or not all(isinstance(item, str) and item for item in roles)
+                    or roles[0] == roles[1]):
+                return None
+            source = registry.source_for_candidate(run_id, candidate.candidate_id)
+            pair = registry.ready_pair(run_id, candidate.candidate_id, roles[0], roles[1])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (source is None or source.review is None or pair is None
+                or source.family == "accounts"
+                or source.route_template != candidate.url
+                or source.review.detail_transaction_id != candidate.source_transaction_id
+                or source.review.worker_run_id != candidate.source_worker_run_id
+                or source.review.object_id != candidate.original_id
+                or pair.route_template != candidate.url
+                or pair.family != source.family
+                or pair.reviewed_read_ref != source.reviewed_read_ref
+                or pair.owner_url == pair.requester_url):
+            return None
+        return {
+            "run_id": run_id,
+            "candidate_id": candidate.candidate_id,
+            "template": candidate.url,
+            "owner_receipt_id": pair.owner_receipt_id,
+            "requester_receipt_id": pair.requester_receipt_id,
+            "owner_url": pair.owner_url,
+            "requester_url": pair.requester_url,
+            "owner_account_id": roles[0],
+            "requester_account_id": roles[1],
+            "family": pair.family,
+            "reviewed_read_ref": pair.reviewed_read_ref,
+        }
+
+    def _append_ready_family_reads(
+        self, decision: PlannerDecision, state: ExplorationState,
+        budgets: tuple[int, int, int, int],
+        *, exclude_candidate_ids: frozenset[str] = frozenset(),
+    ) -> PlannerDecision:
+        """Add independent reviewed GET cases with isolated exact approvals."""
+        if decision.action is PlannerAction.ABORT:
+            return decision
+        if any("http_send" in item.tools or "bola_observed_post_case" in item.tools
+               for item in decision.intents if item.bola_candidate_id):
+            return decision
+        spare = min(3, budgets[0], budgets[3]) - len(decision.intents)
+        steps_left = budgets[1] - sum(intent.max_steps for intent in decision.intents)
+        calls_left = budgets[2] - sum(intent.max_tool_calls for intent in decision.intents)
+        if spare < 1 or steps_left < 8 or calls_left < 8:
+            return decision
+        candidates = {candidate.candidate_id: candidate for candidate in state.bola_candidates}
+        selected_routes = {
+            functional_route(candidates[intent.bola_candidate_id])
+            for intent in decision.intents if intent.bola_candidate_id in candidates
+        }
+        grants = {(request["method"], request["url"])
+                  for request in decision.permission_requests}
+        prior_ids = {intent.id for prior in state.decisions for intent in prior.intents}
+        prior_ids.update(summary.intent_id for summary in state.summaries)
+        intents = list(decision.intents)
+        requests = list(decision.permission_requests)
+        mapping = dict(decision.permission_intents)
+        rejected_ids = rejected_same_source_ids(state) | exclude_candidate_ids
+        for candidate in distinct_bola_candidates(state, limit=len(state.bola_candidates)):
+            if spare < 1 or steps_left < 8 or calls_left < 8:
+                break
+            if candidate.candidate_id in rejected_ids:
+                continue
+            route = functional_route(candidate)
+            if (route in selected_routes
+                    or not (observed_get_source_ready(candidate)
+                            or approved_discovery_get_source_ready(
+                                candidate, self._bola_discovery_registry,
+                            ))):
+                continue
+            if _account_read_candidate(candidate, self._bola_discovery_registry):
+                continue
+            case = self._ready_family_case(state.run_id, candidate)
+            if case is None:
+                continue
+            owner_url, requester_url = case["owner_url"], case["requester_url"]
+            if ("GET", owner_url) in grants or ("GET", requester_url) in grants:
+                continue
+            identifier = f"bola_read_{candidate.candidate_id[5:]}"
+            if identifier in prior_ids or any(item.id == identifier for item in intents):
+                continue
+            source_note = (
+                f"Reviewed normal GET source candidate={candidate.candidate_id}, "
+                f"source_transaction={candidate.source_transaction_id}, "
+                f"source_request_sha256={candidate.source_request_sha256}, "
+                f"review_ref={case['reviewed_read_ref']}; original receipts "
+                f"owner={case['owner_receipt_id']}, "
+                f"requester={case['requester_receipt_id']}. "
+                f"Exact owner URL {owner_url}; exact requester URL {requester_url}. "
+                "Acquire both verified contexts. In this worker capture owner baseline, "
+                "requester own baseline, then cross GET without other HTTP between. "
+                f"Call bola_verify_case with case_id={candidate.candidate_id}, the "
+                "original receipts and same-worker transaction IDs. If a baseline "
+                "fails, do not cross; record REVIEW."
+            )
+            intents.append(IntentTask(
+                id=identifier, profile_id="bola_idor", bola_candidate_id=candidate.candidate_id,
+                intent=f"Verify GET {candidate.url}",
+                task="Compare one independently reviewed object read route",
+                instructions=source_note,
+                tools=("http_request", "auth_context_handoff", "bola_verify_case"),
+                max_steps=8, max_tool_calls=8,
+            ))
+            for url, count in ((owner_url, 2), (requester_url, 1)):
+                mapping[len(requests)] = (identifier,)
+                requests.append({"tool": "http_request", "method": "GET",
+                                 "url": url, "max_calls": count})
+                grants.add(("GET", url))
+            self.pending_bola_cases[identifier] = {
+                **case, "intent_id": identifier, "kind": "family_read",
+            }
+            selected_routes.add(route)
+            spare -= 1
+            steps_left -= 8
+            calls_left -= 8
+        if len(intents) == len(decision.intents):
+            return decision
+        return replace(
+            decision, action=PlannerAction.CONTINUE, intents=tuple(intents),
+            permission_requests=tuple(requests), permission_intents=mapping,
+            proposed_outcome=None,
+            summary=decision.summary + "; continued independent reviewed GET route(s)",
+        )
 
     def _schema(self) -> dict:
         text = {"type": "string", "minLength": 1, "pattern": r"\S"}
@@ -256,10 +651,440 @@ class Planner:
             round_index,
             budgets,
             snapshot=self.snapshot,
+            bola_discovery_registry=self._bola_discovery_registry,
         )
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
+        pending_get = _unfinished_selected_get(
+            normalized_state, budgets, self._bola_discovery_registry
+        )
+        self.pending_read_case = None
+        self.pending_family_read_case = None
+        self.pending_discovery_case = None
+        self.pending_bola_cases = {}
+        attempted_bola = candidate_attempts(normalized_state)
+        rejected_bola = rejected_same_source_ids(normalized_state)
+        completed_intents = {summary.intent_id for summary in normalized_state.summaries}
+        # A complete normal GET source is actionable for bounded list collection.
+        # An unselected JavaScript route is not: it has no transmitted object ID.
+        unselected_account_get = None
+        if (self._bola_list_registry is not None
+                and min(budgets[0], budgets[3]) >= 1
+                and budgets[1] >= 8 and budgets[2] >= 8):
+            previously_selected = {
+                intent.bola_candidate_id
+                for prior in normalized_state.decisions for intent in prior.intents
+            }
+            unselected_account_get = next((
+                candidate for candidate in normalized_state.bola_candidates
+                if (_account_read_candidate(candidate, self._bola_discovery_registry)
+                    and candidate.candidate_id not in previously_selected
+                    and candidate.candidate_id not in attempted_bola)
+            ), None)
+        family_candidate = None
+        family_receipt_case = None
+        if min(budgets[0], budgets[3]) >= 1 and budgets[1] >= 8 and budgets[2] >= 8:
+            for candidate in normalized_state.bola_candidates:
+                if (candidate.candidate_id in attempted_bola
+                        or candidate.candidate_id in rejected_bola
+                        or get_read_investigated(candidate, normalized_state)
+                        or not (observed_get_source_ready(candidate)
+                                or approved_discovery_get_source_ready(
+                                    candidate, self._bola_discovery_registry,
+                                ))
+                        or _account_read_candidate(candidate, self._bola_discovery_registry)):
+                    continue
+                prior_case_rounds = sum(
+                    intent.bola_candidate_id == candidate.candidate_id
+                    and "bola_verify_case" in intent.tools
+                    and intent.id in completed_intents
+                    for prior in normalized_state.decisions for intent in prior.intents
+                )
+                if prior_case_rounds >= 2:
+                    continue
+                case = self._ready_family_case(normalized_state.run_id, candidate)
+                if case is not None:
+                    family_candidate = candidate
+                    family_receipt_case = case
+                    break
+        if family_candidate is not None:
+            pending_get = None  # a reviewed family case is the next bounded task
+        discovery_case: dict[str, Any] | None = None
+        discovery_blocker: tuple[Any, str] | None = None
+        if (self._bola_discovery_registry is not None and self._auth_store is not None
+                and self._bola_list_registry is not None
+                and pending_get is None and family_candidate is None
+                and unselected_account_get is None
+                and min(budgets[0], budgets[3]) >= 1
+                and budgets[1] >= _DISCOVERY_BUDGETS["detail"][0]
+                and budgets[2] >= _DISCOVERY_BUDGETS["detail"][1]):
+            registry = self._bola_discovery_registry
+            for lead in normalized_state.bola_candidates:
+                if (lead.method != "GET" or lead.source_kind != "javascript"
+                        or re.fullmatch(r"/api/accounts/\{[A-Za-z_][A-Za-z0-9_]*\}",
+                                        urlsplit(lead.url).path) is None):
+                    continue
+                origin = urlsplit(lead.url)
+                root = f"{origin.scheme}://{origin.netloc}"
+                try:
+                    accounts = self._auth_store.verified_accounts(
+                        normalized_state.run_id, root
+                    )
+                    grounded = registry.list_route_lead(
+                        normalized_state.run_id, lead.source_worker_run_id,
+                        lead.source_transaction_id, root,
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
+                if not grounded or len(accounts) < 2:
+                    continue
+                try:
+                    receipts = tuple(receipt for receipt in registry.list_receipts(
+                        normalized_state.run_id
+                    ) if receipt.account_id in accounts[:2]
+                        and receipt.js_transaction_id == lead.source_transaction_id)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
+                stages_done = {
+                    tool for prior in normalized_state.decisions for intent in prior.intents
+                    if intent.bola_candidate_id == lead.candidate_id
+                    and intent.id in completed_intents
+                    for tool in intent.tools
+                }
+                if len({receipt.account_id for receipt in receipts}) < 2:
+                    if "bola_seed_account_list" in stages_done:
+                        discovery_blocker = (
+                            lead, "missing complete approved identity/list receipts"
+                        )
+                        continue
+                    min_steps, min_calls = _DISCOVERY_BUDGETS["list"]
+                    if budgets[1] < min_steps or budgets[2] < min_calls:
+                        discovery_blocker = (
+                            lead, "insufficient remaining budget for approved list discovery"
+                        )
+                        continue
+                    discovery_case = {
+                        "phase": "list", "lead": lead, "accounts": accounts[:2],
+                        "origin": root, "exact_urls": {
+                            root + "/api/users/me": 2,
+                            root + "/api/accounts": 2,
+                        },
+                    }
+                else:
+                    if "bola_seed_account_detail" in stages_done:
+                        discovery_blocker = (
+                            lead, "missing attested own-detail marker after approved GET"
+                        )
+                        continue
+                    receipt = sorted(receipts, key=lambda item: item.account_id)[0]
+                    detail_url = receipt.detail_url
+                    discovery_case = {
+                        "phase": "detail", "lead": lead,
+                        "accounts": accounts[:2], "origin": root,
+                        "receipt_id": receipt.receipt_id,
+                        "object_id": receipt.object_id,
+                        "exact_urls": {detail_url: 1},
+                    }
+                break
+        # A transactions page has no account ID in its JSON body. Its exact
+        # account ID comes only from the two earlier attested list receipts;
+        # the approved own GET remains a discovery request until captured.
+        if (discovery_case is None and self._bola_discovery_registry is not None
+                and pending_get is None and family_candidate is None
+                and min(budgets[0], budgets[3]) >= 1):
+            registry = self._bola_discovery_registry
+            for lead in normalized_state.bola_candidates:
+                if (lead.method != "GET" or lead.source_kind != "javascript"
+                        or re.fullmatch(
+                            r"/api/accounts/\{[A-Za-z_][A-Za-z0-9_]*\}/transactions",
+                            urlsplit(lead.url).path,
+                        ) is None):
+                    continue
+                origin = urlsplit(lead.url)
+                root = f"{origin.scheme}://{origin.netloc}"
+                if not registry.transactions_route_lead(
+                    normalized_state.run_id, lead.source_worker_run_id,
+                    lead.source_transaction_id, root,
+                ):
+                    continue
+                receipts = tuple(
+                    receipt for receipt in registry.list_receipts(normalized_state.run_id)
+                    if receipt.js_transaction_id == lead.source_transaction_id
+                )
+                if (
+                    len(receipts) != 2
+                    or len({receipt.account_id for receipt in receipts}) != 2
+                    or len({receipt.object_id for receipt in receipts}) != 2
+                    or len({receipt.auth_context_id for receipt in receipts}) != 2
+                    or len({receipt.transactions_url for receipt in receipts}) != 2
+                ):
+                    continue
+                stages_done = {
+                    tool for prior in normalized_state.decisions for intent in prior.intents
+                    if intent.bola_candidate_id == lead.candidate_id
+                    and intent.id in completed_intents
+                    for tool in intent.tools
+                }
+                if "bola_seed_account_transactions" in stages_done:
+                    discovery_blocker = (
+                        lead, "missing two attested own-transactions sources after approved GET"
+                    )
+                    continue
+                if (budgets[1] < _DISCOVERY_BUDGETS["transactions"][0]
+                        or budgets[2] < _DISCOVERY_BUDGETS["transactions"][1]):
+                    discovery_blocker = (
+                        lead, "insufficient remaining budget for approved transactions discovery"
+                    )
+                    continue
+                selected = sorted(receipts, key=lambda item: item.account_id)
+                discovery_case = {
+                    "phase": "transactions", "lead": lead,
+                    "accounts": tuple(receipt.account_id for receipt in selected),
+                    "origin": root,
+                    "receipt_ids": tuple(receipt.receipt_id for receipt in selected),
+                    "exact_urls": {
+                        receipt.transactions_url: 1 for receipt in selected
+                    },
+                }
+                # Capture both own pages while the short-lived list receipts
+                # remain valid, before scheduling another account case.
+                pending_get = None
+                unselected_account_get = None
+                break
+        # Inquiry discovery is conditional: two distinct authenticated
+        # subjects must each have a nonempty approved own list. The following
+        # source stage repeats /me and list in one worker with own detail so
+        # the existing family registry can require independent operator review.
+        if (discovery_case is None and self._bola_discovery_registry is not None
+                and self._bola_family_registry is not None
+                and self._auth_store is not None
+                and pending_get is None and family_candidate is None
+                and min(budgets[0], budgets[3]) >= 1):
+            registry = self._bola_discovery_registry
+            for lead in normalized_state.bola_candidates:
+                if (lead.method != "GET" or lead.source_kind != "javascript"
+                        or re.fullmatch(
+                            r"/api/inquiries/\{[A-Za-z_][A-Za-z0-9_]*\}",
+                            urlsplit(lead.url).path,
+                        ) is None):
+                    continue
+                origin = urlsplit(lead.url)
+                root = f"{origin.scheme}://{origin.netloc}"
+                if not registry.inquiry_list_route_lead(
+                    normalized_state.run_id, lead.source_worker_run_id,
+                    lead.source_transaction_id, root,
+                ):
+                    continue
+                accounts = self._auth_store.verified_accounts(
+                    normalized_state.run_id, root,
+                )
+                if len(accounts) < 2:
+                    continue
+                stages_done = [
+                    tool for prior in normalized_state.decisions for intent in prior.intents
+                    if intent.bola_candidate_id == lead.candidate_id
+                    and intent.id in completed_intents for tool in intent.tools
+                ]
+                receipts = registry.inquiry_ready_lists(
+                    normalized_state.run_id, lead.source_transaction_id,
+                )
+                if not receipts:
+                    if "bola_seed_inquiry_list" in stages_done:
+                        discovery_blocker = (
+                            lead, "missing two distinct complete inquiry lists",
+                        )
+                        continue
+                    if (budgets[1] < _DISCOVERY_BUDGETS["inquiry_list"][0]
+                            or budgets[2] < _DISCOVERY_BUDGETS["inquiry_list"][1]):
+                        discovery_blocker = (
+                            lead, "insufficient budget for inquiry list discovery",
+                        )
+                        continue
+                    discovery_case = {
+                        "phase": "inquiry_list", "lead": lead,
+                        "accounts": accounts[:2], "origin": root,
+                        "exact_urls": {
+                            root + "/api/users/me": 2,
+                            root + "/api/inquiries": 2,
+                        },
+                    }
+                else:
+                    source_id = registry.inquiry_family_candidate_id(
+                        normalized_state.run_id,
+                    )
+                    source_rounds = stages_done.count("bola_pin_inquiry_family")
+                    if source_rounds >= 2:
+                        continue
+                    if source_rounds and source_id is None:
+                        discovery_blocker = (
+                            lead, "independent inquiry source review unavailable",
+                        )
+                        continue
+                    if (budgets[1] < _DISCOVERY_BUDGETS["inquiry_family"][0]
+                            or budgets[2] < _DISCOVERY_BUDGETS["inquiry_family"][1]):
+                        discovery_blocker = (
+                            lead, "insufficient budget for inquiry source review",
+                        )
+                        continue
+                    receipt = receipts[source_rounds]
+                    discovery_case = {
+                        "phase": "inquiry_family", "lead": lead,
+                        "accounts": tuple(item.account_id for item in receipts),
+                        "origin": root, "receipt_id": receipt.receipt_id,
+                        "object_id": receipt.object_id,
+                        "exact_urls": {
+                            root + "/api/users/me": 1,
+                            root + "/api/inquiries": 1,
+                            receipt.detail_url: 1,
+                        },
+                    }
+                break
+        receipt_case: dict[str, Any] | None = None
+        list_collection_needed = False
+        if pending_get is not None and self._bola_list_registry is not None:
+            completed_ids = {summary.intent_id for summary in normalized_state.summaries}
+            list_collection_needed = not any(
+                intent.bola_candidate_id == pending_get.candidate_id
+                and "bola_pin_account_list" in intent.tools
+                and intent.id in completed_ids
+                for prior in normalized_state.decisions for intent in prior.intents
+            )
+            receipts = self._bola_list_registry.list_receipts(
+                normalized_state.run_id, pending_get.candidate_id
+            )
+            if len(receipts) == 2:
+                try:
+                    urls = self._bola_list_registry.derive_pair(
+                        normalized_state.run_id, pending_get.candidate_id, pending_get.url,
+                        receipts[0].receipt_id, receipts[1].receipt_id,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    receipt_case = {
+                        "candidate_id": pending_get.candidate_id,
+                        "template": pending_get.url,
+                        "owner_receipt_id": receipts[0].receipt_id,
+                        "requester_receipt_id": receipts[1].receipt_id,
+                        "owner_url": urls[0],
+                        "requester_url": urls[1],
+                        "owner_account_id": receipts[0].account_id,
+                        "requester_account_id": receipts[1].account_id,
+                    }
+        if pending_get is not None and self._bola_list_registry is not None:
+            if receipt_case is None:
+                messages.append(Message(
+                    "user", f"Selected GET candidate {pending_get.candidate_id} at "
+                    f"{pending_get.url} has no complete pinned owner/requester account-list "
+                    "receipt pair. " + (
+                        "Collect and pin exact identity and account lists in one bounded "
+                        "worker before the case round."
+                        if list_collection_needed else
+                        "A bounded collection was already attempted; give a specific "
+                        "terminal REVIEW blocker."
+                    )
+                ))
+            else:
+                messages.append(Message(
+                    "user", f"Selected GET candidate {pending_get.candidate_id} has pinned "
+                    f"list receipts {receipt_case['owner_receipt_id']} and "
+                    f"{receipt_case['requester_receipt_id']}. Exact derived owner URL: "
+                    f"{receipt_case['owner_url']}; requester URL: "
+                    f"{receipt_case['requester_url']}. Request only owner GET twice and "
+                    "requester GET once. Acquire both account contexts and collect the "
+                    "owner, own, cross sequence in one worker, then bola_verify_case."
+                ))
+        if family_candidate is not None and family_receipt_case is not None:
+            messages.append(Message(
+                "user", f"Reviewed normal GET candidate {family_candidate.candidate_id} "
+                f"for exact route {family_candidate.url} has a fresh, family-scoped A/B "
+                "receipt pair. Select this candidate as the first bola_idor intent; "
+                "request only the exact owner GET twice and requester GET once: "
+                f"{family_receipt_case['owner_url']} and "
+                f"{family_receipt_case['requester_url']}. Acquire both authenticated "
+                "contexts, collect owner baseline, requester-own baseline, cross GET "
+                "in one worker, then call bola_verify_case with the original receipts. "
+                "A failed baseline forbids the cross request."
+            ))
+        if discovery_case is not None:
+            lead = discovery_case["lead"]
+            phase = discovery_case["phase"]
+            if phase == "list":
+                messages.append(Message(
+                    "user", f"JS-grounded BOLA account route {lead.candidate_id} "
+                    f"({lead.url}) has two verified account contexts. Assign one "
+                    "bola_idor bootstrap worker, bound to this lead, using "
+                    "http_request, auth_context_handoff, bola_seed_account_list. "
+                    f"Acquire contexts for {discovery_case['accounts'][0]} and "
+                    f"{discovery_case['accounts'][1]}. Request only exact GET grants "
+                    f"{discovery_case['origin']}/api/users/me (2) and "
+                    f"{discovery_case['origin']}/api/accounts (2). In this worker "
+                    "capture identity and singleton list for each context, then pin "
+                    "each with bola_seed_account_list. Do not request a detail or cross GET."
+                ))
+            elif phase == "inquiry_list":
+                messages.append(Message(
+                    "user", f"JS-grounded inquiry detail route {lead.candidate_id} "
+                    "has two verified account contexts. Assign one bola_idor "
+                    "discovery worker with http_request, auth_context_handoff, "
+                    "bola_seed_inquiry_list. Request only exact GET grants "
+                    f"{discovery_case['exact_urls']}. For each account acquire its "
+                    "context, capture /api/users/me and its own /api/inquiries "
+                    "complete nonempty first page, then pin the two pairs. "
+                    "A missing or empty list is REVIEW; do not invent an inquiry ID."
+                ))
+            elif phase == "inquiry_family":
+                messages.append(Message(
+                    "user", f"Inquiry source stage for JS lead {lead.candidate_id} "
+                    f"has list receipt {discovery_case['receipt_id']}. Assign one "
+                    "bola_idor worker with http_request, auth_context_handoff, "
+                    "bola_pin_inquiry_family and only exact GET grants "
+                    f"{discovery_case['exact_urls']}. Acquire this receipt's "
+                    "context and capture /me, own inquiry list, then its exact "
+                    "own detail consecutively in the SAME worker. Call "
+                    "bola_pin_inquiry_family with those transaction IDs. It asks "
+                    "the independent operator to review the source; denial is REVIEW. "
+                    "Do not send cross-user GET during discovery."
+                ))
+            elif phase == "detail":
+                detail_url = next(iter(discovery_case["exact_urls"]))
+                messages.append(Message(
+                    "user", f"BOLA account discovery lead {lead.candidate_id} has "
+                    f"an attested singleton list receipt {discovery_case['receipt_id']}. "
+                    "Assign one bola_idor worker with http_request, "
+                    "auth_context_handoff, bola_seed_account_detail and only one "
+                    f"exact GET approval for {detail_url}. Acquire the receipt's "
+                    "account context, GET this exact own detail URL, then pin with "
+                    "bola_seed_account_detail. Do not send a cross request in this stage."
+                ))
+            else:
+                messages.append(Message(
+                    "user", f"BOLA account transactions lead {lead.candidate_id} has "
+                    "two attested account-list receipts. Assign one bola_idor worker "
+                    "with http_request, auth_context_handoff, "
+                    "bola_seed_account_transactions and only the two exact GET "
+                    f"approvals {discovery_case['exact_urls']}. Acquire each receipt's "
+                    "account context, GET its own transactions URL, and pin each "
+                    "capture with its corresponding receipt ID. This is approved "
+                    "discovery, not a previously observed UI request or ownership "
+                    "proof. Do not send a cross request in this stage."
+                ))
+        elif discovery_blocker is not None:
+            lead, reason = discovery_blocker
+            messages.append(Message(
+                "user", f"Account discovery lead {lead.candidate_id} ({lead.url}) "
+                f"remains REVIEW: {reason}. Continue another independent route if "
+                "available; a terminal decision must name this lead and blocker."
+            ))
+        observed_http_urls = {
+            activity.target
+            for summary in normalized_state.summaries
+            for activity in summary.tool_activities
+            if activity.tool_name in {"http_request", "http_send"}
+            and activity.status.value == "ok" and activity.target
+            and activity.call_id in summary.transaction_ids
+        }
         for attempt in range(1, _MAX_DECISION_ATTEMPTS + 1):
             steps_left = normalized_spec.constraints.max_planner_steps_per_round - planner_steps
             if steps_left < 1:
@@ -345,12 +1170,294 @@ class Planner:
                             "user",
                             "The previous planner decision was rejected: "
                             f"{exc}. Return a corrected JSON decision for this same round. "
+                            "Return exactly one complete JSON object with no markdown, "
+                            "second value, or trailing characters after its closing brace. "
                             "Use new intent IDs that do not appear in prior_decisions or "
                             "executed_intent_ids; preserve the objective and scope.",
                         ),
                     )
                 )
             else:
+                initial_get = next((candidate for candidate in normalized_state.bola_candidates
+                    if _account_read_candidate(candidate, self._bola_discovery_registry) and any(
+                        intent.bola_candidate_id == candidate.candidate_id
+                        for intent in decision.intents)
+                    and not any(intent.bola_candidate_id == candidate.candidate_id
+                                for prior in normalized_state.decisions for intent in prior.intents)
+                ), None) if self._bola_list_registry is not None else None
+                if (initial_get is None and pending_get is None
+                        and family_candidate is None):
+                    initial_get = unselected_account_get
+                issue = ""
+                excluded_round_ids: frozenset[str] = frozenset()
+                rejected_selected = next((
+                    candidate for candidate in normalized_state.bola_candidates
+                    if candidate.candidate_id in rejected_bola
+                    and any(intent.bola_candidate_id == candidate.candidate_id
+                            for intent in decision.intents)
+                ), None)
+                if family_candidate is not None and family_receipt_case is not None:
+                    issue = _selected_get_issue(
+                        decision, family_candidate, observed_http_urls,
+                        (family_receipt_case["owner_url"],
+                         family_receipt_case["requester_url"]),
+                    )
+                if pending_get:
+                    if receipt_case is not None:
+                        issue = _selected_get_issue(
+                            decision, pending_get, observed_http_urls,
+                            (receipt_case["owner_url"], receipt_case["requester_url"]),
+                        )
+                    elif self._bola_list_registry is None:
+                        issue = _selected_get_issue(decision, pending_get, observed_http_urls)
+                    elif list_collection_needed:
+                        issue = _list_collection_issue(decision, pending_get)
+                    elif not (
+                        decision.action is not PlannerAction.CONTINUE
+                        and pending_get.candidate_id in decision.summary
+                        and "REVIEW" in decision.summary
+                        and any(word in decision.summary.lower() for word in (
+                            "missing", "unavailable", "blocked", "no observed"
+                        ))
+                    ):
+                        issue = "missing pinned owner/requester account-list receipts"
+                if initial_get is not None and not issue:
+                    issue = _list_collection_issue(decision, initial_get)
+                if discovery_case is not None and not issue:
+                    issue = _discovery_issue(
+                        decision, discovery_case["lead"], discovery_case["phase"],
+                        discovery_case["exact_urls"],
+                    )
+                js_selected = next((candidate for candidate in normalized_state.bola_candidates
+                    if candidate.source_kind == "javascript" and any(
+                        intent.bola_candidate_id == candidate.candidate_id
+                        for intent in decision.intents
+                    ) and (discovery_case is None
+                           or candidate.candidate_id != discovery_case["lead"].candidate_id)), None)
+                if js_selected is not None:
+                    issue = "JavaScript route is a lead without a saved normal request"
+                unready_family = next((candidate for candidate in normalized_state.bola_candidates
+                    if candidate.method == "GET"
+                    and not _account_read_candidate(candidate, self._bola_discovery_registry)
+                    and candidate != family_candidate
+                    and (discovery_case is None or candidate != discovery_case["lead"])
+                    and any(intent.bola_candidate_id == candidate.candidate_id
+                            for intent in decision.intents)
+                ), None)
+                if unready_family is not None:
+                    issue = "GET candidate lacks a reviewed family source and exact A/B receipts"
+                if rejected_selected is not None:
+                    issue = "same-source planner case already recorded REVIEW"
+                if (not issue and discovery_blocker is not None
+                        and decision.action is not PlannerAction.CONTINUE):
+                    lead, reason = discovery_blocker
+                    if (lead.candidate_id not in decision.summary
+                            or "REVIEW" not in decision.summary
+                            or reason not in decision.summary):
+                        issue = "terminal omits the blocked discovery route and REVIEW reason"
+                if issue:
+                    blocked_candidate = (
+                        rejected_selected or family_candidate or pending_get or initial_get
+                        or (discovery_case["lead"] if discovery_case is not None else None)
+                        or (discovery_blocker[0] if discovery_blocker is not None else None)
+                        or js_selected
+                        or unready_family
+                    )
+                    decision_outcome(self._model, "valid", "rejected")
+                    if (
+                        attempt < _MAX_DECISION_ATTEMPTS
+                        and planner_steps < normalized_spec.constraints.max_planner_steps_per_round
+                    ):
+                        if discovery_case is not None:
+                            phase = discovery_case["phase"]
+                            min_steps, min_calls = _DISCOVERY_BUDGETS[phase]
+                            seed_tool = {
+                                "list": "bola_seed_account_list",
+                                "detail": "bola_seed_account_detail",
+                                "transactions": "bola_seed_account_transactions",
+                                "inquiry_list": "bola_seed_inquiry_list",
+                                "inquiry_family": "bola_pin_inquiry_family",
+                            }[phase]
+                            retry_instruction = (
+                                f"For this {phase} discovery stage, use only "
+                                "http_request, auth_context_handoff and "
+                                f"{seed_tool}, with max_steps >= {min_steps} and "
+                                f"max_tool_calls >= {min_calls}. Request only the exact "
+                                f"GET grants {discovery_case['exact_urls']}; do not "
+                                "send a cross request."
+                            )
+                        else:
+                            retry_instruction = (
+                                "Return one intent bound to this candidate with profile_id="
+                                "bola_idor and exact narrow GET permissions. For initial "
+                                "collection, use http_request, auth_context_handoff and "
+                                "bola_pin_account_list on exact /api/accounts and /api/users/me. "
+                                "For a case, use the pinned receipt URLs, owner baseline, "
+                                "requester own baseline, cross GET and bola_verify_case."
+                            )
+                        messages.extend((
+                            Message("assistant", content),
+                            Message("user", (
+                                f"The selected GET case {blocked_candidate.candidate_id} "
+                                f"at exact route {blocked_candidate.url} remains "
+                                f"unassessed: {issue}. "
+                                f"{retry_instruction} "
+                                "Never guess IDs or claim "
+                                "PASS/FAIL without verifier evidence. If unavailable, return "
+                                "a terminal REVIEW summary naming this candidate and the "
+                                "specific missing evidence. An unrelated intent does not "
+                                "complete this case."
+                            )),
+                        ))
+                        continue
+                    decision = replace(
+                        decision, action=PlannerAction.COMPLETE, intents=(),
+                        permission_requests=(), permission_intents={},
+                        summary=(f"REVIEW {blocked_candidate.candidate_id} "
+                                 f"{blocked_candidate.url}: planner_case_rejected; "
+                                 "missing candidate-specific owner/requester baselines, "
+                                 "cross GET, and bola_verify_case evidence"),
+                        proposed_outcome="incomplete",
+                    )
+                    excluded_round_ids = frozenset({blocked_candidate.candidate_id})
+                elif (family_candidate is not None and family_receipt_case is not None
+                      and decision.action is PlannerAction.CONTINUE):
+                    decision = _bind_get_case(decision, family_candidate)
+                    decision = replace(decision, intents=tuple(
+                        replace(intent, instructions=(
+                            intent.instructions + "\nReviewed normal GET source: "
+                            f"candidate={family_candidate.candidate_id}, "
+                            f"family={family_receipt_case['family']}, "
+                            f"source_transaction={family_candidate.source_transaction_id}, "
+                            f"source_request_sha256={family_candidate.source_request_sha256}, "
+                            f"review_ref={family_receipt_case['reviewed_read_ref']}. "
+                            "Pinned family receipts: "
+                            f"owner={family_receipt_case['owner_receipt_id']}, "
+                            f"requester={family_receipt_case['requester_receipt_id']}. "
+                            f"Exact owner URL {family_receipt_case['owner_url']}; "
+                            f"exact requester URL {family_receipt_case['requester_url']}. "
+                            f"Use case_id={family_candidate.candidate_id} and these original "
+                            "receipt IDs in bola_verify_case. Do not infer ownership "
+                            "from the normal source or receipts."
+                        )) if intent.bola_candidate_id == family_candidate.candidate_id
+                        else intent for intent in decision.intents
+                    ))
+                    self.pending_family_read_case = {
+                        **family_receipt_case,
+                        "intent_id": next(
+                            intent.id for intent in decision.intents
+                            if intent.bola_candidate_id == family_candidate.candidate_id
+                        ),
+                    }
+                    self.pending_bola_cases[self.pending_family_read_case["intent_id"]] = {
+                        **self.pending_family_read_case, "kind": "family_read",
+                    }
+                elif (discovery_case is not None
+                      and decision.action is PlannerAction.CONTINUE):
+                    lead = discovery_case["lead"]
+                    phase = discovery_case["phase"]
+                    decision = replace(decision, intents=tuple(
+                        replace(intent, instructions=(
+                            intent.instructions + "\nApproved BOLA discovery stage "
+                            f"{phase}; JS lead={lead.candidate_id}, "
+                            f"JS source worker={lead.source_worker_run_id}, "
+                            f"JS transaction={lead.source_transaction_id}. "
+                            f"Exact allowed GETs: {discovery_case['exact_urls']}. "
+                            + (
+                                f"Use accounts {discovery_case['accounts'][0]} and "
+                                f"{discovery_case['accounts'][1]} separately. "
+                                "Pin each identity+list pair before worker teardown. "
+                                + ("Both inquiry lists must be complete and nonempty. "
+                                   if phase == "inquiry_list" else "")
+                                if phase in {"list", "inquiry_list"} else
+                                f"Use receipt_id={discovery_case['receipt_id']} and "
+                                f"object_id={discovery_case['object_id']}. "
+                                + ("Require independent operator review and pin the "
+                                 "same-worker /me, list and own detail. "
+                                 if phase == "inquiry_family" else
+                                 "Pin the own detail after its complete response. ")
+                                if phase in {"detail", "inquiry_family"} else
+                                f"Use receipt IDs {discovery_case['receipt_ids']} for "
+                                "their corresponding exact own transactions GETs. "
+                                "Pin both complete JSON pages with "
+                                "bola_seed_account_transactions. The page body has no "
+                                "account ID; this is only request provenance. "
+                            )
+                            + "The discovery stage does not assess cross-user access."
+                        )) if intent.bola_candidate_id == lead.candidate_id else intent
+                        for intent in decision.intents
+                    ))
+                    self.pending_discovery_case = {
+                        **discovery_case,
+                        "intent_id": next(
+                            intent.id for intent in decision.intents
+                            if intent.bola_candidate_id == lead.candidate_id
+                        ),
+                        "run_id": normalized_state.run_id,
+                    }
+                    self.pending_bola_cases[self.pending_discovery_case["intent_id"]] = {
+                        **self.pending_discovery_case, "kind": "discovery",
+                    }
+                elif pending_get and decision.action is PlannerAction.CONTINUE and receipt_case:
+                    decision = _bind_get_case(decision, pending_get)
+                    decision = replace(decision, intents=tuple(
+                            replace(intent, instructions=(
+                                intent.instructions + "\nPinned list receipts: "
+                                f"owner={receipt_case['owner_receipt_id']} "
+                                f"({receipt_case['owner_account_id']}), "
+                                f"requester={receipt_case['requester_receipt_id']} "
+                                f"({receipt_case['requester_account_id']}). "
+                                f"Exact owner URL {receipt_case['owner_url']}; "
+                                f"exact requester URL {receipt_case['requester_url']}. "
+                                f"Use case_id={pending_get.candidate_id} and both original "
+                                "receipt IDs in bola_verify_case. Do not infer ownership "
+                                "from these observations."
+                            )) if intent.bola_candidate_id == pending_get.candidate_id
+                            else intent for intent in decision.intents
+                    ))
+                    self.pending_read_case = {
+                        **receipt_case,
+                        "intent_id": next(
+                            intent.id for intent in decision.intents
+                            if intent.bola_candidate_id == pending_get.candidate_id
+                        ),
+                        "run_id": normalized_state.run_id,
+                    }
+                    self.pending_bola_cases[self.pending_read_case["intent_id"]] = {
+                        **self.pending_read_case, "kind": "read",
+                    }
+                elif (initial_get is not None or
+                      (pending_get is not None and list_collection_needed)) and \
+                        decision.action is PlannerAction.CONTINUE:
+                    collection_candidate = initial_get or pending_get
+                    decision = replace(decision, intents=tuple(
+                        replace(intent, instructions=(
+                            intent.instructions + "\nSelected GET BOLA candidate "
+                            f"{collection_candidate.candidate_id}; exact route "
+                            f"{collection_candidate.url}. "
+                            "Collect exact GET /api/users/me and "
+                            "GET /api/accounts under each of the two separately acquired "
+                            "accounts. Call bola_pin_account_list for each account using "
+                            "this worker's identity and list transaction IDs. Pin before "
+                            "worker teardown. List collection does not complete object "
+                            "authorization assessment or establish ownership."
+                        )) if intent.bola_candidate_id == collection_candidate.candidate_id
+                        else intent for intent in decision.intents
+                    ))
+                elif (pending_get is not None and decision.action is PlannerAction.CONTINUE
+                      and self._bola_list_registry is None):
+                    decision = _bind_get_case(decision, pending_get)
+                elif pending_get is not None and decision.action is not PlannerAction.CONTINUE:
+                    decision = replace(decision, proposed_outcome="incomplete")
+                decision = self._append_ready_family_reads(
+                    decision, normalized_state, budgets,
+                    exclude_candidate_ids=excluded_round_ids,
+                )
+                # JavaScript route hints cannot be inspected in a fresh worker:
+                # api_inventory/http_extract only see that worker's captures.
+                # Keep them as unresolved leads until a normal request is
+                # captured; otherwise one empty worker is spent per hint and
+                # login/discovery work is starved by the intent budget.
                 if event_sink is None:
                     decision_outcome(self._model, "valid", "accepted")
                 else:

@@ -128,6 +128,26 @@ def test_auth_context_is_injected_without_model_supplied_secret(tmp_path, monkey
     assert "auth_context_id" not in seen
 
 
+def test_missing_sqlmap_har_cannot_attest_parent_run_secrets(tmp_path, monkeypatch):
+    import base_harness.tools.builtin.sqli.sqlmap as module
+
+    def no_har(_arguments, _context, **_kwargs):
+        return _ScanResult(
+            report={}, console="", har=None, request_count=1, return_code=1,
+            timed_out=False, budget_exceeded=False, scope_violation="",
+            transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+        )
+
+    monkeypatch.setattr(module, "_run_scan", no_har)
+    store = TransactionStore()
+    store.bind_worker("sqlmap-worker", "main", "sqlmap")
+    output = sqlmap_scan_tool(
+        store, executable=tmp_path / "sqlmap.py", artifact_root=tmp_path / "artifacts"
+    ).handler(ARGS, ToolContext("sqlmap-worker", "scan"))
+    assert output.findings[0].verdict is Verdict.REVIEW
+    assert store.run_secret_index_state("sqlmap-worker") == (False, 0)
+
+
 def test_policy_requires_exact_approval_even_for_get(tmp_path):
     tool = sqlmap_scan_tool(
         TransactionStore(), executable=tmp_path / "sqlmap.py", artifact_root=tmp_path / "runs"

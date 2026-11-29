@@ -1,5 +1,5 @@
 # 범용 워커 프로필
-수정 일시: 2026-11-25 15:20 KST (UTC+09:00)
+수정 일시: 2026-11-27 15:38 KST (UTC+09:00)
 
 [`WorkerProfile.general()`](../../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
 
@@ -63,4 +63,4 @@ getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/a
 
 `profiles/workers/bola_idor.json`의 `profile_id="bola_idor"`는 객체 수준 인가 점검에 쓰는 프로필이다. 독립 계획과 반복 계획의 스키마에 자동으로 나타나며, 두 플래너의 지시는 BOLA/IDOR intent에 이 ID를 선택하도록 안내한다. `skills/bola_idor/SKILL.md`에는 두 계정의 객체 소유·위임 근거, 연속된 기준·교차 요청, 도구 사용, REVIEW 판정 한계를 포함한 영어 작업 지시가 있다. 결과 보고와 최종 요약은 한국어로 작성하도록 지시한다.
 
-프로필의 `allowed_tools`는 BOLA 점검에 필요한 도구만 허용하지만 계획에 없는 도구는 추가하지 않는다. HTTP 요청 승인, 호스트 범위, 호출 예산과 `report_finding`의 BOLA REVIEW 제한은 기존 실행 정책이 그대로 집행한다. `bola_plan`, `bola_replay_plan`, `bola_register_inventory`, `bola_verify_case` 등은 인증 저장소 구성 여부에 따라 카탈로그에 없을 수 있다. 프로필 지시는 없는 도구나 승인되지 않은 요청을 실행할 권한이 아니다.
+프로필의 `allowed_tools`는 BOLA 점검에 필요한 도구만 허용하지만 계획에 없는 도구는 추가하지 않는다. HTTP 요청 승인, 호스트 범위, 호출 예산과 `report_finding`의 BOLA REVIEW 제한은 기존 실행 정책이 그대로 집행한다. `bola_plan`, `bola_replay_plan`, `bola_register_inventory`, `bola_verify_case` 등은 인증 저장소 구성 여부에 따라 카탈로그에 없을 수 있다. `bola_observed_post_case`는 운영자가 별도 코드 경로에서 정확한 원본 POST, 신뢰할 계정·권한 근거, 복구 요청, 일회용 정확 호출 허가를 등록한 실행에서만 카탈로그에 나타난다. 원본을 수집한 HTTP 도구가 비공개 바이트와 인증 snapshot을 보관하고, 전송기와 프록시가 각각 준비 요청·수신 요청 해시 영수증을 만든다. 비공개 검증기는 두 영수증과 소유자 전체 상태를 대조하며, 게시·정산 계층은 같은 리비전의 공개 증거 참조를 사용한다. 프로필 지시는 없는 도구나 승인되지 않은 요청을 실행할 권한이 아니다.

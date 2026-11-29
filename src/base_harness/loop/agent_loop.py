@@ -314,6 +314,9 @@ class AgentLoop:
             result = self._executor.execute(call, context)
         except Exception as exc:
             result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
+        capture_result = getattr(self._sink, "capture_tool_result", None)
+        if callable(capture_result):
+            capture_result(result, context, call)
         self._sink.emit(
             EventType.TOOL_RESULT,
             step=state.steps,

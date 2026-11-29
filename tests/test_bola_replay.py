@@ -111,6 +111,27 @@ def test_post_json_replay_changes_one_leaf_and_preserves_other_fields():
     assert planned["arguments"]["method"] == "POST"
 
 
+def test_post_json_replay_preserves_original_body_bytes_outside_selected_scalar():
+    store, auth, tools, _ = setup()
+    body = '{  "account_id" : "41", "note" : "한글\\u0020text", "amount": 2.0 }'
+    capture(
+        tools,
+        {
+            "url": "https://site.test/transfer",
+            "method": "POST",
+            "body": body,
+            "headers": {"Content-Type": "application/json"},
+            "auth_context_id": "owner",
+        },
+        "http_send",
+    )
+    output = plan(store, auth, location="json", pointer="/account_id")
+    assert not output.is_error
+    assert json.loads(output.content)["arguments"]["body"] == body.replace('"41"', '"42"', 1)
+    assert store.raw_request_body("run", "base") == body.encode("utf-8")
+    assert "raw_request_body" not in json.dumps(store.records("run"))
+
+
 def test_duplicate_query_mutates_only_selected_occurrence():
     store, auth, tools, _ = setup()
     capture(

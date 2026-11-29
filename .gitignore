@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .env
+experiments/bank-idor-bola.json
 runs/
 work/
 .pytest_cache/

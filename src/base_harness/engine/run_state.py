@@ -13,6 +13,7 @@ from base_harness.protocols import (
 )
 from base_harness.types import (
     ActivityRecord,
+    BolaApiCandidate,
     DiscoveredAsset,
     EvidenceSnapshot,
     ExplorationEdge,
@@ -256,6 +257,8 @@ class _RunAccumulator:
         self.input_candidates: list[XssInputCandidate] = []
         self._seen_input_candidate_ids: set[str] = set()
         self.candidate_assessments: list[XssCandidateAssessment] = []
+        self.bola_candidates: list[BolaApiCandidate] = []
+        self._seen_bola_candidate_ids: set[str] = set()
         self._seen_nodes: set[str] = set()
         self._seen_edges: set[tuple[str, str, str]] = set()
         self._seen_text_signatures: set[tuple[str, str]] = set()
@@ -410,6 +413,13 @@ class _RunAccumulator:
             self._seen_input_candidate_ids.add(candidate.candidate_id)
             self.input_candidates.append(candidate)
             new_input_candidates = True
+
+        for candidate in summary.discovered_bola_candidates:
+            if candidate.candidate_id in self._seen_bola_candidate_ids:
+                continue
+            self._seen_bola_candidate_ids.add(candidate.candidate_id)
+            self.bola_candidates.append(candidate)
+            new_assets = True
 
         if intent.candidate_id:
             selected_candidate = next(
@@ -614,6 +624,7 @@ class _RunAccumulator:
             assets=tuple(self.assets),
             input_candidates=tuple(self.input_candidates),
             candidate_assessments=tuple(self.candidate_assessments),
+            bola_candidates=tuple(self.bola_candidates),
             nodes=tuple(self.nodes),
             edges=tuple(self.edges),
             activity=tuple(self.activity),

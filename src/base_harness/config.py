@@ -174,6 +174,7 @@ class HarnessConfig:
     log_dir: Path = Path("runs")
     file_download_profile: object | None = None
     capture_model_exchanges: bool = True
+    credentials: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_env(
@@ -239,6 +240,13 @@ class HarnessConfig:
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
             capture_model_exchanges=capture == "1",
+            credentials={
+                name.removeprefix("HARNESS_CREDENTIAL_").lower(): value
+                for name, value in env.items()
+                if name.startswith("HARNESS_CREDENTIAL_")
+                and re.fullmatch(r"[A-Z][A-Z0-9_]*", name.removeprefix("HARNESS_CREDENTIAL_"))
+                and value
+            },
         )
 
 

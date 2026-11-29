@@ -1,0 +1,1 @@
+Compare the leaf JSON pointers in one successful captured response with an authoritative allowlist of fields for that API. Array indexes use /*. Output unexpected field paths, never response values. A field discrepancy is relative to the supplied business policy; do not infer that a field is personal data without that policy. This tool sends no requests.

@@ -225,6 +225,13 @@ class ToolResult:
     truncated: bool = False
     approval_ref: str = ""  # 이 실행을 허용한 승인 기록(상태 변경 도구)
     synthetic: bool = False
+    # Bounded, trusted tool data for in-process aggregation; never sent to the model or audit log.
+    internal_content: str = dc_field(
+        default="", repr=False, compare=False, metadata={"serialize": False}
+    )
+    internal_content_overflow: bool = dc_field(
+        default=False, repr=False, compare=False, metadata={"serialize": False}
+    )
 
     @property
     def ok(self) -> bool:
@@ -351,7 +358,10 @@ def to_jsonable(value: Any) -> Any:
         if isinstance(value, Path):
             return str(value)
         if is_dataclass(value) and not isinstance(value, type):
-            return {item.name: to_jsonable(getattr(value, item.name)) for item in fields(value)}
+            return {
+                item.name: to_jsonable(getattr(value, item.name))
+                for item in fields(value) if item.metadata.get("serialize", True)
+            }
         if isinstance(value, Mapping):
             return {str(to_jsonable(key)): to_jsonable(item) for key, item in value.items()}
         if isinstance(value, (set, frozenset)):
@@ -693,6 +703,7 @@ class IntentTask:
     profile_id: str = "general"
     inputs: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
+    bola_candidate_id: str = ""  # 선택한 관찰 API 후보; 실행 승인이나 검증 판정이 아니다.
 
 
 class PlannerAction(StrEnum):
@@ -778,6 +789,58 @@ class XssCandidateAssessment:
 
 
 @dataclass(frozen=True, slots=True)
+class BolaApiCandidate:
+    """Observed API-inventory lead; JavaScript POSTs are non-executable routes."""
+
+    candidate_id: str
+    method: str
+    url: str
+    source_kind: str
+    source_intent_id: str
+    source_worker_run_id: str
+    source_call_id: str
+    source_transaction_id: str
+    location: str = ""
+    selector_json: str = ""
+    original_id: str = ""
+    source_request_sha256: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BolaReadVerification:
+    """Successful same-worker verifier call bound to its exact saved GET transactions."""
+
+    call_id: str
+    transaction_ids: tuple[str, ...]
+    request_urls: tuple[str, ...]
+    case_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BolaPostVerification:
+    """Actual observed POST proof call and its exact source/cross transactions."""
+
+    call_id: str
+    case_id: str
+    source_transaction_id: str
+    cross_transaction_id: str
+    transaction_ids: tuple[str, ...]
+    verdict: Verdict = Verdict.REVIEW
+    source_worker_run_id: str = ""
+    source_request_sha256: str = ""
+    source_url: str = ""
+    final_state_confirmed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BolaJsCapture:
+    """Saved JavaScript source identified within one worker's transaction store."""
+
+    transaction_id: str
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -799,6 +862,18 @@ class IntentExecutionSummary:
     progressed: bool = False
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
     discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
+    discovered_bola_candidates: tuple[BolaApiCandidate, ...] = ()
+    observed_js_captures: tuple[BolaJsCapture, ...] = ()
+    completed_js_inventories: tuple[str, ...] = ()
+    bola_read_verifications: tuple[BolaReadVerification, ...] = ()
+    bola_post_verifications: tuple[BolaPostVerification, ...] = ()
+    bola_candidate_omitted_count: int = 0
+    bola_inventory_secret_blocked: bool = False
+    bola_inventory_partial_count: int = 0
+    # Unresolved, pending-script-only inventory attempts. Each tuple is one attempt.
+    bola_inventory_pending_fetches: tuple[tuple[str, ...], ...] = ()
+    # Exact request URLs backed by a complete inventory of the captured JS body.
+    bola_completed_script_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -971,6 +1046,7 @@ class ExplorationState:
     assessed_outcome: ObjectiveOutcome | None = None
     input_candidates: tuple[XssInputCandidate, ...] = ()
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
+    bola_candidates: tuple[BolaApiCandidate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

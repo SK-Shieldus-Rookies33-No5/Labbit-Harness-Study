@@ -35,6 +35,8 @@ def bola_replay_plan_tool(store: TransactionStore, auth_store: AuthContextStore)
             or record.get("run_id") != context.run_id
             or record.get("transaction_id") != args["base_transaction_id"]
             or REFERENCE_KEY in record
+            or store.normal_preview_source_status(context.run_id, args["base_transaction_id"])
+            is False
         ):
             return ToolOutput("Use a successful local HTTP capture from this run", is_error=True)
         try:
@@ -43,7 +45,11 @@ def bola_replay_plan_tool(store: TransactionStore, auth_store: AuthContextStore)
             parts = urlsplit(resolve_http_url(url) or "")
             if f"{parts.scheme}://{parts.netloc}" != registered_origin:
                 raise ValueError("auth context origin differs from the stored request")
-            planned = _replay(record, args)
+            planned = _replay(
+                record,
+                args,
+                store.raw_request_body(context.run_id, args["base_transaction_id"]),
+            )
         except (
             AuthContextError,
             ValueError,
@@ -105,6 +111,66 @@ def _replace_pointer(document: Any, pointer: str, replacement: Any) -> None:
         parent[int(key)] = replacement
     else:
         raise ValueError("pointer does not select a child")
+
+
+def _json_scalar_span(raw: str, pointer: str) -> tuple[int, int]:
+    """Locate the selected scalar in the original JSON, retaining all other bytes."""
+    if not pointer.startswith("/"):
+        raise ValueError("pointer must select one child")
+    target = tuple(p.replace("~1", "/").replace("~0", "~") for p in pointer[1:].split("/"))
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, int]] = []
+
+    def white(pos: int) -> int:
+        while pos < len(raw) and raw[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    def walk(pos: int, path: tuple[str, ...]) -> int:
+        pos = white(pos)
+        if pos >= len(raw):
+            raise ValueError("incomplete JSON")
+        start = pos
+        if raw[pos] == "{":
+            pos = white(pos + 1)
+            if pos < len(raw) and raw[pos] == "}":
+                return pos + 1
+            while True:
+                key, pos = decoder.raw_decode(raw, pos)
+                if not isinstance(key, str):
+                    raise ValueError("invalid JSON key")
+                pos = white(pos)
+                if raw[pos] != ":":
+                    raise ValueError("invalid JSON object")
+                pos = white(walk(pos + 1, (*path, key)))
+                if raw[pos] == "}":
+                    return pos + 1
+                if raw[pos] != ",":
+                    raise ValueError("invalid JSON object")
+                pos = white(pos + 1)
+        if raw[pos] == "[":
+            pos = white(pos + 1)
+            if pos < len(raw) and raw[pos] == "]":
+                return pos + 1
+            index = 0
+            while True:
+                pos = white(walk(pos, (*path, str(index))))
+                if raw[pos] == "]":
+                    return pos + 1
+                if raw[pos] != ",":
+                    raise ValueError("invalid JSON array")
+                pos = white(pos + 1)
+                index += 1
+        value, end = decoder.raw_decode(raw, pos)
+        if path == target:
+            if type(value) not in {str, int}:
+                raise ValueError("selected JSON value is not an identifier scalar")
+            found.append((start, end))
+        return end
+
+    if white(walk(0, ())) != len(raw) or len(found) != 1:
+        raise ValueError("JSON selector does not identify one scalar")
+    return found[0]
 
 
 def _has_sensitive_value(value: Any) -> bool:
@@ -181,7 +247,9 @@ def _replace_form_value(
     raise ValueError("parameter occurrence missing")
 
 
-def _replay(record: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+def _replay(
+    record: dict[str, Any], args: dict[str, Any], raw_request_body: bytes | None = None
+) -> dict[str, Any]:
     request, response, execution = record["request"], record["response"], record["execution"]
     if (
         not isinstance(response, dict)
@@ -203,6 +271,8 @@ def _replay(record: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     body = request.get("body", {}).get("text", "")
     if not isinstance(body, str):
         raise ValueError("invalid body")
+    if method in _WRITE and (raw_request_body is None or raw_request_body != body.encode("utf-8")):
+        raise ValueError("original request bytes are unavailable or not UTF-8")
     headers: dict[str, str] = {}
     seen_headers: set[str] = set()
     for header in request.get("headers", []):
@@ -282,9 +352,14 @@ def _replay(record: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("JSON pointer mismatch")
         if resolve_pointer(document, pointer) != original:
             raise ValueError("JSON value mismatch")
+        if type(replacement) is not type(original):
+            raise ValueError("JSON identifier type must be preserved")
         updated = deepcopy(document)
         _replace_pointer(updated, pointer, replacement)
-        body = json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+        start, end = _json_scalar_span(body, pointer)
+        body = body[:start] + json.dumps(replacement, ensure_ascii=False) + body[end:]
+        if json.loads(body, object_pairs_hook=_unique_object_pairs) != updated:
+            raise ValueError("JSON replacement changed more than the selected scalar")
     tool = "http_request" if method in _READ else "http_send"
     call: dict[str, Any] = {"url": url, "auth_context_id": args["auth_context_id"]}
     if method != "GET":

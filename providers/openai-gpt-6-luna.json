@@ -4,7 +4,6 @@
   "model": "gpt-6-luna",
   "api_key_env": "OPENAI_API_KEY",
   "timeout_s": 600,
-  "max_output_tokens": 8192,
   "reasoning": {
     "effort": "medium"
   },

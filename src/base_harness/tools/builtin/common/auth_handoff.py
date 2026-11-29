@@ -1,0 +1,134 @@
+"""Verified, run-local account context handoff between workers."""
+
+from __future__ import annotations
+
+import json
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from base_harness.tools.auth import AuthContextError, AuthContextStore, canonical_http_origin
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+
+def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore) -> ToolSpec:
+    """Publish an identity GET or acquire its short-lived, account-bound context."""
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if args.get("action") == "publish":
+            for field in (
+                "auth_context_id", "origin", "account_id", "transaction_id", "identity_field"
+            ):
+                value = args.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    message = (
+                        "publish requires auth_context_id from browser_login or revalidate"
+                        if field == "auth_context_id"
+                        else f"publish requires nonblank {field}"
+                    )
+                    return ToolOutput(message, is_error=True)
+        proof_context_id = ""
+        proof_id = ""
+        try:
+            run_id = traffic.cookie_run_id(context.run_id)
+            origin = canonical_http_origin(args["origin"])
+            account_id = args["account_id"]
+            if not account_id or args["origin"] != origin:
+                raise ValueError("invalid account or origin")
+            if args["action"] == "acquire":
+                context_id = auth.acquire_account(run_id, origin, account_id)
+            elif args["action"] == "revalidate":
+                context_id = auth.revalidation_candidate(run_id, origin, account_id)
+            elif args["action"] == "publish":
+                context_id = args["auth_context_id"]
+                proof_context_id = context_id
+                proof_id = f"{context.run_id}:{args['transaction_id']}"
+                record = traffic.get(context.run_id, args["transaction_id"])
+                if record is None:
+                    raise ValueError("identity transaction is not in this worker")
+                request = record["request"]
+                response = record["response"]
+                if (
+                    request.get("method") != "GET"
+                    or request.get("auth_context_id") != context_id
+                    or canonical_http_origin(request["url"]) != origin
+                    or auth.identity_field(context_id, request["url"]) != args["identity_field"]
+                    or not isinstance(response, dict)
+                    or response.get("status") != 200
+                ):
+                    raise ValueError("identity response does not match context")
+                body = response.get("body", {})
+                if body.get("state") != "captured" or body.get("truncated"):
+                    raise ValueError("identity response was incomplete")
+                captured_at = datetime.fromisoformat(record["execution"]["sent_at"])
+                if captured_at.tzinfo is None:
+                    raise ValueError("identity response has no timestamp zone")
+                age = datetime.now(UTC) - captured_at
+                if not timedelta(0) <= age <= timedelta(minutes=1):
+                    raise ValueError("identity response is stale")
+
+                def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                    result = dict(pairs)
+                    if len(result) != len(pairs):
+                        raise ValueError("ambiguous identity response")
+                    return result
+
+                identity = json.loads(body["text"], object_pairs_hook=unique_pairs)
+                principal_id = identity.get("id") if isinstance(identity, dict) else None
+                if not isinstance(principal_id, str) or str(UUID(principal_id)) != principal_id:
+                    raise ValueError("identity principal mismatch")
+                auth.verify_account(
+                    run_id,
+                    origin,
+                    account_id,
+                    context_id,
+                    principal_id=principal_id,
+                    proof_id=proof_id,
+                )
+            else:
+                raise ValueError("unknown handoff action")
+            return ToolOutput(json.dumps({"auth_context_id": context_id, "account_id": account_id}))
+        except (AuthContextError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            if proof_context_id and proof_id:
+                with suppress(AuthContextError):
+                    auth.finish_identity_attempt(proof_context_id, proof_id, complete=False)
+            return ToolOutput("No verified account context is available", is_error=True)
+
+    return ToolSpec(
+        name="auth_context_handoff",
+        description=(
+            "Share an account's run-local auth context across workers without repeating a login. "
+            "After browser_login, GET the observed exact /api/users/me endpoint using "
+            "the returned auth_context_id, then publish its transaction_id with "
+            "that same auth_context_id and identity_field=id "
+            "and the submitted account_id. The top-level UUID id may differ from the login "
+            "alias. Publication records the token's observed principal for reuse; it does "
+            "not prove the alias-to-UUID mapping or trusted BOLA ownership. The UUID must "
+            "remain stable and distinct accounts cannot share one UUID. "
+            "Later workers acquire by account_id and origin. "
+            "After five minutes, use "
+            "revalidate to obtain the old context for another identity GET and publish its "
+            "new transaction; do not log in again. A 401 invalidates the context and allows "
+            "one bounded login refresh. No token, cookie, or password is returned."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"enum": ["publish", "acquire", "revalidate"]},
+                "origin": {"type": "string", "pattern": "\\S"},
+                "account_id": {"type": "string", "pattern": "\\S"},
+                "auth_context_id": {"type": "string", "pattern": "\\S"},
+                "transaction_id": {"type": "string", "pattern": "\\S"},
+                "identity_field": {"type": "string", "pattern": "\\S"},
+            },
+            "required": ["action", "origin", "account_id"],
+            "if": {"properties": {"action": {"const": "publish"}}},
+            "then": {
+                "required": ["auth_context_id", "transaction_id", "identity_field"],
+            },
+            "additionalProperties": False,
+        },
+        handler=handler,
+    )

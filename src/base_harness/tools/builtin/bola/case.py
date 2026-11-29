@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, replace
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from jsonschema import Draft202012Validator
 
+from base_harness.bola_post_gate import BolaPostGate
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.prompts import load_prompt
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import (
@@ -20,6 +23,11 @@ from base_harness.tools.transactions import (
 )
 from base_harness.tools.urls import resolve_http_url
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+
+from .family_receipts import BolaFamilyClaim
+from .list_receipts import BolaListClaim
+from .observed_post import ObservedPostRegistry
+from .operator_proof import ScopedOperatorProof
 
 DENIED = {401, 403, 404}
 CHALLENGE_STATUS = {429, 503}
@@ -46,11 +54,47 @@ CHALLENGE_MARKERS = (
 )
 
 
-def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> list[ToolSpec]:
+def bola_case_tools(
+    store: TransactionStore, auth_store: AuthContextStore,
+    *, observed_post_registry: ObservedPostRegistry | None = None,
+    observed_post_gate: BolaPostGate | None = None,
+    read_gate: BolaReadGate | None = None,
+    operator_read_proof_reviewer: (
+        Callable[
+            [BolaListClaim | BolaFamilyClaim, tuple[str, ...]],
+            tuple[ScopedOperatorProof, str] | None,
+        ]
+        | None
+    ) = None,
+    operator_post_audit_reviewer: (
+        Callable[[str, str, tuple[str, ...], str], dict[str, Any] | None] | None
+    ) = None,
+) -> list[ToolSpec]:
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not validator.is_valid(args):
             return ToolOutput("Invalid case arguments", is_error=True)
         ids = args["transaction_ids"]
+        if args["operation"] == "observed_post":
+            if observed_post_registry is None or observed_post_gate is None:
+                return ToolOutput("Observed POST proof is not configured", is_error=True)
+            finding = observed_post_registry.verify(
+                args["case_id"], ids, context, store, auth_store, observed_post_gate,
+                source_transaction_id=args["source_transaction_id"],
+            )
+            if operator_post_audit_reviewer is not None:
+                audit = operator_post_audit_reviewer(
+                    context.run_id, args["case_id"], tuple(ids),
+                    args["source_transaction_id"],
+                )
+                if audit is not None:
+                    finding = replace(
+                        finding,
+                        collection={
+                            **(finding.collection or {}),
+                            "operator_post_audit": audit,
+                        },
+                    )
+            return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
         if args["operation"] == "read" and len(ids) not in {3, 4}:
             return ToolOutput(
                 "read verification requires 3 transactions, or 4 with a bystander control",
@@ -62,6 +106,55 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
                 is_error=True,
             )
         records = [store.get(context.run_id, item) for item in ids]
+        attested_claim: BolaListClaim | BolaFamilyClaim | None = None
+        if args["operation"] == "read" and read_gate is not None:
+            claim = read_gate.claim_for(context.run_id)
+            if claim is not None and (
+                    not read_gate.valid_claim(context.run_id)
+                    or args.get("case_id") != claim.candidate_id
+                    or args.get("owner_receipt_id") != claim.owner_receipt_id
+                    or args.get("requester_receipt_id") != claim.requester_receipt_id
+                    or len(ids) != 3
+                    or tuple(ids) != read_gate.dispatched_ids(context.run_id)
+                    or args["owner_context_id"] != claim.owner_context_id
+                    or args["requester_context_id"] != claim.requester_context_id
+                    or any(record is None for record in records)
+                    or tuple(record["request"]["url"] for record in records) != (
+                        claim.owner_url, claim.requester_url, claim.owner_url,
+                    )
+                    or tuple(record["request"].get("auth_context_id") for record in records) != (
+                        claim.owner_context_id, claim.requester_context_id,
+                        claim.requester_context_id,
+                    )
+                    or tuple(record["execution"].get("auth_snapshot_id") for record in records) != (
+                        claim.owner_snapshot_id, claim.requester_snapshot_id,
+                        claim.requester_snapshot_id,
+                    )
+            ):
+                finding = _read_claim_review()
+                return ToolOutput(
+                    json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
+                )
+            attested_claim = claim
+            if isinstance(claim, BolaFamilyClaim):
+                family_pair = read_gate.family_receipts_for(context.run_id)
+                path_segments = [
+                    value for value in urlsplit(claim.route_template).path.split("/") if value
+                ]
+                if (
+                    family_pair is None
+                    or path_segments.count("{object}") != 1
+                    or args.get("location") != "path"
+                    or args.get("path_index") != path_segments.index("{object}")
+                    or args.get("object_pointer") != family_pair[0].detail_id_pointer
+                    or family_pair[0].detail_id_pointer
+                    != family_pair[1].detail_id_pointer
+                    or args.get("evidence_mode", "json_object") != "json_object"
+                ):
+                    finding = _read_claim_review()
+                    return ToolOutput(
+                        json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
+                    )
         if any(
             item not in context.evidence_ids
             or record is None
@@ -78,7 +171,10 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
                 "Transactions must be supplied in consecutive collection order", is_error=True
             )
         try:
-            if not auth_store.distinct(args["owner_context_id"], args["requester_context_id"]):
+            relation = auth_store.credential_relation(
+                args["owner_context_id"], args["requester_context_id"]
+            )
+            if relation == "same":
                 return ToolOutput("owner and requester credentials must be distinct", is_error=True)
         except AuthContextError:
             return ToolOutput("Unknown authentication context", is_error=True)
@@ -86,6 +182,111 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
             finding = evaluate_case(records, args, auth_store)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
             return ToolOutput("Invalid stored case evidence", is_error=True)
+        if relation == "unverified" and finding.reason_code == "AUTHORIZATION_UNKNOWN":
+            finding = replace(
+                finding,
+                reason_code="AUTHENTICATION_UNVERIFIED",
+                rationale="서로 다른 등록 자격 증명이 실제로 서로 다른 사용자인지 확인할 수 없음",
+                missing_evidence=(
+                    "두 등록 인증 문맥의 신뢰된 사용자 식별 근거",
+                    *finding.missing_evidence,
+                ),
+            )
+        if isinstance(attested_claim, BolaFamilyClaim):
+            assert family_pair is not None
+            finding = replace(
+                finding,
+                collection={
+                    **(finding.collection or {}),
+                    "family_read_claim": {
+                        "candidate_id": attested_claim.candidate_id,
+                        "family": attested_claim.family,
+                        "route_template": attested_claim.route_template,
+                        "owner_receipt_id": attested_claim.owner_receipt_id,
+                        "requester_receipt_id": attested_claim.requester_receipt_id,
+                        "source_transaction_ids": [
+                            family_pair[0].detail_transaction_id,
+                            family_pair[1].detail_transaction_id,
+                        ],
+                        "source_capture_sha256": [
+                            family_pair[0].source_capture_sha256,
+                            family_pair[1].source_capture_sha256,
+                        ],
+                        "evidence_transaction_ids": list(ids),
+                    },
+                },
+            )
+        if isinstance(attested_claim, (BolaListClaim, BolaFamilyClaim)) and (
+            operator_read_proof_reviewer is not None
+        ):
+            reviewed = operator_read_proof_reviewer(attested_claim, tuple(ids))
+            proof, policy_audit_id = reviewed if reviewed is not None else (None, "")
+            expected_family = (
+                attested_claim.family
+                if isinstance(attested_claim, BolaFamilyClaim) else "accounts"
+            )
+            if isinstance(proof, ScopedOperatorProof) and (
+                isinstance(policy_audit_id, str)
+                and len(policy_audit_id) == 64
+                and all(char in "0123456789abcdef" for char in policy_audit_id)
+                and proof.manifest_sha256 != policy_audit_id
+                and proof.run_id == attested_claim.run_id
+                and proof.candidate_id == attested_claim.candidate_id
+                and proof.intent_id == attested_claim.intent_id
+                and proof.owner_context_id == attested_claim.owner_context_id
+                and proof.requester_context_id == attested_claim.requester_context_id
+                and proof.owner_object_id == attested_claim.owner_object_id
+                and proof.requester_object_id == attested_claim.requester_object_id
+                and proof.family == expected_family
+                and proof.method == "GET"
+                and (
+                    not isinstance(attested_claim, BolaFamilyClaim)
+                    or proof.route_template == attested_claim.route_template
+                )
+                and proof.route_template.count("{object}") == 1
+                and proof.route_template.replace("{object}", proof.owner_object_id)
+                == attested_claim.owner_url
+                and proof.route_template.replace("{object}", proof.requester_object_id)
+                == attested_claim.requester_url
+                and proof.access(
+                    family=expected_family, method="GET",
+                    route_template=proof.route_template,
+                    context_id=attested_claim.owner_context_id,
+                    object_id=attested_claim.owner_object_id,
+                ) == "owner"
+                and proof.access(
+                    family=expected_family, method="GET",
+                    route_template=proof.route_template,
+                    context_id=attested_claim.requester_context_id,
+                    object_id=attested_claim.owner_object_id,
+                ) == "none"
+            ):
+                # Policy evidence does not independently attest the prepared wire
+                # principal, so the generic verifier still returns REVIEW.
+                finding = replace(
+                    finding,
+                    collection={
+                        **(finding.collection or {}),
+                        "operator_policy_review": {
+                            "audit_sha256": policy_audit_id,
+                            "manifest_sha256": proof.manifest_sha256,
+                            "family": expected_family,
+                            "route_template": proof.route_template,
+                            "evidence_transaction_ids": list(ids),
+                        },
+                    },
+                    evidence=(
+                        *finding.evidence,
+                        EvidenceRef(
+                            call_id=ids[0],
+                            note=f"operator_policy_review_sha256:{policy_audit_id}",
+                        ),
+                    ),
+                    limitations=(
+                        *finding.limitations,
+                        "운영자 정책 근거가 이 사례에 결합됨; 요청 주체 독립 검증은 대기",
+                    ),
+                )
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
     spec = ToolSpec(
@@ -94,11 +295,15 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
         {
             "type": "object",
             "properties": {
-                "operation": {"type": "string", "enum": ["read", "write"]},
+                "operation": {"type": "string", "enum": ["read", "write", "observed_post"]},
+                "case_id": {"type": "string", "minLength": 1},
+                "owner_receipt_id": {"type": "string", "minLength": 1},
+                "requester_receipt_id": {"type": "string", "minLength": 1},
+                "source_transaction_id": {"type": "string", "minLength": 1},
                 "transaction_ids": {
                     "type": "array",
                     "minItems": 3,
-                    "maxItems": 6,
+                    "maxItems": 8,
                     "uniqueItems": True,
                     "items": {"type": "string"},
                 },
@@ -121,19 +326,29 @@ def bola_case_tools(store: TransactionStore, auth_store: AuthContextStore) -> li
                 "path_index": {"type": "integer", "minimum": 0},
                 "occurrence": {"type": "integer", "minimum": 0, "default": 0},
             },
-            "required": [
-                "operation",
-                "transaction_ids",
-                "owner_context_id",
-                "requester_context_id",
-                "location",
-            ],
+            "required": ["operation", "transaction_ids"],
+            "allOf": [{
+                "if": {"properties": {"operation": {"const": "observed_post"}}},
+                "then": {"required": ["case_id", "source_transaction_id"]},
+                "else": {"required": ["owner_context_id", "requester_context_id", "location"]},
+            }],
             "additionalProperties": False,
         },
         verify,
     )
     validator = Draft202012Validator(spec.parameters)
     return [spec]
+
+
+def _read_claim_review() -> Finding:
+    return Finding(
+        check="bola", verdict=Verdict.REVIEW,
+        title="BOLA/IDOR 객체 수준 인가 점검", target="selected read case",
+        rationale="선택 후보, 원본 목록 영수증 또는 세 거래의 결합이 일치하지 않음",
+        evidence=(), remediation="인증 주체와 객체 소유권을 서버 측에서 검사한다.",
+        reason_code="BOLA_READ_BINDING_MISMATCH",
+        missing_evidence=("선택 후보와 두 원본 목록 영수증에 결합된 세 거래",),
+    )
 
 
 def evaluate_case(
@@ -213,12 +428,19 @@ def evaluate_case(
         if not bystander_context:
             return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥 ID가 누락됨")
         try:
-            distinct = auth_store.distinct(
-                owner_context, bystander_context
-            ) and auth_store.distinct(requester_context, bystander_context)
+            owner_relation = auth_store.credential_relation(owner_context, bystander_context)
+            requester_relation = auth_store.credential_relation(
+                requester_context, bystander_context
+            )
         except AuthContextError:
             return review("CONFLICTING_CONTEXT", "등록되지 않은 제3 사용자 문맥")
-        if not distinct or bystander["request"].get("auth_context_id") != bystander_context:
+        if "same" in {owner_relation, requester_relation}:
+            return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥이 독립적이지 않음")
+        if "unverified" in {owner_relation, requester_relation}:
+            return review(
+                "AUTHENTICATION_UNVERIFIED", "제3 사용자의 독립된 인증 주체를 확인할 수 없음"
+            )
+        if bystander["request"].get("auth_context_id") != bystander_context:
             return review("CONFLICTING_CONTEXT", "제3 사용자 인증 문맥이 독립적이지 않음")
     evidence_mode = args.get("evidence_mode", "json_object")
     if evidence_mode == "json_object" and not args.get("object_pointer"):

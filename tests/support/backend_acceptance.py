@@ -763,9 +763,11 @@ LIVE_SMOKE_CAPS: dict[str, Any] = {
 }
 """Bounded live-smoke caps applied over the strictly parsed provider-1 file.
 
-``timeout_s`` and ``max_output_tokens`` are upper bounds (``min(file, cap)``); ``reasoning.effort``
-and ``max_retries`` are forced. ``base_url``, ``model``, ``temperature`` and the key come from the
-file unchanged. ``file_config`` vs ``effective_config`` reports the difference.
+``timeout_s`` and explicit ``max_output_tokens`` are upper bounds (``min(file, cap)``).
+When the file omits ``max_output_tokens``, this smoke test still uses its own 2048 cap.
+``reasoning.effort`` and ``max_retries`` are forced. ``base_url``, ``model``,
+``temperature`` and the key come from the file unchanged.
+``file_config`` vs ``effective_config`` reports the difference.
 """
 
 
@@ -1207,7 +1209,9 @@ def _execute_acceptance_run(
                 "artifacts": {
                     "traffic_db_exists": (run_dir / "run.sqlite3").is_file(),
                     "report_history_exists": bool(manager.get_report_history(run_id).revisions),
-                    "revalidation_history_exists": bool(manager.archive(run_id).revalidation(run_id)),
+                    "revalidation_history_exists": bool(
+                        manager.archive(run_id).revalidation(run_id)
+                    ),
                 },
                 "server": {
                     "traffic_total": traffic_http_payload.get("total", 0),

@@ -13,6 +13,7 @@ from base_harness.config import PolicyConfig, read_e2e_secret
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import grant_scoped_loopback_access
+from .login_activation import activation_selectors, unique_exact_password_tab
 
 _ENV_NAME = re.compile(r"HARNESS_E2E_[A-Z0-9_]{1,52}\Z")
 _SECRET_SELECTOR = re.compile(r"password|passwd|secret|token|pin", re.IGNORECASE)
@@ -141,10 +142,42 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                 raise E2EPreparationError(
                     "page_gate", f"application navigated to {page.url} before input"
                 )
-            activation = args.get("form_activation_selector")
-            if activation:
+            try:
+                activations = activation_selectors(args)
+            except ValueError as exc:
+                raise E2EPreparationError("input_validation", str(exc)) from exc
+            for activation in activations:
                 try:
-                    page.locator(activation).click(timeout=remaining_ms())
+                    activation_control = page.locator(activation)
+                    if args.get("form_activation_selectors") is not None:
+                        activation_control.first.wait_for(
+                            state="visible", timeout=remaining_ms()
+                        )
+                    matches = activation_control.count()
+                    if matches > 1:
+                        narrowed = unique_exact_password_tab(page, activation, matches)
+                        if narrowed is not None:
+                            activation_control = narrowed
+                            matches = 1
+                    if matches != 1:
+                        raise E2EPreparationError(
+                            "form_activation", f"activation selector matched {matches} controls"
+                        )
+                    if not activation_control.is_visible() or not activation_control.is_enabled():
+                        raise E2EPreparationError(
+                            "form_activation", "activation control unavailable"
+                        )
+                    activation_control.click(timeout=remaining_ms())
+                    try:
+                        current_origin = _origin(page.url)
+                    except E2EPreparationError as exc:
+                        raise E2EPreparationError(
+                            "origin_check", "page left approved origin"
+                        ) from exc
+                    if current_origin != origin:
+                        raise E2EPreparationError("origin_check", "page left approved origin")
+                except E2EPreparationError:
+                    raise
                 except Exception as exc:
                     raise E2EPreparationError("form_activation", type(exc).__name__) from exc
 
@@ -289,6 +322,10 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
             "observed POST URL. Supply secrets through a HARNESS_E2E_* environment "
             "variable named by value_env so they do not enter "
             "tool arguments. "
+            "When inspect shows no inputs, activate only observed controls with selectors "
+            "that each match exactly one element. For multiple gates, replay the observed "
+            "selectors in order using form_activation_selectors (up to three) in one browser call, "
+            "then inspect again. "
             "This observes an app-generated body; it does not independently prove encryption."
         ),
         parameters={
@@ -298,6 +335,10 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
                 "page_url": {"type": "string"},
                 "request_url": {"type": "string"},
                 "form_activation_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                "form_activation_selectors": {
+                    "type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "minItems": 1, "maxItems": 3,
+                },
                 "fields": {"type": "array", "items": field_schema, "minItems": 1, "maxItems": 20},
                 "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
             },

@@ -11,7 +11,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from copy import copy
 from datetime import UTC, datetime
 from http.cookiejar import eff_request_host
@@ -22,6 +22,12 @@ from urllib.request import Request
 
 import httpx
 
+from base_harness.bola_post_gate import (
+    CORRELATION_HEADERS,
+    BolaPostGate,
+    prepared_request_digest,
+)
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import ToolLimits
 from base_harness.protocols import HttpProxy
 from base_harness.redaction import (
@@ -85,6 +91,14 @@ class _NetworkRequestBudgetExceeded(Exception):
     """A scoped request was stopped before HTTPX could dispatch it."""
 
 
+class _BolaPostDenied(Exception):
+    """The exact observed-POST grant did not match the prepared request."""
+
+
+class _BolaReadDenied(Exception):
+    """The claimed read case did not match the prepared request."""
+
+
 _SOURCE_SCHEMA = {
     "type": "string",
     "description": (
@@ -92,15 +106,7 @@ _SOURCE_SCHEMA = {
         "transaction_id was captured by several earlier workers (the error lists them)"
     ),
 }
-_INTERNAL_HEADER_NAMES = frozenset(
-    {
-        "x-harness-run-id",
-        "x-harness-intent-id",
-        "x-harness-worker-run-id",
-        "x-harness-transaction-id",
-        "x-harness-call-id",
-    }
-)
+_INTERNAL_HEADER_NAMES = CORRELATION_HEADERS
 
 ProxySource = str | HttpProxy | Callable[[], str | HttpProxy | None]
 
@@ -113,20 +119,56 @@ def http_tools(
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
     network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> list[ToolSpec]:
     """같은 저장소를 공유하는 HTTP 도구 네 개를 만든다. `transport`는 테스트용이다."""
     return [
         _request_tool(
             store, limits, transport, proxy,
             auth_store=auth_store, network_budget=network_budget,
+            bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         ),
         _send_tool(
             store, limits, transport, proxy,
             auth_store=auth_store, network_budget=network_budget,
+            bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         ),
         _extract_tool(store),
         _compare_tool(store),
     ]
+
+
+def send_private_post_bytes(
+    *, store: TransactionStore, limits: ToolLimits, auth_store: AuthContextStore,
+    bola_post_gate: BolaPostGate, context: ToolContext, auth_context_id: str,
+    url: str, headers: dict[str, str], raw_body: bytes,
+    transport: httpx.BaseTransport | None = None,
+    proxy: ProxySource | None = None,
+    network_budget: NetworkRequestBudget | None = None,
+) -> ToolOutput:
+    """Internal exact-byte POST; deliberately absent from model-callable ToolSpecs.
+
+    UTF-8 is required to preserve the existing text transaction contract;
+    unsupported binary bodies fail before any request budget or gate use.
+    """
+    if (
+        not isinstance(raw_body, bytes) or len(raw_body) > 65_536
+        or not isinstance(headers, dict)
+    ):
+        return ToolOutput("Unsupported private POST body", is_error=True)
+    try:
+        raw_body.decode("utf-8")
+    except UnicodeDecodeError:
+        return ToolOutput("Binary POST body is not supported", is_error=True)
+    return _capture(
+        {"method": "POST", "url": url, "headers": headers,
+         "auth_context_id": auth_context_id},
+        raw_body, context, store, limits, transport, proxy, auth_store,
+        network_budget, bola_post_gate,
+    )
 
 
 # --------------------------------------------------------------------------- 전송
@@ -140,11 +182,13 @@ def _request_tool(
     *,
     auth_store: AuthContextStore | None = None,
     network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
             arguments, None, context, store, limits, transport, proxy, auth_store,
-            network_budget,
+            network_budget, bola_post_gate, bola_read_gate,
         )
 
     return ToolSpec(
@@ -182,6 +226,8 @@ def _send_tool(
     *,
     auth_store: AuthContextStore | None = None,
     network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         return _capture(
@@ -193,7 +239,7 @@ def _send_tool(
             transport,
             proxy,
             auth_store,
-            network_budget,
+            network_budget, bola_post_gate, bola_read_gate,
         )
 
     return ToolSpec(
@@ -231,7 +277,7 @@ _active_auth: set[tuple[AuthContextStore, str]] = set()
 
 def _capture(
     arguments: dict[str, Any],
-    body: str | None,
+    body: str | bytes | None,
     context: ToolContext,
     store: TransactionStore,
     limits: ToolLimits,
@@ -239,6 +285,8 @@ def _capture(
     proxy: ProxySource | None,
     auth_store: AuthContextStore | None,
     network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> ToolOutput:
     conflict = _session_header_conflict(arguments)
     if conflict is not None:
@@ -271,8 +319,21 @@ def _capture(
             proxy=proxy,
             auth_store=auth_store,
             network_budget=network_budget,
+            bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         )
-        store.add(context.run_id, record)
+        credentialed = "auth_context_id" in arguments or "session_id" in arguments
+        attested = record["response"] is not None and record["execution"]["error"] is None
+        store.add(
+            context.run_id, record,
+            raw_request_body=(
+                body if isinstance(body, bytes)
+                else body.encode("utf-8") if body is not None else None
+            ),
+            secret_capture_provenance=(
+                "unattested" if credentialed and not attested else "raw"
+            ),
+        )
     finally:
         with _active_lock:
             _active_calls.discard(key)
@@ -316,7 +377,7 @@ def _session_header_conflict(arguments: dict[str, Any]) -> ToolOutput | None:
 
 def _exchange(
     arguments: dict[str, Any],
-    body: str | None,
+    body: str | bytes | None,
     context: ToolContext,
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
@@ -325,6 +386,8 @@ def _exchange(
     proxy: ProxySource | None = None,
     auth_store: AuthContextStore | None = None,
     network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
 ) -> Record:
     """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
     method = arguments.get("method", "GET")
@@ -336,14 +399,12 @@ def _exchange(
     proxy_instance = proxy_url if isinstance(proxy_url, HttpProxy) else None
     if proxy_instance is not None:
         proxy_url = proxy_instance.proxy_url
-    wire_headers = dict(headers)
+    wire_headers = {
+        name: value for name, value in headers.items()
+        if name.lower() not in _INTERNAL_HEADER_NAMES
+        and not name.lower().startswith("x-base-harness-")
+    }
     if proxy_url:
-        wire_headers = {
-            k: v
-            for k, v in wire_headers.items()
-            if k.lower() not in _INTERNAL_HEADER_NAMES
-            and not k.lower().startswith("x-base-harness-")
-        }
         binding = store.get_worker_binding(context.run_id) if store is not None else None
         if binding is not None:
             corr_run_id, corr_intent_id = binding
@@ -369,7 +430,9 @@ def _exchange(
             "query": _query(url),
             "body": {"state": "not_applicable", "text": "", "truncated": False}
             if body is None
-            else {"state": "captured", "text": body, "truncated": False},
+            else {"state": "captured", "text": (
+                body.decode("utf-8") if isinstance(body, bytes) else body
+            ), "truncated": False},
         },
         "response": None,
         "timing": {"duration_ms": 0, "definition": TIMING_DEFINITION},
@@ -391,20 +454,22 @@ def _exchange(
         if proxy_instance is not None:
             client_kwargs["verify"] = proxy_instance.client_ssl_context()
         client_kwargs["trust_env"] = False
+    identity_check = False
     try:
         if auth_context_id is not None:
             if auth_store is None:
                 raise AuthContextError("Authentication contexts are not configured")
-            headers = auth_store.inject(auth_context_id, url, headers)
+            headers = auth_store.inject(
+                auth_context_id, url, headers, method=method,
+                identity_proof_id=f"{context.run_id}:{context.call_id}",
+            )
+            identity_check = method == "GET" and auth_store.is_identity_url(auth_context_id, url)
             wire_headers.update(
                 {
                     name: value
                     for name, value in headers.items()
-                    if not proxy_url
-                    or (
-                        name.lower() not in _INTERNAL_HEADER_NAMES
-                        and not name.lower().startswith("x-base-harness-")
-                    )
+                    if name.lower() not in _INTERNAL_HEADER_NAMES
+                    and not name.lower().startswith("x-base-harness-")
                 }
             )
             record["request"]["auth_context_id"] = auth_context_id
@@ -419,9 +484,24 @@ def _exchange(
                 client_kwargs["cookies"] = session_jar
             if network_budget is not None and not network_budget.reserve("http_tool"):
                 raise _NetworkRequestBudgetExceeded()
+            snapshot_id = (
+                auth_store.snapshot_id(auth_context_id, url)
+                if auth_context_id is not None and auth_store is not None else ""
+            )
             with (
                 httpx.Client(**client_kwargs) as client,
-                client.stream(method, url, headers=wire_headers, content=body) as response,
+                closing(_send_prepared(
+                    client, method, url, wire_headers, body, bola_post_gate,
+                    context.run_id, context.call_id, auth_context_id or "", snapshot_id,
+                    auth_store.principal_id(auth_context_id) if auth_context_id is not None
+                    and auth_store is not None else "", record,
+                    bola_read_gate=bola_read_gate,
+                    require_read_proxy_attestation=bool(proxy_url),
+                    reject_host_override=proxy_url is None,
+                    proxy_instance=proxy_instance,
+                    parent_run_id=corr_run_id if proxy_url else context.run_id,
+                    intent_id=corr_intent_id if proxy_url else "",
+                )) as response,
             ):
                 filtered_req_headers = [
                     (name, value)
@@ -447,8 +527,14 @@ def _exchange(
                     _update_session_cookies(session.cookies, session_jar, response)
                 if auth_context_id is not None:
                     auth_store.update_cookies(auth_context_id, url, response)
+                    if response.status_code == 401 and identity_check:
+                        auth_store.invalidate(auth_context_id)
     except _NetworkRequestBudgetExceeded:
         record["execution"]["error"] = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
+    except _BolaPostDenied:
+        record["execution"]["error"] = "BOLA_POST_EXACT_GRANT_REQUIRED"
+    except _BolaReadDenied:
+        record["execution"]["error"] = "BOLA_READ_EXACT_GRANT_REQUIRED"
     except (httpx.HTTPError, AuthContextError) as exc:
         # A transport error may quote a rejected credential-bearing header.
         detail = (
@@ -456,8 +542,126 @@ def _exchange(
         )
         record["execution"].update(timeout=isinstance(exc, httpx.TimeoutException), error=detail)
 
+    if identity_check:
+        response_record = record["response"]
+        auth_store.finish_identity_attempt(
+            auth_context_id, f"{context.run_id}:{context.call_id}",
+            complete=(
+                isinstance(response_record, dict)
+                and response_record.get("status") == 200
+                and response_record.get("body", {}).get("state") == "captured"
+                and not response_record.get("body", {}).get("truncated")
+            ),
+        )
+
+    if bola_post_gate is not None and method == "POST":
+        record["execution"]["proxy_attested"] = bola_post_gate.proxy_attested(
+            context.run_id, context.call_id
+        )
+        record["execution"]["upstream_dispatched"] = record["execution"]["proxy_attested"]
+    if bola_read_gate is not None and method == "GET" and bola_read_gate.claim_for(
+        context.run_id
+    ) is not None and proxy_url:
+        record["execution"]["proxy_attested"] = bola_read_gate.proxy_attested(
+            context.run_id, context.call_id
+        )
+        record["execution"]["upstream_dispatched"] = record["execution"]["proxy_attested"]
+
+    if bola_read_gate is not None:
+        bola_read_gate.cancel(context.run_id, context.call_id)
+
     record["timing"]["duration_ms"] = int((time.monotonic() - started) * 1000)
     return record
+
+
+def _send_prepared(
+    client: httpx.Client, method: str, url: str, headers: dict[str, str], body: str | bytes | None,
+    gate: BolaPostGate | None, run_id: str, call_id: str, auth_context_id: str,
+    auth_snapshot_id: str, principal_id: str, record: Record,
+    *, reject_host_override: bool = False,
+    bola_read_gate: BolaReadGate | None = None,
+    require_read_proxy_attestation: bool = False,
+    proxy_instance: HttpProxy | None = None,
+    parent_run_id: str = "",
+    intent_id: str = "",
+) -> httpx.Response:
+    # The digest excludes transport-generated Host; a caller override must not
+    # inherit authorization from the ordinary URL-derived Host.
+    if (
+        gate is not None and method.upper() == "POST" and reject_host_override
+        and any(name.lower() == "host" for name in headers)
+    ):
+        raise _BolaPostDenied()
+    if (
+        bola_read_gate is not None and bola_read_gate.claim_for(run_id) is not None
+        and reject_host_override and any(name.lower() == "host" for name in headers)
+    ):
+        raise _BolaReadDenied()
+    request = client.build_request(method, url, headers=headers, content=body)
+    record["execution"]["prepared_request_sha256"] = prepared_request_digest(
+        request.method, str(request.url), request.headers.multi_items(), request.content
+    )
+    if auth_snapshot_id:
+        record["execution"]["auth_snapshot_id"] = auth_snapshot_id
+    if gate is not None and not gate.check(
+        channel="tool", run_id=run_id, call_id=call_id,
+        method=request.method, url=str(request.url),
+        headers=request.headers.multi_items(), body=request.content,
+        auth_context_id=auth_context_id, auth_snapshot_id=auth_snapshot_id,
+        principal_id=principal_id,
+    ):
+        raise _BolaPostDenied()
+    if bola_read_gate is not None and not bola_read_gate.check_tool(
+        run_id, call_id, request.method, str(request.url),
+        auth_context_id, auth_snapshot_id, allow_reserved=True,
+    ):
+        raise _BolaReadDenied()
+    if bola_read_gate is not None:
+        bola_read_gate.bind_prepared(
+            run_id, call_id, record["execution"]["prepared_request_sha256"]
+        )
+    binding_ticket = ""
+    register_ticket = getattr(proxy_instance, "register_binding_ticket", None)
+    if callable(register_ticket):
+        binding_ticket = register_ticket(
+            run_id, call_id, request.method, str(request.url),
+            record["execution"]["prepared_request_sha256"],
+            parent_run_id, intent_id,
+        )
+        request.headers["X-Harness-Binding-Ticket"] = binding_ticket
+    send_started = False
+    try:
+        if bola_read_gate is not None and not require_read_proxy_attestation:
+            # With a direct transport the sender cannot independently attest
+            # whether a timed-out request reached its target. Charge at send.
+            bola_read_gate.dispatched(run_id, call_id)
+        send_started = True
+        response = client.send(request, stream=True)
+        if (
+            bola_read_gate is not None and require_read_proxy_attestation
+            and bola_read_gate.claim_for(run_id) is not None
+            and not bola_read_gate.proxy_attested(run_id, call_id)
+        ):
+            response.close()
+            raise _BolaReadDenied()
+        if bola_read_gate is not None:
+            bola_read_gate.dispatched(run_id, call_id)
+        return response
+    except Exception as exc:
+        if bola_read_gate is not None:
+            if require_read_proxy_attestation and send_started and not isinstance(
+                exc, _BolaReadDenied
+            ):
+                # A proxy send failure cannot prove that upstream dispatch
+                # did not occur. Keep its exact grant spent conservatively.
+                bola_read_gate.dispatched(run_id, call_id)
+            else:
+                bola_read_gate.cancel(run_id, call_id)
+        raise
+    finally:
+        revoke_ticket = getattr(proxy_instance, "revoke_binding_ticket", None)
+        if binding_ticket and callable(revoke_ticket):
+            revoke_ticket(binding_ticket)
 
 
 def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool]:

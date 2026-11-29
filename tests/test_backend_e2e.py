@@ -616,6 +616,23 @@ def test_caps_are_applied_reported_and_probe_false_stays_offline(
     assert small is not None and small.timeout_s == 10.0 and small.max_output_tokens == 512
 
 
+def test_live_smoke_caps_provider_with_omitted_output_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_backend_module()
+    monkeypatch.setenv("SEL_TEST_API_KEY", "test-only")
+    provider = tmp_path / "provider.json"
+    document = json.loads(_provider_doc())
+    del document["max_output_tokens"]
+    provider.write_text(json.dumps(document), encoding="utf-8")
+
+    probe, cfg = mod.inspect_live_provider(provider_file=provider, probe=False)
+    assert probe.available is True and cfg is not None
+    assert probe.file_config["max_output_tokens"] is None
+    assert cfg.max_output_tokens == 2048
+    assert probe.effective_config["max_output_tokens"] == 2048
+
+
 def test_metadata_capturing_wrapper_sanitizes_completion_and_excludes_raw_text() -> None:
     mod = _load_backend_module()
     planner_resp = SimpleNamespace(

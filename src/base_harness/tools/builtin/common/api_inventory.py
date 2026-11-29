@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from base_harness.prompts import load_prompt
-from base_harness.redaction import harvest_record_secrets, mask_url
+from base_harness.redaction import harvest_record_secrets, mask_text, mask_url
 from base_harness.tools.transactions import TransactionStore
 from base_harness.tools.urls import resolve_http_url
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
@@ -22,9 +22,72 @@ _JS_LITERAL = re.compile(
     r"(?P<quote>['\"`])(?:(?P<method>GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) )?"
     r"(?P<path>/[A-Za-z0-9_./{}%-]{1,250})(?P=quote)"
 )
+# The captured bank bundle uses Q for its request helper (including GET and POST).
+# A generic call target also matches Array(...) and JavaScript control constructs.
+_JS_GET_CALL = r"(?<![A-Za-z0-9_$.])Q\s{0,16}\(\s{0,16}"
+_JS_ANY_CALL = (
+    r"(?<![A-Za-z0-9_$.])(?P<callee>[A-Za-z_$][A-Za-z0-9_$]{0,63})"
+    r"\s{0,16}\(\s{0,16}"
+)
+_JS_NON_REQUEST_CALLS = {
+    "Array", "BigInt", "Boolean", "Date", "Function", "Map", "Number", "Object",
+    "Promise", "RegExp", "Set", "String", "Symbol", "for", "if", "switch", "while",
+    "with",
+}
+_JS_GET_TEMPLATE = re.compile(
+    _JS_GET_CALL + r"['\"]GET['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
+)
+_JS_POST_TEMPLATE = re.compile(
+    _JS_GET_CALL + r"['\"]POST['\"]\s*,\s*`(?P<path>/[A-Za-z0-9_./${}()-]{1,250})`"
+)
+_JS_POST_LITERAL = re.compile(
+    _JS_GET_CALL + r"['\"]POST['\"]\s*,\s*['\"](?P<path>/[A-Za-z0-9_./{}%-]{1,250})['\"]"
+)
+_JS_TEMPLATE_ID = re.compile(
+    r"\$\{[A-Za-z_$][A-Za-z0-9_$]*(?:\([A-Za-z_$][A-Za-z0-9_$]*\))?\}"
+)
+_JS_DYNAMIC_GET = re.compile(
+    _JS_ANY_CALL
+    + r"['\"]GET['\"]\s*,\s*(?:`/[^`]{1,250}`|['\"]/[^'\"]{1,250}['\"]\s*\+)"
+)
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
 _MAX_BODY_CHARS = 1_000_000
 _MAX_NEXT_FETCHES = 50
+
+
+def _js_q_api_prefix(body: str) -> bool:
+    """Recognize the captured Q request chain before applying its /api normalizer.
+
+    A route suffix or a standalone "/api" literal is not sufficient evidence that a
+    JavaScript template names the URL sent on the wire.
+    """
+    normalizer = re.search(
+        r'function (?P<name>[A-Za-z_$][\w$]*)\(s\)\{const o=s\.startsWith\("/"\)\?s:'
+        r'`/\$\{s\}`;return o==="/api"\|\|o\.startsWith\("/api/"\)\?o:'
+        r'`/api\$\{o\}`\}', body,
+    )
+    if normalizer is None:
+        return False
+    name = re.escape(normalizer.group("name"))
+    builder = re.search(
+        r'function (?P<name>[A-Za-z_$][\w$]*)\(s,o,f=[A-Za-z_$][\w$]*\)'
+        r'\{.{0,500}\$\{' + name + r'\(s\)\}', body,
+    )
+    if builder is None:
+        return False
+    builder_name = re.escape(builder.group("name"))
+    transport = re.search(
+        r'async function (?P<name>[A-Za-z_$][\w$]*)\(s,o,\{'
+        r'.{0,1000}?await [A-Za-z_$][\w$]*\(' + builder_name + r'\(o,f\),'
+        r'[A-Za-z_$][\w$]*\)', body,
+    )
+    if transport is None:
+        return False
+    transport_name = re.escape(transport.group("name"))
+    return re.search(
+        r'async function Q\(s,o,f=\{\}\)\{try\{return await '
+        + transport_name + r'\(s,o,f\)', body,
+    ) is not None
 
 
 class _Scripts(HTMLParser):
@@ -57,8 +120,16 @@ def _safe_endpoint(raw: str, base: str, origin: str, secrets: set[str]) -> str |
     return path_url
 
 
-def _js_candidates(body: str) -> list[tuple[str, str, str]]:
+def _js_candidates(body: str) -> list[tuple[str, str, str, bool]]:
     found = []
+    for method, pattern in (("GET", _JS_GET_TEMPLATE), ("POST", _JS_POST_TEMPLATE)):
+        for match in pattern.finditer(body):
+            template = match.group("path")
+            path = _JS_TEMPLATE_ID.sub("{object}", template)
+            if "${" not in path and "{object}" in path and not _STATIC_SUFFIX.search(path):
+                found.append((method, path, "javascript", True))
+    for match in _JS_POST_LITERAL.finditer(body):
+        found.append(("POST", match.group("path"), "javascript", True))
     for match in _JS_LITERAL.finditer(body):
         path = match.group("path")
         if path.startswith("//") or _STATIC_SUFFIX.search(path):
@@ -67,8 +138,25 @@ def _js_candidates(body: str) -> list[tuple[str, str, str]]:
         if "${" in path:
             path = path.split("${", 1)[0].rstrip("/")
         if len(path) > 1:
-            found.append((match.group("method") or "UNKNOWN", path, "javascript"))
+            found.append((match.group("method") or "UNKNOWN", path, "javascript", False))
     return found
+
+
+def _has_unsupported_js_get(body: str) -> bool:
+    for match in _JS_DYNAMIC_GET.finditer(body):
+        if match.group("callee") in _JS_NON_REQUEST_CALLS:
+            continue
+        expression = match.group()
+        template = _JS_GET_TEMPLATE.match(body, match.start())
+        if expression.rstrip().endswith("+") or (
+            "${" in expression
+            and (
+                template is None
+                or "${" in _JS_TEMPLATE_ID.sub("", template.group("path"))
+            )
+        ):
+            return True
+    return False
 
 
 def api_inventory_tool(store: TransactionStore) -> ToolSpec:
@@ -81,6 +169,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         max_transactions = args.get("max_transactions", 200)
         max_results = args.get("max_results", 300)
         records: list[tuple[str, dict[str, Any]]] = []
+        skipped_transaction_ids: list[str] = []
         secret_records: list[dict[str, Any]] = []
         issues: list[str] = []
         local_ids = store.ids(context.run_id)
@@ -94,8 +183,14 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                     break
                 secret_records.append(record)
                 if transaction_id in context.evidence_ids:
-                    records.append((transaction_id, record))
-        secret_coverage_unknown = store.has_other_worker_captures(context.run_id)
+                    request_url = (record.get("request") or {}).get("url", "")
+                    document_url = resolve_http_url(request_url)
+                    if document_url and urlsplit(document_url)[:2] == urlsplit(origin)[:2]:
+                        records.append((transaction_id, record))
+                    else:
+                        skipped_transaction_ids.append(transaction_id)
+        index_complete, indexed_count = store.run_secret_index_state(context.run_id)
+        secret_coverage_unknown = not index_complete
         sink = store.durable_sink
         if sink is not None:
             binding = store.get_worker_binding(context.run_id)
@@ -109,12 +204,13 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 current_reference_count = sink.count(
                     run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
                 )
-                prior_count = (
-                    total_count - current_count - reference_count + current_reference_count
+                nonreference_count = total_count - reference_count
+                # A proxy-only or otherwise unindexed capture may have contained a secret.
+                # A complete keyed index covers prior worker captures without exposing them.
+                secret_coverage_unknown |= (
+                    nonreference_count != indexed_count
+                    or current_count - current_reference_count > local_count
                 )
-                # Durable captures have already lost raw credentials. A prior capture, or a
-                # current capture absent from memory, could hide a secret in any candidate URL.
-                secret_coverage_unknown |= prior_count > 0 or current_count > local_count
             except Exception:
                 secret_coverage_unknown = True
                 issues.append("durable capture coverage could not be verified")
@@ -124,7 +220,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             issues.append("endpoint candidates withheld because capture coverage is incomplete")
         if secret_coverage_unknown:
             issues.append(
-                "endpoint candidates withheld because earlier raw secrets are unavailable"
+                "endpoint candidates withheld because run-wide secret coverage is incomplete"
             )
         if capture_incomplete or secret_coverage_unknown:
             records = []
@@ -133,11 +229,41 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         endpoints: dict[tuple[str, str], dict[str, Any]] = {}
         source_counts: dict[str, int] = {}
         observed_urls: set[str] = set()
+        observed_script_urls: set[str] = set()
         script_urls: set[str] = set()
         try:
             secrets = set(harvest_record_secrets(secret_records, min_length=4))
         except (ValueError, TypeError, RecursionError):
             return ToolOutput("capture could not be redacted", is_error=True)
+
+        def safe_endpoint(raw: str, base: str) -> str | None:
+            url = _safe_endpoint(raw, base, origin, secrets)
+            if url is None:
+                return None
+            contains_secret = store.candidate_contains_run_secret(
+                context.run_id, unquote(urlsplit(url).path)
+            )
+            return url if contains_secret is False else None
+
+        def safe_script_url(raw: str, base: str) -> str | None:
+            """Retain an exact script URL only if its query is safe to disclose."""
+            if safe_endpoint(raw, base) is None:
+                return None
+            url = resolve_http_url(raw, base)
+            if url is None or len(url) > 1024 or mask_url(url) != url or mask_text(url) != url:
+                return None
+            parts = urlsplit(url)
+            # Encoded query text can conceal sensitive names or values after a
+            # second decode by the server. Keep such references unresolved.
+            if "%" in parts.query:
+                return None
+            decoded_query = unquote(parts.query)
+            if any(secret and secret in decoded_query for secret in secrets):
+                return None
+            return url if store.candidate_contains_run_secret(
+                context.run_id, unquote(parts.path) + "?" + decoded_query
+            ) is False else None
+
         for transaction_id, record in records:
             request = record.get("request") or {}
             response = record.get("response") or {}
@@ -151,11 +277,10 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 *,
                 status: int | None = None,
                 _document_url: str = document_url,
-                _secrets: set[str] = secrets,
                 _transaction_id: str = transaction_id,
             ) -> None:
                 base = _document_url if source == "html" else origin + "/"
-                url = _safe_endpoint(raw, base, origin, _secrets)
+                url = safe_endpoint(raw, base)
                 if url is None:
                     return
                 if source == "observed_request":
@@ -203,27 +328,45 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             if len(types) != 1 or types[0] not in _CONTENT_TYPES:
                 issues.append("successful response has unsupported or ambiguous media type")
                 continue
+            if method == "GET" and types[0] in _JS_TYPES:
+                observed_script = safe_script_url(document_url, document_url)
+                if observed_script:
+                    observed_script_urls.add(observed_script)
             try:
                 if types[0] == "text/html":
                     parser = _Scripts()
                     parser.feed(body["text"])
                     for src in parser.urls:
-                        script = _safe_endpoint(src, document_url, origin, secrets)
-                        if script and urlsplit(script).path.endswith(".js"):
-                            script_urls.add(script)
+                        script_path = safe_endpoint(src, document_url)
+                        if script_path and urlsplit(script_path).path.endswith(".js"):
+                            script = safe_script_url(src, document_url)
+                            if script:
+                                script_urls.add(script)
+                            else:
+                                issues.append(
+                                    "referenced JavaScript URL could not be safely retained"
+                                )
                 candidates = (
                     _js_candidates(body["text"])
                     if types[0] in _JS_TYPES
-                    else _candidates(body["text"], types[0])
+                    else [(*item, False) for item in _candidates(body["text"], types[0])]
                 )
+                q_api_prefix = types[0] in _JS_TYPES and _js_q_api_prefix(body["text"])
+                if types[0] in _JS_TYPES and _has_unsupported_js_get(body["text"]):
+                    issues.append("captured JavaScript contains an unsupported dynamic GET route")
             except (ValueError, RecursionError):
                 issues.append("captured document could not be parsed")
                 continue
-            for candidate_method, raw, source in candidates:
+            for candidate_method, raw, source, q_template in candidates:
+                if (
+                    q_api_prefix and q_template and candidate_method in {"GET", "POST"}
+                    and not (raw == "/api" or raw.startswith("/api/"))
+                ):
+                    raw = "/api" + raw
                 add(candidate_method, raw, source)
 
         ordered = sorted(endpoints.values(), key=lambda item: (item["url"], item["method"]))
-        pending_scripts = sorted(script_urls - observed_urls)
+        pending_scripts = sorted(script_urls - observed_script_urls)
         endpoints_limited = len(ordered) > max_results
         fetches_limited = len(pending_scripts) > _MAX_NEXT_FETCHES
         if endpoints_limited:
@@ -235,6 +378,8 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "origin": origin,
             "endpoints": ordered[:max_results],
             "transactions_examined": len(records),
+            "examined_transaction_ids": [transaction_id for transaction_id, _ in records],
+            "skipped_out_of_origin_transaction_ids": skipped_transaction_ids,
             "source_counts": source_counts,
             "next_fetches": [
                 {"method": "GET", "url": url, "reason": "referenced JavaScript not yet captured"}
@@ -250,12 +395,17 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             "completeness": "not_guaranteed",
             "limitations": [
                 "Only raw HTTP traffic and documents captured by this worker were examined.",
-                "Earlier-worker captures can cause URL output to be withheld because "
-                "their raw credentials are unavailable.",
+                "Examined transaction IDs contain only captures at the requested origin; "
+                "other-origin and invalid-URL captures are listed as skipped.",
+                "Earlier-worker raw captures are not reexamined; a private run-wide "
+                "secret index filters current URLs, and incomplete secret coverage "
+                "withholds all URL output.",
                 "Unvisited authenticated flows, undisclosed server routes, and unprovided "
                 "API specifications may be missing.",
                 "JavaScript strings and declared paths are candidates until requested "
                 "and verified.",
+                "JavaScript GET templates outside the supported Q(...) request-call "
+                "shape are unassessed; API coverage is not guaranteed.",
             ],
         }
         return ToolOutput(json.dumps(output, ensure_ascii=False))

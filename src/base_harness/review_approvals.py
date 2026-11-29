@@ -41,7 +41,9 @@ def _request(value: object) -> dict:
         or any(
             not isinstance(value[key], str) or not value[key] for key in ("tool", "method", "url")
         )
-        or value["tool"] not in {"http_request", "http_send", "browser_login"}
+        or value["tool"] not in {
+            "http_request", "http_send", "browser_login", "bola_send_normal_post_preview",
+        }
         or value["method"] not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
         or type(value["max_calls"]) is not int
         or not 1 <= value["max_calls"] <= 100

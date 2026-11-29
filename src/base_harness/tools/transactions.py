@@ -6,14 +6,27 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from secrets import token_bytes
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
-from base_harness.redaction import MASK, mask_record, mask_text, public_transaction
+from base_harness.redaction import (
+    MASK,
+    harvest_record_secrets,
+    mask_record,
+    mask_text,
+    public_transaction,
+    redact_traffic_record,
+)
 from base_harness.tools.cookie_sessions import CookieSessionStore
 
 SCHEMA_VERSION = "base-harness-tx-1"
@@ -23,12 +36,91 @@ TIMING_DEFINITION = (
 )
 
 Record = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedObservedPost:
+    """One private source POST and its bounded B-state proof for one verifier intent."""
+
+    parent_run_id: str
+    source_worker_id: str
+    source_call_id: str
+    candidate_id: str
+    verifier_intent_id: str
+    source_sha256: str
+    expires_at: datetime
+    source_record: Record = field(repr=False)
+    raw_body: bytes = field(repr=False)
+    b_records: dict[str, Record] = field(repr=False)
+    source_receipts: tuple[Any, Any] = field(repr=False)
+    b_order: tuple[str, ...] = field(repr=False)
+    b_context_id: str
+    b_object_id: str
+    b_object_url: str
+    b_object_pointer: str
+    b_restore_body_sha256: str = ""
+
 ScopeCheck = Callable[[str], tuple[bool, str]]
 """요청 URL이 실행의 ObjectiveSpec 범위 안인지 `(허용 여부, 거부 사유)`로 답하는 코드 측 바인딩."""
 
 REFERENCE_SOURCE = "reference"
 REFERENCE_KEY = "reference"
 _MAX_CANDIDATES = 20
+_MAX_INDEXED_SECRETS = 4096
+_MAX_INDEXED_SECRET_LENGTHS = 32
+
+
+class _RunSecretIndex:
+    """Private, per-planner-run secret membership filter; no raw value survives add()."""
+
+    def __init__(self) -> None:
+        self.key = token_bytes(32)
+        self.fingerprints: set[tuple[int, bytes]] = set()
+        self.lengths: set[int] = set()
+        self.capture_count = 0
+        self.complete = True
+
+    def add(self, record: Record) -> None:
+        self.capture_count += 1
+        try:
+            self.add_values(harvest_record_secrets((record,), min_length=4))
+        except (TypeError, ValueError, RecursionError, UnicodeError):
+            self.complete = False
+
+    def add_values(self, secrets: tuple[str, ...]) -> None:
+        if (
+            len(self.fingerprints) + len(secrets) > _MAX_INDEXED_SECRETS
+            or len(self.lengths | {len(secret) for secret in secrets})
+            > _MAX_INDEXED_SECRET_LENGTHS
+        ):
+            self.complete = False
+            return
+        for secret in secrets:
+            encoded = secret.encode("utf-8")
+            self.fingerprints.add((len(secret), hmac.digest(self.key, encoded, "sha256")))
+            self.lengths.add(len(secret))
+
+    def contains(self, decoded_path: str) -> bool:
+        for length in self.lengths:
+            if length > len(decoded_path):
+                continue
+            for index in range(len(decoded_path) - length + 1):
+                candidate = decoded_path[index : index + length].encode("utf-8")
+                if (length, hmac.digest(self.key, candidate, "sha256")) in self.fingerprints:
+                    return True
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class _ProxySecretCapture:
+    parent_run_id: str
+    method: str
+    url: str
+    request_sha256: str
+    status: int | None
+    response_body_hmac: bytes | None = field(repr=False)
+    durable_response_hmac: bytes = field(repr=False)
+    proxy_sent_at: datetime | None
 
 
 class PointerError(LookupError):
@@ -76,10 +168,24 @@ class TransactionStore:
             raise ValueError("pass only one of durable_sink or traffic_store")
         self._durable_sink: Any | None = durable_sink if durable_sink is not None else traffic_store
         self._runs: dict[str, dict[str, Record]] = {}
+        # Raw request bodies stay private and die with the worker capture. They
+        # must not be embedded in a record that can be projected or exported.
+        self._raw_request_bodies: dict[str, dict[str, bytes]] = {}
+        # A browser-aborted preview cannot become replay evidence merely because
+        # the common sender stored a REVIEW transaction. Absent means ordinary HTTP.
+        self._normal_preview_sources: dict[
+            tuple[str, str], tuple[str, str, str, bool]
+        ] = {}
+        self._pinned_observed_posts: dict[str, PinnedObservedPost] = {}
+        self._pinned_observed_claims: dict[str, str] = {}
         self._worker_bindings: dict[str, tuple[str, str]] = {}
         self._worker_scopes: dict[str, ScopeCheck | None] = {}
         # Keep only a capture-presence marker after raw worker records are discarded.
         self._run_capture_workers: dict[str, tuple[str, bool]] = {}
+        self._run_secret_indices: dict[str, _RunSecretIndex] = {}
+        # A trusted proxy may fingerprint its raw capture before durable redaction.
+        # Keep only request identity and coverage, never raw proxy data or digests of secrets.
+        self._proxy_secret_captures: dict[tuple[str, str], _ProxySecretCapture] = {}
         # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
         self._references: dict[str, dict[str, Record]] = {}
         self._persisted_references: set[tuple[str, str]] = set()
@@ -145,6 +251,59 @@ class TransactionStore:
         with self._lock:
             return self._worker_bindings.get(worker_run_id)
 
+    def register_normal_preview_attempt(
+        self, worker_run_id: str, transaction_id: str, request_sha256: str
+    ) -> None:
+        """Mark a reviewed preview transaction ineligible before its HTTP call."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            key = (worker_run_id, transaction_id)
+            if (
+                binding is None or not transaction_id or len(request_sha256) != 64
+                or key in self._normal_preview_sources
+                or transaction_id in self._runs.get(worker_run_id, {})
+                or transaction_id in self._references.get(worker_run_id, {})
+            ):
+                raise ValueError("invalid or duplicate normal preview attempt")
+            self._normal_preview_sources[key] = (*binding, request_sha256, False)
+
+    def promote_normal_preview_source(
+        self, worker_run_id: str, transaction_id: str, request_sha256: str
+    ) -> None:
+        """Trusted sender promotes only its complete, matching private capture."""
+        with self._lock:
+            key = (worker_run_id, transaction_id)
+            marked = self._normal_preview_sources.get(key)
+            record = self._runs.get(worker_run_id, {}).get(transaction_id)
+            if (
+                marked is None or marked[3] or marked[2] != request_sha256
+                or self._worker_bindings.get(worker_run_id) != marked[:2]
+                or record is None
+                or (record.get("execution") or {}).get("prepared_request_sha256")
+                != request_sha256
+                or (record.get("response") or {}).get("status") != 200
+                or (record.get("response") or {}).get("body", {}).get("truncated") is not False
+            ):
+                raise ValueError("normal preview source is not complete and matching")
+            self._normal_preview_sources[key] = (*marked[:3], True)
+
+    def normal_preview_source_status(
+        self, worker_run_id: str, transaction_id: str
+    ) -> bool | None:
+        """None for ordinary HTTP; False for pending/REVIEW; True for promoted."""
+        with self._lock:
+            marked = self._normal_preview_sources.get((worker_run_id, transaction_id))
+            if marked is None:
+                return None
+            record = self._runs.get(worker_run_id, {}).get(transaction_id)
+            return bool(
+                marked[3]
+                and self._worker_bindings.get(worker_run_id) == marked[:2]
+                and record is not None
+                and (record.get("execution") or {}).get("prepared_request_sha256")
+                == marked[2]
+            )
+
     def has_other_worker_captures(self, worker_run_id: str) -> bool:
         """Whether this store has seen captures by another worker in the same planner run."""
         with self._lock:
@@ -152,6 +311,219 @@ class TransactionStore:
             run_id = binding[0] if binding is not None else worker_run_id
             first_worker, multiple = self._run_capture_workers.get(run_id, (worker_run_id, False))
             return multiple or first_worker != worker_run_id
+
+    def run_secret_index_state(self, worker_run_id: str) -> tuple[bool, int]:
+        """Whether all TransactionStore captures in this planner run were indexed."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            return (index.complete, index.capture_count) if index is not None else (True, 0)
+
+    def candidate_contains_run_secret(self, worker_run_id: str, decoded_path: str) -> bool | None:
+        """Check a bounded public path without releasing prior-worker secret values or digests."""
+        if len(decoded_path) > 512:
+            return None
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                return False
+            return index.contains(decoded_path) if index.complete else None
+
+    def clear_run_secret_index(self, run_id: str) -> None:
+        """Discard private fingerprints and the per-run key when the planner run closes."""
+        with self._lock:
+            self._run_secret_indices.pop(run_id, None)
+            self._run_capture_workers.pop(run_id, None)
+            self._proxy_secret_captures = {
+                key: capture for key, capture in self._proxy_secret_captures.items()
+                if capture.parent_run_id != run_id
+            }
+
+    def observe_proxy_secret_capture(
+        self, parent_run_id: str, worker_run_id: str, record: Record
+    ) -> None:
+        """Index a trusted proxy's raw, durably saved capture before it is discarded."""
+        transaction_id = record.get("transaction_id")
+        with self._lock:
+            index = self._run_secret_indices.setdefault(parent_run_id, _RunSecretIndex())
+            if (
+                not isinstance(transaction_id, str) or not transaction_id
+                or not worker_run_id or not parent_run_id
+                or (binding := self._worker_bindings.get(worker_run_id)) is not None
+                and binding[0] != parent_run_id
+                or (worker_run_id, transaction_id) in self._proxy_secret_captures
+            ):
+                index.complete = False
+                return
+            sink = self._durable_sink
+            try:
+                entry = sink.get(
+                    run_id=parent_run_id, worker_run_id=worker_run_id,
+                    transaction_id=transaction_id,
+                ) if sink is not None else None
+                request = record["request"]
+                response = record["response"]
+                execution = record["execution"]
+                digest = execution["proxy_request_sha256"]
+                status = response["status"] if response is not None else None
+                response_body = response.get("body") if isinstance(response, dict) else None
+                response_text = (
+                    response_body.get("text") if isinstance(response_body, dict) else None
+                )
+                response_hmac = (
+                    hmac.digest(index.key, response_text.encode("utf-8"), "sha256")
+                    if isinstance(response_text, str)
+                    and response_body.get("state") == "captured"
+                    and response_body.get("truncated") is False
+                    else None
+                )
+                projected_response = (
+                    redact_traffic_record(
+                        record,
+                        max_body_bytes=getattr(sink, "_max_body_bytes", None),
+                    ).get("response")
+                    if sink is not None else None
+                )
+                try:
+                    proxy_sent_at = datetime.fromisoformat(execution["sent_at"])
+                    if proxy_sent_at.tzinfo is None:
+                        proxy_sent_at = None
+                except (KeyError, TypeError, ValueError):
+                    proxy_sent_at = None
+                if (
+                    entry is None or entry.source != "proxy"
+                    or entry.method != request["method"]
+                    or entry.url != request["url"]
+                    or entry.status_code != status
+                    or json.dumps(
+                        entry.record.get("response"), sort_keys=True, ensure_ascii=False
+                    ) != json.dumps(
+                        projected_response, sort_keys=True, ensure_ascii=False
+                    )
+                    or entry.record["execution"]["proxy_request_sha256"] != digest
+                    or (entry.record.get("execution") or {}).get("sent_at")
+                    != execution.get("sent_at")
+                    or not isinstance(digest, str) or len(digest) != 64
+                ):
+                    index.complete = False
+                    return
+                index.add(record)
+                if (
+                    response is None or execution.get("error") is not None
+                    or response.get("body", {}).get("truncated") is not False
+                    or request.get("body", {}).get("truncated") is not False
+                    or "\ufffd" in str(request.get("body", {}).get("text", ""))
+                    or "\ufffd" in str(response.get("body", {}).get("text", ""))
+                ):
+                    index.complete = False
+                self._proxy_secret_captures[(worker_run_id, transaction_id)] = (
+                    _ProxySecretCapture(
+                        parent_run_id, request["method"], request["url"],
+                        digest, status, response_hmac,
+                        hmac.digest(
+                            index.key,
+                            json.dumps(
+                                entry.record.get("response"), sort_keys=True,
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            "sha256",
+                        ),
+                        proxy_sent_at,
+                    )
+                )
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError):
+                index.complete = False
+
+    def matches_proxy_response(
+        self, worker_run_id: str, transaction_id: str,
+        record: Record, approved_at: datetime,
+    ) -> bool:
+        """Privately compare sender response with raw proxy ingress and approval order."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            if binding is None or approved_at.tzinfo is None:
+                return False
+            capture = self._proxy_secret_captures.get((worker_run_id, transaction_id))
+            index = self._run_secret_indices.get(binding[0])
+            if capture is None or index is None or not index.complete:
+                return False
+            response = record.get("response") or {}
+            body = response.get("body") or {}
+            text = body.get("text")
+            execution = record.get("execution") or {}
+            request = record.get("request") or {}
+            sink = self._durable_sink
+            try:
+                entry = sink.get(
+                    run_id=binding[0], worker_run_id=worker_run_id,
+                    transaction_id=transaction_id,
+                ) if sink is not None else None
+                actual_sent = capture.proxy_sent_at
+                return bool(
+                    capture.parent_run_id == binding[0]
+                    and capture.method == request.get("method")
+                    and capture.url == request.get("url")
+                    and capture.request_sha256 == execution.get("prepared_request_sha256")
+                    and capture.status == response.get("status") == 200
+                    and capture.response_body_hmac is not None
+                    and isinstance(text, str)
+                    and body.get("state") == "captured"
+                    and body.get("truncated") is False
+                    and hmac.compare_digest(
+                        capture.response_body_hmac,
+                        hmac.digest(index.key, text.encode("utf-8"), "sha256"),
+                    )
+                    and actual_sent is not None
+                    and approved_at <= actual_sent <= datetime.now(UTC)
+                    and entry is not None and entry.source == "proxy"
+                    and entry.status_code == capture.status
+                    and hmac.compare_digest(
+                        capture.durable_response_hmac,
+                        hmac.digest(
+                            index.key,
+                            json.dumps(
+                                entry.record.get("response"), sort_keys=True,
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            "sha256",
+                        ),
+                    )
+                    and datetime.fromisoformat(
+                        (entry.record.get("execution") or {})["sent_at"]
+                    ) == actual_sent
+                )
+            except (AttributeError, KeyError, TypeError, ValueError, UnicodeError):
+                return False
+
+    def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
+        """Fingerprint browser-login credentials without retaining raw values or adding captures."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                index = _RunSecretIndex()
+                self._run_secret_indices[run_id] = index
+            try:
+                if any(not isinstance(secret, str) or not secret for secret in secrets):
+                    raise ValueError("run secret must be a nonempty string")
+                index.add_values(secrets)
+            except (TypeError, ValueError, RecursionError, UnicodeError):
+                index.complete = False
+
+    def mark_run_secret_coverage_incomplete(self, worker_run_id: str) -> None:
+        """Fail closed when a producer cannot attest its raw credential-bearing data."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            run_id = binding[0] if binding is not None else worker_run_id
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                index = _RunSecretIndex()
+                self._run_secret_indices[run_id] = index
+            index.complete = False
 
     def cookie_run_id(self, worker_run_id: str) -> str:
         """Resolve a worker to its planner run for explicit cookie sessions."""
@@ -174,18 +546,30 @@ class TransactionStore:
         finally:
             self.unbind_worker(worker_run_id)
 
-    def add(self, run_id: str, record: Record) -> None:
+    def add(
+        self,
+        run_id: str,
+        record: Record,
+        *,
+        secret_capture_provenance: Literal["raw", "sanitized", "unattested"] = "raw",
+        raw_request_body: bytes | None = None,
+    ) -> None:
         with self._lock:
             if REFERENCE_KEY in record:
                 raise ValueError("'reference' provenance is written by code only, not by captures")
             if not isinstance(run_id, str) or not run_id.strip():
                 raise ValueError("run_id must be a nonempty string")
+            if secret_capture_provenance not in {"raw", "sanitized", "unattested"}:
+                raise ValueError("invalid secret capture provenance")
+            if raw_request_body is not None and not isinstance(raw_request_body, bytes):
+                raise TypeError("raw_request_body must be bytes")
             transaction_id = record["transaction_id"]
             if not isinstance(transaction_id, str) or not transaction_id.strip():
                 raise ValueError("transaction_id must be a nonempty string")
             if transaction_id in self._runs.get(run_id, {}):
                 raise ValueError(f"duplicate transaction_id in run {run_id!r}: {transaction_id!r}")
             sink = self._durable_sink
+            already_proxied = False
             if sink is not None:
                 binding = self._worker_bindings.get(run_id)
                 if binding is not None:
@@ -196,7 +580,6 @@ class TransactionStore:
                     durable_intent_id = str(record.get("intent_id") or "")
                     durable_worker_run_id = str(record.get("worker_run_id") or run_id)
 
-                already_proxied = False
                 get_fn = getattr(sink, "get", None)
                 if callable(get_fn):
                     existing = get_fn(
@@ -217,7 +600,39 @@ class TransactionStore:
                         context_scope=run_id,
                     )
             self._runs.setdefault(run_id, {})[transaction_id] = record
+            if raw_request_body is not None:
+                self._raw_request_bodies.setdefault(run_id, {})[transaction_id] = raw_request_body
             parent_run_id = self._worker_bindings.get(run_id, (run_id, ""))[0]
+            index = self._run_secret_indices.get(parent_run_id)
+            if index is None:
+                index = _RunSecretIndex()
+                self._run_secret_indices[parent_run_id] = index
+            proxy_capture = self._proxy_secret_captures.get((run_id, transaction_id))
+            if already_proxied and proxy_capture is not None:
+                try:
+                    index.add_values(harvest_record_secrets((record,), min_length=4))
+                except (TypeError, ValueError, RecursionError, UnicodeError):
+                    index.complete = False
+                request = record.get("request") or {}
+                response = record.get("response")
+                execution = record.get("execution") or {}
+                proxy_matches = (
+                    proxy_capture.parent_run_id == parent_run_id
+                    and proxy_capture.method == request.get("method")
+                    and proxy_capture.url == request.get("url")
+                    and proxy_capture.request_sha256 == execution.get("prepared_request_sha256")
+                    and proxy_capture.status == (
+                        response.get("status") if isinstance(response, dict) else None
+                    )
+                )
+            else:
+                index.add(record)
+                proxy_matches = False
+            if (already_proxied and not proxy_matches) or secret_capture_provenance != "raw":
+                # The proxy captured the actual wire request first. This tool record
+                # can lack proxy-visible credentials, including injected auth headers.
+                # Sanitized and unattested records also cannot certify raw secrets.
+                index.complete = False
             first_worker, multiple = self._run_capture_workers.get(parent_run_id, (run_id, False))
             self._run_capture_workers[parent_run_id] = (
                 first_worker, multiple or first_worker != run_id
@@ -226,6 +641,148 @@ class TransactionStore:
     def get(self, run_id: str, transaction_id: str) -> Record | None:
         with self._lock:
             return self._runs.get(run_id, {}).get(transaction_id)
+
+    def raw_request_body(self, run_id: str, transaction_id: str) -> bytes | None:
+        """Return private bytes only for a local capture, never a prior-worker reference."""
+        with self._lock:
+            return self._raw_request_bodies.get(run_id, {}).get(transaction_id)
+
+    def pin_observed_post(
+        self, source_worker_id: str, source_call_id: str, *,
+        verifier_intent_id: str = "", source_sha256: str,
+        b_pre_id: str, b_post_id: str, b_final_id: str,
+        auth: Any, gate: Any, b_context_id: str, b_object_id: str,
+        b_object_url: str, b_object_pointer: str,
+        b_restore_id: str = "",
+        ttl: timedelta = timedelta(minutes=5),
+    ) -> None:
+        """Trusted operator pins exactly one attested source before worker teardown."""
+        from base_harness.tools.builtin.bola.provenance import attested_capture
+
+        if not all((b_context_id, b_object_id, b_object_url, b_object_pointer)):
+            raise ValueError("B state needs exact trusted identity and URL")
+
+        if not timedelta(0) < ttl <= timedelta(minutes=5):
+            raise ValueError("invalid capsule lifetime")
+        binding = self.get_worker_binding(source_worker_id)
+        if binding is None or (verifier_intent_id and binding[1] == verifier_intent_id):
+            raise ValueError("source and verifier require different bound intents")
+        parent = binding[0]
+        ids = (b_pre_id, source_call_id, b_post_id, b_restore_id, b_final_id)
+        ids = tuple(item for item in ids if item)
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate capsule evidence ID")
+        records = {item: self.get(source_worker_id, item) for item in ids}
+        raw = self.raw_request_body(source_worker_id, source_call_id)
+        b_restore_raw = (
+            self.raw_request_body(source_worker_id, b_restore_id) if b_restore_id else None
+        )
+        source = records[source_call_id]
+        receipts = gate.receipts(source_worker_id, source_call_id)
+        grant = gate.grant_for(source_worker_id, source_call_id)
+        order = self.ids(source_worker_id)
+        try:
+            b_state_valid = auth.object_access(b_context_id, b_object_id) == "owner"
+            for item in (b_pre_id, b_post_id, b_final_id):
+                record = records[item]
+                request = record["request"]
+                body = record["response"]["body"]
+                if (
+                    request.get("method") != "GET"
+                    or request.get("auth_context_id") != b_context_id
+                    or request.get("url") != b_object_url
+                    or body.get("state") != "captured"
+                    or body.get("truncated") is not False
+                    or str(resolve_pointer(json.loads(body["text"]), b_object_pointer))
+                    != b_object_id
+                ):
+                    b_state_valid = False
+                    break
+        except (AttributeError, KeyError, PointerError, TypeError, ValueError):
+            b_state_valid = False
+        if (
+            not b_state_valid
+            or grant is not None and (
+                grant.auth_context_id != b_context_id
+                or grant.principal_id != auth.principal_id(b_context_id)
+            )
+            or source is None or raw is None or not receipts[0] or not receipts[1]
+            or grant is None or grant.purpose != "source"
+            or source["request"].get("method") != "POST"
+            or grant.body_sha256 != hashlib.sha256(raw).hexdigest()
+            or grant.request_sha256 != source["execution"].get("prepared_request_sha256")
+            or receipts[0][0] != grant.request_sha256
+            or receipts[1][0] != grant.request_sha256
+            or receipts[0][1] != source["execution"].get("auth_snapshot_id")
+            or (b_restore_id and b_restore_raw is None)
+            or source_sha256 != hashlib.sha256(json.dumps(
+                source, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ).encode()).hexdigest()
+            or any(record is None or not attested_capture(
+                self, auth, source_worker_id, record
+            ) for record in records.values())
+            or not (order.index(b_pre_id) < order.index(source_call_id)
+                    < order.index(b_post_id) < order.index(b_final_id))
+            or (b_restore_id and not (
+                order.index(b_post_id) < order.index(b_restore_id) < order.index(b_final_id)
+            ))
+        ):
+            raise ValueError("source POST or bounded B evidence is not attested")
+        with self._lock:
+            if parent in self._pinned_observed_posts:
+                raise ValueError("one pinned source POST per planner run")
+            self._pinned_observed_posts[parent] = PinnedObservedPost(
+                parent, source_worker_id, source_call_id, grant.candidate_id,
+                verifier_intent_id,
+                source_sha256, datetime.now(UTC) + ttl,
+                deepcopy(source), bytes(raw),
+                {item: deepcopy(records[item]) for item in ids if item != source_call_id},
+                receipts, ids,
+                b_context_id, b_object_id, b_object_url, b_object_pointer,
+                hashlib.sha256(b_restore_raw).hexdigest() if b_restore_raw else "",
+            )
+
+    def designate_pinned_observed_post(
+        self, verifier_worker_id: str, candidate_id: str
+    ) -> bool:
+        """Bind a pending capsule to the planner-selected candidate's verifier intent."""
+        with self._lock:
+            binding = self._worker_bindings.get(verifier_worker_id)
+            if binding is None:
+                return False
+            capsule = self._pinned_observed_posts.get(binding[0])
+            if (
+                capsule is None or capsule.candidate_id != candidate_id
+                or not candidate_id or capsule.verifier_intent_id
+                or capsule.source_worker_id == verifier_worker_id
+                or datetime.now(UTC) >= capsule.expires_at
+            ):
+                return False
+            self._pinned_observed_posts[binding[0]] = replace(
+                capsule, verifier_intent_id=binding[1]
+            )
+            return True
+
+    def pinned_observed_post(self, verifier_worker_id: str) -> PinnedObservedPost | None:
+        """Release only to the single designated verifier intent in the same run."""
+        with self._lock:
+            binding = self._worker_bindings.get(verifier_worker_id)
+            if binding is None:
+                return None
+            capsule = self._pinned_observed_posts.get(binding[0])
+            if capsule is None:
+                return None
+            if datetime.now(UTC) >= capsule.expires_at:
+                self._pinned_observed_posts.pop(binding[0], None)
+                self._pinned_observed_claims.pop(binding[0], None)
+                return None
+            if binding[1] != capsule.verifier_intent_id:
+                return None
+            claimed = self._pinned_observed_claims.get(binding[0])
+            if claimed is not None and claimed != verifier_worker_id:
+                return None
+            self._pinned_observed_claims[binding[0]] = verifier_worker_id
+            return deepcopy(capsule)
 
     def ids(self, run_id: str) -> list[str]:
         with self._lock:
@@ -253,11 +810,19 @@ class TransactionStore:
     def discard(self, run_id: str) -> None:
         """끝난 실행의 레코드를 메모리에서 지운다."""
         with self._lock:
+            for parent, claimant in tuple(self._pinned_observed_claims.items()):
+                if claimant == run_id:
+                    self._pinned_observed_claims.pop(parent, None)
+                    self._pinned_observed_posts.pop(parent, None)
             self._runs.pop(run_id, None)
+            self._raw_request_bodies.pop(run_id, None)
             binding = self._worker_bindings.pop(run_id, None)
             self._worker_scopes.pop(run_id, None)
             if binding is None:
+                self._pinned_observed_posts.pop(run_id, None)
+                self._pinned_observed_claims.pop(run_id, None)
                 self._run_capture_workers.pop(run_id, None)
+                self._run_secret_indices.pop(run_id, None)
             self._references.pop(run_id, None)
             self._persisted_references = {
                 key for key in self._persisted_references if key[0] != run_id

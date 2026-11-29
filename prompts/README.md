@@ -27,6 +27,12 @@
 | `tools/file_download_plan/description.md` | 기본 등록하는 파일 다운로드 계획 도구 설명 | 없음 |
 | `tools/file_download_verify/description.md` | 기본 등록하는 파일 다운로드 판정 도구 설명 | 없음 |
 | `tools/discover_endpoints/description.md` | discover_endpoints 도구 설명 | 없음 |
+| `tools/api_inventory/description.md` | 같은 실행의 수집 트래픽을 자동 집계하는 API 인벤토리 도구 설명 | 없음 |
+| `tools/api_verify_public_access/description.md` | 무인증 접근 정책 비교 도구 설명 | 없음 |
+| `tools/api_verify_field_rule/description.md` | 요청 필드 변조·업무 규칙 검증 도구 설명 | 없음 |
+| `tools/api_verify_rate_limit/description.md` | 속도 제한·대량 조회 증거 검증 도구 설명 | 없음 |
+| `tools/api_verify_response_fields/description.md` | 응답 필드 허용목록 검증 도구 설명 | 없음 |
+| `tools/api_verify_lifecycle/description.md` | 명세·배포·관리·사용 기록 비교 도구 설명 | 없음 |
 | `tools/bola_find_candidates/description.md` | bola_find_candidates 도구 설명 | 없음 |
 | `tools/bola_scan_plan/description.md` | bola_scan_plan 도구 설명 | 없음 |
 | `tools/bola_plan/description.md` | 두 인증 주체의 BOLA 실행 순서 계획 도구 설명 | 없음 |

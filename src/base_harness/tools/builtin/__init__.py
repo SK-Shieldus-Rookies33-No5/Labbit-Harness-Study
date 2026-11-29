@@ -1,19 +1,42 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
+from collections.abc import Callable, Mapping
+from typing import Any
+
 import httpx
 
+from base_harness.bola_post_gate import BolaPostGate
+from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 
+from .auth.e2e_login import e2e_encrypt_login_password_tool
 from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
+from .bola.family_receipts import BolaFamilyClaim
 from .bola.inventory import bola_register_inventory_tool
+from .bola.list_receipts import (
+    BolaListClaim,
+    BolaListReceiptRegistry,
+    bola_pin_account_list_tool,
+)
+from .bola.observed_post import ObservedPostRegistry, bola_observed_post_case_tool
+from .bola.operator_proof import ScopedOperatorProof
 from .bola.replay import bola_replay_plan_tool
 from .bola.scan_plan import bola_scan_plan_tool
+from .common.api_checks import (
+    api_verify_field_rule_tool,
+    api_verify_public_access_tool,
+    api_verify_rate_limit_tool,
+    api_verify_response_fields_tool,
+)
 from .common.api_inventory import api_inventory_tool
+from .common.api_lifecycle import api_verify_lifecycle_tool
+from .common.auth_handoff import auth_context_handoff_tool
 from .common.browser_login import browser_login_tool
 from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
@@ -57,15 +80,23 @@ __all__ = [
     "browser_login_tool",
     "prepare_e2e_body_tool",
     "api_inventory_tool",
+    "api_verify_public_access_tool",
+    "api_verify_field_rule_tool",
+    "api_verify_rate_limit_tool",
+    "api_verify_response_fields_tool",
+    "api_verify_lifecycle_tool",
     "bola_find_candidates_tool",
     "bola_register_inventory_tool",
     "bola_plan_tool",
     "bola_case_tools",
     "bola_scan_plan_tool",
     "bola_replay_plan_tool",
+    "bola_observed_post_case_tool",
+    "ObservedPostRegistry",
     "default_tools",
     "cve_applicability_tool",
     "discover_endpoints_tool",
+    "e2e_encrypt_login_password_tool",
     "file_download_plan_tool",
     "file_download_verify_tool",
     "file_download_find_candidates_tool",
@@ -98,6 +129,7 @@ def default_tools(
     limits: ToolLimits,
     *,
     auth_store: AuthContextStore | None = None,
+    credentials: Mapping[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
     xss_observations: XssObservationStore | None = None,
@@ -108,6 +140,25 @@ def default_tools(
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
     xss_network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
+    observed_post_registry: ObservedPostRegistry | None = None,
+    observed_post_guard: PolicyGuard | None = None,
+    bola_list_registry: BolaListReceiptRegistry | None = None,
+    operator_read_proof_reviewer: (
+        Callable[
+            [BolaListClaim | BolaFamilyClaim, tuple[str, ...]],
+            tuple[ScopedOperatorProof, str] | None,
+        ]
+        | None
+    ) = None,
+    operator_post_audit_reviewer: (
+        Callable[[str, str, tuple[str, ...], str], dict[str, Any] | None] | None
+    ) = None,
+    normal_flow_tool: ToolSpec | None = None,
+    preview_sender_tool: ToolSpec | None = None,
+    post_preview_sender_tool: ToolSpec | None = None,
+    discovery_seed_tools: tuple[ToolSpec, ...] = (),
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -118,15 +169,32 @@ def default_tools(
     download_plans = DownloadPlans()
     download_coverage = VerifiedDownloadSurfaces()
     return [
+        *([normal_flow_tool] if normal_flow_tool is not None else []),
+        *([preview_sender_tool] if preview_sender_tool is not None else []),
+        *([post_preview_sender_tool] if post_preview_sender_tool is not None else []),
+        *discovery_seed_tools,
         *http_tools(
-            store, limits, auth_store=auth_store, transport=transport, proxy=proxy,
+            store,
+            limits,
+            auth_store=auth_store,
+            transport=transport,
+            proxy=proxy,
             network_budget=xss_network_budget,
+            bola_post_gate=bola_post_gate,
+            bola_read_gate=bola_read_gate,
         ),
         *(
-            [browser_login_tool(auth_store, browser_login_policy)]
+            [browser_login_tool(auth_store, browser_login_policy, store)]
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
+        *([auth_context_handoff_tool(auth_store, store)] if auth_store is not None else []),
+        *(
+            [bola_pin_account_list_tool(bola_list_registry)]
+            if bola_list_registry is not None
+            else []
+        ),
+        *([e2e_encrypt_login_password_tool(store, credentials)] if credentials else []),
         read_file_tool(max_output_chars=limits.public_output_chars),
         *(
             [prepare_e2e_body_tool(browser_login_policy)]
@@ -142,12 +210,48 @@ def default_tools(
         ),
         file_download_verify_tool(store, file_download_case, download_plans, download_coverage),
         api_inventory_tool(store),
+        api_verify_public_access_tool(store),
+        api_verify_field_rule_tool(store),
+        api_verify_rate_limit_tool(store),
+        api_verify_response_fields_tool(store),
+        api_verify_lifecycle_tool(store),
         bola_find_candidates_tool(store),
         bola_scan_plan_tool(),
         *([bola_plan_tool(auth_store)] if auth_store is not None else []),
         *([bola_replay_plan_tool(store, auth_store)] if auth_store is not None else []),
         *([bola_register_inventory_tool(store, auth_store)] if auth_store is not None else []),
-        *(bola_case_tools(store, auth_store) if auth_store is not None else []),
+        *(
+            [
+                bola_observed_post_case_tool(
+                    observed_post_registry,
+                    store,
+                    auth_store,
+                    limits,
+                    observed_post_guard,
+                    bola_post_gate,
+                    transport=transport,
+                    proxy=proxy,
+                )
+            ]
+            if auth_store is not None
+            and observed_post_registry is not None
+            and observed_post_guard is not None
+            and bola_post_gate is not None
+            else []
+        ),
+        *(
+            bola_case_tools(
+                store,
+                auth_store,
+                observed_post_registry=observed_post_registry,
+                observed_post_gate=bola_post_gate,
+                read_gate=bola_read_gate,
+                operator_read_proof_reviewer=operator_read_proof_reviewer,
+                operator_post_audit_reviewer=operator_post_audit_reviewer,
+            )
+            if auth_store is not None
+            else []
+        ),
         xss_reflection_context_tool(store),
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),

@@ -52,16 +52,31 @@ def _install_fake_playwright(
     on_goto=None,
     on_evaluate=None,
     activation_selector: str | None = None,
+    activation_sequence: tuple[str, ...] = (),
+    post_during_activation: bool = False,
+    redirect_on_activation: str | None = None,
     actions: list[str] | None = None,
     grants: list[tuple[list[str], str]] | None = None,
     missing_selectors: set[str] | tuple[str, ...] = (),
     hidden_selectors: set[str] | tuple[str, ...] = (),
+    visible_selectors: set[str] | tuple[str, ...] = (),
     multiple_selectors: set[str] | tuple[str, ...] = (),
     disabled_selectors: set[str] | tuple[str, ...] = (),
     unrelated_form_selectors: set[str] | tuple[str, ...] = (),
     post_during_fill: bool = False,
     routes: list | None = None,
+    response_set_cookie: str | None = None,
+    post_response_status: int | None = None,
+    prerequisite_get_url: str | None = None,
+    prerequisite_get_status: int = 200,
+    wait_for_token: bool = True,
+    storage_key_present: bool = False,
+    token_field_present: bool = False,
+    storage_entries: dict[str, dict] | None = None,
+    storage_before: dict[str, dict] | None = None,
+    late_storage_entries: dict[str, dict] | None = None,
 ):
+    candidate_reads = 0
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
             self.method = method
@@ -97,6 +112,15 @@ def _install_fake_playwright(
         def nth(self, index: int) -> "FakeLocator":
             return self
 
+        @property
+        def first(self) -> "FakeLocator":
+            return self
+
+        def wait_for(self, *, state: str, timeout: int) -> None:
+            assert state == "visible"
+            if not self.is_visible():
+                raise TimeoutError("element not visible")
+
         def is_visible(self) -> bool:
             return self._visible_fn()
 
@@ -116,7 +140,8 @@ def _install_fake_playwright(
         def __init__(self, route_holder: dict) -> None:
             self.url = "about:blank"
             self._route_holder = route_holder
-            self._form_active = activation_selector is None
+            self._activation_index = 0
+            self._form_active = activation_selector is None and not activation_sequence
 
         def goto(self, url: str, *, wait_until: str = "load", timeout: int = 0) -> None:
             self.url = landed_url
@@ -132,7 +157,13 @@ def _install_fake_playwright(
 
             def is_hidden() -> bool:
                 return selector in hidden_selectors or (
-                    selector != activation_selector and not self._form_active
+                    selector != activation_selector
+                    and selector not in visible_selectors
+                    and not (
+                        self._activation_index < len(activation_sequence)
+                        and selector == activation_sequence[self._activation_index]
+                    )
+                    and not self._form_active
                 )
 
             def do_click() -> None:
@@ -146,10 +177,58 @@ def _install_fake_playwright(
                     actions.append(f"click:{selector}")
                 if selector == activation_selector:
                     self._form_active = True
+                    if redirect_on_activation is not None:
+                        self.url = redirect_on_activation
+                    return
+                if (
+                    self._activation_index < len(activation_sequence)
+                    and selector == activation_sequence[self._activation_index]
+                ):
+                    self._activation_index += 1
+                    self._form_active = self._activation_index == len(activation_sequence)
+                    if redirect_on_activation is not None:
+                        self.url = redirect_on_activation
+                    if post_during_activation:
+                        handler = self._route_holder.get("route")
+                        if handler is not None:
+                            handler(FakeRoute("POST", post_url))
                     return
                 handler = self._route_holder.get("route")
+                if prerequisite_get_url is not None and handler is not None:
+                    prerequisite = FakeRoute("GET", prerequisite_get_url)
+                    handler(prerequisite)
+                    response_handler = self._route_holder.get("response")
+                    if not prerequisite.aborted and response_handler is not None:
+                        class FakePrerequisiteResponse:
+                            request = FakeRequest("GET", prerequisite_get_url)
+                            status = prerequisite_get_status
+
+                            def header_values(self, name):
+                                assert name == "set-cookie"
+                                return []
+
+                        response_handler(FakePrerequisiteResponse())
                 if perform_post and handler is not None:
-                    handler(FakeRoute("POST", post_url))
+                    route = FakeRoute("POST", post_url)
+                    handler(route)
+                    response_handler = self._route_holder.get("response")
+                    if not route.aborted and response_handler is not None:
+                        class FakeResponse:
+                            request = FakeRequest("POST", post_url)
+                            url = post_url
+                            status = (
+                                post_response_status if post_response_status is not None else 200
+                            )
+
+                            def header_values(self, name):
+                                assert name == "set-cookie"
+                                return (
+                                    [response_set_cookie] if response_set_cookie is not None else []
+                                )
+
+                        response = FakeResponse()
+                        response_handler(response)
+                        self._route_holder["latest_response"] = response
 
             def do_fill() -> None:
                 if is_missing():
@@ -172,11 +251,84 @@ def _install_fake_playwright(
             )
 
         def wait_for_function(self, script: str, *, arg=None, timeout: int = 0) -> None:
-            pass
+            if not wait_for_token:
+                raise TimeoutError("simulated session storage timeout")
+
+        def wait_for_timeout(self, timeout: int) -> None:
+            assert 0 <= timeout <= 200
+
+        def expect_response(self, predicate, *, timeout: int):
+            holder = self._route_holder
+
+            class PendingResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    if exc_type is None and "latest_response" not in holder:
+                        raise TimeoutError("login response not observed")
+                    return False
+
+                @property
+                def value(self):
+                    response = holder["latest_response"]
+                    assert predicate(response)
+                    return response
+
+            return PendingResponse()
 
         def evaluate(self, script: str, arg=None):
+            nonlocal candidate_reads
+            if script == module._STORAGE_SNAPSHOT:
+                # Model equality of the production SHA-256 fingerprints without
+                # exposing or depending on digest encoding in this fake browser.
+                return {
+                    key: json.dumps(value, sort_keys=True)
+                    for key, value in (storage_before or {}).items()
+                }
+            if script == module._STORAGE_CANDIDATES:
+                candidate_reads += 1
+                key, field, before = arg
+                entries = (
+                    late_storage_entries
+                    if late_storage_entries is not None and candidate_reads > 1
+                    else storage_entries
+                )
+                if entries is None:
+                    entries = {"auth": {"accessToken": token}} if wait_for_token else {}
+
+                def valid(value):
+                    return (
+                        isinstance(value, dict)
+                        and isinstance(value.get(field), str)
+                        and bool(value[field])
+                    )
+
+                if key in entries:
+                    changed = before.get(key) != json.dumps(entries[key], sort_keys=True)
+                    return {
+                        "explicit_present": True,
+                        "explicit_valid": valid(entries[key]) and changed,
+                        "candidates": [],
+                    }
+                candidates = [
+                    candidate for candidate, value in entries.items()
+                    if valid(value) and before.get(candidate) != json.dumps(value, sort_keys=True)
+                ]
+                return {
+                    "explicit_present": False,
+                    "explicit_valid": False,
+                    "candidates": candidates,
+                }
+            if "Object.prototype.hasOwnProperty.call" in script:
+                return {
+                    "key_present": storage_key_present,
+                    "field_present": token_field_present,
+                }
             if on_evaluate is not None:
                 on_evaluate()
+            if storage_entries is not None:
+                return storage_entries[arg[0]][arg[1]]
             return token
 
     class FakeContext:
@@ -187,6 +339,10 @@ def _install_fake_playwright(
 
         def route(self, pattern: str, handler) -> None:
             self._route_holder["route"] = handler
+
+        def on(self, event: str, handler) -> None:
+            assert event == "response"
+            self._route_holder["response"] = handler
 
         def grant_permissions(self, permissions: list[str], *, origin: str) -> None:
             if grants is not None:
@@ -253,9 +409,22 @@ def test_browser_login_grants_local_access_for_approved_companion(monkeypatch) -
     assert grants == [(["local-network-access"], ORIGIN)]
 
 
+def test_browser_login_supports_pre_click_selector_alias(monkeypatch) -> None:
+    actions: list[str] = []
+    selector = "[data-tab=password]"
+    _install_fake_playwright(monkeypatch, activation_selector=selector, actions=actions)
+    assert module._browser_login(_base_args(pre_click_selector=selector), POLICY, 20)
+    assert actions == [
+        f"click:{selector}", "fill:#username", "fill:#password",
+        "click:button[type=submit]",
+    ]
+
+
 def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None:
     store = AuthContextStore()
-    monkeypatch.setattr(module, "_browser_login", lambda args, policy, timeout: "private-token")
+    monkeypatch.setattr(
+        module, "_browser_login", lambda args, policy, timeout, **kwargs: "private-token"
+    )
     tool = module.browser_login_tool(store, POLICY)
     args = {"url": LOGIN, "context_id": "test", "method": "POST"}
     output = tool.handler(args, ToolContext("run", "call"))
@@ -289,6 +458,80 @@ def test_browser_login_activates_observed_password_tab_before_filling(monkeypatc
         "Browser login failed at login_user_input: "
         "TimeoutError (element present but not visible)"
     ) in output.content
+
+
+def test_browser_login_replays_two_gates_before_fields_and_one_post(monkeypatch) -> None:
+    gates = ("#open-login", "#password-tab")
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_sequence=gates, actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selectors=list(gates)), ToolContext("run", "call")
+    )
+    assert not output.is_error
+    assert actions == [
+        "click:#open-login", "click:#password-tab", "fill:#username",
+        "fill:#password", "click:button[type=submit]",
+    ]
+    assert len(routes) == 1 and routes[0].request.method == "POST"
+    assert not routes[0].aborted
+
+
+def test_browser_login_blocks_post_during_activation(monkeypatch) -> None:
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_sequence=("#open-login", "#password-tab"),
+        post_during_activation=True, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selectors=["#open-login", "#password-tab"]),
+        ToolContext("run", "call"),
+    )
+    assert output.is_error
+    assert "session_verification" in output.content
+    assert len(routes) >= 2
+    assert all(route.aborted for route in routes[:2])
+
+
+@pytest.mark.parametrize("activation", [
+    {"form_activation_selector": "#open-login"},
+    {"form_activation_selectors": ["#open-login", "#password-tab"]},
+])
+def test_browser_login_stops_after_activation_leaves_origin(monkeypatch, activation):
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_selector="#open-login"
+        if "form_activation_selector" in activation else None,
+        activation_sequence=("#open-login", "#password-tab")
+        if "form_activation_selectors" in activation else (),
+        redirect_on_activation="https://other.test/login", actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(**activation), ToolContext("run", "call"),
+    )
+    assert output.is_error
+    assert "origin_check" in output.content
+    assert actions == ["click:#open-login"]
+    assert routes == []
+
+
+@pytest.mark.parametrize("activation", [
+    {"form_activation_selector": "#a", "form_activation_selectors": ["#a"]},
+    {"form_activation_selectors": ["#a", "#b", "#c", "#d"]},
+    {"form_activation_selectors": ["#a", ""]},
+])
+def test_browser_login_rejects_invalid_activation_before_submit(monkeypatch, activation):
+    routes: list = []
+    _install_fake_playwright(monkeypatch, routes=routes)
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(**activation), ToolContext("run", "call"),
+    )
+    assert output.is_error
+    assert "input_validation" in output.content
+    assert routes == []
 
 
 @pytest.mark.parametrize(
@@ -362,7 +605,7 @@ def test_browser_login_blocks_post_triggered_by_password_fill(monkeypatch) -> No
 
 
 def test_browser_login_reports_failure_stage_without_leaking_exception_text(monkeypatch) -> None:
-    def missing_dependency(args, policy, timeout):
+    def missing_dependency(args, policy, timeout, **kwargs):
         raise module.BrowserLoginError("dependency", "Playwright is not installed")
 
     monkeypatch.setattr(module, "_browser_login", missing_dependency)
@@ -371,7 +614,7 @@ def test_browser_login_reports_failure_stage_without_leaking_exception_text(monk
     assert output.is_error
     assert "dependency: Playwright is not installed" in output.content
 
-    def unsafe_exception(args, policy, timeout):
+    def unsafe_exception(args, policy, timeout, **kwargs):
         raise RuntimeError("password=private-secret")
 
     monkeypatch.setattr(module, "_browser_login", unsafe_exception)
@@ -455,8 +698,8 @@ def test_browser_login_reports_session_verification_stage(monkeypatch) -> None:
     output = tool.handler(_base_args(), ToolContext("run", "call"))
     assert output.is_error
     assert (
-        "Browser login failed at session_verification: "
-        "login did not produce an approved authenticated session"
+        "Browser login failed at session_token: "
+        "configured storage entry lacks a valid token field"
     ) in output.content
 
 
@@ -493,12 +736,350 @@ def test_browser_login_reports_auth_registration_stage(monkeypatch) -> None:
     assert not store.exists("run-test")
 
 
+def test_browser_login_indexes_password_token_and_set_cookie_for_parent_run(monkeypatch):
+    _install_fake_playwright(
+        monkeypatch, token="jwt-secret-token",
+        response_set_cookie="sid=browser-cookie-123; Path=/; HttpOnly",
+    )
+    transactions = TransactionStore()
+    transactions.bind_worker("login-worker", "main", "login")
+    auth = AuthContextStore()
+    tool = module.browser_login_tool(auth, POLICY, transactions)
+    output = tool.handler(_base_args(), ToolContext("login-worker", "call"))
+    assert not output.is_error
+    assert transactions.run_secret_index_state("login-worker") == (True, 0)
+    transactions.discard("login-worker")
+    transactions.bind_worker("later-worker", "main", "inventory")
+    for secret in ("super-secret-password", "jwt-secret-token", "browser-cookie-123"):
+        assert transactions.candidate_contains_run_secret(
+            "later-worker", f"/api/{secret}/accounts"
+        ) is True
+        assert secret not in output.content
+
+
+def test_browser_login_marks_unparseable_set_cookie_as_unattested(monkeypatch):
+    _install_fake_playwright(monkeypatch, response_set_cookie="malformed-cookie")
+    transactions = TransactionStore()
+    transactions.bind_worker("login-worker", "main", "login")
+    output = module.browser_login_tool(
+        AuthContextStore(), POLICY, transactions
+    ).handler(_base_args(), ToolContext("login-worker", "call"))
+    assert not output.is_error
+    assert transactions.run_secret_index_state("login-worker") == (False, 0)
+
+
+def test_browser_login_recovers_unique_new_storage_entry_without_leaking_it(monkeypatch):
+    _install_fake_playwright(
+        monkeypatch,
+        storage_entries={"observed-app-auth": {"accessToken": "jwt-secret-token"}},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert not output.is_error
+    assert json.loads(output.content)["auth_context_id"] == "run-test"
+    assert "observed-app-auth" not in output.content
+    assert "jwt-secret-token" not in output.content
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected_count"),
+    [
+        ({"a": {"accessToken": "one"}, "b": {"accessToken": "two"}}, 2),
+        ({"a": {"otherField": "one"}}, 0),
+    ],
+)
+def test_browser_login_fails_closed_on_ambiguous_or_missing_field(
+    monkeypatch, entries, expected_count,
+):
+    _install_fake_playwright(monkeypatch, storage_entries=entries)
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert output.is_error
+    diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["storage_candidate_count"] == expected_count
+    assert diagnostic["approved_login_post_count"] == 1
+    assert not auth.exists("run-test")
+    assert "one" not in output.content and "two" not in output.content
+
+
+def test_browser_login_does_not_reuse_unchanged_prelogin_token(monkeypatch):
+    entry = {"accessToken": "stale-token"}
+    _install_fake_playwright(
+        monkeypatch, storage_before={"auth": entry}, storage_entries={"auth": entry},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert not auth.exists("run-test")
+    assert "stale-token" not in output.content
+
+
+def test_browser_login_rejects_failed_post_even_with_token_candidate(monkeypatch):
+    _install_fake_playwright(
+        monkeypatch, post_response_status=401,
+        storage_entries={"new-key": {"accessToken": "secret-token"}},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert "approved login POST did not return success" in output.content
+    assert "secret-token" not in output.content
+    assert not auth.exists("run-test")
+
+
+def test_browser_login_rejects_later_second_candidate(monkeypatch):
+    one = {"a": {"accessToken": "one"}}
+    _install_fake_playwright(
+        monkeypatch, storage_entries=one,
+        late_storage_entries={**one, "b": {"accessToken": "two"}},
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="wrong-key"), ToolContext("run", "call")
+    )
+    assert output.is_error
+    assert "ambiguous" in output.content
+    assert not auth.exists("run-test")
+
+
+@pytest.mark.parametrize(
+    ("perform_post", "post_status", "key_present", "field_present", "expected_count"),
+    [
+        (False, None, False, False, 0),
+        (True, 401, False, False, 1),
+        (True, 200, False, False, 1),
+        (True, 200, True, False, 1),
+        (True, 200, True, True, 1),
+    ],
+)
+def test_browser_login_timeout_emits_only_bounded_diagnostic(
+    monkeypatch, perform_post, post_status, key_present, field_present, expected_count,
+):
+    _install_fake_playwright(
+        monkeypatch, perform_post=perform_post,
+        post_response_status=post_status, wait_for_token=False,
+        storage_key_present=key_present, token_field_present=field_present,
+        response_set_cookie="sid=private-cookie-token; Path=/; HttpOnly",
+    )
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY, TransactionStore()).handler(
+        _base_args(), ToolContext("run", "call", timeout_s=30),
+    )
+    assert output.is_error
+    if perform_post and post_status != 401:
+        assert "Browser login failed at session_token: TimeoutError" in output.content
+    else:
+        assert "Browser login failed at session_verification" in output.content
+    diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["approved_login_post_count"] == expected_count
+    assert diagnostic["login_post_response_status"] == post_status
+    token_waited = perform_post and post_status != 401
+    assert diagnostic["session_storage_key_present"] is (
+        key_present if token_waited else None
+    )
+    assert diagnostic["token_field_present"] is (
+        field_present if token_waited else None
+    )
+    assert diagnostic["timeout_type"] == ("TimeoutError" if post_status != 401 else None)
+    if token_waited:
+        assert type(diagnostic["stage_durations_ms"]["session_token_wait"]) is int
+    assert "super-secret-password" not in output.content
+    assert "jwt-secret-token" not in output.content
+    assert "private-cookie-token" not in output.content
+    assert "accessToken" not in output.content
+    assert not auth.exists("run-test")
+
+
+def test_wrong_aad_login_url_reports_observed_blocked_transport_and_stops_repeat(
+    monkeypatch,
+) -> None:
+    actual_post = ORIGIN + "/api/auth/login/password"
+    routes = []
+    _install_fake_playwright(
+        monkeypatch,
+        post_url=actual_post,
+        prerequisite_get_url=ORIGIN + "/api/security/e2e-keys?secret=never-log-this",
+        prerequisite_get_status=503,
+        routes=routes,
+    )
+    auth = AuthContextStore()
+    tool = module.browser_login_tool(auth, POLICY)
+    first = tool.handler(_base_args(), ToolContext("run", "first"))
+    assert first.is_error
+    diagnostic = json.loads(first.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["submit_started"] is True
+    assert diagnostic["attempted_post_count"] == 1
+    assert diagnostic["approved_login_post_count"] == 0
+    assert diagnostic["blocked_requests"] == [{
+        "method": "POST", "path": "/api/auth/login/password",
+        "reason": "unexpected_post_target", "phase": "after_submit",
+        "query_present": False,
+    }]
+    assert diagnostic["get_responses"] == [{
+        "method": "GET", "path": "/api/security/e2e-keys", "status": 503,
+    }]
+    assert "never-log-this" not in first.content
+    assert "super-secret-password" not in first.content
+    assert not auth.exists("run-test")
+    assert sum(route.request.method == "POST" and not route.aborted for route in routes) == 0
+
+    prior_count = len(routes)
+    repeated = tool.handler(_base_args(context_id="again"), ToolContext("run", "second"))
+    assert repeated.is_error
+    assert "same endpoint and selectors" in repeated.content
+    assert len(routes) == prior_count
+
+    corrected = tool.handler(
+        _base_args(url=actual_post, context_id="corrected"),
+        ToolContext("run", "corrected"),
+    )
+    assert not corrected.is_error, corrected.content
+    assert auth.exists("run-corrected")
+    assert sum(route.request.method == "POST" and not route.aborted for route in routes) == 1
+
+
+def test_dynamic_post_path_is_redacted_and_activation_ambiguity_does_not_retry(
+    monkeypatch,
+) -> None:
+    routes = []
+    _install_fake_playwright(
+        monkeypatch, post_url=ORIGIN + "/api/auth/login/password/shortsecret?token=private",
+        routes=routes,
+    )
+    tool = module.browser_login_tool(AuthContextStore(), POLICY)
+    output = tool.handler(_base_args(), ToolContext("run", "first"))
+    assert output.is_error
+    diagnostic = json.loads(output.content.split("diagnostic: ", 1)[1])
+    assert diagnostic["blocked_requests"][0]["path"] == "[redacted]"
+    assert diagnostic["blocked_requests"][0]["query_present"] is True
+    assert "shortsecret" not in output.content
+    assert "private" not in output.content
+
+    _install_fake_playwright(monkeypatch, multiple_selectors={"#password-tab"}, routes=routes)
+    ambiguous_args = _base_args(form_activation_selector="#password-tab")
+    ambiguous = tool.handler(ambiguous_args, ToolContext("run", "ambiguous"))
+    assert ambiguous.is_error
+    assert "multiple matches" in ambiguous.content
+    previous = len(routes)
+    repeated = tool.handler(
+        {**ambiguous_args, "context_id": "ambiguous-retry"},
+        ToolContext("run", "ambiguous-retry"),
+    )
+    assert repeated.is_error
+    assert len(routes) == previous
+
+
+@pytest.mark.parametrize(
+    "activation_key", ["form_activation_selector", "form_activation_selectors"]
+)
+def test_login_narrows_ambiguous_plain_text_to_unique_exact_tab(
+    monkeypatch, activation_key,
+) -> None:
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_selector=exact,
+        multiple_selectors={broad}, visible_selectors={broad, exact},
+        actions=actions, routes=routes,
+    )
+    value = broad if activation_key == "form_activation_selector" else [broad]
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(**{activation_key: value}), ToolContext("run", "narrowed"),
+    )
+    assert not output.is_error, output.content
+    assert f"click:{exact}" in actions
+    assert sum(route.request.method == "POST" and not route.aborted for route in routes) == 1
+
+
+@pytest.mark.parametrize("unavailable", ["multiple", "hidden", "disabled"])
+def test_login_rejects_ambiguous_or_unavailable_exact_tab_without_post(
+    monkeypatch, unavailable,
+) -> None:
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_selector=exact,
+        multiple_selectors={broad, exact} if unavailable == "multiple" else {broad},
+        hidden_selectors={exact} if unavailable == "hidden" else (),
+        visible_selectors={broad, exact},
+        disabled_selectors={exact} if unavailable == "disabled" else (),
+        actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selector=broad), ToolContext("run", "unavailable"),
+    )
+    assert output.is_error
+    assert "multiple matches" in output.content
+    assert actions == []
+    assert all(route.request.method != "POST" for route in routes)
+
+
+def test_ordered_ambiguous_activation_is_not_retried_across_workers(
+    monkeypatch,
+) -> None:
+    store = TransactionStore()
+    store.bind_worker("worker-one", "planner-run")
+    store.bind_worker("worker-two", "planner-run")
+    auth = AuthContextStore()
+    tool = module.browser_login_tool(auth, POLICY, store)
+    original_login = module._browser_login
+    launches: list[str] = []
+
+    def counted_login(args, policy, timeout, **kwargs):
+        launches.append(args["form_activation_selectors"][0])
+        return original_login(args, policy, timeout, **kwargs)
+
+    monkeypatch.setattr(module, "_browser_login", counted_login)
+    _install_fake_playwright(
+        monkeypatch,
+        activation_sequence=("#password-tab",),
+        multiple_selectors={"#password-tab"},
+    )
+    ambiguous = _base_args(form_activation_selectors=["#password-tab"])
+    first = tool.handler(ambiguous, ToolContext("worker-one", "first"))
+    assert first.is_error
+    assert "activation selector matched 2 controls" in first.content
+    assert launches == ["#password-tab"]
+
+    repeated = tool.handler(
+        {**ambiguous, "context_id": "again"},
+        ToolContext("worker-two", "repeat"),
+    )
+    assert repeated.is_error
+    assert "same endpoint and selectors" in repeated.content
+    assert launches == ["#password-tab"]
+
+    _install_fake_playwright(
+        monkeypatch, activation_sequence=("#unique-password-tab",),
+    )
+    corrected = tool.handler(
+        _base_args(form_activation_selectors=["#unique-password-tab"],
+                   context_id="corrected"),
+        ToolContext("worker-two", "corrected"),
+    )
+    assert not corrected.is_error, corrected.content
+    assert launches == ["#password-tab", "#unique-password-tab"]
+
+
 class _LocalServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
 
-def _start_local_login_app(*, submit_variant="button", nesting_depth=0):
+def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
+                           api_wrapper=False, duplicate_tab_label=False):
     expected_user = "test1"
     expected_password = "xptmxm1!@"
     issued_token = "live-test-bearer-token-991"
@@ -543,6 +1124,20 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0):
   </body>
 </html>
 """
+    if duplicate_tab_label:
+        login_html = login_html.replace(
+            '<form id="password-form" hidden>',
+            '<p>아이디·비밀번호</p><form id="password-form" hidden>',
+        )
+    if api_wrapper:
+        login_html = login_html.replace(
+            'const resp = await fetch("/auth/login/password", {',
+            'const cryptoAdditionalData = "POST /auth/login/password";\n'
+            '        const resp = await fetch("/api" + "/auth/login/password", {',
+        )
+    expected_login_path = (
+        "/api/auth/login/password" if api_wrapper else "/auth/login/password"
+    )
     submit_html = '<button id="login-submit" type="submit">로그인</button>'
     if submit_variant == "input":
         login_html = login_html.replace(
@@ -594,11 +1189,19 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0):
                     json.dumps(account_payload).encode("utf-8"),
                 )
                 return
+            if self.path == "/api/users/me":
+                if self.headers.get("Authorization") != f"Bearer {issued_token}":
+                    self._send_bytes(401, "application/json", b'{"error":"unauthorized"}')
+                    return
+                self._send_bytes(
+                    200, "application/json", json.dumps({"id": expected_user}).encode("utf-8")
+                )
+                return
             self._send_bytes(404, "application/json", b'{"error":"not_found"}')
 
         def do_POST(self) -> None:  # noqa: N802
             server.post_count += 1
-            if self.path != "/auth/login/password":
+            if self.path != expected_login_path:
                 self._send_bytes(404, "application/json", b'{"error":"not_found"}')
                 return
             length = int(self.headers.get("Content-Length", "0"))
@@ -621,6 +1224,55 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, expected_user, expected_password, issued_token
+
+
+def test_live_login_distinguishes_crypto_aad_from_actual_api_post(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server, thread, user_id, password, _ = _start_local_login_app(api_wrapper=True)
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{server.server_address[1]}",))
+        auth = AuthContextStore()
+        tool = module.browser_login_tool(auth, policy)
+        args = {
+            "url": f"{base_url}/auth/login/password",
+            "page_url": f"{base_url}/login",
+            "user_id": user_id,
+            "password": password,
+            "user_selector": "#login-user-id",
+            "password_selector": "#login-password",
+            "submit_selector": "#login-submit",
+            "form_activation_selector": "#open-password-tab",
+            "storage_key": "labbit.tokens",
+            "token_field": "accessToken",
+            "context_id": "wrong",
+            "method": "POST",
+        }
+        wrong = tool.handler(args, ToolContext("run", "wrong", timeout_s=25))
+        assert wrong.is_error
+        diagnostic = json.loads(wrong.content.split("diagnostic: ", 1)[1])
+        assert diagnostic["approved_login_post_count"] == 0
+        assert diagnostic["blocked_requests"] == [{
+            "method": "POST", "path": "/api/auth/login/password",
+            "reason": "unexpected_post_target", "phase": "after_submit",
+            "query_present": False,
+        }]
+        assert server.post_count == 0
+        assert password not in wrong.content
+
+        corrected = tool.handler(
+            {**args, "url": f"{base_url}/api/auth/login/password",
+             "context_id": "corrected"},
+            ToolContext("run", "corrected", timeout_s=25),
+        )
+        assert not corrected.is_error, corrected.content
+        assert server.post_count == 1
+        assert auth.exists("run-corrected")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 @pytest.mark.parametrize(
@@ -747,6 +1399,51 @@ def test_live_inspect_scopes_duplicate_login_buttons_and_login_rejects_ambiguity
         thread.join(timeout=5)
 
 
+def test_live_ambiguous_plain_text_uses_unique_password_tab(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server, thread, user_id, password, _ = _start_local_login_app(
+        duplicate_tab_label=True
+    )
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{server.server_address[1]}",))
+        broad = "text=아이디·비밀번호"
+        inspected = prepare_e2e_body_tool(policy).handler(
+            {"mode": "inspect", "page_url": f"{base_url}/login",
+             "form_activation_selector": broad},
+            ToolContext("inspect", "call", timeout_s=20.0),
+        )
+        assert not inspected.is_error, inspected.content
+        inspected_inputs = json.loads(inspected.content)["inputs"]
+        assert any(field["id"] == "login-user-id" for field in inspected_inputs)
+        assert server.post_count == 0
+
+        logged_in = module.browser_login_tool(AuthContextStore(), policy).handler(
+            {
+                "url": f"{base_url}/auth/login/password",
+                "page_url": f"{base_url}/login",
+                "user_id": user_id,
+                "password": password,
+                "user_selector": "#login-user-id",
+                "password_selector": "#login-password",
+                "submit_selector": "#login-submit",
+                "form_activation_selector": broad,
+                "storage_key": "labbit.tokens",
+                "token_field": "accessToken",
+                "context_id": "local-unique-tab",
+                "method": "POST",
+            },
+            ToolContext("login", "call", timeout_s=20.0),
+        )
+        assert not logged_in.is_error, logged_in.content
+        assert server.post_count == 1
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
 def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
@@ -839,6 +1536,26 @@ def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
         assert unauth_record is not None
         assert unauth_record["response"]["status"] == 401
         assert "acct-test1-001" not in unauth_record["response"]["body"]["text"]
+
+        before_identity = http_request.handler(
+            {"url": f"{base_url}/api/me", "auth_context_id": auth_context_id},
+            ToolContext("run1", "me_before_identity"),
+        )
+        assert before_identity.is_error
+        before_record = tx_store.get("run1", "me_before_identity")
+        assert before_record is not None
+        assert before_record["execution"]["error"] == "AuthContextError"
+
+        identity_output = http_request.handler(
+            {"url": f"{base_url}/api/users/me", "auth_context_id": auth_context_id},
+            ToolContext("run1", "identity"),
+        )
+        assert not identity_output.is_error, identity_output.content
+        assert tx_store.get("run1", "identity")["response"]["status"] == 200
+        auth_store.verify_account(
+            "run1", base_url, user_id, auth_context_id,
+            principal_id=user_id, proof_id="run1:identity",
+        )
 
         auth_output = http_request.handler(
             {"url": f"{base_url}/api/me", "auth_context_id": auth_context_id},

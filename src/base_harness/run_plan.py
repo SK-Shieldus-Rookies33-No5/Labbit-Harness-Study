@@ -29,6 +29,7 @@ import math
 import os
 import re
 import sqlite3
+import ssl
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -61,6 +62,7 @@ from base_harness.settlement import (
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
+from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
@@ -712,6 +714,10 @@ def run_experiment(
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     auto_approve_in_scope: bool = False,
     documents: Mapping[str, bytes] | None = None,
+    bola_operator_review_dir: str | Path | None = None,
+    operator_review_prompt: Callable[[str], str] | None = None,
+    bola_use_http_proxy: bool = False,
+    bola_proxy_upstream_ca_file: str | Path | None = None,
 ) -> ExperimentResult:
     """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
 
@@ -726,6 +732,25 @@ def run_experiment(
             else "auto_proposed:evidence-inventory-v1"
         ) if auto_criteria else ""
     )
+    if auto_criteria:
+        cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))
+    if (bola_use_http_proxy or bola_proxy_upstream_ca_file is not None) and (
+        bola_operator_review_dir is None
+    ):
+        raise ExperimentError("BOLA proxy requires --bola-operator-review-dir")
+    if bola_proxy_upstream_ca_file is not None and not bola_use_http_proxy:
+        raise ExperimentError("BOLA upstream CA requires --bola-use-http-proxy")
+    proxy_config = None
+    ca_file = None
+    if bola_use_http_proxy and bola_proxy_upstream_ca_file is not None:
+        try:
+            path = Path(bola_proxy_upstream_ca_file).expanduser().resolve(strict=True)
+            if not path.is_file():
+                raise ValueError("not a regular file")
+            ssl.create_default_context(cafile=str(path))
+            ca_file = str(path)
+        except (OSError, ValueError, ssl.SSLError) as exc:
+            raise ExperimentError(f"invalid BOLA upstream CA file: {exc}") from exc
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
     _, chosen = _provider_selection(cfg, provider_file)
 
@@ -753,6 +778,17 @@ def run_experiment(
     base_config = (
         HarnessConfig() if model is not None else HarnessConfig.from_env(provider_file=chosen)
     )
+    if bola_use_http_proxy:
+        try:
+            proxy_config = ProxyConfig(
+                bind_host="127.0.0.1", bind_port=0, allow_non_loopback=False,
+                upstream_ca_file=ca_file,
+                # api_inventory accepts at most 1 MiB of text. The generic
+                # 256 KiB proxy cap truncates ordinary JavaScript bundles.
+                max_response_body_bytes=min(base_config.tools.max_response_bytes, 1_000_000),
+            )
+        except ProxyConfigError as exc:
+            raise ExperimentError(f"invalid BOLA proxy configuration: {exc}") from exc
     if capture_model_exchanges is not None:
         base_config = dataclasses.replace(
             base_config, capture_model_exchanges=capture_model_exchanges
@@ -771,6 +807,13 @@ def run_experiment(
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
+    if bola_operator_review_dir is not None:
+        record["bola_operator_review"] = "interactive_exact_manifest"
+    if bola_use_http_proxy:
+        record["bola_proxy"] = {
+            "bind_host": "127.0.0.1", "bind_port": "ephemeral",
+            "upstream_ca_file": proxy_config.upstream_ca_file if proxy_config else None,
+        }
     if auto_approve_in_scope:
         record["permission_approval"] = "auto_in_scope"
     elif permission_reviewer is not None:
@@ -785,6 +828,17 @@ def run_experiment(
             base_config.model.provider_file or record["provider_selection"]["file"]
         )
     run_dir.mkdir(parents=True, exist_ok=True)
+    review_session = None
+    if bola_operator_review_dir is not None:
+        from base_harness.bola_operator_cli import OperatorReviewSession
+
+        try:
+            review_session = OperatorReviewSession(
+                Path(bola_operator_review_dir), run_dir, run_id,
+                prompt=operator_review_prompt,
+            )
+        except (OSError, ValueError) as exc:
+            raise ExperimentError(f"invalid BOLA operator review directory: {exc}") from exc
     effective_path = run_dir / EFFECTIVE_CONFIG_NAME
     effective_path.write_text(
         json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
@@ -802,12 +856,44 @@ def run_experiment(
     )
     harness = Harness(
         harness_config, model=model,
+        use_http_proxy=bola_use_http_proxy,
+        proxy_config=proxy_config,
         private_sqlmap=(
             (cfg.private_sqlmap.executable, cfg.private_sqlmap.max_requests,
              cfg.private_sqlmap.timeout_s)
             if cfg.private_sqlmap is not None else None
         ),
         worker_auth_header=worker_auth,
+        operator_read_proof_provider=(
+            review_session.read_proof if review_session is not None else None
+        ),
+        operator_post_review_provider=(
+            review_session.post_book if review_session is not None else None
+        ),
+        operator_normal_flow_approval_provider=(
+            review_session.normal_flow_provider if review_session is not None else None
+        ),
+        operator_family_source_reviewer=(
+            review_session.family_source_reviewer if review_session is not None else None
+        ),
+        operator_family_source_pinner=(
+            review_session.family_source_pinner if review_session is not None else None
+        ),
+        operator_family_role_provider=(
+            review_session.family_role_provider if review_session is not None else None
+        ),
+        observed_post_source_pinner=(
+            review_session.observed_post_source_pinner if review_session is not None else None
+        ),
+        operator_normal_preview_read_reviewer=(
+            review_session.review_preview_read if review_session is not None else None
+        ),
+        operator_trusted_principal_binder=(
+            review_session.trusted_principal_binder if review_session is not None else None
+        ),
+        operator_post_preview_bundle_provider=(
+            review_session.post_preview_bundle_provider if review_session is not None else None
+        ),
     )
     spec = ObjectiveSpec(
         objective=objective,
@@ -992,6 +1078,19 @@ def build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="allowed_hosts 안의 유효한 HTTP 권한 요청을 자동 승인",
             )
+            p.add_argument(
+                "--bola-operator-review-dir", type=Path, metavar="DIR",
+                help=("BOLA 운영자 검토용 실행별 비공개 패킷 디렉터리; "
+                      "명시한 경우에만 각 증거 파일 SHA-256을 대화형으로 확인"),
+            )
+            p.add_argument(
+                "--bola-use-http-proxy", action="store_true",
+                help="BOLA 영수증을 위해 로컬 루프백 HTTP 프록시 사용(운영자 검토 옵션 필요)",
+            )
+            p.add_argument(
+                "--bola-proxy-upstream-ca-file", type=Path, metavar="PEM",
+                help="로컬 프록시의 업스트림 HTTPS 검증용 PEM CA 파일",
+            )
     return parser
 
 
@@ -1054,6 +1153,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             permission_reviewer=_review_permissions,
             auto_approve_in_scope=args.auto_approve_in_scope,
             documents=documents or None,
+            bola_operator_review_dir=args.bola_operator_review_dir,
+            bola_use_http_proxy=args.bola_use_http_proxy,
+            bola_proxy_upstream_ca_file=args.bola_proxy_upstream_ca_file,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

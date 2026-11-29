@@ -9,6 +9,7 @@ import pytest
 from base_harness.config import (
     LEGACY_MODEL_ENV,
     HarnessConfig,
+    ModelConfig,
     load_model_config,
     resolve_provider_file,
 )
@@ -100,6 +101,14 @@ def test_provider_file_loads_key_from_named_environment(tmp_path):
     assert config.model.reasoning_effort == ""
 
 
+def test_provider_omitted_output_limit_uses_model_default(tmp_path):
+    config = load_model_config(
+        _provider_file(tmp_path), {"PROVIDER_API_KEY": "test-only"}
+    )
+    assert config.max_output_tokens is None
+    assert ModelConfig().max_output_tokens is None
+
+
 def test_provider_reasoning_is_explicit_opt_in(tmp_path):
     path = _provider_file(tmp_path, {**PROVIDER, "reasoning": {"effort": "high"}})
     config = HarnessConfig.from_env(
@@ -139,6 +148,8 @@ def test_luna_provider_selects_medium_responses():
         ({**PROVIDER, "timeout_s": True}, "timeout_s must be a finite number"),
         ({**PROVIDER, "timeout_s": 0}, "timeout_s must be > 0"),
         ({**PROVIDER, "temperature": -1}, "temperature must be >= 0"),
+        ({**PROVIDER, "max_output_tokens": None}, "max_output_tokens must be an integer"),
+        ({**PROVIDER, "max_output_tokens": True}, "max_output_tokens must be an integer"),
         ({**PROVIDER, "max_output_tokens": 1.5}, "max_output_tokens must be an integer"),
         ({**PROVIDER, "max_retries": -1}, "max_retries must be an integer"),
         ({**PROVIDER, "reasoning": {"effort": ""}}, "reasoning must contain"),

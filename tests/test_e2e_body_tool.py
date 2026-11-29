@@ -37,8 +37,14 @@ def test_sensitive_inputs_require_dedicated_environment_name(field):
         _field_value(field)
 
 
-def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
-    state: dict = {"routes": [], "fields": {}, "grants": []}
+def _fake_playwright(
+    monkeypatch, *, leak_plaintext: bool = False, activation_counts: dict[str, int] | None = None,
+    activation_sequence: tuple[str, ...] = (),
+    redirect_on_activation: str | None = None,
+    hidden_selectors: frozenset[str] = frozenset(),
+    disabled_selectors: frozenset[str] = frozenset(),
+):
+    state: dict = {"routes": [], "fields": {}, "grants": [], "clicks": []}
 
     class Request:
         def __init__(self, method: str, url: str, body: str | None = None):
@@ -61,10 +67,35 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
         def __init__(self, selector: str):
             self.selector = selector
 
+        def count(self):
+            if self.selector == "input,textarea,select":
+                return int(state["clicks"] == list(activation_sequence))
+            return (activation_counts or {}).get(self.selector, 1)
+
+        @property
+        def first(self):
+            return self
+
+        def wait_for(self, *, state: str, timeout: int):
+            assert state == "visible"
+            if self.selector in activation_sequence:
+                assert state_map[self.selector] == len(outer_state["clicks"])
+
+        def is_visible(self):
+            return self.selector not in hidden_selectors
+
+        def is_enabled(self):
+            return self.selector not in disabled_selectors
+
         def fill(self, value: str, *, timeout: int):
             state["fields"][self.selector] = value
 
         def click(self, *, timeout: int):
+            if self.selector in activation_sequence:
+                assert state_map[self.selector] == len(state["clicks"])
+            state["clicks"].append(self.selector)
+            if self.selector in activation_sequence and redirect_on_activation is not None:
+                page.url = redirect_on_activation
             if self.selector == "#submit":
                 secret = state["fields"]["#password"]
                 encrypted = base64.b64encode(secret.encode()).decode()
@@ -75,6 +106,10 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
                 state["handler"](Route(Request("POST", POST, body)))
 
         def evaluate_all(self, script: str):
+            if self.selector == "input,textarea,select" and (
+                activation_sequence and state["clicks"] != list(activation_sequence)
+            ):
+                return []
             return [{"tag": "input", "type": "password", "id": "password", "name": "password"}]
 
     class Page:
@@ -89,6 +124,8 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
         def wait_for_timeout(self, milliseconds: int):
             pass
 
+    page = Page()
+
     class BrowserContext:
         def grant_permissions(self, permissions, *, origin):
             state["grants"].append((permissions, origin))
@@ -100,7 +137,7 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
             pass
 
         def new_page(self):
-            return Page()
+            return page
 
     class Browser:
         def new_context(self, **kwargs):
@@ -124,6 +161,8 @@ def _fake_playwright(monkeypatch, *, leak_plaintext: bool = False):
             pass
 
     fake_api = types.ModuleType("playwright.sync_api")
+    state_map = {selector: index for index, selector in enumerate(activation_sequence)}
+    outer_state = state
     fake_api.sync_playwright = lambda: Playwright()
     fake_pkg = types.ModuleType("playwright")
     fake_pkg.sync_api = fake_api
@@ -140,6 +179,120 @@ def test_inspect_discovers_rendered_inputs(monkeypatch):
     assert not output.is_error
     assert json.loads(output.content)["inputs"][0]["id"] == "password"
     assert state["routes"][0].action == "continued"
+
+
+@pytest.mark.parametrize("matches", [0, 2])
+def test_inspect_rejects_missing_or_ambiguous_login_activation(monkeypatch, matches):
+    state = _fake_playwright(monkeypatch, activation_counts={"button": matches})
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", "form_activation_selector": "button"},
+        CONTEXT,
+    )
+    assert output.is_error
+    assert f"form_activation: activation selector matched {matches} controls" in output.content
+    assert state["clicks"] == []
+
+
+def test_inspect_uses_single_observed_login_activation(monkeypatch):
+    selector = 'button:text-is("로그인")'
+    state = _fake_playwright(monkeypatch, activation_counts={selector: 1})
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", "form_activation_selector": selector},
+        CONTEXT,
+    )
+    assert not output.is_error
+    assert state["clicks"] == [selector]
+
+
+@pytest.mark.parametrize(
+    "activation_key", ["form_activation_selector", "form_activation_selectors"]
+)
+def test_inspect_narrows_ambiguous_plain_text_to_unique_exact_tab(
+    monkeypatch, activation_key,
+):
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    state = _fake_playwright(
+        monkeypatch, activation_counts={broad: 2, exact: 1}
+    )
+    activation = broad if activation_key == "form_activation_selector" else [broad]
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", activation_key: activation},
+        CONTEXT,
+    )
+    assert not output.is_error
+    assert state["clicks"] == [exact]
+    assert all(route.request.method == "GET" for route in state["routes"])
+
+
+@pytest.mark.parametrize("unavailable", ["multiple", "hidden", "disabled"])
+def test_inspect_does_not_click_ambiguous_or_unavailable_exact_tab(
+    monkeypatch, unavailable,
+):
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    state = _fake_playwright(
+        monkeypatch,
+        activation_counts={broad: 2, exact: 2 if unavailable == "multiple" else 1},
+        hidden_selectors=frozenset({exact}) if unavailable == "hidden" else frozenset(),
+        disabled_selectors=frozenset({exact}) if unavailable == "disabled" else frozenset(),
+    )
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login",
+         "form_activation_selector": broad}, CONTEXT,
+    )
+    assert output.is_error
+    assert "activation selector matched 2 controls" in output.content
+    assert state["clicks"] == []
+    assert all(route.request.method == "GET" for route in state["routes"])
+
+
+def test_inspect_replays_two_observed_gates_without_sending_post(monkeypatch):
+    gates = ("#open-login", "#password-tab")
+    state = _fake_playwright(monkeypatch, activation_sequence=gates)
+    tool = prepare_e2e_body_tool(POLICY)
+    first = tool.handler({"mode": "inspect", "page_url": ORIGIN + "/login"}, CONTEXT)
+    assert json.loads(first.content)["inputs"] == []
+    second = tool.handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login",
+         "form_activation_selectors": list(gates)}, CONTEXT,
+    )
+    assert not second.is_error
+    assert json.loads(second.content)["inputs"][0]["id"] == "password"
+    assert state["clicks"] == list(gates)
+    assert all(route.request.method == "GET" for route in state["routes"])
+
+
+def test_inspect_stops_when_activation_leaves_origin(monkeypatch):
+    gates = ("#open-login", "#password-tab")
+    state = _fake_playwright(
+        monkeypatch, activation_sequence=gates,
+        redirect_on_activation="https://other.test/login",
+    )
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login",
+         "form_activation_selectors": list(gates)}, CONTEXT,
+    )
+    assert output.is_error
+    assert "origin_check" in output.content
+    assert state["clicks"] == [gates[0]]
+    assert all(route.request.method == "GET" for route in state["routes"])
+
+
+@pytest.mark.parametrize("activation", [
+    {"form_activation_selector": "#a", "form_activation_selectors": ["#a"]},
+    {"form_activation_selectors": ["#a", "#b", "#c", "#d"]},
+    {"form_activation_selectors": ["#a", ""]},
+])
+def test_inspect_rejects_invalid_activation_sequence_before_click(monkeypatch, activation):
+    state = _fake_playwright(monkeypatch)
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", **activation}, CONTEXT,
+    )
+    assert output.is_error
+    assert "input_validation" in output.content
+    assert state["clicks"] == []
+    assert all(route.request.method == "GET" for route in state["routes"])
 
 
 def test_inspect_grants_local_access_for_approved_companion(monkeypatch):

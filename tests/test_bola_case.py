@@ -127,6 +127,33 @@ def test_labels_and_inventory_do_not_attest_request_principal(stored_case, statu
         assert ref.quote == str(store.get("run", ref.call_id)["response"]["status"])
 
 
+def test_distinct_browser_tokens_without_trusted_principals_preserve_review(stored_case):
+    store, args, _ = stored_case
+    auth = AuthContextStore()
+    auth.register("OWNER", origin="https://bank.example", headers={"Authorization": "Bearer owner"})
+    auth.register(
+        "REQUESTER", origin="https://bank.example", headers={"Authorization": "Bearer requester"}
+    )
+    output = bola_case_tools(store, auth)[0].handler(args, context("owner", "own", "cross"))
+    assert not output.is_error
+    (finding,) = output.findings
+    assert finding.verdict == "REVIEW"
+    assert finding.reason_code == "AUTHENTICATION_UNVERIFIED"
+    assert [ref.call_id for ref in finding.evidence] == ["owner", "own", "cross"]
+
+
+def test_same_credentials_still_rejected(stored_case):
+    store, args, _ = stored_case
+    auth = AuthContextStore()
+    for label in ("OWNER", "REQUESTER"):
+        auth.register(
+            label, origin="https://bank.example", headers={"Authorization": "Bearer same"}
+        )
+    output = bola_case_tools(store, auth)[0].handler(args, context("owner", "own", "cross"))
+    assert output.is_error
+    assert "credentials must be distinct" in output.content
+
+
 @pytest.mark.parametrize(
     "ids",
     [
