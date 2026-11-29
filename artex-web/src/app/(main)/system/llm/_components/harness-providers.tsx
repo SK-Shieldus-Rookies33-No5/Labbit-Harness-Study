@@ -53,7 +53,13 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
     const temperature = num("temperature");
     if (temperature !== null) body.temperature = temperature;
     const maxOutputTokens = num("max_output_tokens");
-    if (maxOutputTokens !== null) body.max_output_tokens = maxOutputTokens;
+    if (maxOutputTokens !== null) {
+      if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 0) {
+        setError("출력 한도는 0 이상의 정수로 입력하세요.");
+        return;
+      }
+      if (maxOutputTokens > 0) body.max_output_tokens = maxOutputTokens;
+    }
     const maxRetries = num("max_retries");
     if (maxRetries !== null) body.max_retries = maxRetries;
     if (effort) body.reasoning = { effort };
@@ -178,9 +184,13 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                   id={`${formId}-tokens`}
                   name="max_output_tokens"
                   type="number"
-                  min="1"
+                  min="0"
+                  step="1"
                   defaultValue={provider?.max_output_tokens ?? ""}
                 />
+                <FieldDescription>
+                  빈 칸 또는 0이면 요청에서 출력 한도를 생략하며, 선택한 제공자의 기본 동작을 따릅니다.
+                </FieldDescription>
               </Field>
               <Field>
                 <FieldLabel htmlFor={`${formId}-retries`}>max_retries</FieldLabel>

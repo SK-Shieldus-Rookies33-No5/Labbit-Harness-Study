@@ -131,7 +131,7 @@ def test_markdown_order_and_content() -> None:
         "call-1 — 응답 확인",
         "판단 근거",
         "설정 수정",
-        "모델 최종 답변",
+        "## 모델 최종 응답\n\n모델 최종 답변",
     ):
         assert content in text
     assert "정상적으로 완료되지" not in text
@@ -202,6 +202,26 @@ def test_markdown_warning(reason: StopReason) -> None:
     assert "정상적으로 완료되지 않았습니다" in text
     assert reason.value in text
     assert "연결 실패" in text
+
+
+@pytest.mark.parametrize(
+    ("reason", "final_text", "section"),
+    [
+        (StopReason.OUTPUT_TRUNCATED, "응답 일부", "## 부분 응답 · 출력 한도 도달\n\n응답 일부"),
+        (
+            StopReason.OUTPUT_TRUNCATED,
+            "",
+            "## 부분 응답 · 출력 한도 도달\n\n보관된 응답 텍스트 없음",
+        ),
+        (StopReason.MAX_STEPS, "", "## 마지막으로 받은 응답\n\n보관된 응답 텍스트 없음"),
+    ],
+)
+def test_markdown_labels_abnormal_response(
+    reason: StopReason, final_text: str, section: str
+) -> None:
+    text = MarkdownReporter().render(replace(result(), stop_reason=reason, final_text=final_text))
+    assert section in text
+    assert "## 모델 최종 응답" not in text
 
 
 def test_zero_findings() -> None:

@@ -57,7 +57,12 @@ function ExploreNode({ node, position }) {
       {summary && (
         <small className="intent-graph-record">
           <span>게시 요약{summary.roundIndex !== null && ` · 라운드 ${summary.roundIndex}`}</span>
-          {summary.stopReason && <span>종료 사유 <code>{summary.stopReason}</code></span>}
+          {summary.stopReason && (
+            <span>
+              종료 사유 <code>{summary.stopReason}</code>
+              {summary.stopReason === "output_truncated" && " · 출력 한도 도달 · 부분 응답"}
+            </span>
+          )}
         </small>
       )}
       {summary === null && <small>게시 요약의 기록 값이 일치하지 않습니다.</small>}

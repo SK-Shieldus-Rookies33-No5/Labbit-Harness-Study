@@ -145,5 +145,15 @@ class MarkdownReporter:
                     lines.append(f"- {label}:")
                     lines.extend(f"  - {_cell(item)}" for item in items)
             lines.extend([f"- 개선 방안: {_cell(finding.remediation)}", ""])
-        lines.extend(["## 모델 최종 응답", "", sanitize_output_text(result.final_text), ""])
+        response_text = sanitize_output_text(result.final_text)
+        if result.stop_reason == StopReason.COMPLETED:
+            response_heading = "모델 최종 응답"
+        else:
+            response_heading = (
+                "부분 응답 · 출력 한도 도달"
+                if result.stop_reason == StopReason.OUTPUT_TRUNCATED
+                else "마지막으로 받은 응답"
+            )
+            response_text = response_text or "보관된 응답 텍스트 없음"
+        lines.extend([f"## {response_heading}", "", response_text, ""])
         return escape_markdown_controls("\n".join(lines))

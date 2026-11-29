@@ -849,9 +849,12 @@ def _render_revision_markdown(
                 f"{denied_sqli_qualifier(result, work)}"
             )
     lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
-    lines.append(
-        _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "기록 없음."
-    )
+    if result.synthesis_status.value == "failed":
+        lines.append("최종 합성 실패.")
+    else:
+        lines.append(
+            _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "기록 없음."
+        )
 
     if issues:
         lines.extend(["", "## 문제 및 경고", ""])

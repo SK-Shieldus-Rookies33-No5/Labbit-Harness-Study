@@ -72,6 +72,10 @@ class ModelConfig:
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
     provider_file: str = field(default="", compare=False)
 
+    def __post_init__(self) -> None:
+        if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
+            object.__setattr__(self, "max_output_tokens", None)
+
 
 @dataclass(frozen=True, slots=True)
 class LoopLimits:
@@ -368,7 +372,7 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
             document, where, "temperature", defaults.temperature, minimum=0.0, inclusive=True
         ),
         max_output_tokens=_provider_integer(
-            document, where, "max_output_tokens", defaults.max_output_tokens, minimum=1
+            document, where, "max_output_tokens", defaults.max_output_tokens, minimum=0
         ),
         reasoning_effort=reasoning_effort,
         max_retries=_provider_integer(

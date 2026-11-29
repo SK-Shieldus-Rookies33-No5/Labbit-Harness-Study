@@ -150,11 +150,13 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 | `api_key_env` | 필수 | 비밀값을 읽을 환경 변수 **이름** |
 | `timeout_s` | 선택 | `600` |
 | `temperature` | 선택 | reasoning effort가 `"none"`인 경우에만 전송 |
-| `max_output_tokens` | 선택 | 생략 시 제공자가 모델의 출력 한도를 결정 |
+| `max_output_tokens` | 선택 | 생략 또는 정수 `0`이면 제공자 기본 동작. 양의 정수는 Responses 요청에 전송 |
 | `reasoning` | 선택 | `{"effort": "medium"}` 등의 객체; 생략하면 요청에 보내지 않음 |
 | `max_retries` | 선택 | `2` |
 
 모델 호출은 SDK의 `/v1/responses`를 사용한다.
+제공자 편집 폼에서 출력 한도를 비우거나 `0`으로 저장하면 해당 키를 제거한다.
+잘린 응답과 재시도 동작은 [실행 한도](docs/runtime/execution-limits.md#4-비용-보호-호출토큰)를 참고한다.
 `providers/openai-gpt-6-luna.json`은 `max_output_tokens: 8192`와
 `reasoning: {"effort": "medium"}`을 설정한다.
 `temperature`는 reasoning을 명시적으로 `"none"`으로 설정한 경우에만 전송한다.

@@ -38,6 +38,7 @@ from base_harness.types import (
     ExportFormat,
     ObjectiveOutcome,
     RunOperationResult,
+    SynthesisStatus,
     Verdict,
     VulnerabilityRecord,
     to_jsonable,
@@ -582,7 +583,10 @@ def render_report_markdown(
                 f"{denied_sqli_qualifier(result, work)}"
             )
     lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
-    lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
+    if result.synthesis_status == SynthesisStatus.FAILED:
+        lines.append("최종 합성 실패.")
+    else:
+        lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
     lines.extend(impact_lines(result, cell))
     lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:

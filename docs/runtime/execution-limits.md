@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-11-29 00:29 KST (UTC+09:00)
+수정 일시: 2026-11-29 01:57 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -78,7 +78,7 @@
 | JSON 키 | 기본값 | 의미 |
 |---|---|---|
 | `timeout_s` | 600 | 모델 HTTP 요청 1회의 타임아웃 (0은 거부) |
-| `max_output_tokens` | 미지정 | 생략하면 제공자가 모델의 출력 한도를 결정한다 |
+| `max_output_tokens` | 미지정 | 파일에서 생략하거나 정수 `0`이면 요청에서 키를 생략한다. 양의 정수는 그대로 전송한다 |
 | `reasoning.effort` | 키 생략 시 **요청에 `reasoning` 객체를 넣지 않음** | 값이 있으면 `reasoning: {effort}` 전송 |
 | `max_retries` | 2 | 일시 오류 재시도 횟수 (연결·타임아웃·429·5xx) |
 | `temperature` | 0.0 | 샘플링 온도 |
@@ -134,7 +134,9 @@
 | `max_planner_steps_per_round` | 8 | 플래너 결정 1회 | 전체 남은 단계 수로도 줄어든다 |
 | `max_planner_tool_calls_per_round` | 8 | 플래너 결정 1회 | `planner_tools`가 있을 때만 쓰인다 |
 | `max_plan_chars` | 32,000 | 계획·합성 텍스트 | 넘으면 파싱 오류(플래너 실패 또는 합성 실패) |
-| `max_output_tokens` | 미지정 | 모델 응답 1회 | 명시한 경우에만 요청에 실린다. 워커 루프에서 잘린 응답(`finish_reason=length`)은 `max_truncated_retries`만큼 재시도한 뒤 `output_truncated`로 끝난다 |
+| `max_output_tokens` | 미지정 | 모델 응답 1회 | 양의 정수만 Responses 요청에 실린다. 워커의 텍스트가 잘리면(`finish_reason=length`) 즉시 `output_truncated`로 끝나고, 저장된 텍스트는 부분 응답으로 표시한다 |
+
+잘린 워커 응답에 함수 호출이 포함되면 기존 `max_truncated_retries`와 남은 단계 예산 안에서만 다시 요청한다. 잘린 호출은 실행하지 않는다. 전송 오류 재시도는 `max_retries`를 따르고, 정상 종료(`STOP`) 후 잘못된 플래너 결정 JSON의 교정은 별도 플래너 동작이다.
 
 워커는 모델이 반환한 `usage`를 intent별로 합산해 워커 결과에 저장한다. 실행 전체에는 토큰 예산이 없다. `max_total_steps`는 모델 단계를 세고, `max_output_tokens`는 응답 한 건의 출력 토큰 수를 제한한다.
 

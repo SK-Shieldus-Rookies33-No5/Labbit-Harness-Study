@@ -1435,7 +1435,14 @@ def test_auto_discovery_uses_bounded_single_pass_store_scan(tmp_path: Path) -> N
         traffic.close()
 
 
-def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("synthesis_status", "synthesis_body"),
+    [("completed", "SQLi was NOT performed."), ("failed", "최종 합성 실패.")],
+)
+def test_revision_report_exposes_objective_outcome_and_synthesis(
+    tmp_path: Path, synthesis_status: str, synthesis_body: str
+) -> None:
+    from base_harness.report.exporter import render_report_markdown
     from base_harness.types import IncompleteWork, SynthesisStatus
 
     traffic = _store(tmp_path)
@@ -1450,7 +1457,7 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
             base.state,
             incomplete_work=(IncompleteWork("probe_1", 1, "tool_errors", "boom", 2),),
             final_synthesis="SQLi was NOT performed. Authorization: Bearer topsecret-token-123",
-            synthesis_status=SynthesisStatus.COMPLETED,
+            synthesis_status=SynthesisStatus(synthesis_status),
         )
         result = replace(
             base,
@@ -1458,6 +1465,12 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
             stop_reason=EngineStopReason.NO_PROGRESS,
             state=state,
         )
+        synthesis_section = f"## 최종 요약 ({synthesis_status})\n\n{synthesis_body}"
+        initial_markdown = render_report_markdown(result)
+        assert synthesis_section in initial_markdown
+        if synthesis_status == "failed":
+            assert "SQLi was NOT performed." not in initial_markdown
+
         revision = TrafficReporter(traffic)(result)
         assert revision.revision == 1
         for number in (1,None):
@@ -1465,7 +1478,7 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
             assert doc["status"] == "completed"
             assert doc["objective_outcome"] == "incomplete"
             assert doc["exit_code"] == 2
-            assert doc["synthesis_status"] == "completed"
+            assert doc["synthesis_status"] == synthesis_status
             assert "SQLi was NOT performed" in doc["final_synthesis"]
             assert "topsecret-token-123" not in json.dumps(doc)
             assert doc["incomplete_work"][0]["intent_id"] == "probe_1"
@@ -1475,7 +1488,9 @@ def test_revision_report_exposes_objective_outcome_and_synthesis(tmp_path: Path)
             md = _report(out,"markdown",number)
             assert "| 목표 결과 | `incomplete` |" in md
             assert "## 미완료 작업" in md and "probe_1" in md
-            assert "## 최종 요약 (completed)" in md
+            assert synthesis_section in md
+            if synthesis_status == "failed":
+                assert "SQLi was NOT performed." not in md
             assert "목표 달성 여부는 목표 결과를 확인하세요" in md
             assert "topsecret-token-123" not in md
     finally:

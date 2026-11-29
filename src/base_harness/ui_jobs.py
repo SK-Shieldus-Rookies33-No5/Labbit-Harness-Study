@@ -240,7 +240,7 @@ def _atomic_write_json(target: Path, document: Mapping[str, Any]) -> None:
 
 
 def _provider_summary(
-    provider_id: str, raw: Mapping[str, Any], api_key_env: str
+    provider_id: str, raw: Mapping[str, Any], api_key_env: str, max_output_tokens: int | None
 ) -> dict[str, Any]:
     reasoning = raw.get("reasoning")
     summary: dict[str, Any] = {
@@ -252,7 +252,7 @@ def _provider_summary(
         "env_configured": bool(read_experiment_env(api_key_env)),
         "timeout_s": raw.get("timeout_s"),
         "temperature": raw.get("temperature"),
-        "max_output_tokens": raw.get("max_output_tokens"),
+        "max_output_tokens": max_output_tokens,
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
     }
@@ -285,7 +285,9 @@ def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
                 continue
         except (ConfigError, OSError, ValueError):
             continue
-        items.append(_provider_summary(provider_id, raw, validated.api_key_env))
+        items.append(
+            _provider_summary(provider_id, raw, validated.api_key_env, validated.max_output_tokens)
+        )
     return items
 
 
@@ -307,7 +309,7 @@ def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_provider_config", "provider is invalid"
         ) from exc
-    return _provider_summary(safe_id, raw, validated.api_key_env)
+    return _provider_summary(safe_id, raw, validated.api_key_env, validated.max_output_tokens)
 
 
 def save_provider(
@@ -364,9 +366,16 @@ def save_provider(
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_provider_config", "schema_version must be 'provider-1'"
         )
-    for opt in ("timeout_s", "temperature", "max_output_tokens", "reasoning", "max_retries"):
+    for opt in ("timeout_s", "temperature", "reasoning", "max_retries"):
         if opt in payload and payload[opt] is not None:
             doc[opt] = payload[opt]
+    max_output_tokens = payload.get("max_output_tokens")
+    if (
+        max_output_tokens is not None
+        and max_output_tokens != ""
+        and not (type(max_output_tokens) is int and max_output_tokens == 0)
+    ):
+        doc["max_output_tokens"] = max_output_tokens
 
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(root))
     tmp_path = Path(tmp_name)
@@ -391,7 +400,7 @@ def save_provider(
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
-    return _provider_summary(safe_id, doc, validated.api_key_env)
+    return _provider_summary(safe_id, doc, validated.api_key_env, validated.max_output_tokens)
 
 
 def delete_provider(providers_dir: Path, provider_id: str) -> None:

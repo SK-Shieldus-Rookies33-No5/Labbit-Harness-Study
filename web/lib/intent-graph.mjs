@@ -3,7 +3,7 @@ import { isRunId } from "./run-routes.mjs";
 export const INTENT_EVENT_LABELS = Object.freeze({
   intent_scheduled: "예약 기록",
   intent_started: "시작 기록",
-  intent_completed: "완료 기록",
+  intent_completed: "워커 종료 기록",
   intent_skipped: "건너뜀 기록",
 });
 

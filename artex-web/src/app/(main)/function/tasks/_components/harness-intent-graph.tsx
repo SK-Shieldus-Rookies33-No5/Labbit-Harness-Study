@@ -90,6 +90,7 @@ function GraphNodeCard({ node, x, y }: { node: IntentGraphNode; x: number; y: nu
           {summary.stopReason && (
             <span>
               종료 사유 <code className="font-mono">{summary.stopReason}</code>
+              {summary.stopReason === "output_truncated" && " · 출력 한도 도달 · 부분 응답"}
             </span>
           )}
         </small>
