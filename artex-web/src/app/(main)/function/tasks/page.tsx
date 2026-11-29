@@ -35,10 +35,14 @@ function TasksTabs() {
         <HarnessArchiveLink />
       </div>
       <TabsContent value="harness">
-        <HarnessJobsPanel />
+        <HarnessJobsPanel key={params.get("job") ?? "default"} requestedJobId={params.get("job")} />
       </TabsContent>
       <TabsContent value="files">
-        <FileTasks />
+        <FileTasks
+          onImport={(jobId) => {
+            window.history.pushState(null, "", `/function/tasks/?job=${encodeURIComponent(jobId)}`);
+          }}
+        />
       </TabsContent>
     </Tabs>
   );

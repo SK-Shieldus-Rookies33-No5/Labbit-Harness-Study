@@ -1,17 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
+
 import { Button } from "@/components/ui/button";
+import { harnessJobIdFromFile } from "@/lib/file-task-import";
 
 type Task = { file: string; error: true } | {
   file: string; name: string; objective: string; target: string;
   provider: { file: string; model: string } | null;
 };
 
-export function FileTasks() {
+export function FileTasks({ onImport }: { onImport: (jobId: string) => void }) {
   const [tasks, setTasks] = useState<Task[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [importing, setImporting] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     setFailed(false);
@@ -25,6 +29,28 @@ export function FileTasks() {
     load().catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, [refresh]);
+
+  async function importTask(file: string) {
+    const jobId = harnessJobIdFromFile(file);
+    if (!jobId || importing) return;
+    setImporting(file);
+    setImportError(null);
+    try {
+      const response = await fetch(`/api/harness/jobs/${encodeURIComponent(jobId)}`, {
+        credentials: "omit",
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error("invalid job");
+      const job = await response.json();
+      if (job?.job_id !== jobId || job?.schema_version !== "experiment-1") throw new Error("invalid job");
+      onImport(jobId);
+    } catch {
+      setImportError(`${file}: 하네스 작업으로 불러올 수 없습니다. 작업 설정이나 서버 연결을 확인하세요.`);
+    } finally {
+      setImporting(null);
+    }
+  }
+
   return (
     <section className="mx-4 grid gap-3 lg:mx-6">
       <div className="flex items-center justify-between">
@@ -35,6 +61,7 @@ export function FileTasks() {
       {failed ? <p role="alert">파일 목록을 읽지 못했습니다. 로컬 Artex 서버 연결을 확인하세요.</p>
         : tasks === null ? <p role="status">불러오는 중…</p>
         : tasks.length === 0 ? <p>experiments 폴더에 작업 파일이 없습니다.</p> : null}
+      {importError && <p role="alert" className="text-destructive text-sm">{importError}</p>}
       {tasks?.map((task) => "error" in task
         ? <p key={task.file}>{task.file} · 실험 설정을 읽을 수 없습니다.</p>
         : <details key={task.file} className="rounded-md border p-3">
@@ -45,6 +72,16 @@ export function FileTasks() {
               <dt>대상 서버</dt><dd>{task.target}</dd>
               <dt>모델 제공자 파일</dt><dd>{task.provider?.file ?? "연결된 providers 파일 없음"}</dd>
             </dl>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-3"
+              disabled={!harnessJobIdFromFile(task.file) || Boolean(importing)}
+              onClick={() => void importTask(task.file)}
+            >
+              {importing === task.file ? "확인 중…" : "하네스 작업으로 불러오기"}
+            </Button>
           </details>)}
     </section>
   );

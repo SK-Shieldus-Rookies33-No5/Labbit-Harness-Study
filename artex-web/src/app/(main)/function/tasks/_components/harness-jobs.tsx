@@ -97,7 +97,7 @@ function writePendingStart(pending: { jobId: string; startRequestId: string } | 
   }
 }
 
-export function HarnessJobsPanel() {
+export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string | null }) {
   const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
@@ -167,14 +167,15 @@ export function HarnessJobsPanel() {
       setRuns(validRuns);
       setProviders(validProviders);
       setSelectedJobId((prev) =>
-        prev && validJobs.some((j) => j.job_id === prev) ? prev : (validJobs[0]?.job_id ?? ""),
+        prev && validJobs.some((j) => j.job_id === prev) ? prev :
+          (validJobs.find((j) => j.job_id === requestedJobId)?.job_id ?? validJobs[0]?.job_id ?? ""),
       );
     } catch {
       setLoadError("하네스 작업 목록을 불러오는 중 오류가 발생했습니다.");
     } finally {
       setLoading(false);
     }
-  }, [clearAnalysis]);
+  }, [clearAnalysis, requestedJobId]);
 
   React.useEffect(() => {
     const pending = readPendingStart();
@@ -383,6 +384,11 @@ export function HarnessJobsPanel() {
             </Alert>
           )}
           {stopError && <p role="alert" className="text-destructive text-sm">{stopError}</p>}
+          {requestedJobId && selectedJobId === requestedJobId && (
+            <p role="status" className="text-muted-foreground text-sm">
+              파일 작업 {selectedJobId} 선택됨. 실행은 별도로 시작해야 합니다.
+            </p>
+          )}
 
           {jobs.length > 0 && (
             <div className="grid gap-3">
