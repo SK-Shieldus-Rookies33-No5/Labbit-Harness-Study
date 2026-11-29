@@ -246,7 +246,9 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
         ):
             modes.append(("error", error))
             continue
-        fingerprint = _dbms_fingerprint(doc, status, records[start + 1]["request"]["url"], parameter)
+        fingerprint = _dbms_fingerprint(
+            doc, status, records[start + 1]["request"]["url"], parameter
+        )
         if fingerprint is _ECHOED:
             return review(
                 "SUSPECTED_UNCONFIRMED",
