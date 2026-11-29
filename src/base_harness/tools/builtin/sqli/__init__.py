@@ -1,8 +1,4 @@
-"""SQLite JSON API용 오류/입력 검증 프로필. 임의 응답의 SQL 단어로 판정하지 않는다.
-
-DBMS 종류는 서버 보고가 아니라 sqlmap 오류 사전 계열의 특징적 오류 문구 지문으로
-판정한다(`dbms.py`). 시그니처 없는 일반 오류는 실증으로 인정하지 않는다.
-"""
+"""SQLite JSON API용 오류/입력 검증 프로필. 임의 응답의 SQL 단어로 판정하지 않는다."""
 
 import json
 import re
@@ -13,10 +9,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
-from .dbms import DBMS_LABELS, fingerprint_dbms
-
 PROFILE = "GET query / SQLite JSON rows / single-quote error + input validation / 3 sets"
-_ECHOED = ("echoed",)
 
 
 def probe_urls(url: str, parameter: str) -> list[str]:
@@ -119,28 +112,6 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
     ]
 
 
-def _dbms_fingerprint(doc: dict, status: int, url: str, parameter: str):
-    """변조 응답의 error/message 문구에서 DBMS 지문을 찾는다.
-
-    시그니처가 실제 입력 값에 들어가 있으면 반영(에코) 여부를 구별할 수 없어
-    지문이 아니라 표시(`_ECHOED`)를 돌려 판정에서 배제한다.
-    """
-    if status not in (400, 500):
-        return None
-    for field in ("error", "message"):
-        value = doc.get(field)
-        if not isinstance(value, str) or not value:
-            continue
-        found = fingerprint_dbms(value)
-        if not found:
-            continue
-        sent = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True)).get(parameter, "")
-        if found[1].casefold() in sent.casefold():
-            return _ECHOED
-        return found
-    return None
-
-
 def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Finding:
     target = records[0]["request"]["url"]
     evidence = tuple(
@@ -154,9 +125,7 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
         for r in records
     )
 
-    def result(
-        verdict: Verdict, code: str, reason: str, extra_limitations: tuple[str, ...] = ()
-    ) -> Finding:
+    def result(verdict: Verdict, code: str, reason: str) -> Finding:
         return Finding(
             check="sqli",
             verdict=verdict,
@@ -170,7 +139,6 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
                 PROFILE,
                 "PASS는 이 입력과 기법에 한정하며 전체 SQLi 부재를 보장하지 않는다.",
                 "응답 계약을 신뢰하는 로컬 실습 프로필이며 서버 내부 실행 추적은 수집하지 않는다.",
-                *extra_limitations,
             ),
             missing_evidence=(reason,) if verdict == Verdict.REVIEW else (),
             next_checks=("불리언·시간·인증 우회는 별도 계획과 검증기로 확인",),
@@ -231,7 +199,6 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
     if not isinstance(normal, list) or not normal:
         return review("INCOMPLETE_TEST", "정상 업무 기준에 비어 있지 않은 rows 필요")
     modes = []
-    dbms_hit: tuple[str, str] | None = None
     for start in (0, 3, 6):
         for index in (start, start + 2):
             if records[index]["response"]["status"] != 200 or docs[index] != docs[0]:
@@ -245,18 +212,7 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
             and re.fullmatch(r'(unrecognized token: .+|near ".+": syntax error)', error)
         ):
             modes.append(("error", error))
-            continue
-        fingerprint = _dbms_fingerprint(doc, status, records[start + 1]["request"]["url"], parameter)
-        if fingerprint is _ECHOED:
-            return review(
-                "SUSPECTED_UNCONFIRMED",
-                "DBMS 오류 문구가 입력 값에도 보여 반영 여부 결정 불가",
-            )
-        if fingerprint:
-            dbms_hit = fingerprint
-            modes.append((f"dbms:{fingerprint[0]}", fingerprint[1]))
-            continue
-        if status == 400 and doc.get("layer") == "application_validation":
+        elif status == 400 and doc.get("layer") == "application_validation":
             modes.append(("validation", json.dumps(doc, sort_keys=True)))
         elif status == 200 and set(doc) == {"rows"} and doc["rows"] in (normal, []):
             modes.append(("clean", json.dumps(doc, sort_keys=True)))
@@ -269,18 +225,6 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
             Verdict.FAIL,
             "SQLI_REPRODUCED_ERROR_CONTROL",
             "3세트 모두 정상·복원 일치, 단일 따옴표 변조에서 동일 SQLite 파서 오류 재현",
-        )
-    if str(modes[0][0]).startswith("dbms:") and dbms_hit is not None:
-        label = DBMS_LABELS[dbms_hit[0]]
-        return result(
-            Verdict.FAIL,
-            "SQLI_REPRODUCED_ERROR_CONTROL",
-            f"3세트 모두 정상·복원 일치, 단일 따옴표 변조에서 동일 {label} "
-            f"파서 오류 시그니처({modes[0][1]}) 재현",
-            extra_limitations=(
-                f"DBMS 판정: {label} — 응답 오류 문구의 특징 코드 기준(sqlmap 오류 사전 계열), "
-                "서버 자기 보고 아님",
-            ),
         )
     return result(
         Verdict.PASS,
