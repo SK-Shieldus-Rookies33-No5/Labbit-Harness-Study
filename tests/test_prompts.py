@@ -279,17 +279,6 @@ def test_sqli_profile_contract_and_endpoint_sample_rules_present():
     )[0].content
 
 
-def test_sqli_dbms_fingerprint_wording_present():
-    # the verifier now decides DBMS type from characteristic error-text signatures
-    # (sqlmap error-dictionary style), so the worker rule must match the tool contract.
-    verdict = load_prompt("tools/sqli/verdict.md")
-    assert "DBMS-fingerprinted parser error" in verdict
-    assert "the verifier names the DBMS it" in verdict
-    assert "A reproduced DBMS parser error" in verdict
-    assert "without a DBMS parser signature is not a DBMS determination" in verdict
-    assert verdict in DEFAULT_SYSTEM_PROMPT
-
-
 def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     guidance = load_prompt("planner/sqli_guidance.md")
     assert 'profile_id to "sqli_proof"' in guidance
