@@ -14,6 +14,7 @@ const offensive = [
 const system = [
   ["llm", "/system/llm/"],
   ["agents", "/system/agents/"],
+  ["worker-profiles", "/system/worker-profiles/"],
   ["skills", "/system/skills/"],
 ];
 
@@ -22,7 +23,7 @@ function destination(link) {
   return [link.id, link.url];
 }
 
-test("the sidebar exposes the dashboard, Offensive submenu and three System destinations", () => {
+test("the sidebar exposes the dashboard, Offensive submenu and four System destinations", () => {
   const [workspaceGroup, systemGroup] = sidebarItems;
   assert.equal(sidebarItems.length, 2);
   const [dashboardItem, parent] = workspaceGroup.items;
@@ -34,7 +35,7 @@ test("the sidebar exposes the dashboard, Offensive submenu and three System dest
   assert.deepEqual(systemGroup.items.map(destination), system);
 });
 
-test("the search link projection exposes the same nine destinations and omits the Offensive parent", () => {
+test("the search link projection exposes the same destinations and omits the Offensive parent", () => {
   assert.deepEqual(
     getNavigationLinks(sidebarItems).map(({ groupId, link }) => [groupId, ...destination(link)]),
     [...[dashboard, ...offensive].map((item) => [1, ...item]), ...system.map((item) => [2, ...item])],

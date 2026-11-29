@@ -50,6 +50,7 @@ const HARNESS_GET_ROUTES = [
   /^\/providers$/,
   new RegExp(`^/providers/${HARNESS_SAFE_ID}$`),
   /^\/jobs$/,
+  /^\/worker-profiles$/,
   new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`),
   new RegExp(`^/starts/${HARNESS_SAFE_ID}$`),
   /^\/runs$/,

@@ -1,4 +1,15 @@
-import { Activity, Bot, Brain, Bug, LayoutDashboard, type LucideIcon, Network, Sparkles, Target } from "lucide-react";
+import {
+  Activity,
+  Bot,
+  Brain,
+  Bug,
+  IdCard,
+  LayoutDashboard,
+  type LucideIcon,
+  Network,
+  Sparkles,
+  Target,
+} from "lucide-react";
 
 export type NavBadge = "new" | "soon";
 
@@ -64,6 +75,7 @@ export const sidebarItems: NavGroup[] = [
     items: [
       { id: "llm", title: "LLM", url: "/system/llm/", icon: Brain },
       { id: "agents", title: "Agent", url: "/system/agents/", icon: Bot },
+      { id: "worker-profiles", title: "Worker profiles", url: "/system/worker-profiles/", icon: IdCard },
       { id: "skills", title: "Skill", url: "/system/skills/", icon: Sparkles },
     ],
   },

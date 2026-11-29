@@ -93,6 +93,7 @@ from base_harness.ui_pdf import (
     PdfParser,
     pdf_start_error,
 )
+from base_harness.worker_profiles import load_profiles
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
@@ -1489,6 +1490,27 @@ class UiJobService:
             jobs.append(public_job_summary(job_id, cfg, providers_dir=self._providers_dir))
         return {"jobs": jobs, "total": len(jobs)}
 
+    def list_worker_profiles(self) -> dict[str, Any]:
+        try:
+            profiles = load_profiles()
+        except (OSError, ValueError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "invalid_worker_profiles",
+                "Worker profile configuration could not be loaded.",
+            ) from exc
+        return {
+            "profiles": [
+                {
+                    "id": profile.id,
+                    "allowed_tools": profile.allowed_tools,
+                    "private_tools": profile.private_tools,
+                    "skill_paths": profile.skill_paths,
+                }
+                for _, profile in sorted(profiles.items())
+            ],
+        }
+
     def get_job(self, job_id: str) -> dict[str, Any]:
         cfg = load_job(self._experiments_dir, job_id)
         return public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
@@ -2579,6 +2601,12 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, svc.get_provider(m.group(1)))
             if path == "/jobs":
                 return self._send_json(HTTPStatus.OK, svc.list_jobs())
+            if path == "/worker-profiles":
+                if query:
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
+                    )
+                return self._send_json(HTTPStatus.OK, svc.list_worker_profiles())
             if m := _JOB_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.get_job(m.group(1)))
             if m := _START_LOOKUP_RE.fullmatch(path):

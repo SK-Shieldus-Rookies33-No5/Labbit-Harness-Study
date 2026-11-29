@@ -210,6 +210,7 @@
     },
     "item": {
       "agents": "에이전트",
+      "worker-profiles": "워커 프로필",
       "approvals": "승인 기록",
       "asset-intercept": "자산 차단",
       "assets": "자산",
@@ -4453,6 +4454,18 @@
     "offset": "{n}건 이후 조회"
   },
   "Aegis": {
+    "workerProfiles": {
+      "description": "서버에 저장된 워커 프로필의 도구 제한과 연결된 스킬을 확인합니다. 개별 실행에 부여된 권한은 실행 상세에서 확인하세요.",
+      "loading": "워커 프로필을 불러오는 중…",
+      "unavailable": "워커 프로필 설정을 불러올 수 없습니다.",
+      "empty": "등록된 워커 프로필이 없습니다.",
+      "refresh": "새로고침",
+      "tools": "허용 도구",
+      "noProfileFilter": "프로필에서 별도로 제한하지 않음",
+      "privateTools": "전용 도구",
+      "skills": "스킬",
+      "none": "없음"
+    },
     "license": {
       "title": "라이선스",
       "attribution": "Labbit Loop의 메인 화면과 하네스 보관본 뷰어의 일부 UI는 Artex KO Plus(AegisLoop)에서 가져와 수정했습니다. 원본 ARTEX는 Autumn-27, 한국어판 artex-ko는 jiwoochris의 작업입니다.",

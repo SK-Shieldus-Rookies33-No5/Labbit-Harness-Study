@@ -210,6 +210,7 @@
     },
     "item": {
       "agents": "Agent",
+      "worker-profiles": "工作代理配置",
       "approvals": "审批记录",
       "asset-intercept": "资产拦截",
       "assets": "资产",
@@ -4453,6 +4454,18 @@
     "offset": "从 {n} 条之后继续查询"
   },
   "Aegis": {
+    "workerProfiles": {
+      "description": "查看服务器上的工作代理配置、工具限制及关联技能。实际运行的授权请参阅运行详情。",
+      "loading": "正在加载工作代理配置…",
+      "unavailable": "无法加载工作代理配置。",
+      "empty": "没有已登记的工作代理配置。",
+      "refresh": "刷新",
+      "tools": "允许的工具",
+      "noProfileFilter": "配置未额外限制工具",
+      "privateTools": "专用工具",
+      "skills": "技能",
+      "none": "无"
+    },
     "license": {
       "title": "许可证",
       "attribution": "Labbit Loop 主界面和归档查看器的部分界面改编自 Artex KO Plus（AegisLoop）。原版 ARTEX 由 Autumn-27 开发，韩语版 artex-ko 由 jiwoochris 开发。",
