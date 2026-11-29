@@ -13,6 +13,9 @@ URL = "https://fixture.invalid/widgets"
 ROWS = "정상 업무 기준에 비어 있지 않은 rows 필요"
 ND = "not_derivable_from_public_record"
 BAD = "record_evidence_inconsistent"
+UNRESOLVED = {
+    "value": None, "status": "not_derivable", "reason": "original_binding_state_unavailable",
+}
 
 
 def report(n=9):
@@ -83,7 +86,8 @@ def unbind(doc, index=0):
     doc["evidence_snapshots"][index].update(transaction_id="", masked_transaction={})
 
 
-def test_1b_unbound_then_accepted_copy_and_enrichment_are_accounted_separately():
+@pytest.mark.parametrize("proven", (False, True), ids=("transaction-only", "verified-citation"))
+def test_1b_unbound_then_accepted_copy_and_enrichment_are_accounted_separately(proven):
     base = report(8)
     unbind(base)
     base_result, reasons = derive(base)
@@ -102,6 +106,11 @@ def test_1b_unbound_then_accepted_copy_and_enrichment_are_accounted_separately()
     # The accepted outcome explicitly links this snapshot even without a direct link.
     later["binding_outcomes"] = [{**SCOPE, "accepted": True, "vulnerability_id": "v1",
                                   "transaction_id": "c0", "snapshot_id": "rebound"}]
+    if proven:
+        fields = {"field": "/response/body/text", "quote": "omitted-quote"}
+        later["binding_outcomes"][0].update(fields)
+        fixed.update(fields)
+        fixed["masked_transaction"]["response"]["body"]["text"] = '{"items":["omitted-quote"]}'
     later["evidence_snapshots"].append(fixed)
     full = report(10)
     for i in (8, 9):
@@ -117,7 +126,7 @@ def test_1b_unbound_then_accepted_copy_and_enrichment_are_accounted_separately()
     accounting = result["citation_accounting"]
     assert accounting["original_citations"] == {
         "original_evidence_refs_count": 8, "original_unbound_citations_count": 0,
-        "resolved_by_later_revision_count": 1,
+        "resolved_by_later_revision_count": 1 if proven else UNRESOLVED,
         "original_cited_reference_copy_transactions_unique": {"value": 1, "status": "observed"},
     }
     assert accounting["later_enrichment"] == {
@@ -134,6 +143,122 @@ def test_1b_unbound_then_accepted_copy_and_enrichment_are_accounted_separately()
         result, _ = derive(base, broken)
         assert result["findings_classification"][0]["evidence_shape_diagnosis"] == ND
         assert result["citation_accounting"]["original_citations"]["resolved_by_later_revision_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("transaction-only", UNRESOLVED),
+        ("specific", 2),
+        ("field-only", 2),
+        ("one-rejected", 1),
+        ("different-field", 0),
+        ("missing-snapshot", 0),
+        ("no-acceptance", 0),
+        ("original-only", 0),
+        ("invalid-span", 0),
+        ("placeholder", 0),
+    ],
+)
+def test_resolutions_are_attributed_to_individual_original_citations(kind, expected):
+    base = report(1)
+    if kind != "original-only":
+        unbind(base)
+    field = "/response/body/text"
+    terms = ("alpha", "beta") if kind != "placeholder" else ("[masked]", "[redacted]")
+    refs = [{"call_id": "c0", "field": field, "quote": term} for term in terms]
+    if kind == "field-only":
+        refs = [{"call_id": "c0", "field": pointer} for pointer in (field, "/response/status")]
+    finding(base)["evidence"] = refs
+    later = deepcopy(base)
+    later["revision"] = 1
+    later["binding_outcomes"] = []
+    if kind not in ("no-acceptance", "original-only"):
+        for number, ref in enumerate(refs):
+            snap = report(1)["evidence_snapshots"][0]
+            snap["snapshot_id"] = f"accepted-{number}"
+            snap["masked_transaction"]["response"]["body"]["text"] = " ".join(terms)
+            outcome = {
+                **SCOPE, "accepted": True, "vulnerability_id": "v1",
+                "transaction_id": "c0", "snapshot_id": snap["snapshot_id"],
+            }
+            if kind == "one-rejected" and number == 1:
+                later["binding_outcomes"].append(
+                    {**outcome, "accepted": False, "field": field, "quote": ref["quote"]}
+                )
+                # Keep a coarse acceptance distinct from the explicit rejection.
+            elif kind != "transaction-only":
+                selected = {"field": ref["field"], "quote": ref.get("quote", "")}
+                if kind == "different-field":
+                    selected["field"] = "/response/status"
+                outcome.update(selected)
+                snap.update(selected)
+            if kind == "missing-snapshot":
+                outcome["snapshot_id"] = "missing"
+            if kind == "invalid-span":
+                snap["quote_span"] = {"start": 12, "end": 25, "unit": "codepoint"}
+            later["binding_outcomes"].append(outcome)
+            later["evidence_snapshots"].append(snap)
+            if kind == "transaction-only":
+                break
+    result, _ = derive(base, later)
+    citations = result["citation_accounting"]
+    original = citations["original_citations"]
+    assert original["original_evidence_refs_count"] == 2
+    assert original["resolved_by_later_revision_count"] == expected
+    assert citations["later_enrichment"]["auto_or_explicit_added_evidence_refs_count"] == 0
+    if kind == "transaction-only":
+        assert original["original_unbound_citations_count"] == 0
+        assert original["original_cited_reference_copy_transactions_unique"] == {
+            "value": 0, "status": "observed",
+        }
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("proven", 1),
+    ("unrelated-broken-acceptance", UNRESOLVED),
+    ("same-call-broken-acceptance", 0),
+    ("same-call-conflicting-snapshots", UNRESOLVED),
+    ("missing-snapshot-ids", UNRESOLVED),
+])
+def test_resolution_count_distinguishes_invalid_acceptance_from_incomplete_links(kind, expected):
+    base = report(1)
+    unbind(base)
+    fields = {"field": "/response/body/text", "quote": "alpha"}
+    finding(base)["evidence"] = [{"call_id": "c0", **fields}]
+    later = deepcopy(base)
+    later["revision"] = 1
+    snap = report(1)["evidence_snapshots"][0]
+    snap.update(snapshot_id="resolved", **fields)
+    snap["masked_transaction"]["response"]["body"]["text"] = "alpha"
+    later["evidence_snapshots"].append(snap)
+    outcome = {
+        **SCOPE, **fields, "accepted": True, "vulnerability_id": "v1",
+        "transaction_id": "c0", "snapshot_id": "resolved",
+    }
+    later["binding_outcomes"] = [outcome]
+    if kind == "unrelated-broken-acceptance":
+        later["binding_outcomes"].append({**outcome, "transaction_id": "other", "snapshot_id": "missing"})
+    elif kind == "same-call-broken-acceptance":
+        outcome["snapshot_id"] = "missing"
+    elif kind == "same-call-conflicting-snapshots":
+        other = deepcopy(snap)
+        other["snapshot_id"] = "conflicting"
+        other["masked_transaction"]["response"]["body"]["text"] = "beta"
+        later["evidence_snapshots"].append(other)
+        later["binding_outcomes"].append({**outcome, "snapshot_id": "conflicting"})
+    elif kind == "missing-snapshot-ids":
+        del later["vulnerabilities"][0]["snapshot_ids"]
+
+    before = deepcopy((base, later))
+    result, _ = derive(base, later)
+    assert (base, later) == before
+    citations = result["citation_accounting"]
+    original = citations["original_citations"]
+    assert original["original_evidence_refs_count"] == 1
+    assert original["original_unbound_citations_count"] == (0 if kind == "proven" else UNRESOLVED)
+    assert original["resolved_by_later_revision_count"] == expected
+    assert citations["later_enrichment"]["auto_or_explicit_added_evidence_refs_count"] == 0
 
 
 def test_2a_x1_spoof_and_unmatched_share_unknown_producer_without_payloads():

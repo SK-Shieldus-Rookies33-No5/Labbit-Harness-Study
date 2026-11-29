@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from base_harness.types import (
     EngineRunResult,
+    EvidenceSnapshot,
     Finding,
     IncompleteWork,
     RevalidationStatus,
@@ -39,15 +40,45 @@ def has_http_response(
     )
 
 
-def linked_http_evidence(result: EngineRunResult, vuln: VulnerabilityRecord) -> bool:
-    return any(
+def owned_snapshot_transaction(
+    result: EngineRunResult, vuln: VulnerabilityRecord, snap: EvidenceSnapshot,
+) -> bool:
+    """Check the ownership of a transaction linked through the Finding's snapshot IDs."""
+    tx = snap.masked_transaction
+    return (
         snap.snapshot_id in vuln.snapshot_ids
         and snap.run_id == vuln.run_id == result.run_id
         and snap.intent_id == vuln.intent_id
         and snap.worker_run_id == vuln.worker_run_id
         and snap.finding_check == vuln.finding.check
         and snap.finding_target == vuln.finding.target
-        and any(ref.call_id == snap.call_id for ref in vuln.finding.evidence)
+        and isinstance(tx, Mapping)
+        and tx.get("transaction_id", snap.transaction_id) == snap.transaction_id
+        and (
+            tx.get("run_id", snap.worker_run_id) == snap.worker_run_id
+            # Proxy records carry the enclosing run and both correlation IDs.
+            or (
+                tx.get("run_id") == snap.run_id
+                and tx.get("worker_run_id") == snap.worker_run_id
+                and tx.get("intent_id") == snap.intent_id
+            )
+        )
+        and sum(item.snapshot_id == snap.snapshot_id for item in result.evidence_snapshots) == 1
+    )
+
+
+def owned_snapshot(
+    result: EngineRunResult, vuln: VulnerabilityRecord, snap: EvidenceSnapshot,
+) -> bool:
+    """Check that a Finding cites the stored snapshot independently of response availability."""
+    return any(ref.call_id == snap.call_id for ref in vuln.finding.evidence) and (
+        owned_snapshot_transaction(result, vuln, snap)
+    )
+
+
+def linked_http_evidence(result: EngineRunResult, vuln: VulnerabilityRecord) -> bool:
+    return any(
+        owned_snapshot(result, vuln, snap)
         and has_http_response(
             snap.masked_transaction,
             worker_run_id=snap.worker_run_id, transaction_id=snap.transaction_id,

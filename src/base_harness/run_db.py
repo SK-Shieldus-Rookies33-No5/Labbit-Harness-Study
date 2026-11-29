@@ -203,6 +203,87 @@ def validate_revision_traffic_schema(db):
         raise RevisionReadError(422, "revision_unreadable") from exc
 
 
+def verified_revision_decision(
+    db: sqlite3.Connection,
+    run: str,
+    revision: int,
+    head: int,
+    ruleset: str | None,
+    report_doc: dict,
+    *,
+    embedded_required: bool = False,
+) -> dict | None:
+    """Read the unprojected v2 decision from the caller's publication snapshot.
+
+    A publication without a ledger has no decision. With a ledger, only the head
+    may omit its embedded decision when the caller permits that legacy format.
+    """
+    from base_harness.redaction import sanitize_output
+    from base_harness.report.revision_view import _decode_json, _json_equal
+    from base_harness.types import EngineStopReason, ObjectiveOutcome, RunLifecycleStatus
+
+    tables = {
+        name
+        for (name,) in db.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type='table' "
+            "AND name IN ('runs','decisions','receipts','alerts')"
+        )
+    }
+    embedded = report_doc.get("settlement")
+    if not tables and ruleset is None and embedded is None:
+        return None
+    if not {"runs", "decisions"} <= tables:
+        raise RevisionReadError(422, "revision_unreadable")
+
+    embedded_id = None
+    if "settlement" in report_doc:
+        if not isinstance(embedded, dict):
+            raise RevisionReadError(422, "revision_unreadable")
+        embedded_id = embedded.get("id")
+        if not isinstance(embedded_id, str) or not embedded_id:
+            raise RevisionReadError(422, "revision_unreadable")
+    elif embedded_required or revision != head:
+        raise RevisionReadError(422, "revision_unreadable")
+
+    pointer = "current" if revision == head else "NULL"
+    owners = db.execute(f"SELECT run, {pointer} FROM main.runs LIMIT 2").fetchall()
+    if not owners:
+        raise RevisionReadError(422, "revision_unreadable")
+    if len(owners) != 1 or owners[0][0] != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    key = owners[0][1] if revision == head else embedded_id
+    if not isinstance(key, str) or not key or (embedded_id is not None and key != embedded_id):
+        raise RevisionReadError(422, "revision_unreadable")
+
+    validate_revision_traffic_schema(db)
+    rows = db.execute(
+        "SELECT id, run, CAST(body AS BLOB) FROM main.decisions WHERE id=? COLLATE BINARY LIMIT 2",
+        (key,),
+    ).fetchall()
+    if len(rows) != 1 or rows[0][0] != key or not isinstance(rows[0][2], bytes):
+        raise RevisionReadError(422, "revision_unreadable")
+    _, row_run, raw_body = rows[0]
+    if row_run != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    decision = _decode_json(raw_body)
+    if (
+        decision.get("id") != key
+        or decision.get("run") != run
+        or decision.get("version") != (V2_RULESET if ruleset is None else ruleset)
+    ):
+        raise RevisionReadError(422, "revision_unreadable")
+    try:
+        status = RunLifecycleStatus(decision["status"])
+        EngineStopReason(decision["stop_reason"])
+        ObjectiveOutcome(decision["objective_outcome"])
+        matches = embedded is None or _json_equal(embedded, sanitize_output(decision))
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise RevisionReadError(422, "revision_unreadable") from exc
+    if not status.is_terminal or not matches:
+        raise RevisionReadError(422, "revision_unreadable")
+    return decision
+
+
 # Retrospective review is deliberately independent of RunDB.connect and the
 # operator/detail APIs. These values are constructed only in trusted host code.
 REVIEW_OPERATIONS = ("capture", "summary", "events", "revisions")
@@ -896,6 +977,50 @@ def _bounded(data, limit):
     return data
 
 
+def _decode_public_run_result(doc, run, path):
+    """Rehydrate the public value objects from a selected report document."""
+    from dataclasses import fields, is_dataclass
+    from enum import Enum
+    from functools import cache
+    from types import UnionType
+    from typing import Any, get_args, get_origin, get_type_hints
+
+    from base_harness.types import EngineRunResult
+
+    @cache
+    def hints(cls):
+        return get_type_hints(cls)
+
+    def decode(cls, raw):
+        if cls is Any or raw is None:
+            return raw
+        if get_origin(cls) is UnionType:
+            return decode(get_args(cls)[0], raw)
+        if get_origin(cls) is tuple:
+            return tuple(decode(get_args(cls)[0], item) for item in raw)
+        if is_dataclass(cls):
+            return cls(
+                **{
+                    f.name: decode(hints(cls)[f.name], raw[f.name])
+                    for f in fields(cls)
+                    if f.name in raw
+                }
+            )
+        return cls(raw) if isinstance(cls, type) and issubclass(cls, Enum) else raw
+
+    if doc["run_id"] != run:
+        raise ValueError("wrong report run")
+    for row in doc["state"].get("summaries", []):
+        row.setdefault("final_text", "")
+    doc.update(
+        reports={"run_db": str(path)},
+        exports=[],
+        worker_artifacts={},
+        events_path=str(path),
+    )
+    return decode(EngineRunResult, doc)
+
+
 class RunReportNotPublished(KeyError):
     """The archive exists and its current publication head is empty."""
 
@@ -929,6 +1054,9 @@ class RunDB:
             _revision_path_stat(parent, stat.S_ISDIR)
             for parent in reversed(self.path.absolute().parents)
         ]
+        for suffix in ("-wal", "-shm", "-journal"):
+            with suppress(FileNotFoundError):
+                _revision_path_stat(Path(f"{self.path}{suffix}"), stat.S_ISREG)
         try:
             identity.append(_revision_path_stat(self.path, stat.S_ISREG))
         except FileNotFoundError:
@@ -938,36 +1066,47 @@ class RunDB:
                 _revision_path_stat(revisions / "report.history.json", stat.S_ISREG)
                 raise RevisionReadError(501, "revision_unavailable") from None
             raise
-        for suffix in ("-wal", "-shm", "-journal"):
-            with suppress(FileNotFoundError):
-                _revision_path_stat(Path(f"{self.path}{suffix}"), stat.S_ISREG)
         return identity
 
     @contextmanager
-    def revision_snapshot(self, run, *, consider_legacy=False):
+    def revision_snapshot(
+        self, run, *, consider_legacy=False, _defer_unpublished_approval=False
+    ):
         """Read the SQLite publication registration without opening revision directories."""
         try:
             path_identity = self._check_revision_path(legacy_available=consider_legacy)
-            with self.connect(private_read=True) as db:
-                if not db.in_transaction:
-                    db.execute("BEGIN")
-                _, head = archive_revision_head(db, run)
-                ruleset = sqlite_revision_ruleset(db, expected_run=run)
-                if ruleset not in (None, V2_RULESET, APPROVAL_WORKFLOW_VERSION):
-                    raise RevisionReadError(422, "revision_schema_unsupported")
-                if head is None and ruleset == APPROVAL_WORKFLOW_VERSION:
-                    check_unpublished_approval(db, run)
-                registered = db.execute(
-                    "SELECT revision FROM main.public_reports ORDER BY revision DESC LIMIT 1"
-                ).fetchone()
-                expected = None if head is None else (head,)
-                if registered != expected or (
-                    registered is not None and type(registered[0]) is not int
-                ):
-                    raise RevisionReadError(422, "revision_unreadable")
-                yield db, ruleset, head
-            if self._check_revision_path() != path_identity:
-                raise TrafficStoreBusy("archive replaced during report read")
+            try:
+                with self.connect(private_read=True) as db:
+                    if not db.in_transaction:
+                        db.execute("BEGIN")
+                    _, head = archive_revision_head(db, run)
+                    ruleset = sqlite_revision_ruleset(db, expected_run=run)
+                    if ruleset not in (None, V2_RULESET, APPROVAL_WORKFLOW_VERSION):
+                        raise RevisionReadError(422, "revision_schema_unsupported")
+                    # An in-memory run may have settled just before publication.
+                    if (
+                        head is None
+                        and ruleset == APPROVAL_WORKFLOW_VERSION
+                        and not _defer_unpublished_approval
+                    ):
+                        check_unpublished_approval(db, run)
+                    registered = db.execute(
+                        "SELECT revision FROM main.public_reports ORDER BY revision DESC LIMIT 1"
+                    ).fetchone()
+                    expected = None if head is None else (head,)
+                    if registered != expected or (
+                        registered is not None and type(registered[0]) is not int
+                    ):
+                        raise RevisionReadError(422, "revision_unreadable")
+                    yield db, ruleset, head
+            finally:
+                # A verification failure is meaningful only for the same archive.
+                try:
+                    current_identity = self._check_revision_path()
+                except FileNotFoundError as exc:
+                    raise TrafficStoreBusy("archive replaced during report read") from exc
+                if current_identity != path_identity:
+                    raise TrafficStoreBusy("archive replaced during report read")
         except _UnsafeRunDatabasePath as exc:
             raise RevisionReadError(403, "unsafe_revision_path") from exc
         except FileNotFoundError as exc:
@@ -1593,35 +1732,6 @@ class RunDB:
 
     def result(self, run, *, revision=None, _db=None):
         """Rehydrate only public value objects; never restore executable workers or file handles."""
-        from dataclasses import fields, is_dataclass
-        from enum import Enum
-        from functools import cache
-        from types import UnionType
-        from typing import Any, get_args, get_origin, get_type_hints
-
-        from base_harness.types import EngineRunResult
-
-        @cache
-        def hints(cls):
-            return get_type_hints(cls)
-
-        def decode(cls, raw):
-            if cls is Any or raw is None:
-                return raw
-            if get_origin(cls) is UnionType:
-                return decode(get_args(cls)[0], raw)
-            if get_origin(cls) is tuple:
-                return tuple(decode(get_args(cls)[0], item) for item in raw)
-            if is_dataclass(cls):
-                return cls(
-                    **{
-                        f.name: decode(hints(cls)[f.name], raw[f.name])
-                        for f in fields(cls)
-                        if f.name in raw
-                    }
-                )
-            return cls(raw) if isinstance(cls, type) and issubclass(cls, Enum) else raw
-
         # Select report and verdict from the same read snapshot. A past revision
         # must never borrow a later operator correction from the current head.
         with (self.connect() if _db is None else nullcontext(_db)) as db:
@@ -1654,17 +1764,7 @@ class RunDB:
             doc["settlement"] = json.loads(decision[0])
             doc["status"] = doc["settlement"]["status"]
             doc["stop_reason"] = doc["settlement"]["stop_reason"]
-        if doc["run_id"] != run:
-            raise ValueError("wrong report run")
-        for row in doc["state"].get("summaries", []):
-            row.setdefault("final_text", "")
-        doc.update(
-            reports={"run_db": str(self.path)},
-            exports=[],
-            worker_artifacts={},
-            events_path=str(self.path),
-        )
-        return decode(EngineRunResult, doc)
+        return _decode_public_run_result(doc, run, self.path)
 
     def backup(self, destination):
         """Atomically install a consistent SQLite backup; never replace existing files."""

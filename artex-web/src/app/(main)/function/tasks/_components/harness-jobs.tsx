@@ -545,6 +545,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           setPermissions(Array.isArray(permsJson.records) ? permsJson.records : []);
           setPermissionEvents(Array.isArray(permsJson.events) ? permsJson.events : []);
           setPermissionsTruncated(permsJson.events_truncated === true);
+          setPermissionsError(null);
         } else {
           setPermissions([]);
           setPermissionEvents([]);

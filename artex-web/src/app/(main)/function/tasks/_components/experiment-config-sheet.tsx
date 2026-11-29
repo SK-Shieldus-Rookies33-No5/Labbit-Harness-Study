@@ -413,9 +413,10 @@ export function ExperimentConfigSheet({
                       step="any"
                       placeholder={key === "run_wait_s" ? "자동(run_s+60)" : "null"}
                       defaultValue={
-                        job?.timeouts?.[String(key)] !== undefined && job?.timeouts?.[String(key)] !== null
-                          ? String(job.timeouts[String(key)])
-                          : String(defVal)
+                        (key === "run_s" || key === "planner_round_s" || key === "request_s") &&
+                        job?.timeouts?.[key] === null
+                          ? ""
+                          : String(job?.timeouts?.[String(key)] ?? defVal)
                       }
                     />
                   </Field>

@@ -11,10 +11,10 @@ from .json_reporter import JsonReporter
 from .markdown_reporter import MarkdownReporter
 
 
-def _stored_transactions(path: Path | None, run_id: str) -> dict[str, Mapping[str, Any]]:
+def _stored_transactions(path: Path | None, run_id: str) -> dict[str, Mapping[str, Any] | None]:
     if path is None:
         return {}
-    records: dict[str, Mapping[str, Any]] = {}
+    records: dict[str, Mapping[str, Any] | None] = {}
     try:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
@@ -26,7 +26,7 @@ def _stored_transactions(path: Path | None, run_id: str) -> dict[str, Mapping[st
                     continue
                 transaction_id = record.get("transaction_id")
                 if isinstance(transaction_id, str) and transaction_id:
-                    records[transaction_id] = record
+                    records[transaction_id] = None if transaction_id in records else record
     except OSError:
         return {}
     return records

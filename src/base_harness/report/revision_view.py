@@ -8,17 +8,24 @@ import os
 import re
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from base_harness.errors import RevisionReadError
+from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.original_receipts import reference_record
 from base_harness.redaction import sanitize_output
 from base_harness.run_db import (
     APPROVAL_WORKFLOW_VERSION,
+    MAX_EVENT,
+    MAX_REPORT,
+    RunDB,
+    _UnsafeRunDatabasePath,
+    _validate_json_verdict,
     sqlite_revision_ruleset,
+    verified_revision_decision,
 )
+from base_harness.types import ObjectiveOutcome
 
 from .exporter import EXPORT_SCHEMA_VERSION
 from .reporter import (
@@ -168,7 +175,12 @@ def _filename(run_dir: Path, revision: int, registered: Any) -> str:
     return name
 
 
-def _citation(snapshot: dict) -> dict:
+def _empty_snapshot(snapshot: dict) -> bool:
+    transaction = snapshot.get("masked_transaction")
+    return snapshot.get("transaction_id") == "" or not isinstance(transaction, dict) or not transaction
+
+
+def _citation(snapshot: dict, *, empty: bool) -> dict:
     field = snapshot.get("field", "")
     quote = snapshot.get("quote", "")
     if not isinstance(field, str) or not isinstance(quote, str):
@@ -189,6 +201,9 @@ def _citation(snapshot: dict) -> dict:
         result["quote_span"] = {k: span.get(k) for k in ("start", "end", "unit")}
     elif span is not None:
         raise _invalid()
+    if empty:
+        result.update(quote_check=_UNKNOWN, quote_span=None)
+        return result
     if not quote:
         result["quote_check"] = "observation_only"
         return result
@@ -230,11 +245,13 @@ def _citation(snapshot: dict) -> dict:
 
 
 def _state(
-    revision: int, snapshots: list[dict], rejected: list[dict], search: Any
+    revision: int, snapshots: list[dict], rejected: list[dict], search: Any, empty_ids: set[str]
 ) -> tuple[str, str | None]:
     if revision == 0:
         return _UNKNOWN, None
-    checks = {s["quote_check"] for s in snapshots}
+    checks = {s["quote_check"] for s in snapshots if s["snapshot_id"] not in empty_ids}
+    if snapshots and not checks:
+        return _UNKNOWN, None
     if "verified" in checks:
         return "quote_verified", None
     if checks == {"observation_only"}:
@@ -273,7 +290,9 @@ def _state(
     return _UNKNOWN, None
 
 
-def _prepare_owned_records(document: dict, run_id: str) -> None:
+def _prepare_owned_records(
+    document: dict, run_id: str, *, allow_empty_slots: bool = False
+) -> None:
     state = document.get("state")
     if isinstance(state, dict) and state.get("run_id", run_id) != run_id:
         raise RevisionReadError(500, "cross_run_evidence")
@@ -310,8 +329,15 @@ def _prepare_owned_records(document: dict, run_id: str) -> None:
             if key == "evidence_snapshots":
                 transaction = row.get("masked_transaction", {})
                 if not isinstance(transaction, dict):
+                    if allow_empty_slots:
+                        row["masked_transaction"] = {}
+                        continue
                     raise _invalid()
-                if transaction.get("run_id", run_id) != run_id:
+                # Tool records are scoped to the snapshot's worker. Proxy and older
+                # records can carry the enclosing run ID or omit the field.
+                transaction_run = transaction.get("run_id", run_id)
+                worker = row.get("worker_run_id", "")
+                if transaction_run != run_id and not (worker.strip() and transaction_run == worker):
                     raise RevisionReadError(500, "cross_run_evidence")
             if key == "revalidation_history" and row.get("fresh_snapshot") is not None:
                 _prepare_owned_records({"evidence_snapshots": [row["fresh_snapshot"]]}, run_id)
@@ -372,17 +398,13 @@ def _verified_original_reference(raw, run_id, receipt_public_key):
 
 
 def _view(
-    data: bytes,
+    raw: dict,
     meta: dict,
     loaded: bool,
     item_id: str | None,
     expand_items: bool,
-    receipt_public_key: bytes | None,
 ) -> dict:
     revision, run_id = meta["revision"], meta["run_id"]
-    raw = _decode_json(data)
-    expected = _validate_revision_identity(raw, run_id, revision)
-    _verified_original_reference(raw, run_id, receipt_public_key)
     _strings(
         raw,
         "note",
@@ -395,12 +417,12 @@ def _view(
     )
     if "incomplete_work" in raw:
         _objects(raw["incomplete_work"])
-    _prepare_owned_records(raw, run_id)
     report = sanitize_output(raw)
     report.setdefault("original_evidence", {"status": "legacy_unknown", "ids": []})
     vulns = _index(_objects(report.get("vulnerabilities")), "vulnerability_id")
     snaps = _index(_objects(report.get("evidence_snapshots")), "snapshot_id")
-    citations_by_id = {sid: _citation(snap) for sid, snap in snaps.items()}
+    empty_ids = {sid for sid, snap in snaps.items() if _empty_snapshot(snap)}
+    citations_by_id = {sid: _citation(snap, empty=sid in empty_ids) for sid, snap in snaps.items()}
     ambiguous = {
         sid for sid, citation in citations_by_id.items() if citation["quote_check"] == "ambiguous"
     }
@@ -448,7 +470,7 @@ def _view(
         elif not isinstance(search, dict):
             raise _invalid()
         refused = rejected.get(vid, [])
-        state, reason = _state(revision, citations, refused, search)
+        state, reason = _state(revision, citations, refused, search, empty_ids)
         if state == "no_match_complete" and (
             type(outcome.get("discovered_count")) is not int or outcome["discovered_count"] != 0
         ):
@@ -477,7 +499,7 @@ def _view(
     return {
         "run_id": run_id,
         "revision": revision,
-        "schema_version": expected,
+        "schema_version": raw["schema_version"],
         "run_loaded": loaded,
         "created_at": report.get("generated_at", sanitize_output(meta.get("created_at", _UNKNOWN))),
         "note": report.get("note", sanitize_output(meta.get("note", _UNKNOWN))),
@@ -523,12 +545,19 @@ def load_archive_revision_history(archive):
     with _sqlite_revision_snapshot(archive) as (db, ruleset):
         if ruleset == APPROVAL_WORKFLOW_VERSION:
             return read_approval_revision_history(db)
-    rows = archive.history(archive.run_id())
+        archive.identity(db)
+        rows = _sqlite_revision_metas(db)
     return {"current_revision": rows[-1]["revision"] if rows else None, "revisions": rows}
 
 
-def verified_archive_report(data, raw_meta, run_id, revision, receipt_public_key):
-    """Check the registered SQLite JSON's identity, provenance and original reference."""
+def _sqlite_revision_metas(db):
+    return [
+        json.loads(raw)
+        for (raw,) in db.execute("SELECT meta FROM main.public_reports ORDER BY revision")
+    ]
+
+
+def _verified_revision_meta(raw_meta, run_id, revision):
     if raw_meta is None:
         raise _invalid()
     meta = _decode_json(raw_meta)
@@ -537,11 +566,114 @@ def verified_archive_report(data, raw_meta, run_id, revision, receipt_public_key
     ):
         raise RevisionReadError(409, "revision_identity_mismatch")
     _strings(meta, "created_at", "note")
-    raw = _decode_json(data)
+    return meta
+
+
+def _verify_revision_document(raw, run_id, revision, receipt_public_key, *, allow_empty_slots=False):
     _validate_revision_identity(raw, run_id, revision)
     reference = _verified_original_reference(raw, run_id, receipt_public_key)
-    _prepare_owned_records(raw, run_id)
-    return raw, reference
+    _prepare_owned_records(raw, run_id, allow_empty_slots=allow_empty_slots)
+    return reference
+
+
+def verified_archive_report(data, raw_meta, run_id, revision, receipt_public_key):
+    """Check the registered SQLite JSON's identity, provenance and original reference."""
+    _verified_revision_meta(raw_meta, run_id, revision)
+    raw = _decode_json(data)
+    return raw, _verify_revision_document(raw, run_id, revision, receipt_public_key)
+
+
+@contextmanager
+def _selected_revision_snapshot(archive, run_id):
+    with ExitStack() as stack:
+        try:
+            snapshot = stack.enter_context(archive.revision_snapshot(run_id))
+        except RevisionReadError as exc:
+            if exc.code not in ("revision_unreadable", "revision_identity_mismatch"):
+                raise
+            # Approval reads historically validate the selected revision and its
+            # ancestors, even when a later registration or the run row is damaged.
+            try:
+                path_identity = archive._check_revision_path()
+                try:
+                    with _sqlite_revision_snapshot(archive) as (db, ruleset):
+                        if ruleset != APPROVAL_WORKFLOW_VERSION:
+                            raise exc
+                        yield db, ruleset, None
+                finally:
+                    if archive._check_revision_path() != path_identity:
+                        raise TrafficStoreBusy("archive replaced during report read")
+            except FileNotFoundError as missing:
+                raise TrafficStoreBusy("archive replaced during report read") from missing
+            except _UnsafeRunDatabasePath as unsafe:
+                raise RevisionReadError(403, "unsafe_revision_path") from unsafe
+        else:
+            yield snapshot
+
+
+def _selected_sqlite_view(
+    archive,
+    run_id,
+    revision,
+    item_id,
+    loaded,
+    input_limit,
+    expand_items,
+    receipt_public_key,
+):
+    from .approval_revision_read import read_approval_revision_view
+
+    try:
+        with _selected_revision_snapshot(archive, run_id) as (db, ruleset, head):
+            if ruleset == APPROVAL_WORKFLOW_VERSION:
+                return read_approval_revision_view(
+                    db,
+                    run_id,
+                    revision,
+                    item_id,
+                    loaded,
+                    input_limit,
+                    expand_items=expand_items,
+                )
+            if head is None or revision > head:
+                raise RevisionReadError(404, "revision_not_found")
+            limit = MAX_REPORT if input_limit is None else min(input_limit, MAX_REPORT)
+            row = db.execute(
+                "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
+                "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
+                "CASE WHEN typeof(json)='blob' THEN length(json) END "
+                "FROM main.public_reports WHERE revision=?",
+                (MAX_EVENT, limit, revision),
+            ).fetchone()
+            if row is None:
+                raise RevisionReadError(404, "revision_not_found")
+            raw_meta, data, size = row
+            if size is not None and size > limit:
+                raise RevisionReadError(413, "export_too_large")
+            if data is None:
+                raise _invalid()
+            try:
+                meta = _verified_revision_meta(raw_meta, run_id, revision)
+                raw = _decode_json(data)
+                _verify_revision_document(
+                    raw, run_id, revision, receipt_public_key, allow_empty_slots=True
+                )
+                decision = verified_revision_decision(db, run_id, revision, head, ruleset, raw)
+                if decision is not None:
+                    outcome = ObjectiveOutcome(decision["objective_outcome"])
+                    _validate_json_verdict(raw, decision, outcome)
+                    if any(
+                        key in raw and raw[key] != decision[key]
+                        for key in ("status", "stop_reason")
+                    ):
+                        raise _invalid()
+                return _view(raw, meta, loaded, item_id, expand_items)
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise _invalid() from exc
+    except RevisionReadError as exc:
+        if exc.code == "run_not_found":
+            raise FileNotFoundError from exc
+        raise
 
 
 def load_revision_view(
@@ -560,30 +692,48 @@ def load_revision_view(
 ) -> dict:
     """Read only the manifest and the registered local archive, through pinned directory FDs."""
     try:
-        from base_harness.run_db import MAX_REPORT, NAME, RunDB
+        from base_harness.run_db import NAME
 
         from .approval_revision_read import read_approval_revision_view
 
         path = Path(".") if run_fd is not None else run_dir
-        from contextlib import ExitStack
-
         with ExitStack() as stack:
             parent = stack.enter_context(open_directory(path, parent_fd=run_fd))
             archive = RunDB(archive_path or run_dir / NAME, standalone=standalone)
             legacy_dir = None
-            if archive.path.exists():
+            if archive.path.exists() or archive.path.is_symlink():
+                if revision is not None:
+                    return _selected_sqlite_view(
+                        archive,
+                        run_id,
+                        revision,
+                        item_id,
+                        loaded,
+                        input_limit,
+                        expand_items,
+                        receipt_public_key,
+                    )
                 with _sqlite_revision_snapshot(archive) as (db, ruleset):
                     if ruleset == APPROVAL_WORKFLOW_VERSION:
                         return read_approval_revision_view(
-                            db, run_id, revision, item_id, loaded, input_limit,
+                            db,
+                            run_id,
+                            revision,
+                            item_id,
+                            loaded,
+                            input_limit,
                             expand_items=expand_items,
                         )
-                history = {
-                    "run_id": archive.run_id(),
-                    "schema_version": REPORT_HISTORY_SCHEMA_VERSION,
-                    "revisions": archive.history(run_id),
-                }
+                    if archive.identity(db) != run_id:
+                        raise RevisionReadError(409, "revision_identity_mismatch")
+                    history = {
+                        "run_id": run_id,
+                        "schema_version": REPORT_HISTORY_SCHEMA_VERSION,
+                        "revisions": _sqlite_revision_metas(db),
+                    }
             else:
+                if archive_path is not None:
+                    raise FileNotFoundError
                 # Read-only compatibility for previously registered historical files. These
                 # bytes are never consumed by publishing or SQLite backup.
                 legacy_dir = stack.enter_context(
@@ -610,19 +760,11 @@ def load_revision_view(
                 if revision not in metas:
                     raise RevisionReadError(404, "revision_not_found")
                 meta = metas[revision]
-                return _view(
-                    archive.report(
-                        run_id, "json", revision, limit=input_limit or MAX_REPORT,
-                        validate_traffic=True,
-                    )
-                    if legacy_dir is None
-                    else _archive_bytes(legacy_dir, run_dir, meta, input_limit),
-                    meta,
-                    loaded,
-                    item_id,
-                    expand_items,
-                    receipt_public_key,
+                raw = _decode_json(_archive_bytes(legacy_dir, run_dir, meta, input_limit))
+                _verify_revision_document(
+                    raw, run_id, revision, receipt_public_key, allow_empty_slots=True
                 )
+                return _view(raw, meta, loaded, item_id, expand_items)
             rows = []
             for number in sorted(metas):
                 meta = metas[number]

@@ -34,7 +34,9 @@ from base_harness.run_db import (
     MAX_REPORT,
     RunDB,
     RunReportNotPublished,
+    archive_revision_head,
     sqlite_revision_ruleset,
+    verified_revision_decision,
 )
 from base_harness.server import ServerConfig
 from base_harness.server.readonly import LocalReadOnlyRunServer, is_readable_run_id
@@ -198,6 +200,10 @@ def _read_portable_attachment(
                 content, run_id, revision, detailed=detailed,
                 correction=public_decision if corrected else None,
             )
+        # Preserve the portable verifier's established invalid_export errors above.
+        # Validate the selected row's identity while its key and pointer are available.
+        _, head = archive_revision_head(db, run_id)
+        verified_revision_decision(db, run_id, revision, head, ruleset, report)
         return result
 
     return content, load_result, ref

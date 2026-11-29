@@ -1279,6 +1279,14 @@ class PlannerRoundFailure:
 
 
 @dataclass(frozen=True, slots=True)
+class RunOperationResult:
+    """A post-run result and the optional report revision captured with it."""
+
+    result: EngineRunResult
+    revision: Any | None = None
+
+
+@dataclass(frozen=True)
 class EngineRunResult:
     """반복 탐색 엔진 실행 전체 결과."""
 

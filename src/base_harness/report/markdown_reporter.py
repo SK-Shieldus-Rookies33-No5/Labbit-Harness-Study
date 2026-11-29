@@ -27,7 +27,7 @@ class MarkdownReporter:
     def render(
         self,
         result: RunResult,
-        masked_transactions: Mapping[str, Mapping[str, Any]] | None = None,
+        masked_transactions: Mapping[str, Mapping[str, Any] | None] | None = None,
     ) -> str:
         lines = ["# 취약점 점검 보고서", ""]
         if result.stop_reason != StopReason.COMPLETED:
@@ -75,6 +75,9 @@ class MarkdownReporter:
                 lines.append("  - 이 판정에 연결된 저장 HTTP 증거 없음")
             for ref in finding.evidence:
                 tx = (masked_transactions or {}).get(ref.call_id)
+                if tx is None and masked_transactions and ref.call_id in masked_transactions:
+                    lines.append(f"  - {_cell(ref.call_id)}: 저장된 HTTP 기록 없음 (거래 ID 중복)")
+                    continue
                 lines.extend(
                     render_http_evidence_lines(
                         ref.call_id, tx, field=ref.field, quote=ref.quote
@@ -126,9 +129,10 @@ class MarkdownReporter:
             lines.append("- 증거:")
             for ref in finding.evidence:
                 lines.append(f"  - {_cell(ref.call_id)} — {_cell(mask_export_text(ref.note))}")
-                if ref.quote and ref.call_id not in (masked_transactions or {}):
+                if ref.quote and not masked_transactions:
                     lines.append(
-                        f"    - 인용 `{_cell(ref.field)}`: {_cell(ref.quote, redact_paths=False)}"
+                        f"    - 제출 인용 (저장 기록 없음) `{_cell(ref.field)}`: "
+                        f"{_cell(ref.quote, redact_paths=False)}"
                     )
             if not finding.evidence:
                 lines.append("  - 없음")

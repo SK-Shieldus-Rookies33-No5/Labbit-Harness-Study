@@ -44,12 +44,14 @@ from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import read_verified_approval_revision
 from base_harness.report.publication_markdown import validate_v2_publication_markdown
 from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
-from base_harness.report.revision_view import _json_equal, verified_archive_report
+from base_harness.report.revision_view import verified_archive_report
 from base_harness.run_db import (
     APPROVAL_WORKFLOW_VERSION,
     MAX_EVENT,
+    MAX_REPORT,
     RunDB,
     RunReportNotPublished,
+    verified_revision_decision,
 )
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_plan import (
@@ -61,6 +63,7 @@ from base_harness.run_plan import (
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.types import (
+    EngineStopReason,
     ExplorationState,
     ObjectiveOutcome,
     ObjectiveSpec,
@@ -68,7 +71,6 @@ from base_harness.types import (
     RunSnapshot,
     ScopeSpec,
     StopReason,
-    to_jsonable,
 )
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -237,8 +239,9 @@ def _atomic_write_json(target: Path, document: Mapping[str, Any]) -> None:
         raise
 
 
-def _provider_summary(provider_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
-    api_key_env = str(raw["api_key_env"])
+def _provider_summary(
+    provider_id: str, raw: Mapping[str, Any], api_key_env: str
+) -> dict[str, Any]:
     reasoning = raw.get("reasoning")
     summary: dict[str, Any] = {
         "provider_id": provider_id,
@@ -253,7 +256,9 @@ def _provider_summary(provider_id: str, raw: Mapping[str, Any]) -> dict[str, Any
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
     }
-    return sanitize_output(summary)
+    public = sanitize_output(summary)
+    public["api_key_env"] = api_key_env
+    return public
 
 
 def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
@@ -275,10 +280,12 @@ def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
             api_key_env = raw.get("api_key_env")
             if not isinstance(api_key_env, str) or not api_key_env.strip():
                 continue
-            load_model_config(path, {api_key_env: "validation-placeholder"})
+            validated = load_model_config(path, {api_key_env: "validation-placeholder"})
+            if validated.api_key_env != api_key_env:
+                continue
         except (ConfigError, OSError, ValueError):
             continue
-        items.append(_provider_summary(provider_id, raw))
+        items.append(_provider_summary(provider_id, raw, validated.api_key_env))
     return items
 
 
@@ -293,12 +300,14 @@ def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or not isinstance(raw.get("api_key_env"), str):
             raise ConfigError("invalid provider-1 document")
-        load_model_config(path, {raw["api_key_env"]: "validation-placeholder"})
+        validated = load_model_config(path, {raw["api_key_env"]: "validation-placeholder"})
+        if validated.api_key_env != raw["api_key_env"]:
+            raise ConfigError("provider environment variable name changed during validation")
     except (ConfigError, OSError, ValueError) as exc:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_provider_config", "provider is invalid"
         ) from exc
-    return _provider_summary(safe_id, raw)
+    return _provider_summary(safe_id, raw, validated.api_key_env)
 
 
 def save_provider(
@@ -367,7 +376,9 @@ def save_provider(
             stream.flush()
         env_name = doc.get("api_key_env")
         placeholder = {env_name: "validation-placeholder"} if isinstance(env_name, str) else {}
-        load_model_config(tmp_path, placeholder)
+        validated = load_model_config(tmp_path, placeholder)
+        if validated.api_key_env != env_name:
+            raise ConfigError("provider environment variable name changed during validation")
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, target)
     except ConfigError as exc:
@@ -380,7 +391,7 @@ def save_provider(
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
-    return _provider_summary(safe_id, doc)
+    return _provider_summary(safe_id, doc, validated.api_key_env)
 
 
 def delete_provider(providers_dir: Path, provider_id: str) -> None:
@@ -1452,91 +1463,138 @@ class UiJobService:
                     return eff_data["objective"]
         return owner_record["job_id"]
 
+    def _run_read_error(self, owner_record: dict[str, Any], **timing: Any) -> dict[str, Any]:
+        public_objective = owner_record.get("public_objective")
+        if not isinstance(public_objective, str) or not public_objective:
+            public_objective = owner_record["job_id"]
+        return sanitize_output(
+            {
+                "run_id": owner_record["run_id"],
+                "job_id": owner_record["job_id"],
+                "status": "read_error",
+                "read_error": True,
+                "is_terminal": False,
+                "stop_reason": None,
+                "objective_outcome": None,
+                "settlement_missing": False,
+                "objective": sanitize_output_text(public_objective),
+                "started_at": None,
+                "ended_at": None,
+                "last_event_seq": 0,
+                **timing,
+            }
+        )
+
     def _read_run_snapshot(self, owner_record: dict[str, Any]) -> dict[str, Any]:
         run_id = owner_record["run_id"]
         job_id = owner_record["job_id"]
-        run_dir = Path(owner_record["run_dir"])
-        public_objective = self._public_objective_for(owner_record)
         manager = self._manager_for(run_id)
-        if manager is not None:
-            snap = manager.get_snapshot(run_id)
-            return _serialize_ui_snapshot(
-                snap,
-                job_id=job_id,
-                public_objective=public_objective,
-                settlement_missing=(
-                    snap.status is RunLifecycleStatus.COMPLETED and snap.settlement is None
-                ),
-            )
+        archive = RunDB(Path(owner_record["run_dir"]) / RUN_DB_NAME)
+        timing: dict[str, Any] = {}
+        try:
+            with archive.revision_snapshot(
+                run_id, _defer_unpublished_approval=manager is not None
+            ) as (db, ruleset, head):
+                if head is None and manager is not None:
+                    return _serialize_ui_snapshot(
+                        manager.get_snapshot(run_id),
+                        job_id=job_id,
+                        public_objective=self._public_objective_for(owner_record),
+                        settlement_missing=False,
+                    )
 
-        db_path = run_dir / RUN_DB_NAME
-        if not db_path.is_file():
-            raise UiJobApiError(HTTPStatus.NOT_FOUND, "run_not_found", "run archive not found")
-        archive = RunDB(db_path)
-        summary = archive.summary(run_id)
-        outcome_doc = archive.outcome(run_id)
-        if outcome_doc is None and summary.get("ended_at"):
-            with archive.connect() as db:
-                row = db.execute(
-                    "SELECT body FROM main.public_events "
-                    "WHERE event='engine_run_finished' ORDER BY seq DESC LIMIT 1"
+                started_at, ended_at = db.execute(
+                    "SELECT started_at, ended_at FROM main.archive WHERE singleton=1 AND run=?",
+                    (run_id,),
                 ).fetchone()
-            if row is None:
-                return sanitize_output(
-                    {
-                        "run_id": run_id,
-                        "job_id": job_id,
-                        "status": "read_error",
-                        "read_error": True,
-                        "is_terminal": False,
-                        "stop_reason": None,
-                        "objective_outcome": None,
-                        "settlement_missing": False,
-                        "objective": sanitize_output_text(public_objective),
-                        "started_at": summary.get("started_at"),
-                        "ended_at": summary.get("ended_at"),
-                        "last_event_seq": summary.get("last_event_seq", 0),
-                    }
+                (last,) = db.execute(
+                    "SELECT coalesce(max(seq),0) FROM main.public_events"
+                ).fetchone()
+                timing = {
+                    "started_at": started_at if isinstance(started_at, str) else None,
+                    "ended_at": ended_at if isinstance(ended_at, str) else None,
+                    "last_event_seq": _public_number(last),
+                }
+                if head is not None:
+                    status, stop_reason, outcome = self._read_published_run_verdict(
+                        db, ruleset, run_id, head
+                    )
+                    settlement_missing = False
+                else:
+                    verdict = self._read_unpublished_run_verdict(db, run_id, ended_at)
+                    if verdict is None:
+                        return self._run_read_error(owner_record, **timing)
+                    status, stop_reason, outcome, settlement_missing = verdict
+        except RevisionReadError as exc:
+            if exc.code == "run_not_found":
+                if manager is None:
+                    raise UiJobApiError(
+                        HTTPStatus.NOT_FOUND, "run_not_found", "run archive not found"
+                    ) from exc
+                return _serialize_ui_snapshot(
+                    manager.get_snapshot(run_id),
+                    job_id=job_id,
+                    public_objective=self._public_objective_for(owner_record),
+                    settlement_missing=False,
                 )
-            ev_body = json.loads(row[0]) if isinstance(row[0], str) else {}
-            ev_data = ev_body.get("data") if isinstance(ev_body.get("data"), dict) else ev_body
-            ev_status = ev_data.get("status") if isinstance(ev_data, dict) else None
-            stop_reason = ev_data.get("stop_reason") if isinstance(ev_data, dict) else None
-            if ev_status in (
-                RunLifecycleStatus.FAILED.value,
-                RunLifecycleStatus.CANCELLED.value,
+            # Validation may wrap a database or schema failure with the same code.
+            if exc.code in ("revision_unreadable", "revision_identity_mismatch") and not isinstance(
+                exc.__cause__, (sqlite3.Error, HarnessError)
             ):
-                status = ev_status
-                is_terminal = True
-                outcome = ev_status
-                settlement_missing = False
-            else:
-                status = RunLifecycleStatus.COMPLETED.value
-                is_terminal = True
-                outcome = ObjectiveOutcome.INCOMPLETE.value
-                settlement_missing = True
-        else:
-            status = str(summary.get("status") or RunLifecycleStatus.RUNNING.value)
-            is_terminal = status in ("completed", "cancelled", "failed")
-            outcome = summary.get("objective_outcome")
-            stop_reason = summary.get("stop_reason")
-            settlement_missing = outcome_doc is None and status == "completed"
-            if settlement_missing:
-                outcome = ObjectiveOutcome.INCOMPLETE.value
+                return self._run_read_error(owner_record, **timing)
+            raise
+
         return sanitize_output(
             {
                 "run_id": run_id,
                 "job_id": job_id,
                 "status": status,
-                "is_terminal": is_terminal,
+                "is_terminal": status in ("completed", "cancelled", "failed"),
                 "stop_reason": stop_reason,
                 "objective_outcome": outcome,
                 "settlement_missing": settlement_missing,
-                "objective": sanitize_output_text(public_objective),
-                "started_at": summary.get("started_at"),
-                "ended_at": summary.get("ended_at"),
-                "last_event_seq": summary.get("last_event_seq", 0),
+                "objective": sanitize_output_text(self._public_objective_for(owner_record)),
+                **timing,
             }
+        )
+
+    @staticmethod
+    def _read_unpublished_run_verdict(
+        db: sqlite3.Connection, run_id: str, ended_at: str | None
+    ) -> tuple[str, str | None, str | None, bool] | None:
+        if db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='runs'").fetchone():
+            row = db.execute(
+                "SELECT body FROM main.decisions JOIN main.runs ON current=id WHERE runs.run=?",
+                (run_id,),
+            ).fetchone()
+            if row:
+                decision = json.loads(row[0])
+                return (
+                    str(decision["status"] or RunLifecycleStatus.RUNNING.value),
+                    decision["stop_reason"],
+                    decision["objective_outcome"],
+                    False,
+                )
+        if not ended_at:
+            return RunLifecycleStatus.RUNNING.value, None, None, False
+
+        row = db.execute(
+            "SELECT body FROM main.public_events "
+            "WHERE event='engine_run_finished' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        body = json.loads(row[0]) if isinstance(row[0], str) else {}
+        event = body.get("data") if isinstance(body.get("data"), dict) else body
+        status = event.get("status")
+        stop_reason = event.get("stop_reason")
+        if status in (RunLifecycleStatus.FAILED.value, RunLifecycleStatus.CANCELLED.value):
+            return status, stop_reason, status, False
+        return (
+            RunLifecycleStatus.COMPLETED.value,
+            stop_reason,
+            ObjectiveOutcome.INCOMPLETE.value,
+            True,
         )
 
     def list_runs(self, owner: str) -> dict[str, Any]:
@@ -1545,25 +1603,8 @@ class UiJobService:
         for rec in records:
             try:
                 runs.append(self._read_run_snapshot(rec))
-            except (UiJobApiError, RevisionReadError, sqlite3.Error, OSError, ValueError):
-                runs.append(
-                    sanitize_output(
-                        {
-                            "run_id": rec["run_id"],
-                            "job_id": rec["job_id"],
-                            "status": "read_error",
-                            "read_error": True,
-                            "is_terminal": False,
-                            "stop_reason": None,
-                            "objective_outcome": None,
-                            "settlement_missing": False,
-                            "objective": sanitize_output_text(self._public_objective_for(rec)),
-                            "started_at": None,
-                            "ended_at": None,
-                            "last_event_seq": 0,
-                        }
-                    )
-                )
+            except (HarnessError, sqlite3.Error, OSError, ValueError):
+                runs.append(self._run_read_error(rec))
         return {"runs": runs, "total": len(runs)}
 
     def get_run(self, owner: str, run_id: str) -> dict[str, Any]:
@@ -1773,6 +1814,58 @@ class UiJobService:
                 HTTPStatus.UNPROCESSABLE_ENTITY, "revision_unreadable", "archive is unreadable"
             ) from exc
 
+    def _verify_v2_settlement(
+        self,
+        db: sqlite3.Connection,
+        run_id: str,
+        revision: int,
+        head: int,
+        ruleset: str | None,
+        raw_meta: bytes | None,
+        json_blob: bytes,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if raw_meta is None or len(raw_meta) > MAX_EVENT or len(json_blob) > MAX_REPORT:
+            raise RevisionReadError(422, "revision_unreadable")
+        report, _ = verified_archive_report(
+            json_blob, raw_meta, run_id, revision, self._receipt_public_key
+        )
+        decision = verified_revision_decision(
+            db, run_id, revision, head, ruleset, report, embedded_required=True
+        )
+        if decision is None:
+            # Owned UI publications require a ledger. Plain reports still use
+            # their existing report-view and export paths.
+            raise RevisionReadError(500, "internal_error")
+        return report, decision
+
+    def _read_published_run_verdict(
+        self,
+        db: sqlite3.Connection,
+        ruleset: str | None,
+        run_id: str,
+        head: int,
+    ) -> tuple[str, str, str]:
+        try:
+            if ruleset == APPROVAL_WORKFLOW_VERSION:
+                _, document, _ = read_verified_approval_revision(db, run_id, head)
+                decision = document["settlement"]
+            else:
+                row = db.execute(
+                    "SELECT CAST(meta AS BLOB), json FROM main.public_reports WHERE revision=?",
+                    (head,),
+                ).fetchone()
+                if row is None or not isinstance(row[1], bytes):
+                    raise RevisionReadError(422, "revision_unreadable")
+                _, decision = self._verify_v2_settlement(db, run_id, head, head, ruleset, *row)
+            status = RunLifecycleStatus(decision["status"])
+            stop_reason = EngineStopReason(decision["stop_reason"])
+            outcome = ObjectiveOutcome(decision["objective_outcome"])
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            raise RevisionReadError(422, "revision_unreadable") from exc
+        if not status.is_terminal:
+            raise RevisionReadError(422, "revision_unreadable")
+        return status.value, stop_reason.value, outcome.value
+
     def get_published_report(
         self, owner: str, run_id: str, revision: int, fmt: str
     ) -> tuple[bytes, str, str]:
@@ -1820,24 +1913,9 @@ class UiJobService:
                         isinstance(md_blob, bytes) and len(md_blob) > _MAX_EXPORT_BYTES
                     ):
                         raise RevisionReadError(413, "export_too_large")
-                    if raw_meta is None or len(raw_meta) > MAX_EVENT:
-                        raise RevisionReadError(422, "revision_unreadable")
-                    report, _ = verified_archive_report(
-                        json_blob, raw_meta, run_id, revision, self._receipt_public_key
+                    report, _ = self._verify_v2_settlement(
+                        db, run_id, revision, head, ruleset, raw_meta, json_blob
                     )
-                    result = archive.result(run_id, revision=revision, _db=db)
-                    decision = to_jsonable(result.settlement)
-                    if (
-                        not isinstance(decision, dict)
-                        or decision.get("run") != run_id
-                        or not decision.get("id")
-                    ):
-                        raise RevisionReadError(422, "revision_unreadable")
-                    public_decision = sanitize_output(decision)
-                    if "settlement" not in report or not _json_equal(
-                        report["settlement"], public_decision
-                    ):
-                        raise RevisionReadError(422, "revision_unreadable")
                     detailed = report.get("schema_version") == REPORT_REVISION_SCHEMA_VERSION
                     has_correction = "operator_correction" in report
                     corrected = has_correction or (not detailed and revision > 0)
@@ -1847,7 +1925,7 @@ class UiJobService:
                             run_id,
                             revision,
                             detailed=detailed,
-                            correction=public_decision if corrected else None,
+                            correction=report["settlement"] if corrected else None,
                         )
                         content = md_blob
                     else:

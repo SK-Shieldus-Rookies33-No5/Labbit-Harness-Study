@@ -7,17 +7,35 @@ import sqlite3
 import threading
 import urllib.error
 import urllib.request
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from base_harness import ui_jobs
+from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.model.scripted import ScriptedClient
 from base_harness.redaction import sanitize_output
 from base_harness.report.exporter import EXPORT_SCHEMA_VERSION
 from base_harness.run_db import NAME as RUN_DB_NAME
-from base_harness.run_db import RunDB, publication
+from base_harness.run_db import RunDB, archive_revision_head, publication
 from base_harness.run_plan import load_experiment, run_experiment
 from base_harness.settlement import VERSION as V2_RULESET
-from base_harness.types import FinishReason, Message, ModelResponse, RunLifecycleStatus
+from base_harness.settlement import Criteria, SettlementStore
+from base_harness.types import (
+    EngineRunResult,
+    EngineStopReason,
+    ExplorationState,
+    FinishReason,
+    Message,
+    ModelResponse,
+    ObjectiveSpec,
+    RunLifecycleStatus,
+    RunSnapshot,
+)
 from base_harness.ui_jobs import UiJobServer, UiJobService
 
 
@@ -483,165 +501,776 @@ def test_case3_start_denial_in_run_permission_and_owner_isolation(tmp_path: Path
         service.close()
 
 
+_SNAPSHOT_START = "2026-11-28T00:01:00Z"
+_SNAPSHOT_END = "2026-11-28T00:02:00Z"
+
+
+def _register_snapshot_run(service: UiJobService, run: str, run_dir: Path) -> None:
+    request = f"request-{run}"
+    service._store.reserve_start("alice", request, "pub-job", run)
+    service._store.mark_started("alice", request, "pub-job", run, run_dir, "Inspect")
+
+
+def _snapshot_archive(root: Path, run: str) -> RunDB:
+    path = root / run / RUN_DB_NAME
+    path.parent.mkdir(parents=True)
+    archive = RunDB(path)
+    archive.initialize(run)
+    SettlementStore(path).start(run, Criteria())
+    return archive
+
+
+def _snapshot_service(root: Path) -> UiJobService:
+    return UiJobService(experiments_dir=root / "experiments", out_dir=root, state_dir=root)
+
+
+def _snapshot_event(archive: RunDB, status: str) -> None:
+    with closing(sqlite3.connect(archive.path)) as db, db:
+        db.execute("UPDATE archive SET started_at=?, ended_at=?", (_SNAPSHOT_START, _SNAPSHOT_END))
+        db.execute(
+            "INSERT OR REPLACE INTO public_events VALUES(17, '', 'engine_run_finished', ?)",
+            (json.dumps({"data": {"status": status, "stop_reason": "planner_completed"}}),),
+        )
+
+
+def _expected_read_error(run: str, *, started_at=None, ended_at=None, last_event_seq=0) -> dict:
+    return {
+        "run_id": run,
+        "job_id": "pub-job",
+        "objective": "Inspect",
+        "status": "read_error",
+        "read_error": True,
+        "is_terminal": False,
+        "stop_reason": None,
+        "objective_outcome": None,
+        "settlement_missing": False,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "last_event_seq": last_event_seq,
+    }
+
+
 def test_case4_settlement_revisions_isolation_corrupt_and_sqlite_restore(tmp_path: Path) -> None:
-    exp_dir = tmp_path / "experiments"
-    out_dir = tmp_path / "runs"
-    _write_cli_job(exp_dir, name="pub-job")
-
-    service = UiJobService(
-        experiments_dir=exp_dir,
-        out_dir=out_dir,
-        model_factory=lambda _cfg: _ScriptedModel(),
-    )
+    run_a, run_b = "run-a", "run-b"
+    source = tmp_path / "source"
+    archive_a = _snapshot_archive(source, run_a)
+    archive_b = _snapshot_archive(source, run_b)
+    expected = {
+        (run_a, 0): _publish_v2_revision(
+            archive_a.path, run_id=run_a, revision=0, outcome="incomplete", markdown_body="A0"
+        ),
+        (run_a, 1): _publish_v2_revision(
+            archive_a.path, run_id=run_a, revision=1, outcome="achieved", markdown_body="A1"
+        ),
+        (run_b, 0): _publish_v2_revision(
+            archive_b.path, run_id=run_b, revision=0, outcome="achieved", markdown_body="B0"
+        ),
+    }
+    _snapshot_event(archive_a, "failed")
+    _snapshot_event(archive_b, "failed")
+    active = _snapshot_service(source)
     try:
-        with UiJobServer(service, port=0) as srv:
-            _, b1 = _http_json(
-                f"{srv.url}/jobs/pub-job/start",
-                method="POST",
-                body={"start_request_id": "req-pub-run-0001"},
-            )
-            _, b2 = _http_json(
-                f"{srv.url}/jobs/pub-job/start",
-                method="POST",
-                body={"start_request_id": "req-pub-run-0002"},
-            )
-            run_a = b1["run_id"]
-            run_b = b2["run_id"]
-            service.wait_run(run_a, timeout_s=5.0)
-            service.wait_run(run_b, timeout_s=5.0)
+        for archive, run in ((archive_a, run_a), (archive_b, run_b)):
+            _register_snapshot_run(active, run, archive.path.parent)
+            assert active.get_run("alice", run)["objective_outcome"] == "achieved"
+    finally:
+        active.close()
 
-            db_a = out_dir / run_a / RUN_DB_NAME
-            db_b = out_dir / run_b / RUN_DB_NAME
+    restored_root = tmp_path / "restored"
+    restored_root.mkdir()
+    restored = _snapshot_service(restored_root)
+    try:
+        copies = {}
+        for archive, run in ((archive_a, run_a), (archive_b, run_b)):
+            run_dir = restored_root / run
+            run_dir.mkdir()
+            archive.backup(run_dir / RUN_DB_NAME)
+            copies[run] = RunDB(run_dir / RUN_DB_NAME)
+            _register_snapshot_run(restored, run, run_dir)
+        with UiJobServer(restored, port=0, token_principals={"a": "alice", "b": "bob"}) as server:
+            collection = f"{server.url}/runs"
+            for (run, revision), (json_blob, md_blob) in expected.items():
+                url = f"{collection}/{run}/report/revisions/{revision}/published"
+                assert _http_bytes(f"{url}/json", token="a") == (200, json_blob)
+                assert _http_bytes(f"{url}/markdown", token="a") == (200, md_blob)
+                document = json.loads(json_blob)
+                assert document["settlement"]["id"] == f"{revision:064x}"
+                assert document["evidence_snapshots"] == []
+            for run in (run_a, run_b):
+                status, detail = _http_json(f"{collection}/{run}", token="a")
+                assert status == 200
+                assert (detail["status"], detail["objective_outcome"]) == ("completed", "achieved")
+                assert detail["settlement_missing"] is False
+            assert _http_json(collection, token="b") == (200, {"runs": [], "total": 0})
 
-            # Unpublished state -> published: false, revisions: [] (simulate pre-publication DB)
-            with sqlite3.connect(str(db_a)) as conn:
-                conn.execute("UPDATE archive SET head=NULL WHERE singleton=1")
-                conn.execute("DELETE FROM public_reports")
-                conn.commit()
-            st_rev0, rev0_list = _http_json(f"{srv.url}/runs/{run_a}/report/revisions")
-            assert st_rev0 == 200
-            assert rev0_list["published"] is False
-            assert rev0_list["revisions"] == []
+            # The 7b92dec event fallback applies to unpublished runs only. Head 0
+            # still identifies a publication when its settlement has been lost.
+            with closing(sqlite3.connect(copies[run_b].path)) as db, db:
+                db.execute("DELETE FROM decisions")
+            status, error = _http_json(
+                f"{collection}/{run_b}/report/revisions/0/published/json", token="a"
+            )
+            assert (status, error["error"]["code"]) == (422, "revision_unreadable")
 
-            # Publish rev 0 (incomplete) and rev 1 (achieved) on run_a,
-            # and rev 0 (achieved) on run_b.
-            exp_a0_json, exp_a0_md = _publish_v2_revision(
-                db_a, run_id=run_a, revision=0, outcome="incomplete", markdown_body="Run A Rev 0"
-            )
-            exp_a1_json, exp_a1_md = _publish_v2_revision(
-                db_a, run_id=run_a, revision=1, outcome="achieved", markdown_body="Run A Rev 1"
-            )
-            exp_b0_json, exp_b0_md = _publish_v2_revision(
-                db_b, run_id=run_b, revision=0, outcome="achieved", markdown_body="Run B Rev 0"
-            )
-
-            # Verify exact byte-for-byte isolation per (run_id, revision)
-            st_a0j, got_a0j = _http_bytes(
-                f"{srv.url}/runs/{run_a}/report/revisions/0/published/json"
-            )
-            st_a0m, got_a0m = _http_bytes(
-                f"{srv.url}/runs/{run_a}/report/revisions/0/published/markdown"
-            )
-            st_a1j, got_a1j = _http_bytes(
-                f"{srv.url}/runs/{run_a}/report/revisions/1/published/json"
-            )
-            st_a1m, got_a1m = _http_bytes(
-                f"{srv.url}/runs/{run_a}/report/revisions/1/published/markdown"
-            )
-            st_b0j, got_b0j = _http_bytes(
-                f"{srv.url}/runs/{run_b}/report/revisions/0/published/json"
-            )
-            st_b0m, got_b0m = _http_bytes(
-                f"{srv.url}/runs/{run_b}/report/revisions/0/published/markdown"
-            )
-            assert (st_a0j, st_a0m, st_a1j, st_a1m, st_b0j, st_b0m) == (
-                200,
-                200,
-                200,
-                200,
-                200,
-                200,
-            )
-            assert got_a0j == exp_a0_json
-            assert got_a0m == exp_a0_md
-            assert got_a1j == exp_a1_json
-            assert got_a1m == exp_a1_md
-            assert got_b0j == exp_b0_json
-            assert got_b0m == exp_b0_md
-
-            # Corrupt settlement in rev 0 of run_b -> must return read error,
-            # never fall back.
-            with sqlite3.connect(str(db_b)) as conn:
-                conn.execute("DELETE FROM decisions")
-                conn.commit()
-            st_corrupt, corrupt_body = _http_json(
-                f"{srv.url}/runs/{run_b}/report/revisions/0/published/json"
-            )
-            assert st_corrupt in (422, 500)
-            assert corrupt_body["error"]["code"] in ("revision_unreadable", "internal_error")
-
-            # Astra #5: failed run without settlement stays failed,
-            # while completed run without settlement is incomplete.
-            with sqlite3.connect(str(db_b)) as conn:
-                conn.execute("DELETE FROM runs")
-                conn.execute("UPDATE archive SET ended_at='2026-11-28T00:00:00Z' WHERE singleton=1")
-                conn.commit()
-            # Simulate reopened service (no in-memory RunManager)
-            service_reopened = UiJobService(
-                experiments_dir=exp_dir, out_dir=out_dir, state_dir=out_dir
-            )
-            try:
-                snap_failed = service_reopened.get_run("local", run_b)
-                assert snap_failed["status"] == "failed"
-
-                with sqlite3.connect(str(db_b)) as conn:
-                    payload = json.dumps(
-                        {"status": "completed", "stop_reason": "planner_completed"}
-                    )
-                    conn.execute(
-                        "UPDATE public_events SET body=? WHERE event='engine_run_finished'",
-                        (payload,),
-                    )
-                    conn.commit()
-                snap_b = service_reopened.get_run("local", run_b)
-                assert snap_b["status"] == "completed"
-                assert snap_b["objective_outcome"] == "incomplete"
-                assert snap_b["settlement_missing"] is True
-
-                # N7: Corrupt/missing DB in list_runs remains visible as read_error
-                db_b.unlink()
-                listed = service_reopened.list_runs("local")
-                row_b = next(r for r in listed["runs"] if r["run_id"] == run_b)
-                assert row_b["status"] == "read_error"
-                assert row_b["read_error"] is True
-            finally:
-                service_reopened.close()
-
-            # Create a self-contained SQLite backup of run_a's closed DB in an isolated folder,
-            # and verify via the public UiJobService.get_published_report read path.
-            service.close()
-            restored_dir = tmp_path / "restored"
-            restored_run_dir = restored_dir / run_a
-            restored_run_dir.mkdir(parents=True)
-            restored_db = restored_run_dir / RUN_DB_NAME
-            RunDB(db_a).backup(restored_db)
-            restored_svc = UiJobService(
-                experiments_dir=exp_dir, out_dir=restored_dir, state_dir=restored_dir
-            )
-            try:
-                restored_svc._store.record_audit(
-                    "local", "pub-job", "req-restore", "replayed", run_id=run_a
+            for event_status in ("failed", "completed"):
+                _snapshot_event(copies[run_b], event_status)
+                read_error = _expected_read_error(
+                    run_b, started_at=_SNAPSHOT_START, ended_at=_SNAPSHOT_END, last_event_seq=17
                 )
-                restored_svc._store.reserve_start("local", "req-restore", "pub-job", run_a)
-                restored_svc._store.mark_started(
-                    "local", "req-restore", "pub-job", run_a, restored_run_dir, "Inspect"
+                assert _http_json(f"{collection}/{run_b}", token="a") == (200, read_error)
+                status, listing = _http_json(collection, token="a")
+                assert status == 200 and listing["total"] == 2
+                rows = {row["run_id"]: row for row in listing["runs"]}
+                assert rows[run_b] == read_error
+                assert rows[run_a]["objective_outcome"] == "achieved"
+
+            with closing(sqlite3.connect(copies[run_b].path)) as db, db:
+                db.execute("DELETE FROM public_events")
+                db.execute("UPDATE archive SET ended_at=''")
+            assert _http_json(f"{collection}/{run_b}", token="a") == (
+                200,
+                _expected_read_error(run_b, started_at=_SNAPSHOT_START, ended_at=""),
+            )
+
+            # Another detached copy retains the older publication in both cases.
+            for mutation in (
+                "DELETE FROM decisions WHERE id=(SELECT current FROM runs)",
+                f"UPDATE runs SET current='{0:064x}'",
+            ):
+                damaged_dir = tmp_path / f"damaged-{mutation.split()[0].lower()}"
+                damaged_dir.mkdir()
+                path = damaged_dir / RUN_DB_NAME
+                archive_a.backup(path)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(mutation)
+                damaged = _snapshot_service(tmp_path / f"service-{damaged_dir.name}")
+                try:
+                    _register_snapshot_run(damaged, run_a, damaged_dir)
+                    assert damaged.get_run("alice", run_a) == _expected_read_error(
+                        run_a, started_at=_SNAPSHOT_START, ended_at=_SNAPSHOT_END, last_event_seq=17
+                    )
+                    for fmt, original in zip(
+                        ("json", "markdown"), expected[(run_a, 0)], strict=True
+                    ):
+                        assert damaged.get_published_report("alice", run_a, 0, fmt)[0] == original
+                finally:
+                    damaged.close()
+    finally:
+        restored.close()
+
+
+@pytest.mark.parametrize(
+    ("event_status", "expected_outcome", "settlement_missing"),
+    [
+        ("failed", "failed", False),
+        ("cancelled", "cancelled", False),
+        ("completed", "incomplete", True),
+        (None, None, False),
+    ],
+)
+def test_unpublished_terminal_snapshot(
+    tmp_path, event_status, expected_outcome, settlement_missing
+):
+    archive = _snapshot_archive(tmp_path, "unpublished")
+    if event_status is not None:
+        _snapshot_event(archive, event_status)
+    else:
+        with closing(sqlite3.connect(archive.path)) as db, db:
+            db.execute("UPDATE archive SET ended_at=?", (_SNAPSHOT_END,))
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, "unpublished", archive.path.parent)
+        snap = service.get_run("alice", "unpublished")
+        if event_status is None:
+            assert snap == _expected_read_error(
+                "unpublished", started_at="", ended_at=_SNAPSHOT_END
+            )
+        else:
+            assert snap["status"] == event_status
+            assert snap["is_terminal"] is True
+            assert snap["objective_outcome"] == expected_outcome
+            assert snap["settlement_missing"] is settlement_missing
+        assert service.list_runs("alice") == {"runs": [snap], "total": 1}
+        assert service.list_report_revisions("alice", "unpublished") == {
+            "run_id": "unpublished",
+            "published": False,
+            "revisions": [],
+        }
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "outcome"),
+    [
+        ("cancelled", "cancelled", "cancelled"),
+        ("failed", "planner_aborted", "failed"),
+        ("completed", "planner_completed", "incomplete"),
+    ],
+)
+def test_summary_publication_snapshot_after_sqlite_restore(tmp_path, status, reason, outcome):
+    run = "summary-run"
+    archive = _snapshot_archive(tmp_path / "source", run)
+    decision = SettlementStore(archive.path).settle(run, status, reason)
+    archive.publish_summary(
+        EngineRunResult(
+            run_id=run,
+            objective=ObjectiveSpec("Inspect"),
+            status=RunLifecycleStatus(status),
+            stop_reason=EngineStopReason(reason),
+            state=ExplorationState(run_id=run),
+            ended_at=_SNAPSHOT_END,
+            settlement=decision,
+        )
+    )
+    with closing(sqlite3.connect(archive.path)) as db:
+        json_blob, markdown_blob = db.execute(
+            "SELECT json, markdown FROM public_reports WHERE revision=0"
+        ).fetchone()
+    published = json.loads(json_blob)
+    assert "revision" not in published
+    assert published["settlement"]["id"] == decision["id"]
+    assert published["evidence_snapshots"] == []
+
+    restored = tmp_path / "restored" / run
+    restored.mkdir(parents=True)
+    archive.backup(restored / RUN_DB_NAME)
+    service = _snapshot_service(restored.parent)
+    try:
+        _register_snapshot_run(service, run, restored)
+        snap = service.get_run("alice", run)
+        assert (snap["status"], snap["stop_reason"], snap["objective_outcome"]) == (
+            status,
+            reason,
+            outcome,
+        )
+        assert snap["settlement_missing"] is False
+        assert snap["is_terminal"] is True
+        assert "read_error" not in snap
+        assert service.list_runs("alice") == {"runs": [snap], "total": 1}
+        assert service.get_published_report("alice", run, 0, "json")[0] == json_blob
+        assert service.get_published_report("alice", run, 0, "markdown")[0] == markdown_blob
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "code"),
+    [
+        ("unregistered", 404, "run_not_found"),
+        ("other-owner", 403, "forbidden"),
+        ("absent", 404, "run_not_found"),
+        ("file-link", 403, "unsafe_revision_path"),
+        ("parent-link", 403, "unsafe_revision_path"),
+        ("sidecar-link", 403, "unsafe_revision_path"),
+        ("head-mismatch", 200, None),
+        ("registration-without-head", 200, None),
+        ("run-identity", 200, None),
+        ("revision-identity", 200, None),
+        ("missing-decision", 200, None),
+        ("missing-current", 200, None),
+        ("missing-run-row", 200, None),
+        ("decision-identity", 200, None),
+        ("invalid-type", 200, None),
+        ("invalid-enum", 200, None),
+        ("unsupported-schema", 422, "revision_schema_unsupported"),
+        ("internal-sqlite", 500, "internal_error"),
+    ],
+)
+def test_published_snapshot_http_errors(tmp_path, monkeypatch, case, status, code):
+    run = "error-run"
+    archive = _snapshot_archive(tmp_path, run)
+    _publish_v2_revision(archive.path, run_id=run, revision=0)
+    service = _snapshot_service(tmp_path)
+    try:
+        if case != "unregistered":
+            _register_snapshot_run(service, run, archive.path.parent)
+        before_timing = {"head-mismatch", "registration-without-head", "run-identity"}
+        mutations = {
+            "head-mismatch": "UPDATE archive SET head=1",
+            "registration-without-head": "UPDATE archive SET head=NULL",
+            "run-identity": "UPDATE archive SET run='other-run'",
+            "revision-identity": "UPDATE public_reports SET meta=json_set(meta,'$.revision',1)",
+            "missing-decision": "DELETE FROM decisions",
+            "missing-current": "UPDATE runs SET current=NULL",
+            "missing-run-row": "DELETE FROM runs",
+            "unsupported-schema": "UPDATE archive SET version=99",
+        }
+        if case in ("decision-identity", "invalid-type", "invalid-enum"):
+            field, value = {
+                "decision-identity": ("id", "1" * 64),
+                "invalid-type": ("status", 3),
+                "invalid-enum": ("objective_outcome", "unknown"),
+            }[case]
+            # Keep embedded and stored decision bodies in agreement.
+            with closing(sqlite3.connect(archive.path)) as db, db:
+                db.execute("UPDATE decisions SET body=json_set(body,?,?)", (f"$.{field}", value))
+                db.execute(
+                    "UPDATE public_reports SET json=CAST(json_set(json,?,?) AS BLOB)",
+                    (f"$.settlement.{field}", value),
                 )
-                got_json, _, _ = restored_svc.get_published_report("local", run_a, 1, "json")
-                got_md, _, _ = restored_svc.get_published_report("local", run_a, 1, "markdown")
-                assert got_json == exp_a1_json
-                assert got_md == exp_a1_md
-            finally:
-                restored_svc.close()
+        elif case in mutations:
+            with closing(sqlite3.connect(archive.path)) as db, db:
+                db.execute(mutations[case])
+        elif case == "absent":
+            archive.path.unlink()
+        elif case in ("file-link", "parent-link"):
+            source = archive.path if case == "file-link" else archive.path.parent
+            target = tmp_path / "original"
+            source.rename(target)
+            source.symlink_to(target)
+        elif case == "sidecar-link":
+            Path(f"{archive.path}-wal").symlink_to(tmp_path / "missing-target")
+        elif case == "internal-sqlite":
+
+            def read_failure(*args, **kwargs):
+                raise sqlite3.OperationalError("synthetic I/O failure")
+
+            monkeypatch.setattr("base_harness.ui_jobs.verified_revision_decision", read_failure)
+
+        with UiJobServer(service, port=0, token_principals={"a": "alice", "b": "bob"}) as server:
+            token = "b" if case == "other-owner" else "a"
+            actual, body = _http_json(f"{server.url}/runs/{run}", token=token)
+            assert actual == status
+            if code is None:
+                date = None if case in before_timing else ""
+                assert body == _expected_read_error(run, started_at=date, ended_at=date)
+            else:
+                assert body["error"]["code"] == code
+                assert str(tmp_path) not in json.dumps(body)
+            assert _http_json(f"{server.url}/runs", token="b") == (200, {"runs": [], "total": 0})
+    finally:
+        service.close()
+
+
+def _fake_running_manager(run: str):
+    snapshot = RunSnapshot(run, ObjectiveSpec("Inspect"), RunLifecycleStatus.RUNNING)
+    return SimpleNamespace(get_snapshot=lambda _run: snapshot)
+
+
+@pytest.mark.parametrize("mode", ("v2", "approval"))
+def test_active_snapshot_reads_publication_head_before_memory(tmp_path, monkeypatch, mode):
+    if mode == "approval":
+        from test_approval_publication_roundtrip import _build_public_copies
+
+        source = tmp_path / "source"
+        source.mkdir()
+        copies, initial, correction, _ = _build_public_copies(source)
+        head_archive = RunDB(copies[1])
+        run = correction.run
+        outcome = "incomplete"
+    else:
+        run = "active"
+        head_archive = _snapshot_archive(tmp_path / "source", run)
+        _publish_v2_revision(head_archive.path, run_id=run, revision=0)
+        outcome = "achieved"
+
+    root = tmp_path / "restored"
+    run_dir = root / run
+    run_dir.mkdir(parents=True)
+    path = run_dir / RUN_DB_NAME
+    head_archive.backup(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE archive SET head=NULL")
+        db.execute("DELETE FROM public_reports")
+
+    service = _snapshot_service(root)
+    try:
+        _register_snapshot_run(service, run, run_dir)
+        with monkeypatch.context() as active:
+            active.setattr(service, "_manager_for", lambda _: _fake_running_manager(run))
+            running = service.get_run("alice", run)
+            assert running["status"] == "running"
+            assert running["objective_outcome"] is None
+            assert running["is_terminal"] is False
+            assert service.list_runs("alice") == {"runs": [running], "total": 1}
+            if mode == "approval":
+                with (
+                    pytest.raises(RevisionReadError, match="revision unreadable"),
+                    RunDB(path).revision_snapshot(run),
+                ):
+                    pytest.fail("the default reader accepted unpublished decision rows")
+                # Registration is still enforced in the active reader.
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("INSERT INTO public_reports VALUES(0, '{}', X'7B7D', X'')")
+                assert service.get_run("alice", run) == _expected_read_error(run)
+
+            path.unlink()
+            assert service.get_run("alice", run) == running
+            head_archive.backup(path)
+            published = service.get_run("alice", run)
+            assert (published["status"], published["objective_outcome"]) == ("completed", outcome)
+            if mode == "approval":
+                for candidate in (initial, correction):
+                    content, _, _ = service.get_published_report(
+                        "alice", run, candidate.revision, "json"
+                    )
+                    assert content == candidate.json_blob
+                    document = json.loads(content)
+                    assert document["settlement"]["id"] == candidate.decision_id
+                    supply = json.loads(candidate.frozen_supply)
+                    for kind, group in document["reviewed_evidence_supply"].items():
+                        assert [(item["id"], item["worker_run_id"]) for item in group["items"]] == [
+                            (item["id"], item["worker_run_id"]) for item in supply[kind]["items"]
+                        ]
+                    assert (
+                        service.get_published_report("alice", run, candidate.revision, "markdown")[
+                            0
+                        ]
+                        == candidate.markdown_blob
+                    )
+        assert service.get_run("alice", run) == published
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DELETE FROM decisions WHERE id=(SELECT current FROM runs)")
+        damaged = service.get_run("alice", run)
+        assert damaged["status"] == "read_error"
+        with monkeypatch.context() as active:
+            active.setattr(service, "_manager_for", lambda _: _fake_running_manager(run))
+            assert service.get_run("alice", run) == damaged
+            assert service.list_runs("alice") == {"runs": [damaged], "total": 1}
+    finally:
+        service.close()
+
+
+def test_active_snapshot_preserves_completed_memory_without_settlement(tmp_path, monkeypatch):
+    run = "active-completed"
+    archive = _snapshot_archive(tmp_path, run)
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, run, archive.path.parent)
+        snapshot = RunSnapshot(run, ObjectiveSpec("Inspect"), RunLifecycleStatus.COMPLETED)
+        monkeypatch.setattr(
+            service, "_manager_for", lambda _: SimpleNamespace(get_snapshot=lambda _run: snapshot)
+        )
+        detail = service.get_run("alice", run)
+        assert (detail["status"], detail["objective_outcome"]) == ("completed", "incomplete")
+        assert detail["is_terminal"] is True
+        assert detail["settlement_missing"] is True
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("busy", ("exception", "sqlite", "replaced", "unpublished"))
+def test_snapshot_busy_and_replacement_are_isolated_per_row(tmp_path, monkeypatch, busy):
+    from base_harness.run_db import verified_revision_decision
+
+    run_a, run_b = "busy-a", "busy-b"
+    archive_a = _snapshot_archive(tmp_path, run_a)
+    archive_b = _snapshot_archive(tmp_path, run_b)
+    if busy != "unpublished":
+        _publish_v2_revision(archive_a.path, run_id=run_a, revision=0, outcome="incomplete")
+    _publish_v2_revision(archive_b.path, run_id=run_b, revision=0, outcome="achieved")
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, run_a, archive_a.path.parent)
+        _register_snapshot_run(service, run_b, archive_b.path.parent)
+        # A stale manager must not hide transient storage failures.
+        monkeypatch.setattr(
+            service,
+            "_manager_for",
+            lambda run: _fake_running_manager(run) if run == run_a else None,
+        )
+        original_path_check = RunDB._check_revision_path
+
+        replaced = False
+
+        def busy_decision(db, run, *args, **kwargs):
+            nonlocal replaced
+            if run == run_a:
+                if busy == "sqlite":
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+                if busy == "replaced":
+                    replaced = True
+                    raise RevisionReadError(422, "revision_unreadable")
+                raise TrafficStoreBusy("synthetic contention")
+            return verified_revision_decision(db, run, *args, **kwargs)
+
+        def replaced_path(self, *, legacy_available=False):
+            identity = original_path_check(self, legacy_available=legacy_available)
+            if self.path == archive_a.path and replaced:
+                return [*identity, (-1, -1)]
+            return identity
+
+        def busy_unpublished_head(db, run):
+            if run == run_a:
+                raise TrafficStoreBusy("synthetic contention before publication")
+            return archive_revision_head(db, run)
+
+        with UiJobServer(service, port=0, token_principals={"a": "alice", "b": "bob"}) as server:
+            collection = f"{server.url}/runs"
+            detail = f"{collection}/{run_a}"
+            with monkeypatch.context() as fault:
+                fault.setattr("base_harness.ui_jobs.verified_revision_decision", busy_decision)
+                fault.setattr(RunDB, "_check_revision_path", replaced_path)
+                if busy == "unpublished":
+                    fault.setattr(
+                        "base_harness.run_db.archive_revision_head", busy_unpublished_head
+                    )
+                status, listing = _http_json(collection, token="a")
+                assert status == 200 and listing["total"] == 2
+                rows = {row["run_id"]: row for row in listing["runs"]}
+                assert rows[run_a] == _expected_read_error(run_a)
+                assert rows[run_b]["objective_outcome"] == "achieved"
+                replaced = False
+                status, body = _http_json(detail, token="a")
+                assert (status, body["error"]["code"]) == (500, "internal_error")
+            assert _http_json(collection, token="b") == (200, {"runs": [], "total": 0})
+            status, recovered = _http_json(detail, token="a")
+            expected = ("running", None) if busy == "unpublished" else ("completed", "incomplete")
+            assert status == 200
+            assert (recovered["status"], recovered["objective_outcome"]) == expected
+    finally:
+        service.close()
+
+
+def test_published_snapshot_reads_head_verdict_and_timing_in_one_transaction(tmp_path, monkeypatch):
+    from base_harness.run_db import verified_revision_decision
+
+    run = "one-transaction"
+    archive = _snapshot_archive(tmp_path, run)
+    _publish_v2_revision(archive.path, run_id=run, revision=0, outcome="incomplete")
+    _publish_v2_revision(archive.path, run_id=run, revision=1, outcome="achieved")
+    _snapshot_event(archive, "failed")
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, run, archive.path.parent)
+        opened, statements, observed = [], [], []
+        original_connect = RunDB.connect
+
+        @contextmanager
+        def record_connect(self, **kwargs):
+            with original_connect(self, **kwargs) as db:
+                opened.append((db, kwargs))
+                db.set_trace_callback(
+                    lambda sql: statements.append((sql.lower(), db.in_transaction))
+                )
+                yield db
+
+        def record_head(db, run):
+            observed.append(("head", db, db.in_transaction))
+            return archive_revision_head(db, run)
+
+        def record_decision(db, *args, **kwargs):
+            observed.append(("settlement", db, db.in_transaction))
+            return verified_revision_decision(db, *args, **kwargs)
+
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("read opened a separate summary, outcome or event connection")
+
+        monkeypatch.setattr(RunDB, "connect", record_connect)
+        monkeypatch.setattr("base_harness.run_db.archive_revision_head", record_head)
+        monkeypatch.setattr("base_harness.ui_jobs.verified_revision_decision", record_decision)
+        for method in ("summary", "outcome", "events", "result"):
+            monkeypatch.setattr(RunDB, method, unexpected_read)
+        snap = service.get_run("alice", run)
+        assert (
+            snap["status"],
+            snap["objective_outcome"],
+            snap["started_at"],
+            snap["ended_at"],
+            snap["last_event_seq"],
+        ) == ("completed", "achieved", _SNAPSHOT_START, _SNAPSHOT_END, 17)
+        [(db, options)] = opened
+        assert options == {"private_read": True}
+        assert observed == [("head", db, True), ("settlement", db, True)]
+        for expression in ("started_at, ended_at", "max(seq)"):
+            assert [in_transaction for sql, in_transaction in statements if expression in sql] == [
+                True
+            ]
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("damage", "status", "code"),
+    [
+        ("row-key-and-current", 422, "revision_unreadable"),
+        ("row-run", 409, "revision_identity_mismatch"),
+        ("body-run", 422, "revision_unreadable"),
+        ("body-id", 422, "revision_unreadable"),
+        ("body-version", 422, "revision_unreadable"),
+        ("body-type", 422, "revision_unreadable"),
+        ("body-enum", 422, "revision_unreadable"),
+        ("body-json", 422, "revision_unreadable"),
+        ("embedded-type", 422, "revision_unreadable"),
+        ("embedded-id", 422, "revision_unreadable"),
+        ("no-embedded-head", 422, "revision_unreadable"),
+        ("no-embedded-past", 422, "revision_unreadable"),
+        ("no-ledger", 422, "revision_unreadable"),
+        ("legacy-version", 422, "revision_unreadable"),
+    ],
+)
+def test_attachment_rejects_selected_decision_damage(tmp_path, damage, status, code):
+    run = "selection"
+    archive = _snapshot_archive(tmp_path / "source", run)
+    originals = [
+        _publish_v2_revision(archive.path, run_id=run, revision=0, outcome="incomplete"),
+        _publish_v2_revision(archive.path, run_id=run, revision=1, outcome="achieved"),
+    ]
+    run_dir = tmp_path / "restored" / run
+    run_dir.mkdir(parents=True)
+    path = run_dir / RUN_DB_NAME
+    archive.backup(path)
+    selected = 0 if damage == "no-embedded-past" else 1
+    other = 1 - selected
+    key = f"{selected:064x}"
+    body_changes = {
+        "body-run": ("run", "foreign"),
+        "body-id": ("id", "body-key"),
+        "body-version": ("version", "wrong-version"),
+        "legacy-version": ("version", "wrong-version"),
+        "body-type": ("status", 42),
+        "body-enum": ("objective_outcome", "unknown"),
+    }
+    with closing(sqlite3.connect(path)) as db, db:
+        if damage == "legacy-version":
+            db.execute("ALTER TABLE runs DROP COLUMN version")
+        if damage in body_changes:
+            field, value = body_changes[damage]
+            db.execute(
+                "UPDATE decisions SET body=json_set(body,?,?) WHERE id=?",
+                (
+                    f"$.{field}",
+                    value,
+                    key,
+                ),
+            )
+            db.execute(
+                "UPDATE public_reports SET json=CAST(json_set(json,?,?) AS BLOB) WHERE revision=?",
+                (f"$.settlement.{field}", value, selected),
+            )
+        elif damage == "row-key-and-current":
+            db.execute("UPDATE decisions SET id='wrong-key' WHERE id=?", (key,))
+            db.execute("UPDATE runs SET current='wrong-key'")
+        elif damage == "row-run":
+            db.execute("UPDATE decisions SET run='foreign' WHERE id=?", (key,))
+        elif damage == "body-json":
+            db.execute("UPDATE decisions SET body='{' WHERE id=?", (key,))
+        elif damage in ("embedded-type", "embedded-id"):
+            field, value = ("cutoff", 1.0) if damage == "embedded-type" else ("id", "wrong-key")
+            db.execute(
+                "UPDATE public_reports SET json=CAST(json_set(json,?,?) AS BLOB) WHERE revision=?",
+                (f"$.settlement.{field}", value, selected),
+            )
+        elif damage in ("no-embedded-head", "no-embedded-past"):
+            if damage == "no-embedded-head":
+                from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
+
+                # A detailed publication's schema is independent of the embedded parent.
+                db.execute(
+                    "UPDATE public_reports "
+                    "SET json=CAST(json_set(json,'$.schema_version',?) AS BLOB) WHERE revision=?",
+                    (REPORT_REVISION_SCHEMA_VERSION, selected),
+                )
+            db.execute(
+                "UPDATE public_reports SET json=CAST(json_remove(json,'$.settlement') AS BLOB)"
+                " WHERE revision=?",
+                (selected,),
+            )
+        else:
+            assert damage == "no-ledger"
+            db.execute("DROP TABLE decisions")
+            db.execute("DROP TABLE runs")
+    before = path.read_bytes()
+
+    service = _snapshot_service(run_dir.parent)
+    try:
+        _register_snapshot_run(service, run, run_dir)
+        with UiJobServer(service, port=0, token_principals={"a": "alice"}) as server:
+            base = f"{server.url}/runs/{run}"
+            for fmt, original in zip(("json", "markdown"), originals[other], strict=True):
+                actual, error = _http_json(
+                    f"{base}/report/revisions/{selected}/published/{fmt}", token="a"
+                )
+                assert actual == status
+                assert error["error"]["code"] == code
+                if damage != "no-ledger":
+                    assert _http_bytes(
+                        f"{base}/report/revisions/{other}/published/{fmt}", token="a"
+                    ) == (200, original)
+            actual, detail = _http_json(base, token="a")
+            assert actual == 200
+            if selected == 1:
+                assert detail == _expected_read_error(run, started_at="", ended_at="")
+            else:
+                assert detail["objective_outcome"] == "achieved"
+        assert path.read_bytes() == before
+    finally:
+        service.close()
+
+
+def test_revision_decision_legacy_embedded_policy_and_result_contract(tmp_path):
+    from base_harness.run_db import verified_revision_decision
+
+    run = "legacy-ledger"
+    archive = _snapshot_archive(tmp_path, run)
+    json0, md0 = _publish_v2_revision(archive.path, run_id=run, revision=0, outcome="incomplete")
+    json1, md1 = _publish_v2_revision(archive.path, run_id=run, revision=1, outcome="achieved")
+    with closing(sqlite3.connect(archive.path)) as db, db:
+        db.execute("ALTER TABLE runs DROP COLUMN version")
+
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, run, archive.path.parent)
+        for revision, original in enumerate(((json0, md0), (json1, md1))):
+            for fmt, content in zip(("json", "markdown"), original, strict=True):
+                assert service.get_published_report("alice", run, revision, fmt)[0] == content
+        head_doc = json.loads(json1)
+        head_decision = head_doc.pop("settlement")
+        former_doc = json.loads(json0)
+        del former_doc["settlement"]
+        with closing(sqlite3.connect(archive.path)) as db, db:
+            db.execute(
+                "UPDATE public_reports SET json=? WHERE revision=1",
+                (json.dumps(head_doc).encode(),),
+            )
+        with archive.revision_snapshot(run) as (db, ruleset, head):
+            assert (ruleset, head) == (None, 1)
+            selected = verified_revision_decision(db, run, head, head, ruleset, head_doc)
+            assert selected == head_decision
+            with pytest.raises(RevisionReadError, match="revision unreadable"):
+                verified_revision_decision(db, run, 0, head, ruleset, former_doc)
+        assert archive.result(run).settlement["id"] == head_decision["id"]
+        assert archive.result(run).objective_outcome.value == "achieved"
+    finally:
+        service.close()
+
+
+def test_genuinely_unledgered_publication_keeps_existing_ui_and_plain_report_contract(tmp_path):
+    from base_harness.run_db import verified_revision_decision
+
+    run = "plain"
+    path = tmp_path / run / RUN_DB_NAME
+    path.parent.mkdir()
+    archive = RunDB(path)
+    archive.initialize(run)
+    archive.publish_summary(
+        EngineRunResult(
+            run,
+            ObjectiveSpec("Inspect"),
+            RunLifecycleStatus.COMPLETED,
+            EngineStopReason.PLANNER_COMPLETED,
+            ExplorationState(run_id=run),
+        )
+    )
+    original = archive.report(run, "json", 0)
+    report = json.loads(original)
+    with archive.revision_snapshot(run) as (db, ruleset, head):
+        assert (ruleset, head) == (None, 0)
+        assert verified_revision_decision(db, run, 0, head, ruleset, report) is None
+
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, run, path.parent)
+        with UiJobServer(service, port=0, token_principals={"a": "alice"}) as server:
+            base = f"{server.url}/runs/{run}"
+            for suffix in ("", "/report/revisions/0/published/json"):
+                status, body = _http_json(base + suffix, token="a")
+                assert (status, body["error"]["code"]) == (500, "internal_error")
+            assert service.list_runs("alice") == {"runs": [_expected_read_error(run)], "total": 1}
+        assert archive.report(run, "json", 0) == original
     finally:
         service.close()
 
@@ -737,6 +1366,109 @@ def test_long_job_id_prestart_exceptions_and_archive_edge_cases(tmp_path: Path) 
             assert body_l["status"] == "failed_before_start"
     finally:
         failing_svc.close()
+
+
+def test_provider_edit_preserves_validated_environment_name(tmp_path: Path, monkeypatch) -> None:
+    providers = tmp_path / "providers"
+    secret = "synthetic-provider-secret-value"
+    env_name = "EXAMPLE_MODEL_KEY"
+    replacement = "EXAMPLE_OTHER_MODEL_KEY"
+    monkeypatch.setenv(env_name, secret)
+    monkeypatch.delenv(replacement, raising=False)
+    service = UiJobService(
+        experiments_dir=tmp_path / "experiments",
+        providers_dir=providers,
+        out_dir=tmp_path / "runs",
+    )
+    try:
+        with UiJobServer(service, port=0) as server:
+            collection = f"{server.url}/providers"
+            detail = f"{collection}/sample"
+            original = {
+                "base_url": "http://127.0.0.1:18080/v1",
+                "model": "sample",
+                "api_key_env": env_name,
+            }
+            status, created = _http_json(
+                collection, method="POST", body={"provider_id": "sample", **original}
+            )
+            assert status == 201
+            assert created["api_key_env"] == env_name
+            assert created["env_configured"] is True
+            status, listed = _http_json(collection)
+            assert status == 200
+            assert listed["providers"] == [created]
+            assert _http_json(detail) == (200, created)
+
+            summary = listed["providers"][0]
+            edit = {
+                "base_url": summary["base_url"],
+                "model": "sample-edited",
+                "api_key_env": summary["api_key_env"],
+            }
+            status, updated = _http_json(detail, method="PUT", body=edit)
+            assert status == 200
+            assert updated["model"] == "sample-edited"
+            assert updated["api_key_env"] == env_name
+            assert updated["timeout_s"] is None
+            path = providers / "sample.json"
+            assert json.loads(path.read_bytes()) == {"schema_version": "provider-1", **edit}
+            assert _http_json(detail) == (200, updated)
+
+            edit["api_key_env"] = replacement
+            status, replaced = _http_json(detail, method="PUT", body=edit)
+            assert status == 200
+            assert replaced["api_key_env"] == replacement
+            assert replaced["env_configured"] is False
+            monkeypatch.setenv(replacement, "")
+            assert _http_json(detail) == (200, replaced)
+            assert _http_json(detail, method="PUT", body=edit) == (200, replaced)
+
+            for response in (created, listed, updated, replaced):
+                encoded = json.dumps(response)
+                assert secret not in encoded
+                assert str(tmp_path) not in encoded
+                assert '"provider_file"' not in encoded
+                assert '"api_key"' not in encoded
+            assert sanitize_output({"api_key_env": env_name}) == {"api_key_env": "[masked]"}
+
+            saved = path.read_bytes()
+            for invalid in (
+                {"api_key_env": "not an identifier"},
+                {"api_key_env": "[masked]"},
+                {"api_key": secret},
+            ):
+                body = {**edit, **invalid}
+                assert _http_json(detail, method="PUT", body=body)[0] == 400
+                assert path.read_bytes() == saved
+                assert _http_json(
+                    collection, method="POST", body={"provider_id": "invalid", **body}
+                )[0] == 400
+                assert not (providers / "invalid.json").exists()
+
+            invalid_file = providers / "invalid.json"
+            invalid_file.write_text(
+                json.dumps({"schema_version": "provider-1", **edit, "api_key_env": ""}),
+                encoding="utf-8",
+            )
+            assert _http_json(collection) == (200, {"providers": [replaced], "total": 1})
+            status, error = _http_json(f"{collection}/invalid")
+            assert status == 422
+            assert error["error"]["code"] == "invalid_provider_config"
+
+            load_config = ui_jobs.load_model_config
+
+            def load_replaced_config(path, env):
+                return replace(load_config(path, env), api_key_env=env_name)
+
+            monkeypatch.setattr(ui_jobs, "load_model_config", load_replaced_config)
+            assert _http_json(collection) == (200, {"providers": [], "total": 0})
+            status, error = _http_json(detail)
+            assert status == 422
+            assert error["error"]["code"] == "invalid_provider_config"
+            assert path.read_bytes() == saved
+    finally:
+        service.close()
 
 
 def test_provider_and_full_experiment_crud_roundtrip(tmp_path: Path, monkeypatch) -> None:

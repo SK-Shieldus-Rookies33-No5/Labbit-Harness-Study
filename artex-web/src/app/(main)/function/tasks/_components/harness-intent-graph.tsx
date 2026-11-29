@@ -208,6 +208,7 @@ export function HarnessIntentGraphCard({
   const [eventsError, setEventsError] = React.useState<string | null>(null);
   const [pollError, setPollError] = React.useState<string | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [snapshotComplete, setSnapshotComplete] = React.useState(false);
 
   const cursorRef = React.useRef(0);
   const eventsRef = React.useRef<IntentGraphEvent[]>([]);
@@ -229,26 +230,29 @@ export function HarnessIntentGraphCard({
     const controller = guardRef.current.tryEnter(true);
     if (!controller) return;
     const { signal } = controller;
+    const isLiveAtStart = isLiveRef.current;
 
     clearPollTimer();
     setRefreshing(true);
+    setSnapshotComplete(false);
 
     try {
       const statePromise = fetch(`/api/harness/runs/${encodeURIComponent(runId)}/state`, {
         credentials: "omit",
         signal,
-      });
+      }).catch(() => null);
 
       const collected: IntentGraphEvent[] = [];
       let pageCursor = cursorRef.current;
       let eventFetchFailed = false;
+      let eventsComplete = false;
       for (let page = 0; page < 10; page++) {
         const evRes = await fetch(
           `/api/harness/runs/${encodeURIComponent(runId)}/events?after_seq=${pageCursor}&limit=500`,
           { credentials: "omit", signal },
-        );
+        ).catch(() => null);
         if (signal.aborted) return;
-        if (!evRes.ok) {
+        if (!evRes?.ok) {
           eventFetchFailed = true;
           break;
         }
@@ -259,7 +263,16 @@ export function HarnessIntentGraphCard({
           has_more?: unknown;
         } | null;
         if (signal.aborted) return;
-        if (!evJson || evJson.run_id !== runId || !Array.isArray(evJson.events)) {
+        if (
+          !evJson ||
+          evJson.run_id !== runId ||
+          !Array.isArray(evJson.events) ||
+          typeof evJson.has_more !== "boolean" ||
+          typeof evJson.next_cursor !== "number" ||
+          !Number.isSafeInteger(evJson.next_cursor) ||
+          evJson.next_cursor < pageCursor ||
+          (evJson.next_cursor === pageCursor && (evJson.has_more || evJson.events.length > 0))
+        ) {
           eventFetchFailed = true;
           break;
         }
@@ -268,20 +281,22 @@ export function HarnessIntentGraphCard({
             collected.push(item as IntentGraphEvent);
           }
         }
-        if (typeof evJson.next_cursor !== "number" || evJson.next_cursor <= pageCursor) {
+        pageCursor = evJson.next_cursor;
+        if (!evJson.has_more) {
+          eventsComplete = true;
           break;
         }
-        pageCursor = evJson.next_cursor;
-        if (evJson.has_more !== true) break;
       }
 
       const stateRes = await statePromise;
       if (signal.aborted) return;
 
-      if (stateRes.status === 200) {
+      let stateReady = false;
+      if (stateRes?.status === 200) {
         const rawState = (await stateRes.json().catch(() => null)) as unknown;
         if (signal.aborted) return;
         if (isIntentGraphState(rawState, runId)) {
+          stateReady = true;
           stateDataRef.current = rawState;
           setStateData(rawState);
           setStateStatus("ready");
@@ -291,10 +306,10 @@ export function HarnessIntentGraphCard({
         } else {
           setStateStatus("error");
         }
-      } else if (stateRes.status === 409) {
+      } else if (stateRes?.status === 409) {
         setStateStatus("unpublished");
         setPollError(null);
-      } else if (stateRes.status === 404) {
+      } else if (stateRes?.status === 404) {
         setStateStatus("missing");
         setPollError(null);
       } else if (stateDataRef.current !== null) {
@@ -312,6 +327,7 @@ export function HarnessIntentGraphCard({
         }
       }
       setEventsError(eventFetchFailed ? "공개 활동 이벤트를 일부 불러오지 못했습니다." : null);
+      setSnapshotComplete(!isLiveAtStart && stateReady && eventsComplete);
     } catch {
       if (!signal.aborted) {
         if (stateDataRef.current !== null) {
@@ -366,6 +382,14 @@ export function HarnessIntentGraphCard({
   }, [fetchGraph, refreshToken]);
 
   const graph = React.useMemo(() => buildIntentGraph(runId, stateData, events), [runId, stateData, events]);
+  let snapshotLabel = "일부 조회됨";
+  if (isLive) {
+    snapshotLabel = "실시간 갱신 중";
+  } else if (snapshotComplete) {
+    snapshotLabel = "최종 스냅샷";
+  } else if (refreshing || stateStatus === "loading") {
+    snapshotLabel = "조회 중";
+  }
 
   return (
     <Card>
@@ -373,7 +397,7 @@ export function HarnessIntentGraphCard({
         <div className="grid gap-1">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle>인텐트 그래프</CardTitle>
-            <Badge variant={isLive ? "default" : "outline"}>{isLive ? "실시간 갱신 중" : "최종 스냅샷"}</Badge>
+            <Badge variant={isLive ? "default" : "outline"}>{snapshotLabel}</Badge>
             <Badge variant="secondary">
               노드 {graph.nodes.length} · 연결 {graph.edges.length}
             </Badge>

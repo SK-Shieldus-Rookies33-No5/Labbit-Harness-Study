@@ -17,13 +17,13 @@ import os
 import re
 import tempfile
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile, ZipInfo
 
-from base_harness.errors import HarnessError
+from base_harness.errors import HarnessError, RevisionReadError
 from base_harness.redaction import (
     MASK,
     sanitize_output,
@@ -36,6 +36,8 @@ from base_harness.types import (
     EvidenceSnapshot,
     ExportArtifact,
     ExportFormat,
+    ObjectiveOutcome,
+    RunOperationResult,
     Verdict,
     VulnerabilityRecord,
     to_jsonable,
@@ -48,6 +50,7 @@ from .summary import (
     impact_lines,
     impact_scope,
     linked_http_evidence,
+    owned_snapshot,
     planner_diagnostic_rows,
     sqli_finding_evidence_notes,
     summarize_findings,
@@ -164,19 +167,49 @@ def _evidence_text(value: Any, *, limit: int = 200) -> str:
     return escaped
 
 
-def _evidence_field(transaction: dict[str, Any], pointer: str) -> Any:
-    if not pointer.startswith("/"):
-        return None
-    current: Any = transaction
-    for token in pointer[1:].split("/"):
-        key = token.replace("~1", "/").replace("~0", "~")
-        if isinstance(current, dict):
-            current = current.get(key)
-        elif isinstance(current, list) and key.isdecimal() and int(key) < len(current):
-            current = current[int(key)]
-        else:
-            return None
-    return current
+def _cited_http_excerpt(
+    tx: dict[str, Any], field: str, quote: str, quote_span: Mapping[str, Any] | None
+) -> str:
+    from .reporter import PointerError, resolve_revision_pointer
+    from .revision_view import _PLACEHOLDERS
+
+    if not field:
+        return "확인 불가"
+    try:
+        value = resolve_revision_pointer(tx, field)
+    except PointerError:
+        return "확인 불가"
+    if value is None or value == "":
+        return "확인 불가"
+
+    body_text = field in ("/request/body/text", "/response/body/text")
+    suffix = ""
+    if body_text and resolve_revision_pointer(tx, field.rsplit("/", 1)[0]).get("truncated"):
+        suffix = " (수집 중 잘림)"
+    if not quote:
+        if not body_text and isinstance(value, (str, int, float, bool)) and len(str(value)) <= 80:
+            return _evidence_text(value)
+        return "공개 필드 관측됨" + suffix
+
+    if not isinstance(value, str) or not _PLACEHOLDERS.sub("", quote).strip():
+        return "확인 불가"
+    if quote_span is not None:
+        start, end = quote_span.get("start"), quote_span.get("end")
+        if not (
+            quote_span.get("source") == "explicit"
+            and quote_span.get("unit") == "codepoint"
+            and type(start) is int
+            and type(end) is int
+            and 0 <= start < end <= len(value)
+            and value[start:end] == quote
+        ):
+            return "확인 불가"
+    else:
+        start = value.find(quote)
+        if start < 0 or value.find(quote, start + 1) >= 0:
+            return "확인 불가"
+        end = start + len(quote)
+    return "공개 기록에서 확인 · " + _evidence_text(value[start:end]) + suffix
 
 
 def render_http_evidence_lines(
@@ -185,17 +218,20 @@ def render_http_evidence_lines(
     *,
     field: str = "",
     quote: str = "",
+    quote_span: Mapping[str, Any] | None = None,
     indent: str = "  ",
 ) -> list[str]:
     """Describe one already stored transaction; never fetch or infer HTTP traffic."""
     prefix = f"{indent}- {_evidence_text(label)}"
+    field_line = f"{indent}  - 근거 필드 {_evidence_text(field) if field else '미지정'}: "
+    unavailable = [field_line + "확인 불가"] if field or quote else []
     if not isinstance(transaction, dict) or not transaction:
-        return [prefix + ": 저장된 HTTP 기록 없음"]
+        return [prefix + ": 저장된 HTTP 기록 없음", *unavailable]
     tx = mask_export_mapping(transaction)
     request = tx.get("request")
     response = tx.get("response")
     if not isinstance(request, dict):
-        return [prefix + ": 저장된 HTTP 요청 없음"]
+        return [prefix + ": 저장된 HTTP 요청 없음", *unavailable]
     method = _evidence_text(request.get("method") or "메서드 기록 없음")
     url = _evidence_text(request.get("url") or "URL 기록 없음")
     status = (
@@ -207,6 +243,13 @@ def render_http_evidence_lines(
         else "응답 기록 없음"
     )
     lines = [f"{prefix}: {method} {url} → {status}"]
+    if field or quote:
+        public = sanitize_output({"field": field, "quote": quote})
+        excerpt = (
+            "확인 불가" if quote and not public["quote"]
+            else _cited_http_excerpt(tx, public["field"], public["quote"], quote_span)
+        )
+        return [*lines, field_line + excerpt]
     request_body = request.get("body")
     if isinstance(request_body, dict) and request_body.get("text"):
         suffix = " (수집 중 잘림)" if request_body.get("truncated") else ""
@@ -220,15 +263,6 @@ def render_http_evidence_lines(
             )
         else:
             lines.append(f"{indent}  - 응답 본문: 기록 없음")
-    if field:
-        value = _evidence_field(tx, field)
-        if isinstance(value, str) and quote:
-            needle = mask_export_text(quote)
-            at = value.find(needle)
-            if at >= 0:
-                value = value[max(0, at - 40) : at + len(needle) + 40]
-        excerpt = _evidence_text(value) if value not in (None, "") else "기록 없음"
-        lines.append(f"{indent}  - 근거 필드 {_evidence_text(field)}: {excerpt}")
     return lines
 
 
@@ -274,6 +308,16 @@ def validate_zip_member_name(arcname: str) -> str:
     return arcname
 
 
+def _base_export_result(result: Any) -> EngineRunResult:
+    if isinstance(result, EngineRunResult):
+        return result
+    for attr in ("revised_result", "result"):
+        candidate = getattr(result, attr, None)
+        if isinstance(candidate, EngineRunResult):
+            return candidate
+    raise TypeError("expected an EngineRunResult or revision wrapper exposing .result")
+
+
 def resolve_export_result(
     result: Any,
     *,
@@ -281,16 +325,7 @@ def resolve_export_result(
     revised_result: EngineRunResult | None = None,
 ) -> EngineRunResult:
     """Resolve an EngineRunResult or concurrent reporter revision wrapper without coupling."""
-    base: EngineRunResult | None = result if isinstance(result, EngineRunResult) else None
-    if base is None:
-        for attr in ("revised_result", "result"):
-            candidate = getattr(result, attr, None)
-            if isinstance(candidate, EngineRunResult):
-                base = candidate
-                break
-    if base is None:
-        raise TypeError("expected an EngineRunResult or revision wrapper exposing .result")
-
+    base = _base_export_result(result)
     resolved = revised_result if revised_result is not None else base
     if revised_result is None and resolver is not None:
         resolved = resolver(base)
@@ -575,6 +610,8 @@ def render_report_markdown(
                 lines.append("    - 이 판정에 연결된 저장 HTTP 증거 없음")
             for sid in v.snapshot_ids:
                 snap = snaps_by_id.get(sid)
+                if snap is not None and not owned_snapshot(result, v, snap):
+                    snap = None
                 lines.extend(
                     render_http_evidence_lines(
                         sid,
@@ -764,6 +801,140 @@ _FORMAT_META: dict[ExportFormat, tuple[str, str]] = {
 }
 
 
+def _explicit_export_revision(result: Any, base: EngineRunResult) -> int | None:
+    if isinstance(result, EngineRunResult):
+        return None
+
+    from .reporter import ReportRevisionResult
+
+    wrapper = result.revision if isinstance(result, RunOperationResult) else result
+    if not isinstance(wrapper, ReportRevisionResult):
+        return None
+    database = wrapper.result.reports.get("run_db")
+    if not database:
+        return None
+    source = base.reports.get("run_db")
+    if (
+        wrapper.result.run_id != base.run_id
+        or not source
+        or Path(database).absolute() != Path(source).absolute()
+    ):
+        raise ExportError("published revision does not match the export result")
+    if type(wrapper.revision) is not int or not 0 <= wrapper.revision <= 9999:
+        raise ExportError("invalid published revision number")
+    return wrapper.revision
+
+
+def _read_published_export(
+    base: EngineRunResult,
+    revision: int | None,
+    fmt: ExportFormat,
+) -> tuple[EngineRunResult, bytes | None]:
+    from base_harness.run_db import (
+        APPROVAL_WORKFLOW_VERSION,
+        MAX_EVENT,
+        MAX_REPORT,
+        RunDB,
+        _decode_public_run_result,
+        _validate_json_verdict,
+        validate_published_verdict,
+        verified_revision_decision,
+    )
+
+    from .approval_revision_read import read_verified_approval_revision
+    from .publication_markdown import validate_v2_publication_markdown
+    from .reporter import REPORT_REVISION_SCHEMA_VERSION
+    from .revision_view import (
+        _decode_json,
+        _json_equal,
+        _prepare_owned_records,
+        _validate_revision_identity,
+        _verified_revision_meta,
+    )
+
+    archive = RunDB(base.reports["run_db"])
+    run = base.run_id
+    with archive.revision_snapshot(run) as (db, ruleset, head):
+        selected = head if revision is None else revision
+        if head is None or selected is None or selected > head:
+            raise RevisionReadError(404, "revision_not_found")
+        if ruleset == APPROVAL_WORKFLOW_VERSION:
+            read_verified_approval_revision(db, run, selected)
+            # Approval documents have their own projection. The general CSV and ZIP
+            # exporters still use the caller's EngineRunResult for those archives.
+            content = None
+            if fmt in (ExportFormat.JSON, ExportFormat.MARKDOWN):
+                (content,) = db.execute(
+                    f"SELECT {fmt.value} FROM main.public_reports WHERE revision=?",
+                    (selected,),
+                ).fetchone()
+            return base, content
+
+        row = db.execute(
+            "SELECT CASE WHEN length(CAST(meta AS BLOB))<=? THEN CAST(meta AS BLOB) END, "
+            "CASE WHEN typeof(json)='blob' AND length(json)<=? THEN json END, "
+            "CASE WHEN ? AND typeof(markdown)='blob' AND length(markdown)<=? THEN markdown END "
+            "FROM main.public_reports WHERE revision=?",
+            (MAX_EVENT, MAX_REPORT, fmt is ExportFormat.MARKDOWN, MAX_REPORT, selected),
+        ).fetchone()
+        if row is None:
+            raise RevisionReadError(404, "revision_not_found")
+        raw_meta, json_bytes, markdown_bytes = row
+        if json_bytes is None or (fmt is ExportFormat.MARKDOWN and markdown_bytes is None):
+            raise RevisionReadError(422, "revision_unreadable")
+        try:
+            _verified_revision_meta(raw_meta, run, selected)
+            doc = _decode_json(json_bytes)
+            schema = _validate_revision_identity(doc, run, selected)
+            # This host copy has no receipt verification key. Leave original evidence
+            # references intact in the stored bytes and derive rows from public records.
+            _prepare_owned_records(doc, run)
+            decision = verified_revision_decision(db, run, selected, head, ruleset, doc)
+            if decision is not None:
+                outcome = ObjectiveOutcome(decision["objective_outcome"])
+                _validate_json_verdict(doc, decision, outcome)
+                for key in ("status", "stop_reason"):
+                    if key in doc and doc[key] != decision[key]:
+                        raise ValueError("published status does not match the settlement")
+                    doc[key] = decision[key]
+                doc["settlement"] = decision
+            public_decision = sanitize_output(decision)
+            detailed = schema == REPORT_REVISION_SCHEMA_VERSION
+            has_correction = "operator_correction" in doc
+            corrected = decision is not None and (has_correction or (not detailed and selected > 0))
+            if corrected and (
+                not decision.get("parent")
+                or (
+                    has_correction
+                    and not _json_equal(
+                        doc["operator_correction"],
+                        {"parent": decision["parent"], "reason": public_decision["reason"]},
+                    )
+                )
+            ):
+                raise ValueError("invalid publication correction")
+            if fmt is ExportFormat.MARKDOWN:
+                if (
+                    not detailed
+                    and f"- **실행 ID:** `{run}`"
+                    not in (markdown_bytes.decode("utf-8").splitlines()[1:8])
+                ):
+                    raise ValueError("publication Markdown run identity mismatch")
+                validate_v2_publication_markdown(
+                    markdown_bytes,
+                    run,
+                    selected,
+                    detailed=detailed,
+                    correction=public_decision if corrected else None,
+                )
+                if decision is not None:
+                    validate_published_verdict("markdown", markdown_bytes, decision)
+            parsed = _decode_public_run_result(doc, run, archive.path)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            raise RevisionReadError(422, "revision_unreadable") from exc
+        return parsed, json_bytes if fmt is ExportFormat.JSON else markdown_bytes
+
+
 class DefaultRunExporter:
     """Concrete `RunExporter` supporting CSV, Evidence ZIP, and optional JSON/Markdown."""
 
@@ -817,10 +988,21 @@ class DefaultRunExporter:
         if out_dir is None or not str(out_dir).strip():
             raise ExportError("out_dir must not be empty")
 
+        base = _base_export_result(result)
         resolved = resolve_export_result(
-            result, resolver=self._result_resolver, revised_result=revised_result
+            base, resolver=self._result_resolver, revised_result=revised_result
         )
         _validate_run_isolation(resolved)
+
+        published_bytes = None
+        if resolved is base:
+            revision = _explicit_export_revision(result, base)
+            if base.reports.get("run_db"):
+                try:
+                    resolved, published_bytes = _read_published_export(base, revision, target_fmt)
+                except RevisionReadError as exc:
+                    raise ExportError(f"cannot export published report: {exc.code}") from exc
+                _validate_run_isolation(resolved)
 
         members: tuple[str, ...] = ()
         if target_fmt is ExportFormat.CSV:
@@ -829,10 +1011,8 @@ class DefaultRunExporter:
         elif target_fmt is ExportFormat.EVIDENCE_ZIP:
             payload_bytes, manifest = build_evidence_zip_bytes(resolved)
             members = tuple(m.arcname for m in manifest.members) + ("manifest.json",)
-        elif resolved.reports.get("run_db"):
-            from base_harness.run_db import RunDB
-            archive = RunDB(resolved.reports["run_db"])
-            payload_bytes = archive.report(resolved.run_id,target_fmt.value)
+        elif published_bytes is not None:
+            payload_bytes = published_bytes
         elif target_fmt is ExportFormat.JSON:
             payload_bytes = render_report_json(resolved).encode("utf-8")
         else:

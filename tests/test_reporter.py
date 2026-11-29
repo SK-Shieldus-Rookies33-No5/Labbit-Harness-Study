@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,10 @@ from base_harness.report.reporter import (
     VulnerabilityEvidenceStatus,
     load_report_history,
 )
-from base_harness.report.revalidation import SafeHttpVulnerabilityRevalidator
+from base_harness.report.revalidation import (
+    RevalidationHistoryEntry,
+    SafeHttpVulnerabilityRevalidator,
+)
 from base_harness.run_db import NAME, RunDB
 
 
@@ -40,6 +44,7 @@ from base_harness.types import (
     Finding,
     IntentExecutionSummary,
     ObjectiveSpec,
+    RevalidationResult,
     RevalidationStatus,
     RunConstraints,
     RunLifecycleStatus,
@@ -279,6 +284,153 @@ def _sample_engine_result(
         evidence_snapshots=snapshots,
         reports=freeze_mapping(reports),
     )
+
+
+def _synthetic_revalidation(
+    vuln: VulnerabilityRecord, fresh_snapshot: EvidenceSnapshot | None = None,
+) -> RevalidationHistoryEntry:
+    status = RevalidationStatus.REFUTED
+    return RevalidationHistoryEntry(
+        entry_id="revalidation-valid",
+        vulnerability_id=vuln.vulnerability_id,
+        run_id=vuln.run_id,
+        intent_id=vuln.intent_id,
+        original_worker_run_id=vuln.worker_run_id,
+        revalidation_worker_run_id="worker-c",
+        check=vuln.finding.check,
+        target=vuln.finding.target,
+        initial_verdict=vuln.finding.verdict,
+        initial_status=vuln.status,
+        previous_revalidation_status=vuln.revalidation_status,
+        status=status,
+        result=RevalidationResult(vuln.vulnerability_id, status),
+        reason_code="SYNTHETIC_REVALIDATION",
+        detail="synthetic accepted history",
+        fresh_snapshot=fresh_snapshot,
+        original_snapshot_ids=vuln.snapshot_ids,
+    )
+
+
+@pytest.mark.parametrize("source", ["argument", "sqlite"])
+@pytest.mark.parametrize(
+    ("entry_changes", "fresh_changes"),
+    [
+        pytest.param({"original_worker_run_id": "worker-b"}, {}, id="other-owner"),
+        pytest.param({"original_worker_run_id": ""}, {}, id="legacy-owner-missing"),
+        pytest.param({"intent_id": "intent-b"}, {}, id="other-intent"),
+        pytest.param({"run_id": "run-2"}, {}, id="other-run"),
+        pytest.param({}, {"worker_run_id": "worker-a"}, id="fresh-from-owner"),
+        pytest.param({}, {"intent_id": "intent-b"}, id="fresh-other-intent"),
+        pytest.param({}, {"run_id": "run-2"}, id="fresh-other-run"),
+    ],
+)
+def test_published_revalidation_requires_original_owner_and_fresh_producer(
+    tmp_path: Path, source: str, entry_changes: dict[str, str], fresh_changes: dict[str, str]
+) -> None:
+    original = EvidenceSnapshot(
+        snapshot_id="original-a",
+        run_id="run-1",
+        intent_id="intent-headers",
+        worker_run_id="worker-a",
+        call_id="reused-local-id",
+        transaction_id="reused-local-id",
+        finding_check="security-headers",
+        finding_target="https://fixture.invalid/items",
+        masked_transaction={},
+    )
+    run = _sample_engine_result(
+        target=original.finding_target,
+        snapshots=(original,),
+        snapshot_ids=(original.snapshot_id,),
+    )
+    (a,) = run.vulnerabilities
+    b = replace(
+        a, vulnerability_id="vuln-b", worker_run_id="worker-b",
+        intent_id="intent-b", snapshot_ids=(),
+    )
+    run = replace(run, vulnerabilities=(a, b))
+    fresh = replace(original, snapshot_id="fresh-valid", worker_run_id="worker-c")
+    valid = _synthetic_revalidation(a, fresh)
+    status = RevalidationStatus.CONFIRMED
+    foreign = replace(
+        valid,
+        entry_id="revalidation-foreign",
+        detail="synthetic foreign history",
+        status=status,
+        result=RevalidationResult(a.vulnerability_id, status),
+        fresh_snapshot=replace(
+            fresh,
+            snapshot_id="fresh-foreign",
+            note="synthetic foreign snapshot",
+            **fresh_changes,
+        ),
+        **entry_changes,
+    )
+    archive = RunDB(tmp_path / NAME)
+    archive.initialize(run.run_id)
+    archive.append_revalidation(run.run_id, to_jsonable(valid))
+    if source == "sqlite" and foreign.run_id != run.run_id:
+        # Model an imported row even when the current writer would reject its run ID.
+        with closing(sqlite3.connect(archive.path)) as db, db:
+            db.execute(
+                "INSERT INTO public_revalidation VALUES (?, ?)",
+                (foreign.entry_id, json.dumps(to_jsonable(foreign))),
+            )
+    elif source == "sqlite":
+        archive.append_revalidation(run.run_id, to_jsonable(foreign))
+    if source == "sqlite":
+        supplied = (replace(foreign, entry_id=valid.entry_id),)
+    else:
+        supplied = (foreign, replace(foreign, entry_id=valid.entry_id))
+    stored = archive.revalidation(run.run_id)
+
+    reporter = TrafficReporter(None)
+    rejected = reporter.verify_and_bind(
+        run, out_dir=tmp_path, auto_discover=False,
+        include_persisted_revalidation=source == "sqlite",
+        revalidation=supplied if source == "argument" else (),
+    )
+    revised = reporter.verify_and_bind(
+        run, out_dir=tmp_path, auto_discover=False, revalidation=supplied,
+        vulnerability_ids=(a.vulnerability_id,),
+    )
+    for revision, accepted in ((rejected, source == "sqlite"), (revised, True)):
+        expected_status = RevalidationStatus.REFUTED if accepted else RevalidationStatus.NOT_RUN
+        assert revision.updated_vulnerabilities == (
+            replace(a, revalidation_status=expected_status), b,
+        )
+        expected_snapshots = (original, fresh) if accepted else (original,)
+        assert revision.result.evidence_snapshots == expected_snapshots
+        assert revision.history.revisions[-1].revalidation_statuses == {
+            a.vulnerability_id: expected_status.value, b.vulnerability_id: "not_run",
+        }
+        rendered_json = _report(tmp_path, "json", revision.revision)
+        data = json.loads(rendered_json)
+        assert data["revalidation_history"] == ([to_jsonable(valid)] if accepted else [])
+        assert data["summary"]["evidence_snapshots_total"] == len(expected_snapshots)
+        assert data["summary"]["verdicts"]["FAIL"] == 2
+        markdown = _report(tmp_path, "markdown", revision.revision)
+        a_section, b_section = markdown.split(f"### `{b.vulnerability_id}`", 1)
+        assert f"**재검증 상태:** `{expected_status.value}`" in a_section
+        assert ("synthetic accepted history" in a_section) is accepted
+        assert "synthetic accepted history" not in b_section
+        for marker in ("synthetic foreign", "fresh-foreign", "revalidation-foreign"):
+            assert marker not in rendered_json and marker not in markdown
+    assert archive.revalidation(run.run_id) == stored
+
+
+def test_published_revalidation_accepts_owned_history_without_fresh_snapshot(
+    tmp_path: Path,
+) -> None:
+    run = _sample_engine_result(target="https://fixture.invalid/items")
+    (vuln,) = run.vulnerabilities
+    entry = _synthetic_revalidation(vuln)
+    revision = TrafficReporter(None).verify_and_bind(
+        run, out_dir=tmp_path, auto_discover=False, revalidation=(entry,),
+    )
+    assert revision.updated_vulnerabilities == (replace(vuln, revalidation_status=entry.status),)
+    assert revision.result.evidence_snapshots == ()
+    assert json.loads(_report(tmp_path, "json"))["revalidation_history"] == [to_jsonable(entry)]
 
 
 def test_search_durable_traffic_after_worker_discard_and_bind_immutable_snapshots(

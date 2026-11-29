@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
@@ -38,6 +38,7 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.types import RunOperationResult as RunOperationResult
 
 from .managed_run import _ManagedRun as _ManagedRun
 from .runtime import (
@@ -99,18 +100,6 @@ def _revision_event_summary(revision: Any) -> dict[str, Any]:
         "vulnerability_outcomes": outcomes,
         "issues_count": len(tuple(getattr(revision, "issues", ()) or ())),
     }
-
-
-@dataclass(frozen=True)
-class RunOperationResult:
-    """Outcome of one post-run operation: its result and the revision it produced.
-
-    `revision` is a duck-typed report revision object (or None when the operation's
-    callback returned a bare EngineRunResult), captured atomically with `result`.
-    """
-
-    result: EngineRunResult
-    revision: Any | None = None
 
 
 class RunManager:
