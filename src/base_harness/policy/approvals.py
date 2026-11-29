@@ -17,8 +17,19 @@ def normalize_url(url: str) -> str:
     """승인 비교용 정규형: scheme://host:port/path. 쿼리와 프래그먼트는 뺀다."""
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
-    port = parts.port if parts.port is not None else {"http": 80, "https": 443}.get(scheme, 0)
-    return f"{scheme}://{(parts.hostname or '').lower()}:{port}{parts.path or '/'}"
+    host = parts.hostname
+    if not host or any(char.isspace() for char in host):
+        raise ValueError("invalid approval URL host")
+    authority = parts.netloc.rsplit("@", 1)[-1]
+    if "[" in authority:
+        suffix = authority.partition("]")[2]
+        if not authority.startswith("[") or (suffix and not suffix.startswith(":")):
+            raise ValueError("invalid approval URL host")
+        host = f"[{host}]"
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme, 0)
+    return f"{scheme}://{host.lower()}:{port}{parts.path or '/'}"
 
 
 def approval_url_matches(pattern: str, url: str) -> bool:

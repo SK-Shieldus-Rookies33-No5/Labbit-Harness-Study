@@ -41,3 +41,21 @@ def test_review_decision(tmp_path, monkeypatch, capsys, stream, expected):
     assert receipt["reviewed_requests"][0]["tool"] == "save_note"
     assert "\x1b" not in captured.err
     assert draft.read_text() == original
+
+
+@pytest.mark.parametrize("invalid", [{"approval_ref": "  "}, {"expires_at": None}])
+def test_review_rejects_invalid_file_before_prompt(tmp_path, monkeypatch, capsys, invalid):
+    draft = tmp_path / "draft.json"
+    original = json.dumps(
+        [{"approval_ref": "review-1", "tool": "save_note", "method": "", "url": "", **invalid}]
+    )
+    draft.write_text(original)
+    terminal = Terminal("y\n")
+    monkeypatch.setattr(sys, "stdin", terminal)
+
+    assert main([str(draft)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert next(iter(invalid)) in captured.err
+    assert terminal.tell() == 0
+    assert draft.read_text() == original

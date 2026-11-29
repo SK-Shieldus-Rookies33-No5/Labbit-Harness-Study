@@ -29,6 +29,7 @@ class DefaultPolicyGuard:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         require_http_permissions: bool = False,
     ) -> None:
+        self._clock = clock
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
         self._permission_used: dict[str, int] = {}
@@ -52,18 +53,24 @@ class DefaultPolicyGuard:
         matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""
         for name, rule in self._rules:
-            if name == "approval" and self._require_http_permissions and spec.name in {
-                "http_request", "http_send"
-            }:
-                method = str(arguments.get("method", "GET")).upper()
-                url = arguments.get("url", "")
-                if isinstance(url, str):
-                    matching_permissions = tuple(
-                        item for item in self._http_permissions
-                        if item.tool == spec.name
-                        and item.method == method
-                        and approval_url_matches(item.url, url)
-                    )
+            if (
+                name == "approval"
+                and self._require_http_permissions
+                and spec.name in {"http_request", "http_send"}
+            ):
+                try:
+                    method = str(arguments.get("method", "GET")).upper()
+                    url = arguments.get("url", "")
+                    if isinstance(url, str):
+                        matching_permissions = tuple(
+                            item
+                            for item in self._http_permissions
+                            if item.tool == spec.name
+                            and item.method == method
+                            and approval_url_matches(item.url, url)
+                        )
+                except Exception as exc:
+                    return PolicyDecision.deny("permission", f"{type(exc).__name__}: {exc}")
                 if not matching_permissions:
                     return PolicyDecision.deny(
                         "permission", "HTTP target and method need interactive approval"
@@ -78,17 +85,26 @@ class DefaultPolicyGuard:
                 return decision
             approval_ref = decision.approval_ref or approval_ref
         if matching_permissions and not spec.mutating:
-            with self._permission_lock:
-                matching_permission = next(
-                    (
-                        item for item in matching_permissions
-                        if self._permission_used.get(item.approval_ref, 0) < item.max_calls
-                    ),
-                    None,
-                )
-                if matching_permission is None:
-                    return PolicyDecision.deny("permission", "approved call budget exhausted")
-                used = self._permission_used.get(matching_permission.approval_ref, 0)
-                self._permission_used[matching_permission.approval_ref] = used + 1
-            approval_ref = matching_permission.approval_ref
+            try:
+                return self._consume_read_permission(matching_permissions)
+            except Exception as exc:
+                return PolicyDecision.deny("permission", f"{type(exc).__name__}: {exc}")
         return PolicyDecision.allow(approval_ref=approval_ref)
+
+    def _consume_read_permission(self, matching: tuple[Approval, ...]) -> PolicyDecision:
+        with self._permission_lock:
+            if any(item.expires_at for item in matching):
+                now = self._clock()
+                matching = tuple(
+                    item
+                    for item in matching
+                    if not item.expires_at or datetime.fromisoformat(item.expires_at) > now
+                )
+                if not matching:
+                    return PolicyDecision.deny("permission", "interactive approval expired")
+            for item in matching:
+                used = self._permission_used.get(item.approval_ref, 0)
+                if used < item.max_calls:
+                    self._permission_used[item.approval_ref] = used + 1
+                    return PolicyDecision.allow(approval_ref=item.approval_ref)
+            return PolicyDecision.deny("permission", "approved call budget exhausted")

@@ -480,14 +480,18 @@ def _approval(item: object, index: int) -> Approval:
     missing = [key for key in _APPROVAL_REQUIRED if not isinstance(item.get(key), str)]
     if unknown or missing:
         raise ConfigError(f"{where}: missing {missing}, unknown {sorted(unknown)}")
+    if not item["approval_ref"].strip():
+        raise ConfigError(f"{where}: approval_ref must not be blank")
     max_calls = item.get("max_calls", 1)
     if not isinstance(max_calls, int) or isinstance(max_calls, bool) or max_calls < 1:
         raise ConfigError(f"{where}: max_calls must be an integer >= 1")
     expires_at = item.get("expires_at", "")
+    if not isinstance(expires_at, str):
+        raise ConfigError(f"{where}: expires_at must be a string")
     if expires_at:
         try:
             parsed = datetime.fromisoformat(expires_at)
-        except (TypeError, ValueError) as exc:
+        except ValueError as exc:
             raise ConfigError(f"{where}: expires_at must be ISO 8601") from exc
         if parsed.tzinfo is None:
             raise ConfigError(f"{where}: expires_at must include a UTC offset")

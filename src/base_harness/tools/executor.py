@@ -3,7 +3,7 @@
 from dataclasses import replace
 from itertools import islice
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 
 from jsonschema import Draft202012Validator
@@ -77,21 +77,31 @@ class DefaultToolExecutor:
         except DeadlineExceeded as exc:
             return result(ToolStatus.TIMEOUT, f"not started: {exc}")
         assert timeout is not None
-        decision = self.guard.check(spec, call.arguments)
-        if not decision.allowed:
-            return result(
-                ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
-            )
         output_queue: Queue[str | ToolOutput | BaseException] = Queue(maxsize=1)
+        policy_finished = Event()
+        allowed = False
 
         def run() -> None:
+            policy_finished.wait()
+            if not allowed:
+                return
             try:
                 output_queue.put(spec.handler(call.arguments, replace(context, timeout_s=timeout)))
             except BaseException as exc:
                 output_queue.put(exc)
 
-        # A daemon thread is not joined at shutdown, unlike ThreadPoolExecutor workers.
-        Thread(target=run, daemon=True).start()
+        try:
+            # 승인 소비 전에 대기 중인 데몬 스레드의 시작을 확인한다.
+            Thread(target=run, daemon=True).start()
+            decision = self.guard.check(spec, call.arguments)
+            if not decision.allowed:
+                return result(
+                    ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
+                )
+            allowed = True
+        finally:
+            policy_finished.set()
+
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:

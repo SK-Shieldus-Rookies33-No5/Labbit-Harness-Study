@@ -230,17 +230,21 @@ def _approvals_file(tmp_path, payload):
     return _env(tmp_path, HARNESS_APPROVALS_FILE=str(path))
 
 
-def test_approvals_file_is_loaded(tmp_path):
+@pytest.mark.parametrize(
+    "expiry", [{}, {"expires_at": ""}, {"expires_at": "2030-01-01T09:00:00+09:00"}]
+)
+def test_approvals_file_is_loaded(tmp_path, expiry):
     record = {
-        "approval_ref": "A-1",
+        "approval_ref": " A-1 ",
         "tool": "http_send",
         "method": "post",
         "url": "http://127.0.0.1:8080/login",
         "max_calls": 3,
-        "expires_at": "2030-01-01T00:00:00+00:00",
+        **expiry,
     }
     (approval,) = HarnessConfig.from_env(_approvals_file(tmp_path, [record])).policy.approvals
-    assert (approval.approval_ref, approval.method, approval.max_calls) == ("A-1", "POST", 3)
+    assert (approval.approval_ref, approval.method, approval.max_calls) == (" A-1 ", "POST", 3)
+    assert approval.expires_at == expiry.get("expires_at", "")
 
 
 BASE = {"approval_ref": "A", "tool": "t", "method": "POST", "url": "u"}
@@ -259,6 +263,22 @@ BASE = {"approval_ref": "A", "tool": "t", "method": "POST", "url": "u"}
 def test_malformed_approvals_fail_loud(tmp_path, payload):
     with pytest.raises(ConfigError):
         HarnessConfig.from_env(_approvals_file(tmp_path, payload))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("approval_ref", ""),
+        ("approval_ref", "  "),
+        ("expires_at", False),
+        ("expires_at", None),
+        ("expires_at", 0),
+        ("expires_at", []),
+    ],
+)
+def test_invalid_approval_ref_or_expiry_fails_at_config_load(tmp_path, field, value):
+    with pytest.raises(ConfigError, match=field):
+        HarnessConfig.from_env(_approvals_file(tmp_path, [{**BASE, field: value}]))
 
 
 def test_from_env_without_provider_selection_fails(tmp_path):
