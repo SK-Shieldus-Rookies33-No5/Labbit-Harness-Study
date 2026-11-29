@@ -97,6 +97,12 @@ function isTerminal(status: string): status is TerminalRun {
   return status === "completed" || status === "cancelled" || status === "failed";
 }
 
+export function classifyRunStatus(row: { status: string; is_terminal: boolean }) {
+  if (!row.is_terminal && isActive(row.status)) return row.status;
+  if (row.is_terminal && isTerminal(row.status)) return row.status;
+  return "unclassified";
+}
+
 function summarizeRuns(rows: unknown[]) {
   const summary: Extract<Summary, { source: "runs" }> = {
     source: "runs",
@@ -118,16 +124,10 @@ function summarizeRuns(rows: unknown[]) {
       rowErrors++;
       continue;
     }
-    let status: RunStatus = "unclassified";
-    if (!row.is_terminal && isActive(row.status)) {
-      status = row.status;
-      summary.active++;
-    } else if (row.is_terminal && isTerminal(row.status)) {
-      status = row.status;
-      summary.terminal++;
-    } else {
-      summary.unclassified++;
-    }
+    const status = classifyRunStatus(row);
+    if (status === "unclassified") summary.unclassified++;
+    else if (row.is_terminal) summary.terminal++;
+    else summary.active++;
     summary.runs.push({ id: row.run_id, status });
   }
   return { summary, rowErrors };

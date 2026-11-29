@@ -1,6 +1,9 @@
 import { getLocale, getTranslations } from "next-intl/server";
 
-import { overviewDescriptions } from "./_overview/copy";
+import { HarnessArchiveLink } from "@/components/harness-archive-link";
+
+import { overviewCopy, overviewDescriptions } from "./_overview/copy";
+import { RunList } from "./_overview/run-list";
 
 const destinations = [
   { id: "dashboard", href: "/dashboard/" },
@@ -14,14 +17,23 @@ export default async function OffensivePage() {
   const locale = await getLocale();
   const tAegis = await getTranslations("Aegis.nav");
   const tItem = await getTranslations("nav.item");
-  const descriptions = overviewDescriptions[locale === "zh" ? "zh" : "ko"];
+  const language = locale === "zh" ? "zh" : "ko";
+  const descriptions = overviewDescriptions[language];
 
   return (
     <div className="mx-auto w-full max-w-5xl space-y-5">
       <h1 id="offensive-overview-title" className="font-semibold text-2xl tracking-tight">
         {tAegis("offensive-overview")}
       </h1>
-      <nav aria-labelledby="offensive-overview-title">
+      <RunList locale={language} />
+      <div className="flex flex-wrap items-center gap-3 border-t pt-4 text-muted-foreground text-sm">
+        {overviewCopy[language].archive}
+        <HarnessArchiveLink />
+      </div>
+      <nav aria-labelledby="overview-menu">
+        <h2 id="overview-menu" className="mb-2 font-semibold">
+          {overviewCopy[language].nav}
+        </h2>
         <ul className="grid gap-3 sm:grid-cols-2">
           {destinations.map(({ id, href }) => (
             <li key={id}>
