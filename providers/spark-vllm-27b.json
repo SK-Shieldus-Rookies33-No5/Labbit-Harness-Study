@@ -1,10 +1,9 @@
 {
   "schema_version": "provider-1",
-  "base_url": "http://192.168.23.210:11434/v1",
-  "model": "orcarouter/Qwen3.8-27B-Uncensored-FP8",
+  "base_url": "http://100.71.231.96:11434/v1",
+  "model": "unsloth/Qwen3.8-27B-NVFP4",
   "api_key_env": "VLLM_API_KEY",
   "timeout_s": 600,
-  "max_output_tokens": 8192,
   "reasoning": {
     "effort": "medium"
   },
