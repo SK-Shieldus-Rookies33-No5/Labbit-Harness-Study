@@ -308,6 +308,12 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
         raise ConfigError(f"{where} not found") from exc
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"{where} cannot be read: {exc}") from exc
+    return parse_model_config(text, env, source=path)
+
+
+def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> ModelConfig:
+    """Validate provider-1 contents already obtained by the caller."""
+    where = f"provider file {source!r}"
     try:
         document = json.loads(
             text,
@@ -379,7 +385,7 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
             document, where, "max_retries", defaults.max_retries, minimum=0
         ),
         api_key_env=api_key_env,
-        provider_file=path,
+        provider_file=source,
     )
 
 

@@ -4,7 +4,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { ArrowLeftIcon, PlayIcon, RefreshCwIcon, SearchCheckIcon, ShieldAlertIcon } from "lucide-react";
+import { ArrowLeftIcon, PaperclipIcon, PlayIcon, RefreshCwIcon, SearchCheckIcon, ShieldAlertIcon } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -16,20 +16,26 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { createInFlightGuard, isLiveRunStatus } from "@/lib/harness-intent-graph";
 import {
   beginStart,
+  buildStartBody,
   canSubmitNewStart,
   classifyPublication,
   classifyRunOutcome,
   createStartRequestId,
   formatPermissionStatus,
+  type HarnessAttachment,
+  type HarnessAttachmentSummary,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   type HarnessRunSnapshot,
+  documentIdAt,
   isHarnessJobSummary,
   isHarnessProviderSummary,
   isHarnessRunSnapshot,
   onLookupResponse,
   onStartHttpResponse,
   onStartTransportError,
+  parseAttachmentSummaries,
+  readAttachments,
   type PermissionRecord,
   type PublicationView,
   type RevisionEntry,
@@ -39,6 +45,7 @@ import {
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
+import { PdfAnalysisControls, PdfAnalysisResult, type PdfSelection, usePdfAnalysis } from "./harness-pdf-analysis";
 
 const PENDING_START_STORAGE_KEY = "labbit-harness-pending-start-v1";
 
@@ -99,6 +106,33 @@ export function HarnessJobsPanel() {
   const [lookingUp, setLookingUp] = React.useState(false);
   const [flow, setFlow] = React.useState<StartFlowState>({ phase: "idle" });
   const submittingRef = React.useRef(false);
+  const [attachments, setAttachments] = React.useState<HarnessAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
+  const [readingAttachments, setReadingAttachments] = React.useState(false);
+  const attachmentInput = React.useRef<HTMLInputElement>(null);
+  const attachmentRead = React.useRef<symbol | null>(null);
+  const startContext = React.useRef<symbol | null>(null);
+  const analysis = usePdfAnalysis();
+  const clearAnalysis = analysis.clear;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Changing jobs invalidates the old file draft.
+  React.useLayoutEffect(() => {
+    startContext.current = Symbol();
+    const onPageHide = () => { startContext.current = null; };
+    const onPageShow = () => { startContext.current = Symbol(); };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    clearAnalysis();
+    setAttachments([]);
+    setAttachmentError(null);
+    setReadingAttachments(false);
+    return () => {
+      attachmentRead.current = null;
+      startContext.current = null;
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [selectedJobId, clearAnalysis]);
 
   const loadCatalogAndRuns = React.useCallback(async () => {
     setLoading(true);
@@ -110,6 +144,10 @@ export function HarnessJobsPanel() {
         fetch("/api/harness/providers", { credentials: "omit" }),
       ]);
       if (!jobsRes.ok || !runsRes.ok) {
+        if ([401, 403].includes(jobsRes.status) || [401, 403].includes(runsRes.status)) {
+          startContext.current = Symbol();
+          clearAnalysis();
+        }
         setLoadError("하네스 작업 서버에 연결할 수 없습니다.");
         return;
       }
@@ -132,7 +170,7 @@ export function HarnessJobsPanel() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [clearAnalysis]);
 
   React.useEffect(() => {
     const pending = readPendingStart();
@@ -148,11 +186,48 @@ export function HarnessJobsPanel() {
   }, [loadCatalogAndRuns]);
 
   const selectedJob = jobs.find((item) => item.job_id === selectedJobId) ?? null;
+  const canEditAttachments = Boolean(selectedJob && !readingAttachments && !analysis.busy && canSubmitNewStart(flow));
 
-  async function handleStartNewRun() {
-    if (!selectedJob || !canSubmitNewStart(flow) || submittingRef.current) return;
-    submittingRef.current = true;
+  async function handleAttachFiles(event: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (!files.length || !canEditAttachments || attachmentRead.current || submittingRef.current) return;
+    const read = Symbol();
+    attachmentRead.current = read;
+    setReadingAttachments(true);
+    setAttachmentError(null);
+    try {
+      const next = await readAttachments(attachments, files);
+      if (attachmentRead.current === read) setAttachments(next);
+    } catch (error) {
+      if (attachmentRead.current === read) {
+        setAttachmentError(error instanceof Error ? error.message : "첨부 파일을 읽을 수 없습니다.");
+      }
+    } finally {
+      if (attachmentRead.current === read) {
+        attachmentRead.current = null;
+        setReadingAttachments(false);
+      }
+    }
+  }
+
+  async function handleStartNewRun(selection?: PdfSelection) {
+    if (!selectedJob || !canEditAttachments || submittingRef.current || attachmentRead.current) return;
     const reqId = createStartRequestId();
+    const context = startContext.current;
+    const index = selection ? Number(selection.id.slice(1)) - 1 : -1;
+    const selectedPdf = attachments[index];
+    if (selection && (!selectedPdf || !("media_type" in selectedPdf))) return;
+    let body: string;
+    try {
+      body = buildStartBody(reqId, attachments);
+    } catch (error) {
+      setAttachmentError(error instanceof RangeError ? error.message : "시작 요청을 만들 수 없습니다.");
+      return;
+    }
+    submittingRef.current = true;
+    clearAnalysis();
+    setAttachmentError(null);
     const submitting = beginStart(flow, selectedJob.job_id, reqId);
     setFlow(submitting);
     writePendingStart({ jobId: selectedJob.job_id, startRequestId: reqId });
@@ -161,7 +236,7 @@ export function HarnessJobsPanel() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "omit",
-        body: JSON.stringify({ start_request_id: reqId }),
+        body,
       });
       const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
       const next = onStartHttpResponse(submitting, response.status, data);
@@ -170,6 +245,23 @@ export function HarnessJobsPanel() {
         writePendingStart(null);
       }
       if (next.phase === "started") {
+        setAttachments([]);
+        if (
+          response.status === 201 && data?.idempotent_replay === false &&
+          data.start_request_id === reqId && data.job_id === selectedJob.job_id &&
+          context !== null && startContext.current === context && selection && selectedPdf
+        ) {
+          void analysis.analyze(next.runId, selection, async (signal) => {
+            const detail = await fetch(`/api/harness/runs/${encodeURIComponent(next.runId)}`, {
+              credentials: "omit", cache: "no-store", signal,
+            });
+            if (!detail.ok || startContext.current !== context) return false;
+            const snapshot = await detail.json();
+            const registered = parseAttachmentSummaries(snapshot?.attachments)?.[index];
+            return snapshot?.run_id === next.runId && registered?.id === selection.id &&
+              registered.name === selectedPdf.name && registered.size_bytes === selectedPdf.size_bytes;
+          });
+        }
         await loadCatalogAndRuns();
       }
     } catch {
@@ -193,6 +285,7 @@ export function HarnessJobsPanel() {
         writePendingStart(null);
       }
       if (next.phase === "started") {
+        setAttachments([]);
         await loadCatalogAndRuns();
       }
     } catch {
@@ -203,6 +296,8 @@ export function HarnessJobsPanel() {
   }
 
   function handlePrepareSeparateRun() {
+    startContext.current = Symbol();
+    clearAnalysis();
     setFlow((prev) => resetForExplicitNewRun(prev));
   }
 
@@ -315,10 +410,20 @@ export function HarnessJobsPanel() {
                 <Button
                   type="button"
                   onClick={() => void handleStartNewRun()}
-                  disabled={!selectedJob || !canSubmitNewStart(flow)}
+                  disabled={!canEditAttachments}
                 >
                   <PlayIcon />
                   {flow.phase === "submitting" ? "시작 요청 전송 중…" : "새 실행 시작"}
+                </Button>
+                <input ref={attachmentInput} type="file" multiple hidden onChange={handleAttachFiles} />
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!canEditAttachments}
+                  onClick={() => attachmentInput.current?.click()}
+                >
+                  <PaperclipIcon />
+                  {readingAttachments ? "첨부 파일 읽는 중…" : "텍스트 또는 PDF 첨부"}
                 </Button>
                 {flow.phase === "uncertain" && (
                   <span className="text-xs text-muted-foreground">
@@ -326,6 +431,37 @@ export function HarnessJobsPanel() {
                   </span>
                 )}
               </div>
+              {attachments.length > 0 && (
+                <ul aria-label="선택한 첨부 파일" className="grid gap-1 text-sm">
+                  {attachments.map(({ name, size_bytes }, index) => (
+                    <li key={index} className="flex items-center gap-2">
+                      <span className="min-w-0 break-all">{name}</span>
+                      <span className="shrink-0 text-muted-foreground">{size_bytes}바이트</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={!canEditAttachments}
+                        onClick={() => {
+                          if (attachmentRead.current || submittingRef.current) return;
+                          setAttachments((previous) => previous.filter((_, item) => item !== index));
+                          setAttachmentError(null);
+                        }}
+                      >
+                        제거
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <PdfAnalysisControls
+                documents={attachments.flatMap((file, index) => "media_type" in file ?
+                  [{ id: documentIdAt(index), name: file.name, position: index + 1 }] : [])}
+                disabled={!canEditAttachments}
+                onAnalyze={(selection) => void handleStartNewRun(selection)}
+                start
+              />
+              {attachmentError && <p role="alert" className="text-sm text-destructive">{attachmentError}</p>}
             </div>
           )}
 
@@ -383,6 +519,7 @@ export function HarnessJobsPanel() {
               </AlertDescription>
             </Alert>
           )}
+          <PdfAnalysisResult analysis={analysis} />
         </CardContent>
       </Card>
 
@@ -447,6 +584,7 @@ interface PermissionActivityEvent {
 
 export function HarnessRunDetail({ runId }: { runId: string }) {
   const [run, setRun] = React.useState<HarnessRunSnapshot | null>(null);
+  const [attachments, setAttachments] = React.useState<HarnessAttachmentSummary[] | null>([]);
   const [error, setError] = React.useState<string | null>(null);
   const [permissions, setPermissions] = React.useState<PermissionRecord[]>([]);
   const [permissionEvents, setPermissionEvents] = React.useState<PermissionActivityEvent[]>([]);
@@ -460,9 +598,13 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
   const [refreshToken, setRefreshToken] = React.useState(0);
   const guardRef = React.useRef(createInFlightGuard());
   const loadSeqRef = React.useRef(0);
+  const analysis = usePdfAnalysis();
+  const clearAnalysis = analysis.clear;
 
   const clearProtectedState = React.useCallback(() => {
+    clearAnalysis();
     setRun(null);
+    setAttachments([]);
     setPermissions([]);
     setPermissionEvents([]);
     setPermissionsError(null);
@@ -470,7 +612,12 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
     setRevisions([]);
     setSelectedRevision(null);
     setPublication(null);
-  }, []);
+  }, [clearAnalysis]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Private output belongs to this run.
+  React.useLayoutEffect(() => {
+    clearAnalysis();
+  }, [runId, clearAnalysis]);
 
   const loadRun = React.useCallback(
     async (options?: { background?: boolean }) => {
@@ -485,22 +632,15 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
         setPermissionsError(null);
       }
       try {
-        const [runRes, permsRes, revRes] = await Promise.all([
-          fetch(`/api/harness/runs/${encodeURIComponent(runId)}`, {
-            credentials: "omit",
-            signal: controller.signal,
-          }),
-          fetch(`/api/harness/runs/${encodeURIComponent(runId)}/permissions`, {
-            credentials: "omit",
-            signal: controller.signal,
-          }),
-          fetch(`/api/harness/runs/${encodeURIComponent(runId)}/report/revisions`, {
-            credentials: "omit",
-            signal: controller.signal,
-          }),
+        const path = `/api/harness/runs/${encodeURIComponent(runId)}`;
+        const request = { credentials: "omit" as const, signal: controller.signal };
+        const supplemental = Promise.all([
+          fetch(`${path}/permissions`, request).catch(() => null),
+          fetch(`${path}/report/revisions`, request).catch(() => null),
         ]);
+        const runRes = await fetch(path, request);
         if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-        if (runRes.status === 403) {
+        if (runRes.status === 401 || runRes.status === 403) {
           clearProtectedState();
           setPollWarning(null);
           setError("이 실행 기록을 조회할 권한이 없습니다.");
@@ -533,9 +673,12 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           return;
         }
         setRun(runJson);
+        setAttachments(parseAttachmentSummaries("attachments" in runJson ? runJson.attachments : undefined));
         setPollWarning(null);
 
-        if (permsRes.ok) {
+        const [permsRes, revRes] = await supplemental;
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        if (permsRes?.ok) {
           const permsJson = (await permsRes.json()) as {
             records?: PermissionRecord[];
             events?: PermissionActivityEvent[];
@@ -553,15 +696,17 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           setPermissionsError("권한 및 활동 기록을 조회할 수 없습니다.");
         }
 
-        const revData = (await revRes.json().catch(() => null)) as {
+        const revData = (await revRes?.json().catch(() => null)) as {
           published?: boolean;
           revisions?: RevisionEntry[];
-        } | null;
+        } | null | undefined;
         if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-        if (!revRes.ok || !revData || !Array.isArray(revData.revisions)) {
+        if (!revRes?.ok || !revData || !Array.isArray(revData.revisions)) {
           setRevisions([]);
           setSelectedRevision(null);
-          setPublication(classifyPublication({ status: revRes.status, data: revData }, null, null, runId, null));
+          setPublication(classifyPublication(
+            { status: revRes?.status ?? 0, data: revData ?? null }, null, null, runId, null,
+          ));
           return;
         }
         setRevisions(revData.revisions);
@@ -698,7 +843,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           </Alert>
         )}
 
-        {run && (
+        {run?.run_id === runId && (
           <>
             <Card>
               <CardHeader>
@@ -723,6 +868,39 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                 </div>
               </CardContent>
             </Card>
+
+            {(attachments === null || attachments.length > 0) && (
+              <Card>
+                <CardHeader><CardTitle>첨부 파일</CardTitle></CardHeader>
+                <CardContent className="text-sm">
+                  {attachments === null ? (
+                    <p role="status">첨부 목록을 확인할 수 없습니다</p>
+                  ) : (
+                    <ul className="grid gap-2">
+                      {attachments.map(({ name, size_bytes }, index) => (
+                        <li key={index} className="flex gap-2">
+                          <span className="min-w-0 break-all">{name}</span>
+                          <span className="shrink-0 text-muted-foreground">{size_bytes}바이트</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </CardContent>
+                {attachments && (
+                  <CardContent className="grid gap-3 text-sm">
+                    <PdfAnalysisControls
+                      key={runId}
+                      documents={attachments.flatMap((file, index) => file.id ?
+                        [{ id: file.id, name: file.name, position: index + 1 }] : [])}
+                      disabled={analysis.busy}
+                      onChange={clearAnalysis}
+                      onAnalyze={(selection) => void analysis.analyze(runId, selection)}
+                    />
+                    <PdfAnalysisResult analysis={analysis} />
+                  </CardContent>
+                )}
+              </Card>
+            )}
 
             <HarnessIntentGraphCard key={runId} runId={runId} isLive={isLive} refreshToken={refreshToken} />
 

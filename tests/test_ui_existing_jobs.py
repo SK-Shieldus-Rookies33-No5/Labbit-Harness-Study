@@ -617,7 +617,9 @@ def test_case4_settlement_revisions_isolation_corrupt_and_sqlite_restore(tmp_pat
                 read_error = _expected_read_error(
                     run_b, started_at=_SNAPSHOT_START, ended_at=_SNAPSHOT_END, last_event_seq=17
                 )
-                assert _http_json(f"{collection}/{run_b}", token="a") == (200, read_error)
+                assert _http_json(f"{collection}/{run_b}", token="a") == (
+                    200, {**read_error, "attachments": []},
+                )
                 status, listing = _http_json(collection, token="a")
                 assert status == 200 and listing["total"] == 2
                 rows = {row["run_id"]: row for row in listing["runs"]}
@@ -629,7 +631,10 @@ def test_case4_settlement_revisions_isolation_corrupt_and_sqlite_restore(tmp_pat
                 db.execute("UPDATE archive SET ended_at=''")
             assert _http_json(f"{collection}/{run_b}", token="a") == (
                 200,
-                _expected_read_error(run_b, started_at=_SNAPSHOT_START, ended_at=""),
+                {
+                    **_expected_read_error(run_b, started_at=_SNAPSHOT_START, ended_at=""),
+                    "attachments": [],
+                },
             )
 
             # Another detached copy retains the older publication in both cases.
@@ -834,7 +839,10 @@ def test_published_snapshot_http_errors(tmp_path, monkeypatch, case, status, cod
             assert actual == status
             if code is None:
                 date = None if case in before_timing else ""
-                assert body == _expected_read_error(run, started_at=date, ended_at=date)
+                assert body == {
+                    **_expected_read_error(run, started_at=date, ended_at=date),
+                    "attachments": [],
+                }
             else:
                 assert body["error"]["code"] == code
                 assert str(tmp_path) not in json.dumps(body)
@@ -1193,7 +1201,10 @@ def test_attachment_rejects_selected_decision_damage(tmp_path, damage, status, c
             actual, detail = _http_json(base, token="a")
             assert actual == 200
             if selected == 1:
-                assert detail == _expected_read_error(run, started_at="", ended_at="")
+                assert detail == {
+                    **_expected_read_error(run, started_at="", ended_at=""),
+                    "attachments": [],
+                }
             else:
                 assert detail["objective_outcome"] == "achieved"
         assert path.read_bytes() == before

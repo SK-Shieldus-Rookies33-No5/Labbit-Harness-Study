@@ -72,6 +72,20 @@ from base_harness.types import (
     ScopeSpec,
     StopReason,
 )
+from base_harness.ui_attachments import (
+    MAX_START_BYTES,
+    NO_ATTACHMENTS,
+    AttachmentReservation,
+    Attachments,
+    is_pdf_fingerprint,
+)
+from base_harness.ui_document_analysis import DocumentAnalysis, load_analysis_provider
+from base_harness.ui_pdf import (
+    MAX_ANALYSIS_REQUEST_BYTES,
+    PdfAnalysisError,
+    PdfParser,
+    pdf_start_error,
+)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
@@ -87,6 +101,7 @@ _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
+_ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
 _RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
 _RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
 _RUN_PERMS_RE = re.compile(r"^/runs/([^/]+)/permissions$")
@@ -116,6 +131,13 @@ def _validate_id(value: str, pattern: re.Pattern[str], label: str) -> str:
     if not isinstance(value, str) or ".." in value or pattern.fullmatch(value) is None:
         raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_identifier", f"invalid {label}")
     return value
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return result
 
 
 _PUBLIC_STOP_REASONS = frozenset(reason.value for reason in StopReason)
@@ -694,11 +716,25 @@ class _StartStore:
                             f"ALTER TABLE {table} "
                             "ADD COLUMN public_objective TEXT NOT NULL DEFAULT ''"
                         )
+                cols = {row["name"] for row in conn.execute("PRAGMA table_info(start_requests)")}
+                for name, declaration in (
+                    ("attachment_fingerprint", f"TEXT NOT NULL DEFAULT '{NO_ATTACHMENTS}'"),
+                    ("attachment_run_id", "TEXT"),
+                    ("attachment_nonce", "TEXT"),
+                    ("attachment_cleanup", "TEXT"),
+                ):
+                    if name not in cols:
+                        conn.execute(f"ALTER TABLE start_requests ADD COLUMN {name} {declaration}")
             with suppress(OSError):
                 os.chmod(self.path, 0o600)
 
     def reserve_start(
-        self, owner: str, start_request_id: str, job_id: str, run_id: str
+        self,
+        owner: str,
+        start_request_id: str,
+        job_id: str,
+        run_id: str,
+        attachments: Attachments | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Atomically reserve `(owner, start_request_id)` as `pending` before side effects."""
         now = _now_iso()
@@ -709,14 +745,20 @@ class _StartStore:
             ).fetchone()
             if row is not None:
                 return "existing", dict(row)
+            nonce = os.urandom(16).hex() if attachments is not None else None
+            fingerprint = attachments.fingerprint(nonce) if nonce is not None else NO_ATTACHMENTS
             conn.execute(
                 """
                 INSERT INTO start_requests(
                     owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at
-                ) VALUES (?, ?, ?, 'pending', ?, NULL, '', ?)
+                    reason_code, public_objective, created_at,
+                    attachment_fingerprint, attachment_run_id, attachment_nonce
+                ) VALUES (?, ?, ?, 'pending', ?, NULL, '', ?, ?, ?, ?)
                 """,
-                (owner, start_request_id, job_id, run_id, now),
+                (
+                    owner, start_request_id, job_id, run_id, now,
+                    fingerprint, run_id if nonce is not None else None, nonce,
+                ),
             )
             created = conn.execute(
                 "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
@@ -732,6 +774,8 @@ class _StartStore:
         run_id: str,
         run_dir: Path,
         public_objective: str,
+        *,
+        reconciled: bool = False,
     ) -> None:
         now = _now_iso()
         with self._lock, self._connect(write=True) as conn:
@@ -762,9 +806,12 @@ class _StartStore:
                 """
                 INSERT INTO start_audit(
                     ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, ?, ?, 'started', ?, NULL)
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL)
                 """,
-                (now, owner, job_id, start_request_id, run_id),
+                (
+                    now, owner, job_id, start_request_id,
+                    "reconciled_started" if reconciled else "started", run_id,
+                ),
             )
 
     def mark_denied(self, owner: str, start_request_id: str, job_id: str, reason_code: str) -> None:
@@ -791,7 +838,14 @@ class _StartStore:
             )
 
     def mark_failed_before_start(
-        self, owner: str, start_request_id: str, job_id: str, reason_code: str
+        self,
+        owner: str,
+        start_request_id: str,
+        job_id: str,
+        reason_code: str,
+        *,
+        cleanup: bool = False,
+        reconciled: bool = False,
     ) -> None:
         now = _now_iso()
         with self._lock, self._connect(write=True) as conn:
@@ -799,21 +853,60 @@ class _StartStore:
                 """
                 INSERT INTO start_requests(
                     owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at
-                ) VALUES (?, ?, ?, 'failed_before_start', NULL, ?, '', ?)
+                    reason_code, public_objective, created_at, attachment_cleanup
+                ) VALUES (?, ?, ?, 'failed_before_start', NULL, ?, '', ?, ?)
                 ON CONFLICT(owner, start_request_id) DO UPDATE
-                    SET status='failed_before_start', run_id=NULL, reason_code=excluded.reason_code
+                    SET status='failed_before_start', run_id=NULL, reason_code=excluded.reason_code,
+                        attachment_cleanup=excluded.attachment_cleanup
                 """,
-                (owner, start_request_id, job_id, reason_code, now),
+                (owner, start_request_id, job_id, reason_code, now, "pending" if cleanup else None),
             )
             conn.execute(
                 """
                 INSERT INTO start_audit(
                     ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, ?, ?, 'failed', NULL, ?)
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?)
                 """,
-                (now, owner, job_id, start_request_id, reason_code),
+                (
+                    now, owner, job_id, start_request_id,
+                    "reconciled_failed" if reconciled else "failed", reason_code,
+                ),
             )
+
+    def set_pending_objective(self, row: dict[str, Any], objective: str) -> None:
+        with self._lock, self._connect(write=True) as conn:
+            conn.execute(
+                "UPDATE start_requests SET public_objective=? "
+                "WHERE owner=? AND start_request_id=? AND status='pending'",
+                (objective, row["owner"], row["start_request_id"]),
+            )
+
+    def clear_attachment_cleanup(self, row: dict[str, Any]) -> None:
+        with self._lock, self._connect(write=True) as conn:
+            conn.execute(
+                "UPDATE start_requests SET attachment_cleanup=NULL "
+                "WHERE owner=? AND start_request_id=? AND attachment_nonce=?",
+                (row["owner"], row["start_request_id"], row["attachment_nonce"]),
+            )
+
+    def get_start(self, owner: str, start_request_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
+                (owner, start_request_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def interrupted_attachments(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM start_requests WHERE attachment_cleanup='pending' "
+                    "OR (status='pending' AND attachment_fingerprint<>?)",
+                    (NO_ATTACHMENTS,),
+                )
+            ]
 
     def lookup_or_fence_absent(self, owner: str, start_request_id: str) -> dict[str, Any] | None:
         """Return existing start row, or insert an `abandoned` tombstone before returning None."""
@@ -849,7 +942,8 @@ class _StartStore:
         now = _now_iso()
         with self._lock, self._connect(write=True) as conn:
             pending_rows = conn.execute(
-                "SELECT * FROM start_requests WHERE status='pending'"
+                "SELECT * FROM start_requests WHERE status='pending' AND attachment_fingerprint=?",
+                (NO_ATTACHMENTS,),
             ).fetchall()
             for row in pending_rows:
                 run_id = row["run_id"]
@@ -1030,6 +1124,7 @@ class UiJobService:
         permission_reviewer: Callable[..., Any] | None = None,
         auto_approve_in_scope: bool = False,
         receipt_public_key: bytes | None = None,
+        analysis_provider_file: Path | None = None,
     ) -> None:
         self._experiments_dir = experiments_dir.resolve()
         self._providers_dir = (
@@ -1038,30 +1133,49 @@ class UiJobService:
             else (self._experiments_dir.parent / "providers").resolve()
         )
         self._out_dir = out_dir.resolve()
-        self._out_dir.mkdir(parents=True, exist_ok=True)
         resolved_state = state_dir.resolve() if state_dir is not None else self._out_dir
+        self._pdf_parser = PdfParser()
+        self._document_analysis = (
+            DocumentAnalysis(load_analysis_provider(
+                analysis_provider_file,
+                (self._providers_dir, self._experiments_dir, self._out_dir, resolved_state),
+            ))
+            if analysis_provider_file is not None else None
+        )
+        self._out_dir.mkdir(parents=True, exist_ok=True)
         self._store = _StartStore(resolved_state / "ui_job_starts.sqlite3")
         self._lock_fd: int | None = None
         lock_path = resolved_state / ".ui_jobs.lock"
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._lock_fd = fd
-            self._store.reconcile_pending(self._out_dir)
         except OSError:
             os.close(fd)
+        else:
+            self._lock_fd = fd
+            try:
+                self._store.reconcile_pending(self._out_dir)
+                self._reconcile_attachments()
+            except BaseException:
+                os.close(fd)
+                raise
         self._model_factory = model_factory
         self._start_authorizer = start_authorizer
         self._permission_reviewer = permission_reviewer
         self._auto_approve_in_scope = auto_approve_in_scope
         self._receipt_public_key = receipt_public_key
         self._lock = threading.RLock()
+        self._attachment_writers = threading.Condition(self._lock)
+        self._active_attachment_writes = 0
         self._managers: dict[str, RunManager] = {}
         self._closed = False
 
     def close(self) -> None:
-        with self._lock:
+        with self._attachment_writers:
+            if self._closed:
+                return
             self._closed = True
+            self._attachment_writers.wait_for(lambda: self._active_attachment_writes == 0)
             managers = list(self._managers.values())
             self._managers.clear()
             lock_fd = self._lock_fd
@@ -1074,6 +1188,69 @@ class UiJobService:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             with suppress(OSError):
                 os.close(lock_fd)
+
+    @contextmanager
+    def _attachment_writer(self):
+        with self._attachment_writers:
+            if self._closed or self._lock_fd is None:
+                raise UiJobApiError(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "attachment_writer_unavailable",
+                    "attachment writer is unavailable",
+                )
+            self._active_attachment_writes += 1
+        try:
+            yield
+        finally:
+            with self._attachment_writers:
+                self._active_attachment_writes -= 1
+                self._attachment_writers.notify_all()
+
+    def _cleanup_attachments(self, row: dict[str, Any], reservation: AttachmentReservation) -> None:
+        if (
+            self._store.get_run_owner(reservation.run_id) is not None
+            or reservation.archive_status() != "absent"
+        ):
+            return
+        with suppress(OSError, ValueError):
+            reservation.cleanup()
+            if reservation.cleanup_complete():
+                self._store.clear_attachment_cleanup(row)
+
+    def _fail_attachment_start(
+        self, row: dict[str, Any], reservation: AttachmentReservation, reason: str,
+        *, reconciled: bool = False,
+    ) -> None:
+        self._store.mark_failed_before_start(
+            row["owner"], row["start_request_id"], row["job_id"], reason,
+            cleanup=True, reconciled=reconciled,
+        )
+        self._cleanup_attachments(row, reservation)
+
+    def _reconcile_attachments(self) -> None:
+        for row in self._store.interrupted_attachments():
+            try:
+                reservation = AttachmentReservation.from_row(self._out_dir, row)
+            except ValueError:
+                continue
+            if row["attachment_cleanup"] == "pending":
+                self._cleanup_attachments(row, reservation)
+                continue
+            if row["run_id"] != reservation.run_id or self._store.get_run_owner(reservation.run_id):
+                continue
+            archive = reservation.archive_status()
+            if archive == "initialized":
+                # A damaged manifest or pin affects only the owner detail response.
+                with suppress(OSError, ValueError, RecursionError):
+                    reservation.read()
+                self._store.mark_started(
+                    row["owner"], row["start_request_id"], row["job_id"], reservation.run_id,
+                    reservation.run_dir, row["public_objective"], reconciled=True,
+                )
+            elif archive == "absent":
+                self._fail_attachment_start(
+                    row, reservation, "interrupted_before_start", reconciled=True,
+                )
 
     def list_providers(self) -> dict[str, Any]:
         providers = list_providers(self._providers_dir)
@@ -1135,18 +1312,37 @@ class UiJobService:
         return save_job(self._experiments_dir, self._providers_dir, job_id, body, create_only=False)
 
     def start_job(
-        self, owner: str, job_id: str, start_request_id: str
+        self, owner: str, job_id: str, start_request_id: str, attachments: Attachments | None = None
     ) -> tuple[int, dict[str, Any]]:
         safe_job = _validate_id(job_id, _ID_RE, "job_id")
         safe_req = _validate_id(start_request_id, _START_REQ_RE, "start_request_id")
+        if attachments is not None and attachments.pins:
+            if self._lock_fd is None:
+                row = self._store.get_start(owner, safe_req)
+                if row is not None and (
+                    attachments.pdf_ids or is_pdf_fingerprint(row["attachment_fingerprint"])
+                ):
+                    return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
+            with self._attachment_writer():
+                return self._start_job(owner, safe_job, safe_req, attachments)
+        return self._start_job(owner, safe_job, safe_req, None)
+
+    def _start_job(
+        self, owner: str, safe_job: str, safe_req: str, attachments: Attachments | None
+    ) -> tuple[int, dict[str, Any]]:
         prefix = safe_job[:55].rstrip("._-") or "run"
         provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
 
-        state, row = self._store.reserve_start(owner, safe_req, safe_job, provisional_run_id)
+        state, row = self._store.reserve_start(
+            owner, safe_req, safe_job, provisional_run_id, attachments
+        )
         if state == "existing":
-            return self._handle_existing_start(owner, safe_job, safe_req, row)
+            return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
 
         run_id = row["run_id"] or provisional_run_id
+        reservation = (
+            AttachmentReservation.from_row(self._out_dir, row) if attachments is not None else None
+        )
         try:
             cfg = load_job(self._experiments_dir, safe_job)
             cfg, auto_criteria = apply_auto_criteria(cfg)
@@ -1188,6 +1384,9 @@ class UiJobService:
                         "message": "private sqlmap approval was not granted",
                     }
                 }
+
+            if attachments is not None and attachments.pdf_ids:
+                self._pdf_parser.validate(attachments.pins[key] for key in attachments.pdf_ids)
 
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
@@ -1272,6 +1471,8 @@ class UiJobService:
                 json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+            if reservation is not None:
+                self._store.set_pending_objective(row, cfg.objective)
 
             reviewer = (
                 (lambda _requests: True)
@@ -1295,6 +1496,9 @@ class UiJobService:
                         "service is shutting down",
                     )
                 self._managers[run_id] = manager
+        except PdfAnalysisError as exc:
+            self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
+            return exc.status, exc.payload()
         except UiJobApiError as exc:
             self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
             raise
@@ -1309,12 +1513,17 @@ class UiJobService:
             ) from exc
 
         try:
+            if reservation is not None:
+                reservation.write(attachments)
             snap = manager.start_run(spec, run_id=run_id, background=True)
         except Exception as exc:
             with self._lock:
                 self._managers.pop(run_id, None)
             manager.shutdown(wait=False)
-            self._store.mark_failed_before_start(owner, safe_req, safe_job, "start_failed")
+            if reservation is None:
+                self._store.mark_failed_before_start(owner, safe_req, safe_job, "start_failed")
+            elif reservation.archive_status() == "absent":
+                self._fail_attachment_start(row, reservation, "start_failed")
             raise UiJobApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR, "start_failed", "failed to start run"
             ) from exc
@@ -1348,7 +1557,8 @@ class UiJobService:
         }
 
     def _handle_existing_start(
-        self, owner: str, safe_job: str, safe_req: str, row: dict[str, Any]
+        self, owner: str, safe_job: str, safe_req: str, row: dict[str, Any],
+        attachments: Attachments | None,
     ) -> tuple[int, dict[str, Any]]:
         status = row["status"]
         if status == "abandoned":
@@ -1361,14 +1571,26 @@ class UiJobService:
                     "message": "start_request_id was already confirmed absent",
                 }
             }
-        if row["job_id"] and row["job_id"] != safe_job:
+        nonce = row["attachment_nonce"]
+        expected_fingerprint = row["attachment_fingerprint"]
+        if (
+            (row["job_id"] and row["job_id"] != safe_job)
+            or (attachments is None and expected_fingerprint != NO_ATTACHMENTS)
+            or (
+                attachments is not None
+                and (
+                    expected_fingerprint == NO_ATTACHMENTS
+                    or not attachments.matches(nonce, expected_fingerprint)
+                )
+            )
+        ):
             self._store.record_audit(
                 owner, safe_job, safe_req, "conflict", reason_code="start_request_conflict"
             )
             return HTTPStatus.CONFLICT, {
                 "error": {
                     "code": "start_request_conflict",
-                    "message": "start_request_id belongs to a different job",
+                    "message": "start_request_id conflicts with an earlier request",
                 }
             }
         if status == "pending":
@@ -1398,6 +1620,8 @@ class UiJobService:
                 "error": {"code": reason, "message": "start request was denied"}
             }
         reason = row.get("reason_code") or "start_failed"
+        if status == "failed_before_start" and (error := pdf_start_error(reason)) is not None:
+            return error.status, error.payload()
         return HTTPStatus.CONFLICT, {
             "error": {"code": reason, "message": "prior start request failed before creating run"}
         }
@@ -1618,6 +1842,62 @@ class UiJobService:
 
     def get_run(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
+        return self._get_run_snapshot(rec)
+
+    def get_run_detail(self, owner: str, run_id: str) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        snapshot = self._get_run_snapshot(rec)
+        row = self._store.get_start(owner, rec["start_request_id"])
+        if row is None or row["attachment_fingerprint"] == NO_ATTACHMENTS:
+            snapshot["attachments"] = []
+        else:
+            snapshot["attachments"] = None
+            with suppress(OSError, ValueError, RecursionError):
+                reservation = AttachmentReservation.from_row(self._out_dir, row)
+                if row["run_id"] == reservation.run_id == run_id:
+                    snapshot["attachments"] = reservation.read()
+        return snapshot
+
+    def analyze_document(
+        self, owner: str, run_id: str, identifier: str, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        record = self._authorize_run(owner, run_id)
+        pages = payload.get("pages")
+        if (
+            payload.keys() != {"pages"} or not isinstance(pages, list)
+            or not 1 <= len(pages) <= 3
+            or any(type(page) is not int or page < 1 or page > 2000 for page in pages)
+            or len(set(pages)) != len(pages)
+        ):
+            raise UiJobApiError(400, "invalid_pages", "Select one to three distinct page numbers")
+        request_id = record["start_request_id"]
+        row = self._store.get_start(owner, request_id)
+        if (
+            row is None or row["status"] != "started" or row["owner"] != owner
+            or row["start_request_id"] != request_id or row["job_id"] != record["job_id"]
+            or row["run_id"] != run_id or row["attachment_run_id"] != run_id
+            or row["attachment_fingerprint"] == NO_ATTACHMENTS
+        ):
+            raise UiJobApiError(404, "document_not_found", "PDF attachment not found")
+        try:
+            reservation = AttachmentReservation.from_row(self._out_dir, row)
+            original = reservation.read_pdf(identifier)
+        except (OSError, ValueError, RecursionError):
+            raise UiJobApiError(
+                422, "document_unreadable", "PDF attachment is unavailable"
+            ) from None
+        if original is None:
+            raise UiJobApiError(404, "document_not_found", "PDF attachment not found")
+        if self._document_analysis is None:
+            raise UiJobApiError(503, "analysis_unavailable", "Document analysis is unavailable")
+        extracted = self._pdf_parser.extract(original, pages)
+        summary = self._document_analysis.summarize(identifier, extracted)
+        return {
+            "summary": summary,
+            "pages": [{"page": item["page"], "truncated": item["truncated"]} for item in extracted],
+        }
+
+    def _get_run_snapshot(self, rec: dict[str, Any]) -> dict[str, Any]:
         try:
             return self._read_run_snapshot(rec)
         except RevisionReadError as exc:
@@ -1990,7 +2270,19 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None,
+    ) -> None:
+        # BaseHTTPRequestHandler otherwise uses an HTML response for unknown methods.
+        path = getattr(self, "path", "").partition("?")[0]
+        if code == HTTPStatus.NOT_IMPLEMENTED and _ANALYZE_RE.fullmatch(path):
+            if self._check_host() and self._authenticate() is not None:
+                self._send_error_json(405, "method_not_allowed", "analysis requires POST")
+            return
+        super().send_error(code, message, explain)
 
     def _send_attachment(self, content: bytes, content_type: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)
@@ -2028,14 +2320,16 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             return None
         return owner
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(
+        self, *, max_bytes: int = _MAX_BODY_BYTES, unique_keys: bool = False
+    ) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None or not raw_len.isdigit():
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length required"
             )
         length = int(raw_len)
-        if length > _MAX_BODY_BYTES:
+        if length > max_bytes:
             raise UiJobApiError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "payload_too_large", "body too large"
             )
@@ -2048,8 +2342,12 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             )
         raw = self.rfile.read(length)
         try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+            obj = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=_unique_json_object if unique_keys else None
+            )
+        except (ValueError, RecursionError) as exc:
+            if isinstance(exc, RecursionError) and not unique_keys:
+                raise
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST, "invalid_json", "malformed JSON body"
             ) from exc
@@ -2080,7 +2378,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             if path == "/runs":
                 return self._send_json(HTTPStatus.OK, svc.list_runs(owner))
             if m := _RUN_DETAIL_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.get_run(owner, m.group(1)))
+                return self._send_json(HTTPStatus.OK, svc.get_run_detail(owner, m.group(1)))
             if m := _RUN_STATE_RE.fullmatch(path):
                 if query:
                     raise UiJobApiError(
@@ -2135,19 +2433,42 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 created = svc.create_job(body)
                 return self._send_json(HTTPStatus.CREATED, created)
+            analysis = _ANALYZE_RE.fullmatch(path)
+            if analysis is not None:
+                if "?" in self.path:
+                    raise UiJobApiError(
+                        400, "invalid_query_param", "query parameter is not allowed"
+                    )
+                body = self._read_json_body(max_bytes=MAX_ANALYSIS_REQUEST_BYTES, unique_keys=True)
+                result = svc.analyze_document(owner, *analysis.groups(), body)
+                return self._send_json(HTTPStatus.OK, result)
             m = _JOB_START_RE.fullmatch(path)
             if m is None:
                 self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
                 return
-            body = self._read_json_body()
-            if set(body) != {"start_request_id"} or not isinstance(body["start_request_id"], str):
+            body = self._read_json_body(max_bytes=MAX_START_BYTES, unique_keys=True)
+            if set(body) - {"start_request_id", "attachments"} or not isinstance(
+                body.get("start_request_id"), str
+            ):
                 raise UiJobApiError(
                     HTTPStatus.BAD_REQUEST,
                     "invalid_request",
-                    "body must contain only string start_request_id",
+                    "body must contain a string start_request_id and optional attachments",
                 )
-            status, payload = svc.start_job(owner, m.group(1), body["start_request_id"])
+            try:
+                attachments = (
+                    Attachments.parse(body["attachments"]) if "attachments" in body else None
+                )
+            except ValueError as exc:
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST, "invalid_attachments", "invalid attachments"
+                ) from exc
+            status, payload = svc.start_job(
+                owner, m.group(1), body["start_request_id"], attachments
+            )
             self._send_json(status, payload)
+        except PdfAnalysisError as exc:
+            self._send_json(exc.status, exc.payload())
         except UiJobApiError as exc:
             self._send_error_json(exc.status, exc.code, exc.message)
         except Exception:
@@ -2268,6 +2589,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Start the Labbit Loop UI jobs HTTP server.")
     parser.add_argument("--experiments-dir", type=Path, default=Path("experiments"))
     parser.add_argument("--providers-dir", type=Path, default=Path("providers"))
+    parser.add_argument(
+        "--analysis-provider-file", type=Path,
+        help="Absolute path to an operator-managed provider-1 file for PDF page analysis",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("runs/ui"))
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--auto-approve-in-scope", action="store_true")
@@ -2302,6 +2627,7 @@ def main(argv: list[str] | None = None) -> int:
     service = UiJobService(
         experiments_dir=args.experiments_dir,
         providers_dir=args.providers_dir,
+        analysis_provider_file=args.analysis_provider_file,
         out_dir=args.out_dir,
         auto_approve_in_scope=args.auto_approve_in_scope,
         start_authorizer=authorizer,

@@ -1298,5 +1298,12 @@ def test_http_start_pins_private_documents_without_public_body(tmp_path: Path):
                 },
             )
             assert rejected.status_code == 400
+            surrogate = client.post(
+                "/runs",
+                content=br'{"objective":"bad docs","documents":{"one":"\ud800"}}',
+                headers={"Content-Type": "application/json"},
+            )
+            assert surrogate.status_code == 400
+            assert surrogate.json()["error"]["code"] == "validation_error"
     finally:
         manager.shutdown()

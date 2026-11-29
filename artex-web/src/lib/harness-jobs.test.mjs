@@ -1,5 +1,6 @@
 import {
   beginStart,
+  buildStartBody,
   canSubmitNewStart,
   classifyPublication,
   classifyRunOutcome,
@@ -7,10 +8,118 @@ import {
   onLookupResponse,
   onStartHttpResponse,
   onStartTransportError,
+  parseAttachmentSummaries,
+  readAttachments,
   resetForExplicitNewRun,
 } from "./harness-jobs.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+
+test("attachment reads preserve UTF-8 bytes, order, duplicate names and prior selections", async () => {
+  const original = Buffer.from('\ufeff한글😀\r\n"\\\n');
+  const selected = await readAttachments([], [
+    new File([original], "same.txt", { type: "application/octet-stream" }),
+    new File([""], "same.txt"),
+  ]);
+  assert.deepEqual(selected.map(({ name, size_bytes }) => [name, size_bytes]), [
+    ["same.txt", original.length], ["same.txt", 0],
+  ]);
+  assert.deepEqual(Buffer.from(selected[0].text), original);
+  assert.deepEqual(JSON.parse(buildStartBody("req-000000000000000000000000", selected)).attachments, [
+    { name: "same.txt", text: original.toString() }, { name: "same.txt", text: "" },
+  ]);
+  await assert.rejects(readAttachments(selected, [new File([Buffer.from([0xff])], "bad.txt")]));
+  await assert.rejects(readAttachments(selected, [new File(["\0"], "bad.txt")]));
+  await assert.rejects(readAttachments(selected, [new File(["valid"], "a\u202eb")]));
+  assert.equal(selected.length, 2);
+});
+
+test("file drafts enforce count and wire-byte limits before sending", async () => {
+  const req = "req-000000000000000000000000";
+  const fileLimit = 1024 * 1024;
+  const requestLimit = 2 * 1024 * 1024;
+  const text = '\ufeff한글😀\r\n"\\';
+  const fullSizeFile = new File([text, "x".repeat(fileLimit - Buffer.byteLength(text))], "한글");
+  const files = await readAttachments([], [fullSizeFile, new File([], "second.txt")]);
+  assert.equal(files[0].size_bytes, fileLimit);
+  const initial = Buffer.byteLength(buildStartBody(req, files));
+  files[1].text = "x".repeat(requestLimit - initial);
+  assert.equal(Buffer.byteLength(buildStartBody(req, files)), requestLimit);
+  files[1].text += "x";
+  assert.throws(() => buildStartBody(req, files), RangeError);
+  const empty = new File([], "empty.txt");
+  assert.equal((await readAttachments([], Array(20).fill(empty))).length, 20);
+  await assert.rejects(readAttachments([], Array(21).fill(empty)), RangeError);
+  let reads = 0;
+  await assert.rejects(readAttachments([], [{
+    name: "large.txt", size: fileLimit + 1, arrayBuffer: () => { reads++; },
+  }]), RangeError);
+  assert.equal(reads, 0);
+});
+
+test("definitive transport rejections allow editing, uncertain responses keep the fence", () => {
+  const submitting = beginStart({ phase: "idle" }, "fixture", "req-00000001");
+  for (const status of [400, 413, 415]) {
+    const state = onStartHttpResponse(submitting, status, null);
+    assert.equal(state.phase, "confirmed_not_created");
+    assert.equal(canSubmitNewStart(state), true);
+  }
+  for (const status of [409, 503]) {
+    assert.equal(onStartHttpResponse(submitting, status, null).phase, "uncertain");
+  }
+  assert.deepEqual(parseAttachmentSummaries(undefined), []);
+  assert.deepEqual(parseAttachmentSummaries([]), []);
+  assert.equal(parseAttachmentSummaries(null), null);
+});
+
+test("PDF wire data stays canonical at 1 MiB and attachment detail uses ordered IDs", async () => {
+  const req = "req-000000000000000000000000";
+  const raw = Buffer.alloc(1024 * 1024, 0x82);
+  raw.write("%PDF-1.4\n");
+  raw.write("%%EOF", raw.length - 5);
+  const first = new File([raw.subarray(0, 80)], "같은.pdf", { type: "application/pdf" });
+  const full = new File([raw], first.name);
+  const mixed = await readAttachments([], [new File(["\ufeff한글"], "bom.txt"), first, full]);
+  const payload = JSON.parse(buildStartBody(req, mixed)).attachments;
+  assert.deepEqual(payload[0], { name: "bom.txt", text: "\ufeff한글" });
+  assert.deepEqual(payload[2], {
+    name: first.name, media_type: "application/pdf", data_base64: raw.toString("base64"),
+  });
+  const detail = [
+    { name: "bom.txt", size_bytes: 9 },
+    { name: first.name, size_bytes: 80, id: "d02", media_type: "application/pdf" },
+    { name: first.name, size_bytes: raw.length, id: "d03", media_type: "application/pdf" },
+  ];
+  assert.deepEqual(parseAttachmentSummaries(detail), detail);
+  assert.equal(parseAttachmentSummaries([detail[0], detail[2], detail[1]]), null);
+  await assert.rejects(readAttachments([], [new File(["text"], "extension-only.pdf")]), /PDF/);
+  await assert.rejects(readAttachments([], [new File(["text"], "bad.txt", { type: "application/pdf" })]), /PDF/);
+  let reads = 0;
+  const tracked = () => ({
+    name: full.name, size: full.size, slice: (...args) => full.slice(...args),
+    arrayBuffer: () => { reads++; throw new Error("full read"); },
+  });
+  await assert.rejects(readAttachments([], [tracked(), tracked()]), RangeError);
+  assert.equal(reads, 0);
+});
+
+test("only paired PDF admission status and code confirm failure", () => {
+  const submitting = beginStart({ phase: "idle" }, "fixture", "req-00000001");
+  const uncertain = onStartTransportError(submitting);
+  for (const [code, status] of [
+    ["pdf_unreadable", 400], ["pdf_encrypted", 400], ["pdf_limit_exceeded", 400],
+    ["pdf_parser_unavailable", 503], ["pdf_parser_busy", 503], ["pdf_parser_timeout", 503],
+  ]) {
+    const matched = onStartHttpResponse(submitting, status, { error: { code } });
+    const crossed = onStartHttpResponse(submitting, status === 400 ? 503 : 400, { error: { code } });
+    assert.equal(matched.phase, "confirmed_not_created");
+    assert.equal(crossed.phase, "uncertain");
+    const lookedUp = onLookupResponse(uncertain, 200, { status: "failed_before_start", reason_code: code });
+    assert.equal(lookedUp.phase, "confirmed_not_created");
+    assert.equal(lookedUp.reason, matched.reason);
+  }
+  assert.equal(onStartHttpResponse(submitting, 400, { error: { code: "pdf_unknown" } }).phase, "uncertain");
+});
 
 test("duplicate clicks and uncertain responses block new starts without auto-retry", () => {
   const idle = { phase: "idle" };
