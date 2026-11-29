@@ -6,6 +6,11 @@
   },
   "localTracking": {
     "harness": "Harness 任务",
+    "files": "文件任务",
+    "missingTask": "没有可显示的任务资料。",
+    "missingRecord": "没有保存的任务记录。",
+    "storageAccessError": "无法访问浏览器存储。",
+    "storageFormatError": "无法读取记录格式（原始内容已保留）",
     "local": "本地任务",
     "demo": "演示任务",
     "demoLabel": "演示数据",

@@ -19,7 +19,7 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import type { NavMainItem } from "@/navigation/sidebar/sidebar-items";
-import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+import { getNavigationLinks, sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
 // 표시 문자열은 데이터에 담지 않고 nav 네임스페이스 키만 담아 둔다. 실제 라벨·헤딩은
 // 컴포넌트에서 useTranslations("nav") 로 렌더 시점에 번역한다(사이드바와 같은 메시지 원천).
@@ -41,41 +41,16 @@ function groupHeadingKey(groupId: number): string {
   return k ? `group.${k}` : `group.${groupId}`;
 }
 
-const searchItems: SearchItem[] = sidebarItems.flatMap((group) => {
-  const headingKey = groupHeadingKey(group.id);
-  return group.items.flatMap((item) => {
-    if (item.subItems) {
-      return item.subItems.map((sub) => ({
-        id: sub.id,
-        headingKey,
-        labelKey: `item.${sub.id}`,
-        fallbackLabel: sub.title,
-        url: sub.url,
-        icon: item.icon,
-        disabled: sub.disabled,
-        newTab: sub.newTab,
-      }));
-    }
-    return [
-      {
-        id: item.id,
-        headingKey,
-        labelKey: `item.${item.id}`,
-        fallbackLabel: item.title,
-        url: item.url,
-        icon: item.icon,
-        disabled: item.disabled,
-        newTab: item.newTab,
-      },
-    ];
-  });
-});
-
-function getAvailableItems(items: SearchItem[]) {
-  return items.filter((item) => !item.disabled && !item.url.includes("coming-soon"));
-}
-
-const recommendations = getAvailableItems(searchItems);
+const searchItems: SearchItem[] = getNavigationLinks(sidebarItems).map(({ groupId, link }) => ({
+  id: link.id,
+  headingKey: groupHeadingKey(groupId),
+  labelKey: `item.${link.id}`,
+  fallbackLabel: link.title,
+  url: link.url,
+  icon: link.icon,
+  disabled: link.disabled,
+  newTab: link.newTab,
+}));
 
 function groupBy(items: SearchItem[]) {
   const headings = [...new Set(items.map((item) => item.headingKey))];
@@ -127,7 +102,6 @@ export function SearchDialog() {
     groupBy(items).map(({ headingKey, items: groupItems }, index) => {
       const headings: Record<string, string> = {
         "group.function": ta("nav.workspace"),
-        "group.3": ta("nav.operations"),
       };
       const heading = headings[headingKey] ?? tNav(headingKey);
       return (
@@ -170,7 +144,7 @@ export function SearchDialog() {
           <CommandInput placeholder={t("placeholder")} value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>{t("empty")}</CommandEmpty>
-            {query ? renderGroups(searchItems) : renderGroups(recommendations)}
+            {renderGroups(searchItems)}
           </CommandList>
         </Command>
       </CommandDialog>

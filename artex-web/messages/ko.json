@@ -6,6 +6,11 @@
   },
   "localTracking": {
     "harness": "하네스 작업",
+    "files": "파일 작업",
+    "missingTask": "표시할 작업 자료가 없습니다.",
+    "missingRecord": "저장된 작업 기록이 없습니다.",
+    "storageAccessError": "브라우저 저장소에 접근할 수 없습니다.",
+    "storageFormatError": "기록 형식을 읽을 수 없음(원문 보존)",
     "local": "로컬 작업",
     "demo": "데모 작업",
     "demoLabel": "데모 데이터",

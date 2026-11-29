@@ -10,26 +10,32 @@ import {
   type TrackingRecords,
 } from "@/lib/local-tracking";
 
-type Snapshot = { state: "loading" | "unavailable" | "ready"; records: TrackingRecords };
+type LegacySnapshot = { state: "loading" | "unavailable" | "ready"; records: TrackingRecords };
+type Snapshot = LegacySnapshot | { state: "invalid"; records: TrackingRecords };
 
 const CHANGE_EVENT = "artex-local-tracking-changed";
 const loading: Snapshot = { state: "loading", records: EMPTY_RECORDS };
-const unavailable: Snapshot = { state: "unavailable", records: EMPTY_RECORDS };
+const unavailable: LegacySnapshot = { state: "unavailable", records: EMPTY_RECORDS };
+const invalid: Snapshot = { state: "invalid", records: EMPTY_RECORDS };
 let cachedRaw: string | null | undefined;
-let cachedSnapshot = unavailable;
+let cachedSnapshot: Snapshot = unavailable;
 
 function getSnapshot() {
+  let raw: string | null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (cachedRaw !== raw) {
-      cachedRaw = raw;
-      cachedSnapshot = unavailable;
-      cachedSnapshot = { state: "ready", records: parseTrackingRecords(raw) };
-    }
-    return cachedSnapshot;
+    raw = window.localStorage.getItem(STORAGE_KEY);
   } catch {
     return unavailable;
   }
+  if (cachedRaw !== raw) {
+    cachedRaw = raw;
+    try {
+      cachedSnapshot = { state: "ready", records: parseTrackingRecords(raw) };
+    } catch {
+      cachedSnapshot = invalid;
+    }
+  }
+  return cachedSnapshot;
 }
 
 function getServerSnapshot() {
@@ -48,8 +54,13 @@ function subscribe(listener: () => void) {
   };
 }
 
-export function useLocalTracking() {
+export function useLocalTrackingSnapshot() {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+}
+
+export function useLocalTracking(): LegacySnapshot {
+  const snapshot = useLocalTrackingSnapshot();
+  return snapshot.state === "invalid" ? unavailable : snapshot;
 }
 
 export async function updateLocalTracking(command: Parameters<typeof mutateTrackingRecords>[1]) {

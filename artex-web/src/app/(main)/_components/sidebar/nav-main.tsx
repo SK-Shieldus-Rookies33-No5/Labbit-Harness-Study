@@ -5,10 +5,9 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { useTranslations } from "next-intl";
 
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -30,14 +29,14 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import type {
-  NavBadge,
-  NavGroup,
-  NavMainItem,
-  NavMainLinkItem,
-  NavMainParentItem,
+import {
+  getNavigationLinks,
+  type NavBadge,
+  type NavGroup,
+  type NavMainItem,
+  type NavMainLinkItem,
+  type NavMainParentItem,
 } from "@/navigation/sidebar/sidebar-items";
 
 interface NavMainProps {
@@ -98,17 +97,15 @@ export function NavMain({ items }: NavMainProps) {
   // 路由段含中文，pathname 可能是百分号编码，解码后再与导航 url 比较，保证高亮命中。
   const path = (() => {
     try {
-      return decodeURIComponent(rawPath).replace(/\/$/, "") || "/";
+      return decodeURIComponent(rawPath);
     } catch {
       return rawPath;
     }
   })();
 
-  const linkUrls = items.flatMap((group) =>
-    group.items.flatMap((item) => (hasSubItems(item) ? item.subItems.map((sub) => sub.url) : [item.url])),
-  );
-  const activeUrl = linkUrls
-    .filter((url) => path === url || path.startsWith(`${url}/`))
+  const activeUrl = getNavigationLinks(items)
+    .map(({ link }) => link.url)
+    .filter((url) => path === url.slice(0, -1) || path.startsWith(url))
     .sort((a, b) => b.length - a.length)[0];
   const isItemActive = (item: NavMainItem) => {
     if (hasSubItems(item)) {
@@ -128,7 +125,6 @@ export function NavMain({ items }: NavMainProps) {
 
   const groupLabel = (group: NavGroup) => {
     if (group.id === 1) return ta("nav.workspace");
-    if (group.id === 3) return ta("nav.operations");
     const key = GROUP_MESSAGE_KEY[group.id];
     return key ? t(`group.${key}`) : group.label;
   };
@@ -183,35 +179,6 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
   );
 }
 
-// InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
-// count badge when there are unresolved approval requests.
-function InterceptPendingBadge() {
-  const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch {
-        /* ignore */
-      }
-    }
-    void poll();
-    const t = setInterval(poll, 5000);
-    return () => {
-      live = false;
-      clearInterval(t);
-    };
-  }, []);
-  if (count === 0) return null;
-  return (
-    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
-      {count > 99 ? "99+" : count}
-    </SidebarMenuBadge>
-  );
-}
-
 function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
   const t = useTranslations("nav");
   const ta = useTranslations("Aegis");
@@ -229,7 +196,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
           <span>{title}</span>
         </Link>
       </SidebarMenuButton>
-      {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
+      <NavItemBadge badge={item.badge} />
     </SidebarMenuItem>
   );
 }

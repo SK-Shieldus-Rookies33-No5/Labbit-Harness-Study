@@ -14,15 +14,28 @@ import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 
-const localInteractivePages = new Set(["/dashboard", "/function/tasks", "/function/tasks/detail", "/system/llm"]);
+const supportedPages = new Set([
+  "/dashboard",
+  "/offensive",
+  "/function/tasks",
+  "/function/tasks/detail",
+  "/function/assets",
+  "/function/findings",
+  "/function/findings/detail",
+  "/function/traffic",
+  "/system/llm",
+  "/system/agents",
+  "/system/agents/detail",
+  "/system/skills",
+]);
 
-function ModeNotice({ displayOnly }: { displayOnly: boolean }) {
+function DemoNotice() {
   const t = useTranslations("localMode");
   return (
     <p className="border-b bg-muted px-4 py-2 text-muted-foreground text-sm lg:px-6">
       <strong className="font-medium text-foreground">{t("label")}</strong>
       {" · "}
-      {t(displayOnly ? "displayOnly" : "description")}
+      {t("displayOnly")}
     </p>
   );
 }
@@ -44,13 +57,14 @@ function isFullBleed(pathname: string) {
 
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const displayOnly = !localInteractivePages.has(pathname.replace(/\/+$/, ""));
+  const displayOnly = !supportedPages.has(pathname.replace(/\/+$/, ""));
+  const content = displayOnly ? <div inert>{children}</div> : children;
 
   if (isFullBleed(pathname)) {
     return (
       <>
-        <ModeNotice displayOnly={displayOnly} />
-        {displayOnly ? <div inert>{children}</div> : children}
+        {displayOnly && <DemoNotice />}
+        {content}
       </>
     );
   }
@@ -78,9 +92,9 @@ export function MainContent({ children }: { children: ReactNode }) {
           </div>
         </div>
       </header>
-      <ModeNotice displayOnly={displayOnly} />
+      {displayOnly && <DemoNotice />}
       <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
-        {displayOnly ? <div inert>{children}</div> : children}
+        {content}
       </div>
     </>
   );

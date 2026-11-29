@@ -24,6 +24,63 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { type HarnessProviderSummary, isHarnessProviderSummary } from "@/lib/harness-jobs";
 
+type ListFailure = "authorization" | "unreachable" | "read-error";
+
+type ProviderList =
+  | { status: "loading" | ListFailure }
+  | { status: "ready"; providers: HarnessProviderSummary[] }
+  | { status: "partial"; providers: HarnessProviderSummary[]; issues: string[] };
+
+const listErrors: Record<ListFailure, string> = {
+  authorization: "하네스 제공자 목록을 조회하려면 인증 및 접근 권한을 확인하세요.",
+  unreachable: "하네스 제공자 서버에 연결할 수 없습니다.",
+  "read-error": "하네스 제공자 목록을 불러올 수 없습니다.",
+};
+
+function isProviderRow(value: unknown): value is HarnessProviderSummary {
+  if (!isHarnessProviderSummary(value) || typeof value.env_configured !== "boolean") {
+    return false;
+  }
+  const { timeout_s, temperature, max_output_tokens, max_retries, reasoning_effort } = value;
+  return (
+    [timeout_s, temperature, max_output_tokens, max_retries].every(
+      (field) => field == null || Number.isFinite(field),
+    ) &&
+    (reasoning_effort == null || typeof reasoning_effort === "string")
+  );
+}
+
+async function readProviderList(): Promise<ProviderList> {
+  let response: Response;
+  try {
+    response = await fetch("/api/harness/providers", { credentials: "omit" });
+  } catch {
+    return { status: "unreachable" };
+  }
+  if (response.status === 401 || response.status === 403) return { status: "authorization" };
+  if (response.status === 502 || response.status === 503) return { status: "unreachable" };
+  if (!response.ok) return { status: "read-error" };
+
+  let data: { providers?: unknown; total?: unknown } | null;
+  try {
+    data = await response.json();
+  } catch (error) {
+    return { status: error instanceof SyntaxError ? "read-error" : "unreachable" };
+  }
+  if (!Array.isArray(data?.providers)) return { status: "read-error" };
+
+  const rows: unknown[] = data.providers;
+  const providers = rows.filter(isProviderRow);
+  const issues: string[] = [];
+  if (providers.length !== rows.length) {
+    issues.push("형식이 잘못된 제공자 항목은 표시할 수 없습니다.");
+  }
+  if ("total" in data && (!Number.isInteger(data.total) || data.total !== rows.length)) {
+    issues.push("응답의 총 항목 수가 목록 길이와 일치하지 않습니다.");
+  }
+  return issues.length > 0 ? { status: "partial", providers, issues } : { status: "ready", providers };
+}
+
 function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummary; onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -235,26 +292,15 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
 }
 
 export function HarnessProvidersPanel() {
-  const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [error, setError] = React.useState<string | null>(null);
+  const [list, setList] = React.useState<ProviderList>({ status: "loading" });
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
+  const latestRequest = React.useRef(0);
 
   const load = React.useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/harness/providers", { credentials: "omit" });
-      if (!res.ok) {
-        setError("하네스 제공자 목록을 불러올 수 없습니다.");
-        return;
-      }
-      const data = (await res.json()) as { providers?: unknown[] };
-      setProviders(Array.isArray(data.providers) ? data.providers.filter(isHarnessProviderSummary) : []);
-    } catch {
-      setError("하네스 제공자 서버에 연결할 수 없습니다.");
-    } finally {
-      setLoading(false);
-    }
+    const request = ++latestRequest.current;
+    setList({ status: "loading" });
+    const result = await readProviderList();
+    if (request === latestRequest.current) setList(result);
   }, []);
 
   React.useEffect(() => {
@@ -262,33 +308,38 @@ export function HarnessProvidersPanel() {
   }, [load]);
 
   async function remove(providerId: string) {
-    setError(null);
+    setDeleteError(null);
     try {
       const res = await fetch(`/api/harness/providers/${encodeURIComponent(providerId)}`, {
         method: "DELETE",
         credentials: "omit",
       });
       if (!res.ok) {
-        setError(`제공자 삭제 실패 (${res.status})`);
+        setDeleteError(`제공자 삭제 실패 (${res.status})`);
         return;
       }
       await load();
     } catch {
-      setError("제공자 삭제 중 오류가 발생했습니다.");
+      setDeleteError("제공자 삭제 중 오류가 발생했습니다.");
     }
   }
+
+  const { status } = list;
+  const providers = "providers" in list ? list.providers : [];
 
   return (
     <Card>
       <CardHeader className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <CardTitle>하네스 LLM 제공자 (`providers/*.json`)</CardTitle>
+          <CardTitle role="heading" aria-level={1}>
+            하네스 LLM 제공자 (`providers/*.json`)
+          </CardTitle>
           <CardDescription>
-            `provider-1` 엄격 JSON 설정을 추가·편집합니다. 비밀값은 `api_key_env` 이름만 저장합니다.
+            `provider-1` 설정을 조회·관리합니다. API 키는 환경변수 이름과 설정 여부만 표시합니다.
           </CardDescription>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button type="button" size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+          <Button type="button" size="sm" variant="outline" onClick={() => void load()} disabled={status === "loading"}>
             <RefreshCwIcon />
             새로 고침
           </Button>
@@ -296,17 +347,35 @@ export function HarnessProvidersPanel() {
         </div>
       </CardHeader>
       <CardContent className="grid gap-3">
-        {error && (
+        {deleteError && (
           <Alert variant="destructive">
-            <AlertTitle>오류</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
+            <AlertTitle>제공자 작업 오류</AlertTitle>
+            <AlertDescription>{deleteError}</AlertDescription>
           </Alert>
         )}
-        {providers.length === 0 ? (
-          <p className="rounded-lg border border-dashed p-8 text-center text-muted-foreground text-sm">
-            {loading ? "제공자 목록 불러오는 중…" : "등록된 provider-1 설정 파일이 없습니다."}
+        {status === "loading" && (
+          <p role="status" className="rounded-lg border border-dashed p-8 text-center text-muted-foreground text-sm">
+            제공자 목록 불러오는 중…
           </p>
-        ) : (
+        )}
+        {status === "ready" && providers.length === 0 && (
+          <p role="status" className="rounded-lg border border-dashed p-8 text-center text-muted-foreground text-sm">
+            유효한 provider-1 설정이 없습니다. 유효하지 않은 파일은 목록에서 제외됩니다.
+          </p>
+        )}
+        {status === "partial" && (
+          <Alert>
+            <AlertTitle>제공자 목록 부분 조회</AlertTitle>
+            <AlertDescription>{list.issues.join(" ")}</AlertDescription>
+          </Alert>
+        )}
+        {(status === "authorization" || status === "unreachable" || status === "read-error") && (
+          <Alert variant="destructive">
+            <AlertTitle>제공자 목록 조회 오류</AlertTitle>
+            <AlertDescription>{listErrors[status]}</AlertDescription>
+          </Alert>
+        )}
+        {providers.length > 0 && (
           <Table>
             <TableHeader>
               <TableRow>
