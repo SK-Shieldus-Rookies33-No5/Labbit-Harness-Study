@@ -47,7 +47,9 @@ function replyJsonError(res, status, code, message, headers) {
 
 const HARNESS_SAFE_ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}";
 const WORKER_PROFILE_ID = "[A-Za-z0-9_-]{1,64}";
+const ASSET_OBSERVATIONS_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/asset-observations$`);
 const HARNESS_GET_ROUTES = [
+  ASSET_OBSERVATIONS_ROUTE,
   /^\/providers$/,
   new RegExp(`^/providers/${HARNESS_SAFE_ID}$`),
   /^\/jobs$/,
@@ -86,6 +88,13 @@ async function proxyHarnessApi(req, res, rawPath, query) {
   const endpoint = rawPath.slice("/api/harness".length);
   if (endpoint.includes("..")) {
     return replyJsonError(res, 403, "unsafe_path", "path traversal is not allowed");
+  }
+  if (ASSET_OBSERVATIONS_ROUTE.test(endpoint)) {
+    if (req.method !== "GET") return replyJsonError(res, 405, "method_not_allowed", "GET required", { Allow: "GET" });
+    if (req.url.includes("?") || req.headers["transfer-encoding"] !== undefined ||
+        (req.headers["content-length"] !== undefined && req.headers["content-length"] !== "0")) {
+      return replyJsonError(res, 400, "invalid_request", "query and body are not allowed");
+    }
   }
   const isPost = req.method === "POST";
   const isPut = req.method === "PUT";

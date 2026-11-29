@@ -275,6 +275,12 @@ class RunManager:
             raise TimeoutError(f"run {run_id!r} did not finish within {timeout_s}s")
         return copy.deepcopy(entry.snapshot())
 
+    def managed_status(self, run_id: str) -> RunLifecycleStatus:
+        """Read only the in-memory lifecycle of a managed run."""
+        entry = self._require(run_id)
+        with entry.lock:
+            return entry.status
+
     def get_snapshot(self, run_id: str) -> RunSnapshot:
         with self._table_lock:
             entry = self._runs.get(run_id)

@@ -46,9 +46,11 @@ from base_harness.errors import (
     EngineError,
     HarnessError,
     RevisionReadError,
+    TrafficStoreBusy,
     _CancellationClosed,
 )
 from base_harness.protocols import ModelClient
+from base_harness.read_runs import _read_traffic
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import read_verified_approval_revision
 from base_harness.report.publication_markdown import validate_v2_publication_markdown
@@ -71,6 +73,9 @@ from base_harness.run_plan import (
     load_experiment,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
+from base_harness.traffic.asset_observations import project_observations
+from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.types import (
     EngineStopReason,
     ExplorationState,
@@ -129,6 +134,7 @@ _IMMUTABLE_PROFILE_IDS = frozenset({
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
+_ASSET_OBSERVATIONS_RE = re.compile(r"^/runs/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/asset-observations$")
 _RUN_CANCEL_RE = re.compile(r"^/runs/([^/]+)/cancel$")
 _ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
 _RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
@@ -2173,6 +2179,33 @@ class UiJobService:
         rec = self._authorize_run(owner, run_id)
         return self._get_run_snapshot(rec)
 
+    def asset_observations(self, owner: str, run_id: str) -> dict[str, Any]:
+        record = self._authorize_run(owner, run_id)
+        directory = self._out_dir / run_id
+        if record["run_id"] != run_id or record["run_dir"] != str(directory):
+            raise UiJobApiError(422, "run_unreadable", "run archive is unavailable")
+        manager = self._manager_for(run_id)
+        if manager and not manager.managed_status(run_id).is_terminal:
+            raise UiJobApiError(503, "run_active", "retry after the run finishes")
+        try:
+            path = directory / RUN_DB_NAME
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError("invalid archive path")
+            directory_identity = directory.lstat()
+            job_id = _validate_id(record["job_id"], _ID_RE, "job_id")
+            page = _read_traffic(TrafficPageSnapshots(), run_id, path, limit=ASSET_ROW_LIMIT)
+            if path.resolve(strict=True) != path or not os.path.samestat(
+                directory_identity, directory.lstat()
+            ):
+                raise TrafficStoreBusy("archive directory changed during read")
+            return project_observations(page, run_id, job_id)
+        except FileNotFoundError as exc:
+            raise UiJobApiError(404, "archive_missing", "run archive is missing") from exc
+        except TrafficStoreBusy as exc:
+            raise UiJobApiError(503, "archive_busy", "retry archive read") from exc
+        except (HarnessError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise UiJobApiError(422, "run_unreadable", "run archive is unavailable") from exc
+
     def cancel_run(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
         current = self._get_run_snapshot(rec)
@@ -2602,6 +2635,16 @@ class _UiJobHTTPServer(ThreadingHTTPServer):
 class _UiJobHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if self.command != "GET" and _ASSET_OBSERVATIONS_RE.fullmatch(self.path.partition("?")[0]):
+            self.close_connection = True
+            if self._check_host() and self._authenticate() is not None:
+                self._send_error_json(405, "method_not_allowed", "GET required")
+            return False
+        return True
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
@@ -2726,6 +2769,15 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 return self._send_json(status, body)
             if path == "/runs":
                 return self._send_json(HTTPStatus.OK, svc.list_runs(owner))
+            if m := _ASSET_OBSERVATIONS_RE.fullmatch(path):
+                if (
+                    self.requestline.split()[1] != path
+                    or self.headers.get_all("Transfer-Encoding")
+                    or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+                ):
+                    self.close_connection = True
+                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
+                return self._send_json(HTTPStatus.OK, svc.asset_observations(owner, m.group(1)))
             if m := _RUN_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.get_run_detail(owner, m.group(1)))
             if m := _RUN_STATE_RE.fullmatch(path):
