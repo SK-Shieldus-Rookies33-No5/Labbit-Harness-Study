@@ -46,6 +46,7 @@ function replyJsonError(res, status, code, message, headers) {
 }
 
 const HARNESS_SAFE_ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+const WORKER_PROFILE_ID = "[A-Za-z0-9_-]{1,64}";
 const HARNESS_GET_ROUTES = [
   /^\/providers$/,
   new RegExp(`^/providers/${HARNESS_SAFE_ID}$`),
@@ -68,13 +69,14 @@ const HARNESS_POST_ROUTES = [
   /^\/provider-models$/,
   /^\/provider-models\/approve$/,
   /^\/providers$/,
+  /^\/worker-profiles$/,
   /^\/jobs$/,
   HARNESS_START_ROUTE,
   HARNESS_CANCEL_ROUTE,
   HARNESS_ANALYSIS_ROUTE,
 ];
-const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`)];
-const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`)];
+const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
+const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
 const MAX_HARNESS_BODY_BYTES = 65_536;
 const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
 const MAX_HARNESS_ANALYSIS_BYTES = 1024;

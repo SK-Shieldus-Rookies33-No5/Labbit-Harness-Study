@@ -64,9 +64,10 @@ def _reject_constant(_):
     raise ValueError("non-finite JSON constant")
 
 
-def _files(directory, digest, *, bounded=False):
-    base = ROOT / directory
-    if base.resolve() != ROOT.resolve() / directory:
+def _files(directory, digest, *, bounded=False, root=None):
+    root = ROOT if root is None else root
+    base = root / directory
+    if base.resolve() != root.resolve() / directory:
         raise ValueError(f"{base}: outside fixed capability directory")
     for path in sorted(base.glob("*.json")):
         try:
@@ -81,16 +82,17 @@ def _files(directory, digest, *, bounded=False):
                               parse_constant=_reject_constant)
         except (OSError, ValueError, RecursionError, RuntimeError) as exc:
             raise ValueError(f"{path}: invalid capability file: {exc}") from exc
-        digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
         digest.update(len(raw).to_bytes(8, "big") + raw)
         yield path, data
 
 
-def load_snapshot() -> CapabilitySnapshot:
+def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
+    root = ROOT if root is None else root
     digest = hashlib.sha256()
-    skill_root = ROOT / "skills"
+    skill_root = root / "skills"
     profiles: dict[str, WorkerProfileDefinition] = {}
-    for path, data in _files("profiles/workers", digest):
+    for path, data in _files("profiles/workers", digest, root=root):
         if not isinstance(data, dict):
             raise ValueError(f"{path}: profile must be an object")
         required = {"schema_version", "id", "allowed_tools", "skill_paths"}
@@ -158,7 +160,7 @@ def load_snapshot() -> CapabilitySnapshot:
             tuple(private),
         )
     manifests = {}
-    for path, data in _files("text_tools", digest, bounded=True):
+    for path, data in _files("text_tools", digest, bounded=True, root=root):
         try:
             tool = TextTool.parse(data)
         except ValueError as exc:

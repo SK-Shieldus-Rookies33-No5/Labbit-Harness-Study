@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import select
 import signal
 import sqlite3
@@ -30,6 +31,7 @@ from uuid import uuid4
 import httpx
 from dotenv import dotenv_values
 
+from base_harness import worker_profiles
 from base_harness.app import Harness
 from base_harness.config import (
     Approval,
@@ -74,6 +76,7 @@ from base_harness.types import (
     ExplorationState,
     ObjectiveOutcome,
     ObjectiveSpec,
+    REVIEW_PROFILE_ID,
     RunLifecycleStatus,
     RunSnapshot,
     ScopeSpec,
@@ -93,7 +96,6 @@ from base_harness.ui_pdf import (
     PdfParser,
     pdf_start_error,
 )
-from base_harness.worker_profiles import load_profiles
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
@@ -116,6 +118,14 @@ _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 _PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
 _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
+_WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
+_RUNTIME_PROFILE_IDS = frozenset({
+    "general", "bola_idor", "sqli_proof", "sqli_exposure", "capture_graph_review",
+    "document_summary", "document_comparison", "file_download_proof",
+})
+_IMMUTABLE_PROFILE_IDS = frozenset({
+    "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
+})
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
@@ -1492,7 +1502,8 @@ class UiJobService:
 
     def list_worker_profiles(self) -> dict[str, Any]:
         try:
-            profiles = load_profiles()
+            snapshot = worker_profiles.load_snapshot()
+            profiles = snapshot.profiles
         except (OSError, ValueError) as exc:
             raise UiJobApiError(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -1506,10 +1517,111 @@ class UiJobService:
                     "allowed_tools": profile.allowed_tools,
                     "private_tools": profile.private_tools,
                     "skill_paths": profile.skill_paths,
+                    "selection": dataclasses.asdict(profile.selection) if profile.selection else None,
+                    "deletable": self._worker_profile_deletable(profile.id, snapshot),
+                    "editable": profile.id not in _IMMUTABLE_PROFILE_IDS,
                 }
                 for _, profile in sorted(profiles.items())
             ],
         }
+
+    @staticmethod
+    def _worker_profile_deletable(profile_id: str, snapshot: worker_profiles.CapabilitySnapshot) -> bool:
+        return (profile_id not in _RUNTIME_PROFILE_IDS
+                and not any(profile_id in tool.eligible_profiles for tool in snapshot.tools.values()))
+
+    def save_worker_profile(self, profile_id: str, payload: Mapping[str, Any], *, create: bool) -> dict[str, Any]:
+        """Validate the complete profile before replacing its repository JSON file."""
+        if worker_profiles._ID.fullmatch(profile_id) is None or profile_id == REVIEW_PROFILE_ID:
+            raise UiJobApiError(400, "invalid_profile", "Invalid worker profile id.")
+        if (set(payload) - {"id", "allowed_tools", "private_tools", "skill_paths", "selection"}
+                or not {"id", "allowed_tools", "skill_paths"}.issubset(payload)
+                or payload.get("id") != profile_id):
+            raise UiJobApiError(400, "invalid_profile", "Profile id must match the requested id.")
+        tools = payload.get("allowed_tools")
+        private = payload.get("private_tools", [])
+        paths = payload.get("skill_paths")
+        if tools is not None and (not isinstance(tools, list) or any(not isinstance(x, str) or not x for x in tools) or len(set(tools)) != len(tools)):
+            raise UiJobApiError(400, "invalid_profile", "Allowed tools must be unique nonempty strings or null.")
+        if not isinstance(private, list) or any(not isinstance(x, str) or not x for x in private) or len(set(private)) != len(private):
+            raise UiJobApiError(400, "invalid_profile", "Private tools must be unique strings.")
+        if not isinstance(paths, list) or any(not isinstance(x, str) or not x or Path(x).is_absolute() for x in paths) or len(set(paths)) != len(paths):
+            raise UiJobApiError(400, "invalid_profile", "Skill paths must be unique relative paths.")
+        skill_root = (worker_profiles.ROOT / "skills").resolve()
+        for item in paths:
+            resolved = (skill_root / item).resolve()
+            if not resolved.is_relative_to(skill_root) or not resolved.is_file():
+                raise UiJobApiError(400, "invalid_profile", f"Skill does not exist: {item}")
+        selection = payload.get("selection")
+        if selection is not None and (tools != [] or not isinstance(selection, dict) or set(selection) != {"purpose", "deliverable", "prerequisites", "not_for"} or any(not isinstance(x, str) or not x.strip() or len(x) > 320 for x in selection.values())):
+            raise UiJobApiError(400, "invalid_profile", "Selection requires a tool-free profile and four short texts.")
+        with self._lock:
+            try:
+                snapshot = worker_profiles.load_snapshot()
+            except (OSError, ValueError) as exc:
+                raise UiJobApiError(422, "invalid_worker_profiles", "Worker profile configuration could not be loaded.") from exc
+            existing = snapshot.profiles.get(profile_id)
+            if create == (existing is not None):
+                raise UiJobApiError(409 if create else 404, "profile_exists" if create else "profile_not_found", "Profile already exists." if create else "Profile not found.")
+            if not create and profile_id in _IMMUTABLE_PROFILE_IDS:
+                raise UiJobApiError(409, "profile_in_use", "This runtime profile cannot be edited.")
+            for name in private:
+                manifest = snapshot.tools.get(name)
+                if manifest is None or profile_id not in manifest.eligible_profiles:
+                    raise UiJobApiError(400, "invalid_profile", f"Private tool is not eligible: {name}")
+            if existing and any(profile_id in tool.eligible_profiles for tool in snapshot.tools.values()) and (tools != [] or selection is None):
+                raise UiJobApiError(409, "profile_in_use", "A text tool requires this tool-free profile and its selection card.")
+            root = (worker_profiles.ROOT / "profiles" / "workers").resolve()
+            target = existing.source if existing else root / f"{profile_id}.json"
+            if target.parent.resolve() != root or target.is_symlink() or (create and target.exists()):
+                raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
+            document = {"schema_version": 1, "id": profile_id, "allowed_tools": tools, "skill_paths": paths}
+            if private:
+                document["private_tools"] = private
+            if selection is not None:
+                document["selection"] = selection
+            with tempfile.TemporaryDirectory(prefix="worker-profile-check-") as staging:
+                candidate_root = Path(staging)
+                for directory in ("profiles/workers", "skills", "text_tools"):
+                    source = worker_profiles.ROOT / directory
+                    if source.exists():
+                        shutil.copytree(source, candidate_root / directory, symlinks=True)
+                candidate = candidate_root / "profiles" / "workers" / target.name
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+                try:
+                    worker_profiles.load_snapshot(root=candidate_root)
+                except (OSError, ValueError) as exc:
+                    raise UiJobApiError(400, "invalid_profile", "Profile violates the capability contract.") from exc
+            root.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix=".profile-", suffix=".tmp", dir=root)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(document, stream, ensure_ascii=False, indent=2)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            finally:
+                with suppress(OSError):
+                    os.unlink(temporary)
+        return {"id": profile_id}
+
+    def delete_worker_profile(self, profile_id: str) -> dict[str, str]:
+        with self._lock:
+            try:
+                snapshot = worker_profiles.load_snapshot()
+            except (OSError, ValueError) as exc:
+                raise UiJobApiError(422, "invalid_worker_profiles", "Worker profile configuration could not be loaded.") from exc
+            profile = snapshot.profiles.get(profile_id)
+            if profile is None:
+                raise UiJobApiError(404, "profile_not_found", "Profile not found.")
+            if not self._worker_profile_deletable(profile_id, snapshot):
+                raise UiJobApiError(409, "profile_in_use", "This profile is required by the runtime or a text tool.")
+            if profile.source.is_symlink():
+                raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
+            profile.source.unlink()
+        return {"deleted": profile_id}
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         cfg = load_job(self._experiments_dir, job_id)
@@ -2662,6 +2774,14 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         path, _, _ = self.path.partition("?")
         svc: UiJobService = self.server.service
         try:
+            if path == "/worker-profiles":
+                if "?" in self.path:
+                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
+                body = self._read_json_body(unique_keys=True)
+                profile_id = body.get("id")
+                if not isinstance(profile_id, str):
+                    raise UiJobApiError(400, "invalid_profile", "Profile id is required.")
+                return self._send_json(HTTPStatus.CREATED, svc.save_worker_profile(profile_id, body, create=True))
             if path == "/provider-models":
                 body = self._read_json_body(max_bytes=4096, unique_keys=True)
                 return self._send_json(HTTPStatus.OK, svc.probe_provider_models(body))
@@ -2732,6 +2852,11 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         path, _, _ = self.path.partition("?")
         svc: UiJobService = self.server.service
         try:
+            if m := _WORKER_PROFILE_DETAIL_RE.fullmatch(path):
+                if "?" in self.path:
+                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
+                body = self._read_json_body(unique_keys=True)
+                return self._send_json(HTTPStatus.OK, svc.save_worker_profile(m.group(1), body, create=False))
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 body = self._read_json_body()
                 return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
@@ -2755,6 +2880,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         path, _, _ = self.path.partition("?")
         svc: UiJobService = self.server.service
         try:
+            if m := _WORKER_PROFILE_DETAIL_RE.fullmatch(path):
+                if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
+                return self._send_json(HTTPStatus.OK, svc.delete_worker_profile(m.group(1)))
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
