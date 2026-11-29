@@ -13,18 +13,19 @@ import pytest
 
 from base_harness import worker_profiles
 from base_harness.app import Harness, _write_engine_reports
-from base_harness.config import Approval, HarnessConfig, load_approvals
+from base_harness.config import Approval, HarnessConfig, PolicyConfig, ToolLimits, load_approvals
 from base_harness.documents import read_document
 from base_harness.engine import ExplorationEngine, RunManager
 from base_harness.engine.runtime import PermissionWindow
 from base_harness.errors import ConfigError, PermissionRequestDenied, PlanningError
 from base_harness.planner import Planner as ModelPlanner
+from base_harness.policy import DefaultPolicyGuard
 from base_harness.review_approvals import main as review_main
 from base_harness.review_approvals import prepare_revision
 from base_harness.run_db import NAME, RunDB
 from base_harness.run_plan import _review_permissions
 from base_harness.settlement import Criteria, Rule
-from base_harness.tools import ToolRegistry
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.types import (
     FinishReason,
     IntentExecutionSummary,
@@ -38,6 +39,9 @@ from base_harness.types import (
     RunResult,
     StopReason,
     ToolCall,
+    ToolContext,
+    ToolSpec,
+    ToolStatus,
     WorkerExecutionArtifact,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot
@@ -123,7 +127,10 @@ class Worker:
         return WorkerExecutionArtifact(intent.id, f"w-{intent.id}", result, "", "", summary=summary)
 
 
-def setup(tmp_path, *, after=True, revision=None, gate=None, after_commit=None, max_revisions=1):
+def setup(
+    tmp_path, *, after=True, revision=None, gate=None, after_commit=None,
+    max_revisions=1, grant=lambda: None,
+):
     planner, worker = Planner(revision), Worker()
 
     def original(_requests):
@@ -135,7 +142,7 @@ def setup(tmp_path, *, after=True, revision=None, gate=None, after_commit=None, 
         assert details["comparison"] == "changed_or_unverified"
         if gate is not None:
             gate(worker)
-        approved = commit(lambda: None)
+        approved = commit(grant)
         if after_commit is not None:
             after_commit()
         return approved
@@ -611,8 +618,73 @@ def test_late_operator_approval_cannot_commit_after_deadline(tmp_path):
         manager.shutdown()
 
 
-def test_commit_before_timeout_but_late_revision_result_cannot_resume(tmp_path, monkeypatch):
+@pytest.fixture
+def revision_grant():
+    approval = Approval("revision-test", "http_send", "POST", "https://allowed.test/a", max_calls=1)
+    runs = []
+    guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=("allowed.test",)))
+    registry = ToolRegistry()
+
+    def handler(_args, _context):
+        runs.append("started")
+        return "synthetic"
+
+    registry.register(
+        ToolSpec(
+            approval.tool, "Synthetic handler",
+            {"type": "object", "properties": {"url": {"type": "string"}}}, handler,
+            mutating=True, url_params=("url",),
+        )
+    )
+    executor = DefaultToolExecutor(registry, guard, ToolLimits())
+
+    def try_call(expected):
+        call = ToolCall("call", approval.tool, {"url": approval.url, "method": approval.method})
+        result = executor.execute(call, ToolContext("run", call.id))
+        assert result.status is (ToolStatus.OK if expected else ToolStatus.BLOCKED)
+        assert len(runs) == int(expected)
+        assert result.approval_ref == (approval.approval_ref if expected else "")
+
+    return lambda: guard.grant_approval(approval), try_call
+
+
+@pytest.mark.parametrize("record_failure", ["approved", "persistent", None])
+def test_revision_requires_final_record_before_grant(
+    tmp_path, monkeypatch, record_failure, revision_grant,
+):
+    original_record = PermissionWindow.record
+    grant, try_call = revision_grant
+
+    def record(window, item):
+        if item.get("status") == "approved":
+            try_call(False)
+        if item.get("status") == "approved" and record_failure:
+            raise OSError("synthetic final record failure")
+        if item.get("status") == "revision_failed" and record_failure == "persistent":
+            raise OSError("synthetic fallback record failure")
+        original_record(window, item)
+
+    monkeypatch.setattr(PermissionWindow, "record", record)
+    manager, spec, docs, _planner, worker = setup(tmp_path, grant=grant)
+    try:
+        manager.start_run(spec, run_id="run", documents=docs)
+        events = RunDB(tmp_path / "run" / NAME).events("run")
+        approved = [
+            item for item in events
+            if item["event"] == "permission_decision" and item["data"].get("approved")
+        ]
+        try_call(record_failure is None)
+        assert len(approved) == int(record_failure is None)
+        assert ("A" in worker.calls) is (record_failure is None)
+        assert "B" in worker.calls
+    finally:
+        manager.shutdown()
+
+
+def test_late_revision_record_cannot_grant_or_resume(tmp_path, monkeypatch, revision_grant):
     entered, release = Event(), Event()
+    discarded = Event()
+    grant, try_call = revision_grant
     clock_lock = Lock()
     now = [1000.0]
 
@@ -626,9 +698,11 @@ def test_commit_before_timeout_but_late_revision_result_cannot_resume(tmp_path, 
             entered.set()
             assert release.wait(3)
         original_record(window, item)
+        if item.get("status") == "discarded":
+            discarded.set()
 
     monkeypatch.setattr(PermissionWindow, "record", pause_approved)
-    manager, spec, docs, _planner, worker = setup(tmp_path)
+    manager, spec, docs, _planner, worker = setup(tmp_path, grant=grant)
     spec = replace(spec, constraints=replace(
         spec.constraints, max_run_seconds=10, finalize_reserve_s=1
     ))
@@ -653,6 +727,9 @@ def test_commit_before_timeout_but_late_revision_result_cannot_resume(tmp_path, 
             item["event"] == "permission_decision" and item["data"].get("approved")
             for item in events
         )
+        release.set()
+        assert discarded.wait(2)
+        try_call(False)
     finally:
         release.set()
         manager.shutdown()
