@@ -101,7 +101,8 @@ _MAX_PERMISSION_EVENTS = 5_000
 _MAX_PROVIDER_APPROVAL_BYTES = 65_536
 _PRIVATE_PROVIDER_NETWORKS = tuple(
     ipaddress.ip_network(network)
-    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+    # Tailscale IPv4 uses shared address space; an exact URL/key approval still applies.
+    for network in ("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
 _DEFAULT_PROVIDER_PROBES = {
     "https://api.openai.com/v1": "OPENAI_API_KEY",

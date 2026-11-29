@@ -102,6 +102,8 @@ async function readModels(baseUrl: string, keyName: string, signal: AbortSignal)
   switch (payload?.error?.code) {
     case "provider_probe_not_allowed":
       throw new ProviderProbeNotAllowed();
+    case "invalid_probe_url":
+      throw new Error("Base URL을 확인하세요. HTTPS 또는 신뢰할 수 있는 사설·Tailscale·로컬 IP의 HTTP를 사용하세요.");
     case "invalid_probe_configuration":
       throw new Error("작업 서버의 .provider-probes.json 형식을 확인하세요.");
     case "provider_probe_key_missing":

@@ -7,6 +7,35 @@ import pytest
 from base_harness import ui_jobs
 
 
+def test_tailscale_http_probe_requires_exact_approval_but_public_http_is_invalid(monkeypatch, tmp_path):
+    approvals = tmp_path / ".provider-probes.json"
+    base = "http://100.71.231.96:11434/v1"
+    payload = {"base_url": base, "api_key_env": "VLLM_API_KEY"}
+    monkeypatch.setattr(ui_jobs, "read_experiment_env", lambda *_: pytest.fail("unexpected secret read"))
+    with pytest.raises(ui_jobs.UiJobApiError) as denied:
+        ui_jobs._provider_models(payload, approvals)
+    assert denied.value.code == "provider_probe_not_allowed"
+
+    public = "http://8.8.8.8:11434/v1"
+    approvals.write_text(json.dumps({public: "VLLM_API_KEY"}))
+    with pytest.raises(ui_jobs.UiJobApiError) as invalid:
+        ui_jobs._provider_models({**payload, "base_url": public}, approvals)
+    assert invalid.value.code == "invalid_probe_url"
+
+    monkeypatch.setattr(ui_jobs, "_confirm_provider_probe", lambda url, key_name: (url, key_name) == (base, "VLLM_API_KEY"))
+    assert ui_jobs._approve_provider_probe(payload, approvals) == {"approved": True}
+    monkeypatch.setattr(ui_jobs, "read_experiment_env", lambda _: "fixture-only")
+
+    def respond(request):
+        assert str(request.url) == f"{base}/models"
+        assert request.headers["Authorization"] == "Bearer fixture-only"
+        return httpx.Response(200, json={"data": [{"id": "fixture-model"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(ui_jobs.httpx, "stream", lambda *args, trust_env, **kwargs: client.stream(*args, **kwargs))
+        assert ui_jobs._provider_models(payload, approvals) == {"models": ["fixture-model"]}
+
+
 def test_model_probe_only_sends_the_approved_key_to_the_approved_endpoint(monkeypatch, tmp_path):
     base = "https://provider.invalid/v1"
     approvals = tmp_path / ".provider-probes.json"
