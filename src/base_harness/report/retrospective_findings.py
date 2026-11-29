@@ -8,6 +8,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from base_harness.redaction import MASK, is_sensitive_name, mask_url, sanitize_output_text
 
+from .reporter import DEFAULT_QUOTE_FIELD, PointerError, resolve_revision_pointer
+from .revision_view import _PLACEHOLDERS
 
 _THREE = "GET query / SQLite JSON rows / single-quote error + input validation / 3 sets"
 _BLIND = (
@@ -74,26 +76,83 @@ def _scope_matches(record, row):
                for k in ("run_id", "intent_id", "worker_run_id"))
 
 
+def _citation_fields(row):
+    field, quote = row.get("field", ""), row.get("quote", "")
+    if not isinstance(field, str) or not isinstance(quote, str):
+        return None
+    return field or (DEFAULT_QUOTE_FIELD if quote else ""), quote
+
+
+def _citation_proof(ref, snapshot, outcome):
+    """Return whether an accepted snapshot proves this specific public citation."""
+    _, field, quote = ref
+    field = field or (DEFAULT_QUOTE_FIELD if quote else "")
+    if not field:
+        return True
+    keys = (_citation_fields(snapshot), _citation_fields(outcome))
+    if None in keys:
+        return False
+    if any(
+        (recorded_field and recorded_field != field)
+        or (quote and recorded_quote and recorded_quote != quote)
+        for recorded_field, recorded_quote in keys
+    ):
+        return False
+    if not any(f == field and (not quote or q == quote) for f, q in keys):
+        return None
+    try:
+        value = resolve_revision_pointer(snapshot["masked_transaction"], field)
+    except PointerError:
+        return False
+    if not quote:
+        return True
+    if not isinstance(value, str) or not _PLACEHOLDERS.sub("", quote).strip():
+        return False
+    first = value.find(quote)
+    unique = first >= 0 and value.find(quote, first + 1) < 0
+    span = snapshot.get("quote_span")
+    if span is None:
+        return unique
+    if not isinstance(span, dict) or span.get("unit") != "codepoint":
+        return False
+    start, end = span.get("start"), span.get("end")
+    return (
+        type(start) is int and type(end) is int
+        and 0 <= start < end <= len(value) and value[start:end] == quote
+        and (unique or span.get("source") == "explicit")
+    )
+
+
 class _Links:
     """Index only snapshots authorized by this record's links in this revision."""
 
     def __init__(self, record, snapshots, outcomes=()):
         self.bound = {}
-        self.accepted = set()
+        self.accepted = defaultdict(list)
+        self.rejected = set()
         self.ambiguous = set()
         self.empty = set()
+        self.incomplete_edges = set()
+        self.uncertain_transactions = set()
         ids = record.get("snapshot_ids")
         self.complete = isinstance(ids, list)
+        if not self.complete:
+            self.incomplete_edges.add(None)
         edges = [(sid, None) for sid in ids] if self.complete else []
         for outcome in outcomes:
-            if (outcome.get("accepted") is True and _scope_matches(record, outcome)
-                    and _text(outcome.get("snapshot_id")) and _text(outcome.get("transaction_id"))):
-                edges.append((outcome["snapshot_id"], outcome["transaction_id"]))
+            if not (_scope_matches(record, outcome) and _text(outcome.get("transaction_id"))):
+                continue
+            if outcome.get("accepted") is True and _text(outcome.get("snapshot_id")):
+                edges.append((outcome["snapshot_id"], outcome))
+            elif outcome.get("accepted") is False and (key := _citation_fields(outcome)):
+                self.rejected.add((outcome["transaction_id"], *key))
 
-        for sid, accepted_tx in edges:
+        for sid, outcome in edges:
+            accepted_tx = outcome["transaction_id"] if outcome is not None else None
             snap = snapshots.get(sid) if _text(sid) else None
             if snap is None or not _scope_matches(record, snap):
                 self.complete = False
+                self.incomplete_edges.add(accepted_tx)
                 continue
             txid, tx = snap.get("transaction_id"), snap.get("masked_transaction")
             if txid == "" and tx == {} and accepted_tx is None:
@@ -107,17 +166,44 @@ class _Links:
                 continue
             if not _text(txid) or not isinstance(tx, dict) or not tx:
                 self.complete = False
+                self.incomplete_edges.add(accepted_tx)
                 continue
             if accepted_tx is not None and txid != accepted_tx:
                 self.ambiguous.add(accepted_tx)
                 continue
-            if (snap.get("call_id", txid) != txid or tx.get("transaction_id", txid) != txid
-                    or tx.get("run_id", record["run_id"]) not in (record["run_id"], record["worker_run_id"])
-                    or (txid in self.bound and self.bound[txid] != tx)):
+            invalid_identity = (
+                snap.get("call_id", txid) != txid
+                or tx.get("transaction_id", txid) != txid
+                or tx.get("run_id", record["run_id"])
+                not in (record["run_id"], record["worker_run_id"])
+            )
+            conflicting = txid in self.bound and self.bound[txid] != tx
+            if invalid_identity or conflicting:
                 self.ambiguous.add(txid)
+            if conflicting or (invalid_identity and outcome is None):
+                self.uncertain_transactions.add(txid)
             self.bound[txid] = tx
-            if accepted_tx is not None:
-                self.accepted.add(txid)
+            if outcome is not None and not invalid_identity:
+                self.accepted[txid].append((snap, outcome))
+
+    def resolution_incomplete(self, call):
+        # A bad acceptance for this call is known invalid. Missing or unrelated
+        # links, conflicting records, and a blocked valid acceptance are uncertain.
+        return (
+            any(tx != call for tx in self.incomplete_edges)
+            or call in self.uncertain_transactions
+            or call in self.accepted
+        )
+
+    def proves(self, ref):
+        call, field, quote = ref
+        key = call, field or (DEFAULT_QUOTE_FIELD if quote else ""), quote
+        proofs = [_citation_proof(ref, snap, outcome) for snap, outcome in self.accepted[call]]
+        if any(proof is True for proof in proofs):
+            return True
+        if None in proofs and key not in self.rejected:
+            return None
+        return False
 
     def resolve(self, call, later):
         if not self.complete or call in self.ambiguous:
@@ -156,6 +242,7 @@ class _Citations:
     added_refs: int = 0
     refs_known: bool = True
     bindings_known: bool = True
+    resolutions_known: bool = True
     enrichment_known: bool = True
     origins_known: bool = True
     extra_origins_known: bool = True
@@ -165,20 +252,33 @@ class _Citations:
     def collect(self, original, current, links, later, worker):
         if original is None:
             self.refs_known = self.bindings_known = self.enrichment_known = False
+            self.resolutions_known = False
             return None, False
         self.total += len(original)
         txs = []
         genuine_unbound = False
-        for call, _, _ in original:
+        for ref in original:
+            call = ref[0]
             tx, status = links.resolve(call, later)
             if status == "unbound":
                 self.unbound += 1
                 genuine_unbound = True
             elif status == "ambiguous":
                 self.bindings_known = False
+                if (
+                    not links.complete
+                    or call in links.ambiguous
+                    or later.resolution_incomplete(call)
+                ):
+                    self.resolutions_known = False
+            elif status == "accepted":
+                proof = later.proves(ref)
+                if proof is None:
+                    self.resolutions_known = False
+                elif proof:
+                    self.accepted += 1
             if tx is None:
                 continue
-            self.accepted += status == "accepted"
             origin = _reference(tx, worker)
             key = worker, call
             if origin is None or self.origins.setdefault(key, origin) != origin:
@@ -218,7 +318,7 @@ class _Citations:
                     self.unbound, self.bindings_known, "original_binding_state_unavailable"
                 ),
                 "resolved_by_later_revision_count": metric(
-                    self.accepted, self.bindings_known, "original_binding_state_unavailable"
+                    self.accepted, self.resolutions_known, "original_binding_state_unavailable"
                 ),
                 "original_cited_reference_copy_transactions_unique": metric(
                     sum(bool(v) for v in self.origins.values()),
@@ -558,6 +658,7 @@ def derive_findings(baseline: dict | None, evaluated: dict, *, findings_archived
                         and all(originals.values()) and all(currents.values()))
     if not records_complete:
         citations.refs_known = citations.bindings_known = citations.enrichment_known = False
+        citations.resolutions_known = False
         if findings_archived:
             reasons.add("original_finding_records_not_derivable")
     for index, row in enumerate(current_rows):

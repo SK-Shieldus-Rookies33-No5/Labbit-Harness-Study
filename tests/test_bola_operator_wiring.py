@@ -31,6 +31,14 @@ from base_harness.types import ObjectiveSpec, ToolContext
 from tests.test_bola_family_receipts import _claimed_family
 
 
+def _approve(engine, requests, mapping=None):
+    reviewed = engine._permission_gate(requests, mapping)
+    if hasattr(reviewed, "grant"):
+        reviewed.grant()
+        return True
+    return reviewed
+
+
 def test_post_review_book_cannot_be_shared_across_runs():
     book = OperatorPostReviewBook()
     with pytest.raises(ValueError, match="run provider"):
@@ -126,7 +134,7 @@ def test_two_discovery_candidates_receive_distinct_exact_get_grants(tmp_path):
     mapping = {0: ("intent-a",), 1: ("intent-b",)}
     guard = engine._worker._executor.guard
     guard.set_worker_intent_resolver({"worker-a": "intent-a", "worker-b": "intent-b"}.get)
-    assert engine._permission_gate(requests, mapping)
+    assert _approve(engine, requests, mapping)
     read = engine._worker._registry.get("http_request")
     assert guard.check(read, {"method": "GET", "url": routes["intent-a"]},
                        worker_run_id="worker-a").allowed
@@ -161,7 +169,7 @@ def test_two_candidates_cannot_share_one_exact_get_grant(tmp_path):
         {"tool": "http_request", "method": "GET", "url": url, "max_calls": 1},
     )
     with pytest.raises(PermissionRequestDenied, match="bola_permission_overlap"):
-        engine._permission_gate(requests, {0: ("intent-a",), 1: ("intent-b",)})
+        _approve(engine, requests, {0: ("intent-a",), 1: ("intent-b",)})
 
 
 def test_family_candidate_denial_preserves_other_receipts_and_claims_once(
@@ -238,14 +246,14 @@ def test_family_candidate_denial_preserves_other_receipts_and_claims_once(
              "url": case["requester_url"], "max_calls": 1},
         )
     with pytest.raises(PermissionRequestDenied, match="reviewer_declined"):
-        engine._permission_gate(proposal("intent-a"),
+        _approve(engine, proposal("intent-a"),
                                 {0: ("intent-a",), 1: ("intent-a",)})
     assert claimed == set()
-    assert engine._permission_gate(proposal("intent-b"),
+    assert _approve(engine, proposal("intent-b"),
                                    {0: ("intent-b",), 1: ("intent-b",)})
     assert claimed == {"intent-b"}
     with pytest.raises(PermissionRequestDenied, match="family_read_receipt_unavailable"):
-        engine._permission_gate(proposal("intent-b"),
+        _approve(engine, proposal("intent-b"),
                                 {0: ("intent-b",), 1: ("intent-b",)})
     assert claimed == {"intent-b"}
 

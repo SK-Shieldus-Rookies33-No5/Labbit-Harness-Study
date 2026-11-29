@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from itertools import islice
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -108,27 +108,37 @@ class DefaultToolExecutor:
             str(call.arguments.get("auth_context_id", "")),
         ):
             return result(ToolStatus.BLOCKED, "blocked by BOLA read case grant")
-        decision = (
-            self.guard.check(spec, call.arguments, worker_run_id=context.run_id)
-            if isinstance(self.guard, DefaultPolicyGuard)
-            else self.guard.check(spec, call.arguments)
-        )
-        if not decision.allowed:
-            if read_reserved:
-                self.bola_read_gate.cancel(context.run_id, context.call_id)
-            return result(
-                ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
-            )
         output_queue: Queue[str | ToolOutput | BaseException] = Queue(maxsize=1)
+        policy_finished = Event()
+        allowed = False
 
         def run() -> None:
+            policy_finished.wait()
+            if not allowed:
+                return
             try:
                 output_queue.put(spec.handler(call.arguments, replace(context, timeout_s=timeout)))
             except BaseException as exc:
                 output_queue.put(exc)
 
-        # A daemon thread is not joined at shutdown, unlike ThreadPoolExecutor workers.
-        Thread(target=run, daemon=True).start()
+        try:
+            # 승인 소비 전에 대기 중인 데몬 스레드의 시작을 확인한다.
+            Thread(target=run, daemon=True).start()
+            decision = (
+                self.guard.check(spec, call.arguments, worker_run_id=context.run_id)
+                if isinstance(self.guard, DefaultPolicyGuard)
+                else self.guard.check(spec, call.arguments)
+            )
+            if not decision.allowed:
+                if read_reserved:
+                    self.bola_read_gate.cancel(context.run_id, context.call_id)
+                return result(
+                    ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
+                )
+            allowed = True
+        finally:
+            policy_finished.set()
+
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:

@@ -5,6 +5,7 @@
     "http_request",
     "http_extract",
     "http_compare",
+    "file_download_discover_urls",
     "file_download_find_candidates",
     "file_download_plan",
     "file_download_verify"

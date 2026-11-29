@@ -49,7 +49,19 @@ from .revalidation import (
     _mask_target_or_text,
     _utc_now_iso,
 )
-from .summary import impact_lines, impact_scope, planner_diagnostic_rows, summarize_findings
+from .summary import (
+    FAIL_TALLY_LABEL,
+    denied_sqli_qualifier,
+    fail_revalidation_summary,
+    impact_lines,
+    impact_scope,
+    linked_http_evidence,
+    owned_snapshot,
+    owned_snapshot_transaction,
+    planner_diagnostic_rows,
+    sqli_finding_evidence_notes,
+    summarize_findings,
+)
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -587,12 +599,12 @@ def _deserialize_report_history(payload, *, expected_run_id: str | None = None) 
 
 
 def load_report_history(
-    out_dir: Path, *, expected_run_id: str | None = None
+    out_dir: Path, *, expected_run_id: str | None = None, standalone: bool = False
 ) -> ReportHistory:
     """Load persisted report history and enforce run_id integrity checks."""
     from base_harness.run_db import NAME, RunDB
     location = Path(out_dir)
-    archive = RunDB(location if location.is_file() else location / NAME)
+    archive = RunDB(location if location.is_file() else location / NAME, standalone=standalone)
     if not archive.path.exists():
         return ReportHistory(run_id=expected_run_id or "")
     run = expected_run_id or archive.run_id()
@@ -609,6 +621,14 @@ def _cell(value: object) -> str:
         .replace("\r", "<br>")
         .replace("\n", "<br>")
     )
+
+
+def _finding_owner(vuln: VulnerabilityRecord) -> tuple[str, str, str, str]:
+    return vuln.run_id, vuln.vulnerability_id, vuln.worker_run_id, vuln.intent_id
+
+
+def _revalidation_owner(entry: RevalidationHistoryEntry) -> tuple[str, str, str, str]:
+    return entry.run_id, entry.vulnerability_id, entry.original_worker_run_id, entry.intent_id
 
 
 def _render_revision_json(
@@ -748,9 +768,15 @@ def _render_revision_markdown(
 ) -> str:
     findings_summary = summarize_findings(result)
     snaps_by_id = {s.snapshot_id: s for s in result.evidence_snapshots}
-    reval_by_vuln: dict[str, list[RevalidationHistoryEntry]] = {}
+    recorded_spans = {
+        sid: span
+        for meta in history.revisions
+        if meta.revision <= revision
+        for sid, span in meta.quote_spans.items()
+    }
+    reval_by_owner: dict[tuple[str, str, str, str], list[RevalidationHistoryEntry]] = {}
     for entry in revalidation_entries:
-        reval_by_vuln.setdefault(entry.vulnerability_id, []).append(entry)
+        reval_by_owner.setdefault(_revalidation_owner(entry), []).append(entry)
 
     lines: list[str] = [
         "# 반복 탐색 상세 보안 보고서",
@@ -778,7 +804,12 @@ def _render_revision_markdown(
             f"({result.state.planner_tool_calls_used}) |"
         ),
         f"| 취약점 | {findings_summary.total_vulnerabilities} |",
-        f"| 확정 취약점 (FAIL) | {findings_summary.confirmed_findings} |",
+        f"| {FAIL_TALLY_LABEL} | {findings_summary.confirmed_findings} |",
+        *(
+            [f"| FAIL 재검증 상태 | {_cell(reval_summary)} |"]
+            if (reval_summary := fail_revalidation_summary(result))
+            else []
+        ),
         f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
         f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
     ]
@@ -815,11 +846,15 @@ def _render_revision_markdown(
             lines.append(
                 f"- 라운드 {work.round_index} `{_cell(work.intent_id)}` "
                 f"({_cell(work.reason)}): {_cell(mask_text(work.detail))}"
+                f"{denied_sqli_qualifier(result, work)}"
             )
     lines.extend(["", f"## 최종 요약 ({result.synthesis_status.value})", ""])
-    lines.append(
-        _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "기록 없음."
-    )
+    if result.synthesis_status.value == "failed":
+        lines.append("최종 합성 실패.")
+    else:
+        lines.append(
+            _cell(mask_text(result.final_synthesis)) if result.final_synthesis else "기록 없음."
+        )
 
     if issues:
         lines.extend(["", "## 문제 및 경고", ""])
@@ -842,14 +877,24 @@ def _render_revision_markdown(
             )
             if not vuln.snapshot_ids:
                 lines.append("  - 이 판정에 연결된 저장 HTTP 증거 없음")
+            owned_snaps = {
+                sid: snap
+                for sid in vuln.snapshot_ids
+                if (snap := snaps_by_id.get(sid)) is not None
+                and owned_snapshot(result, vuln, snap)
+            }
             for sid in vuln.snapshot_ids:
-                snap = snaps_by_id.get(sid)
+                snap = owned_snaps.get(sid)
+                span = recorded_spans.get(sid)
                 lines.extend(
                     render_http_evidence_lines(
                         sid,
                         snap.masked_transaction if snap is not None else None,
                         field=snap.field if snap is not None else "",
                         quote=snap.quote if snap is not None else "",
+                        quote_span=span
+                        if isinstance(span, Mapping) and span.get("source") == "explicit"
+                        else None,
                     )
                 )
             lines.extend(
@@ -864,6 +909,13 @@ def _render_revision_markdown(
             )
             if finding.reason_code:
                 lines.append(f"- **사유 코드:** `{finding.reason_code}`")
+            if finding.check == "sqli" and finding.verdict is Verdict.FAIL:
+                basis, attr_exp = sqli_finding_evidence_notes(
+                    finding,
+                    has_http=linked_http_evidence(result, vuln),
+                )
+                lines.append(f"- **관측 근거:** {_cell(basis)}")
+                lines.append(f"- **귀속·노출 확인:** {_cell(attr_exp)}")
             if finding.remediation:
                 lines.append(f"- **개선 방안:** {_cell(finding.remediation)}")
             if finding.missing_evidence:
@@ -880,7 +932,7 @@ def _render_revision_markdown(
                 lines.append("  - 없음")
             else:
                 for sid in vuln.snapshot_ids:
-                    snap = snaps_by_id.get(sid)
+                    snap = owned_snaps.get(sid)
                     if snap is None:
                         lines.append(f"  - `{sid}` (스냅샷 세부 정보 없음)")
                         continue
@@ -913,10 +965,8 @@ def _render_revision_markdown(
                     if snap.note:
                         lines.append(f"    - 메모: {_cell(mask_export_text(snap.note))}")
                     if snap.field or snap.quote:
-                        lines.append(
-                            f"    - 필드 경로 `{_cell(snap.field)}`; 마스킹된 발췌는 위에 표시됨"
-                        )
-            vuln_revals = reval_by_vuln.get(vuln.vulnerability_id, [])
+                        lines.append(f"    - 필드 경로 `{_cell(snap.field)}`")
+            vuln_revals = reval_by_owner.get(_finding_owner(vuln), [])
             if vuln_revals:
                 lines.append(
                     "- **독립 재검증 이력 "
@@ -987,16 +1037,27 @@ _BINDING_MAPPING_KEYS = frozenset(
 MAX_AUTO_CANDIDATES_LIMIT = 50
 _AUTO_SEARCH_PAGE = 50
 _AUTO_SEARCH_MAX_SCAN = 2000
+_UNRESOLVED_CITATION = object()
 
 
-def _citation_value(record: Mapping, field: str, quote: str) -> tuple[Any, str]:
+def _binding_field(field: str, quote: str) -> str:
+    return field or (DEFAULT_QUOTE_FIELD if quote else "")
+
+
+def _citation_value(
+    record: Mapping,
+    field: str,
+    quote: str,
+    *,
+    resolve=resolve_revision_pointer,
+) -> tuple[Any, str]:
     public = sanitize_output(
         {"masked_transaction": to_jsonable(record), "field": field, "quote": quote}
     )
     try:
-        value = resolve_revision_pointer(public["masked_transaction"], public["field"])
+        value = resolve(public["masked_transaction"], public["field"])
     except PointerError:
-        value = None
+        value = _UNRESOLVED_CITATION
     return value, public["quote"]
 
 
@@ -1230,14 +1291,14 @@ class TrafficReporter:
             effective_out_dir.mkdir(parents=True, exist_ok=True)
             RunDB(effective_out_dir / NAME).initialize(result.run_id)
         revalidation_entries = self._collect_revalidation_entries(
-            result.run_id,
+            result,
             revalidation=revalidation,
             out_dir=effective_out_dir,
             include_persisted=include_persisted_revalidation,
         )
-        latest_reval_by_vuln: dict[str, RevalidationHistoryEntry] = {}
-        for rev_entry in revalidation_entries:
-            latest_reval_by_vuln[rev_entry.vulnerability_id] = rev_entry
+        latest_reval_by_owner = {
+            _revalidation_owner(entry): entry for entry in revalidation_entries
+        }
 
         all_snapshots: list[EvidenceSnapshot] = list(result.evidence_snapshots)
         existing_snaps_by_id: dict[str, EvidenceSnapshot] = {
@@ -1324,32 +1385,65 @@ class TrafficReporter:
             populated_tx_ids: set[str] = set()
             for sid in vuln_snap_ids:
                 existing = existing_snaps_by_id.get(sid)
-                if existing is not None and bool(existing.masked_transaction):
-                    key = (
-                        existing.worker_run_id,
-                        existing.transaction_id or existing.call_id,
-                        existing.field,
+                if (
+                    existing is None
+                    or not existing.masked_transaction
+                    or not owned_snapshot_transaction(result, vuln, existing)
+                ):
+                    continue
+                tx_id = existing.transaction_id or existing.call_id
+                populated_tx_ids.add(tx_id)
+                if not any(ref.call_id == existing.call_id for ref in vuln.finding.evidence):
+                    continue
+                field = _binding_field(existing.field, existing.quote)
+                if field:
+                    value, _ = _citation_value(
+                        existing.masked_transaction,
+                        field,
+                        existing.quote,
+                        resolve=resolve_pointer,
+                    )
+                    if value is _UNRESOLVED_CITATION or not verify_quote_in_value(
+                        value,
+                        existing.quote,
+                    ):
+                        continue
+                key = (existing.worker_run_id, tx_id, field, existing.quote)
+                populated_keys.add((*key, None))
+                if (start := explicit_starts.get(sid)) is not None:
+                    value, quote = _citation_value(
+                        existing.masked_transaction,
+                        field,
                         existing.quote,
                     )
-                    populated_keys.add((*key, None))
-                    if sid in explicit_starts:
-                        populated_keys.add((*key, explicit_starts[sid]))
-                    populated_tx_ids.add(existing.transaction_id or existing.call_id)
+                    if (
+                        start >= 0
+                        and isinstance(value, str)
+                        and quote
+                        and value.startswith(quote, start)
+                    ):
+                        populated_keys.add((*key, start))
 
             candidates: list[EvidenceBindingSpec] = []
-            # 1. Re-bind existing EvidenceRef items lacking a populated masked_transaction snapshot.
+            # 1. Reuse an owned observation only at the specificity requested by the ref.
             for ref in vuln.finding.evidence:
-                if ref.call_id not in populated_tx_ids:
-                    candidates.append(
-                        EvidenceBindingSpec(
-                            transaction_id=ref.call_id,
-                            worker_run_id=vuln.worker_run_id,
-                            intent_id=vuln.intent_id,
-                            field=ref.field,
-                            quote=ref.quote,
-                            note=ref.note,
-                        )
+                field = _binding_field(ref.field, ref.quote)
+                if field:
+                    populated = (vuln.worker_run_id, ref.call_id, field, ref.quote, None)
+                    if populated in populated_keys:
+                        continue
+                elif ref.call_id in populated_tx_ids:
+                    continue
+                candidates.append(
+                    EvidenceBindingSpec(
+                        transaction_id=ref.call_id,
+                        worker_run_id=vuln.worker_run_id,
+                        intent_id=vuln.intent_id,
+                        field=field,
+                        quote=ref.quote,
+                        note=ref.note,
                     )
+                )
 
             # 2. Explicit bindings provided by caller for this vulnerability.
             explicit_items = (
@@ -1374,14 +1468,14 @@ class TrafficReporter:
                 else:
                     raise TypeError(f"unsupported binding spec type {type(item).__name__!r}")
 
-            had_populated = bool(populated_keys)
+            had_populated = bool(populated_tx_ids)
             searched = False
             search_filters: dict[str, Any] = {}
             discovered_count = 0
             search_truncated = False
 
             # 3. Auto-discover scoped traffic if vulnerability has no populated snapshot yet.
-            if self._store is not None and auto_discover and not populated_keys and not candidates:
+            if self._store is not None and auto_discover and not had_populated and not candidates:
                 searched = True
                 search_filters = {
                     "run_id": result.run_id,
@@ -1455,6 +1549,7 @@ class TrafficReporter:
                     vuln=vuln,
                     spec=spec,
                     existing_keys=populated_keys,
+                    existing_tx_ids=populated_tx_ids,
                     next_seq=len(all_snapshots) + 1,
                     taken_ids=existing_snaps_by_id,
                 )
@@ -1469,6 +1564,7 @@ class TrafficReporter:
                     existing_snaps_by_id[new_snap.snapshot_id] = new_snap
                     added_snapshots.append(new_snap)
                     vuln_added_ids.append(new_snap.snapshot_id)
+                    populated_tx_ids.add(new_snap.transaction_id)
                     if new_snap.snapshot_id not in vuln_snap_ids:
                         vuln_snap_ids.append(new_snap.snapshot_id)
                     key = (
@@ -1496,8 +1592,9 @@ class TrafficReporter:
                         vuln_evidence.append(new_ref)
 
             new_reval_status = vuln.revalidation_status
-            if vuln.vulnerability_id in latest_reval_by_vuln:
-                new_reval_status = latest_reval_by_vuln[vuln.vulnerability_id].status
+            latest_reval = latest_reval_by_owner.get(_finding_owner(vuln))
+            if latest_reval is not None:
+                new_reval_status = latest_reval.status
 
             updated_finding: Finding = vuln.finding
             masked_finding_target = _mask_target_or_text(updated_finding.target)
@@ -1574,7 +1671,6 @@ class TrafficReporter:
             fresh_snap = rev_entry.fresh_snapshot
             if (
                 fresh_snap is not None
-                and fresh_snap.run_id == result.run_id
                 and fresh_snap.snapshot_id not in existing_snaps_by_id
             ):
                 all_snapshots.append(fresh_snap)
@@ -1645,10 +1741,11 @@ class TrafficReporter:
         vuln: VulnerabilityRecord,
         spec: EvidenceBindingSpec,
         existing_keys: set[tuple[str, str, str, str, int | None]],
+        existing_tx_ids: set[str],
         next_seq: int,
         taken_ids: Mapping[str, Any] | None = None,
     ) -> tuple[EvidenceBindingOutcome, EvidenceSnapshot | None]:
-        effective_field = spec.field or (DEFAULT_QUOTE_FIELD if spec.quote else "")
+        effective_field = _binding_field(spec.field, spec.quote)
 
         def reject(reason_code: str, detail: str) -> tuple[EvidenceBindingOutcome, None]:
             return (
@@ -1801,7 +1898,9 @@ class TrafficReporter:
             spec.quote,
             spec.quote_start,
         )
-        if dedup_key in existing_keys:
+        if dedup_key in existing_keys or (
+            not effective_field and dedup_key[1] in existing_tx_ids
+        ):
             return (
                 EvidenceBindingOutcome(
                     vulnerability_id=vuln.vulnerability_id,
@@ -1922,7 +2021,7 @@ class TrafficReporter:
 
     def _collect_revalidation_entries(
         self,
-        run_id: str,
+        result: EngineRunResult,
         *,
         revalidation: RunRevalidationReport
         | RevalidationHistory
@@ -1932,13 +2031,31 @@ class TrafficReporter:
         include_persisted: bool,
     ) -> tuple[RevalidationHistoryEntry, ...]:
         by_id: dict[str, RevalidationHistoryEntry] = {}
+        owners = {
+            _finding_owner(vuln) for vuln in result.vulnerabilities if vuln.run_id == result.run_id
+        }
+
+        def add_owned_entry(entry: RevalidationHistoryEntry) -> None:
+            # Older rows without an original owner stay in the source archive.
+            if not entry.original_worker_run_id or _revalidation_owner(entry) not in owners:
+                return
+            fresh = entry.fresh_snapshot
+            if fresh is not None and (
+                fresh.run_id != entry.run_id
+                or fresh.intent_id != entry.intent_id
+                or not entry.revalidation_worker_run_id
+                or fresh.worker_run_id != entry.revalidation_worker_run_id
+            ):
+                return
+            by_id[entry.entry_id] = entry
+
         if include_persisted and out_dir is not None:
             from base_harness.run_db import NAME, RunDB
 
             from .revalidation import _deserialize_entry
-            for raw in RunDB(out_dir / NAME).revalidation(run_id):
-                entry = _deserialize_entry(raw)
-                by_id[entry.entry_id] = entry
+
+            for raw in RunDB(out_dir / NAME).revalidation(result.run_id):
+                add_owned_entry(_deserialize_entry(raw))
 
         if isinstance(revalidation, RunRevalidationReport):
             items: Sequence[RevalidationHistoryEntry] = (
@@ -1952,8 +2069,7 @@ class TrafficReporter:
             items = ()
 
         for entry in items:
-            if entry.run_id == run_id:
-                by_id[entry.entry_id] = entry
+            add_owned_entry(entry)
         return tuple(by_id.values())
 
     def _persist_atomic_revision(

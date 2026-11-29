@@ -17,6 +17,15 @@ from base_harness.tools.builtin.bola.normal_capture import NormalFlowApprovalLed
 from base_harness.tools.builtin.bola.observed_post import OperatorPostReviewBook
 from base_harness.types import ObjectiveSpec, ToolCall, ToolContext, ToolSpec, ToolStatus
 
+
+def _approve(engine, requests, mapping=None):
+    reviewed = engine._permission_gate(requests, mapping)
+    if hasattr(reviewed, "grant"):
+        reviewed.grant()
+        return True
+    return reviewed
+
+
 URL = "https://bank.test/api/accounts/B2/alias"
 
 
@@ -85,11 +94,11 @@ def test_post_preview_permission_is_exact_one_use_and_denied_by_default(tmp_path
     assert executor.execute(call(url), context).status is ToolStatus.BLOCKED
     assert reviewed == []
     with pytest.raises(PermissionRequestDenied, match="method_not_allowed"):
-        engine._permission_gate(_post_request(url, count=2))
+        _approve(engine, _post_request(url, count=2))
     with pytest.raises(PermissionRequestDenied, match="method_not_allowed"):
-        engine._permission_gate(_post_request(url, method="DELETE"))
+        _approve(engine, _post_request(url, method="DELETE"))
     assert reviewed == []
-    assert engine._permission_gate(_post_request(url)) is True
+    assert _approve(engine, _post_request(url)) is True
     assert len(reviewed) == 1
     assert reviewed[0][0].url == url
     assert reviewed[0][0].max_calls == 1
@@ -104,7 +113,7 @@ def test_post_preview_permission_is_exact_one_use_and_denied_by_default(tmp_path
 def test_post_preview_permission_reviewer_denial_leaves_zero_grants(tmp_path):
     engine = _engine(tmp_path, lambda _requests: False)
     with pytest.raises(PermissionRequestDenied, match="reviewer_declined"):
-        engine._permission_gate(_post_request())
+        _approve(engine, _post_request())
     outcome = engine._worker._executor.execute(ToolCall(
         "source", "bola_send_normal_post_preview",
         {"preview_id": "missing", "url": URL, "method": "POST"},
@@ -135,7 +144,7 @@ def test_post_preview_proxy_grant_covers_only_source_and_restore(tmp_path, monke
     engine = _engine(tmp_path, lambda _requests: True)
     close = engine._on_open_resources()
     try:
-        assert engine._permission_gate(_post_request()) is True
+        assert _approve(engine, _post_request()) is True
         assert len(proxy) == 1
         guard = proxy[0].guard
         spec = ToolSpec(

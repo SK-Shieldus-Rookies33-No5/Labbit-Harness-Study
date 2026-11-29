@@ -35,6 +35,14 @@ from base_harness.traffic import HttpForwardProxy, TrafficStore
 from base_harness.types import ObjectiveSpec, ToolCall, ToolContext, ToolStatus
 
 
+def _approve(engine, requests, mapping=None):
+    reviewed = engine._permission_gate(requests, mapping)
+    if hasattr(reviewed, "grant"):
+        reviewed.grant()
+        return True
+    return reviewed
+
+
 class _AccountServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -245,7 +253,7 @@ def test_app_permission_then_post_preview_uses_real_proxy_and_restores(tmp_path,
             )
             context = ToolContext(worker, "source")
             assert engine._worker._executor.execute(request, context).status is ToolStatus.BLOCKED
-            assert engine._permission_gate(({
+            assert _approve(engine, ({
                 "tool": "bola_send_normal_post_preview", "method": "POST",
                 "url": url, "max_calls": 1,
             },)) is True

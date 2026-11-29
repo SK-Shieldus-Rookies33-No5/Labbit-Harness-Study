@@ -8,10 +8,12 @@ from copy import deepcopy
 from hashlib import sha256
 
 import pytest
+from test_run_db_cli import cli
+from test_run_db_cli import snapshot as file_snapshot
 
 from base_harness.errors import RevisionReadError
 from base_harness.report import retrospective_accounting as accounting
-from base_harness.report.exporter import EXPORT_SCHEMA_VERSION, render_report_json
+from base_harness.report.exporter import render_report_json
 from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
 from base_harness.run_db import SCHEMA, VERSION, RunDB
 from base_harness.types import (
@@ -724,3 +726,30 @@ def test_invalid_or_nonoffline_input_is_rejected_without_mutation(
         read_view(path)
     assert (error.value.code, error.value.status) == (code, status)
     assert {f.name: f.read_bytes() for f in path.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize(("shape", "expected"), [
+    ("complete", FINAL), ("partial", INCOMPLETE), ("decision_missing", INTEGRITY),
+])
+def test_v2_retrospective_cli_preserves_completeness_and_success_exit(archive, shape, expected):
+    saved_decision = decision()
+    document = report(saved_decision)
+    if shape == "partial":
+        document = receipt(document)
+    decisions = [] if shape == "decision_missing" else [saved_decision]
+    path, _, _ = archive({0: document}, decisions)
+    before = file_snapshot(path.parent)
+    args = ("--run-id", RUN, "--revision", "0")
+    legacy = cli("retrospective", path, *args)
+    assert (legacy.returncode, legacy.stderr) == (0, b"")
+    view = json.loads(legacy.stdout)["retrospective_accounting_view"]
+    assert view["schema_version"] == "retrospective_accounting_view.v4_erratum"
+    assert view["completeness_and_accounting_status"] == expected
+    assert file_snapshot(path.parent) == before
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("ALTER TABLE runs ADD COLUMN version TEXT DEFAULT 'csv-summary-v2'")
+    registered = file_snapshot(path.parent)
+    explicit = cli("retrospective", path, *args)
+    assert (explicit.returncode, explicit.stderr, explicit.stdout) == (0, b"", legacy.stdout)
+    assert file_snapshot(path.parent) == registered

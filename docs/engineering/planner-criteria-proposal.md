@@ -1,6 +1,6 @@
 # 실행 전 보고 기준 초안과 명시적 채택
 작성 일시: 2026-11-26 11:25 KST (UTC+09:00)
-수정 일시: 2026-11-26 11:50 KST (UTC+09:00)
+수정 일시: 2026-11-28 13:38 KST (UTC+09:00)
 
 기준 커밋은 `ab58dc4`다. 기존 초안에 대한 Claude의 B1–B5 지적을 반영했다. B6 자동 채택의 설계와 구현은 2026-11-26 Claude가 별도로 검토했다.
 
@@ -11,7 +11,7 @@
 3. 운영자가 채택할 때 `run-plan adopt-criteria SOURCE PROPOSAL --output NEW_CONFIG`를 실행한다. 명령은 현재 원본으로 초안 바이트를 다시 계산하여 제출 초안과 정확히 대조한다. 원본이 변경됐거나 초안에 편집이 들어갔으면 초안을 다시 작성해 검토해야 한다. 채택 명령은 원본 JSON의 모든 기존 필드를 복사하고 `criteria`만 추가한다. 새 설정은 상대 경로 해석을 보존하기 위해 실제 원본과 같은 디렉터리에 쓴다. 출력 경로가 이미 존재하면 두 명령 모두 거부한다.
 4. 운영자는 채택 뒤 별도로 새 설정을 실행할 수 있다. 기존 실행기는 명시적 `criteria`를 읽고 현재 `start_run` 계약으로 고정한다. 원본 및 초안 경로는 일반 실행의 입력이 아니다. 설정 파일 이력과 운영자가 보관하는 초안을 사용해 출처를 대조할 수 있다.
 
-`run --auto-approve-in-scope`는 지원하는 목표의 설정에 `criteria` 키가 없으면 같은 고정 템플릿을 실행 전에 자동 채택한다. 이때 운영자가 별도 초안 파일을 만들거나 채택 명령을 실행할 필요가 없다. 실행기는 채택된 기준을 실행 명세와 `experiment.effective.json`에 기록하고, 유효 설정과 실행 명세의 메타데이터에 `criteria_approval: auto_proposed:evidence-inventory-v1`을 남긴다. 실행 명세는 공개 보고서에도 기록된다. 원본 설정은 수정하지 않는다. 지원하지 않는 목표와 명시적 `criteria`는 자동 채택 대상이 아니다.
+실행 시 자동 채택은 `experiment-1` 설정의 불리언 `auto_criteria` 필드(`true`/`false`, 기본값 `false`)로 제어한다. `auto_criteria: true`이고 `criteria`가 없으면 목표 문구와 무관하게 기준을 실행 전에 자동 채택한다(`auto_criteria: true`와 명시적 `criteria`의 동시 선언은 검증에서 거부한다). `file_download` 대상 설정이 있으면 `file-download-verification-v1` 기준을 선택하여 같은 실행의 전용 검증기 증거를 요구한다. 그 외에는 `evidence-inventory-v1` 고정 템플릿을 선택한다. 실행기는 선택한 기준을 실행 명세와 `experiment.effective.json`에 기록하고, `criteria_approval`에 선택한 템플릿을 남긴다. 실행 명세는 공개 보고서에도 기록된다. 원본 설정은 수정하지 않는다. `auto_criteria`가 `false`이거나 생략된 경우와 명시적 `criteria`는 자동 채택 대상이 아니다. `--auto-approve-in-scope`는 HTTP 요청 승인에만 영향을 주며 기준을 선택하지 않는다.
 
 ## 표현 가능한 범위
 
@@ -20,7 +20,7 @@
 | `Produce a nonempty inventory of evidence snapshot IDs for this run.` | `evidence-inventory-v1` 템플릿. 정산의 `evidence_inventory` 생산자가 같은 실행의 스냅샷 ID로 구성한 비어 있지 않은 `snapshot_id` CSV 한 개를 요구한다. |
 | 자유 문장, 내용·커버리지·보안 조건, 또는 위 문장에 조건을 덧붙인 목표 | `unrepresentable`. 현재 문법은 대상·스냅샷 내용·종류·완전성을 판정하지 않는다. |
 
-이 템플릿의 범위는 같은 실행 소속 스냅샷 ID 1개 이상의 구조적 존재성이다. 임의 목표에 적용하는 대체 기준은 없다. `worker_output`은 모델이 쓴 텍스트를 사용하고 일반 `receipt`에는 현재 이 흐름의 운영 생산자가 없다. 특정 검증기 기준은 해당 실행 계약에 속한다. 이 세 생산자는 템플릿 메뉴에 포함되지 않는다.
+증거 목록 템플릿의 범위는 같은 실행 소속 스냅샷 ID 1개 이상의 구조적 존재성이다. `file_download` 설정이 있는 실험은 전용 검증기의 완전한 요청 순서와 근거 있는 판정을 요구하며, 다른 사이트 기능 탐색의 완전성을 대신 판정하지 않는다. `worker_output`은 모델이 쓴 텍스트를 사용하고 일반 `receipt`에는 현재 이 흐름의 운영 생산자가 없다.
 
 ## 검토 지적과 인수 기준
 

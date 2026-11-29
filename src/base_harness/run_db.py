@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hmac
 import json
 import os
@@ -12,21 +13,275 @@ import stat
 import struct
 import tempfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from base_harness.errors import RunStoreUnreadable
+from base_harness.errors import (
+    RevisionReadError,
+    RunStoreUnreadable,
+    TrafficReadWait,
+    TrafficSchemaError,
+    TrafficStoreBusy,
+)
+from base_harness.settlement import (
+    REVIEWED_EVIDENCE_VERSION,
+    REVIEWED_RUNS_SCHEMA,
+    SETTLEMENT_SCHEMA_STATEMENTS,
+    IntegrityError,
+)
+from base_harness.settlement import (
+    VERSION as V2_RULESET,
+)
 from base_harness.sqlite_snapshot import copy_wal_snapshot
+from base_harness.traffic.store import (
+    APPROVAL_WORKFLOW_VERSION,
+    _verify_traffic_schema,
+    archive_uses_ruleset,
+    validate_approval_traffic_schema,
+)
 
 NAME = "run.sqlite3"
 VERSION = 1
 MAX_REPORT = 32 << 20
 MAX_EVENT = 1 << 20
+_SQLITE_WAIT_SECONDS = 5.0
 MAX_BACKUP = 4 << 30
 _PUBLICATION = ContextVar("archive_publication", default=None)
+
+
+# Capture the reader's primitives before instrumentation can wrap os.open.
+REVISION_DIRECTORY_READ_SUPPORTED = (
+    all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
+    and os.open in os.supports_dir_fd
+)
+
+
+def sqlite_revision_ruleset(db, *, expected_run=None):
+    """Resolve an explicit ruleset, preserving archives without the legacy column."""
+    columns = {row[1] for row in db.execute("PRAGMA main.table_info(runs)")}
+    if not {"run", "version"} <= columns:
+        return None
+    if expected_run is not None and db.execute(
+        "SELECT 1 FROM main.runs WHERE run IS NOT ? COLLATE BINARY LIMIT 1", (expected_run,),
+    ).fetchone():
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    row = db.execute(
+        "SELECT r.version FROM main.archive AS a JOIN main.runs AS r "
+        "ON r.run=a.run COLLATE BINARY WHERE a.singleton=1",
+    ).fetchone()
+    if row is not None:
+        if expected_run is not None and not isinstance(row[0], str):
+            raise RevisionReadError(422, "revision_schema_unsupported")
+        return row[0]
+    if db.execute(
+        "SELECT 1 FROM main.runs WHERE version=? LIMIT 1", (APPROVAL_WORKFLOW_VERSION,),
+    ).fetchone():
+        raise RevisionReadError(422, "revision_unreadable")
+    return None
+
+
+def archive_revision_head(db, run):
+    row = db.execute("SELECT run,version,head FROM main.archive WHERE singleton=1").fetchone()
+    if row is None:
+        raise RevisionReadError(422, "revision_unreadable")
+    owner, version, head = row
+    if run is not None and owner != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    if type(version) is not int or version != VERSION:
+        raise RevisionReadError(422, "revision_schema_unsupported")
+    if not isinstance(owner, str) or not owner or (
+        head is not None and (type(head) is not int or not 0 <= head <= 9999)
+    ):
+        raise RevisionReadError(422, "revision_unreadable")
+    return owner, head
+
+
+def check_unpublished_approval(db, run):
+    pointers = db.execute("SELECT current,cutoff FROM main.runs WHERE run=?", (run,))
+    if pointers.fetchone() != (None, None) or any(
+        db.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone()
+        for table in ("public_reports", "decisions")
+    ):
+        raise RevisionReadError(422, "revision_unreadable")
+
+
+_VERDICT_KEYS = ("id", "assessment", "objective_outcome")
+
+
+def validate_published_verdict(fmt, content, decision):
+    """Reject a v2 publication whose stated verdict differs from its settlement.
+
+    Fields an earlier writer omitted stay optional; every verdict the bytes state must
+    equal the public decision that ``RunDB.result`` selected for that revision.
+    """
+    from base_harness.types import ObjectiveOutcome
+
+    if not isinstance(decision, dict):
+        raise ValueError("publication settlement unavailable")
+    outcome = ObjectiveOutcome(decision["objective_outcome"])
+    if fmt == "json":
+        _validate_json_verdict(json.loads(content), decision, outcome)
+    elif fmt == "markdown":
+        _validate_markdown_verdict(content, decision, outcome)
+    else:
+        raise ValueError("unsupported publication format")
+
+
+def _validate_json_verdict(doc, decision, outcome):
+    from base_harness.types import ObjectiveOutcome, objective_exit_code
+
+    if not isinstance(doc, dict):
+        raise ValueError("invalid publication JSON")
+    expected = {
+        "objective_outcome": outcome.value,
+        "exit_code": objective_exit_code(outcome),
+        "completed": outcome is ObjectiveOutcome.ACHIEVED,
+    }
+    for key, value in expected.items():
+        if key in doc and (type(doc[key]) is not type(value) or doc[key] != value):
+            raise ValueError(f"publication {key} does not match the settlement")
+    summary = doc.get("summary")
+    if isinstance(summary, dict) and "objective_outcome" in summary and (
+        summary["objective_outcome"] != outcome.value
+    ):
+        raise ValueError("publication summary outcome does not match the settlement")
+    if "settlement" in doc:
+        embedded = doc["settlement"]
+        if not isinstance(embedded, dict) or any(
+            embedded.get(key) != decision.get(key) for key in _VERDICT_KEYS
+        ):
+            raise ValueError("embedded settlement does not match the selected decision")
+
+
+def _validate_markdown_verdict(content, decision, outcome):
+    from base_harness.report.publication_markdown import (
+        _V2_CORRECTION_FOOTER,
+        decision_anchor,
+        decision_header_lines,
+        decision_row_matches,
+    )
+    from base_harness.types import objective_exit_code
+
+    raw = content.decode("utf-8").splitlines()
+    seen = set()
+    for _, line in decision_header_lines(raw):
+        anchor = decision_anchor(line)
+        if anchor is None:
+            continue
+        field, prefix, suffix = anchor
+        if field in seen:
+            raise ValueError("duplicate Markdown decision row")
+        seen.add(field)
+        if field == "outcome":
+            valid = decision_row_matches(line, anchor, decision, None)
+        else:
+            # Writers escape the reason differently; the decision ID and assessment are fixed.
+            head = f"{prefix} `{decision['id']}` · `{decision['assessment']}` · "
+            row = line.lstrip(" \t")
+            valid = row.startswith(head) and row.endswith(suffix)
+        if not valid:
+            raise ValueError("Markdown decision header does not match the settlement")
+    # Same trailing block that validate_v2_publication_markdown recognizes.
+    if _V2_CORRECTION_FOOTER.fullmatch("\n".join(raw[-7:]) + "\n") is not None:
+        footer = raw[-4:-1]
+        expected = [
+            f"- 이전 판정: `{decision.get('parent')}`",
+            f"- 정정 판정: `{decision['id']}` · `{outcome.value}`",
+            f"- 종료 코드: `{objective_exit_code(outcome)}`",
+        ]
+        if footer != expected:
+            raise ValueError("Markdown correction footer does not match the settlement")
+
+
+def validate_revision_traffic_schema(db):
+    try:
+        validate_approval_traffic_schema(db)
+    except TrafficSchemaError as exc:
+        raise RevisionReadError(422, "revision_unreadable") from exc
+
+
+def verified_revision_decision(
+    db: sqlite3.Connection,
+    run: str,
+    revision: int,
+    head: int,
+    ruleset: str | None,
+    report_doc: dict,
+    *,
+    embedded_required: bool = False,
+) -> dict | None:
+    """Read the unprojected v2 decision from the caller's publication snapshot.
+
+    A publication without a ledger has no decision. With a ledger, only the head
+    may omit its embedded decision when the caller permits that legacy format.
+    """
+    from base_harness.redaction import sanitize_output
+    from base_harness.report.revision_view import _decode_json, _json_equal
+    from base_harness.types import EngineStopReason, ObjectiveOutcome, RunLifecycleStatus
+
+    tables = {
+        name
+        for (name,) in db.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type='table' "
+            "AND name IN ('runs','decisions','receipts','alerts')"
+        )
+    }
+    embedded = report_doc.get("settlement")
+    if not tables and ruleset is None and embedded is None:
+        return None
+    if not {"runs", "decisions"} <= tables:
+        raise RevisionReadError(422, "revision_unreadable")
+
+    embedded_id = None
+    if "settlement" in report_doc:
+        if not isinstance(embedded, dict):
+            raise RevisionReadError(422, "revision_unreadable")
+        embedded_id = embedded.get("id")
+        if not isinstance(embedded_id, str) or not embedded_id:
+            raise RevisionReadError(422, "revision_unreadable")
+    elif embedded_required or revision != head:
+        raise RevisionReadError(422, "revision_unreadable")
+
+    pointer = "current" if revision == head else "NULL"
+    owners = db.execute(f"SELECT run, {pointer} FROM main.runs LIMIT 2").fetchall()
+    if not owners:
+        raise RevisionReadError(422, "revision_unreadable")
+    if len(owners) != 1 or owners[0][0] != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    key = owners[0][1] if revision == head else embedded_id
+    if not isinstance(key, str) or not key or (embedded_id is not None and key != embedded_id):
+        raise RevisionReadError(422, "revision_unreadable")
+
+    validate_revision_traffic_schema(db)
+    rows = db.execute(
+        "SELECT id, run, CAST(body AS BLOB) FROM main.decisions WHERE id=? COLLATE BINARY LIMIT 2",
+        (key,),
+    ).fetchall()
+    if len(rows) != 1 or rows[0][0] != key or not isinstance(rows[0][2], bytes):
+        raise RevisionReadError(422, "revision_unreadable")
+    _, row_run, raw_body = rows[0]
+    if row_run != run:
+        raise RevisionReadError(409, "revision_identity_mismatch")
+    decision = _decode_json(raw_body)
+    if (
+        decision.get("id") != key
+        or decision.get("run") != run
+        or decision.get("version") != (V2_RULESET if ruleset is None else ruleset)
+    ):
+        raise RevisionReadError(422, "revision_unreadable")
+    try:
+        status = RunLifecycleStatus(decision["status"])
+        EngineStopReason(decision["stop_reason"])
+        ObjectiveOutcome(decision["objective_outcome"])
+        matches = embedded is None or _json_equal(embedded, sanitize_output(decision))
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise RevisionReadError(422, "revision_unreadable") from exc
+    if not status.is_terminal or not matches:
+        raise RevisionReadError(422, "revision_unreadable")
+    return decision
 
 
 # Retrospective review is deliberately independent of RunDB.connect and the
@@ -395,10 +650,13 @@ class RunDBReviewReader:
             except sqlite3.Error:
                 self._check(operation, deadline)
                 raise ReviewFailure("unavailable") from None
+            except TrafficSchemaError:
+                raise ReviewFailure("unavailable") from None
 
     def _validate(self, db, operation):
         if operation == "capture":
-            _review_traffic_schema(db)
+            if not validate_approval_traffic_schema(db):
+                _review_traffic_schema(db)
         elif operation == "events":
             _review_integer_key(db, "public_events", "seq")
         elif operation == "revisions":
@@ -455,6 +713,8 @@ class RunDBReviewReader:
                 refs = selection.refs(operation)
                 if refs:
                     self._validate(db, operation)
+                elif operation == "capture" and operation in selection.operations:
+                    validate_approval_traffic_schema(db)
                 for ref in refs:
                     self._check(None, deadline)
                     self._item(db, operation, ref)
@@ -501,6 +761,8 @@ class RunDBReviewReader:
             else:
                 if refs:
                     self._validate(db, operation)
+                elif operation == "capture":
+                    validate_approval_traffic_schema(db)
                 content = self._page(db, operation, refs, start, limit, cap, deadline)
         with self.guard.delivery(operation):
             self._check(operation, deadline)
@@ -544,14 +806,22 @@ def active_connection(path):
     return active[1] if active and active[0] == Path(path).resolve() else None
 
 
+def _require_v2_write(db):
+    if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, REVIEWED_EVIDENCE_VERSION):
+        raise IntegrityError("revision_schema_unsupported")
+
+
+def _sqlite_timeout(deadline):
+    return _SQLITE_WAIT_SECONDS if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 @contextmanager
 def publication(path):
     """Bind the terminal decision, report and finished event to one short transaction."""
     if active_connection(path) is not None:
         yield
         return
-    with RunDB(path).connect(write=True) as db:
-        db.execute("BEGIN IMMEDIATE")
+    with RunDB(path)._v2_write() as db:
         token = _PUBLICATION.set((Path(path).resolve(), db))
         try:
             yield
@@ -559,16 +829,17 @@ def publication(path):
             _PUBLICATION.reset(token)
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS archive(
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS main.archive(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), run TEXT NOT NULL, version INTEGER NOT NULL,
- head INTEGER, started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS public_reports(
- revision INTEGER PRIMARY KEY, meta TEXT NOT NULL, json BLOB NOT NULL, markdown BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS public_events(seq INTEGER PRIMARY KEY, intent TEXT NOT NULL,
- event TEXT NOT NULL, body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS public_revalidation(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-"""
+ head INTEGER, started_at TEXT NOT NULL DEFAULT '', ended_at TEXT NOT NULL DEFAULT '')""",
+    """CREATE TABLE IF NOT EXISTS main.public_reports(
+ revision INTEGER PRIMARY KEY, meta TEXT NOT NULL, json BLOB NOT NULL, markdown BLOB NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS main.public_events(seq INTEGER PRIMARY KEY, intent TEXT NOT NULL,
+ event TEXT NOT NULL, body TEXT NOT NULL)""",
+    "CREATE TABLE IF NOT EXISTS main.public_revalidation(id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+)
+SCHEMA = "\n" + ";\n".join(_SCHEMA_STATEMENTS) + ";\n"
 _PUBLIC_TABLES = frozenset(
     {
         "archive",
@@ -589,6 +860,9 @@ _PUBLIC_TABLES = frozenset(
 
 def publish_correction(db, run, decision):
     """Advance the published report and settlement pointers in the writer's same transaction."""
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    _require_v2_write(db)
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
         raise ValueError("cannot correct before the first public report is published")
     row = db.execute(
@@ -655,20 +929,19 @@ def publish_correction(db, run, decision):
         lines = lines[: len(lines) - 1 - lines[::-1].index(marker)]
     # Only the report header carries authoritative decisions; identically named rows
     # in later evidence tables are historical observations, never decision fields.
+    from base_harness.report.publication_markdown import (
+        decision_anchor,
+        decision_header_lines,
+        decision_row,
+    )
+
     outcome_rows = 0
     reason_text = " ".join(sanitize_output_text(public["reason"]).splitlines())
-    for i, line in enumerate(lines):
-        if line.startswith("## "):
-            break
-        if line.startswith("- **목표 결과:**"):
-            lines[i] = f"- **목표 결과:** `{public['objective_outcome']}`"
-            outcome_rows += 1
-        elif line.startswith("| 목표 결과 |"):
-            lines[i] = f"| 목표 결과 | `{public['objective_outcome']}` |"
-            outcome_rows += 1
-        elif line.startswith(("- **판정:**", "| 판정 |")):
-            text = f"`{public['id']}` · `{public['assessment']}` · {reason_text}"
-            lines[i] = f"- **판정:** {text}" if line.startswith("-") else f"| 판정 | {text} |"
+    for i, line in decision_header_lines(lines):
+        anchor = decision_anchor(line)
+        if anchor is not None:
+            lines[i] = decision_row(anchor, public, reason_text)
+            outcome_rows += anchor[0] == "outcome"
         elif line.startswith("| 개정 번호 |"):
             lines[i] = f"| 개정 번호 | {revision} |"
         elif line.startswith("| 생성 시각 |"):
@@ -704,26 +977,169 @@ def _bounded(data, limit):
     return data
 
 
+def _decode_public_run_result(doc, run, path):
+    """Rehydrate the public value objects from a selected report document."""
+    from dataclasses import fields, is_dataclass
+    from enum import Enum
+    from functools import cache
+    from types import UnionType
+    from typing import Any, get_args, get_origin, get_type_hints
+
+    from base_harness.types import EngineRunResult
+
+    @cache
+    def hints(cls):
+        return get_type_hints(cls)
+
+    def decode(cls, raw):
+        if cls is Any or raw is None:
+            return raw
+        if get_origin(cls) is UnionType:
+            return decode(get_args(cls)[0], raw)
+        if get_origin(cls) is tuple:
+            return tuple(decode(get_args(cls)[0], item) for item in raw)
+        if is_dataclass(cls):
+            return cls(
+                **{
+                    f.name: decode(hints(cls)[f.name], raw[f.name])
+                    for f in fields(cls)
+                    if f.name in raw
+                }
+            )
+        return cls(raw) if isinstance(cls, type) and issubclass(cls, Enum) else raw
+
+    if doc["run_id"] != run:
+        raise ValueError("wrong report run")
+    for row in doc["state"].get("summaries", []):
+        row.setdefault("final_text", "")
+    doc.update(
+        reports={"run_db": str(path)},
+        exports=[],
+        worker_artifacts={},
+        events_path=str(path),
+    )
+    return decode(EngineRunResult, doc)
+
+
+class RunReportNotPublished(KeyError):
+    """The archive exists and its current publication head is empty."""
+
+
+class _UnsafeRunDatabasePath(ValueError):
+    pass
+
+
+def _revision_path_stat(path, accepts):
+    info = path.lstat()
+    if not accepts(info.st_mode) or getattr(info, "st_file_attributes", 0) & (
+        stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise _UnsafeRunDatabasePath("unsafe run database path")
+    return info.st_dev, info.st_ino
+
+
 class RunDB:
-    def __init__(self, path, *, live=False):
+    def __init__(self, path, *, live=False, standalone=False):
         self.path = Path(path)
         self.live = live
+        self._standalone = standalone
+
+    def _has_sidecars(self):
+        return any(
+            os.path.lexists(f"{self.path}{suffix}") for suffix in ("-wal", "-shm", "-journal")
+        )
+
+    def _check_revision_path(self, *, legacy_available=False):
+        identity = [
+            _revision_path_stat(parent, stat.S_ISDIR)
+            for parent in reversed(self.path.absolute().parents)
+        ]
+        for suffix in ("-wal", "-shm", "-journal"):
+            with suppress(FileNotFoundError):
+                _revision_path_stat(Path(f"{self.path}{suffix}"), stat.S_ISREG)
+        try:
+            identity.append(_revision_path_stat(self.path, stat.S_ISREG))
+        except FileNotFoundError:
+            if legacy_available:
+                revisions = self.path.parent / "revisions"
+                _revision_path_stat(revisions, stat.S_ISDIR)
+                _revision_path_stat(revisions / "report.history.json", stat.S_ISREG)
+                raise RevisionReadError(501, "revision_unavailable") from None
+            raise
+        return identity
 
     @contextmanager
-    def connect(self, *, write=False, live=False, private_read=False):
-        active = active_connection(self.path)
+    def revision_snapshot(
+        self, run, *, consider_legacy=False, _defer_unpublished_approval=False
+    ):
+        """Read the SQLite publication registration without opening revision directories."""
+        try:
+            path_identity = self._check_revision_path(legacy_available=consider_legacy)
+            try:
+                with self.connect(private_read=True) as db:
+                    if not db.in_transaction:
+                        db.execute("BEGIN")
+                    _, head = archive_revision_head(db, run)
+                    ruleset = sqlite_revision_ruleset(db, expected_run=run)
+                    if ruleset not in (None, V2_RULESET, APPROVAL_WORKFLOW_VERSION):
+                        raise RevisionReadError(422, "revision_schema_unsupported")
+                    # An in-memory run may have settled just before publication.
+                    if (
+                        head is None
+                        and ruleset == APPROVAL_WORKFLOW_VERSION
+                        and not _defer_unpublished_approval
+                    ):
+                        check_unpublished_approval(db, run)
+                    registered = db.execute(
+                        "SELECT revision FROM main.public_reports ORDER BY revision DESC LIMIT 1"
+                    ).fetchone()
+                    expected = None if head is None else (head,)
+                    if registered != expected or (
+                        registered is not None and type(registered[0]) is not int
+                    ):
+                        raise RevisionReadError(422, "revision_unreadable")
+                    yield db, ruleset, head
+            finally:
+                # A verification failure is meaningful only for the same archive.
+                try:
+                    current_identity = self._check_revision_path()
+                except FileNotFoundError as exc:
+                    raise TrafficStoreBusy("archive replaced during report read") from exc
+                if current_identity != path_identity:
+                    raise TrafficStoreBusy("archive replaced during report read")
+        except _UnsafeRunDatabasePath as exc:
+            raise RevisionReadError(403, "unsafe_revision_path") from exc
+        except FileNotFoundError as exc:
+            raise RevisionReadError(404, "run_not_found") from exc
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+                raise RevisionReadError(403, "unsafe_revision_path") from exc
+            raise RevisionReadError(500, "internal_error") from exc
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            raise RevisionReadError(500, "internal_error") from exc
+
+    @contextmanager
+    def connect(self, *, write=False, live=False, private_read=False, deadline=None):
+        if self._standalone and (write or live or self.live):
+            raise ValueError("standalone archives require read-only connections")
+        active = None if self._standalone else active_connection(self.path)
         if active is not None:
             yield active
             return
-        if self.path.parent.is_symlink() or any(
-            Path(str(self.path) + suffix).is_symlink()
-            for suffix in ("", "-wal", "-shm", "-journal")
+        if self.path.parent.is_symlink() or self.path.is_symlink():
+            raise _UnsafeRunDatabasePath("unsafe run database path")
+        if self._standalone and self._has_sidecars():
+            raise TrafficStoreBusy("standalone archive snapshot required")
+        if not self._standalone and any(
+            Path(f"{self.path}{suffix}").is_symlink() for suffix in ("-wal", "-shm", "-journal")
         ):
-            raise ValueError("unsafe run database path")
+            raise _UnsafeRunDatabasePath("unsafe run database path")
         journal = Path(f"{self.path}-journal")
-        if journal.exists() and journal.stat().st_size:
-            from base_harness.errors import TrafficReadWait, TrafficStoreBusy
-
+        try:
+            journal_size = journal.stat().st_size
+        except FileNotFoundError:
+            journal_size = 0
+        if journal_size:
             raise TrafficStoreBusy(
                 "nonempty rollback journal present", reason=TrafficReadWait.ROLLBACK_JOURNAL_PRESENT
             )
@@ -731,22 +1147,29 @@ class RunDB:
         before = None
         if not (write or live or self.live):
             baseline = self.path.stat()
-            if private_read:
+            if private_read and not self._standalone:
                 wal = Path(f"{self.path}-wal")
-                if wal.exists() and wal.stat().st_size:
+                try:
+                    wal_size = wal.stat().st_size
+                except FileNotFoundError:
+                    wal_size = 0
+                if wal_size:
                     with tempfile.TemporaryDirectory(prefix="run-archive-") as directory:
                         copy = Path(directory) / NAME
-                        copy_wal_snapshot(self.path, wal, copy)
-                        with RunDB(copy).connect() as db:
+                        copy_wal_snapshot(self.path, wal, copy, deadline=deadline)
+                        with RunDB(copy).connect(deadline=deadline) as db:
                             yield db
                     return
-            if private_read or not any(
+            if self._standalone or private_read or not any(
                 Path(str(self.path) + s).exists() for s in ("-wal", "-journal")
             ):
                 before = baseline
                 uri += "&immutable=1"
         try:
-            with closing(sqlite3.connect(uri, timeout=5, uri=True)) as db, db:
+            with (
+                closing(sqlite3.connect(uri, timeout=_sqlite_timeout(deadline), uri=True)) as db,
+                db,
+            ):
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_REPORT + (2 << 20))
                 yield db
@@ -755,19 +1178,17 @@ class RunDB:
                 sqlite3.SQLITE_BUSY,
                 sqlite3.SQLITE_LOCKED,
             ):
-                from base_harness.errors import TrafficStoreBusy
-
                 raise TrafficStoreBusy("public archive temporarily locked") from exc
             raise
         finally:
             if before is not None:
-                from base_harness.errors import TrafficStoreBusy
-
                 try:
                     after = self.path.stat()
                 except FileNotFoundError as exc:
                     raise TrafficStoreBusy("archive replaced during snapshot read") from exc
-                if (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns) != (
+                if (self._standalone and self._has_sidecars()) or (
+                    before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns
+                ) != (
                     after.st_dev,
                     after.st_ino,
                     after.st_size,
@@ -802,13 +1223,81 @@ class RunDB:
                 raise
             raise RunStoreUnreadable() from exc
 
+    def _check_v2_write_destination(self):
+        """Reject before a writable open can checkpoint or change SQLite sidecars."""
+        deadline = time.monotonic() + _SQLITE_WAIT_SECONDS
+        try:
+            original = self.path.lstat()
+        except FileNotFoundError:
+            return deadline
+        # A live reader may update the shared-memory sidecar even on a read-only
+        # connection. Retry only private snapshot contention within the write budget.
+        while True:
+            try:
+                with RunDB(self.path).connect(private_read=True, deadline=deadline) as db:
+                    db.execute("BEGIN")
+                    _require_v2_write(db)
+            except TrafficStoreBusy as exc:
+                if exc.reason is not TrafficReadWait.SNAPSHOT_UNAVAILABLE:
+                    raise
+                self._check_preflight_identity(original)
+                remaining = _sqlite_timeout(deadline)
+                if not remaining:
+                    raise
+                time.sleep(min(0.01, remaining))
+                if not _sqlite_timeout(deadline):
+                    raise
+            except FileNotFoundError as exc:
+                raise TrafficStoreBusy("archive replaced during write preflight") from exc
+            else:
+                self._check_preflight_identity(original)
+                return deadline
+
+    def _check_preflight_identity(self, original):
+        try:
+            current = self.path.lstat()
+        except FileNotFoundError as exc:
+            raise TrafficStoreBusy("archive replaced during write preflight") from exc
+        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+            raise TrafficStoreBusy("archive replaced during write preflight")
+
+    @contextmanager
+    def _v2_write(self):
+        deadline = None
+        if active_connection(self.path) is None:
+            deadline = self._check_v2_write_destination()
+        with self.connect(write=True, deadline=deadline) as db:
+            owns_transaction = not db.in_transaction
+            if owns_transaction:
+                # A mode change may have committed to WAL since preflight.
+                # A rejected writer must not checkpoint that commit on close.
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+                db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
+            if owns_transaction:
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+            yield db
+
     def initialize(self, run):
         active = active_connection(self.path)
         if active is not None:
+            _require_v2_write(active)
             self.identity(active, run)
             return
         # Traffic owns SQLite user_version=1; archive/settlement version independently.
-        with self.connect(write=True) as db:
+        deadline = self._check_v2_write_destination()
+        with self.connect(write=True, deadline=deadline) as db:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            needs_wal = db.execute("PRAGMA main.journal_mode").fetchone() != ("wal",)
+            if needs_wal:
+                # A journal mode change needs autocommit. Keep the exclusive
+                # lock across the guard, COMMIT and WAL transition.
+                db.execute("PRAGMA main.locking_mode=EXCLUSIVE")
+                db.execute("BEGIN EXCLUSIVE")
+            else:
+                db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
             self._check_tables(db)
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise ValueError("incompatible public run database format")
@@ -827,17 +1316,46 @@ class RunDB:
                 ).fetchone()
             ):
                 raise ValueError("mixed-run traffic database cannot become a public archive")
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            if needs_wal:
+                db.commit()
+                db.execute("PRAGMA main.journal_mode=WAL").fetchone()
+                db.execute("BEGIN IMMEDIATE")
+            for statement in _SCHEMA_STATEMENTS:
+                db.execute(statement)
             db.execute(
                 "INSERT OR IGNORE INTO archive(singleton,run,version) VALUES(1,?,?)", (run, VERSION)
             )
             self.identity(db, run)
 
     @staticmethod
+    def prepare_public_schema(db: sqlite3.Connection, *, reviewed_evidence=False) -> None:
+        """Prepare empty main archive and settlement tables on a caller-owned connection.
+
+        The caller verifies file ownership before opening SQLite, checks WAL,
+        acquires BEGIN IMMEDIATE, and owns commit and rollback. This method
+        only prepares DDL and leaves the transaction active.
+        """
+        if not db.in_transaction:
+            raise RuntimeError("public schema preparation requires an active write transaction")
+        with closing(db.cursor()) as cursor:
+            cursor.row_factory = None
+            if cursor.execute("PRAGMA main.user_version").fetchone()[0] != 0 or cursor.execute(
+                "SELECT 1 FROM main.sqlite_schema LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("public schema preparation requires an empty main database")
+        runs_schema, *settlement_schema = SETTLEMENT_SCHEMA_STATEMENTS
+        if reviewed_evidence:
+            runs_schema = REVIEWED_RUNS_SCHEMA
+        for statement in (*_SCHEMA_STATEMENTS, runs_schema, *settlement_schema):
+            db.execute(statement)
+
+    @staticmethod
     def _check_tables(db):
+        allowed = _PUBLIC_TABLES
+        if archive_uses_ruleset(db, REVIEWED_EVIDENCE_VERSION):
+            allowed = allowed | {"reviewed_evidence_copies"}
         if any(
-            name not in _PUBLIC_TABLES
+            name not in allowed
             for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
         ):
             raise ValueError("unexpected table in public run database")
@@ -860,9 +1378,7 @@ class RunDB:
             )
 
     def append_events(self, events):
-        with self.connect(write=True) as db:
-            if not db.in_transaction:
-                db.execute("BEGIN IMMEDIATE")
+        with self._v2_write() as db:
             run = self.identity(db)
             for event in events:
                 if event["run_id"] != run:
@@ -919,9 +1435,7 @@ class RunDB:
         if not 0 <= revision <= 9999 or meta["revision"] != revision or meta["run_id"] != run:
             raise ValueError("invalid revision metadata")
         record = _bounded(json.dumps(meta, ensure_ascii=False).encode(), MAX_EVENT)
-        with self.connect(write=True) as db:
-            if not db.in_transaction:
-                db.execute("BEGIN IMMEDIATE")
+        with self._v2_write() as db:
             self.identity(db, run)
             (head,) = db.execute("SELECT head FROM archive").fetchone()
             if head != previous or (head is not None and revision != head + 1):
@@ -940,8 +1454,28 @@ class RunDB:
             )
             db.execute("UPDATE archive SET head=?", (revision,))
 
+    @staticmethod
+    def _stage_public_report(db, run, revision, metadata, json_blob, markdown_blob, *, previous):
+        """Stage already verified report bytes on the caller's write connection."""
+        db.execute(
+            "INSERT INTO main.public_reports(revision,meta,json,markdown) VALUES (?,?,?,?)",
+            (revision, metadata.decode("utf-8"), json_blob, markdown_blob),
+        )
+        updated = db.execute(
+            "UPDATE main.archive SET head=? WHERE singleton=1 AND run=? AND head IS ?",
+            (revision, run, previous),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("report head changed; revision not staged")
+
     def publish_summary(self, result):
         """Guaranteed public receipt when a custom report hook fails or execution never starts."""
+        if active_connection(self.path) is None:
+            self.path.stat()
+        with publication(self.path):
+            self._publish_summary(result)
+
+    def _publish_summary(self, result):
         from base_harness.redaction import sanitize_output
         from base_harness.types import to_jsonable
 
@@ -1028,6 +1562,8 @@ class RunDB:
             db.execute("BEGIN")
             self.identity(db, run)
             head, start, end = db.execute("SELECT head,started_at,ended_at FROM archive").fetchone()
+            if head is not None:
+                validate_revision_traffic_schema(db)
             (last,) = db.execute("SELECT coalesce(max(seq),0) FROM public_events").fetchone()
             status = outcome = stop = missing = reason = None
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='runs'").fetchone():
@@ -1058,7 +1594,10 @@ class RunDB:
 
     def traffic(self, run, worker, transaction):
         with self.connect() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
+            validate_approval_traffic_schema(db)
             row = db.execute(
                 "SELECT record_json FROM traffic_entries WHERE run_id=? AND "
                 "worker_run_id=? AND transaction_id=?",
@@ -1068,7 +1607,7 @@ class RunDB:
                 raise KeyError("unknown public traffic record")
             return json.loads(row[0])
 
-    def capture_graph(self, run, *, after=0, limit=50):
+    def capture_graph(self, run, *, after=0, limit=50, private_read=False):
         """Page observed public response provenance without copying response bodies."""
         if (
             type(after) is not int
@@ -1077,8 +1616,11 @@ class RunDB:
             or not 1 <= limit <= 100
         ):
             raise ValueError("invalid capture graph cursor or limit")
-        with self.connect() as db:
+        with self.connect(private_read=private_read) as db:
+            if not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
+            validate_approval_traffic_schema(db)
             rows = []
             if db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='traffic_entries'"
@@ -1151,7 +1693,7 @@ class RunDB:
         return {"edges": edges, "next_after": rows[-1][0] if rows else after}
 
     def append_revalidation(self, run, record):
-        with self.connect(write=True) as db:
+        with self._v2_write() as db:
             self.identity(db, run)
             if run != record.get("run_id"):
                 raise ValueError("wrong revalidation run")
@@ -1168,10 +1710,12 @@ class RunDB:
                 for row in db.execute("SELECT body FROM public_revalidation ORDER BY rowid")
             ]
 
-    def report(self, run, fmt, revision=None, *, limit=MAX_REPORT):
+    def report(self, run, fmt, revision=None, *, limit=MAX_REPORT, validate_traffic=False):
         if fmt not in ("json", "markdown"):
             raise ValueError("unknown public report format")
         with self.connect() as db:
+            if validate_traffic and not db.in_transaction:
+                db.execute("BEGIN")
             self.identity(db, run)
             row = db.execute(
                 f"SELECT length({fmt}), CASE WHEN length({fmt})<=? THEN {fmt} END "
@@ -1182,42 +1726,15 @@ class RunDB:
                 raise KeyError("report revision not published")
             if row[1] is None:
                 raise ValueError("report exceeds read limit")
+            if validate_traffic:
+                validate_revision_traffic_schema(db)
             return row[1]
 
-    def result(self, run, *, revision=None):
+    def result(self, run, *, revision=None, _db=None):
         """Rehydrate only public value objects; never restore executable workers or file handles."""
-        from dataclasses import fields, is_dataclass
-        from enum import Enum
-        from functools import cache
-        from types import UnionType
-        from typing import Any, get_args, get_origin, get_type_hints
-
-        from base_harness.types import EngineRunResult
-
-        @cache
-        def hints(cls):
-            return get_type_hints(cls)
-
-        def decode(cls, raw):
-            if cls is Any or raw is None:
-                return raw
-            if get_origin(cls) is UnionType:
-                return decode(get_args(cls)[0], raw)
-            if get_origin(cls) is tuple:
-                return tuple(decode(get_args(cls)[0], item) for item in raw)
-            if is_dataclass(cls):
-                return cls(
-                    **{
-                        f.name: decode(hints(cls)[f.name], raw[f.name])
-                        for f in fields(cls)
-                        if f.name in raw
-                    }
-                )
-            return cls(raw) if isinstance(cls, type) and issubclass(cls, Enum) else raw
-
         # Select report and verdict from the same read snapshot. A past revision
         # must never borrow a later operator correction from the current head.
-        with self.connect() as db:
+        with (self.connect() if _db is None else nullcontext(_db)) as db:
             if not db.in_transaction:
                 db.execute("BEGIN")
             self.identity(db, run)
@@ -1227,9 +1744,14 @@ class RunDB:
                 (MAX_REPORT, revision),
             ).fetchone()
             if row is None:
+                if revision is None and db.execute("SELECT head FROM archive").fetchone() == (
+                    None,
+                ):
+                    raise RunReportNotPublished("report revision not published")
                 raise KeyError("report revision not published")
             if row[0] is None:
                 raise ValueError("report exceeds read limit")
+            validate_revision_traffic_schema(db)
             doc = json.loads(row[0])
             ref = (doc.get("settlement") or {}).get("id")
             decision = db.execute(
@@ -1242,17 +1764,7 @@ class RunDB:
             doc["settlement"] = json.loads(decision[0])
             doc["status"] = doc["settlement"]["status"]
             doc["stop_reason"] = doc["settlement"]["stop_reason"]
-        if doc["run_id"] != run:
-            raise ValueError("wrong report run")
-        for row in doc["state"].get("summaries", []):
-            row.setdefault("final_text", "")
-        doc.update(
-            reports={"run_db": str(self.path)},
-            exports=[],
-            worker_artifacts={},
-            events_path=str(self.path),
-        )
-        return decode(EngineRunResult, doc)
+        return _decode_public_run_result(doc, run, self.path)
 
     def backup(self, destination):
         """Atomically install a consistent SQLite backup; never replace existing files."""
@@ -1267,6 +1779,10 @@ class RunDB:
                 source.execute("BEGIN")
                 self.identity(source)
                 self._check_tables(source)
+                validate_approval_traffic_schema(source)
+                if archive_uses_ruleset(source, REVIEWED_EVIDENCE_VERSION):
+                    (traffic_version,) = source.execute("PRAGMA main.user_version").fetchone()
+                    _verify_traffic_schema(source, traffic_version)
                 (page_size,) = source.execute("PRAGMA page_size").fetchone()
 
                 def progress(status, left, total):
@@ -1275,10 +1791,14 @@ class RunDB:
 
                 source.backup(target, pages=128, progress=progress, sleep=0.02)
                 target.execute("PRAGMA journal_mode=DELETE")
-            os.link(name, destination)
             dirfd = os.open(destination.parent, os.O_DIRECTORY)
             try:
-                os.fsync(dirfd)
+                os.link(name, destination)
+                try:
+                    os.fsync(dirfd)
+                except OSError:
+                    destination.unlink()
+                    raise
             finally:
                 os.close(dirfd)
         finally:

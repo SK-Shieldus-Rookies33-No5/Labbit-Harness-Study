@@ -26,6 +26,7 @@ from base_harness.report.exporter import (
     ExportOperationResult,
     atomic_write_bytes,
     build_evidence_zip_bytes,
+    render_http_evidence_lines,
     render_report_markdown,
     render_vulnerabilities_csv,
     sanitize_csv_cell,
@@ -199,12 +200,17 @@ def _sample_result(
 
 def test_initial_engine_markdown_shows_bound_http_below_verdict(tmp_path: Path) -> None:
     result = _sample_result(tmp_path)
+    snapshot = replace(
+        result.evidence_snapshots[0], finding_target=result.vulnerabilities[0].finding.target
+    )
+    result = replace(result, evidence_snapshots=(snapshot,))
     markdown = render_report_markdown(result)
     assert markdown.index("[FAIL]") < markdown.index("저장된 HTTP 증거:")
     assert r"snap-1: GET https://\[masked\]@127.0.0.1:8080/items" in markdown
     assert "→ 200" in markdown
-    assert "근거 필드 /response/body/text:" in markdown
-    assert r'"client\_secret": "\[masked\]"' in markdown
+    assert "근거 필드 /response/body/text: 확인 불가" in markdown
+    assert "응답 본문:" not in markdown
+    assert "client" not in markdown
     for secret in ("topsecret", "tok123", "body-secret-000", "pw-secret-value"):
         assert secret not in markdown
 
@@ -216,6 +222,9 @@ def test_engine_markdown_escapes_binary_controls_in_http_evidence(tmp_path: Path
     result = _sample_result(tmp_path)
     snapshot = replace(
         result.evidence_snapshots[0],
+        finding_target=result.vulnerabilities[0].finding.target,
+        field="",
+        quote="",
         masked_transaction={
             "request": {"method": "GET", "url": "https://example.test/report"},
             "response": {"status": 200, "body": {"text": "PK\x03\x04\x00\x7f"}},
@@ -224,6 +233,61 @@ def test_engine_markdown_escapes_binary_controls_in_http_evidence(tmp_path: Path
     markdown = render_report_markdown(replace(result, evidence_snapshots=(snapshot,)))
     assert r"응답 본문: PK\x03\x04\x00\x7f" in markdown
     assert not any(ch in markdown for ch in "\x00\x03\x04\x7f")
+
+
+@pytest.mark.parametrize(
+    ("field", "quote", "body", "expected"),
+    [
+        ("/response/body/text", "<가>\x03", "LEFT <가>\x03 RIGHT", "공개 기록에서 확인 · &lt;가&gt;\\x03"),
+        ("/response/body/text", "MATCH", "LEFT MATCH MATCH RIGHT", "확인 불가"),
+        ("/response/body/text", "[masked]", "LEFT [masked] RIGHT", "확인 불가"),
+        ("/response/status", "", "LEFT RIGHT", "201"),
+        ("/response/body/text", "", "LEFT RIGHT", "공개 필드 관측됨 (수집 중 잘림)"),
+        ("/response/body", "", "LEFT RIGHT", "공개 필드 관측됨"),
+        ("/response/absent", "", "LEFT RIGHT", "확인 불가"),
+        ("/response/other~2field", "", "LEFT RIGHT", "확인 불가"),
+        ("", "NO-FIELD", "LEFT RIGHT", "확인 불가"),
+    ],
+)
+def test_engine_markdown_only_displays_selected_public_evidence(
+    tmp_path, field, quote, body, expected
+):
+    result = _sample_result(tmp_path)
+    snapshot = replace(
+        result.evidence_snapshots[0],
+        finding_target=result.vulnerabilities[0].finding.target,
+        field=field,
+        quote=quote,
+        masked_transaction={
+            "request": {"method": "POST", "url": "https://example.test/",
+                        "body": {"text": "OTHER-BODY"}},
+            "response": {"status": 201, "other~2field": "OTHER-FIELD",
+                         "body": {"text": body, "truncated": not quote}},
+        },
+    )
+    markdown = render_report_markdown(replace(result, evidence_snapshots=(snapshot,)))
+    assert "POST https://example.test/ → 201" in markdown
+    assert f"근거 필드 {field or '미지정'}: {expected}\n" in markdown
+    for marker in ("LEFT", "RIGHT", "OTHER-BODY", "OTHER-FIELD", "NO-FIELD", "\x03"):
+        assert marker not in markdown
+
+
+def test_markdown_does_not_use_another_occurrence_when_explicit_span_mismatches():
+    tx = {
+        "request": {"method": "GET", "url": "https://example.test/"},
+        "response": {"status": 200, "body": {"text": "LEFT MATCH RIGHT"}},
+    }
+    lines = render_http_evidence_lines(
+        "citation",
+        tx,
+        field="/response/body/text",
+        quote="MATCH",
+        quote_span={"unit": "codepoint", "source": "explicit", "start": 0, "end": 5},
+    )
+    assert lines == [
+        "  - citation: GET https://example.test/ → 200",
+        "    - 근거 필드 /response/body/text: 확인 불가",
+    ]
 
 
 def test_exporter_protocol_formats_and_structured_result(tmp_path: Path):

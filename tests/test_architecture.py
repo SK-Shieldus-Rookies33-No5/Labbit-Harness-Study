@@ -1,6 +1,7 @@
 """README의 의존 규칙을 강제한다. 모듈이 서로를 import하면 여기서 실패한다."""
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -42,17 +43,23 @@ MODULES = [
 
 def _internal_imports(path: Path) -> set[str]:
     """파일이 import하는 base_harness 최상위 하위 모듈 이름."""
+    package = ".".join(("base_harness", *path.relative_to(SRC).parent.parts))
     found: set[str] = set()
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            parts = node.module.split(".")
+        if isinstance(node, ast.ImportFrom):
+            target = resolve_name("." * node.level + (node.module or ""), package)
+            targets = (
+                [f"{target}.{alias.name}" for alias in node.names]
+                if target == "base_harness" else [target]
+            )
+        elif isinstance(node, ast.Import):
+            targets = [alias.name for alias in node.names]
+        else:
+            continue
+        for target in targets:
+            parts = target.split(".")
             if parts[0] == "base_harness" and len(parts) > 1:
                 found.add(parts[1])
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                parts = alias.name.split(".")
-                if parts[0] == "base_harness" and len(parts) > 1:
-                    found.add(parts[1])
     return found
 
 
@@ -67,6 +74,11 @@ def test_module_depends_only_on_shared_contracts(module):
 @pytest.mark.parametrize("name", sorted(SHARED))
 def test_shared_contracts_do_not_depend_on_modules(name):
     assert _internal_imports(SRC / f"{name}.py") <= SHARED
+
+
+def test_public_run_storage_does_not_import_approval_implementation():
+    imports = _internal_imports(SRC / "run_db.py")
+    assert not {name for name in imports if name.startswith("approval_")}
 
 
 def test_sqlite_snapshot_dependency_points_to_shared_helper():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from typing import Any
@@ -173,6 +174,178 @@ def test_schema_creation_restart_retrieval_and_version_checks(tmp_path: Path) ->
         raw_conn.close()
 
 
+@pytest.mark.parametrize("outcome", ["rollback", "denied", "commit"])
+@pytest.mark.parametrize("shadowing", ["none", "temp_meta", "all"])
+def test_schema_preparation_joins_callers_transaction(
+    tmp_path: Path, outcome: str, shadowing: str
+) -> None:
+    from base_harness.traffic.store import prepare_traffic_schema
+
+    path = tmp_path / "run.sqlite3"
+    attached = tmp_path / "attached.sqlite3"
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("CREATE TABLE run_identity (run_id TEXT PRIMARY KEY)")
+        if shadowing == "all":
+            writer.execute("ATTACH DATABASE ? AS auxiliary", (str(attached),))
+        shadows = {"none": (), "temp_meta": ("temp",), "all": ("temp", "auxiliary")}[shadowing]
+        extra_tables = ("traffic_entries", "capture_script_elements") if shadowing == "all" else ()
+        for schema in shadows:
+            writer.execute(f"PRAGMA {schema}.user_version = 42")
+            writer.execute(f"CREATE TABLE {schema}.traffic_meta (key TEXT PRIMARY KEY, value TEXT)")
+            writer.execute(f"INSERT INTO {schema}.traffic_meta VALUES ('owner', ?)", (schema,))
+            for table in extra_tables:
+                writer.execute(f"CREATE TABLE {schema}.{table} (marker TEXT)")
+                writer.execute(f"INSERT INTO {schema}.{table} VALUES (?)", (schema,))
+            if extra_tables:
+                writer.execute(
+                    f"CREATE INDEX {schema}.idx_traffic_run_seq ON traffic_entries (marker)"
+                )
+
+        def shadow_state(schema: str) -> tuple:
+            return (
+                writer.execute(f"PRAGMA {schema}.user_version").fetchone(),
+                writer.execute(f"SELECT * FROM {schema}.sqlite_schema ORDER BY name").fetchall(),
+                [
+                    writer.execute(f"SELECT * FROM {schema}.{table}").fetchall()
+                    for table in ("traffic_meta", *extra_tables)
+                ],
+            )
+
+        before = {schema: shadow_state(schema) for schema in shadows}
+        attached_before = attached.read_bytes() if shadowing == "all" else None
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO run_identity VALUES ('synthetic')")
+
+        if outcome == "denied":
+            # Fail after the DDL and metadata insert have run.
+            def deny_version_write(action, name, value, _database, _source):
+                if action == sqlite3.SQLITE_PRAGMA and name == "user_version" and value:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            writer.set_authorizer(deny_version_write)
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                prepare_traffic_schema(writer)
+            writer.set_authorizer(None)
+        else:
+            prepare_traffic_schema(writer)
+            assert writer.execute("PRAGMA main.user_version").fetchone() == (1,)
+
+        assert writer.in_transaction
+        assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert writer.execute(
+            "SELECT value FROM main.traffic_meta WHERE key='schema_version'"
+        ).fetchone() == ("base-harness-traffic-sqlite-1",)
+        assert writer.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type='index' AND sql IS NOT NULL "
+            "AND tbl_name='traffic_entries' ORDER BY name"
+        ).fetchall() == [
+            ("idx_traffic_run_intent_seq",),
+            ("idx_traffic_run_seq",),
+            ("idx_traffic_run_source_seq",),
+            ("idx_traffic_run_tx",),
+            ("idx_traffic_run_worker_seq",),
+        ]
+        assert {schema: shadow_state(schema) for schema in shadows} == before
+        with closing(sqlite3.connect(path)) as observer:
+            assert observer.execute("SELECT run_id FROM run_identity").fetchall() == []
+            assert observer.execute("PRAGMA user_version").fetchone() == (0,)
+            assert observer.execute(
+                "SELECT name FROM sqlite_schema WHERE tbl_name != 'run_identity'"
+            ).fetchall() == []
+
+        writer.execute("COMMIT" if outcome == "commit" else "ROLLBACK")
+        assert {schema: shadow_state(schema) for schema in shadows} == before
+
+    if attached_before is not None:
+        assert attached.read_bytes() == attached_before
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    path = path.rename(restored / path.name)
+    with closing(sqlite3.connect(path)) as reopened:
+        assert reopened.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert reopened.execute("PRAGMA user_version").fetchone() == (int(outcome == "commit"),)
+        if outcome == "commit":
+            assert reopened.execute("SELECT run_id FROM run_identity").fetchall() == [
+                ("synthetic",)
+            ]
+            assert reopened.execute("SELECT count(*) FROM traffic_entries").fetchone() == (0,)
+            assert reopened.execute(
+                "SELECT count(*) FROM capture_script_elements"
+            ).fetchone() == (0,)
+        else:
+            assert reopened.execute("SELECT run_id FROM run_identity").fetchall() == []
+            assert reopened.execute(
+                "SELECT name FROM sqlite_schema WHERE tbl_name != 'run_identity'"
+            ).fetchall() == []
+
+    if outcome == "commit":
+        with TrafficStore(path, read_only=True) as reader:
+            assert reader.search(run_id="synthetic") == ()
+
+
+def test_schema_preparation_rejects_connection_without_transaction(tmp_path: Path) -> None:
+    from base_harness.traffic.store import prepare_traffic_schema
+
+    with closing(sqlite3.connect(tmp_path / "run.sqlite3")) as db:
+        with pytest.raises(RuntimeError, match="active write transaction"):
+            prepare_traffic_schema(db)
+        assert db.execute("SELECT name FROM sqlite_schema").fetchall() == []
+        assert db.execute("PRAGMA user_version").fetchone() == (0,)
+
+
+def test_schema_preparation_rejects_bad_main_meta_with_valid_temp_meta(tmp_path: Path) -> None:
+    from base_harness.traffic.store import prepare_traffic_schema
+
+    path = tmp_path / "traffic.sqlite3"
+    with TrafficStore(path):
+        pass
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("CREATE TEMP TABLE traffic_meta AS SELECT * FROM main.traffic_meta")
+        db.execute("UPDATE main.traffic_meta SET value = 'unsupported-main'")
+        db.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
+        before = path.read_bytes()
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(TrafficSchemaError, match="unsupported-main"):
+            prepare_traffic_schema(db)
+        assert db.in_transaction
+        assert db.execute("SELECT value FROM main.traffic_meta").fetchone() == ("unsupported-main",)
+        assert db.execute("SELECT value FROM temp.traffic_meta").fetchone() == (
+            "base-harness-traffic-sqlite-1",
+        )
+        db.execute("ROLLBACK")
+    assert path.read_bytes() == before
+
+
+def test_writable_open_requires_lock_before_schema_validation(tmp_path: Path) -> None:
+    path = tmp_path / "traffic.sqlite3"
+    with TrafficStore(path):
+        pass
+    with closing(sqlite3.connect(path, isolation_level=None)) as owner:
+        owner.execute("PRAGMA main.user_version = 42")
+        owner.execute("PRAGMA main.wal_checkpoint(TRUNCATE)")
+        before = path.read_bytes()
+        owner.execute("BEGIN IMMEDIATE")
+        with pytest.raises(TrafficSchemaError, match="database is locked") as error:
+            TrafficStore(path)
+        cause = error.value.__cause__
+        assert isinstance(cause, sqlite3.OperationalError)
+        assert cause.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert owner.in_transaction
+        assert path.read_bytes() == before
+        owner.execute("ROLLBACK")
+
+        with pytest.raises(TrafficSchemaError, match="unsupported SQLite user_version 42"):
+            TrafficStore(path)
+        assert path.read_bytes() == before
+        owner.execute("PRAGMA main.user_version = 1")
+
+    with TrafficStore(path) as store:
+        assert store.search(run_id="synthetic") == ()
+
+
 @pytest.mark.parametrize(
     "setup_fn",
     [
@@ -205,8 +378,10 @@ def test_schema_mismatch_or_corrupt_table_raises_traffic_schema_error(
     finally:
         conn.close()
 
+    before = db_path.read_bytes()
     with pytest.raises(TrafficSchemaError):
         TrafficStore(db_path)
+    assert db_path.read_bytes() == before
 
 
 def test_corrupt_non_sqlite_file_raises_traffic_schema_error(tmp_path: Path) -> None:

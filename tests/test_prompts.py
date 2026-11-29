@@ -241,8 +241,17 @@ def test_sqli_rules_live_in_tool_folder_and_are_not_in_other_prompts():
     assert "blind error oracle" in workflow
     assert "Report two conclusions" in workflow
     assert workflow in DEFAULT_SYSTEM_PROMPT
-    assert "COUNT(*)" in evidence_rules
-    assert "at most 30 rows" in evidence_rules
+    guidance = load_prompt("planner/sqli_guidance.md")
+    exposure_skill = (ROOT / "skills" / "sqli-exposure" / "SKILL.md").read_text("utf-8")
+    for text in (evidence_rules, guidance):
+        assert "column count" in text
+        assert "at most 10 rows" in text
+        assert "one representative" in text
+        assert "operator approved as nonsensitive" in text
+        assert "30 rows" not in text and "COUNT(*)" not in text
+    assert "칼럼 수" in exposure_skill and "최대 10행" in exposure_skill
+    assert "대표 테이블 하나" in exposure_skill and "운영자가 비민감 자료로 승인" in exposure_skill
+    assert "30행" not in exposure_skill and "COUNT(*)" not in exposure_skill
     assert evidence_rules in DEFAULT_SYSTEM_PROMPT
     assert verdict in DEFAULT_SYSTEM_PROMPT
     assert "blind_sqli_plan" in blind_verdict
@@ -274,6 +283,14 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     guidance = load_prompt("planner/sqli_guidance.md")
     assert 'profile_id to "sqli_proof"' in guidance
     assert '"sqli_exposure" for data-exposure checks' in guidance
+    assert "not new HTTP requests or DB reads" in guidance
+    assert "source intent_id, worker_run_id and original" in guidance
+    assert "transaction_id from prior_summaries in the follow-up instructions" in guidance
+    for skill in ("sqli-prove", "sqli-exposure"):
+        skill_text = (ROOT / "skills" / skill / "SKILL.md").read_text("utf-8")
+        assert all(f"`{field}`" in skill_text for field in (
+            "intent_id", "worker_run_id", "transaction_id",
+        ))
     assert "list the tool names that task needs" in guidance
     assert "in tools." in guidance
     assert "omitting profile_id runs the task as general" in guidance

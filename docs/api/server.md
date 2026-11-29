@@ -1,6 +1,6 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-24 17:27 KST (UTC+09:00)
+수정 일시: 2026-11-27 14:53 KST (UTC+09:00)
 
 현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
@@ -135,6 +135,15 @@ Searches masked durable traffic strictly scoped to `run_id` via `RunManager.sear
 - The built-in reader returns `entries`, `total` and `returned_count` (both page length), `matched_total`, `has_more`, and `search`. Reuse `search.as_of_seq` on subsequent pages to exclude later inserts. SQL filters share the count query's scope. Text matching inspects up to 5,000 scoped records before pagination. In a partial search, `matched_total` is null and `has_more` is null unless a later match was observed.
 - `search` reports `storage`, `coverage`, `scanned`, `scan_limit` and the pinned sequence. For direct SQL pages, `scanned` counts records materialized in the page. Missing DB returns `not_configured` with unknown total and no next page. A valid empty DB returns `available` and an exact count of zero. An existing zero-byte file has no valid schema. A `503 traffic_store_busy` response includes `error.reason` and `error.next_action`. A nonempty rollback journal yields `rollback_journal_present` and `consult_store_owner`. The reader cannot determine whether recovery is needed and leaves the journal untouched. An unstable snapshot or elapsed copy budget yields `snapshot_unavailable` and `retry_after_writes_settle`. An unreadable DB returns `500 traffic_store_unreadable`. Unknown run, unconfigured search and cross-run rows retain their 404, 501 and 500 responses. Legacy custom search callbacks keep their earlier response shape.
 
+### 조회 전용 보관 서버의 활동·상태 계약
+
+`python -m base_harness.read_runs` 및 Next 조회 게이트는 실행별 `/events`, `/events/stream`, `/state`, `/traffic`의 GET을 허용한다. 실행 ID를 찾을 수 없으면 `404 run_not_found`다. 독립 보관 파일에 WAL·SHM·저널이 있으면 네 경로에서 `503 traffic_store_busy`를 반환하며 곁파일 링크도 열지 않는다. `--out-dir` 아래 게시 전 닫힌 DB의 이벤트 페이지와 트래픽은 읽을 수 있다. 상세·상태·SSE는 같은 트랜잭션에서 게시 head가 비어 있으면 `409 run_not_finished`, 게시 행·판정·식별자 등 손상이 있으면 500 조회 오류다. 입력과 HTTP 경계의 규칙은 [4단계 인수 조건](../engineering/artex-ui-stage4.md#설계와-인수-조건)에 정리했다.
+
+- `/events`는 `after_seq`, `limit`만 받는다. `Accept: text/event-stream`을 보내거나 이벤트 경로에 `Last-Event-ID`를 보내면 `400 invalid_query_param`이다. 페이지의 `events[]` 및 SSE 기록 프레임의 JSON은 `seq`, `ts`, `run_id`, `event`, `round_index`, `intent_id`, `worker_run_id`만 담는다. 읽기 전용의 상태·활동 응답은 자유 텍스트 내용을 제공하지 않는다.
+- `/events/stream`은 `after_seq`만 사용하며 보관 사본의 마지막 이벤트 번호를 넘으면 `400 invalid_query_param`이다. 이벤트는 동일한 `id`와 `seq`를 사용한다. `stream_end`의 JSON은 `run_id`, `status`, `last_seq`, `reason`, `stream_timeout`의 JSON은 `run_id`, `next_cursor`, `reason`이다. `status`는 당시 수명주기다. 이벤트 배수 뒤 종료하며 독립 조회 프로세스는 CLI 생산자의 메모리 상태를 구독하지 않는다. 헤더를 보낸 뒤 사본 조회가 실패하면 종료 프레임 없이 연결을 닫는다. 읽기 전용 스트림의 연결 한도는 `429 too_many_streams`로 알린다.
+- `/state`는 `run_id`, `nodes[{node_id,kind}]`, `edges[{source_id,target_id,relation}]`, `summaries[{intent_id,worker_run_id,round_index,stop_reason}]`만 담는다. 목표·인텐트 사이에 보존된 `scheduled` 간선을 제공한다. 상태가 남지 않은 옛 기록의 배열은 비어 있을 수 있다.
+- `/traffic`은 `limit`, `offset`, `as_of_seq`, `text_query`만 받는다. 숫자형 인자는 정규 십진수, `limit`은 1–500, 그 밖의 숫자형 인자는 0–9,007,199,254,740,991이다. `text_query`는 UTF-8 폼 디코딩 후 유니코드 코드 포인트 1–200개다. 유니코드 공백만 있는 값, C0·DEL·C1 및 잘못된 UTF-8을 거부한다. `search.as_of_seq`를 후속 페이지에 사용한다.
+
 ### `POST /runs/{run_id}/report`
 Triggers post-run report revision and evidence binding via `RunManager.update_report(run_id, **options)`.
 - Accepts an empty body or JSON object with allowlisted options: `auto_discover` (`bool`), `note` (`str <= 1000`), `strict` (`bool`), `include_persisted_revalidation` (`bool`), `vulnerability_ids` (list of 1..200 unique non-blank strings; unknown ids are a `400`), `max_auto_candidates` (`int` 1..50, not bool), and `bindings` (`{vulnerability_id: [{"transaction_id": "...", "field"?: "/pointer", "quote"?: "...", "quote_start"?: 4, "note"?: "..."}]}`; at most 50 vulnerabilities and 20 items each, strings `<= 2000` chars, `transaction_id` required and non-blank, `field` empty or starting with `/`, unknown item keys rejected with `400`). The server passes `bindings` to the reporter as `bindings_by_vulnerability`; sending that key directly is rejected with `400`. Rejected bindings (cross-run transaction, quote mismatch, `REFERENCE_PROVENANCE_INVALID`, ...) appear in `binding_outcomes` with reason codes and add no snapshot.
@@ -158,6 +167,37 @@ archive. A missing, replaced or damaged archive remains listed until its registr
 The built-in manager also returns `run_loaded`. After restart a stored report can be available
 while its execution-status endpoint returns 404.
 
+The standalone `read_runs` server checks directory-read support at startup. Where the
+directory primitives are unavailable, the list includes `"latest_only": true`. The server
+reads the publication head recorded by the publisher in `run.sqlite3` and returns a single
+row with `run_id`, `revision`, `registered: true`, `readable: null`, and
+`unreadable_reason: null`. A consistent unpublished archive returns an empty list.
+The viewer opens the listed revision directly and hides the revision picker.
+
+In that mode the reader validates the archive identity, supported ruleset and head before
+using the SQLite registration. A mismatched run ID returns `409 revision_identity_mismatch`,
+an unsupported version returns `422 revision_schema_unsupported`, and an inconsistent head
+returns `422 revision_unreadable`. Unsafe paths return `403 unsafe_revision_path`.
+Unreadable SQLite databases return `500 internal_error`, and temporary contention or a
+standalone archive with sidecars returns `503 traffic_store_busy`. An unknown run returns
+`404 run_not_found`, a recognized file-only history returns `501 revision_unavailable`, and
+a custom manager without a SQLite archive lookup returns `501 not_implemented`.
+
+The standalone server still serves explicitly requested registered SQLite publications
+through `published/json` and `published/markdown`. It checks the selected report and
+decision in the same snapshot. For v2 publications, both formats use the selected JSON
+to verify original references with the configured Ed25519 public key or to verify a
+declared absence reason. The selected JSON determines the Markdown format. A detailed
+report must identify its run and revision exactly once in its metadata table. A correction
+keeps the original format and ends with the publisher's correction block. The reader checks
+the revision, parent and corrected decision IDs, outcome, exit code and reason against the
+selected publication. It validates the stored decision before applying the publisher's public
+projection to compare the JSON settlement, correction metadata and Markdown footer. Ordinary
+reports can contain similar headings in their body.
+Approval attachments retain their publication and decision checks. The structured revision
+URL returns `501 revision_unavailable` in this mode. The standalone server's route allowlist
+returns `404` for item and trace export URLs.
+
 ### Stored revision and item GETs
 
 - `GET /runs/{run_id}/report/revisions/{revision}` returns the sanitized archived report, its recorded conclusion, and per-item evidence states.
@@ -179,11 +219,15 @@ The acceptance record includes the error matrix and citation rules. [Revision re
 
 Select `json` or `evidence_zip` with no query parameters. The built-in manager reads the registered revision once and atomically publishes `exports/rev-NNNN/<run_id>.rev-NNNN.{json,evidence.zip}`. The response carries the published bytes and the same attachment filename. An archived run remains exportable after restart and removal of its traffic DB.
 
-The JSON schema is `base-harness-revision-trace-1`. Each item includes its stored finding, search scope, accepted citations and rejection reasons. The runtime-only field `run_loaded` is null in durable exports, so a restart preserves attachment bytes. The ZIP adds `evidence_member` to each citation in `trace.json`. Its `base-harness-revision-export-1` manifest records member names, uncompressed sizes and SHA-256 hashes. To check a verified citation offline, open its named evidence member, resolve the JSON pointer into the masked transaction and compare the indicated Unicode codepoint slice with the quote.
+For v2 archives, the JSON schema is `base-harness-revision-trace-1`. Each item includes its stored finding, search scope, accepted citations and rejection reasons. The runtime-only field `run_loaded` is null in durable exports, so a restart preserves attachment bytes. The ZIP adds `evidence_member` to each citation in `trace.json`. Its `base-harness-revision-export-1` manifest records member names, uncompressed sizes and SHA-256 hashes. To check a verified citation offline, open its named evidence member, resolve the JSON pointer into the masked transaction and compare the indicated Unicode codepoint slice with the quote.
 
-Trace `items[]` entries contain `vulnerability_id`, `verdict`, `snapshot_ids`, `evidence_state`, `finding`, `search`, `snapshots` and `rejected`. An item carries `unverified_reason` when recorded by the read model. `verdict` and `snapshot_ids` come from the revision summary. The per-item GET also returns the envelope fields `run_id`, `revision` and `run_loaded`. In the export these appear only at the top level.
+For approval archives, the selected revision exports `base-harness-revision-trace-2` with the decision, work items, work records, reference records, and reviewed evidence supply states. The evidence ZIP contains the same JSON as `trace.json`, followed by canonical public work evidence copies at `evidence/0000.json` onward, ordered by item ID and evidence key. A mounted archive produces the attachment in memory.
 
-Unsupported formats return 400, a loaded nonterminal run returns 409 and an unconfigured manager returns 501. For this endpoint, `max_export_bytes` applies separately to each opened input file (registration history and revision), the attachment, and the sum of all uncompressed ZIP entries including the manifest. Oversized inputs return 413 before parsing. A bounded read detects growth beyond the limit and returns 413, or 422 when a change in size is observed within the limit. Checking the history can precede revision lookup errors. Input and output budgets are independent comparisons against the same setting. Allowed files can require substantially more Python heap than their byte size and processing has no hard deadline or RSS ceiling.
+For approval traces, the selected JSON is checked against the smaller of the stored-report limit (32 MiB) and `max_export_bytes`. The paired Markdown and any required ancestors are verified against the stored-report limit. Both the attachment and the sum of uncompressed ZIP members must fit within `max_export_bytes`.
+
+For v2, trace `items[]` entries contain `vulnerability_id`, `verdict`, `snapshot_ids`, `evidence_state`, `finding`, `search`, `snapshots` and `rejected`. An item carries `unverified_reason` when recorded by the read model. `verdict` and `snapshot_ids` come from the revision summary. The per-item GET also returns the envelope fields `run_id`, `revision` and `run_loaded`. In the export these appear only at the top level.
+
+Unsupported formats return 400, a loaded nonterminal run returns 409 and an unconfigured manager returns 501. For v2, `max_export_bytes` applies separately to each opened input file (registration history and revision), the attachment, and the sum of all uncompressed ZIP entries including the manifest. Oversized inputs return 413 before parsing. A bounded read detects growth beyond the limit and returns 413, or 422 when a change in size is observed within the limit. Checking the history can precede revision lookup errors. Input and output budgets are independent comparisons against the same setting. Allowed files can require substantially more Python heap than their byte size and processing has no hard deadline or RSS ceiling.
 
 On a local POSIX filesystem, publishers take an exclusive lock on the opened revision export directory. A later publisher can reclaim the reserved staging file left by a terminated process after acquiring that lock. Legacy UUID temporary files are left for maintenance after writers are stopped. The server synchronizes newly linked directories, staging file contents and the directory after the atomic replacement. A publication I/O error returns a generic 500. A failure synchronizing the directory after replacement can leave the new complete file visible with uncertain durability. Unsafe output paths return 403. [Follow-up verification](../evidence-management/verification/evidence-stage3-export-limits-results.md)
 

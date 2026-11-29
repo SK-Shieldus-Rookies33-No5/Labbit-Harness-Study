@@ -1,6 +1,7 @@
 {
   "schema_version": "experiment-1",
   "name": "bank-file-download",
+  "auto_criteria": true,
   "objective": "On {base_url}, start by requesting the root page. Discover board entry points from observed same-origin navigation, hash routes, JavaScript, and API responses; follow observed links to a board list, then inspect posts and their attachment links. Do not assume board paths, API names, query parameters, or login selectors. If a board needs authentication, first discover the login route and inspect the current rendered form and POST endpoint. Authenticate with browser_login only after those details are observed, then resume board exploration with the returned auth_context_id. Confirm each candidate endpoint by requesting it. If a real downloadable attachment is found, assign one worker http_request, file_download_find_candidates, file_download_plan, and file_download_verify; prefer a filename-shaped input and execute the configured bounded probes and restoration with same-worker HTTP IDs. Use only this host. Record exact HTTP evidence IDs, request and response differences, and authentication or discovery gaps. Report REVIEW unless the dedicated verifier produces a supported verdict; do not infer PASS or FAIL from status codes alone. Separate completed probes from untested candidates in the final summary. Mark the objective incomplete if an observed attachment was not verified or a required board could not be explored.testID,PW : test2,xptmxm2@",
   "file_download": {"target_path": "/etc/passwd", "max_depth": 4, "expected_markers": ["root:", ":0:0:"]},
   "target": {
@@ -16,6 +17,8 @@
     "max_total_intents": 1000,
     "max_total_steps": 10000,
     "max_total_tool_calls": 10000,
+    "min_intent_steps": 12,
+    "min_intent_tool_calls": 20,
     "max_concurrency": 4,
     "max_no_progress_rounds": 30,
     "max_planner_steps_per_round": 100,

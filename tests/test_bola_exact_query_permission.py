@@ -12,6 +12,15 @@ from base_harness.model import ScriptedClient
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.types import ObjectiveSpec, ToolSpec
 
+
+def _approve(engine, requests, mapping=None):
+    reviewed = engine._permission_gate(requests, mapping)
+    if hasattr(reviewed, "grant"):
+        reviewed.grant()
+        return True
+    return reviewed
+
+
 BASE = "https://bank.test/api/accounts/A1/alias"
 ALIAS = BASE + "?action=alias&mode=1"
 DELETE = BASE + "?action=delete&mode=1"
@@ -59,9 +68,9 @@ def test_query_post_operator_proposal_requires_exact_one_call(tmp_path):
         _proposal(BASE + "?action=*"), _proposal(BASE + "/*?action=alias"),
     ):
         with pytest.raises(PermissionRequestDenied):
-            engine._permission_gate(request)
+            _approve(engine, request)
     assert reviewed == []
-    assert engine._permission_gate(_proposal()) is True
+    assert _approve(engine, _proposal()) is True
     assert len(reviewed) == 1
     assert reviewed[0].approval_ref.startswith("RUN-POST-EXACT-")
     assert reviewed[0].url == ALIAS
@@ -78,7 +87,7 @@ def test_query_post_operator_proposal_requires_exact_one_call(tmp_path):
 def test_query_post_reviewer_decline_leaves_no_send_permission(tmp_path):
     engine = _engine(tmp_path, lambda _approvals: False)
     with pytest.raises(PermissionRequestDenied, match="reviewer_declined"):
-        engine._permission_gate(_proposal())
+        _approve(engine, _proposal())
     assert not engine._worker._executor.guard.check(
         _spec("http_send"), {"method": "POST", "url": ALIAS}
     ).allowed
@@ -129,7 +138,7 @@ def test_query_post_mirror_grants_one_proxy_call_per_approved_cross_or_restore(
     engine = _engine(tmp_path, lambda _approvals: True)
     close = engine._on_open_resources()
     try:
-        assert engine._permission_gate(_proposal())
+        assert _approve(engine, _proposal())
         assert len(proxies) == 1
         proxy_guard = proxies[0].guard
         proxy = _spec("http_proxy")
@@ -138,7 +147,7 @@ def test_query_post_mirror_grants_one_proxy_call_per_approved_cross_or_restore(
         assert proxy_guard.check(proxy, {"method": "POST", "url": ALIAS}).allowed
         assert not proxy_guard.check(proxy, {"method": "POST", "url": ALIAS}).allowed
         # A separately reviewed restore call receives its own one-use budget.
-        assert engine._permission_gate(_proposal())
+        assert _approve(engine, _proposal())
         assert proxy_guard.check(proxy, {"method": "POST", "url": ALIAS}).allowed
         assert not proxy_guard.check(proxy, {"method": "POST", "url": ALIAS}).allowed
     finally:

@@ -7,7 +7,7 @@ import sqlite3
 import stat
 import tempfile
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +33,7 @@ from base_harness.types import freeze_mapping
 
 TRAFFIC_DB_SCHEMA_VERSION = "base-harness-traffic-sqlite-1"
 TRAFFIC_DB_USER_VERSION = 1
+APPROVAL_WORKFLOW_VERSION = "approval-workflow-v1"
 RECORD_SCHEMA_VERSION = "base-harness-tx-1"
 TIMING_DEFINITION = (
     "요청 전송 시작부터 응답 본문 수신 완료(또는 수신 상한 도달)까지의 클라이언트 측 시간. "
@@ -40,6 +41,7 @@ TIMING_DEFINITION = (
 )
 
 _DEFAULT_MAX_SEARCH_LIMIT = 500
+_TRAFFIC_KEY = ("run_id", "worker_run_id", "transaction_id")
 _EXPECTED_COLUMNS = frozenset(
     {
         "seq",
@@ -63,6 +65,10 @@ class TrafficNotConfigured(FileNotFoundError):
 
 class TrafficStoreClosedError(TrafficError, RuntimeError):
     """Raised when attempting to access a closed TrafficStore."""
+
+
+class _TrafficWriteDenied(TrafficSchemaError):
+    """The stored ruleset prohibits writes through the general traffic store."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +105,234 @@ class TrafficEntry:
     @property
     def status(self) -> int | None:
         return self.status_code
+
+
+def prepare_traffic_schema(db: sqlite3.Connection) -> None:
+    """Prepare traffic tables and versions in main within the caller's write transaction.
+
+    The caller acquires the write lock (e.g. BEGIN IMMEDIATE) and owns the
+    connection, journal configuration, commit, and rollback.
+    """
+    if not db.in_transaction:
+        raise RuntimeError("traffic schema preparation requires an active write transaction")
+
+    user_version_row = db.execute("PRAGMA main.user_version").fetchone()
+    user_version = int(user_version_row[0]) if user_version_row else 0
+    if user_version not in (0, TRAFFIC_DB_USER_VERSION):
+        raise TrafficSchemaError(
+            f"unsupported SQLite user_version {user_version}; "
+            f"expected {TRAFFIC_DB_USER_VERSION}"
+        )
+
+    tables = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table'"
+        ).fetchall()
+    }
+    has_meta = "traffic_meta" in tables
+    has_entries = "traffic_entries" in tables
+
+    if has_entries and not has_meta:
+        raise TrafficSchemaError(
+            "existing traffic_entries table is missing traffic_meta schema version"
+        )
+
+    if has_meta:
+        version_row = db.execute(
+            "SELECT value FROM main.traffic_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if version_row is None:
+            if has_entries:
+                raise TrafficSchemaError(
+                    "existing traffic_meta table is missing 'schema_version'"
+                )
+        elif version_row[0] != TRAFFIC_DB_SCHEMA_VERSION:
+            raise TrafficSchemaError(
+                f"unsupported traffic schema version {version_row[0]!r}; "
+                f"expected {TRAFFIC_DB_SCHEMA_VERSION!r}"
+            )
+
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS main.traffic_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS main.traffic_entries (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            intent_id TEXT NOT NULL DEFAULT '',
+            worker_run_id TEXT NOT NULL DEFAULT '',
+            transaction_id TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'tool',
+            created_at TEXT NOT NULL,
+            method TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            status_code INTEGER,
+            record_json TEXT NOT NULL,
+            UNIQUE (run_id, worker_run_id, transaction_id)
+        )
+        """
+    )
+    columns = {
+        row[1]
+        for row in db.execute("PRAGMA main.table_info(traffic_entries)").fetchall()
+    }
+    if not _EXPECTED_COLUMNS.issubset(columns):
+        missing = sorted(_EXPECTED_COLUMNS - columns)
+        raise TrafficSchemaError(
+            f"traffic_entries table is missing required columns: {missing}"
+        )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS main.capture_script_elements "
+        "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
+    )
+    # SQLite resolves the indexed table in the schema named on the index.
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_seq "
+        "ON traffic_entries (run_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_intent_seq "
+        "ON traffic_entries (run_id, intent_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_worker_seq "
+        "ON traffic_entries (run_id, worker_run_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_tx "
+        "ON traffic_entries (run_id, transaction_id, seq)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS main.idx_traffic_run_source_seq "
+        "ON traffic_entries (run_id, source, seq)"
+    )
+    db.execute(
+        """
+        INSERT OR IGNORE INTO main.traffic_meta (key, value)
+        VALUES ('schema_version', ?)
+        """,
+        (TRAFFIC_DB_SCHEMA_VERSION,),
+    )
+    db.execute(f"PRAGMA main.user_version = {TRAFFIC_DB_USER_VERSION}")
+
+
+def _verify_traffic_schema(db: sqlite3.Connection, version: int) -> dict:
+    meta = db.execute(
+        "SELECT value FROM main.traffic_meta WHERE key='schema_version'"
+    ).fetchone()
+    columns = {row[1]: row for row in db.execute("PRAGMA main.table_info(traffic_entries)")}
+    if (
+        version != TRAFFIC_DB_USER_VERSION
+        or meta != (TRAFFIC_DB_SCHEMA_VERSION,)
+        or not _EXPECTED_COLUMNS.issubset(columns)
+    ):
+        raise TrafficSchemaError("incompatible traffic store schema")
+    return columns
+
+
+def _has_seq_primary_key(columns: dict, indexes: list) -> bool:
+    primary_key = [(row[1], row[2].upper()) for row in columns.values() if row[5]]
+    # INTEGER PRIMARY KEY DESC creates a separate PK index and is not a rowid alias.
+    return primary_key == [("seq", "INTEGER")] and not any(row[3] == "pk" for row in indexes)
+
+
+def archive_uses_ruleset(db: sqlite3.Connection, *versions: str) -> bool:
+    """Match the stored archive identity and ruleset in the caller's snapshot."""
+    with closing(db.cursor()) as cursor:
+        cursor.row_factory = None
+        if cursor.execute(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type='table' "
+            "AND name IN ('archive', 'runs')"
+        ).fetchone() != (2,):
+            return False
+        for table, required in (("archive", ("singleton", "run")), ("runs", ("run", "version"))):
+            columns = {row[1] for row in cursor.execute(f"PRAGMA main.table_info({table})")}
+            if any(name not in columns and name.encode() not in columns for name in required):
+                return False
+        parameters = ",".join("?" for _ in versions)
+        return cursor.execute(
+            "SELECT 1 FROM main.archive AS a JOIN main.runs AS r ON r.run=a.run COLLATE BINARY "
+            f"WHERE a.singleton=1 AND r.version COLLATE BINARY IN ({parameters}) LIMIT 1",
+            versions,
+        ).fetchone() is not None
+
+
+def _is_approval_archive(db: sqlite3.Connection) -> bool:
+    return archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION)
+
+
+def _require_general_traffic_write(db: sqlite3.Connection) -> None:
+    if archive_uses_ruleset(db, APPROVAL_WORKFLOW_VERSION, "reviewed-evidence-v1"):
+        raise _TrafficWriteDenied("revision_schema_unsupported")
+
+
+def _is_sqlite_busy(error: BaseException | None) -> bool:
+    return isinstance(error, sqlite3.Error) and getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+    )
+
+
+def validate_approval_traffic_schema(db: sqlite3.Connection) -> bool:
+    """Validate the approval traffic component in the caller's existing read snapshot."""
+    if not _is_approval_archive(db):
+        return False
+
+    try:
+        tables = {
+            row[1] for row in db.execute("PRAGMA main.table_list")
+            if row[2] == "table"
+        }
+        if not {"traffic_entries", "traffic_meta", "capture_script_elements"} <= tables:
+            raise TrafficSchemaError("approval archive is missing required traffic tables")
+
+        meta = {row[1]: row for row in db.execute("PRAGMA main.table_info(traffic_meta)")}
+        if (
+            not {"key", "value"} <= meta.keys()
+            or [(row[1], row[2].upper()) for row in meta.values() if row[5]] != [("key", "TEXT")]
+            or meta["value"][2].upper() != "TEXT"
+            or not meta["value"][3]
+        ):
+            raise TrafficSchemaError("incompatible approval traffic metadata schema")
+        (version,) = db.execute("PRAGMA main.user_version").fetchone()
+        columns = _verify_traffic_schema(db, version)
+        indexes = db.execute("PRAGMA main.index_list(traffic_entries)").fetchall()
+        if not _has_seq_primary_key(columns, indexes):
+            raise TrafficSchemaError("incompatible approval traffic sequence key")
+        if not all(columns[column][3] for column in _TRAFFIC_KEY) or not any(
+            tuple(row[2] for row in db.execute(
+                "SELECT * FROM pragma_index_info(?, 'main') ORDER BY seqno", (index[1],)
+            )) == _TRAFFIC_KEY
+            for index in indexes if index[2] and not index[4]
+        ):
+            raise TrafficSchemaError("incompatible approval traffic composite key")
+
+        scripts = {
+            row[1]: row
+            for row in db.execute("PRAGMA main.table_info(capture_script_elements)")
+        }
+        if (
+            not _has_seq_primary_key(
+                scripts, db.execute("PRAGMA main.index_list(capture_script_elements)").fetchall()
+            )
+            or "nodes" not in scripts
+            or scripts["nodes"][2].upper() != "TEXT"
+            or not scripts["nodes"][3]
+        ):
+            raise TrafficSchemaError("incompatible approval capture_script_elements schema")
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT,
+        ):
+            raise
+        raise TrafficSchemaError("invalid approval traffic schema") from exc
+    return True
 
 
 class TrafficStore:
@@ -156,44 +390,76 @@ class TrafficStore:
                     # An empty transient view supports duplicate lookups before the first write.
                     memory, destination = True, ":memory:"
                 else:
-                    wal = Path(f"{path}-wal")
-                    shm = Path(f"{path}-shm")
-                    if wal.is_symlink() or shm.is_symlink():
-                        raise TrafficSchemaError("unsafe traffic journal path")
-                    destination = path.resolve().as_uri() + "?mode=ro"
-                    initial_stat = path.stat()
-                    if not stat.S_ISREG(initial_stat.st_mode):
-                        raise TrafficSchemaError("invalid traffic store file")
-                    self._check_rollback_journal(path)
-                    if initial_stat.st_size == 0:
-                        raise TrafficSchemaError("empty traffic store file")
-                    try:
-                        wal_stat = wal.stat()
-                    except FileNotFoundError:
-                        wal_stat = None
-                    if wal_stat and not stat.S_ISREG(wal_stat.st_mode):
-                        raise TrafficSchemaError("invalid traffic journal file")
-                    if wal_stat is None or wal_stat.st_size == 0:
-                        # Opening a checkpointed WAL database normally creates empty sidecars.
-                        destination += "&immutable=1"
-                        self._snapshot_stat = initial_stat
-                    else:
-                        destination = self._private_wal_snapshot(path, wal)
+                    destination = self._read_destination(path)
             else:
+                self._check_write_destination(path.resolve())
                 path.parent.mkdir(parents=True, exist_ok=True)
         self._connect(destination, read_only=read_only, memory=memory)
 
+    def _read_destination(self, path: Path) -> str:
+        wal = Path(f"{path}-wal")
+        shm = Path(f"{path}-shm")
+        if wal.is_symlink() or shm.is_symlink():
+            raise TrafficSchemaError("unsafe traffic journal path")
+        destination = path.resolve().as_uri() + "?mode=ro"
+        initial_stat = path.stat()
+        if not stat.S_ISREG(initial_stat.st_mode):
+            raise TrafficSchemaError("invalid traffic store file")
+        self._check_rollback_journal(path)
+        if initial_stat.st_size == 0:
+            raise TrafficSchemaError("empty traffic store file")
+        try:
+            wal_stat = wal.stat()
+        except FileNotFoundError:
+            wal_stat = None
+        if wal_stat and not stat.S_ISREG(wal_stat.st_mode):
+            raise TrafficSchemaError("invalid traffic journal file")
+        if wal_stat is None or wal_stat.st_size == 0:
+            # Opening a checkpointed WAL database normally creates empty sidecars.
+            self._snapshot_stat = initial_stat
+            return destination + "&immutable=1"
+        return self._private_wal_snapshot(path, wal)
+
+    def _check_write_destination(self, path: Path) -> None:
+        # Inspect an existing archive before SQLite can recover or create its sidecars.
+        try:
+            if path.stat().st_size == 0:
+                return
+        except FileNotFoundError:
+            return
+        try:
+            destination = self._read_destination(path)
+            with closing(sqlite3.connect(destination, uri=True, isolation_level=None)) as db:
+                db.execute("BEGIN")
+                _require_general_traffic_write(db)
+            self.verify_snapshot()
+        except sqlite3.DatabaseError as exc:
+            raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
+        finally:
+            self._discard_private_snapshot()
+            self._snapshot_stat = None
+
     def _connect(self, destination: str, *, read_only: bool, memory: bool) -> None:
-        self._conn = sqlite3.connect(
-            destination,
-            uri=read_only and not memory,
-            timeout=0 if read_only and not memory else 30.0,
-            check_same_thread=False,
-            isolation_level=None,
-        )
+        def connect() -> sqlite3.Connection:
+            db = sqlite3.connect(
+                destination,
+                uri=read_only and not memory,
+                timeout=0 if read_only and not memory else 5.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            if not read_only and not memory:
+                # A peer can commit a protected ruleset at any point before close.
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            return db
+
+        self._conn = connect()
+        wal_ready = False
         try:
             if read_only and not memory:
                 self._conn.execute("BEGIN")
+                if validate_approval_traffic_schema(self._conn):
+                    return
                 version = self._conn.execute("PRAGMA user_version").fetchone()[0]
                 if version == 0 and self._conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE name='archive'"
@@ -209,24 +475,23 @@ class TrafficStore:
                     self._snapshot_stat = None
                     self._connect(":memory:",read_only=False,memory=True)
                     return
-                meta = self._conn.execute(
-                    "SELECT value FROM traffic_meta WHERE key='schema_version'"
-                ).fetchone()
-                columns = {
-                    row[1] for row in self._conn.execute("PRAGMA table_info(traffic_entries)")
-                }
-                if (
-                    version != TRAFFIC_DB_USER_VERSION
-                    or meta != (TRAFFIC_DB_SCHEMA_VERSION,)
-                    or not _EXPECTED_COLUMNS.issubset(columns)
-                ):
-                    raise TrafficSchemaError("incompatible traffic store schema")
+                _verify_traffic_schema(self._conn, version)
             else:
+                if not memory and self._enable_wal():
+                    # Release the exclusive lock before operating in normal WAL mode.
+                    self._conn.close()
+                    self._conn = connect()
+                wal_ready = not memory
                 self._init_and_verify_schema()
         except Exception as exc:
-            self._conn.close()
+            if wal_ready and _is_sqlite_busy(exc):
+                self._close_writer()
+            else:
+                self._conn.close()
             if read_only and not memory:
                 self._check_snapshot_error(exc)
+            if not read_only and isinstance(exc, sqlite3.DatabaseError):
+                raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
             raise
 
     _check_rollback_journal = staticmethod(check_rollback_journal)
@@ -279,7 +544,11 @@ class TrafficStore:
 
     def __exit__(self, _type: object, error: object, _traceback: object) -> None:
         try:
-            if isinstance(error, (sqlite3.Error, TrafficSchemaError)):
+            # A failed deferred write restores its reader. That reader's snapshot
+            # status must not replace the writer's confirmed ruleset denial.
+            if isinstance(error, (sqlite3.Error, TrafficSchemaError)) and not isinstance(
+                error, _TrafficWriteDenied
+            ):
                 self._check_snapshot_error(error)
         finally:
             self.close()
@@ -288,14 +557,38 @@ class TrafficStore:
         """Close the SQLite connection cleanly (idempotent)."""
         with self._lock:
             if not self._closed:
-                self._conn.close()
+                if self._read_only or self._pending_write or self._is_memory:
+                    self._conn.close()
+                else:
+                    self._close_writer()
                 self._discard_private_snapshot()
                 self._closed = True
 
+    def _close_writer(self) -> None:
+        db = self._conn
+        try:
+            # Keep the exclusive lock through close once the latest ruleset
+            # permits the checkpoint. If the lock is busy, close without one.
+            with suppress(sqlite3.Error, _TrafficWriteDenied):
+                db.execute("PRAGMA busy_timeout=0")
+                db.execute("PRAGMA locking_mode=EXCLUSIVE")
+                db.execute("BEGIN EXCLUSIVE")
+                _require_general_traffic_write(db)
+                db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        finally:
+            db.close()
+
     def _check_snapshot_error(self, error: BaseException) -> None:
+        if (
+            self._pending_write
+            and isinstance(error, TrafficSchemaError)
+            and _is_sqlite_busy(error.__cause__)
+        ):
+            # The failed write-open may itself checkpoint v2 on close. The
+            # restored reader's stale snapshot must not replace the write error.
+            return
         self.verify_snapshot()
-        code = getattr(error, "sqlite_errorcode", 0)
-        if self._read_only and code and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if self._read_only and _is_sqlite_busy(error):
             raise TrafficStoreBusy("traffic store is busy") from error
 
     def verify_snapshot(self) -> None:
@@ -318,125 +611,31 @@ class TrafficStore:
         if self._closed:
             raise TrafficStoreClosedError("TrafficStore is closed")
 
+    def _enable_wal(self) -> bool:
+        """Set WAL mode if needed and indicate whether the connection must be reopened."""
+        db = self._conn
+        if db.execute("PRAGMA main.journal_mode").fetchone() == ("wal",):
+            return False
+        # SQLite changes journal mode outside a transaction. Exclusive locking
+        # keeps the file locked across COMMIT and the mode change.
+        db.execute("PRAGMA locking_mode=EXCLUSIVE")
+        db.execute("BEGIN EXCLUSIVE")
+        _require_general_traffic_write(db)
+        db.execute("COMMIT")
+        db.execute("PRAGMA main.journal_mode=WAL")
+        return True
+
     def _init_and_verify_schema(self) -> None:
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            if not self._is_memory:
-                self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute("PRAGMA synchronous = NORMAL")
-            user_version_row = self._conn.execute("PRAGMA user_version").fetchone()
-            user_version = int(user_version_row[0]) if user_version_row else 0
-            if user_version not in (0, TRAFFIC_DB_USER_VERSION):
-                raise TrafficSchemaError(
-                    f"unsupported SQLite user_version {user_version}; "
-                    f"expected {TRAFFIC_DB_USER_VERSION}"
-                )
-
-            tables = {
-                row[0]
-                for row in self._conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                ).fetchall()
-            }
-            has_meta = "traffic_meta" in tables
-            has_entries = "traffic_entries" in tables
-
-            if has_entries and not has_meta:
-                raise TrafficSchemaError(
-                    "existing traffic_entries table is missing traffic_meta schema version"
-                )
-
-            if has_meta:
-                version_row = self._conn.execute(
-                    "SELECT value FROM traffic_meta WHERE key = 'schema_version'"
-                ).fetchone()
-                if version_row is None:
-                    if has_entries:
-                        raise TrafficSchemaError(
-                            "existing traffic_meta table is missing 'schema_version'"
-                        )
-                elif version_row[0] != TRAFFIC_DB_SCHEMA_VERSION:
-                    raise TrafficSchemaError(
-                        f"unsupported traffic schema version {version_row[0]!r}; "
-                        f"expected {TRAFFIC_DB_SCHEMA_VERSION!r}"
-                    )
-
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS traffic_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    )
-                    """
-                )
-                self._conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS traffic_entries (
-                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                        run_id TEXT NOT NULL,
-                        intent_id TEXT NOT NULL DEFAULT '',
-                        worker_run_id TEXT NOT NULL DEFAULT '',
-                        transaction_id TEXT NOT NULL,
-                        source TEXT NOT NULL DEFAULT 'tool',
-                        created_at TEXT NOT NULL,
-                        method TEXT NOT NULL DEFAULT '',
-                        url TEXT NOT NULL DEFAULT '',
-                        status_code INTEGER,
-                        record_json TEXT NOT NULL,
-                        UNIQUE (run_id, worker_run_id, transaction_id)
-                    )
-                    """
-                )
-                columns = {
-                    row[1]
-                    for row in self._conn.execute("PRAGMA table_info(traffic_entries)").fetchall()
-                }
-                if not _EXPECTED_COLUMNS.issubset(columns):
-                    missing = sorted(_EXPECTED_COLUMNS - columns)
-                    raise TrafficSchemaError(
-                        f"traffic_entries table is missing required columns: {missing}"
-                    )
-                self._conn.execute(
-                    "CREATE TABLE IF NOT EXISTS capture_script_elements "
-                    "(seq INTEGER PRIMARY KEY, nodes TEXT NOT NULL)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_seq "
-                    "ON traffic_entries (run_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_intent_seq "
-                    "ON traffic_entries (run_id, intent_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_worker_seq "
-                    "ON traffic_entries (run_id, worker_run_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_tx "
-                    "ON traffic_entries (run_id, transaction_id, seq)"
-                )
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_traffic_run_source_seq "
-                    "ON traffic_entries (run_id, source, seq)"
-                )
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO traffic_meta (key, value)
-                    VALUES ('schema_version', ?)
-                    """,
-                    (TRAFFIC_DB_SCHEMA_VERSION,),
-                )
-                self._conn.execute(f"PRAGMA user_version = {TRAFFIC_DB_USER_VERSION}")
-                self._conn.execute("COMMIT")
-            except Exception:
-                with suppress(sqlite3.Error):
-                    self._conn.execute("ROLLBACK")
-                raise
-        except sqlite3.DatabaseError as exc:
-            raise TrafficSchemaError(f"invalid or corrupted traffic database: {exc}") from exc
+            _require_general_traffic_write(self._conn)
+            prepare_traffic_schema(self._conn)
+            self._conn.execute("COMMIT")
+        except Exception:
+            with suppress(sqlite3.Error):
+                self._conn.execute("ROLLBACK")
+            raise
 
     def append(
         self,
@@ -491,13 +690,23 @@ class TrafficStore:
             if self._read_only:
                 raise TrafficError("traffic store is read-only")
             if self._pending_write:
-                self._conn.close()
-                self._discard_private_snapshot()
+                reader, snapshot, initial_stat = self._conn, self._audit_dir, self._snapshot_stat
+                self._audit_dir = None
                 self._snapshot_stat = None
-                self._open_connection(read_only=False)
+                try:
+                    self._open_connection(read_only=False)
+                except Exception:
+                    self._conn = reader
+                    self._audit_dir = snapshot
+                    self._snapshot_stat = initial_stat
+                    raise
                 self._pending_write = False
+                reader.close()
+                if snapshot is not None:
+                    snapshot.cleanup()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                _require_general_traffic_write(self._conn)
                 if self._conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive'"
                 ).fetchone() and self._conn.execute(

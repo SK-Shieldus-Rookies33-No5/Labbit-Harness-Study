@@ -60,16 +60,17 @@ def test_public_projection_is_idempotent(value, expected):
     assert sanitize_output(expected) == expected
 
 
-def test_internal_report_log_reference_and_public_markdown(tmp_path):
+def test_public_report_log_reference_and_markdown(tmp_path):
     source = replace(
         result(),
         log_path=str(tmp_path / "worker.jsonl"),
         final_text=r"review ok token=canary-md C:\Users\fixture\private.txt",
     )
     saved = json.loads(JsonReporter().render(source))
-    assert saved["run"]["log_path"] == source.log_path
+    assert saved["run"]["log_path"] == "worker.jsonl"
     assert "log_path" not in sanitize_output(saved)["run"]
     text = MarkdownReporter().render(source)
+    assert "| 로그 경로 | worker.jsonl |" in text.splitlines()
     assert "review ok" in text and "canary-md" not in text and "private.txt" not in text
 
 

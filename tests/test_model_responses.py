@@ -395,7 +395,13 @@ def test_sdk_retry_exhaustion(retries: int) -> None:
     assert sleep.call_count == retries
 
 
-def test_sdk_routes_to_responses_endpoint_without_network() -> None:
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(None, {}), (0, {}), (123, {"max_output_tokens": 123})],
+)
+def test_sdk_routes_to_responses_endpoint_without_network(
+    limit: int | None, expected: dict[str, int]
+) -> None:
     seen: list[httpx.Request] = []
 
     def transport(request: httpx.Request) -> httpx.Response:
@@ -411,28 +417,9 @@ def test_sdk_routes_to_responses_endpoint_without_network() -> None:
             max_retries=0,
         ) as sdk,
     ):
-        assert OpenAICompatClient(ModelConfig(), client=sdk).complete([], []).message.content
+        config = ModelConfig(max_output_tokens=limit)
+        assert OpenAICompatClient(config, client=sdk).complete([], []).message.content
     assert seen[0].url.path == "/v1/responses"
-    assert "max_output_tokens" not in json.loads(seen[0].content)
-
-
-def test_sdk_sends_explicit_output_limit_without_network() -> None:
-    seen: list[httpx.Request] = []
-
-    def transport(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(200, json=response(text()).model_dump(mode="json"))
-
-    with (
-        httpx.Client(transport=httpx.MockTransport(transport)) as http_client,
-        openai.OpenAI(
-            api_key="test-only",
-            base_url="https://provider.example.invalid/v1",
-            http_client=http_client,
-            max_retries=0,
-        ) as sdk,
-    ):
-        assert OpenAICompatClient(
-            ModelConfig(max_output_tokens=8192), client=sdk
-        ).complete([], []).message.content
-    assert json.loads(seen[0].content)["max_output_tokens"] == 8192
+    payload = json.loads(seen[0].content)
+    limit_keys = ("max_output_tokens", "max_tokens", "max_completion_tokens")
+    assert {key: payload[key] for key in limit_keys if key in payload} == expected

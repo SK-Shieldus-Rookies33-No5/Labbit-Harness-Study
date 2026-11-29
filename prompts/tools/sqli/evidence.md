@@ -1,25 +1,44 @@
-SQLi table-context evidence (after the execution path has been assessed)
-- Code and DB-call evidence can establish a SQLi defect without reading table rows. Collect
-  table counts and samples when an in-scope table and an authorized, read-only route are
-  available, unless the task excludes data access. Do not use an SQLi
-  payload or expand access just to obtain a sample. If no such route exists, record that the
-  table evidence is unavailable; do not downgrade or invent the code-based judgment.
-- Select one representative in-scope table and approved, nonsensitive columns. Record the
-  table identity, database/environment, access path, time or snapshot, and why it relates
-  to the vulnerable execution path. Obtain its exact total row count with COUNT(*) when the
-  read is permitted and feasible. Record query filters, if any, so a filtered count is not
-  described as the whole table. If counting is too costly or blocked, record that limit.
-- Then retrieve only a bounded sample (at most 30 rows) using a stable key/order
-  and an explicit column list. Avoid SELECT *, credentials, tokens, personal data, and full
-  row dumps. Redact sensitive values from findings, logs and derived artifacts, not by
-  editing an original capture. Record
-  the sample size, selected columns, ordering, redactions, and source reference.
-- Keep the two conclusions separate: the source-to-SQL path establishes the defect; the
-  count and sample show only what this authorized access observed in that table at that
-  time. A direct DB read is table context, not proof that any sampled row was reachable
-  through the vulnerable application path. Assess reachable access separately when the
-  task authorizes that check. If the available tools have no DB read capability, request
-  or identify the missing evidence rather than claiming that collection occurred.
-- In the worker summary, report the authorized count or sample as evidence of potential
-  impact in its own right. Distinguish the defect, observed data and scale, demonstrated
-  application impact, and remaining unknowns. Cite the source reference instead of raw rows.
+**What each kind of SQLi evidence can show**
+
+- **SQL construction:** Use source code or DB-call evidence to explain whether an
+  external input can change the SQL structure. This judgment does not require table rows.
+- **HTTP profile verdict:** Report what the verifier observed for the tested input.
+  Keep this separate from the construction judgment. A `PASS` does not overturn a
+  defect established in source, and a `FAIL` alone does not show that data was disclosed.
+- **Application impact:** When exposure review is in scope, use approved existing
+  evidence. Report direct disclosure only when the application response shows a value
+  and evidence links it to the defect path. Exclude legitimate application output and
+  values reflected from the request. Schema metadata, ordinary error details, and direct
+  DB observations can provide context but do not establish direct disclosure through the
+  application. Report an attributable indirect condition signal separately, even if the
+  response shows no value. Limit claims to what was observed.
+- **Exposure assessment:** Use `입증` for direct disclosure supported by that evidence.
+  Use `미확인` when the assessment lacks necessary comparison captures, evidence linking
+  a potentially disclosed value to the defect path, or other required evidence,
+  provenance, approval, or access. Name the gap. Use `미입증` only when a complete review
+  of the relevant existing responses and comparison evidence for the matching target,
+  input, and authentication context yielded no direct disclosure evidence.
+
+**Table context**
+
+- Record each relevant table’s column count from approved schema or metadata. Include
+  the environment, time or version, and source reference. If the count is unknown,
+  say so; the number of fields in an HTTP response does not establish it. A total row
+  count is not required.
+- A sample is optional. Review at most 10 rows from one representative table, only from
+  already supplied material the operator approved as nonsensitive. Report the actual
+  number of rows reviewed, the columns, known filters and ordering, the source, and
+  whether the sample was redacted. A sample describes that table, not the extent of
+  exposure through the application.
+
+**How to cite the evidence**
+
+Cite the original reference that supports each claim, such as a code location,
+transaction ID, or schema version. Keep original records intact and omit raw rows
+from the summary.
+
+For an approved cross-worker capture from the same iterative run, cite the source
+`intent_id`, source `worker_run_id`, and original `transaction_id`. Match the source
+identifiers to the handoff. If provenance cannot be verified, report the gap and leave
+the reference out of the evidence for the claim. A read-only citation points to existing
+evidence. It creates no new HTTP capture and makes no update to an existing Finding.

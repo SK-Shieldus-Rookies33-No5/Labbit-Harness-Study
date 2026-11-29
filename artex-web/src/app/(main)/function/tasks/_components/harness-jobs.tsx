@@ -1,0 +1,834 @@
+"use client";
+
+import * as React from "react";
+
+import Link from "next/link";
+
+import { ArrowLeftIcon, PlayIcon, RefreshCwIcon, SearchCheckIcon, ShieldAlertIcon } from "lucide-react";
+
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { SidebarTrigger } from "@/components/ui/sidebar";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { createInFlightGuard, isLiveRunStatus } from "@/lib/harness-intent-graph";
+import {
+  beginStart,
+  canSubmitNewStart,
+  classifyPublication,
+  classifyRunOutcome,
+  createStartRequestId,
+  formatPermissionStatus,
+  type HarnessJobSummary,
+  type HarnessProviderSummary,
+  type HarnessRunSnapshot,
+  isHarnessJobSummary,
+  isHarnessProviderSummary,
+  isHarnessRunSnapshot,
+  onLookupResponse,
+  onStartHttpResponse,
+  onStartTransportError,
+  type PermissionRecord,
+  type PublicationView,
+  type RevisionEntry,
+  resetForExplicitNewRun,
+  type StartFlowState,
+} from "@/lib/harness-jobs";
+
+import { ExperimentConfigSheet } from "./experiment-config-sheet";
+import { HarnessIntentGraphCard } from "./harness-intent-graph";
+
+const PENDING_START_STORAGE_KEY = "labbit-harness-pending-start-v1";
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case "queued":
+      return "대기 중";
+    case "running":
+      return "진행 중";
+    case "cancel_requested":
+      return "취소 요청됨";
+    case "completed":
+      return "정상 종료";
+    case "cancelled":
+      return "취소됨";
+    case "failed":
+      return "실패";
+    case "read_error":
+      return "조회 오류";
+    default:
+      return status;
+  }
+}
+
+function readPendingStart(): { jobId: string; startRequestId: string } | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_START_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.jobId === "string" && typeof parsed.startRequestId === "string") {
+      return { jobId: parsed.jobId, startRequestId: parsed.startRequestId };
+    }
+  } catch {
+    // Ignore storage read errors.
+  }
+  return null;
+}
+
+function writePendingStart(pending: { jobId: string; startRequestId: string } | null): void {
+  try {
+    if (pending === null) {
+      window.sessionStorage.removeItem(PENDING_START_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(PENDING_START_STORAGE_KEY, JSON.stringify(pending));
+    }
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
+export function HarnessJobsPanel() {
+  const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
+  const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
+  const [selectedJobId, setSelectedJobId] = React.useState<string>("");
+  const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [lookingUp, setLookingUp] = React.useState(false);
+  const [flow, setFlow] = React.useState<StartFlowState>({ phase: "idle" });
+  const submittingRef = React.useRef(false);
+
+  const loadCatalogAndRuns = React.useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [jobsRes, runsRes, provRes] = await Promise.all([
+        fetch("/api/harness/jobs", { credentials: "omit" }),
+        fetch("/api/harness/runs", { credentials: "omit" }),
+        fetch("/api/harness/providers", { credentials: "omit" }),
+      ]);
+      if (!jobsRes.ok || !runsRes.ok) {
+        setLoadError("하네스 작업 서버에 연결할 수 없습니다.");
+        return;
+      }
+      const jobsJson = (await jobsRes.json()) as { jobs?: unknown[] };
+      const runsJson = (await runsRes.json()) as { runs?: unknown[] };
+      const provJson = provRes.ok ? ((await provRes.json()) as { providers?: unknown[] }) : { providers: [] };
+      const validJobs = Array.isArray(jobsJson.jobs) ? jobsJson.jobs.filter(isHarnessJobSummary) : [];
+      const validRuns = Array.isArray(runsJson.runs) ? runsJson.runs.filter(isHarnessRunSnapshot) : [];
+      const validProviders = Array.isArray(provJson.providers)
+        ? provJson.providers.filter(isHarnessProviderSummary)
+        : [];
+      setJobs(validJobs);
+      setRuns(validRuns);
+      setProviders(validProviders);
+      setSelectedJobId((prev) =>
+        prev && validJobs.some((j) => j.job_id === prev) ? prev : (validJobs[0]?.job_id ?? ""),
+      );
+    } catch {
+      setLoadError("하네스 작업 목록을 불러오는 중 오류가 발생했습니다.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    const pending = readPendingStart();
+    if (pending) {
+      setFlow({
+        phase: "uncertain",
+        jobId: pending.jobId,
+        startRequestId: pending.startRequestId,
+        message: "이전 시작 요청의 응답이 확인되지 않았습니다. 자동 재시도하지 않습니다.",
+      });
+    }
+    void loadCatalogAndRuns();
+  }, [loadCatalogAndRuns]);
+
+  const selectedJob = jobs.find((item) => item.job_id === selectedJobId) ?? null;
+
+  async function handleStartNewRun() {
+    if (!selectedJob || !canSubmitNewStart(flow) || submittingRef.current) return;
+    submittingRef.current = true;
+    const reqId = createStartRequestId();
+    const submitting = beginStart(flow, selectedJob.job_id, reqId);
+    setFlow(submitting);
+    writePendingStart({ jobId: selectedJob.job_id, startRequestId: reqId });
+    try {
+      const response = await fetch(`/api/harness/jobs/${encodeURIComponent(selectedJob.job_id)}/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "omit",
+        body: JSON.stringify({ start_request_id: reqId }),
+      });
+      const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      const next = onStartHttpResponse(submitting, response.status, data);
+      setFlow(next);
+      if (next.phase !== "uncertain") {
+        writePendingStart(null);
+      }
+      if (next.phase === "started") {
+        await loadCatalogAndRuns();
+      }
+    } catch {
+      setFlow(onStartTransportError(submitting));
+    } finally {
+      submittingRef.current = false;
+    }
+  }
+
+  async function handleLookupExistingRequest() {
+    if (flow.phase !== "uncertain" || lookingUp) return;
+    setLookingUp(true);
+    try {
+      const response = await fetch(`/api/harness/starts/${encodeURIComponent(flow.startRequestId)}`, {
+        credentials: "omit",
+      });
+      const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+      const next = onLookupResponse(flow, response.status, data);
+      setFlow(next);
+      if (next.phase !== "uncertain") {
+        writePendingStart(null);
+      }
+      if (next.phase === "started") {
+        await loadCatalogAndRuns();
+      }
+    } catch {
+      // Lookup failure never proves non-creation; remain in uncertain state.
+    } finally {
+      setLookingUp(false);
+    }
+  }
+
+  function handlePrepareSeparateRun() {
+    setFlow((prev) => resetForExplicitNewRun(prev));
+  }
+
+  return (
+    <div className="flex flex-col gap-4 px-4 lg:px-6">
+      <Card>
+        <CardHeader className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <CardTitle>기존 CLI 작업 실행 (Labbit Loop)</CardTitle>
+            <CardDescription>
+              기존 CLI 작업 정의(`experiment-1`)를 공유해 실행합니다. 비밀값은 화면에 표시하거나 복사하지 않습니다.
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => void loadCatalogAndRuns()} disabled={loading}>
+              <RefreshCwIcon />
+              새로 고침
+            </Button>
+            <ExperimentConfigSheet
+              providers={providers}
+              onSaved={(savedId) => {
+                setSelectedJobId(savedId);
+                void loadCatalogAndRuns();
+              }}
+            />
+            {selectedJob && (
+              <ExperimentConfigSheet
+                job={selectedJob}
+                providers={providers}
+                onSaved={(savedId) => {
+                  setSelectedJobId(savedId);
+                  void loadCatalogAndRuns();
+                }}
+              />
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-4">
+          {loadError && (
+            <Alert variant="destructive">
+              <AlertTitle>조회 오류</AlertTitle>
+              <AlertDescription>{loadError}</AlertDescription>
+            </Alert>
+          )}
+
+          {jobs.length > 0 && (
+            <div className="grid gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <label htmlFor="harness-job-select" className="text-sm font-medium">
+                  작업 정의 선택
+                </label>
+                <NativeSelect
+                  id="harness-job-select"
+                  value={selectedJobId}
+                  onChange={(event) => setSelectedJobId(event.currentTarget.value)}
+                  disabled={!canSubmitNewStart(flow)}
+                >
+                  {jobs.map((job) => (
+                    <NativeSelectOption key={job.job_id} value={job.job_id}>
+                      {job.name} ({job.job_id})
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </div>
+
+              {selectedJob && (
+                <div className="rounded-md border bg-muted/30 p-3 text-sm grid gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline">{selectedJob.schema_version}</Badge>
+                    <span className="font-medium">{selectedJob.name}</span>
+                    {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
+                    {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
+                  </div>
+                  <p className="text-muted-foreground whitespace-pre-wrap break-words">{selectedJob.objective}</p>
+                  <dl className="grid grid-cols-1 gap-1 text-xs sm:grid-cols-2">
+                    <div>
+                      <dt className="font-medium inline">대상 URL: </dt>
+                      <dd className="inline font-mono">{selectedJob.target.base_url}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-medium inline">허용 호스트: </dt>
+                      <dd className="inline font-mono">{selectedJob.target.allowed_hosts.join(", ")}</dd>
+                    </div>
+                    <div>
+                      <dt className="font-medium inline">예산: </dt>
+                      <dd className="inline font-mono">
+                        rounds={selectedJob.budgets.max_rounds}, steps={selectedJob.budgets.max_total_steps}, calls=
+                        {selectedJob.budgets.max_total_tool_calls}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="font-medium inline">프로바이더: </dt>
+                      <dd className="inline font-mono">
+                        {selectedJob.provider.file_name ?? selectedJob.provider.source}
+                      </dd>
+                    </div>
+                    {selectedJob.auth_header && (
+                      <div className="sm:col-span-2">
+                        <dt className="font-medium inline">인증 헤더 선언: </dt>
+                        <dd className="inline font-mono">
+                          {selectedJob.auth_header.name} (환경변수 {selectedJob.auth_header.value_env} — 비밀값 비공개)
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  onClick={() => void handleStartNewRun()}
+                  disabled={!selectedJob || !canSubmitNewStart(flow)}
+                >
+                  <PlayIcon />
+                  {flow.phase === "submitting" ? "시작 요청 전송 중…" : "새 실행 시작"}
+                </Button>
+                {flow.phase === "uncertain" && (
+                  <span className="text-xs text-muted-foreground">
+                    기존 요청의 생성 여부가 확정되기 전에는 새 실행을 시작할 수 없습니다.
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {flow.phase === "uncertain" && (
+            <Alert variant="destructive">
+              <ShieldAlertIcon />
+              <AlertTitle>시작 여부 확인 불가 — 자동 재시도하지 않습니다</AlertTitle>
+              <AlertDescription className="grid gap-2">
+                <p>
+                  {flow.message} (요청 ID: <code>{flow.startRequestId}</code>)
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleLookupExistingRequest()}
+                    disabled={lookingUp}
+                  >
+                    <SearchCheckIcon />
+                    {lookingUp ? "확인 중…" : "기존 요청 상태 확인 (재조회)"}
+                  </Button>
+                </div>
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {flow.phase === "confirmed_not_created" && (
+            <Alert>
+              <AlertTitle>실행 생성되지 않음 확인</AlertTitle>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>{flow.reason}</span>
+                <Button type="button" size="sm" variant="outline" onClick={handlePrepareSeparateRun}>
+                  새 실행 준비
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {flow.phase === "started" && (
+            <Alert>
+              <AlertTitle>{flow.replayed ? "기존 실행으로 복구됨" : "새 실행 시작됨"}</AlertTitle>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  실행 ID: <code className="font-mono font-semibold">{flow.runId}</code>
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <Button asChild size="sm" variant="default">
+                    <Link href={`/function/tasks/detail?run_id=${encodeURIComponent(flow.runId)}`}>실행 상세 열기</Link>
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={handlePrepareSeparateRun}>
+                    별도 새 실행 준비
+                  </Button>
+                </div>
+              </AlertDescription>
+            </Alert>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>UI에서 시작한 실행 목록</CardTitle>
+          <CardDescription>각 실행은 하네스 실행 기록(`run_id`, `run.sqlite3`)을 기준으로 조회됩니다.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {runs.length === 0 ? (
+            <p className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+              아직 UI에서 시작한 실행 기록이 없습니다.
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>실행 ID</TableHead>
+                  <TableHead>작업</TableHead>
+                  <TableHead>상태</TableHead>
+                  <TableHead>목표 판정</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {runs.map((run) => {
+                  const outcome = classifyRunOutcome(run);
+                  return (
+                    <TableRow key={run.run_id}>
+                      <TableCell>
+                        <Link
+                          className="font-mono text-xs font-medium hover:underline"
+                          href={`/function/tasks/detail?run_id=${encodeURIComponent(run.run_id)}`}
+                        >
+                          {run.run_id}
+                        </Link>
+                      </TableCell>
+                      <TableCell>{run.job_id}</TableCell>
+                      <TableCell>
+                        <Badge variant={run.read_error ? "destructive" : "outline"}>{statusLabel(run.status)}</Badge>
+                      </TableCell>
+                      <TableCell>{run.read_error ? "조회 오류" : outcome ? outcome.label : "진행 중"}</TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+interface PermissionActivityEvent {
+  seq: number;
+  ts: string;
+  event: string;
+  round_index: number;
+  intent_id: string;
+  worker_run_id: string;
+}
+
+export function HarnessRunDetail({ runId }: { runId: string }) {
+  const [run, setRun] = React.useState<HarnessRunSnapshot | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [permissions, setPermissions] = React.useState<PermissionRecord[]>([]);
+  const [permissionEvents, setPermissionEvents] = React.useState<PermissionActivityEvent[]>([]);
+  const [permissionsError, setPermissionsError] = React.useState<string | null>(null);
+  const [permissionsTruncated, setPermissionsTruncated] = React.useState(false);
+  const [revisions, setRevisions] = React.useState<RevisionEntry[]>([]);
+  const [selectedRevision, setSelectedRevision] = React.useState<number | null>(null);
+  const [revisionsVerifiedSeq, setRevisionsVerifiedSeq] = React.useState(0);
+  const [publication, setPublication] = React.useState<PublicationView | null>(null);
+  const [pollWarning, setPollWarning] = React.useState<string | null>(null);
+  const [refreshToken, setRefreshToken] = React.useState(0);
+  const guardRef = React.useRef(createInFlightGuard());
+  const loadSeqRef = React.useRef(0);
+
+  const clearProtectedState = React.useCallback(() => {
+    setRun(null);
+    setPermissions([]);
+    setPermissionEvents([]);
+    setPermissionsError(null);
+    setPermissionsTruncated(false);
+    setRevisions([]);
+    setSelectedRevision(null);
+    setPublication(null);
+  }, []);
+
+  const loadRun = React.useCallback(
+    async (options?: { background?: boolean }) => {
+      const background = options?.background === true;
+      const controller = guardRef.current.tryEnter(!background);
+      if (!controller) return;
+
+      const seq = ++loadSeqRef.current;
+
+      if (!background) {
+        setError(null);
+        setPermissionsError(null);
+      }
+      try {
+        const [runRes, permsRes, revRes] = await Promise.all([
+          fetch(`/api/harness/runs/${encodeURIComponent(runId)}`, {
+            credentials: "omit",
+            signal: controller.signal,
+          }),
+          fetch(`/api/harness/runs/${encodeURIComponent(runId)}/permissions`, {
+            credentials: "omit",
+            signal: controller.signal,
+          }),
+          fetch(`/api/harness/runs/${encodeURIComponent(runId)}/report/revisions`, {
+            credentials: "omit",
+            signal: controller.signal,
+          }),
+        ]);
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        if (runRes.status === 403) {
+          clearProtectedState();
+          setPollWarning(null);
+          setError("이 실행 기록을 조회할 권한이 없습니다.");
+          return;
+        }
+        if (runRes.status === 404) {
+          clearProtectedState();
+          setPollWarning(null);
+          setError("해당 실행 기록을 찾을 수 없습니다.");
+          return;
+        }
+        if (!runRes.ok) {
+          if (background) {
+            setPollWarning("실시간 상태 갱신에 일시적으로 실패했습니다. 다음 주기에 다시 시도합니다.");
+          } else {
+            clearProtectedState();
+            setError("실행 상태를 조회할 수 없습니다.");
+          }
+          return;
+        }
+        const runJson = (await runRes.json()) as unknown;
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        if (!isHarnessRunSnapshot(runJson) || runJson.run_id !== runId) {
+          if (background) {
+            setPollWarning("실시간 상태 응답을 검증하지 못해 이전 상태를 유지합니다.");
+          } else {
+            clearProtectedState();
+            setError("실행 응답을 검증할 수 없습니다.");
+          }
+          return;
+        }
+        setRun(runJson);
+        setPollWarning(null);
+
+        if (permsRes.ok) {
+          const permsJson = (await permsRes.json()) as {
+            records?: PermissionRecord[];
+            events?: PermissionActivityEvent[];
+            events_truncated?: boolean;
+          };
+          if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+          setPermissions(Array.isArray(permsJson.records) ? permsJson.records : []);
+          setPermissionEvents(Array.isArray(permsJson.events) ? permsJson.events : []);
+          setPermissionsTruncated(permsJson.events_truncated === true);
+          setPermissionsError(null);
+        } else {
+          setPermissions([]);
+          setPermissionEvents([]);
+          setPermissionsTruncated(false);
+          setPermissionsError("권한 및 활동 기록을 조회할 수 없습니다.");
+        }
+
+        const revData = (await revRes.json().catch(() => null)) as {
+          published?: boolean;
+          revisions?: RevisionEntry[];
+        } | null;
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        if (!revRes.ok || !revData || !Array.isArray(revData.revisions)) {
+          setRevisions([]);
+          setSelectedRevision(null);
+          setPublication(classifyPublication({ status: revRes.status, data: revData }, null, null, runId, null));
+          return;
+        }
+        setRevisions(revData.revisions);
+        if (revData.published === false || revData.revisions.length === 0) {
+          setSelectedRevision(null);
+          setPublication({ state: "unpublished", label: "아직 게시되지 않음" });
+          return;
+        }
+        setSelectedRevision((prev) =>
+          prev !== null && revData.revisions!.some((r) => r.revision === prev) ? prev : revData.revisions![0].revision,
+        );
+        setRevisionsVerifiedSeq((s) => s + 1);
+      } catch {
+        if (!controller.signal.aborted && seq === loadSeqRef.current) {
+          if (background) {
+            setPollWarning("실시간 상태 갱신 중 일시적인 네트워크 오류가 발생했습니다. 다음 주기에 다시 시도합니다.");
+          } else {
+            clearProtectedState();
+            setError("실행 조회 중 오류가 발생했습니다.");
+          }
+        }
+      } finally {
+        if (guardRef.current.leave(controller)) {
+          void loadRun();
+        }
+      }
+    },
+    [runId, clearProtectedState],
+  );
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+    guardRef.current.mount(controller);
+    void loadRun();
+    return () => {
+      guardRef.current.unmount(controller);
+      controller.abort();
+    };
+  }, [loadRun]);
+
+  React.useEffect(() => {
+    if (selectedRevision === null || revisionsVerifiedSeq === 0) return;
+    const rev = selectedRevision;
+    const controller = new AbortController();
+    setPublication(null);
+    async function loadPublished() {
+      const base = `/api/harness/runs/${encodeURIComponent(runId)}/report/revisions/${rev}/published`;
+      try {
+        const [jsonRes, mdRes] = await Promise.all([
+          fetch(`${base}/json`, { credentials: "omit", signal: controller.signal }),
+          fetch(`${base}/markdown`, { credentials: "omit", signal: controller.signal }),
+        ]);
+        const jsonBody = jsonRes.ok
+          ? ((await jsonRes.json().catch(() => null)) as Record<string, unknown> | null)
+          : null;
+        const mdText = mdRes.ok ? await mdRes.text() : null;
+        if (controller.signal.aborted) return;
+        setPublication(
+          classifyPublication(
+            { status: 200, data: { published: true, revisions: [{ revision: rev }] } },
+            { status: jsonRes.status, data: jsonBody },
+            { status: mdRes.status, text: mdText },
+            runId,
+            rev,
+          ),
+        );
+      } catch {
+        if (!controller.signal.aborted) setPublication({ state: "read_error", label: "조회 오류" });
+      }
+    }
+    void loadPublished();
+    return () => {
+      controller.abort();
+    };
+  }, [runId, selectedRevision, revisionsVerifiedSeq]);
+
+  const outcome = run ? classifyRunOutcome(run) : null;
+  const isLive = Boolean(run && !run.is_terminal && isLiveRunStatus(run.status));
+
+  React.useEffect(() => {
+    if (!isLive) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      timer = setTimeout(async () => {
+        await loadRun({ background: true });
+        if (!cancelled) schedule();
+      }, 3000);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [isLive, loadRun]);
+
+  return (
+    <div className="flex flex-1 flex-col gap-4">
+      <header className="sticky top-0 z-10 flex flex-wrap items-center gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+        <SidebarTrigger className="-ml-1" />
+        <Button asChild variant="ghost" size="icon" className="size-7" aria-label="작업 목록으로 돌아가기">
+          <Link href="/function/tasks">
+            <ArrowLeftIcon />
+          </Link>
+        </Button>
+        <h1 className="min-w-0 flex-1 truncate font-semibold text-sm">{run?.job_id ?? "하네스 실행 상세"}</h1>
+        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{runId}</code>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setRefreshToken((t) => t + 1);
+            void loadRun();
+          }}
+        >
+          <RefreshCwIcon />
+          새로 고침
+        </Button>
+      </header>
+
+      <div className="grid gap-4 px-4 lg:px-6">
+        {error && (
+          <Alert variant="destructive">
+            <AlertTitle>조회 불가</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        {pollWarning && (
+          <Alert>
+            <AlertTitle>실시간 갱신 주의</AlertTitle>
+            <AlertDescription>{pollWarning}</AlertDescription>
+          </Alert>
+        )}
+
+        {run && (
+          <>
+            <Card>
+              <CardHeader>
+                <CardTitle>{run.objective}</CardTitle>
+              </CardHeader>
+              <CardContent className="grid gap-2 text-sm">
+                <div className="flex flex-wrap gap-3">
+                  <span>
+                    상태: <Badge variant={run.read_error ? "destructive" : "outline"}>{statusLabel(run.status)}</Badge>
+                  </span>
+                  {run.stop_reason && (
+                    <span>
+                      종료 사유: <code>{run.stop_reason}</code>
+                    </span>
+                  )}
+                  {outcome && (
+                    <span>
+                      목표 판정:{" "}
+                      <Badge variant={outcome.code === "achieved" ? "default" : "secondary"}>{outcome.label}</Badge>
+                    </span>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+
+            <HarnessIntentGraphCard key={runId} runId={runId} isLive={isLive} refreshToken={refreshToken} />
+
+            <Card>
+              <CardHeader>
+                <CardTitle>권한 및 재신청 기록</CardTitle>
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                {permissionsError ? (
+                  <Alert variant="destructive">
+                    <AlertTitle>권한 기록 조회 오류</AlertTitle>
+                    <AlertDescription>{permissionsError}</AlertDescription>
+                  </Alert>
+                ) : permissions.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">기록된 권한 거부 또는 재신청 이력이 없습니다.</p>
+                ) : (
+                  <ul className="grid gap-2 text-sm">
+                    {permissions.map((perm, idx) => {
+                      const fmt = formatPermissionStatus(perm);
+                      return (
+                        <li
+                          key={`${perm.status}-${perm.denial_seq ?? idx}`}
+                          className="rounded border p-2.5 grid gap-1"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant={fmt.approved ? "default" : "secondary"}>{fmt.label}</Badge>
+                            {perm.reason_code && <code>{perm.reason_code}</code>}
+                            {perm.intent_ids.length > 0 && (
+                              <span className="text-xs text-muted-foreground">
+                                인텐트: {perm.intent_ids.join(", ")}
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {permissionEvents.length > 0 && (
+                  <div className="grid gap-1.5 border-t pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-medium text-xs text-muted-foreground">독립 작업 및 권한 이벤트</h3>
+                      {permissionsTruncated && <Badge variant="outline">일부만 조회됨</Badge>}
+                    </div>
+                    <ul className="grid gap-1 text-xs">
+                      {permissionEvents.map((ev) => (
+                        <li key={ev.seq} className="flex flex-wrap items-center gap-2 font-mono">
+                          <span>#{ev.seq}</span>
+                          <Badge variant="outline">{ev.event}</Badge>
+                          {ev.intent_id && <span>intent={ev.intent_id}</span>}
+                          {ev.worker_run_id && <span>worker={ev.worker_run_id}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle>게시 보고서</CardTitle>
+                {revisions.length > 0 && selectedRevision !== null && (
+                  <NativeSelect
+                    value={String(selectedRevision)}
+                    onChange={(event) => {
+                      setPublication(null);
+                      setSelectedRevision(Number(event.currentTarget.value));
+                    }}
+                  >
+                    {revisions.map((rev) => (
+                      <NativeSelectOption key={rev.revision} value={String(rev.revision)}>
+                        리비전 {rev.revision}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                )}
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                {publication === null && <p className="text-sm text-muted-foreground">게시 보고서 불러오는 중…</p>}
+                {publication?.state === "unpublished" && (
+                  <p className="text-sm text-muted-foreground">{publication.label}</p>
+                )}
+                {publication?.state === "read_error" && (
+                  <Alert variant="destructive">
+                    <AlertTitle>{publication.label}</AlertTitle>
+                    <AlertDescription>게시 리비전의 판정 또는 보고서를 검증할 수 없습니다.</AlertDescription>
+                  </Alert>
+                )}
+                {publication?.state === "published" && (
+                  <div className="grid gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <Badge>리비전 {publication.revision}</Badge>
+                      <Badge variant="outline">{publication.outcomeLabel}</Badge>
+                      <code className="text-xs">{String(publication.settlement.id)}</code>
+                    </div>
+                    <pre className="overflow-x-auto rounded-md border bg-muted/30 p-3 text-xs whitespace-pre-wrap">
+                      {publication.markdown}
+                    </pre>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

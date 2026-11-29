@@ -1,6 +1,6 @@
 # Inspect a standalone run database
 작성 일시: 2026-11-24 17:22 KST (UTC+09:00)
-수정 일시: 2026-11-26 15:32 KST (UTC+09:00)
+수정 일시: 2026-11-27 06:34 KST (UTC+09:00)
 
 보고서 게시자는 공개 리비전의 JSON·Markdown 바이트를 실행 DB에 기록한다.
 운영자는 종료된 DB나 일관된 백업 사본을 이 CLI로 조회한다. `export`는 새 판정을 계산하지 않고 저장된 리비전의 바이트를 그대로 반환한다.
@@ -37,6 +37,10 @@ python -m base_harness.run_db_cli export ./case.db --revision 0 --format md > re
   An empty page has a `null` cursor.
 - **revisions** returns `revisions` in publication order, with the latest ID in
   `current_revision` (`null` if none has been published). Revision `0` is a valid ID.
+  For an approval archive, the response includes `schema_version` equal to `2` and
+  each row includes `decision_id`, `json_sha256`, and `markdown_sha256`. The
+  command checks the registered metadata and head. For example, a damaged registration
+  exits `1` with `run-db: revision_unreadable` on standard error and empty standard output.
 - **export** writes the exact published bytes to standard output, including original line
   endings. `--format` accepts `md` or `json` (default); omit `--revision` for the current report.
 

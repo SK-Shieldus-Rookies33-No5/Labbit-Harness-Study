@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from jsonschema import Draft202012Validator
 
 from base_harness.config import ToolLimits
@@ -11,6 +12,7 @@ from base_harness.tools.builtin.file_download.observed import (
     TraversalProfile,
     evaluate_observed,
 )
+from base_harness.tools.builtin.file_download.surface import file_download_find_candidates_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, Verdict
 
@@ -59,7 +61,9 @@ def test_observed_authenticated_download_is_planned_and_reviewed():
     )
     planned = specs["file_download_plan"].handler(args, context)
     assert not planned.is_error
-    requests = json.loads(planned.content)["requests"]
+    plan_data = json.loads(planned.content)
+    requests = plan_data["requests"]
+    assert plan_data["required_http_evidence_count"] == 1 + len(requests)
     assert requests[1]["url"].endswith("/attachments/..%2Fnormal.pdf")
     assert all(item["auth_context_id"] == "auth-1" for item in requests)
 
@@ -206,6 +210,176 @@ def test_configured_target_generates_bounded_probes_for_observed_parameter():
         "root:",
         ":0:0:",
     }
+
+
+@pytest.mark.parametrize("omitted_step", [1, 3])
+def test_omitted_observed_step_is_error_without_finding_then_full_retry_can_verify(
+    omitted_step,
+):
+    profile = TraversalProfile("/etc/passwd", max_depth=2, expected_markers=("root:", ":0:0:"))
+    store = TransactionStore()
+    specs = {
+        tool.name: tool
+        for tool in default_tools(store, ToolLimits(), file_download_profile=profile)
+    }
+    args = {
+        "baseline_transaction_id": "seed",
+        "mutation_location": "query",
+        "parameter": "resource",
+    }
+    url = "https://example.test/download?resource=report.pdf"
+    for worker, omit in (("worker-1", omitted_step), ("worker-2", None)):
+        seed = _record("seed", url)
+        seed["run_id"] = worker
+        store.add(worker, seed)
+        context = ToolContext(worker, "plan", frozenset({"seed"}))
+        planned = specs["file_download_plan"].handler(args, context)
+        assert not planned.is_error
+        requests = json.loads(planned.content)["requests"]
+        ids = ["seed"]
+        for index, request in enumerate(requests, 1):
+            if index == omit:
+                continue
+            record = _record(f"http-{index}", request["url"])
+            record["run_id"] = worker
+            if index == len(requests) - 1:
+                record["response"]["body"]["text"] = "root:x:0:0:root:/root:/bin/sh"
+            store.add(worker, record)
+            ids.append(record["transaction_id"])
+        result = specs["file_download_verify"].handler(
+            {"transaction_ids": ids}, ToolContext(worker, "verify", frozenset(ids))
+        )
+        if omit is not None:
+            assert result.is_error and result.findings == ()
+            assert json.loads(result.content)["error"] == "incomplete_download_plan"
+        else:
+            assert not result.is_error
+            assert result.findings[0].verdict is Verdict.FAIL
+
+
+def test_conclusive_download_verification_skips_equivalent_attachment_in_same_run():
+    profile = TraversalProfile("/etc/passwd", max_depth=1, expected_markers=("root:", ":0:0:"))
+    store = TransactionStore()
+    specs = {
+        tool.name: tool
+        for tool in default_tools(store, ToolLimits(), file_download_profile=profile)
+    }
+    first = "https://host.test/api/items/11111111-1111-4111-8111-111111111111/download?folder=/uploads/&resource=first.png"
+    second = "https://host.test/api/items/22222222-2222-4222-8222-222222222222/download?folder=/uploads/&resource=second.jpg"
+    store.bind_worker("worker-1", "planner-run", "first")
+    store.bind_worker("worker-2", "planner-run", "second")
+    seed = _record("seed", first)
+    store.add("worker-1", seed)
+    first_ctx = ToolContext("worker-1", "find", frozenset({"seed"}))
+    assert json.loads(
+        specs["file_download_find_candidates"].handler(
+            {"transaction_ids": ["seed"]}, first_ctx
+        ).content
+    )["candidates"]
+    args = {
+        "baseline_transaction_id": "seed",
+        "mutation_location": "query",
+        "parameter": "resource",
+    }
+    planned = specs["file_download_plan"].handler(args, first_ctx)
+    assert not planned.is_error
+    requests = json.loads(planned.content)["requests"]
+    ids = ["seed"]
+    for index, request in enumerate(requests, 1):
+        cid = f"http-{index}"
+        record = _record(cid, request["url"])
+        if index == 3:
+            record["response"]["body"]["text"] = "root:x:0:0:root:/root:/bin/sh"
+        store.add("worker-1", record)
+        ids.append(cid)
+    verified = specs["file_download_verify"].handler(
+        {"transaction_ids": ids}, ToolContext("worker-1", "verify", frozenset(ids))
+    )
+    assert verified.findings[0].verdict is Verdict.FAIL
+
+    duplicate = _record("second-seed", second)
+    duplicate["run_id"] = "worker-2"
+    store.add("worker-2", duplicate)
+    second_ctx = ToolContext("worker-2", "find", frozenset({"second-seed"}))
+    found = json.loads(
+        specs["file_download_find_candidates"].handler(
+            {"transaction_ids": ["second-seed"]}, second_ctx
+        ).content
+    )
+    assert found["candidates"] == []
+    assert found["rejected"] == [
+        {"transaction_id": "second-seed", "reason": "equivalent_surface_already_verified"}
+    ]
+    assert specs["file_download_plan"].handler(
+        {**args, "baseline_transaction_id": "second-seed"}, second_ctx
+    ).is_error
+
+    different_auth = _record("other-auth", second, auth_id="another-user")
+    different_auth["run_id"] = "worker-2"
+    store.add("worker-2", different_auth)
+    auth_ctx = ToolContext("worker-2", "find", frozenset({"other-auth"}))
+    assert json.loads(
+        specs["file_download_find_candidates"].handler(
+            {"transaction_ids": ["other-auth"]}, auth_ctx
+        ).content
+    )["candidates"]
+
+    different_shape = _record("other-shape", second + "&mode=preview")
+    different_shape["run_id"] = "worker-2"
+    store.add("worker-2", different_shape)
+    shape_ctx = ToolContext("worker-2", "find", frozenset({"other-shape"}))
+    assert json.loads(
+        specs["file_download_find_candidates"].handler(
+            {"transaction_ids": ["other-shape"]}, shape_ctx
+        ).content
+    )["candidates"]
+
+
+def test_review_does_not_cover_later_download_attachment():
+    from base_harness.tools.builtin.file_download.coverage import (
+        VerifiedDownloadSurfaces,
+        surface_keys,
+    )
+
+    store = TransactionStore()
+    store.bind_worker("worker-1", "planner-run", "first")
+    store.bind_worker("worker-2", "planner-run", "second")
+    first = _record(
+        "first", "https://host.test/items/11111111-1111-4111-8111-111111111111/download?file=a.png"
+    )
+    second = _record(
+        "second", "https://host.test/items/22222222-2222-4222-8222-222222222222/download?file=b.jpg"
+    )
+    second["run_id"] = "worker-2"
+    store.add("worker-2", second)
+    coverage = VerifiedDownloadSurfaces()
+    coverage.mark(store, "worker-1", *surface_keys(first, "query", "file"), "REVIEW")
+    tool = file_download_find_candidates_tool(store, coverage)
+    result = tool.handler(
+        {"transaction_ids": ["second"]}, ToolContext("worker-2", "find", frozenset({"second"}))
+    )
+    assert json.loads(result.content)["candidates"]
+
+
+def test_pass_covers_only_checked_selector_and_never_another_run():
+    from base_harness.tools.builtin.file_download.coverage import (
+        VerifiedDownloadSurfaces,
+        surface_keys,
+    )
+
+    store = TransactionStore()
+    store.bind_worker("worker-1", "first-run", "first")
+    store.bind_worker("worker-2", "first-run", "second")
+    store.bind_worker("worker-3", "other-run", "third")
+    url = "https://host.test/download?folder=/uploads/&resource=report.pdf"
+    record = _record("seed", url)
+    coverage = VerifiedDownloadSurfaces()
+    coverage.mark(store, "worker-1", *surface_keys(record, "query", "resource"), "PASS")
+    route, resource = surface_keys(record, "query", "resource")
+    _, folder = surface_keys(record, "query", "folder")
+    assert coverage.covered(store, "worker-2", route, resource)
+    assert not coverage.covered(store, "worker-2", route, folder)
+    assert not coverage.covered(store, "worker-3", route, resource)
 
 
 def test_configured_target_without_matching_content_is_review():

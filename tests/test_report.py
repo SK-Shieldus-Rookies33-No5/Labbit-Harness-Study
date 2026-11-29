@@ -87,6 +87,32 @@ def test_json_korean_and_pretty_format() -> None:
     assert '\n  "schema_version": 2,' in text
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("runs/run-1.jsonl", "runs/run-1.jsonl"),
+        ("/fixture/private/run-1.jsonl", "run-1.jsonl"),
+        (r"C:\fixture\private\run-1.jsonl", "run-1.jsonl"),
+        (r"\\fixture\private\run-1.jsonl", "run-1.jsonl"),
+        ("../private/run-1.jsonl", "run-1.jsonl"),
+        (r"..\private\run-1.jsonl", "run-1.jsonl"),
+        ("", ""),
+    ],
+)
+def test_public_log_path_matches_markdown_and_preserves_report_v2(path: str, expected: str) -> None:
+    run = replace(result(), log_path=path)
+    rendered = JsonReporter().render(run)
+    data = json.loads(rendered)
+    markdown = MarkdownReporter().render(run)
+    schema_path = Path(__file__).parents[1] / "schemas" / "report-v2.schema.json"
+    Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(data)
+    assert data["run"]["log_path"] == expected
+    assert data["summary"] == {"total": 4, "PASS": 1, "FAIL": 2, "REVIEW": 1}
+    assert f"| 로그 경로 | {expected} |" in markdown.splitlines()
+    assert "private" not in rendered and "private" not in markdown
+    assert run.log_path == path
+
+
 def test_markdown_order_and_content() -> None:
     reporter = MarkdownReporter()
     assert isinstance(reporter, Reporter)
@@ -100,12 +126,12 @@ def test_markdown_order_and_content() -> None:
         "completed",
         "runs/run-1.jsonl",
         "양호 PASS | 1",
-        "취약 FAIL | 2",
+        "FAIL 판정 수 (Finding verdict 집계) | 2",
         "확인 필요 REVIEW | 1",
         "call-1 — 응답 확인",
         "판단 근거",
         "설정 수정",
-        "모델 최종 답변",
+        "## 모델 최종 응답\n\n모델 최종 답변",
     ):
         assert content in text
     assert "정상적으로 완료되지" not in text
@@ -178,6 +204,26 @@ def test_markdown_warning(reason: StopReason) -> None:
     assert "연결 실패" in text
 
 
+@pytest.mark.parametrize(
+    ("reason", "final_text", "section"),
+    [
+        (StopReason.OUTPUT_TRUNCATED, "응답 일부", "## 부분 응답 · 출력 한도 도달\n\n응답 일부"),
+        (
+            StopReason.OUTPUT_TRUNCATED,
+            "",
+            "## 부분 응답 · 출력 한도 도달\n\n보관된 응답 텍스트 없음",
+        ),
+        (StopReason.MAX_STEPS, "", "## 마지막으로 받은 응답\n\n보관된 응답 텍스트 없음"),
+    ],
+)
+def test_markdown_labels_abnormal_response(
+    reason: StopReason, final_text: str, section: str
+) -> None:
+    text = MarkdownReporter().render(replace(result(), stop_reason=reason, final_text=final_text))
+    assert section in text
+    assert "## 모델 최종 응답" not in text
+
+
 def test_zero_findings() -> None:
     empty = replace(result(), findings=())
     assert json.loads(JsonReporter().render(empty))["summary"] == {
@@ -217,7 +263,7 @@ def test_write_reports(tmp_path: Path) -> None:
 def test_worker_markdown_embeds_only_matching_stored_masked_http(tmp_path: Path) -> None:
     finding = replace(
         result().findings[0],
-        evidence=(EvidenceRef("call-1", "stored", "/response/body/text", "observed"),),
+        evidence=(EvidenceRef("call-1", "stored", "/response/body/text", "<b>관측</b>"),),
     )
     run = replace(result(), findings=(finding,))
     transactions = tmp_path / "transactions.jsonl"
@@ -232,12 +278,12 @@ def test_worker_markdown_embeds_only_matching_stored_masked_http(tmp_path: Path)
         "request": {
             "method": "POST",
             "url": "https://example.test/a?api_key=secret-key&safe=1",
-            "body": {"text": '{"password":"request-secret","ok":true}'},
+            "body": {"text": '{"password":"request-secret","sample":"UNRELATED-REQUEST"}'},
         },
         "response": {
             "status": 201,
             "reason": "Created",
-            "body": {"text": "<script>alert(1)</script> observed", "truncated": True},
+            "body": {"text": "LEFT <b>관측</b> RIGHT", "truncated": True},
         },
     }
     transactions.write_text(
@@ -248,16 +294,56 @@ def test_worker_markdown_embeds_only_matching_stored_masked_http(tmp_path: Path)
     ].read_text(encoding="utf-8")
     assert markdown.index("- 판정: PASS") < markdown.index("- 저장된 HTTP 증거:")
     assert r"POST https://example.test/a?api\_key=\[masked\]&amp;safe=1 → 201 Created" in markdown
-    assert "근거 필드 /response/body/text:" in markdown
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in markdown
-    assert "(수집 중 잘림)" in markdown
-    for secret in ("secret-key", "request-secret", "foreign.test", "<script>"):
+    assert (
+        "근거 필드 /response/body/text: 공개 기록에서 확인 · &lt;b&gt;관측&lt;/b&gt; (수집 중 잘림)"
+        in markdown
+    )
+    for secret in (
+        "secret-key", "request-secret", "foreign.test", "<b>", "LEFT", "RIGHT", "UNRELATED-REQUEST",
+    ):
         assert secret not in markdown
 
 
 def test_worker_markdown_marks_missing_stored_http() -> None:
     text = MarkdownReporter().render(result())
     assert "call-1: 저장된 HTTP 기록 없음" in text
+
+
+def test_worker_markdown_treats_same_run_duplicate_transaction_as_ambiguous(tmp_path: Path) -> None:
+    finding = replace(
+        result().findings[0],
+        evidence=(
+            EvidenceRef("dup", "duplicate", "/response/body/text", "SUBMITTED-DUPLICATE"),
+            EvidenceRef("unique", "single record"),
+            EvidenceRef("missing", "missing", "/response/body/text", "SUBMITTED-MISSING"),
+        ),
+    )
+    run = replace(result(), findings=(finding,))
+    rows = [
+        {
+            "run_id": owner, "transaction_id": txid,
+            "request": {"method": "GET", "url": "https://example.test/"},
+            "response": {"status": 200, "body": {"text": body}},
+        }
+        for owner, txid, body in (
+            (run.run_id, "dup", "DUP-FIRST"),
+            ("foreign", "unique", "FOREIGN-ROW"),
+            (run.run_id, "dup", "DUP-SECOND"),
+            (run.run_id, "unique", "UNIQUE-BODY"),
+            (run.run_id, "dup", "DUP-THIRD"),
+        )
+    ]
+    transactions = tmp_path / "transactions.jsonl"
+    transactions.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    markdown = write_reports(run, tmp_path / "out", transactions_path=transactions)[
+        "markdown"
+    ].read_text(encoding="utf-8")
+    assert "dup: 저장된 HTTP 기록 없음 (거래 ID 중복)" in markdown
+    assert "missing: 저장된 HTTP 기록 없음" in markdown
+    assert "응답 본문: UNIQUE-BODY" in markdown
+    for marker in ("DUP-FIRST", "DUP-SECOND", "DUP-THIRD", "FOREIGN-ROW",
+                   "SUBMITTED-DUPLICATE", "SUBMITTED-MISSING"):
+        assert marker not in markdown
 
 
 def test_markdown_shows_reason_quote_and_follow_ups() -> None:
@@ -274,7 +360,57 @@ def test_markdown_shows_reason_quote_and_follow_ups() -> None:
     )
     text = MarkdownReporter().render(replace(result(), findings=(finding,)))
     assert "- 판정: REVIEW (SUSPECTED_UNCONFIRMED)" in text
-    assert "    - 인용 `/response/body/text`: syntax \\| error" in text
+    assert "    - 제출 인용 (저장 기록 없음) `/response/body/text`: syntax \\| error" in text
     assert "- 부족한 증거:\n  - 정상 기준 응답" in text
     assert "- 후속 확인:\n  - 기준 요청 수집" in text
     assert "- 한계:" not in text
+
+
+def test_worker_markdown_qualifies_sqli_boolean_fail_and_keeps_report_v2_json() -> None:
+    schema_path = Path(__file__).parents[1] / "schemas" / "report-v2.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    finding = Finding(
+        check="sqli",
+        verdict=Verdict.FAIL,
+        title="Boolean-only blind SQL injection differential",
+        target="http://localhost/items?id=1",
+        rationale="Three stable true/false predicate differentials reproduced.",
+        evidence=(EvidenceRef("call-1", "differential", "/response/body/text", "row-a"),),
+        reason_code="BOOLEAN_BLIND_SQLI_STABLE_TRUE_FALSE_DIFFERENTIAL",
+    )
+    run = replace(
+        result(),
+        findings=(finding,),
+        final_text="Source SQLi confirmed in db.py:12 with 0 other exposures.",
+    )
+    rendered_json = json.loads(JsonReporter().render(run))
+    Draft202012Validator(schema).validate(rendered_json)
+    assert rendered_json["summary"] == {"total": 1, "PASS": 0, "FAIL": 1, "REVIEW": 0}
+    assert (
+        rendered_json["findings"][0]["reason_code"]
+        == "BOOLEAN_BLIND_SQLI_STABLE_TRUE_FALSE_DIFFERENTIAL"
+    )
+
+    markdown = MarkdownReporter().render(run)
+    assert "| FAIL 판정 수 (Finding verdict 집계) | 1 |" in markdown
+    assert "- 판정: FAIL (BOOLEAN_BLIND_SQLI_STABLE_TRUE_FALSE_DIFFERENTIAL)" in markdown
+    assert "- 관측 근거: 증거 참조 있음 (HTTP 여부 미확인)" in markdown
+    assert "- 재검증 상태: 미기록 (단일 워커 RunResult에는 재검증 필드가 없음)" in markdown
+    assert (
+        "- 귀속·노출 확인: FAIL 판정만으로 소스 결함 귀속이나 직접 정보 노출을 확정하지 않습니다."
+    ) in markdown
+
+    stored = {"call-1": {"request": {"method": "GET"}, "response": {"status": 200}}}
+    assert "기록된 판정 사유: 불리언" in MarkdownReporter().render(run, stored)
+    for transactions in ({"call-1": {}}, {"other": stored["call-1"]},
+                         {"call-1": {**stored["call-1"], "run_id": "other"}}):
+        text = MarkdownReporter().render(run, transactions)
+        assert "HTTP 여부 미확인" in text
+        assert "기록된 판정 사유: 불리언" not in text
+    for check, verdict in (("xss", Verdict.FAIL), ("SQL-Injection", Verdict.FAIL),
+                           ("sqli", Verdict.REVIEW), ("sqli", Verdict.PASS)):
+        text = MarkdownReporter().render(
+            replace(run, findings=(replace(finding, check=check, verdict=verdict),)), stored
+        )
+        assert "귀속·노출 확인" not in text
+        assert "기록된 판정 사유: 불리언" not in text

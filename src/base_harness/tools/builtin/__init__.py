@@ -46,6 +46,8 @@ from .common.http import ProxySource, http_tools
 from .common.request_budget import NetworkRequestBudget
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
+from .file_download.coverage import VerifiedDownloadSurfaces
+from .file_download.discovery import file_download_discover_urls_tool
 from .file_download.observed import TraversalProfile
 from .file_download.plan import DownloadPlans, file_download_plan_tool
 from .file_download.surface import file_download_find_candidates_tool
@@ -98,6 +100,7 @@ __all__ = [
     "file_download_plan_tool",
     "file_download_verify_tool",
     "file_download_find_candidates_tool",
+    "file_download_discover_urls_tool",
     "http_tools",
     "read_file_tool",
     "report_finding_tool",
@@ -164,6 +167,7 @@ def default_tools(
     if xss_live_browser and xss_browser_observer is None:
         raise ValueError("xss_live_browser requires a network-confined operator observer")
     download_plans = DownloadPlans()
+    download_coverage = VerifiedDownloadSurfaces()
     return [
         *([normal_flow_tool] if normal_flow_tool is not None else []),
         *([preview_sender_tool] if preview_sender_tool is not None else []),
@@ -199,9 +203,12 @@ def default_tools(
         ),
         discover_endpoints_tool(store),
         cve_applicability_tool(store),
-        file_download_find_candidates_tool(store),
-        file_download_plan_tool(file_download_case, download_plans, store, file_download_profile),
-        file_download_verify_tool(store, file_download_case, download_plans),
+        file_download_discover_urls_tool(store),
+        file_download_find_candidates_tool(store, download_coverage),
+        file_download_plan_tool(
+            file_download_case, download_plans, store, file_download_profile, download_coverage
+        ),
+        file_download_verify_tool(store, file_download_case, download_plans, download_coverage),
         api_inventory_tool(store),
         api_verify_public_access_tool(store),
         api_verify_field_rule_tool(store),

@@ -2,17 +2,18 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from base_harness.config import Approval, PolicyConfig
+from base_harness.config import Approval, PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.policy import guard as guard_module
 from base_harness.protocols import PolicyGuard
-from base_harness.types import PolicyDecision, ToolSpec
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.types import PolicyDecision, ToolCall, ToolContext, ToolSpec, ToolStatus
 
 
 def spec(**kwargs: Any) -> ToolSpec:
@@ -366,3 +367,107 @@ def test_dynamic_get_grant_matches_raw_query_and_static_grant_keeps_path_scope()
         "http://localhost/api/items/1", max_calls=2,
     ))
     assert static.check(read, {"url": url, "method": "GET"}).allowed
+
+@pytest.mark.parametrize("seconds", [-1, 0, 1])
+def test_interactive_read_expiry_boundary_preserves_other_budget(seconds: int) -> None:
+    now = NOW + timedelta(seconds=seconds)
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("example.test",)),
+        clock=lambda: now,
+        require_http_permissions=True,
+    )
+    read = replace(SEND, name="http_request", mutating=False)
+    arguments = {"url": "http://example.test/items", "method": "GET"}
+    guard.grant_http_permission(
+        Approval("LIMITED", read.name, "GET", arguments["url"], expires_at=NOW.isoformat())
+    )
+    other = {**arguments, "url": "http://example.test/other"}
+    guard.grant_http_permission(Approval("OTHER", read.name, "GET", other["url"]))
+
+    result = guard.check(read, arguments)
+    if seconds < 0:
+        assert result == PolicyDecision.allow(approval_ref="LIMITED")
+    else:
+        assert (result.allowed, result.rule, result.approval_ref) == (False, "permission", "")
+    assert guard.check(read, arguments).rule == "permission"
+    assert guard.check(read, other) == PolicyDecision.allow(approval_ref="OTHER")
+    assert guard.check(read, other).rule == "permission"
+
+
+def test_interactive_write_still_uses_static_approval_first() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",), approvals=(LOGIN,)),
+        clock=lambda: NOW,
+        require_http_permissions=True,
+    )
+    arguments = {"url": LOGIN.url, "method": LOGIN.method}
+    assert guard.check(SEND, arguments).rule == "permission"
+    guard.grant_approval(replace(LOGIN, approval_ref="RUN", expires_at=NOW.isoformat()))
+    assert guard.check(SEND, arguments) == PolicyDecision.allow(approval_ref="A-1")
+
+
+@pytest.mark.parametrize("mutating", [False, True])
+@pytest.mark.parametrize("host", ["[2001:db8::1]", "example.test"])
+@pytest.mark.parametrize("approval_port, request_port", [("", ""), ("", ":80"), (":80", "")])
+def test_approval_url_ports_and_denials_preserve_budget(
+    mutating: bool, host: str, approval_port: str, request_port: str
+) -> None:
+    calls = []
+
+    def handler(arguments, context):
+        calls.append(arguments["url"])
+        return "done"
+
+    tool = replace(
+        SEND,
+        mutating=mutating,
+        handler=handler,
+        parameters={"type": "object", "properties": {"url": {"type": "string"}}},
+    )
+    registry = ToolRegistry()
+    registry.register(tool)
+    guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=(host,)), require_http_permissions=True)
+    guard.grant_approval(Approval("URL", tool.name, "POST", f"http://{host}{approval_port}/a"))
+    executor = DefaultToolExecutor(registry, guard, ToolLimits())
+
+    def run(url):
+        return executor.execute(
+            ToolCall("c1", tool.name, {"url": url, "method": "POST"}), ToolContext("run", "c1")
+        )
+
+    for url, rule in [
+        (f"http://{host}:81/a", "permission"),
+        (f"http://{host}:invalid/a", "url_scope"),
+        ("http://[2001:db8::1/a", "url_scope"),
+    ]:
+        result = run(url)
+        assert (result.status, result.approval_ref) == (ToolStatus.BLOCKED, "")
+        assert f"[{rule}]" in result.content
+    assert calls == []
+
+    target = f"http://{host}{request_port}/a"
+    result = run(target)
+    assert (result.status, result.approval_ref) == (ToolStatus.OK, "URL")
+    assert run(target).status is ToolStatus.BLOCKED
+    assert calls == [target]
+
+
+@pytest.mark.parametrize(
+    "invalid_url",
+    ["http://[2001:db8::1/a", "http://[2001:db8::1]:bad/a", "http://[2001:db8::1]invalid:80/a"],
+)
+def test_invalid_interactive_approval_url_blocks_without_using_other_budget(invalid_url) -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("[2001:db8::1]",)), require_http_permissions=True
+    )
+    url = "http://[2001:db8::1]/a"
+    guard.grant_http_permission(Approval("VALID", SEND.name, "GET", url))
+    guard.grant_http_permission(Approval("INVALID", SEND.name, "GET", invalid_url))
+    # The matching HEAD record shares the valid GET record's one-call budget.
+    guard.grant_http_permission(Approval("VALID", SEND.name, "HEAD", url))
+    read = replace(SEND, mutating=False)
+
+    result = guard.check(read, {"url": url, "method": "GET"})
+    assert (result.allowed, result.rule, result.approval_ref) == (False, "permission", "")
+    assert guard.check(read, {"url": url, "method": "HEAD"}) == PolicyDecision.allow("VALID")
+    assert guard.check(read, {"url": url, "method": "HEAD"}).rule == "permission"

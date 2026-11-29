@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-26 20:34 KST (UTC+09:00)
+수정 일시: 2026-11-28 23:49 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -154,6 +154,30 @@
 | 제시 3건의 sqlmap 0회 원인 | 76 attempts에 제시됐지만 호출 0회. 모델 판단 근거 기록은 없다. |
 | blind 도구 미요청 원인 | 플래너가 blind 도구 이름을 지정한 사례가 없다. 프롬프트 지침 부재인지 모델 선택인지 미확인이다. |
 
+### 11월 28일 — SQLi 노출 평가의 표본 기준과 워커 간 증거 인계가 일치하지 않는다
+
+기준 `2881597`. 플래너와 공통 워커 프롬프트는 정확한 행 수와 최대 30행을, 노출 스킬은 칼럼 수와 최대 10행을 지시했다. 기존 캡처의 출처를 인계하는 필드와 읽기 전용 참조가 보장하는 범위도 명시되지 않았다.
+
+- **인수 기준:** 승인된 메타데이터의 칼럼 수와 대표 테이블 하나의 선택 표본(운영자가 비민감 자료로 승인해 제공한 최대 10행)을 테이블 맥락으로 보고한다. 전체 행 수는 필수 항목이 아니다. SQL 구성 판정, HTTP 프로필 판정, 직접 노출, 간접 신호, 미확인 범위를 구분한다. [OWASP 예방 지침](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html#primary-defenses)과 [NIST SP 800-115 §7.3–7.4, §8.2](https://doi.org/10.6028/NIST.SP.800-115)는 각각 소스 검토와 평가 데이터 취급 근거이며, 표본 상한은 내부 기준이다.
+- **증거 인계:** 원본은 수집 워커의 실행 트래픽 저장소에 남는다. 플래너는 이전 워커 요약에서 출처 intent·워커·트랜잭션 ID를 골라 후속 작업 지시에 쓰고, 후속 워커는 배정된 읽기 전용 도구가 반환한 마스킹 사본의 출처를 대조한다. 요약 인용은 신규 캡처나 기존 Finding의 증거 갱신을 뜻하지 않는다.
+- **독립 검토:** Claude 설계 검토의 지적(직접 노출과 간접 신호 분리, 미확인 기준, 운영자 표본 승인)을 반영했다. 이후 변경분의 별도 구현 검토에서 확인한 플래너·README 표본 기준 누락과 양쪽 스킬의 참조 필드·신호 귀속 불일치를 수정했고, Claude가 최종 문구를 승인했다.
+- **검증:** Linux, Python 3.12.14에서 `.venv/bin/python -m pytest -o addopts='' -q tests/test_prompts.py tests/test_cross_worker_traffic.py` 58건 통과. 프롬프트 로드·문구 계약과 모의 HTTP 환경에서의 참조·출처 검증을 확인했다. 실제 모델의 SQLi 과제 위임과 실대상 실행은 미검증이다.
+
+### 11월 28일 — SQLi 응답 차이의 원인과 직접 노출 판정 기준 보완
+
+기준 `6e22867`. Codex GPT-6.2 Sol이 [OWASP의 이벤트 상관관계 지침](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#event-attributes), [NIST SP 800-115 §7.3–7.4, §8.2](https://csrc.nist.gov/pubs/sp/800/115/final), [MITRE CWE-89](https://cwe.mitre.org/data/definitions/89.html)를 하네스의 증거 계약과 대조했다. 기존 자료를 검토하는 워커가 HTTP 관찰, SQL 실행 원인, 직접 노출을 각각 어떤 근거로 보고할 수 있는지 [Boolean 판정 프롬프트](../../prompts/tools/sqli/blind_verdict.md)와 [증거 프롬프트](../../prompts/tools/sqli/evidence.md)에 명시했다.
+
+- **독립 검토:** Claude가 같은 기준에서 설계와 구현을 별도로 검토했다. 설계는 승인했고, 구현에는 비교 캡처·결함 경로 연결 누락 시 `미확인` 처리, DB 호출 결과와 응답 간 연결이 없을 때의 원인 미확인 처리, 읽기 전용 인용이 새 HTTP 캡처가 아니라는 표현을 요청했다. Codex가 세 항목을 반영했고 Claude가 수정본을 승인했다.
+- **검증:** Linux에서 Codex가 `git diff --check`와 `.venv/bin/python -m pytest -o addopts='' -q tests/test_prompts.py tests/test_cross_worker_traffic.py`를 실행해 통과했다(58건, 모의 HTTP). Claude의 첫 검토에서 `uv run --offline pytest -q tests/test_prompts.py`도 통과했다(33건). 실대상 원인 확인과 실제 모델이 영문 프롬프트와 한국어 스킬을 일관되게 해석하는지는 미검증이다.
+
+### 11월 28일 — SQLi HTTP 관측과 결함 확정을 Markdown에서 구분
+
+기준 `6b6830d`. Markdown의 `확정 취약점 (FAIL)`은 Finding의 `FAIL`을 전부 세므로 HTTP 차이만 기록된 SQLi 결과도 소스 결함이나 직접 노출이 확정된 것처럼 읽힐 수 있었다. 인수 기준은 기존 JSON 집계·판정값을 보존하면서, Markdown에서 `FAIL` 건수와 기록된 재검증 상태를 함께 표시하고, 증거의 종류와 미수행 사유는 구조화된 기록으로 연결할 수 있는 범위까지만 설명하는 것이다.
+
+- **표시 근거:** 수집 워커가 남긴 HTTP 응답은 Finding에 연결된 트랜잭션이나 증거 스냅샷을 통해 렌더러가 확인한다. 링크가 없거나 응답이 저장되지 않았으면 HTTP 여부를 미확인으로 표시한다. 미완료 작업의 SQLi 표시는 같은 라운드의 `sqli_proof` 작업과 `permission_denied` 기록이 확인되고 해당 작업에 SQLi Finding이 없는 경우에만 기존 행에 붙인다.
+- **독립 검토:** Antigravity의 초안에 대해 Claude는 공통 집계의 검증기 귀속, HTTP가 아닌 참조의 분류, 보조 도구 차단의 SQLi 오분류를 지적했다. Codex GPT-6 Astra가 중립적인 집계명과 구조화된 근거 확인으로 범위를 축소하고 로그 재파싱을 제거했다. Claude는 `6b6830d` 대비 수정본의 설계와 구현을 각각 승인했다. 정확히 일치하는 `sqli` 및 출처를 요구하므로 별칭이나 마스킹된 대상 차이의 경우 새 표시가 생략될 수 있다.
+- **검증:** Linux에서 `.venv/bin/python -m pytest -q -o addopts='' tests/test_auth_incomplete.py tests/test_report.py tests/test_scan.py tests/test_exports.py tests/test_reporter.py tests/test_reporter_workflow.py tests/test_revalidation.py tests/test_revision_exports.py tests/test_revision_export_limits.py tests/test_retrospective_review.py` 196건 통과. Claude의 별도 오프라인 검토 81건 통과. 합성 자료의 JSON 4종(`export-1`, `report-v2`, `rev-1`, `scan-v1`)은 기준본과 바이트 단위로 일치했다. 전체 아키텍처 검사에서 실패한 두 모듈 경계 검사는 격리한 기준본에서도 동일하게 실패했다. 전체 테스트와 실대상 실행은 미검증이다.
+
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 
 | 확인 시점 | 증상과 원인 | 수정 및 확인 범위 |
@@ -213,10 +237,1775 @@ uv run --offline python -m pytest -p no:cacheprovider \
 
 합성 저장소와 루프백 관리 서버에서 72건 통과, 계약 결정이 남은 저널 사례 1건 제외. 후속 독립 구현 검토에서 Claude는 보고서·재검증 수정과 기한 시험을 승인했다. 저널 사례는 승인 범위 밖이며 통과로 세지 않는다.
 
+### 11월 26일 — 호출자 트랜잭션에서 거래 스키마 준비
+
+설계 `3d81594`와 구현 기준 `e5126c9`를 사용했다. 거래 저장 계층의 `prepare_traffic_schema()`는 호출자가 쓰기 잠금을 잡은 연결에 기존 거래 DDL과 두 버전 값을 기록한다. `TrafficStore`는 기존 방식으로 연결과 저널을 설정하고, `BEGIN IMMEDIATE`로 잠금을 잡은 다음 호환성 검사와 스키마 준비를 실행한다. 다음 단위에서 이 루틴을 사용할 게시 호출자가 커밋과 롤백을 결정한다. [공통 게시 설계](../engineering/settlement-publication-design.md#승인-공개-거래-스키마)
+
+[테스트 전략](../engineering/test-strategy.md)과 [기존 계약 조사](../engineering/test-contract-audit.md)를 대조했다. 기존 거래 시험은 버전 및 손상 거부, 재시작 후 조회, 복합 키 유일성을 다룬다. 기존 백업 시험은 고정 보고서 바이트와 거래 ID를 분리한 SQLite에서 읽는다. 이번에는 별도 연결에서 커밋 전의 거래 스키마와 실행 행이 보이지 않는지 확인했다. 마지막 `user_version` 기록을 SQLite authorizer로 거부한 경우와 정상 준비 후 롤백한 경우 모두 분리한 DB에서 DDL과 실행 행이 사라졌다. 커밋한 DB에서는 고정 실행 행, 두 버전 값과 빈 거래 표를 읽었다. 보고서 전용 v2 DB는 `TrafficNotConfigured`와 첫 추가까지의 무변경을 보였으며, 첫 추가 후 닫힌 DB를 옮겨 고정 거래 키·내용, 리비전 0의 JSON·Markdown 바이트와 증거 참조를 대조했다. 스키마 거부 변형과 분리 조회에서 DB 바이트 보존도 확인했다. [거래 시험](../../tests/test_traffic.py) · [아카이브 시험](../../tests/test_run_db_snapshot.py)
+
+구현 작업자가 Linux x86_64에서 Python 3.12.14, SQLite 3.53.1, pytest 9.2.0으로 합성 저장소 시험을 실행했다.
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_traffic.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py
+```
+
+39건 통과. 구현 전 같은 옵션으로 처음 두 모듈을 실행했을 때는 새 루틴이 없어 4건 실패, 기존 호환 사례를 포함해 22건 통과했다. 별도 시험 프로세스에서 루틴 반환 직전에 커밋을 주입했을 때 트랜잭션 경계 시험의 정상 준비 두 사례가 `in_transaction` 단언에서 실패했고, 거부 사례는 통과했다. Ruff는 기준 커밋에도 있는 `tests/test_traffic.py`의 기존 E501 한 건을 보고했다. 승인 초기화 호출자와 재개·게시 검증, 실제 네트워크 및 전체 스위트는 이번 단위의 검증 범위 밖이다. 독립 Claude 구현 검토(task_832579378b17)는 72f68f0을 승인했고 같은 명령으로 39건 통과를 재현했다. 비차단 관찰로 다른 연결이 쓰기 잠금을 보유한 user_version=42 DB에서는 기존의 즉시 미지원 버전 오류 대신 약 5초 후 잠금 오류가 발생했다(같은 TrafficSchemaError). TEMP traffic_meta가 main 테이블을 가리는 연결에서는 main의 버전 행이 비는 사례가 있었다. 호출자의 BEGIN IMMEDIATE 보장과 main 스키마 귀속은 후속 검증 대상이다.
+
+**후속 — 거래 스키마의 `main` 귀속.** 기준은 Claude가 검토한 구현 `72f68f0`과 그 관찰을 남긴 `5998d20`이다. 저장 계층의 인수 기준은 다음과 같다.
+
+- 실제 SQLite 연결에서 TEMP 및 ATTACH에 동명 객체가 있어도 호출자의 `main`에만 거래 테이블·인덱스와 버전 값을 준비한다. `main`의 잘못된 버전은 TEMP의 정상 버전으로 가릴 수 없다.
+- 별도 연결로 커밋 전의 비가시성을 검사한다. 호출자가 커밋하면 닫힌 DB를 별도 위치에서 다시 열어 고정 행과 버전을 읽고, 롤백하면 선행 실행 행과 거래 스키마가 함께 사라진다. 두 경우 모두 TEMP와 ATTACH의 스키마·행·버전 값을 대조한다.
+- 잠금은 호출자가 `BEGIN IMMEDIATE`로 얻는다. 기존 쓰기 열기가 잠금 경합을 `TrafficSchemaError`로 전달하고, 기존 v2 보고서 및 거래를 분리한 DB에서 읽는 계약을 검증한다.
+
+`prepare_traffic_schema()`의 카탈로그·버전·필수 열 검사와 테이블·인덱스 DDL, 메타 행 기록을 `main`으로 지정했다. SQLite에서는 인덱스 이름에 붙인 스키마가 대상 테이블의 스키마도 정한다. 현행 호출자인 `TrafficStore._init_and_verify_schema()`는 저널 설정 뒤 `BEGIN IMMEDIATE`로 들어가 준비와 커밋·롤백을 맡는다. 지연 쓰기의 첫 `append()`도 쓰기 연결을 열면서 이 경로를 거치며, 거래 행을 추가할 때 별도 `BEGIN IMMEDIATE`를 얻는다. [저장 계층](../../src/base_harness/traffic/store.py) · [거래 시험](../../tests/test_traffic.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 로컬 DB로 검증했다. `72f68f0`의 소스를 별도 임시 디렉터리에 풀어 `PYTHONPATH`로 지정하고 현재 `tests/test_traffic.py`를 `-k 'schema_preparation or writable_open_requires_lock'`로 실행했다. 7건이 실패하고 5건이 통과했다. TEMP 메타만 있으면 `main`의 버전 행이 비었고, TEMP 거래 표까지 있으면 필수 열 검사에 실패했다. 잘못된 `main` 메타와 정상 TEMP 메타를 함께 둔 경우 거부가 누락됐다.
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_traffic.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py
+```
+
+수정 후 47건이 통과했다. 별도 연결에서 커밋 전 실행 행과 DDL이 보이지 않았고, SQLite authorizer로 마지막 버전 기록을 거부한 경우를 포함해 롤백 뒤 닫힌 DB를 옮겨 선행 실행 행과 거래 스키마가 사라진 것을 확인했다. 커밋 뒤에는 같은 방식으로 고정 행과 버전을 확인했다. TEMP와 ATTACH의 카탈로그·데이터·버전 및 닫힌 ATTACH 파일 바이트가 같았다. 다른 연결이 `BEGIN IMMEDIATE`를 보유하면 쓰기 열기는 SQLite `SQLITE_BUSY`를 원인으로 갖는 `TrafficSchemaError`를 반환했다. 잠금 해제 뒤에는 미지원 `user_version=42`를 거부했고 두 거부 뒤 DB 바이트를 보존했다. 버전을 복구한 DB는 다시 열렸다. 기존 v2 시험에서 분리한 DB의 보고서 바이트와 거래 증거를 대조했다. Ruff는 저장 모듈 검사에 통과했고 테스트 모듈에서는 기준에도 있던 E501 한 건을 보고했다. 전체 스위트와 후속 승인 호출자·재개·게시 경로는 실행 범위 밖이다. 이 수정의 독립 구현 검토는 Claude가 맡는다.
+
+Claude 독립 구현 검토(task_de6e5c554250)는 b246d79를 승인했다. 별도 작업 트리에서 47건 통과와 이전 소스의 관련 사례 7건 실패를 재현했다. 신뢰하지 않는 TEMP 트리거가 있는 연결에서 메타 값이 다시 바뀔 수 있고, main의 동명 뷰는 직접 호출에서 SQLite 오류로 거부된다. 새 초기화 호출자의 연결 소유권과 오류 매핑은 후속 단위에서 검증한다.
+
 ## 6. 테스트 자체의 결함과 재현 조건
 
 - **11월 24일 — 브라우저 격리 테스트의 오탐.** Chrome 실행 실패 후 Chromium으로 대체할 때 테스트가 실패한 시도도 브라우저 한 개로 셌다. 제품에서 로그인 브라우저 두 개가 열린 사건이 아니다. 성공적으로 반환된 인스턴스만 기록하고 로그인용과 캡처용이 서로 다른지 검증하도록 고쳤다. [원인과 재검증](../evidence-management/verification/auth-context-evidence-link-regression.md#마지막-실패-브라우저-실행-시도와-생성된-인스턴스의-혼동)
 - **11월 24일 — 작업 트리가 다른 테스트 결과.** 1,614개 통과·12개 실패 보고 이후 확인한 셸은 `0969ad7` 보존 작업 트리였고, 그 셸의 기본 Python은 패키지를 불러오지 못했다. 앞선 pytest가 불러온 소스는 확인되지 않았다. `81c077d`의 `src`와 인터프리터를 지정한 리비전 내보내기 모듈은 10개 모두 통과했다. 따라서 12건을 병합본 결함으로 등록하거나 이 결과만으로 전체 통과라고 쓰지 않는다.
 - **11월 25일 — 연결 상한 테스트의 순서 경합.** 서버는 응답 전송 뒤 핸들러가 끝날 때 연결 슬롯을 반환한다. 경로·마스킹 검사는 기본 서버에서 실행하고, 상한 검사는 별도 서버에서 유휴 연결의 슬롯 점유를 확인한 뒤 두 번째 연결을 연다. 수정된 테스트를 `uv run --offline python`에서 매번 새 임시 디렉터리로 직접 200회 호출했다. 실패는 0회였고, 매회 상한 1에서 503 `too_many_connections`, 상한 2에서 200을 확인했다.
+- **11월 26일 — 제어 서버 합성 수명주기 사례의 기존 실패.** `test_server_full_lifecycle_events_artifacts_and_exports`는 Artex 조회 작업 기준 `b3ab2f3`을 별도 디렉터리로 추출해 실행했을 때와 조회 변경본 모두에서 터미널 수명주기가 `failed`였다. 테스트가 기대한 값은 `completed`다. 원인은 이번 검증에서 확정하지 않았고, 나머지 회귀 결과와 분리했다. [Artex 1단계 검증 명령과 범위](../engineering/artex-readonly-stage1.md#구현-검증)
 
 새 사건은 해당 주제의 끝에 추가한다. **어떤 버전에서 누가 무엇을 관찰했는지**, 수정 후 **어떤 조건에서 무엇을 다시 확인했는지**를 구분한다. 원인을 아직 모르면 증상만 남기고, 후속 검증이 생기면 원래 기록에 연결한다.
+
+### 11월 26일 — 닫힌 승인 공개 아카이브의 거래 스키마 읽기 검증
+
+설계 `3d81594`와 `6ae6359`, 구현 기준 `4f101e3`를 적용한다. 공개 저장 계층은 동일한 읽기 스냅샷의 `main.archive.run`에 귀속되는 `main.runs.version`으로 승인 DB를 식별한다. 인수 기준은 다음과 같다. [공개 거래 설계](../engineering/settlement-publication-design.md#승인-공개-거래-스키마)
+
+- 정상 빈 승인 거래 표는 0건으로 읽는다. 닫힌 DB를 원래 폴더와 분리한 뒤 고정한 보고서 원문과 공개 거래 참조·행을 대조한다.
+- 승인 DB의 거래 버전, 필수 표·열, 순번 기본키, 거래 키의 `NOT NULL` 및 비부분 복합 고유 키가 잘못되면 직접 조회는 `TrafficSchemaError`, 도구는 `unavailable`, 구조 조회는 `revision_unreadable`을 반환한다. 거래가 없을 때도 검사를 실행한다.
+- 허용·거부 뒤 원본 DB와 사이드카의 바이트 및 디렉터리 내용을 대조한다. 명시 v2, 버전 열 없는 DB와 보고서 전용 DB의 기존 읽기 결과와 오류를 대조한다. [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+거래 저장 계층의 기존 버전·필수 열 검사를 공유하고 승인 모드에서만 구조 검사를 확장했다. 거래 검색과 단건 조회, 공개 그래프 및 아카이브 도구가 결과를 내기 전에 같은 연결의 스냅샷에서 검사한다. 상세·회고·결과·게시 헤드 요약은 스키마 오류를 `revision_unreadable`로 전달한다. 원문 내보내기는 기존 BLOB 읽기를 사용한다. 닫힌 DB를 조회하는 캡처 도구는 분리 아카이브의 기존 연결 경로에서 사이드카 생성 없이 읽었다. [거래 저장 계층](../../src/base_harness/traffic/store.py) · [공개 아카이브](../../src/base_harness/run_db.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite를 닫고 원래 디렉터리에서 옮겨 검증했다. 정상 빈 거래의 단건 조회와 검색, 고정 거래 키·공개 행·보고서 원문·공급 참조, 스키마 손상 거부, 기존 롤백 저널의 바이트 보존을 관찰했다. TEMP·ATTACH의 동명 객체는 `main` 판별을 바꾸지 않았다. HTTP 매핑은 소켓을 열지 않고 처리기를 호출해 정상 200과 손상 500 `traffic_store_unreadable`을 확인했다. 승인 규칙셋의 식별과 거래 검증을 시험하도록 리비전 본문에는 기존 조회기가 해석하는 형식을 사용했다. [합성 조회 시험](../../tests/test_approval_traffic_read.py)
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_traffic.py tests/test_run_db_snapshot.py \
+  tests/test_run_archive_tools.py tests/test_capture_graph.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_retrospective_cli.py tests/test_portable_run.py \
+  tests/test_traffic_audit_wait_reasons.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py
+```
+
+새 사례 29건이 통과했다. 기준 소스를 별도 디렉터리에 풀어 새 검증 함수의 직접 시험 두 건을 제외하고 실행했을 때 23건 실패, 4건 통과였다. 위 명령은 200건 통과와 기존 실패 한 건을 기록했다. `test_report_busy_raised_mid_read_keeps_reason[journal]`은 기준에서도 기대한 200 대신 동일한 503 응답을 재현했다. 그 사례만 제외한 재실행에서 200건이 통과했다. 변경 파일의 Ruff 검사에는 `retrospective_accounting.py`에서 기준과 동일한 기존 지적 아홉 건이 남았다. `git diff --check`는 통과했다. 승인 게시·재개·평가 가져오기, 승인 모드의 리비전 본문 계약과 전체 스위트는 후속 검증 범위다. 독립 구현 검토를 기다린다.
+
+**후속 — 실행 중과 분리 아카이브의 연결 선택.** Claude 독립 구현 검토(task_3c37270ec80c)는 `0c2badc`를 차단했다. 기준 `4f101e3`에서 실행 중 캡처 조회 도구는 `RunDB(live=True)`로 SQLite의 WAL 읽기 잠금을 사용했다. `0c2badc`는 거래 도구를 별도 `RunDB`로 열어 사이드카가 부재할 때 불변 스냅샷을 택했고, 읽기 중 체크포인트가 본체를 바꾸면 정상 조회를 `unavailable`로 반환할 수 있었다.
+
+- 실행 중 호출자는 기존 라이브 연결을 사용한다. 읽기 스냅샷을 연 뒤 독립 SQLite 연결에서 쓰기를 커밋하고 체크포인트를 시도해도 거래 목록과 그래프가 고정 입력의 결과를 반환한다.
+- 닫힌 DB의 호출자는 읽기 모드를 명시한다. 원래 위치와 분리한 DB에서 정상·거부 결과를 확인하고 기존 사이드카의 바이트와 디렉터리 내용도 대조한다.
+
+도구 등록의 기본값은 `live=True`다. 실행 중 플래너와 워커의 기존 등록은 같은 라이브 연결을 사용한다. 분리 DB의 호출자가 등록 시 `live=False`를 지정하면 거래 목록·그래프·리비전 목록은 기존 사설 스냅샷 연결에서 읽는다. 연결 모드는 호출자가 정한다. [도구 등록](../../src/base_harness/tools/builtin/run_archive.py) · [아카이브 연결](../../src/base_harness/run_db.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 로컬 합성 DB로 확인했다. 동기화한 두 사례에서 읽기 연결이 실행 ID를 조회한 직후 쓰기 연결이 변경을 커밋하고 `wal_checkpoint(TRUNCATE)`를 시도했다. 기준 `4f101e3`에서는 두 도구가 고정 거래를 반환했다. 수정 전 `0c2badc`에서는 두 도구가 `unavailable`을 반환했다. 수정 후 두 도구 모두 고정 거래를 반환했고, 조회 종료 후 커밋 내용과 체크포인트 완료를 확인했다. 분리한 정상 DB는 0건을 반환했고, 손상 DB는 `unavailable`을 반환했다. 읽기 전후 본체와 합성 잔여 WAL·SHM의 바이트, 디렉터리 항목이 같았다. [라이브 경합 시험](../../tests/test_run_archive_tools.py) · [분리 DB 시험](../../tests/test_approval_traffic_read.py)
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_run_archive_tools.py tests/test_capture_graph.py \
+  tests/test_capture_graph_review.py tests/test_traffic.py tests/test_run_db_snapshot.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_retrospective_cli.py tests/test_portable_run.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py
+```
+
+200건 통과. 변경한 Python 파일의 Ruff 검사와 `git diff --check`도 통과했다. 전체 스위트와 실제 네트워크는 검증 범위 밖이다. Claude 독립 재검토(task_8c0184a5e61c)는 b786239를 승인했다. 관련 시험 206건 통과·기존 journal 503 실패 1건을 확인했다. 실제 SQLite 경합의 capture/graph 조회가 성공했고, 닫힌 DB의 미체크포인트 WAL도 live=False에서 원본과 사이드카 변경 없이 읽었다. 운영 코드의 닫힌 DB 호출자는 이 모드를 명시해야 한다.
+
+### 11월 26일 — 승인 공개 SQLite의 백업 검증
+
+구현 기준은 `53ca652`이며 설계 승인 기준은 `3d81594`다. 백업은 `RunDB`가 소유하고 기존 보고 CLI는 그 백업 연산을 호출한다. 승인 모드의 거래 스키마 정의는 거래 저장 계층이 소유한다. [공개 거래 설계](../engineering/settlement-publication-design.md#승인-공개-거래-스키마) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+- 백업을 생성하는 `RunDB`는 복사에 사용하는 SQLite 읽기 스냅샷에서 승인 DB의 거래 스키마를 검사한다. 별도 연결의 커밋으로 원본 상태가 바뀌어도 검사 결과와 사본은 같은 시점에 속한다.
+- 운영자는 정상 빈 승인 DB, 거래가 있는 승인 DB, 기존 v2의 닫힌 백업만 빈 디렉터리에서 연다. 리비전별 JSON·Markdown 원문, 거래 키와 공개 참조를 게시 입력과 함께 별도로 보관한 값과 대조한다.
+- 손상된 승인 스키마와 미등록 테이블은 백업을 거부한다. 백업 오류 뒤 새 대상 및 임시 파일은 없고, 기존 대상의 바이트는 유지된다.
+
+`RunDB.backup()`은 기존 SQLite 읽기 트랜잭션에서 실행 ID와 테이블 허용 목록을 확인한 뒤 거래 저장 계층의 승인 스키마 검사를 호출한다. 같은 연결을 SQLite 백업의 원본으로 사용한다. 정상 사본은 `DELETE` 저널 모드로 닫은 뒤 하드 링크로 설치한다. 대상 디렉터리는 설치 전에 열고, 설치 뒤 `fsync`가 실패하면 새 링크를 제거한다. 보고 예제의 CLI 백업은 이 검사를 거친다. [`RunDB.backup()`](../../src/base_harness/run_db.py#L1285) · [보고 CLI](../../examples/04_reporting/reporter_workflow.py#L146)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. `git archive 53ca652 src prompts`로 기준 소스를 별도 디렉터리에 풀고 그 `src`를 `PYTHONPATH`에 지정해 아래 명령의 첫 테스트 모듈을 `-k backup --tb=line`으로 실행했다. 기준은 5건 실패·5건 통과였다. 승인 스키마 결손·버전 오류 세 사례는 백업이 성공했고, 보고 CLI는 오류를 반환했지만 대상 DB를 남겼으며, 디렉터리 동기화 오류도 대상 DB를 남겼다. 미등록 테이블 거부와 정상 사본 네 사례는 기준에서도 통과했다.
+
+```sh
+uv run --offline python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py
+uv run --offline ruff check src/base_harness/run_db.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+수정 후 88건 통과. 정상 승인 및 v2 파일에서 실행 ID 조회 직후 별도 쓰기 연결이 DB 버전과 리비전 1의 본문을 커밋했다. 운영자용 `run-db export`와 `RunDB`는 원래 폴더를 제거한 뒤 단독 사본에서 두 리비전의 보고서 원문을 게시 입력과 일치하게 읽었다. 공개 공급 참조와 거래 키를 대조했고, 보고서 전용 v2에서는 `TrafficNotConfigured`를 확인했다. 잘못된 승인 스키마, 미등록 테이블, 동기화 실패는 대상에 파일을 남기지 않았다. 보고 CLI의 손상 DB 거부 뒤 출력 폴더가 비었다. `RunDB.backup()`은 같은 대상에 대한 재요청을 `FileExistsError`로 거부하고 기존 백업의 바이트를 보존했다. Ruff와 `git diff --check`도 통과했다. 합성 로컬 SQLite 경로를 검증했다. 전체 스위트, 라이브 자동화, 플래너·캡처 실행 및 대상 검증은 범위 밖이다. [백업 시험](../../tests/test_approval_traffic_read.py)
+
+Claude 독립 구현 검토(`task_181d256d1626`)는 `53ca652` 위의 미커밋 소스·테스트 차이 `ee2e00c143daceed3ae96591d6d25ac3db4ed519`를 승인했다. 위 명령의 88건 통과와 기준의 5건 실패·5건 통과를 재현했다. 검증기만 별도 연결에서 실행하는 변이에서는 승인 백업 스냅샷 시험 두 건이 실패했다. 검토 의견에 따라 보고 CLI 링크와 `FileExistsError` 설명을 고쳤다. `fsync` 오류 뒤 링크 제거도 실패하면 링크 제거 오류가 먼저 전달된다. 이중 오류는 이번 검증 범위 밖이다. 거래를 포함한 명시 v2 사례는 부수 테이블이 없는 변형이다. 전체 거래 스키마를 가진 기존 아카이브의 복원은 별도 스냅샷 테스트에서 확인했다. [기존 스냅샷 시험](../../tests/test_run_db_snapshot.py)
+
+### 11월 27일 — 승인 공개 초기화의 아카이브·정산 DDL 선행 단위
+
+구현 기준은 `12dff13`, 공통 설계 승인 기준은 `3d81594`다. 공개 파일 생성에는 비공개 `approval_runs`의 내구성 있는 초기화 사건·소유 기록과 단일 생성 권한, 기존 정산·게시·거래 쓰기 차단이 필요하다. 기준에는 이 경계가 없다. 이번 단위에서 RunDB는 호출자 연결에 공개 아카이브 및 정산 DDL을 준비한다. 생성 호출자는 배포 관리 디렉터리의 정규 경로에서 배타적 생성을 수행하고, SQLite 접근 전 초기화 사건·경로·장치·inode 귀속과 사이드카를 검사해야 한다. 승인 실행기는 실행 ID, `approval-workflow-v1`, 마스킹한 공개 `objective`의 정규 UTF-8 바이트와 그 SHA-256을 비공개에 고정한다. 공개 저장은 그 값으로만 실행 행을 만들고 헤드·현재 결정·마감은 SQL `NULL`로 둔다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [승인 실행 생성](../engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출)
+
+인수 기준은 호출자가 WAL을 확인하고 `BEGIN IMMEDIATE`를 연 하나의 연결에서 빈 `main`에 아카이브·정산 DDL을 거래 DDL 및 기준 행과 함께 커밋하거나 함께 롤백할 수 있는 것이다. 호출 전후에 다른 연결로 커밋 가시성을 확인한다. 기존 카탈로그 또는 0이 아닌 SQLite 버전, 트랜잭션 없는 호출은 DDL을 준비하기 전에 거부한다. 새 DDL 경계는 파일을 직접 열지 않으며 거래·실행 행과 공개 헤드를 기록하지 않는다. 초기화만 커밋한 닫힌 파일과 백업에서 고정 기준과 미게시 상태를 대조한다. 기존 기본 v2의 닫힌 DB와 백업은 보고서 BLOB·거래 키를 입력에 대조하고, 지연 거래 준비도 검증한다. [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+`RunDB.prepare_public_schema()`는 기존 아카이브·정산 DDL 정의를 재사용해 한 문장씩 `main`에 실행한다. `Connection.in_transaction`은 트랜잭션의 존재를 확인한다. `BEGIN IMMEDIATE` 획득과 WAL 확인은 호출자의 책임이다. 합성 테스트가 승인 실행 행을 직접 준비한 뒤 거래 저장 계층의 `prepare_traffic_schema()`를 호출했다. 다른 연결은 커밋 전 카탈로그와 버전을 초기값으로 읽었고, 커밋 뒤에는 실행 ID와 거래 버전을 읽었다. 마지막 거래 버전 쓰기를 SQLite authorizer로 거부했을 때, 닫힌 DB를 옮겨 읽어 공개 및 거래 DDL과 버전이 롤백됐고 파일 헤더의 WAL 설정은 남았음을 확인했다. 기존 v2 카탈로그, 뷰만 있는 DB, 버전만 기록된 DB를 거부한 뒤 파일과 사이드카 바이트가 같았다. [준비 연산](../../src/base_harness/run_db.py#L855) · [합성 SQLite 테스트](../../tests/test_public_run_schema.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. 구현 전 동일한 신규 모듈 6건은 준비 연산 부재로 실패했다. 구현 후 아래 172건과 Ruff, `git diff --check`가 통과했다. 추가로 `git archive 12dff13 src`와 변경 소스를 각각 `PYTHONPATH`로 지정한 별도 Python 프로세스에서 같은 실행 ID, 빈 v2 기준, 리비전 0 메타데이터와 두 보고서 바이트를 저장했다. 두 닫힌 SQLite 파일 전체가 같았으며 SHA-256은 `deeb6d69bbcdb3c9326f50afa7efe7b48041bbafafa6dbbf98ebb911d3bfbb11`이었다.
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_traffic.py \
+  tests/test_objective_settlement.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/run_db.py src/base_harness/settlement.py tests/test_public_run_schema.py
+git diff --check
+```
+
+이 검증은 합성 로컬 SQLite에 한정한다. 후속 단위는 비공개 초기화 사건과 파일 소유 기록, 일반 쓰기 차단, 실제 승인 생성·재개를 구현하고 검증해야 한다. 전체 스위트와 독립 구현 검토는 이번 기록에 포함되지 않는다.
+
+Claude 구현 검토(task_fddf3a8f90a3)는 ed1b3b4의 DDL 준비에 차단 사항이 없다고 판정하고 172건 통과를 재현했다. 빈 DB에서 사용자 정의 row_factory가 버전 조회 결과의 형식을 바꾸면 거부되는 사례를 발견했다. sqlite3.Row와 사전 반환 팩토리로 수정 전 실패 2건을 재현했다. 내부 검사 커서에만 기본 튜플 형식을 적용한 뒤 연결 설정 및 트랜잭션 보존을 확인했고, 같은 관련 시험 174건과 변경 Python 파일의 Ruff 검사가 통과했다.
+
+Claude 최종 검토(task_6141cdd590df)는 d5e1903의 DDL 준비 단위를 승인했다. 관련 시험 174건과 수정 전 실패 2건을 재현했고, 별도 연결에서 미커밋 DDL이 보이지 않고 사용자 정의 행·텍스트 팩토리와 트랜잭션이 유지되는 것을 확인했다. 새 연결의 소유와 WAL·BEGIN IMMEDIATE 보장은 생성 호출자의 후속 계약이다.
+
+### 11월 27일 — 승인 공개 SQLite의 일반 거래 쓰기 차단
+
+인수 기준은 `3d81594`와 `6ae6359`의 승인 공개 거래 쓰기 계약이다. 거래 저장 계층은 공개 아카이브의 실행 ID와 연결된 규칙셋을 확인한다. 승인 아카이브에서 일반 쓰기 열기와 지연 추가는 `TrafficSchemaError("revision_schema_unsupported")`를 반환하고 원본 파일 바이트, 디렉터리 항목, 스키마, 거래·부수 행, 헤드와 공개 감사 행을 보존한다. 이미 열린 연결은 추가 트랜잭션의 쓰기 잠금에서 규칙셋을 다시 읽는다. 명시 v2와 버전 없는 기존 저장소에서는 같은 고정 거래가 저장되고, 읽기 전용 거래 조회는 계속 동작한다. [승인 공개 거래 쓰기 소유권](../engineering/settlement-publication-design.md#승인-공개-거래의-쓰기-소유권)
+
+구현 기준은 `871effe`다. `TrafficStore`는 쓰기 연결을 열기 전에 기존 읽기 경로로 규칙셋을 확인한다. 닫힌 DB는 원본을 읽고 활성 WAL은 비공개 사본에서 읽는다. 롤백 저널 DB의 WAL 전환에는 SQLite 배타 잠금을 사용한다. 스키마 준비와 거래 추가는 각각의 쓰기 트랜잭션에서 규칙셋을 다시 검사한다. 지연 쓰기가 거부되면 지연 실행 전의 읽기 뷰를 보존한다. [거래 저장소](../../src/base_harness/traffic/store.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실제 SQLite를 고정 입력으로 검사했다. 기준 소스와 프롬프트에 신규 회귀만 실행했을 때 거부와 잠금 시험 8건이 실패했고 기존 쓰기 대조 2건은 통과했다. 수정 후 아래 시험 184건이 통과했다. 초기화 직후와 게시 이후의 닫힌 DB는 거부 전후 스키마·행·원본 파일이 같았고, 활성 WAL에만 승인 전환이 커밋된 DB는 사이드카까지 바이트가 같았다. 별도 연결이 쓰기 잠금 직전 승인 전환을 커밋하면 일반 쓰기가 거부됐다. WAL 전환 중 별도 연결의 쓰기 시도는 `SQLITE_BUSY`였고 명시 v2 및 버전 없는 DB에서는 고정 거래와 부수 행이 저장됐다. 승인 규칙셋에서 v2로 돌아온 합성 입력은 지연 연결과 기존 연결에서 재시도가 성공했다. [회귀 코드](../../tests/test_approval_traffic_read.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_traffic.py \
+  tests/test_objective_settlement.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+파일 소유 기록과 새 승인 파일 초기화, 실제 승인 게시·재개·마감 연동, 네트워크 캡처, 플래너·권한 실행, 전체 테스트 스위트와 다른 플랫폼의 SQLite 잠금은 이번 검증 범위 밖이다. 고정 커밋의 Claude 독립 구현 검토는 코디네이터가 진행한다.
+
+Claude 독립 구현 검토(task_b33e300c3258)는 5fe59e9를 승인했다. 184건 통과, 기준에서 거부·잠금 8건 실패 및 v2 대조 2건 통과를 재현했다. 승인 전환 경합의 거부, 배타 잠금 해제와 재시도, 닫힌 승인 WAL의 바이트 보존을 합성 DB에서 확인했다. 비차단 관찰로 간격 없는 v2 WAL 연속 쓰기 중 직접 쓰기 열기는 60회 중 0회 성공(기준 60회 성공), 5 ms 간격에서는 60회 성공했다. 롤백 저널 경합에서는 대기 중 다른 작성자의 커밋이 지연됐다. BUSY 분류와 전체 WAL 복사 비용, 다중 프로세스·다른 파일시스템 검증은 남는다.
+
+### 11월 27일 — 승인 공개 DB의 비공개 초기화 사건과 파일 소유 기록
+
+구현 기준은 `e390a84`, 설계 기준은 `3d81594`와 `6ae6359`다. 초기화 생성기는 공개 경로를 보기 전에 비공개 DB에 고정 입력과 작업 키·세대·사건 ID를 커밋한다. 한 공개 경로의 배타 생성은 비공개 쓰기 경계에서 이루어지고, 배타적으로 만든 파일의 장치·inode를 원 생성 사건에 귀속한다. 동일 입력과 작업 키는 저장된 사건을 이어 쓴다. 상이한 입력은 기존 귀속을 유지하며, 확정 거부의 재전송은 공개 파일을 다시 검사하지 않는다. 출처 불명 파일과 안전하지 않은 경로·사이드카는 기존 바이트와 디렉터리 항목을 보존하고 같은 사건에 거부 감사 한 건만 남긴다. 일시 저장 오류는 미결 사건을 보존하고 파일 소유 커밋 전 중단은 남은 파일을 재사용하지 않는다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [초기화 사건](../engineering/settlement-approval-design.md#초기화재개-감사-사건)
+
+운영 경계가 발급한 작업 키와 실행 입력을 `ApprovalInitializationStore`가 접근 제한 디렉터리의 `approval-workflow.sqlite3`에 고정한다. 같은 실행의 초기화 작업은 `approval_runs`의 입력을 공유하고, `approval_db_operations`는 세대·사건 ID와 원 소유 사건을 연결한다. 재시도는 장치·inode와 배타 생성 시 파일에 붙인 임의 확장 속성 토큰을 비공개 기록에 대조한다. 토큰은 파일 삭제 뒤 같은 inode를 재할당받은 파일의 소유권 오인을 막는다. 바이트가 있는 소유 파일은 기존 WAL 사본과 `RunDB.identity()` 경로를 사용해 빈 SQLite인지 초기화 행 검증으로 넘길 파일인지 읽는다. 확정 거부 결과와 `approval_audit`는 같은 비공개 트랜잭션에서 커밋한다. [저장 계층](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 신규 32건을 포함한 관련 216건이 통과했다. 닫힌 비공개 DB를 원래 경로에서 옮겨 고정 입력과 파일 식별값을 대조했다. 합성 공개 SQLite의 바이트와 디렉터리 목록을 보존하며 활성 WAL의 초기화 행을 검사했다. 두 프로세스가 같은 경로의 배타 생성에 동시에 진입했을 때 소유 기록 한 건과 거부 감사 한 건이 남았다. 파일 생성과 비공개 소유 행 쓰기 직후 프로세스를 종료했을 때 미커밋 소유 기록이 사라졌고, 재시도는 최초 사건을 사용해 남은 파일을 거부했다. 결과 갱신 실패는 감사 삽입도 롤백했으며 같은 사건의 재시도로 거부 결과와 감사 한 건을 함께 확정했다. [합성 저장 시험](../../tests/test_approval_initialization.py) · [테스트 전략](../engineering/test-strategy.md)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+이 단위는 운영자 관리 로컬 디렉터리와 사용자 확장 속성을 지원하는 Linux 파일시스템에서 시험했다. 다른 플랫폼·파일시스템, 전원 손실과 배포 디렉터리 트리의 동시 이동은 미검증이다. 후속 공개 초기화는 비공개 쓰기 경계 안에서 소유권을 다시 대조하고 WAL 설정·공개 DDL·기준 행 커밋 및 등록 완료를 맡는다. 전체 공개 거래 스키마 검증과 재개, 실제 승인·접수·게시 연동, 권한 및 플래너 실행, 네트워크·캡처, 전체 테스트 스위트, Claude 구현 검토는 별도 단계다.
+
+Claude 독립 검토(task_51c358bb8bdb)는 ffb0f72를 승인했다. 관련 216건과 다중 프로세스 경합, 강제 종료, 토큰 교체·제거, 심링크, 동시 재시도의 거부 감사 한 건을 확인했다. 현 구현의 소유 토큰 경로는 사용자 확장 속성을 지원하는 Linux 전용이다. 디렉터리 부재가 영구 거부로 확정되는 문제와 xattr 미지원 시 생성 파일이 남는 문제는 후속 보완 대상으로 기록한다. 미결 성공 사건의 등록 완료 전이, 소유 파일 삭제 정책 및 비공개 DB 하드 링크 검사도 별도 확인이 필요하다.
+
+### 11월 27일 — 초기화 저장소 전제 실패와 같은 키 복구
+
+구현 기준은 `9f6c7e7`이며, `ffb0f72` 독립 검토의 재시도 지적을 다룬다. 초기화 저장소는 경로 구성요소의 부재·디렉터리 미준비, 소유 확장 속성의 읽기·쓰기 실패를 저장 오류로 호출자에게 전달한다. 공개 이름에 새 파일을 연결하기 전 오류는 기존 공개 파일과 사이드카를 보존하고 비공개 사건을 미결로 유지한다. 운영자가 저장소 전제를 복구하면 같은 작업 키·세대·사건 ID로 이어갈 수 있어야 한다. 심링크, 출처 미확인 파일과 사이드카, 커밋된 소유 토큰의 누락·불일치는 확정 거부이며, 원본을 보존하고 사건당 감사 한 건을 기록한다. 생성 경합의 승자는 한 명이어야 하며 공개 이름 연결 뒤 소유 기록을 커밋하기 전에 중단되면 미확인 파일을 보존하고 거부한다. [초기화 사건](../engineering/settlement-approval-design.md#초기화재개-감사-사건) · [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal)
+
+`ApprovalInitializationStore`는 공개 경로를 구성요소별로 열고, `ENOTDIR` 또는 `ELOOP`에서 심링크를 확인할 때만 경로 거부를 확정한다. `ENOENT`와 심링크가 확인되지 않은 `ENOTDIR`는 원래 저장 오류로 전달한다. 새 파일 예약은 사용자 확장 속성 및 `O_TMPFILE`을 지원하는 Linux 파일시스템과 `/proc/self/fd`가 필요하다. 저장소는 공개 디렉터리의 이름 없는 inode에 소유 토큰을 쓰고 동기화한 뒤 기존 대상을 덮어쓸 수 없는 링크를 만든다. 링크 전 실패는 파일 디스크립터를 닫으면 정리된다. 링크 뒤 디렉터리 동기화 또는 비공개 커밋에 실패해 파일이 남으면 후속 조회에서 커밋된 소유권을 증명할 수 없어 원본을 보존하고 거부한다. 기존 소유 파일에서 `ENODATA`는 토큰 누락으로 거부하고, `EOPNOTSUPP`나 `EIO`는 감사와 결과를 확정하지 않은 채 전달한다. 운영자는 비공개 DB의 미결 작업을 원래 키로 재시도한다. [저장 계층](../../src/base_harness/approval_initialization.py)
+
+Linux 7.3.6 x86_64의 `/tmp` tmpfs, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. 변경된 테스트를 `9f6c7e7`의 모듈에 적용했을 때 디렉터리 부재·일반 파일 가로막힘 4건은 확정 거부로, 속성 쓰기 오류 2건은 빈 공개 파일을 남겨 실패했다. 속성 읽기 오류 2건과 디렉터리 심링크 거부 대조군은 기준에서도 통과했다. 수정 후 관련 226건이 통과했다. 실제 임시 경로와 합성 SQLite로 원본 inode·바이트, 속성 값, 비공개 사건과 감사 행을 대조했다. 링크 직전 강제 종료 뒤 같은 사건으로 예약했고, 소유 커밋 직전 강제 종료 뒤에는 남은 파일을 보존하며 거부했다. 프로세스 두 개가 같은 공개 이름을 연결하는 경합에서는 한 건만 소유를 커밋했다. 링크 시점에 외부 심링크가 생긴 시험에서는 링크와 대상 바이트가 보존되고 거부 감사가 한 건이었다. [합성 저장 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -c 'import subprocess,pytest; import base_harness.approval_initialization as m; source=subprocess.check_output(["git","show","9f6c7e7:src/base_harness/approval_initialization.py"]); exec(compile(source,"9f6c7e7:approval_initialization.py","exec"),m.__dict__); raise SystemExit(pytest.main(["-o","addopts=","-q","-p","no:cacheprovider","tests/test_approval_initialization.py","-k","unavailable_public_directory or failed_owner_attribute or symlink_in_directory_chain"]))'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+확장 속성 미지원과 I/O 오류는 주입으로 검증했다. 다른 파일시스템, 전원 손실 및 배포 디렉터리 트리의 동시 이동은 미검증이다. 공개 DB 등록 완료와 WAL 연동은 후속 단위다. 독립 설계·구현 검토는 코디네이터가 배정한다.
+
+Claude 독립 검토(task_e86c2791787f)는 d6755e3의 설계와 구현을 각각 승인했다. 기준 6건 실패·3건 통과와 수정 후 226건 통과를 재현했다. tmpfs·btrfs의 합성 시험에서 공개 이름 연결 전 실패는 같은 키로 복구했고, 연결 후 동기화 실패·소유 커밋 전 강제 종료는 잔여 파일 보존과 거부로 끝났다. procfs 부재는 링크 오류 주입으로만 시험했다. 실제 미지원 파일시스템, 원격 파일시스템과 전원 손실은 미검증이다.
+
+### 11월 27일 — 소유 파일의 공개 초기화 저장 연산
+
+구현 기준은 `2722a6d`이고 선행 소유 예약의 승인 기준은 `d6755e3`이다. 인수 기준은 비공개 저장소가 같은 작업 키와 고정 입력, 사건, 경로, 열린 파일과 경로의 장치·inode, 토큰 및 사이드카를 다시 확인한 경우에만 공개 쓰기를 시작하는 것이다. WAL 확인 뒤 하나의 `BEGIN IMMEDIATE`에서 공개 아카이브·정산·거래 스키마와 기준 행을 커밋한다. 독자는 다른 연결에서 커밋 전에는 초기화 행을 볼 수 없고, 커밋 뒤 닫힌 공개 DB를 원래 폴더와 분리해 실행·규칙셋·공개 기준 바이트 및 해시, 비어 있는 헤드·현재 결정·마감과 거래 표를 확인할 수 있어야 한다. 경로와 소유 거부는 공개 파일·사이드카를 보존하며 비공개 감사 한 건을 남긴다. 저장 장애 뒤에는 같은 사건을 재시도할 수 있고, 이미 커밋된 공개 DB는 DDL을 다시 실행하지 않은 채 재개 검증으로 넘긴다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+저장소 전용 `ApprovalInitializationStore._initialize_public()`은 `acquire()`가 커밋한 소유 예약을 사용한다. 비공개 쓰기 경계 안에서 소유와 고정 입력을 검증하고, 빈 공개 파일의 WAL을 확인한 뒤 기존 `RunDB.prepare_public_schema()`와 `prepare_traffic_schema()`에 같은 쓰기 연결을 넘긴다. 공개 기준 행은 비공개에 고정한 공개 UTF-8 바이트와 해시에서 생성한다. 초기화 커밋 직후와 재전송 모두 `resume_validation_required`를 반환하고 비공개 상태는 `pre_registration`이다. 재전송은 기존 읽기 전용 스냅샷과 원본 파일 헤더로 공개 기준 및 WAL을 확인한다. 확정 거부와 감사는 같은 비공개 트랜잭션에 기록한다. 예약 누락이나 상이한 호출 입력은 공개 파일 접근 전에 저장소 호출 오류로 반환한다. [저장 코드](../../src/base_harness/approval_initialization.py) · [합성 저장 시험](../../tests/test_approval_initialization.py)
+
+Linux 7.3.6 x86_64의 `/tmp` tmpfs, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 아래 시험 245건이 통과했다. 기준 소스를 테스트 프로세스에 로드하면 새 사례 19건은 저장 연산 부재로 실패한다. 수정 후 별도 연결에서 커밋 전 사용자 카탈로그와 SQLite 버전이 비어 있었고, 닫힌 공개 파일을 원래 디렉터리 및 비공개 자료와 분리해 고정 기준 바이트·해시와 빈 포인터·거래를 대조했다. 초기화에는 보고 리비전이 없어 분리 조회에서 미게시를 확인했다. 교체된 inode·토큰·사이드카·스키마 및 커밋된 비WAL DB 거부에서는 보호 파일과 감사 행을 대조했다. 교체가 SQLite 연결 직전에 일어난 경우 두 파일 바이트가 같았다. WAL 확인 거부, SQLite DDL·COMMIT 거부, 다른 프로세스의 쓰기 잠금, WAL 확인 직후와 공개 커밋 전후의 강제 종료를 주입했다. 미커밋 상태의 동일 사건 재시도는 초기화를 커밋했고, 커밋된 WAL의 재전송은 공개 쓰기 연결 없이 DB와 사이드카 바이트를 보존했다.
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+별도 Python 프로세스에서 `git archive 2722a6d src`와 변경 `src`를 각각 `PYTHONPATH`에 지정해 같은 `fixed-v2-run`, 빈 규칙, 고정 리비전 0 메타데이터와 두 보고서 바이트를 저장했다. 두 닫힌 v2 SQLite 파일과 보고서 바이트가 같았고 파일 SHA-256은 `e9b2d64dde0e11f415923c365d773e1ed4e93578da78460a58e7377052da1ad1`이었다.
+
+운영 전제는 저장소에서 관리하는 로컬 경로와 생성 중 외부 노출을 막는 호출자다. Python SQLite 연결은 파일 이름을 사용하므로 경로·fd·토큰 재검사는 동시 경로 이동이나 저장소 경계 밖 작성자에 대한 배타적 보호를 보장하지 않는다. 전체 재개 검증과 일반 정산·게시 쓰기 가드가 남아 외부 런타임 연결 및 등록 완료 전이는 보류했다. 전원 손실과 다른 파일시스템, 전체 스위트, 실제 승인 실행·접수·게시 및 독립 Claude 검토는 미검증이다.
+
+### 11월 27일 — WAL 전환 도중 중단된 공개 초기화의 재시도
+
+Claude는 `ef44103`에서 SQLite 진행 콜백이 `PRAGMA journal_mode=WAL` 도중 프로세스를 종료하면 0바이트 본체와 512바이트 롤백 저널이 남고, 동일 키가 `publication_projection_mismatch`로 확정되는 것을 확인했다. 인수 기준은 전환 중단 뒤 같은 사건으로 초기화를 재시도하고 이전 사건이 확정 거부된 실행의 다음 세대에서도 복구하는 것이다. 소유 본체에 남은 일반 비어 있지 않은 저널은 0바이트·4096바이트 본체 모두 대기로 분류하고, 교체되거나 연결된 사이드카는 원본을 보존한다. 확정 거부와 대기 뒤 비공개 감사·사건 상태를 각각 대조한다. [공개 파일 생성과 WAL](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+초기화 저장소는 소유·경로·장치·inode·토큰·사이드카를 대조한 0바이트 파일의 WAL 전환에 연결 로컬 `journal_mode=MEMORY`를 사용한다. 메모리 모드 반환 뒤 소유와 경로가 그대로인지 다시 확인하고 WAL 모드가 확인된 뒤에만 기존 `BEGIN IMMEDIATE`와 스키마·공개 기준 트랜잭션을 실행한다. 이미 페이지가 있는 파일의 WAL 전환은 기존 모드를 사용한다. 소유가 확인된 본체에 일반 비어 있지 않은 롤백 저널이 있으면 초기화·예약 조회 모두 기존 `rollback_journal_present` 대기를 반환하며, 감사와 사건을 미결로 유지한다. 소유 증명이 없는 저널의 처리는 저장소 소유자가 맡는다. 파일·사이드카가 사전에 검증한 상태와 달라지면 공개 쓰기 전에 중단한다. 심링크·하드 링크와 확인된 손상은 기존 거부를 따르고, 기존 확정 거부의 재전송에는 같은 사건을 반환한다. 공개 초기화가 이미 커밋된 WAL은 기존 읽기 전용 사본으로 재생한다. [저장 코드](../../src/base_harness/approval_initialization.py) · [합성 저장 시험](../../tests/test_approval_initialization.py)
+
+Linux 7.3.6 x86_64의 `/tmp` tmpfs, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. `ef44103` 모듈로 새 사례를 실행해 5건 실패·5건 통과를 확인했다. 진행 콜백의 세 번째 호출에서 종료한 두 세대 모두 0바이트 본체와 512바이트 저널을 남기고 확정 거부됐다. 수정 후 같은 콜백에서 두 세대 모두 0바이트 본체만 남겼으며, 여섯 번째 콜백에서는 4096바이트 WAL 본체가 남았다. 각 재시도는 동일 키·사건·본체 inode·토큰으로 기준 바이트와 해시를 커밋했다. 기존 모드에서 남긴 0바이트 본체와 512바이트 저널, 4096바이트 본체와 4616바이트 저널은 원본 보존, 대기, 감사 추가 0건을 확인했다. 시험이 생성한 저널을 소유자 역할로 별도 경로에 보존한 뒤 같은 키로 진행했다. 교체품·심링크·하드 링크와 메모리 모드 직후 도착한 저널도 바이트를 보존했다. 관련 255건, Ruff와 `git diff --check`가 통과했다.
+
+```sh
+.venv/bin/python -c 'import subprocess, pytest; import base_harness.approval_initialization as m; source = subprocess.check_output(["git", "show", "ef44103:src/base_harness/approval_initialization.py"]); exec(compile(source, "ef44103:approval_initialization.py", "exec"), m.__dict__); raise SystemExit(pytest.main(["-o", "addopts=", "-q", "-p", "no:cacheprovider", "--tb=short", "tests/test_approval_initialization.py", "-k", "wal_pragma_process_exit or owned_rollback_residue or replaced_or_linked_journal or rechecks_sidecars_after_memory_mode"]))'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_traffic.py tests/test_objective_settlement.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+전원 손실, 다른 SQLite 빌드와 파일시스템, 경로 교체가 모든 재검사 사이에서 동시에 일어나는 경우, 전체 스위트와 수정본의 독립 Claude 검토는 미검증이다. 기존 운영 저널의 출처 판정과 제거는 저장소 소유자의 영역이다. 전체 재개 검증과 등록 완료 및 외부 런타임 연동은 후속 단위다.
+
+Claude의 9번째 독립 검토는 `60fb226`을 비차단 승인했다. 진행 콜백 1902개 중단점에서 재시도를 확인하고 관련 255건 통과를 재현했다. 0바이트 본체 옆의 빈 `-journal`은 기존대로 확정 거부되며 비차단 관찰 사항이다.
+
+### 11월 27일 — 승인·평가 공개 SQLite의 일반 v2 쓰기 제한
+
+아카이브·정산 저장 계층은 SQLite의 쓰기 잠금에서 저장한 실행과 규칙셋을 대조한다. 인수 기준은 초기화만 된 파일과 게시된 두 새 모드 파일에서 v2 초기화·수신·정산·정정·일반/요약/후속 보고 및 터미널 게시 묶음을 `revision_schema_unsupported`로 거부하는 것이다. 보호 대상은 기존 경로와 사이드카 바이트, SQLite 카탈로그, 기준·감사·수신증·결정·종료 이벤트, 헤드와 두 보고서 BLOB이다. 허용 대조군은 무정산 첫 보고서, 명시 v2의 정산·정정과 분리한 과거 DB의 조회다. 기존 정산 시험은 정정의 원본 보존과 독립 복원을 다루며, 기존 승인 거래 시험의 모드 판별·쓰기 잠금 대조를 재사용한다. [공개 게시 설계의 v2 쓰기 제한](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한) · [기존 계약 조사](../engineering/test-contract-audit.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `60fb226`이며 독립 승인 문서 커밋은 `3133791`이다. 승인 거래 가드의 `main.archive`와 `main.runs` 판별을 재사용한다. `SettlementStore`는 시작·수신·정산·정정의 같은 쓰기 잠금에서 판별하고 시작 DDL도 그 트랜잭션에서 실행한다. `_write_engine_reports()`와 `TrafficReporter` 후속 보고는 `RunDB.initialize()`를 통해 모드 전환·DDL 전에 차단된다. `RunDB.publish()`·`publish_summary()`·직접 `publish_correction()`은 헤드·요약 이력·정정 부모의 조기 반환보다 먼저 판별한다. 매니저의 큐 취소·완료·실패 폴백이 사용하는 `publication()`은 쓰기 묶음에 들어가기 전에 거부를 전달한다. 쓰기 연결 전에 기존 읽기 전용 아카이브 경로로 미체크포인트 WAL을 검사하며 실제 쓰기 잠금 안에서 다시 확인한다. v2의 DELETE→WAL 전환은 잠금을 유지하면서 진행한다. 저장된 새 규칙셋을 식별하는 범위의 계약이며, 알려진 규칙셋이 손실된 새 모드의 재개 검증과 정식 새 모드 게시기는 별도 단위다. [아카이브](../../src/base_harness/run_db.py) · [정산](../../src/base_harness/settlement.py) · [공유 판별](../../src/base_harness/traffic/store.py) · [오프라인 저장 시험](../../tests/test_v2_write_guard.py)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. `git archive 60fb226 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령의 `tests/test_v2_write_guard.py`만 실행하면 50건 실패·3건 통과다. 수정 후 관련 333건 및 Ruff와 `git diff --check`가 통과했다. 두 새 모드와 두 게시 상태에서 보호 파일 전체를 대조하고, 감사·종료 이벤트 증가 0과 기존 보고서 원문을 확인했다. 별도 연결이 쓰기 잠금 직전에 새 규칙셋을 커밋하면 거부됐고 잠금 뒤 WAL 전환 순간의 경쟁 쓰기는 `SQLITE_BUSY`였다. 이미 종료된 작성자의 미체크포인트 WAL에만 저장된 새 규칙셋은 원본 DB·WAL·SHM의 변경 없이 차단됐다. 허용 대조군은 정상 v2 무정산·요약·후속 보고와 명시 v2 정산·정정 및 닫힌 분리 파일의 조회를 검증했다. 기존 승인 거래 조회 픽스처는 승인 게시가 완료된 합성 행을 SQL로 준비한다. [거부와 허용 대조](../../tests/test_v2_write_guard.py) · [기존 승인 조회 픽스처](../../tests/test_approval_traffic_read.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_traffic.py \
+  tests/test_objective_settlement.py tests/test_retrospective_accounting.py \
+  tests/test_portable_run.py tests/test_planner_round_diagnostics.py
+.venv/bin/ruff check src/base_harness/run_db.py src/base_harness/settlement.py \
+  src/base_harness/traffic/store.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+별도 Python 프로세스의 `PYTHONPATH`에 기준과 수정 소스를 각각 지정해 같은 `fixed-v2-run`, CSV, 고정 시계, 최초 보고서와 정정을 저장했다. 조회한 리비전 0·1의 메타데이터·JSON·Markdown 및 결정 행을 바이트 단위로 대조했고 두 결과의 직렬화 SHA-256이 `9ec8762e7200e1876b95afd2de3954b815e71c585c002d6acfca416cf2880c07`로 같았다. 두 프로세스에서 새로 쓴 SQLite 컨테이너의 전체 해시는 달랐다. 저장 경계가 기존 아카이브의 미해결 롤백 저널을 만나면 기존 읽기 경계의 대기를 반환한다. 이 단위의 합성 시험은 로컬 SQLite와 기존 스크립트 대조에 한정했다. 실제 대상·제공자, 다른 파일시스템, 전체 스위트, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `2ef5007`을 비차단 승인했다. 직접 `RunDB.append_events()`와 `append_revalidation()`이 `approval-workflow-v1`·`reviewed-evidence-v1`의 원본을 변경하는 사례를 재현했고 아래 단위에서 다룬다.
+
+### 11월 27일 — 공개 이벤트와 재검증의 v2 직접 쓰기 제한
+
+인수 기준은 두 새 모드의 초기화·게시 상태에서 직접 및 `publication()` 묶음 호출이 저장된 실행·규칙셋으로 판별돼 `revision_schema_unsupported`를 반환하는 것이다. SQLite 쓰기 잠금보다 앞서 별도 연결이 새 규칙셋을 커밋한 경우도 거부한다. 보호 대상은 DB·사이드카 바이트와 `public_events`, `archive.ended_at`, `public_revalidation`이다. v2의 직접 호출과 게시 묶음은 입력 이벤트·재검증 기록을 저장하고, 종료 묶음이 실패하면 같은 트랜잭션의 행과 종료 시각을 함께 롤백한다. 허용 사례의 닫힌 파일은 원래 디렉터리와 분리한 뒤 미리 정한 종료 이벤트·시각·재검증 바이트와 대조한다. [규칙셋별 쓰기 제한](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한) · [기존 계약 조사](../engineering/test-contract-audit.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `2ef5007`이다. 앱 이벤트 콜백과 `RunManager.record_events()`는 `append_events()`에 공개 이벤트를 전달한다. 정상 종료·취소·실패 경로는 `publication()`의 연결을 빌려 종료 이벤트와 결정·보고서를 함께 저장한다. 기존 재검증기의 `_record_entry()`는 DB 초기화 후 `append_revalidation()`으로 기록하고 저장이 성공하면 메모리 이력에 추가한다. 두 메서드는 기존 `_v2_write()`에서 저장된 규칙셋을 확인한 뒤 같은 SQL로 기록한다. v2의 독립 호출은 자체 트랜잭션을 사용하고, 묶음 호출은 바깥 트랜잭션에서 끝난다. 설계상 두 새 모드의 전용 쓰기는 각 게시 경계가 소유한다. [앱 이벤트 경로](../../src/base_harness/app.py#L1071) · [매니저](../../src/base_harness/engine/manager.py#L183) · [재검증 기록](../../src/base_harness/report/revalidation.py#L1317) · [저장 코드](../../src/base_harness/run_db.py)
+
+호출자가 `live=True`를 사용해도 쓰기 사전 판별은 기존 비공개 읽기 경로를 사용한다. 쓰기 사전 조회 뒤 경쟁자가 WAL에 새 규칙셋을 커밋하면 쓰기 잠금에서 다시 판별한다. 이때 새 쓰기 연결을 닫으면서 경쟁자의 커밋을 체크포인트하지 않도록 잠금 획득과 판별 동안 종료 체크포인트를 끄고, 허용된 쓰기에서는 원래 동작으로 복귀한다. 사전 조회로 거부한 WAL 파일과 실제 v2 잠금 경합에서 본체·WAL·SHM 바이트를 보존했다. 사전 조회 뒤 새 규칙셋이 WAL에 커밋된 경합에서는 본체와 WAL 바이트 및 보호 행을 보존했다. 이 경합에서 SQLite는 WAL 잠금 획득 중 SHM 읽기 표시를 바꿀 수 있다.
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 비교했다. `git archive 2ef5007 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 아래 첫 명령을 실행하면 20건 실패·14건 통과였다. 메서드만 가드에 연결했을 때는 사전 조회의 SHM 변경 4건과 경쟁 WAL의 종료 체크포인트 2건이 남았다. 수정 후 회귀 34건을 포함해 관련 234건과 Ruff, `git diff --check`가 통과했다. 초기화·게시 상태의 두 새 모드에서 직접·묶음 쓰기를 거부한 뒤 보호 파일과 원본 행을 대조했다. 이미 빌린 연결 안에서도 모드를 다시 검사하고 바깥 쓰기를 함께 롤백했다. 명시적 v2 및 무정산 v2에서 직접·묶음 쓰기가 성공했으며 원래 디렉터리에서 분리한 닫힌 DB에서 고정 종료 이벤트·시각과 재검증 바이트를 읽었다. 게시 묶음에서 오류를 주입하면 이벤트·시각·재검증·보고서가 함께 롤백됐다. [합성 회귀 시험](../../tests/test_v2_write_guard.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py -k public_entry
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_run_db_cli.py tests/test_run_db_snapshot.py \
+  tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/run_db.py tests/test_v2_write_guard.py
+git diff --check
+```
+
+다른 SQLite 빌드·파일시스템, 지속적으로 갱신되는 대형 WAL에서 이벤트마다 사전 조회하는 비용, 전체 스위트, 실제 실행기·대상·제공자 연동, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `272880f`를 비차단 승인했다. 쓰기 사전 조회를 통과한 뒤 경쟁자가 새 모드를 커밋하면 실제 WAL 쓰기 잠금 검사 중 SQLite가 기존 SHM의 읽기 표시를 갱신할 수 있다. 경쟁자가 새 모드 커밋을 체크포인트하고 연결을 닫아 사이드카가 사라진 경우, 뒤이어 열린 거부 쓰기 연결이 빈 WAL과 새 SHM을 만들어 남길 수 있다. 이 경합에서 종료 체크포인트 억제는 경쟁자의 커밋을 보존한다. 공개 초기화 재개에는 원본에서 쓰기 연결을 열지 않는 별도 보존 계약이 적용된다.
+
+### 11월 27일 — 등록 전 공개 초기화 커밋의 읽기 전용 재개 검증
+
+인수 기준은 같은 초기화 사건에 귀속된 공개 파일을 재개할 때 비공개 고정 입력, 경로·장치·inode·토큰, 원본 헤더의 WAL 값과 공개 초기화 행·스키마를 단일 안정 공개 스냅샷으로 대조하는 것이다. 등록 전에는 헤드·현재 결정·마감이 SQL `NULL`이며 공개 거래 두 표, 결정·리비전 및 기존 일반 기록은 비어 있어야 한다. 결손·불일치는 `publication_projection_mismatch`, 헤드 없는 미연결 리비전은 `publication_metadata_invalid`이고 같은 초기화 사건에 감사 한 건이 남는다. 일시 경합은 저장 오류로 반환해 같은 사건을 미결로 보존한다. 재전송과 안정된 거부·대기는 원본 DB와 기존 사이드카 바이트를 보존한다. 성공 뒤 등록 전 상태와 실행 비노출을 유지한다. 선행 합성 시험의 커밋 전후 중단과 분리 사본 확인, 승인 거래 스키마의 읽기 검증기를 대조했다. [승인 재개와 감사](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점) · [공통 게시 인수 설계](../engineering/settlement-publication-design.md#실제-sqlite-시험-설계) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+구현 기준은 `272880f`다. `ApprovalInitializationStore.acquire()`와 `_initialize_public()`의 재전송은 같은 검사 경로를 사용한다. 저장소는 비공개 초기화 입력·소유 레코드와 연결한 원본 fd에서 헤더를 읽고, 기존 불변 읽기 또는 비공개 WAL 사본에서 하나의 SQLite 읽기 트랜잭션을 연다. 아카이브·정산 스키마의 기대 정의는 기존 DDL 준비에서 가져오며 거래 스키마는 공통 승인 거래 검증기를 호출한다. 스냅샷 검증 직후 경로·토큰·본체·WAL 상태를 다시 확인한다. 읽는 중 같은 inode의 WAL 프레임이 달라지면 그 스냅샷의 성공·거부를 확정하지 않는다. 안정된 거부는 공개 읽기 연결을 닫은 뒤 미결 초기화 사건에 한 건의 비공개 감사를 남기고 확정한다. `resume_validation_required` 결과 문자열과 등록 전 상태 및 기존 재생 진입점을 유지한다. [저장소 검증](../../src/base_harness/approval_initialization.py) · [공통 거래 검증기](../../src/base_harness/traffic/store.py)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. `git archive 272880f src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행했을 때 39건 실패·15건 통과였다. 수정 후 회귀 54건이 포함된 관련 339건이 통과했다. 닫힌 초기화 커밋과 WAL에만 남은 초기화 커밋의 재전송, WAL에만 커밋된 부수 행 거부, 원본 비WAL 헤더, 스키마·기준 결손, 미연결 결정과 리비전의 오류 우선순위를 확인했다. 사본을 읽기 직전 다른 연결이 같은 WAL inode에 복구 프레임을 커밋하면 검사는 대기를 반환하고 동일 키 재시도는 성공했다. 파일 항목·바이트와 비공개 상태를 대조했다. 성공·대기는 비공개 파일 전체가 같았고 거부는 같은 사건의 결과와 감사 한 건만 남겼다. 별도 합성 SQLite에서 직전 검토의 경합도 재현했다. 경쟁자가 모드 변경을 커밋하고 마지막 연결을 닫은 뒤 거부 쓰기 연결은 빈 WAL과 32768바이트 SHM을 남겼다. [로컬 SQLite 재개 회귀](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k test_resume_
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+등록 완료·경로 공개·이미 게시된 실행의 재개는 후속 단위다. 현재 공개 파일에 초기화 흔적이 전혀 없으면 기존 미완료 생성 경계를 사용한다. 독립 Claude 검토, 전원 손실, 다른 파일시스템·SQLite 빌드, 경로 전체의 동시 교체와 전체 스위트는 미검증이다.
+
+Claude는 `911bb41`을 비차단 승인했다. 호환되는 추가 인덱스는 허용된다. WAL과 아카이브 귀속을 통과한 뒤 미연결 리비전은 기준·결정·거래 검사의 불일치보다 먼저 `publication_metadata_invalid`가 된다. 등록 전 공개 커밋을 관찰했다는 비공개 표식이 없어 초기화 흔적이 전부 소실된 동일 소유 파일은 아직 공개 초기화를 하지 않은 파일과 구분할 수 없다. 세 관찰의 기존 판별 동작을 유지한다.
+
+### 11월 27일 — 공개 초기화 검증 뒤 비공개 등록 완료
+
+인수 기준은 현재 작업 키의 고정 입력과 예약 사건, 소유 경로·장치·inode·토큰 및 공개 초기화 스냅샷을 다시 대조한 뒤에만 비공개 등록 상태와 완료 사건을 같은 커밋에 기록하는 것이다. 공개 커밋이 아직 없으면 미결 상태를 보존한다. 안정된 불일치는 같은 사건에 거부 결과와 감사 한 건을 기록하고 일시 경합은 결과를 확정하지 않는다. 동일 키 재전송은 거부나 등록 완료 결과를 공개에 다시 접근하지 않고 읽으며, 동시 호출이 등록을 중복 커밋하지 않는다. 두 DB의 커밋 전후 중단에서 공개 원본 바이트와 비공개 상태·감사를 대조한다. 등록은 저장소 내부 결과이며 운영 실행과 경로 노출은 별도다. 기존 초기화·재개·감사 중단 시험을 확인했다. [승인 생성 및 감사 계약](../engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출) · [기존 계약 조사](../engineering/test-contract-audit.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `911bb41`이다. 신규 저장 진입점 `ApprovalInitializationStore.complete_registration()`은 이미 예약한 초기화 작업 키와 그 입력을 받는다. 공개 초기화 커밋이 없으면 `empty`이며, 공개 초기화 호출을 이어갈 수 있다. 커밋이 있으면 기존 읽기 전용 스냅샷을 사용하고 비공개 쓰기 잠금에서 `registered`와 `registration_event_id`를 같은 행에 조건부로 기록한다. 공개 경로·토큰·본체·WAL을 비공개 갱신 직후 다시 대조한다. 마지막 귀속 검사가 실패하면 세이브포인트로 등록 갱신을 되돌린 뒤 원래 사건의 거부와 감사를 커밋한다. 경합이면 비공개 트랜잭션 전체를 롤백한다. 성공 뒤에는 같은 키가 비공개 결과를 읽고 다른 키로 새 초기화를 시작할 수 없다. 원 소유 사건과 최초 사건은 유지된다. 기존 비공개 SQLite v1은 잠금에서 nullable 완료 사건 열을 추가해 v2로 갱신한다. 공개 SQLite 스키마와 바이트는 재등록으로 바뀌지 않는다. [등록 코드](../../src/base_harness/approval_initialization.py) · [승인 등록 설계](../engineering/settlement-approval-design.md#승인-실행-생성과-게시-호출)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 실행했다. `git archive 911bb41 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 새 진입점 부재로 13건이 실패했다. 수정 후 관련 349건과 Ruff, `git diff --check`가 통과했다. 공개 커밋 전·후와 비공개 커밋 전·후에 자식 프로세스를 종료했고, 올바른 등록 재전송의 공개 파일·WAL·SHM과 감사 부재를 대조했다. 완료 뒤 비공개 파일을 분리하고 원 공개 경로를 옮겨도 같은 키의 확정 결과가 같았다. 동시 호출 두 건은 공개를 한 번 검사하고 같은 사건의 결과를 반환했다. 등록 갱신 직후의 본체 교체는 거부 감사 한 건을 남겼고, 같은 inode의 WAL 변경은 비공개 전체 바이트를 보존하며 미결로 남겨 동일 키로 복구했다. 두 번째 세대가 완료되면 첫 사건의 거부·감사와 원 소유 기록이 함께 보존됐다. [합성 등록 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py \
+  -k 'test_registration or test_public_initializer_retries_same_event_after_process_exit'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+등록 저장소의 비공개 잠금은 같은 접근 경계를 이용하는 호출을 직렬화한다. 최종 공개 파일 검사와 비공개 커밋 사이에서 저장소 경계를 우회하는 작성자의 동시 변경까지 두 DB에 걸쳐 원자적으로 막지는 않는다. 다른 파일시스템·SQLite 빌드, 전원 손실, 전체 스위트와 수정본의 독립 Claude 검토는 미검증이다. 실제 실행기·대상·제공자 연결과 경로 노출은 이 단위에서 다루지 않았다.
+
+Claude는 `25904b4`를 비차단 승인했다. 최종 공개 이름 대조를 토큰·WAL·롤백 저널 확인 뒤로 옮기면 이름 교체를 확인하는 구간을 줄일 수 있다는 비차단 의견을 남겼다. 저장소 밖 변경과 비공개 커밋 사이의 두 DB 원자성은 이 순서로 보장할 수 없다.
+
+### 11월 27일 — 등록 뒤 최초 게시 전의 별도 읽기 전용 재개
+
+인수 기준은 초기화 완료의 과거 결과 재전송과 별도로, 현재 등록 사건·세대·고정 입력·파일 소유를 확인한 뒤 새 재개 작업을 비공개에 커밋하는 것이다. 작업별 재개 사건은 `resume` 종류의 세대를 사용한다. 등록 전 비공개 사본이나 등록 이후 더 오래된 공개 사본은 빈 정상 재개로 통과할 수 없다. 현재 파일의 원본 WAL·공개 초기화 값·아카이브와 거래 스키마·미게시 포인터와 행은 한 공개 읽기 스냅샷에서 대조한다. 미연결 리비전과 결정은 기존 오류를 유지한다. 기존 리비전을 가리키는 헤드는 게시 상태의 별도 검증이 필요함을 반환하며 미게시 성공이나 확정 손상 감사로 기록하지 않는다. 일시 경합은 같은 작업을 미결로 유지하고 안정된 거부만 재개 사건에 한 번 감사한다. 원본 DB·사이드카 및 비공개 실행·등록·초기화 이력을 보존한다. 기존 강제 중단·감사·WAL 바이트·분리 복원 시험을 대조했다. [승인 재개 계약](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점) · [테스트 전략](../engineering/test-strategy.md) · [기존 계약 조사](../engineering/test-contract-audit.md)
+
+구현 기준은 `25904b4`다. `resume_before_publication()`은 현재 등록을 참조하는 별도 작업 키의 `resume` 사건을 먼저 저장한다. 두 번째 비공개 쓰기 경계에서 등록과 예약을 다시 대조하고 기존 공개 읽기 스냅샷을 사용한다. `unpublished_validated`는 미게시 스키마·포인터·행 검증을 마친 경우다. 귀속·기준·WAL을 통과한 헤드가 리비전 행을 가리키면 `published_validation_required`다. 이 결과에는 게시된 결정·후보·보고서에 대한 판정이 포함되지 않는다. 과거 확정 결과는 같은 키로 재전송하고, 현재 검사는 새 키로 시작한다. 비공개 SQLite v3에는 재개 사건이 참조한 등록과 재개 결과를 담는 두 열이 추가되며 v1과 v2를 잠금 안에서 갱신한다. 최종 토큰 검사 도중 파일 이름이 교체되는 시험에서 경로 확인을 마지막에 수행하면 등록을 롤백하는 것을 확인했다. [저장소](../../src/base_harness/approval_initialization.py) · [저장 경계](../engineering/settlement-publication-design.md#승인-공개-db-생성과-wal)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. `git archive 25904b4 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 16건 실패였다. 수정 후 관련 365건과 Ruff·`git diff --check`가 통과했다. 등록 전 비공개 SQLite 백업과 현재 공개 커밋의 조합은 공개 검사 전에 중단됐다. 현재 비공개 등록 옆에 동일 inode로 되돌린 초기화 전 공개 파일은 미게시 성공 대신 재개 사건 한 건으로 거부됐다. 두 번째 초기화 세대를 등록하고 이전 사건이나 다른 고정 입력으로 호출하면 새 재개 사건이 생기지 않았다. WAL 경합 뒤 동일 재개 키가 성공했고, 정상·일시 대기·게시 분기에서 공개 파일과 기존 감사가 보존됐다. 지속적 손상은 재개 사건의 감사 한 건에 귀속됐다. 등록 완료 재전송의 이벤트와 결과는 동일했다. [합성 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py \
+  -k 'test_registered_resume or test_registration_rechecks_public_name'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+이미 게시된 결과의 정합성 대조와 예약 복구, 바이트가 같은 백업 사이의 시간순서 추론, 최종 이름 검사 뒤 저장소 밖 변경, 전원 손실 및 다른 SQLite 빌드·파일시스템과 전체 스위트는 미검증이다. 실행기·대상·제공자 연동과 경로 노출은 별개이고, 수정본의 독립 Claude 검토가 남아 있다.
+
+Claude는 `ba331e3`을 비차단 승인했다. 기존 `published_validation_required`는 헤드에 해당하는 행의 존재를 확인한 뒤 반환하므로, 게시 쪽 스키마·거래·현재 결정 연결의 이상까지 걸러내는 결과로 사용할 수 없다는 후속 지적을 남겼다.
+
+### 11월 27일 — 게시된 승인 공개 아카이브의 구조와 참조 검사
+
+인수 기준은 새 재개 사건이 같은 안정 공개 스냅샷에서 허용 테이블과 아카이브·거래 스키마, 뷰·트리거 부재, 현재 헤드의 메타데이터·JSON 결정 ID와 `runs.current`·실행에 귀속된 결정 행을 대조하는 것이다. 공개 거래는 같은 실행의 공급 참조가 가리키는 행 및 정규 해시와 일치하며 부수 스크립트 표는 비어 있어야 한다. 메타데이터와 내장 결정 ID의 불일치는 결정 행 및 거래의 투영 불일치보다 먼저 거부한다. 일시 경합은 같은 사건을 미결로 남기고 확정 거부가 재개 감사에 한 번 기록된다. 정상 게시에서도 `published_validation_required`를 유지한다. 결정 본문·부모 이력, 보고서 전체 해시, 기타 증거 및 비공개 후보·예약 대조는 별도 검증이다. 기존 `RunDB` 스키마·읽기 대조와 분리 사본·재개 시험을 확인했다. [게시 검증 순서](../engineering/settlement-publication-design.md#검증쓰기커밋-확인-순서) · [조회 계약](../engineering/settlement-lookup-design.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `ba331e3`이다. 게시 헤드의 제한된 메타데이터와 JSON을 기존 구조 조회의 JSON 디코더로 읽고, 실행 ID·리비전 번호·본문 표식과 메타데이터/내장 결정 ID 및 해시 필드의 형식을 대조한다. 이어 기존 `RunDB` 허용 표 및 아카이브·정산과 승인 거래 스키마 검사를 적용하고 트리거·뷰를 거부한다. 헤드의 ID가 가리키는 같은 실행의 결정 행과 `runs.current`, 전체 공개 거래 키와 선택 리비전의 참조·정규 해시, 부수 표의 빈 상태를 확인한다. 이 경계에서 기존 작업의 재전송은 여전히 저장된 결과를 반환하며, 새 키만 현재 파일을 검사한다. 호환되는 추가 인덱스는 허용한다. [저장 검증](../../src/base_harness/approval_initialization.py) · [승인 재개 계약](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive ba331e3 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 첫 명령을 실행하면 22건 실패·3건 통과였다. 기준에서 결손 거래 표·메타, 추가 표·뷰·트리거, 다른 실행 소속 거래·헤드 결정, 스크립트 행과 결손·과거 `runs.current`가 게시 분기에 통과했다. 수정 후 관련 389건과 Ruff·`git diff --check`가 통과했다. 빈 거래와 거래가 있는 최초 게시, 정정 헤드를 허용 대조했고 보고서 원문과 원본 파일을 비교했다. 메타데이터 오류와 투영 오류를 함께 넣으면 메타데이터 코드가 먼저 반환되었다. 원본 DB·사이드카와 비공개 등록을 보존했고, 안정된 거부에는 기존 사건의 감사 한 건을 확인했다. 손상된 WAL 사본을 취한 직후 다른 연결이 결정을 고친 경우 일시 대기가 되었고 같은 사건으로 재시도했다. [합성 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py \
+  -k 'existing_publication or invalid_published_structure or published_validation_uses_one_wal_snapshot or published_head_rejects_current'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+두 보고서 전체 바이트 해시, 결정 본문·마감·과거 리비전의 부모 이력, 기타 증거 및 비공개 후보·예약 대조가 남아 있다. 다른 SQLite 빌드·파일시스템, 전체 스위트, 실제 실행기·대상·제공자 연결, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `d0e5ef8`을 비차단 승인했다. 결정의 실행 귀속 검사 대상은 선택한 헤드 결정 행이었다. 검토에서 확인한 비헤드 타 실행 결정과 `alerts`, `public_events`, `receipts`, `public_revalidation`의 행은 이 게시 분기의 검사 범위 밖이었다. 허용 목록은 그 표의 존재를 허용하며 행의 허용 여부는 승인 쓰기 계약이 정한다.
+
+### 11월 27일 — 게시 헤드의 두 보고서 BLOB 해시 대조
+
+인수 기준은 기존 읽기 전용 공개 스냅샷에서 같은 헤드 행의 JSON·Markdown을 두 SQLite BLOB으로 읽고, 입력 시 보관한 기대 원문에서 계산한 메타데이터 SHA-256과 각 저장 바이트를 대조하는 것이다. 형식이 맞는 잘못된 기대 해시, 한쪽 바이트 변조, 결손·올바르지 않은 저장 타입은 `publication_metadata_invalid`다. 결정·거래 투영 불일치가 함께 있어도 이 코드를 먼저 적용한다. 안정된 거부는 재개 사건에 감사 한 건을 남기며, WAL 경합은 사건을 미결로 두고 같은 키로 재시도한다. 정상 최초·정정의 저장 원문과 분리한 SQLite 사본의 판독을 입력 바이트와 대조한다. 결과는 `published_validation_required`를 유지한다. 결정 본문·부모 이력·부수 표의 허용 검사·비공개 후보 대조는 이 단위와 별개다. 기존 헤드 검증, 승인 백업과 원문 복원, WAL 경합 시험을 대조했다. [게시 오류 우선순위](../engineering/settlement-publication-design.md#거부와-실패-감사) · [조회 원문 계약](../engineering/settlement-lookup-design.md) · [테스트 전략](../engineering/test-strategy.md)
+
+구현 기준은 `d0e5ef8`이다. 기존 헤드 검증기가 같은 SQL 행에서 두 BLOB을 형식별 기존 크기 한도 안으로 읽고, 두 바이트 배열을 각각 해시해 메타데이터 값에 대조한다. JSON을 다시 직렬화하거나 Markdown의 줄바꿈을 바꾸지 않는다. 기존 메타데이터 오류를 유지하며 현재 결정·거래 참조를 검사하기 전에 실행한다. 기존 동일 키 재전송은 확정 기록을 반환한다. 승인 실패 감사와 접수는 비공개에 남으므로 공개 `alerts`와 v2 `receipts`에 쓰지 않는다. 일반 이벤트·공개 재검증 쓰기는 승인 모드에서 차단되며, 승인 종료 이벤트를 전달할 경우 커밋된 게시 결정을 따른다. 이번 검증은 비헤드 결정 및 해당 부수 표의 행을 변경하거나 판정하지 않는다. [헤드 검증기](../../src/base_harness/approval_initialization.py) · [승인 부수 표 경계](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 실행했다. `git archive d0e5ef8 src prompts`를 별도 디렉터리에 풀고 해당 `src`를 `PYTHONPATH`에 지정해 첫 명령을 실행하면 13건 실패·7건 통과다. 수정 후 관련 409건과 Ruff 및 `git diff --check`가 통과했다. 최초·정정 BLOB을 입력 시 UTF-8 원문과 CRLF가 포함된 바이트로 고정하고, 닫힌 파일을 빈 디렉터리에 복사한 뒤 원래 공개 경로 없이 같은 해시 판독을 수행했다. 한쪽 바이트에 공백만 더한 경우와 기대 해시만 바꾼 경우를 각각 거부했고 다른 BLOB은 고정값과 같았다. NULL과 같은 내용을 가진 TEXT 저장을 거부했다. Markdown 해시와 결정·거래가 함께 어긋나면 메타데이터 오류가 먼저였고, 안정된 거부의 재전송에서 감사 한 건과 기존 원본 바이트를 유지했다. WAL 사본 생성 뒤 다른 연결이 바이트를 복구한 경우 같은 키가 미결에서 정상 분기로 재시도되었고 감사 추가는 없었다. [회귀 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k test_head_blob
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+선택한 헤드의 두 BLOB 원문이 메타데이터의 해시와 일치하는지 확인했다. 결정 본문·마감·부모 이력·비헤드 리비전 및 기타 공개 증거, 비공개 확정 후보와의 대조, 예약·게시 쓰기·실행기·대상 연동은 후속이다. 다른 환경과 라이브 백업을 통한 복원, 전체 스위트, 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `7ff39a5`를 비차단 승인했다. 같은 DB에서 메타데이터의 해시와 BLOB을 함께 바꿔 내부 해시를 맞출 수 있다. 비헤드 이력이 손상되어도 선택한 헤드의 해시 검사는 통과할 수 있다. 헤드의 자체 해시는 독립 원본 또는 비공개 확정 후보의 대조를 대신하지 않는다.
+
+### 11월 27일 — 게시 헤드 결정 본문과 승인 마감의 대조
+
+인수 기준은 기존 읽기 전용 재개 스냅샷에서 선택 결정 행의 실행 귀속·규칙셋·기준 해시를 대조하고, 보고서에 내장된 결정과 저장 본문을 중첩 키·배열 순서·JSON 타입과 값까지 비교하는 것이다. 공개 종료·판정의 관계와 최초·정정 ID 식을 적용하고, 헤드의 마감을 `runs.cutoff` 및 정정일 때 최초 결정의 마감과 대조한다. 승인 마감을 공개 수신증 순번에 연결하지 않는다. 헤드의 메타데이터·해시 오류가 결정과 마감 투영 오류보다 우선한다. 합성 SQLite의 정상 최초·정정 및 분리 복원본에서는 보관한 바이트와 대조한다. 안정된 거부는 같은 키에서 감사 한 건으로 확정하며, WAL 변경은 같은 키로 재시도한다. 두 경로에서 공개 원본·사이드카와 비공개 등록을 보존한다. 관련 기존 헤드 해시·WAL·회고 본문 대조 시험과 저장 테스트 전략을 확인했다. 이 단계에서도 `published_validation_required`를 유지한다. 전체 부모 이력, 항목 및 비공개 후보 검증과 실행기 연결은 후속이다. [조회 계약](../engineering/settlement-lookup-design.md#게시-경계와-읽기-스냅샷) · [승인 결정 식](../engineering/settlement-approval-design.md#결정-id와-운영자-정정)
+
+구현은 기준 `7ff39a5`의 헤드 메타데이터·두 BLOB 해시 검사 뒤 같은 공개 읽기 트랜잭션에서 실행된다. 기존 회고와 엄격한 JSON 동등성 비교를 공유한다. 조회한 결정 본문의 JSON을 다시 쓰지 않으며 원본 BLOB의 직렬화도 바꾸지 않는다. 정상 최초·정정의 결정 식과 정정의 공개 참조를 확인한다. 최초 리비전에서 읽는 과거 값은 실행에 귀속된 최초 결정의 마감 연결에 한정한다. 과거 리비전의 Markdown만 바꾼 사례는 부분 검증을 통과했고, 그 최초 결정의 마감도 다르게 바꾸면 새 재개 키에서 거부했다. [저장 검증](../../src/base_harness/approval_initialization.py) · [승인 재개 계약](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 7ff39a5 src prompts`를 임시 디렉터리에 풀고 해당 `src`를 `PYTHONPATH`에 지정해 첫 명령을 실행하면 31건 실패·11건 통과다. 수정본의 같은 선택 42건과 관련 저장·조회 회귀 449건이 통과했다. 최초·정정에서 중복 키, 배열 순서·타입, 결정 규칙셋·기준·판정·ID나 마감이 달라도 헤드 해시만 맞추면 기준 구현은 일부 손상을 통과시켰다. 두 형식의 원문과 본문은 등록된 원본 및 원래 경로를 치운 닫힌 SQLite 사본에서 고정 입력과 일치했다. 최초·정정 거부에서 메타데이터 오류 우선순위, 비공개 등록과 공개 원본 바이트 보존, 동일 키 확정 결과 재전송과 단일 감사를 확인했다. 복제 직후 경쟁자가 마감을 고친 WAL에서는 미결 사건을 보존했고, 같은 키 재시도의 감사 증가는 없었다. [회귀 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k 'test_head_decision or test_head_blob_hashes_preserve'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/report/revision_view.py tests/test_approval_initialization.py
+.venv/bin/ruff check --ignore E501 src/base_harness/report/retrospective_accounting.py
+git diff --check
+```
+
+회고 파일 Ruff 실행에서는 기존 줄 길이 지적을 제외했다. 직전 리비전에 대한 실제 부모 연결과 전체 부모 이력, 비헤드 BLOB과 결정의 전체 내용, 항목별 판정 근거와 공개 증거 투영, 비공개 후보·예약 및 실행기·대상·제공자 연결은 미검증이다. 라이브 백업 복원, 다른 SQLite 빌드·파일시스템, 전체 스위트와 수정본의 독립 Claude 검토도 미검증이다.
+
+Claude는 `6912b59`를 비차단 승인했다. 그 단계는 정정 ID 식과 최초 마감만 확인하므로 직전 결정에 실제로 연결되지 않은 부모 ID를 사용해 정정 ID를 다시 계산하거나, 비달성 부모에 정정을 이어 붙여도 통과할 수 있었다. 비헤드의 보고서 원문과 결정 본문 전체도 검사하지 않았다.
+
+### 11월 27일 — 승인 정정의 부모 연결과 공개 리비전 이력
+
+인수 기준은 같은 읽기 전용 재개 스냅샷에서 헤드부터 리비전 0까지 연속된 보고서의 메타데이터·두 BLOB 해시와 같은 실행의 결정 본문을 기존 경계로 확인하는 것이다. 최초의 부모는 빈 문자열이며 각 정정은 직전 리비전에서 실제 게시한 달성 결정만 강등할 수 있다. 정정 단계에서는 부모의 종료 사실·마감·사유·항목 결정과 고정 공급을 보존한다. 승인 최초와 한 번의 정정은 허용하며, 강등한 부모에는 재정정할 수 없다. v2 조회 및 바이트 호환을 보존한다. 결손 리비전과 보고서 해시 오류는 메타데이터 오류, 결손 결정·부모 연결·비달성 부모·불변 투영 위반은 투영 오류를 따른다. 허용 원문과 손상 대조군, 분리 복원, 동일 키 재전송과 단일 감사, WAL 경합 후 재시도, 원본 파일 보존을 실제 합성 SQLite에서 비교한다. 관련 헤드·비헤드·WAL 시험과 기존 저장 테스트 전략을 확인했다. 일부 공개 정합성 검사를 통과한 뒤에도 `published_validation_required`를 유지한다. [승인 정정 계약](../engineering/settlement-approval-design.md#결정-id와-운영자-정정) · [이력 계약](../engineering/settlement-lookup-design.md#게시-경계와-읽기-스냅샷)
+
+기준은 `6912b59`다. 이전 최초 마감 전용 조회를 리비전별 보고서·본문 검증으로 대체했다. 정정 식이 맞아도 바로 앞에 실제 게시된 결정과 부모 ID가 다르거나 그 부모가 이미 미달성이면 거부한다. 결정·공급에 기록된 보존 필드를 대조하며 이력에 연결되지 않은 결정도 거부한다. 헤드 메타데이터에 적용하던 우선순위를 보존하고, 각 연결에서는 필요한 보고서의 메타데이터·해시 오류가 결정 투영 오류보다 우선한다. 앞선 연결이 이미 결정 투영 오류로 확정되면 더 오래된 본문을 읽지 않는다. [저장 검증](../../src/base_harness/approval_initialization.py)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 6912b59 src prompts`를 임시 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 집중 시험을 실행하면 14건 실패·6건 통과였다. 수정 뒤 집중 시험 20건과 관련 회귀 467건이 통과했다. 정상 최초와 최초 뒤 한 번의 정정은 각각 분리한 닫힌 파일에서도 등록할 때 보관한 두 형식과 결정 본문을 유지했다. 결손·가짜 부모, 비달성 부모, 두 번째 강등, 리비전 공백·추가 행, 과거 해시·본문 및 변경한 바이트에 맞춰 해시를 다시 기록한 보존 필드 위반을 거부했다. 고정 거부는 같은 키에서 원본을 보존하고 감사 한 건에 결속했다. WAL 사본 생성 뒤 경쟁 연결이 과거 보고서를 복구한 경우에는 미결 사건을 남겼고 같은 키 재시도에서 감사 추가 없이 부분 검증을 통과했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k published_history
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+정정 권한·메모 원문, 항목별 투영의 유효성, 비공개 후보·게시 예약, 승인 원본 대조와 실행기·대상·제공자 연결은 미검증이다. 라이브 백업 복원, 다른 SQLite 빌드·파일시스템, 전체 스위트와 수정본의 독립 Claude 검토도 미검증이다.
+
+Claude는 `21e799a`를 비차단 승인했다. 직전 리비전의 실제 부모는 확인했으나 보존 비교에 명시된 필드만 넣어, 다른 결정 필드에 있는 근거의 `flag`를 뒤집거나 새 `basis`를 추가한 정정이 통과할 수 있었다.
+
+### 11월 27일 — 승인 정정의 결정 필드 보존
+
+인수 기준은 정정으로 달라지는 새 결정 ID, 부모 참조, `assessment`, `objective_outcome`, 명세에 정한 `correction` 정보만 기존 전이 검증에서 허용하는 것이다. 그 밖의 결정 필드는 이름을 미리 열거하지 않고 중첩 키·배열 순서·값·JSON 타입을 대조한다. 이미 공개된 확장 필드는 그대로 보존할 수 있고 필드의 존재만으로 거부하지 않는다. 보고서의 생성 시각·리비전 번호처럼 결정 본문 밖에서 합법적으로 달라지는 값과 v2 정정기의 기존 사유 변경은 종전 계약을 따른다. 승인 공개 명세의 사유·판단 근거·참조 보존 요구와 모드 구분, 기존 v2 생산자와 승인 이력 시험을 확인했다. 고정 부모·정정에 대해 허용과 거부를 짝짓고, BLOB 해시를 다시 맞춘 손상도 투영 오류와 단일 감사가 되며 원본은 보존되는지 검증한다. [승인 정정 필드](../engineering/settlement-approval-design.md#결정-id와-운영자-정정) · [v2 정정 생산자](../../src/base_harness/settlement.py)
+
+기준 `21e799a`의 보존 필드 열거를 정정이 바꿀 수 있는 필드만 제외하는 비교로 바꿨다. 정정의 부모·식별자와 두 판정 값은 기존 리비전 및 전이 검사를 적용하며, `correction`에는 명세의 `kind`, `request_id`, `note_sha256` 세 키를 요구한다. 공개 근거를 담은 나머지 본문의 확장 필드는 그대로 읽고, 정정의 두 BLOB을 재직렬화하거나 원본에 기록하지 않는다. 저장소에는 별도의 승인 정정 생산자가 아직 없으며 실제 v2 정정기를 확인해 사유 변경을 허용하는 규칙셋과 구분했다. [저장 검증](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 `git archive 21e799a src prompts`를 별도 디렉터리에 풀고 그 `src`를 `PYTHONPATH`로 지정해 집중 시험을 실행했다. 확장 필드를 보존한 정상 정정 한 건은 통과했고, 플래그 반전·근거 추가·삭제·중첩 정수의 실수 변환·정정 객체의 근거 추가 다섯 건은 실패했다. 수정 후 집중 시험 6건과 관련 저장·조회 회귀 473건, Ruff 및 `git diff --check`가 통과했다. 저장 결정과 보고서 내장 결정을 동일하게 바꾸고 해시를 다시 계산한 경우도 `publication_projection_mismatch`로 거부됐다. 안정된 거부는 동일 키에서 감사 한 건을 남겼고 공개 원본·비공개 등록을 보존했다. 정상 정정의 보관 원문과 부분 검증 상태가 유지됐다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k correction_preserves_decision_fields
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+항목별 투영의 유효성, 정정 권한과 메모 원문, 비공개 후보·예약 대조 및 실행기·대상·제공자 연동은 후속이다. 전체 스위트, 다른 SQLite 빌드·파일시스템 및 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `cf4e716`을 비차단 승인했다. 후속 승인 정정 생산자는 최초 산출 결정의 `reason`을 보존해야 한다는 검토 의견을 남겼다. 정정의 `incomplete`에 맞춰 최초의 `verified`를 다시 산출하거나 v2처럼 사유를 교체하지 않는다.
+
+### 11월 27일 — 승인 게시의 항목별 공개 투영 검증
+
+인수 기준은 같은 공개 SQLite 읽기 스냅샷에서 고정 기준의 공개 `required_work`, 결정의 정렬된 항목, 보고서의 작업 레코드 키를 일치시키는 것이다. 작업 레코드의 실행·리비전·승인 요청과 참조의 타입·상태·값, 참조 봉투의 해시와 귀속 및 범위·완료·평가·검토의 공개 연결, 증거 사본 귀속·해시·인용을 대조한다. 공개된 기계적 충족과 평가·검토 값으로 `unfinished` 및 최초 결정의 판정·사유를 확인한다. 정정은 부모의 항목 근거와 최초 사유를 보존하고 작업 레코드의 리비전 번호만 바뀔 수 있다. 빈 선언과 실제 항목이 있는 정상 최초·정정, 손상된 공개 투영, 분리 복원, 오류 우선순위, 같은 키 재시도·감사·원본 보존을 SQLite로 대조한다. 공개 바이트의 일관성에서 도출할 수 없는 실제 승인·수락 시점, 평가자의 독립성 및 원본 증거 의미는 비공개 검증에 남긴다. 기존 승인 이력·복원 시험과 저장 테스트 전략을 확인했다. [승인 항목 계약](../engineering/settlement-approval-design.md#항목별-공개-결정) · [조회 계약](../engineering/settlement-lookup-design.md)
+
+기준 `cf4e716`의 재개 진입점에서 연결된 리비전의 메타데이터·해시 및 결정 본문 검사 뒤 항목 투영을 검증한다. 공개 기준 정규 바이트와 참조·증거 해시 및 귀속을 대조한다. 스코프와 완료의 공개 작업 집합, 인용의 포함 관계, 기계적 충족과 공개 평가·검토에서 확인할 수 있는 판정과 사유를 검사한다. 결손·불일치는 `publication_projection_mismatch`이며 먼저 확인한 보고서 메타데이터·해시 오류는 기존 코드를 유지한다. 정정의 최초 사유 보존을 후속 생산자 계약에 명시했다. 결과는 `published_validation_required`다. [공개 항목 검증](../../src/base_harness/report/approval_work_projection.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive cf4e716 src prompts`의 `src`를 임시 `PYTHONPATH`로 삼으면 집중 시험 17건 실패·7건 통과다. 수정본에서는 집중 시험 24건과 관련 저장·조회 회귀 497건이 통과했다. 정상 최초·정정 및 미완료를 분리 복원해 고정 보고서·결정 원문과 대조했다. 미승인 평가와 기계적 충족 뒤 검토 불일치를 허용했다. 바뀐 보고서 해시까지 다시 계산한 참조·범위·근거 손상 및 허위 판정을 거부했고, 복합 오류는 메타데이터 우선순위를 지켰다. 동일 키의 확정 거부 감사 한 건, 원본·사이드카 보존, WAL 변경 후 동일 사건 재시도의 감사 미추가를 확인했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k test_approval_work_projection
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/report/approval_work_projection.py tests/test_approval_initialization.py
+git diff --check
+```
+
+비공개 권한·접수 시점·근거 원본·평가자 독립성 및 비공개 후보·예약 대조, 부수 표의 행 검증, 공개 서비스·실행 연동과 다른 환경의 전체 시험은 미검증이다. 수정본의 독립 Claude 검토는 대기한다.
+
+Claude는 `615fb03`을 비차단 승인했다. 필수 사유를 포함하는지만 검사해 충족된 `approved` 항목에 `approval_denied`가 붙어도 통과할 수 있었다. `denied`·`expired`처럼 승인되지 않은 요청을 선택할 때 작업 레코드의 공개 요청 ID와 평가 봉투의 귀속 ID가 같은 개념인지도 구분이 필요했다.
+
+### 11월 27일 — 승인 항목 사유와 요청 식별자
+
+인수 기준은 공개 상태에서 필수이거나 모순으로 판별되는 사유만 양방향으로 대조하는 것이다. 요청 상태는 `approval_denied`와 항목의 요청 기한 `deadline_expired`, 기계적 충족 여부는 `required_work_incomplete`, 검토 상태는 `review_disagreement`와 일치해야 한다. `insufficient_evidence`는 명세의 필수 조건에서 요구하고 모든 공개 충족 조건을 만족한 경우 거부한다. 비공개 입력을 확인해야 하는 공표된 증거 오류 사유는 기존 범위에서 허용한다. 기존 승인 범위 증거와 평가·검토 봉투의 귀속을 별도로 설명하고, 미승인 작업 레코드의 새 식별자 정책은 명세와 기존 생산자가 확정한 범위를 넘겨 선택하지 않는다. 합성 최초·정정에서 정상·모순·공개 판정 불가 사유, 미승인 요청 식별자와 봉투의 경계, 동일 키 감사와 원본 보존을 대조한다. [승인 항목 및 봉투](../engineering/settlement-approval-design.md#항목별-공개-결정) · [공개 사유 계약](approval-settlement-workflow.md#공개-사유-계약)
+
+기준은 `615fb03`이다. 공개 상태가 결정하는 사유는 조건의 성립과 목록 포함을 함께 검사한다. 사본에 남은 해시가 모두 일치해도 접수되지 않은 원본의 해시 불일치나 인용 누락은 공개 조회가 판정할 수 없다. 공개 명세의 증거 오류 코드는 그 한도에서 허용한다. 현재 구현에는 승인 공개 결정 생산자가 없고 v2 정산기는 이 투영을 쓰지 않는다. 합성 호환 입력과 설계의 평가 봉투 `null` 계약을 확인해 미승인 요청 ID와 승인 범위의 수용 조건을 유지했다. 선택한 미승인 요청을 공개할 경우 상태만 남기는 현재 양식, 별도 마스킹 ID, 기존 필드의 재정의에 따른 귀속·노출·호환 영향은 승인 설계에 적었다. [검증기](../../src/base_harness/report/approval_work_projection.py) · [식별자 경계](../engineering/settlement-approval-design.md#항목별-공개-결정)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 615fb03 src prompts`의 `src`를 임시 `PYTHONPATH`로 쓰면 집중 시험 6건 실패·15건 통과다. 수정본의 집중 시험 21건과 관련 저장·조회 회귀 518건이 통과했다. 최초·정정에서 충족된 `approved`에 반려가 붙은 사례를 거부했고, 공개 입력만으로 판정할 수 없는 해시·인용 사유가 포함된 정상 이력을 허용했다. 반려·만료·취소의 작업 레코드 및 미승인 상태에서 수락한 평가 봉투의 귀속을 대조했다. 확정 거부의 동일 키 재전송과 감사 한 건, 공개 원본 바이트 보존을 확인했다. [합성 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k 'test_approval_item_reasons or test_approval_item_request_ids'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/report/approval_work_projection.py tests/test_approval_initialization.py
+git diff --check
+```
+
+미승인 요청 ID의 새 공개 정책, 사유를 입증할 비공개 기록과 실제 승인 생산자·런타임 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 재개 결과는 `published_validation_required`를 유지하고 수정본의 독립 Claude 검토를 기다린다.
+
+Claude는 `866aabb`를 비차단 승인했다. 미승인 요청의 마스킹 ID 정책은 미결이다. `work_records`의 키 호환은 현재 명세가 정한 고정 레코드 모양과 향후 필드 확장을 구분해야 한다. 항목 사유의 종료·사건 계열 코드는 기존 관용 범위가 남아 있으며 직전 변경은 공개 데이터가 직접 판별하는 조건만 강화했다.
+
+### 11월 27일 — 승인 게시 재개의 부수 표 검증
+
+인수 기준은 기존 공개 읽기 스냅샷에서 승인 감사·수락을 위한 공개 `alerts`·`receipts` 행과 별도 승인 쓰기 계약이 없는 `public_revalidation` 행을 거부하는 것이다. `public_events`는 비어 있거나 기존 공개 이벤트 저장·조회 계약에 맞는 한 건의 `engine_run_finished`를 가질 수 있다. 종료 이벤트가 있으면 종류·순번·실행 귀속과 공개 상태·종료 사유·판정·내장 결정이 실제 커밋된 결정에 연결되는지 확인한다. 최초 종료 이벤트가 있는 정정 이력을 보존한다. 승인 전용 이벤트 생산자가 아직 없으므로 특정 전달 시점, `archive.ended_at`과 이벤트 시각의 등식, 승인 이벤트의 추가 진단 필드 범위는 이 검사에서 고정하지 않는다. 일반 이벤트·재검증 v2 쓰기가 승인 모드에서 차단된다는 기존 저장 계약과 합성 복원 시험을 확인했다. 정상 최초·정정과 부수 행 손상에서 기존 메타데이터 오류 우선순위, 원본 보존, 안정된 거부의 감사 한 건과 동일 키 재전송, 일시 WAL 변경 후 재시도를 대조한다. [승인 게시](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점) · [공개 쓰기 가드](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한)
+
+기준은 `866aabb`다. 승인 게시 재개의 보고서·이력·거래 검사 뒤 같은 읽기 트랜잭션에서 세 표의 빈 상태와 종료 이벤트를 확인한다. 이벤트 JSON에 현재 문서화된 공통 공개 형태와 크기 한도를 적용하며 내장 결정은 같은 스냅샷에서 검증한 최초 또는 현재 결정에 결속한다. 이 범위는 기존 v2 저장·조회와 승인 모드 쓰기 가드를 변경하지 않는다. `work_records`의 명세상 키와 항목 사유의 종료·사건 코드 관용은 후속에 검토한다. [저장 검증](../../src/base_harness/approval_initialization.py) · [승인 재개 설계](../engineering/settlement-approval-design.md#재개와-서로-다른-백업-시점)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 866aabb src prompts`의 `src`를 임시 `PYTHONPATH`로 지정하면 집중 시험 14건 실패·7건 통과였다. 수정본에서 집중 시험 21건, 관련 저장·조회 회귀 539건, Ruff와 `git diff --check`가 통과했다. 정상 최초·정정에서 빈 이벤트 표와 정상 종료 이벤트를 허용했고, 닫힌 정정 파일을 분리한 뒤 최초 종료 이벤트와 보고서의 고정 바이트를 확인했다. 부수 표 혼입, 비종료·중복·타 실행 이벤트, 잘못된 본문·결정·판정 및 크기 초과를 거부했다. 메타데이터 오류 우선순위, 동일 키의 단일 감사, 공개 원본 보존과 WAL 수리 뒤 동일 사건 재시도를 확인했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k published_auxiliary
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py tests/test_approval_initialization.py
+git diff --check
+```
+
+승인 전용 생산자의 전달 시점·이벤트 진단 필드 공개 계약, 비공개 후보·예약 대조, 운영 실행 및 다른 SQLite 환경·전체 스위트는 미검증이다. 결과는 `published_validation_required`를 유지하고 수정본은 독립 Claude 검토를 기다린다.
+
+Claude는 `81efe17`을 비차단 승인했다. 종료 이벤트의 JSON 본문은 저장·조회 호환상 SQLite TEXT와 JSON 바이트 BLOB을 모두 읽는다. 보고서의 두 BLOB에 적용하는 저장 타입 계약을 이벤트에 그대로 적용하지 않는다.
+
+### 11월 27일 — 승인 게시 재개의 Markdown 결정 앵커
+
+인수 기준은 보고서 해시와 공개 결정·투영 검사 뒤 동일 스냅샷에 있는 Markdown에서 첫 `## ` 제목 앞의 목표 결과·판정 행과 정정 제목을 확인하는 것이다. 기존 점 목록·표 표식을 재사용하고 목표 결과와 결정 ID·평가·사유를 커밋된 결정과 대조한다. 정정의 리비전 제목은 한 번만 나타나야 하며 명세가 요구한 종류·메모 해시 표시를 그 섹션에서 확인한다. 근거·진단 본문에 있는 유사 행은 결정 헤더로 집계하지 않는다. 앵커 결손·중복 및 표시값 불일치는 `publication_markdown_invalid`다. 메타데이터·해시와 결정·투영 오류는 먼저 적용한다. 최초·정정의 정상 원문, 해시까지 맞춘 Markdown 변조, 같은 키 재전송·감사와 원본 보존 및 분리 복원을 합성 SQLite로 대조한다. 기존 v2 정정과 원문 조회의 호환을 보존한다. [공통 게시 오류 순서](../engineering/settlement-publication-design.md#거부와-실패-감사) · [Markdown 조회 계약](../engineering/settlement-lookup-design.md)
+
+기준은 `81efe17`이다. 기존 v2 정정기의 결정 헤더 범위·앵커·행 형식을 공유하고, 승인 재개에서만 반드시 존재해야 할 두 앵커의 수와 공개 결정을 대조한다. 기존 v2 저장과 원문 조회는 종전 경로를 사용한다. 정정의 종류·해시를 섹션 안에서 확인하되 명세가 정하지 않은 별도 라벨은 요구하지 않는다. 재개는 선택한 헤드와 최초의 저장 BLOB을 같은 스냅샷의 기존 크기·해시 검사에서 받아 사용한다. 원문을 저장하거나 줄바꿈을 바꾸지 않는다. [공통 표식](../../src/base_harness/report/publication_markdown.py) · [재개 경계](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite로 검증했다. `git archive 81efe17 src prompts`의 `src`를 임시 `PYTHONPATH`로 쓰면 집중 시험 14건 실패·5건 통과다. 수정본의 집중 시험 19건과 관련 저장·조회·보고서 회귀 604건이 통과했다. 기존 JSON을 유지하며 Markdown 해시까지 다시 기록한 목표 결과·결정·정정 정보 손상을 거부했다. 앵커 결손·중복과 최초 원문의 손상, 헤더 밖 진단 행과 코드 블록 양성 대조, 복합 오류 우선순위, 원본과 분리 사본의 CRLF 원문 및 동일 키 안정 거부의 감사 한 건을 확인했다. [합성 SQLite 시험](../../tests/test_approval_initialization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py -k approval_markdown
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py src/base_harness/run_db.py \
+  src/base_harness/report/publication_markdown.py tests/test_approval_initialization.py
+git diff --check
+```
+
+승인 생산자의 전체 렌더링, 범용 Markdown 구조 검증, 비공개 후보·예약 대조, 운영 실행과 이번 수정본의 독립 Claude 검토는 미검증이다. 재개 결과는 `published_validation_required`를 유지한다.
+
+Claude는 `4617228`을 비차단 승인했다. 정정이 아닌 보고서의 불필요한 정정 제목 또는 필요한 번호 외의 제목에 대해 별도 거부 규칙을 정하려면 생산자 계약의 확인이 필요하다는 비차단 의견을 기록했다. 이번 후보 검증은 기존 Markdown 검사 범위를 사용한다.
+
+### 11월 27일 — 승인 불변 후보의 저장 전 교차 검증
+
+인수 기준은 SQLite 연결 없이 최초와 정정 후보의 실제 두 보고서 바이트·인코딩 메타데이터·정규 결정 바이트·고정 실행 입력·인용 공급·선택 거래 목록을 서로 대조하는 것이다. 다음 번호, 보고서 크기, 메타데이터와 해시, 결정·투영, Markdown 순서를 적용한다. 기준과 마감, 실행·규칙셋·후보 ID 및 준비 시 전달한 부모를 확인하고 공급의 세 종류, 선택 행의 귀속과 정규 해시를 별개로 대조한다. DB의 현재 헤드·부모·실제 기존 행은 이 검사에서 조회하지 않는다. 고정 정상·거부 쌍, 한쪽만 또는 여러 표현을 함께 바꾼 입력, 오류 우선순위와 거부의 저장 부작용 0건을 합성 입력으로 확인한다. 성공은 입력 정합성을 뜻하며 후보의 부재는 승인으로 해석하지 않는다. 기존 후보 자체 검사·조회·보존 규칙을 확인했다. [공통 후보 계약](../engineering/settlement-publication-design.md#쓰기-전-독립-후보-검증) · [승인 내부 확정](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `4617228`에는 승인 재개에 사용하는 공개 검증만 있었다. 이번에는 읽기 전용 `validate_approval_publication_candidate()`를 추가하고, 기존 보고서 식별·해시, 결정, 항목·거래 및 Markdown 검사를 재사용했다. 다음 번호의 오프셋 불일치는 투영 오류로 분류하고 상한 초과는 기존 번호 초과 코드를 적용한다. 고정 공급은 최종 JSON과 엄격한 JSON 동등성으로 비교한다. 선택 거래의 키와 `record_json` 정규 해시는 공급 참조로 확인한다. 독립 비교값이 없는 기타 공개 열은 저장 가능 타입을 검사한다. 고정 입력 자체의 출처·실제 마감·공개 DB와의 일치는 후속 저장 경계의 책임이다. [후보 경계](../../src/base_harness/approval_candidate.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 32건이 통과했다. 정상 최초·정정과 빈 공급을 허용했고, 후보 부재, 형식 초과, 메타데이터·정규 본문·공급과 선택 행 손상을 거부했다. JSON과 그 해시 및 둘 이상의 후보 값을 같이 바꾼 사례도 독립 기준·마감·참조와 맞지 않으면 거부했다. 합성 비공개·공개 SQLite에 센티널을 둔 뒤 연결을 차단하고도 검사 결과와 원본 파일 바이트가 유지되는지 확인했다. 관련 회귀 첫 실행은 635건 통과와 기존 v2 보고서 동시성 시험의 `TrafficStoreBusy` 한 건이었고, 재실행에서는 636건이 통과했다. 해당 동시성 시험을 `git archive 4617228 src prompts`에서 따로 실행한 3회는 통과했다. Ruff와 `git diff --check`도 통과했다. [후보 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider tests/test_approval_candidate.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_approval_traffic_read.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_reporter.py::test_report_history_run_id_validation_query_masking_and_concurrent_revisions
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_candidate.py tests/test_approval_candidate.py
+git diff --check
+```
+
+비공개 후보 레코드 확정·실패 감사·예약, 담당 생산자가 고정한 입력과 승인 원본의 대조, 공개 쓰기 및 운영 실행 연동은 미검증이다. 기존 게시 재개는 `published_validation_required`를 유지한다. 다른 SQLite 환경·전체 스위트와 수정본의 독립 Claude 검토는 미검증이다.
+
+Claude는 `5e487e7`을 비차단 승인했다. 후보 검증은 JSON 생성 시각과 메타데이터를 대조하며 Markdown 생성 시각의 표시를 별도로 대조하지 않는다. 승인 렌더러·생산자 연결에서 확인할 경계로 남긴다.
+
+### 11월 27일 — v2 동시 보고서의 쓰기 전 WAL 경합
+
+Claude의 독립 반복에서 `test_report_history_run_id_validation_query_masking_and_concurrent_revisions`는 `3133791` 0/80, `2ef5007` 4/80, `4617228` 5/80 실패였다. 두 v2 작성자가 SQLite 쓰기 잠금에서 직렬화되기 전에 `_check_v2_write_destination()`의 비공개 WAL 스냅샷이 불안정하면 `TrafficStoreBusy`로 종료했다.
+
+인수 기준은 같은 v2 파일의 일시적인 스냅샷 경합과 실제 쓰기 잠금을 기존 잠금 대기 한도 안에서 처리하고, 경쟁자가 게시한 리비전 순서와 두 보고서의 바이트를 보존하는 것이다. 지속 경합은 유한한 대기 오류로 끝난다. WAL에만 커밋된 두 새 모드 및 검사 뒤 모드 전이는 기존 가드로 거부하고, 확인 전 쓰기 연결로 원본이나 사이드카를 바꾸지 않는다. 검사 뒤 전이의 SQLite 잠금 효과는 기존 SHM 관찰 범위 안에서 확인한다. 지속 롤백 저널과 파일 교체를 정상 경합의 성공으로 처리하지 않는다. 결정적으로 동기화한 SQLite 경합과 실제 다중 작성 반복에서 시험을 재시도 없이 실행한다. [기존 공개 쓰기 계약](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한) · [회귀 시험](../../tests/test_reporter.py)
+
+구현 기준은 `5e487e7`이다. v2 쓰기 전 조회만 같은 파일에서 일시적인 비공개 스냅샷 실패를 재시도한다. 원래 5초 한도를 사본과 SQLite 쓰기 대기에 나눠 적용하며 SQLite 획득 후의 기존 가드를 유지한다. 파일 교체 및 롤백 저널은 쓰기 경합 재시도에서 제외했다. 쓰기 사전 검사 뒤 모드가 바뀌는 경우의 종료 체크포인트 억제를 초기화와 독립 정산 쓰기에도 적용했다. WAL 사본의 일반 조회 한도와 보고서 게시 순서는 종전 계약을 따른다. [쓰기 경계](../../src/base_harness/run_db.py) · [WAL 복제](../../src/base_harness/sqlite_snapshot.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 검증했다. `git archive 5e487e7 src prompts`를 임시 디렉터리에 풀고 `src`를 `PYTHONPATH`로 지정하면 집중 시험 8건 실패·3건 통과였다. 수정본의 집중 시험 11건과 관련 회귀 645건이 통과했다. 첫 사본 시도 전체에서 경쟁자가 실제 WAL을 바꾼 뒤 다음 스냅샷으로 리비전 1을 저장했다. v2 리비전 순서와 JSON·Markdown 기대 바이트, 지속 경합의 유한 대기, 롤백 저널·교체 파일, WAL에만 커밋된 두 새 모드와 초기화·정산 포함 늦은 전이 거부를 확인했다. 원본 DB·WAL을 보존했으며 늦은 전이에서는 기존과 같이 SQLite가 SHM 읽기 표시를 갱신할 수 있다. 기존 보고서의 4개 스레드·6개 작성 시험을 개별 프로세스로 80회 실행해 80건 통과·0건 실패였다. 실패한 시험을 반복해 통과로 세지 않았다. [합성 경합 시험](../../tests/test_v2_write_guard.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py -k 'preflight or late_wal_transition'
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_v2_write_guard.py tests/test_reporter.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py
+for attempt in $(seq 1 80); do
+  .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider --tb=short \
+    tests/test_reporter.py::test_report_history_run_id_validation_query_masking_and_concurrent_revisions
+done
+.venv/bin/ruff check src/base_harness/run_db.py src/base_harness/settlement.py \
+  src/base_harness/sqlite_snapshot.py tests/test_v2_write_guard.py
+git diff --check
+```
+
+다른 SQLite 빌드·파일시스템, 여러 OS 프로세스 사이의 실제 동시 보고서 생성, 전체 스위트, 운영 실행과 이번 수정본의 독립 Claude 재검토는 미검증이다.
+
+Claude는 `3860b93`을 승인했다. 독립 검토는 기존 4스레드 보고서 시험을 120회 실행하고 다중 프로세스 합성 게시 600건과 읽기 경로의 일시 오류 4건을 관찰했다. 게시의 완료 결과와 동시 조회의 일시 오류는 별도의 관찰이다.
+
+### 11월 27일 — 승인 불변 최초 후보의 비공개 저장과 복원
+
+인수 기준은 현재 완료된 등록과 고정 공개 기준을 확인하고, 호출자가 활성 비공개 쓰기 트랜잭션에서 확보한 사건·상태 버전·입력 해시·렌더러·마감·공급과 검증된 최초 후보를 한 행에 결속하는 것이다. 같은 사건·입력·바이트의 재전송은 보관된 후보를 반환하고, 다른 사건이나 입력은 기존 후보를 바꾸지 않는다. 검증 거부나 커밋 전 중단은 후보 행을 남기지 않는다. 닫힌 사본이나 일관 백업을 분리한 뒤 보고서·결정·메타데이터·참조·거래 원문을 외부 고정 입력과 대조한다. 현재 비공개 DB는 등록까지만 기록하므로 최종 검토·마감 권위를 호출자가 같은 쓰기 경계에서 확보해야 한다. 저장 연산은 상태 전이·감사·예약·공개 쓰기를 생성하지 않는다. 기존 비공개 스키마 버전과 후보 검증 및 초기화 복원 시험을 확인했다. [내부 후보 확정](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `3860b93`에 비공개 스키마 4와 최초 후보 저장·복원 연산을 추가했다. 기존 스키마 1–3은 저장소의 비공개 쓰기 트랜잭션에서 마이그레이션한다. 최초 후보 검증과 삽입은 호출자가 연 같은 트랜잭션에 참여하며 커밋은 호출자가 한다. 사건 권위와 실제 최종 검토·접수 이력은 현재 스키마에 없으므로 호출자가 쓰기 잠금을 얻고 고정한 값을 전달하는 것이 전제다. 준비 ID는 설계식으로 파생하며 체크섬과 기존 검증기로 복원 바이트 및 등록 귀속을 확인한다. 체크섬은 비공개 파일의 진위를 증명하는 서명이 아니다. [후보 저장](../../src/base_harness/approval_candidate_store.py) · [비공개 스키마](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 후보 검증·저장 시험 51건과 관련 회귀 664건이 통과했다. 합성 로컬 SQLite에서 같은 사건과 바이트의 재전송, 사건·버전·렌더러·입력·바이트 충돌, 검증 오류, 등록 불일치, 호출자 롤백과 강제 프로세스 종료를 비교했다. 커밋 전 종료는 후보 0건이며 커밋 후는 동일 후보 한 건을 복원했다. 닫힌 비공개 DB를 분리하고 원래 공개·비공개 경로를 치운 뒤 고정 JSON·Markdown·메타데이터·결정·공급과 비정규 JSON 표기를 포함한 거래 원문을 대조했다. 공개 DB 바이트, 비공개 등록, 기존 감사·등록 사건이 바뀌지 않았다. 손상된 사본은 거부했고 Ruff와 `git diff --check`가 통과했다. [합성 저장 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider tests/test_approval_candidate.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_candidate_store.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py
+git diff --check
+```
+
+실제 최종 검토·승인 원본과 권위 있는 마감 상태, 실패 감사와 상태 전이 연결, 정정 후보, 공개 게시·예약·운영 실행 및 라이브 비공개 백업은 후속이다. 다른 SQLite 환경·전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `ee19fcb`를 비차단 승인했다. 후보 체크섬은 저장 중 바이트 손상을 발견하기 위한 일관성 검사다. 원문과 체크섬을 함께 바꿀 수 있는 작성자에 대한 인증이나 최종 사건의 권위를 제공하지 않는다.
+
+### 11월 27일 — 후보 준비 롤백 이후의 비공개 실패 감사
+
+인수 기준은 실패한 준비 트랜잭션을 닫은 뒤 기존 보호된 비공개 쓰기 경계에서 승인 등록·세대와 고정 기준 해시를 대조하고 실행·준비 ID·최종 사건 ID·고정 오류만 기록하는 것이다. 저장과 같은 준비 ID 식을 재사용하며 같은 `(run, preparation_id, code)`는 한 행이다. 고정 입력·사건 또는 코드가 다르면 계약의 별도 행으로 남긴다. 일시적 저장 오류는 확정 감사로 바꾸지 않는다. 감사 커밋 전 강제 종료 뒤에는 같은 키로 기록할 수 있고, 커밋 후 종료 뒤에는 원 행을 재사용한다. 준비가 실패한 원 트랜잭션, 확정 후보·등록·기존 감사·공개 파일의 보존을 합성 SQLite에서 대조한다. 호출자가 실제 사건과 고정 입력을 확인하고 이미 롤백했다는 전제를 적용하며 최종 검토·전이·예약은 이 저장 경계에 포함되지 않는다. [내부 후보 확정 계약](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `ee19fcb`의 후보 저장은 호출자의 롤백 이후 감사가 없었다. 스키마 5는 준비 실패 행을 별도 표에 기록한다. 기존 초기화·재개 감사는 공개 DB 작업 사건만 참조하므로 해당 표에 최종 검토 사건이나 준비 사건을 만들어 넣지 않는다. 같은 보호된 비공개 쓰기 트랜잭션·등록 확인·준비 ID 식을 재사용한다. 호출자는 실패한 트랜잭션을 종료한 뒤 확인된 맥락과 고정 `ApprovalCandidateError`를 전달한다. 이미 열린 관리 트랜잭션의 재진입은 거부한다. 저장 중의 잠금·다른 SQLite 오류는 호출자에게 전달한다. [저장 경계](../../src/base_harness/approval_candidate_store.py) · [비공개 스키마](../../src/base_harness/approval_initialization.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 6건과 관련 회귀 670건이 통과했다. 실제 Markdown 검증 실패로 준비 트랜잭션을 롤백한 뒤 별도 감사가 한 건만 남는지 확인했다. 입력·사건·오류가 달라지면 분리되며, 별도 프로세스가 잡은 쓰기 잠금은 `SQLITE_BUSY`로 전달되어 행이 생기지 않았다. 잠금 해제 후 같은 키로 한 건을 기록했다. 감사 커밋 전 강제 종료에서는 행이 없었고, 커밋 직후 응답 없이 종료한 경우에는 원 행을 재사용했다. 후보·등록·기존 감사와 공개 DB 바이트를 보존했으며, 없는 비공개 DB에 감사 파일을 생성하지 않았다. Ruff와 `git diff --check`가 통과했다. [합성 SQLite 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py -k preparation_failure
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_candidate_store.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 최종 검토·마감과 상태 전이, 준비 실패의 운영 재개 경로, 공개 예약·게시 및 운영 실행은 후속이다. 저장 장치 I/O 장애 주입, 다른 SQLite 환경·전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `2ff157e`를 비차단 승인했다. 저수준 감사 함수는 호출자의 주장으로 동작해 이미 저장된 준비 ID에도 주장된 실패를 추가할 수 있었다. 자체적으로 준비 상태나 오류의 발생 출처를 입증하는 함수는 아니었다.
+
+### 11월 27일 — 후보 준비와 실패 감사의 호출 트랜잭션
+
+인수 기준은 비공개 쓰기 잠금 안에서 호출자의 고정 입력과 후보를 한 번 받고, 그 준비 저장에서 나온 고정 오류와 확인된 롤백에만 별도 실패 감사를 연결하는 것이다. 기존 등록 확인·준비 ID·후보 검증·감사 중복 제거를 재사용한다. 성공 재전송과 준비 트랜잭션 획득·커밋·정리 실패는 기존 저장 결과 또는 저장 오류를 따른다. 감사 저장도 실패하면 그 오류를 전달하면서 원래 준비 실패를 원인으로 보존한다. 합성 SQLite로 정상·거부·재전송·커밋 경계 중단·감사 잠금과 보호된 바이트를 대조한다. 호출자는 같은 비공개 잠금에서 준비 입력의 권위를 확인하고, 로컬 연결 함수는 최종 검토·마감·승인 상태를 생성하지 않는다. [승인 준비와 실패 감사](../engineering/settlement-approval-design.md#내부-후보-확정과-공개-게시)
+
+기준 `2ff157e`에 `prepare_initial_approval_candidate()`를 추가했다. 호출자가 확인한 입력을 한 번 받아 실제 저장 연산에 전달한다. 입력 확정 콜백, 기존 후보 조회, 커밋 또는 연결 정리에서 나온 오류는 고정 오류와 같은 타입이어도 준비 실패로 기록하지 않는다. 확인된 준비 롤백만 기존 저수준 감사 경계에 연결한다. 감사 실패는 원래 준비 오류를 원인으로 갖는 저장 오류를 전달한다. 호출자가 별도로 사용하는 저수준 감사 API의 오류 출처 검증 한계는 그대로이며 연결 함수의 보장은 이 경계를 거친 호출에 적용된다. [로컬 트랜잭션 경계](../../src/base_harness/approval_candidate_store.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 8건과 관련 회귀 678건이 통과했다. 정상 저장·성공 재전송에는 감사가 없었고, 실제 Markdown 검증 실패 후 별도 감사의 같은 키가 한 행으로 유지됐다. 확정 콜백의 주장된 오류와 완료되지 않은 롤백은 감사가 없었다. SQLite 커밋 전후의 결과 유실을 주입하고 두 지점에서 별도 프로세스를 강제 종료했다. 같은 고정 입력의 재전송에서 필요한 경우만 후보를 저장했고 이미 커밋된 후보는 원 기록을 반환했다. 감사 단계의 실제 SQLite 쓰기 잠금은 `SQLITE_BUSY`와 원 준비 오류를 전달했다. 잠금 해제 후 재전송, 비공개 등록과 공개 원본 보존을 확인했다. Ruff와 `git diff --check`가 통과했다. [합성 경계 시험](../../tests/test_approval_candidate.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py -k prepare_boundary
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_candidate_store.py tests/test_approval_candidate.py
+git diff --check
+```
+
+실제 최종 검토·권위 있는 마감·승인 상태 및 운영 호출, 디스크 I/O 장애, 다른 SQLite 환경과 전체 스위트, 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `62d49c2`를 비차단 승인했다. 독립 검토에서 준비 호출이 겹치는 경우와 커밋 경계의 경합을 대조해 이미 저장된 후보의 재전송과 실제 준비 실패의 별도 감사를 확인했다.
+
+### 11월 27일 — 비공개 최초 게시 시도 예약
+
+인수 기준은 호출자가 같은 비공개 쓰기 잠금에서 권위 있는 정산 상태를 확인한 뒤 등록과 저장 후보에 결속된 최초 게시 예약을 한 건 기록하는 것이다. 실행·준비/결정 ID·리비전 0, 시도와 감사 ID, 실행별 증가 세대, 프로세스·호스트 부팅 ID와 단조 시각의 30초 만료를 보존한다. 동일 요청은 원래 저장값을 재사용한다. 다른 호출이 기존 미결 예약을 발견하면 대기 또는 복구 필요를 반환하며 만료나 부팅 변경만으로 인수·게시 완료를 선언하지 않는다. 정상·거부·동시 호출·커밋 전후 중단과 분리 복원에서 후보·등록·공개 바이트를 대조한다. 정산 권위를 저장할 생산자와 공개 쓰기·실행 권한 발급은 이 연산 밖에 있다. [예약과 복구 계약](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+기준은 `62d49c2`다. 비공개 스키마 6과 활성 트랜잭션에 참여하는 최초 게시 예약·조회 연산을 추가했다. 실행별 미결 예약 한 건을 SQLite 부분 고유 인덱스로 제한한다. 호출자가 제공한 고정 요청 키의 재전송은 이미 저장한 시도·감사 쌍을 재사용한다. 할당 시 남아 있는 최대 쓰기 세대를 사용하고, 시도·감사 ID는 별도 불투명 값으로 발급한다. 소유자·부팅·단조 시계 값은 호출자가 확보한 값을 받아 보존한다. 만료된 기록과 이전 부팅의 기록은 인수 없이 복구 필요로 반환된다. 저장된 후보만으로 예약의 정산 권위를 입증할 수 없다. [저장 연산](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 17건과 관련 회귀 695건이 통과했다. 후보·ID 불일치, 잘못된 시계 입력과 손상된 기록을 거부했다. 같은 요청과 경쟁 요청을 별도 SQLite 연결로 대조하고 미결 예약 한 건을 확인했다. 합성 종료 이력에서 증가 세대를 확인했으며, 실제 복구를 흉내 낸 저장 코드는 추가하지 않았다. 별도 프로세스에서 커밋 전후를 끊어 미커밋 부재와 커밋된 원 ID 재전송을 확인했다. 옮긴 닫힌 비공개 사본에서 예약과 후보를 복원하고 등록·기존 감사·공개 파일 바이트를 보존했다. Ruff와 `git diff --check`도 통과했다. [합성 저장 시험](../../tests/test_approval_publication_reservation.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 정산 상태의 실제 확인, 프로세스 생존과 부팅 식별자 생산자, 미결 인수·결과 확정·공개 쓰기와 감사 발행, 운영 연동은 후속이다. 실제 호스트 재부팅·라이브 백업·다른 SQLite 환경과 전체 스위트, 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `7df7c35`를 비차단 승인했다. 현 `resolved` 표식에는 공개 성공과 미커밋 중단을 구분하는 값이 없으므로, 해소된 행 뒤 새 최초 예약이 가능한 것은 현재 저장 단위의 범위다. 결과 확정 단계는 검증된 게시 성공 뒤 새로운 최초 예약을 차단해야 한다.
+
+### 11월 27일 — 미결 최초 예약의 비공개 인수
+
+인수 기준은 같은 부팅에서 유효한 예약을 유지하고, 만료 또는 부팅 변경과 이전 소유자의 쓰기 불가 확인이 모두 충족될 때만 같은 시도·감사 ID에 새 실행별 세대와 소유자·30초 만료를 기록하는 것이다. 호출자는 같은 비공개 쓰기 잠금 안에서 프로세스·호스트의 권위 있는 확인을 제공한다. 인수 뒤 예약은 공개 결과 확인 대기로 남으며 공개 성공 또는 미커밋을 확정하지 않는다. 같은 입력 재전송은 동일 기록이고, 경쟁 호출·낡은 세대·변경된 입력은 기존 소유를 교체하지 못한다. 합성 SQLite에서 커밋 전후 중단, 분리 복원과 후보·등록·공개 파일 보존을 확인한다. 공개 결과 확인, 해소 결과 기록, 실제 재시도의 새 ID 쌍 및 게시 성공 뒤 최초 예약 차단은 후속이다. [예약 복구 계약](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+기준 `7df7c35`에 비공개 스키마 7과 인수 연산을 추가했다. 인수는 잠금 안에서 예약의 후보·시도·감사·이전 세대를 확인한다. 유효한 예약에는 쓰기 불가 확인을 요청하지 않는다. 확인 못한 소유는 유지한다. 실제 인수에서는 확인 직후 시각으로 만료를 정하고, 새 소유자·세대와 인수 이력을 같은 저장점에서 기록한다. 이후 같은 키 재전송에도 공개 확인 대기가 드러난다. 공개 상태를 조사하거나 결과를 확정하는 동작은 이 연산에 없다. [비공개 저장 경계](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0의 합성 SQLite에서 예약·인수 시험 29건과 관련 회귀 707건이 통과했다. 만료 직전과 정확한 만료 시각, 부팅 변경, 이전 소유자의 쓰기 불가 확인 여부, 두 작성자의 동일 키·별도 키 경합과 이전 세대 재사용을 대조했다. 인수 이력 저장 실패를 주입해 기존 소유·세대가 복원되는지 확인했다. 커밋 전후 별도 프로세스 중단 및 분리 복원에서 시도·감사 ID와 공개 확인 대기가 유지됐고 후보·등록·공개 DB는 보존됐다. 내부 저장점 롤백 뒤 외부 트랜잭션을 커밋한 시험에서는 SQLite 헤더의 변경 카운터가 증가할 수 있다. 보호 대상의 논리 행과 공개 파일 원문을 비교했다. Ruff와 `git diff --check`가 통과했다. [합성 시험](../../tests/test_approval_publication_reservation.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 소유자 생존 판별과 실제 호스트 복원, 공개 결과 확인·해소, 게시 성공 이후 최초 예약 차단, 새 쓰기 시도·권한·운영 연동은 후속이다. 전체 스위트, 다른 SQLite 환경과 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `2e12557`을 비차단 승인했다. 인수에서 이전 소유자가 실제로 쓰지 못하는 상태인지 확인하는 책임은 호출자에게 있다. 저장된 새 세대는 그 확인을 대신하지 않는다.
+
+### 11월 27일 — 인수 예약의 공개 최초 게시 결과 확인
+
+인수 기준은 미결 공개 확인 대기의 같은 시도·감사 쌍·소유자·현재 세대와 만료를 확인하고, 같은 안정 스냅샷에서 등록된 공개 파일과 최초 후보를 대조하는 것이다. 빈 기준이 완전하면 미게시, 실제 종료 기록 리비전 0의 메타데이터·두 BLOB·정규 결정·마감·선택 거래가 후보와 같으면 일치로 반환한다. 정상 정정이 이어진 경우에도 최초 번호를 비교한다. 정상으로 검증된 다른 최초 결정은 경합, 손상은 기존 메타데이터·투영·Markdown 순서의 오류에 따르며 WAL 변경은 기존 일시 오류다. 읽기 종료 전 만료를 재확인하고, 비공개 쓰기 경계를 유지해 경쟁 인수가 검사 사이에 세대를 바꾸지 못하도록 한다. 분리 복원·동시 요청에서 공개 원본·예약·감사를 대조한다. 읽기의 결과는 이후 확정에 사용할 관찰값이며 예약 해소·감사·권한·공개 쓰기는 후속이다. [공개 복구 계약](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구) · [공통 오류 순서](../engineering/settlement-publication-design.md#거부와-실패-감사)
+
+기준은 `2e12557`이다. `confirm_initial_approval_publication()`은 기존 비공개 등록·후보 복원 및 소유 파일의 원본 WAL과 안정 스냅샷 검사를 재사용한다. 같은 최초 결정의 보고서·메타데이터 바이트 차이는 메타데이터 오류이고 결정 본문·마감·거래의 공개 열 및 바이트 차이는 투영 오류다. 다른 최초 결정에는 공개 자체 검사를 통과한 뒤 경합을 적용한다. 공개 확인 결과는 저장하지 않으며 비공개 잠금이 해제된 뒤의 권위를 보증하지 않는다. 분리한 공개 사본에서는 동일한 스냅샷 검증을 수행할 수 있고, 운영 소유 경계에서는 다른 inode의 대체 사본을 거부한다. [공개 스냅샷](../../src/base_harness/approval_initialization.py) · [확인 연산](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 합성 SQLite 집중 시험 21건과 관련 회귀 728건이 통과했다. 같은 최초, 정상 정정 뒤 같은 최초, 다른 유효 최초, 빈 기준과 미연결 행을 대조했다. 자체 해시를 맞춘 보고서·메타데이터와 같은 의미의 재인코딩 거래·결정도 후보와 달라 거부했다. 검사 도중 WAL 변경과 만료·대기 중 인수를 주입해 낡은 판정이 반환되지 않는지 확인했다. 동시 조회, 닫힌 비공개 분리 사본, 공개 원문 분리 복원과 대체 inode 거부 및 등록·예약·기존 감사·공개 바이트 보존을 확인했다. Ruff와 `git diff --check`가 통과했다. [합성 복구 시험](../../tests/test_approval_publication_confirmation.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_confirmation.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_candidate.py
+git diff --check
+```
+
+예약 해소·감사 저장, 정정의 비공개 요청 대응, 게시 성공 뒤 새 최초 예약 차단, 실제 쓰기 권한과 운영 연동은 후속이다. 전체 스위트, 다른 SQLite 환경과 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `515aaf6`을 비차단 승인했다. 만료된 임대로 같은 `expected`를 다시 제출해도 임대는 회복되지 않으며, 호출자는 소유 확인을 거쳐 재인수한 뒤 새 세대로 확인해야 한다.
+
+### 11월 27일 — 검증된 최초 게시 성공의 비공개 확정
+
+인수 기준은 현재 미결 확인 대기의 후보·시도/감사 ID·세대·소유자·부팅·기한과 같은 트랜잭션에서 새로 검증한 공개 리비전 0이 일치할 때만 성공을 저장하는 것이다. 기존 성공의 동일 재전송은 보관된 결과를 반환하고 새 최초 예약을 차단한다. 미게시·불일치·일시 경합·기한 또는 세대 변경은 성공을 남기지 않는다. 성공 기록에는 실패 감사가 추가되지 않으며 기존 감사와 등록·후보·공개 원문을 보존한다. 합성 SQLite로 경쟁 확정, 커밋 전후 중단, 분리 복원과 재전송을 확인한다. 실제 정산 상태 및 공개 쓰기 권한은 이 단계에서 생성하지 않는다. [예약 복구와 감사](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+기준은 `515aaf6`이다. 기존 비공개 잠금, 예약·후보 복원, 공개 파일 검증과 기한 확인을 재사용했다. 확정 함수는 호출자의 이전 공개 관찰을 입력으로 받지 않는다. 공개 파일의 최종 검사까지 같은 비공개 트랜잭션을 유지하고, 기한 재확인 뒤에만 변경을 커밋한다. 스키마 8은 검증된 최초 성공과 기존 해소 상태를 구분한다. 같은 요청의 확정 재전송은 기존 성공을 반환한다. SQLite 부분 고유 인덱스로 실행당 성공 한 건을 제한하고 예약 진입점에서 새 최초를 차단한다. [비공개 확정 경계](../../src/base_harness/approval_publication_reservation.py)
+
+Linux x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 집중 시험 11건과 관련 회귀 739건이 통과했다. 정상 최초·정정 후 최초, 미게시·공개 손상·다른 정상 최초, 만료와 이전 세대를 대조했다. 비공개 성공을 쓰는 중 경쟁자가 공개 WAL 또는 inode를 바꿨을 때 성공이 롤백됐다. 두 작성자의 동시 확정, 커밋 전후 별도 프로세스 중단, 분리 사본의 동일 결과와 새 최초 차단을 확인했다. 기존 감사·등록·후보·공개 파일 바이트를 보존했다. Ruff와 `git diff --check`가 통과했다. [합성 SQLite 시험](../../tests/test_approval_publication_finalization.py)
+
+```sh
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_finalization.py
+.venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_initialization.py \
+  src/base_harness/approval_publication_reservation.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py
+git diff --check
+```
+
+권위 있는 정산 상태 전이, 미게시·실패 결과 확정, 공개 쓰기와 권한·운영 연결은 후속이다. 정상 쓰기 상대는 기존 비공개 잠금 순서를 준수해야 하며 두 DB의 커밋 원자성은 보장하지 않는다. 다른 SQLite 환경, 전체 스위트와 이번 변경의 독립 Claude 검토는 미검증이다.
+
+Claude는 `343e742`를 비차단 승인했다. 동일 성공 요청에서 반환하는 값은 당시 확인 후 커밋한 과거 결과다. 현재 공개 파일을 다시 검증한 응답이라는 의미는 없다.
+
+### 11월 27일 — 인수 예약의 미게시·안정 실패 확정
+
+인수 기준은 같은 비공개 잠금의 현재 소유자·부팅·세대·기한과 새 안정 공개 스냅샷으로 확정 결과를 결정하는 것이다. 유효한 빈 기준은 미커밋 중단으로 확정해 같은 고정 후보의 명시적 새 요청에만 다음 세대와 새 시도·감사 쌍을 할당할 수 있다. 안정된 경합·손상의 고정 코드는 예약된 시도·감사 쌍에 한 건 저장하고 새 최초 쓰기를 차단한다. 기존 감사와 모순되는 재기록은 원 감사와 예약을 보존한다. 일시 잠금·WAL 변화·소유 확인 불가·만료·낡은 세대 및 검사 뒤 바뀐 공개 파일에는 결과를 확정하지 않는다. 과거 실패 관찰만으로 새 성공을 덮을 수 없다. 합성 SQLite로 재전송·경쟁·커밋 전후 중단·분리 복원과 후보·등록·공개 원본 보존을 확인한다. [예약 복구 명세](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+스키마 9에서 미게시 확정과 안정 실패를 구분한다. 게시 실패는 기존 비공개 `approval_audit`에 예약의 실행·시도·감사 ID를 연결해 기록한다. 이전 초기화·재개 감사 행과 사건 외래 키를 이행 시 보존한다. 기존 코드와 모순되는 감사 재기록은 충돌을 반환한다. 같은 입력의 확정 재전송은 당시 결과를 반환하며 공개 스냅샷을 다시 보지 않는다. 결과를 알 수 없는 구 스키마의 종료 예약은 새 최초 시도의 근거로 사용하지 않는다.
+
+기준 `343e742` 소스에 새 분리 복원 시험을 실행하면 기존 거부가 저장되지 않아 분리된 공개 경로를 다시 열다 실패한다. 수정 후 동시 호출과 분리 복원에서 같은 오류와 감사 한 건을 재전송한다. 커밋 직전 강제 종료에서는 예약 변경과 감사가 함께 롤백됐고 직후에는 둘 다 복원됐다. 빈 기준 확인 뒤 정상 커밋이 생긴 경우에는 성공으로 확정했고, 검사 도중 WAL에 정상 커밋이 추가되면 일시 오류로 롤백한 뒤 같은 세대의 재시도에서 성공했다. 고정 코드 네 가지, 기존 감사 보존, 미게시 뒤 신세대, 만료·구세대·외부 SQLite 잠금, 원본 DB·사이드카 바이트 및 고정 후보·등록 보존도 확인했다. Python 3.12.14 및 SQLite 3.53.1의 로컬 합성 입력에서 관련 시험 758건 통과.
+
+```sh
+baseline_dir=$(mktemp -d)
+git archive 343e742 src | tar -x -C "$baseline_dir"
+PYTHONPATH="$baseline_dir/src" .venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  'tests/test_approval_publication_finalization.py::test_initial_finalization_serializes_and_replays_from_detached_private_db[rejected]'
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/approval_{initialization,publication_reservation}.py \
+  tests/test_approval_{initialization,candidate,publication_reservation,publication_finalization}.py
+git diff --check
+```
+
+권위 있는 정산 상태 전이, 실제 게시기·정정기의 공개 쓰기와 감사 연결, 호출자의 이전 소유자 쓰기 차단, 두 DB 사이 원자성, 다른 SQLite 환경과 전체 테스트 스위트는 이번 검증 범위 밖이다. 이 변경의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `1761d44`를 비차단 승인했다. 최초 결과 확정에서 `rejected` 반환과 함께 `reservation.state == "pending"`이면 귀속 검사를 통과하지 못했거나 스냅샷이 더 이상 유효하지 않아 결과와 실패 감사를 확정하지 않은 것이다. 저장된 안정 실패의 재전송은 `resolved`와 함께 반환된다.
+
+### 11월 27일 — 승인 최초 후보의 공개 트랜잭션
+
+인수 기준은 기존 등록과 저장 후보, 이미 커밋한 최초 예약, 실제 소유자·부팅·현재 세대·기한을 같은 비공개 쓰기 잠금에서 확인하는 것이다. 아직 구현되지 않은 권위 있는 정산 확정은 잠금 안에서 호출자가 확인할 전제로 둔다. 공개 잠금은 비공개 잠금 다음에 획득하며 합계 1초 대기 한도를 공유한다. 공개 쓰기 잠금에서 원본 귀속·WAL·초기화 입력 및 빈 헤드·결정·규정 표를 다시 확인한다. 같은 후보의 기게시 결과는 최초 원문과 선택 거래를 대조해 반환하고 다른 유효 결정은 충돌로, 손상은 기존 우선순위의 고정 코드로 처리한다. 복구 확인 대기인 예약으로 미게시 파일을 쓰지 않는다. 미게시 확정 뒤 새 시도도 공개 상태를 다시 읽는다. 결정·마감·선택 거래·메타데이터와 두 보고서·헤드는 고정 입력을 저장하고 직전 대조를 거쳐 원자적으로 커밋한다. 실패와 중단에는 공개 부분 쓰기가 없으며 커밋 후 재전송에서 보호된 원문·거래의 분리 복원을 검증한다. 비공개 결과·실패 감사 확정과 운영 실행은 이 공개 쓰기 트랜잭션의 호출자 경계에 남긴다. [공통 게시 검사 순서](../engineering/settlement-publication-design.md#검증쓰기커밋-확인-순서)
+
+합성 공개 쓰기는 `approval_publication.py`의 내부 연산과 비공개 쓰기 경계에 추가했다. `approval_initialization.py`의 파일 귀속·공개 스냅샷 검증을 재사용하고, `approval_publication_reservation.py`의 현재 예약·후보를 대조한다. `run_db.py`는 검증한 보고서 원문의 저장과 실행·기대 헤드를 조건으로 한 포인터 갱신을 맡는다. 기존 v2 쓰기 진입점은 기존 계약을 따른다.
+
+고정 빈 선택과 두 선택 거래의 최초 게시, 최초 결과 재전송, 분리한 닫힌 SQLite의 메타데이터·두 보고서·결정·마감·거래 바이트와 참조 순서를 확인했다. 미게시 확정 뒤 새 예약의 공개 상태가 빈 기준이면 최초 게시했고, 그 사이 같은 게시가 있으면 재전송했으며, 미연결 리비전이면 거부했다. 소유자·부팅·세대·기한·파일 교체와 사이드카를 검증했다. 비공개와 공개 잠금이 하나의 1초 대기 한도를 공유하는지 확인했다. 공개 커밋 직전 실패·강제 종료는 공개 부분 행을 남기지 않았고, 커밋 직후 중단은 같은 예약으로 기존 게시를 확인했다. 동시 동일 요청도 한 호출만 새로 커밋했다. 비공개 후보·등록·기존 감사와 거부 대상 파일 바이트를 보존했다.
+
+Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 26건을 포함한 관련 시험 784건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication,approval_publication_reservation,run_db}.py \
+  tests/test_approval_publication.py
+git diff --check
+```
+
+권위 있는 정산 확정 연결, 성공·실패 이후의 비공개 상태 및 감사 연동, 정정·종료 이벤트 게시, 운영 권한·대상·제공자 연결, 두 DB 사이의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 구현은 독립 Claude 검토 대기 상태다.
+
+Claude는 `3a0c41c`를 비차단 승인했다. 독립 검토는 다중 프로세스 호출, 커밋 경계 중단 및 원래 저장소와 분리한 복원을 합성 SQLite에서 확인했다.
+
+### 11월 27일 — 현재 소유자의 최초 게시 성공 확정
+
+인수 기준은 공개 게시 또는 같은 후보 재전송 뒤 별도 비공개 쓰기 트랜잭션에서 등록·고정 후보·시도와 감사 ID·현재 소유자·부팅·세대·기한을 확인하는 것이다. 공개 반환 객체 대신 새 안정 스냅샷을 확인해 같은 최초 후보만 성공으로 확정한다. 미게시·손상·파일 변경·WAL 경합·만료·인수에는 새 성공·실패 감사가 없어야 한다. 이미 완료한 같은 사건은 과거 저장 결과를 재전송한다. 현재 소유자의 성공 전용 처리와 인수자의 복구 결과 확정을 각각 확인한다. 공개 응답 유실과 비공개 커밋 전후 강제 중단, 동시 재전송에서 같은 예약·공개 원문과 감사 보존을 합성 SQLite로 대조한다. [예약과 감사 복구](../engineering/settlement-approval-design.md#게시-시도-예약과-감사-복구)
+
+현재 소유자 확정은 기존 공개 트랜잭션 범위가 끝난 뒤 새로운 비공개 쓰기 트랜잭션에 들어간다. 기존 확정기와 같은 공개 읽기 검증 및 조건부 상태 저장을 사용하고, 예약의 인수 이력으로 현재 소유자와 인수자 경계를 구분한다. 비공개 스키마 9의 `resolved/published`를 재사용했다. 실패 확정과 실패 감사 추가는 인수 복구 경계에 유지했다.
+
+새 최초 게시와 공개 재전송 뒤의 동시 호출, 동일 사건의 과거 결과 반환, 공개 커밋 직후 응답 유실, 비공개 커밋 전후 강제 종료와 분리 복원을 확인했다. 임대 만료·세대 인수·다른 식별자·SQLite 잠금·파일 교체·메타데이터 불일치·검사 중 WAL 변경에서는 성공이나 실패 감사가 추가되지 않았다. 공개 결정·보고서·거래 바이트와 비공개 후보·등록·기존 감사를 보존했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 11건을 포함한 관련 시험 795건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_publication,approval_publication_reservation}.py \
+  tests/test_approval_publication_completion.py
+git diff --check
+```
+
+권위 있는 정산 전이, 실제 프로세스·호스트의 소유 확인, 정정·종료 이벤트 및 운영 실행 연결, 두 DB의 커밋 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `2ddcfe0`를 비차단 승인했다. 현재 소유자 확인에서 `rejected` 또는 `unpublished`와 `reservation.state == "pending"`을 받으면 미확정이다. 이 반환으로 실패 감사를 생성하거나 새 시도를 예약할 수 없다.
+
+### 11월 27일 — 최초 공개 게시 롤백과 실패 감사 연결
+
+인수 기준은 예약된 실제 공개 쓰기 진입에서 검증한 고정 오류와 확인된 SQLite 롤백으로만 감사를 시작하는 것이다. 공개와 비공개 쓰기 잠금을 해제한 뒤 별도 비공개 트랜잭션에서 현재 소유자·시도·세대·기한 및 새 공개 스냅샷을 대조한다. 같은 후보의 성공이 있으면 기존 성공 확정을 재사용한다. 불명확한 커밋·임대 변경·경합·파일 귀속 변경에는 새 실패 감사를 남기지 않는다. 감사 한 건을 예약 쌍에 남기되 실패 예약 해소는 기존 인수 복구가 맡는다. 실제 실패·성공·재전송·동시 기록·커밋 전후 중단·감사 잠금과 원본 보존을 합성 SQLite로 대조한다.
+
+실패 감사는 실제 공개 쓰기 잠금 안에서 나온 고정 오류와 완료된 롤백을 내부에서 전달받는다. 쓰기 전 검증 실패는 같은 오류가 다시 관찰돼야 하며, 쓰기 단계 실패는 유효한 미게시 상태가 복구돼야 한다. 기존 감사 삽입 및 단일성 검사와 성공 확정을 재사용했다. 같은 사건의 실패 재전송은 기록된 코드를 반환하며 예약 해소는 인수자가 맡는다.
+
+공개 DML 후 검증 실패의 전체 롤백, 미연결 리비전과 다른 유효 게시의 고정 코드, 두 공개 롤백 뒤 동시에 요청한 감사 한 건, 인수 후의 감사 재사용을 확인했다. 감사 커밋 전후 강제 중단, 감사 잠금과 원래 오류 연결, 공개 커밋 응답 및 롤백 응답 유실, 잠금 경합, 감사 직전의 소유권·파일 교체와 동일 후보 커밋을 대조했다. 보호된 공개 원본과 비공개 후보·등록·기존 감사를 보존했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 13건을 포함한 관련 시험 808건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_approval_traffic_read.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_publication,approval_publication_reservation}.py \
+  tests/test_approval_publication_failure_audit.py
+git diff --check
+```
+
+권위 있는 정산 확인의 실제 구현, 운영 대상·실행기·권한 연동, 정정과 종료 이벤트, 합성 시험에 포함하지 않은 시스템·I/O 장애, 두 DB 커밋의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토 대기 상태다.
+
+Claude는 `f9426da`를 독립 승인했다. 공개 롤백 또는 커밋과 비공개 감사 커밋은 서로 다른 SQLite 경계다. 공개 오류가 확인돼도 비공개 감사 기록은 실패하거나 유실될 수 있으며, 사이에 동일 후보가 커밋되면 새 공개 관찰을 근거로 성공을 확정한다.
+
+### 11월 27일 — 정정 후보의 비공개 저장과 복원
+
+인수 기준은 인증 주체·정산 원본 확인을 호출자 전제로 두고 이미 등록된 승인 실행의 소유 공개 DB에서 안정된 현재 부모를 읽는 것이다. 요청 ID·주체·정규 요청 바이트, 고정 nonce와 메모 해시, 부모·결정 ID·대상 리비전 및 두 보고서 원문과 선택 거래를 결속한다. 공개 부모가 달성 상태이고 보존 대상 판단 근거·참조가 그대로인 하향 정정만 준비한다. 같은 요청과 고정 후보는 원 준비를 반환하며 상이 입력은 `decision_conflict`다. 호출자 롤백·거부는 후보나 공개 행에 영향을 주지 않는다. 분리 비공개 복원에서 고정 원문·참조와 부모를 대조하고 기존 최초 후보와 v2 경로를 유지한다. 공개 정정 쓰기와 첫 정정 게시 예약의 연결은 별도다.
+
+비공개 스키마 10은 최초 후보와 예약·감사를 보존하며 정정 요청별 준비 결과를 추가한다. 공개 부모 이력·거래 검증과 공통 후보 검증을 재사용했다. 준비 중 쓰는 행은 비공개 요청과 후보에 한정된다. 저장된 체크섬은 손상 탐지에 사용하며 별도 원본 인증이나 두 DB 사이의 원자성을 제공하지 않는다.
+
+합성 SQLite에서 빈 선택과 고정 거래가 있는 정정, 공개 헤드가 이동한 뒤의 동일 요청 재전송, 상이 주체·메모·nonce·후보·등록의 충돌을 확인했다. 다른 부모·리비전·강등된 부모, 변형된 판단 근거와 거래 열, 메모 해시와 요청 식별자 불일치는 거부했다. 스키마 9 이행과 호출자 롤백, 경쟁 WAL 변경의 미저장 및 재시도, 닫힌 비공개 파일의 분리 복원에서 부모 JSON·결정·두 보고서·메타데이터·거래 원문을 고정값에 대조했다. 공개 바이트와 최초 후보를 보존했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 22건을 포함한 관련 시험 830건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_candidate_store,approval_correction_store}.py \
+  tests/test_approval_{correction_store,candidate,initialization,publication_finalization,publication_reservation}.py
+git diff --check
+```
+
+실제 운영자의 인증·권한, 권위 있는 정산 원본, 정정의 첫 예약·요청 감사 및 공개 쓰기, 대상·실행기 연결, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `55cceb9`를 조건부 승인했다. 동일 고정 비공개 메모를 JSON의 새 필드, Markdown 본문, 메타데이터에 추가하고 해당 해시를 갱신해도 비공개 저장과 복원에서 통과했다.
+
+### 11월 27일 — 정정 후보의 비공개 메모 투영 차단
+
+인수 기준은 실제 공개 부모의 JSON·Markdown·메타데이터로부터 정정의 허용 변경만 대조하는 것이다. 결정과 승인된 정정 정보, 리비전·생성 시각·파생 판정 필드를 갱신하고, 나머지 내용은 부모의 공개 값을 보존한다. 새 Markdown 정정 영역에는 정해진 공개 필드만 둔다. 해시가 일치해도 새 임의 내용은 거부하고, 부모에 이미 공개된 같은 문자열 및 정상 인코딩은 허용한다. 저장·복원·동일 요청 재전송으로 수락되지 않은 후보가 넘어가지 않아야 한다. 과거 후보의 검증 근거가 부족하면 원 행을 보존하고 안전한 부모 증거로 재검증한다. 공개 쓰기·예약은 후속이다.
+
+부모의 실제 세 공개 원문을 보관하고 저장·복원·재전송에서 허용 변경을 검증한다. JSON과 메타데이터는 구조를 대조하며 Markdown은 상속 본문과 지정 헤더 및 공개 정정 필드를 대조한다. 이 방식은 부모의 기존 공개 확장, UTF-8과 JSON 이스케이프, Markdown의 CRLF와 LF를 유지한다. 비공개 스키마 10에서 만든 후보는 원래 행을 유지하며 실제 공개 부모를 다시 대조한 같은 요청만 검증 근거를 보강할 수 있다. 이미 새 스키마에 있는 행도 후보·부모 투영을 다시 검사한다.
+
+기준 `55cceb9`에서는 고정 메모를 넣고 해시를 다시 계산한 거부 시험 6건이 모두 실패했다. 수정 후 JSON UTF-8·이스케이프, Markdown 본문·문자 참조, 메타데이터 확장·시각 구분자 유출을 거부했다. 짧은 메모와 기존 공개 문구 대조군은 허용했다. 구 행의 거부·정상 재검증, 해시를 다시 계산한 신 스키마 행의 복원·재전송 거부 및 원본 바이트 보존도 확인했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 13건을 포함한 관련 시험 843건과 Ruff를 통과했다.
+
+```sh
+baseline_dir=$(mktemp -d)
+git archive 55cceb9 src | tar -x -C "$baseline_dir"
+PYTHONPATH="$baseline_dir/src" .venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_projection.py -k rehashed_leak
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_correction_store,approval_initialization,report/publication_markdown}.py \
+  tests/test_approval_{correction_projection,correction_store,candidate,initialization,publication_finalization,publication_reservation}.py
+git diff --check
+```
+
+이미 공개된 과거 리비전의 수정, 모든 가능한 바이트 은닉 기법, 공개 정정 쓰기·예약, 운영 연동, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 변경의 Claude 독립 재검토는 대기 중이다.
+
+Claude는 `693530f`를 재검토해 저장 경계의 메모 유입 지적이 해소됐다고 확인했다. 부모 공개 값이 이미 포함한 같은 문구는 보존하며 Markdown의 LF·CRLF를 허용한다. 이 비교는 정상 공백과 줄바꿈을 보존하는 계약으로, 모든 바이트 은닉 가능성을 판정하지 않는다.
+
+### 11월 27일 — 정정 준비·요청 감사·첫 예약의 단일 비공개 커밋
+
+인수 기준은 먼저 등록된 실행·인증 주체·요청 ID·부모와 대상 리비전을 검증된 저장 후보에 결속하는 것이다. 첫 예약은 같은 비공개 쓰기 잠금에서 검증된 복원과 현재 공개 헤드 확인을 통과해야 한다. 요청 본문·해시·nonce의 비공개 감사와 새 세대·시도·실패 감사 ID를 후보와 함께 커밋한다. 같은 요청은 동일한 예약을 반환하고 상이 입력은 충돌로 거부한다. 실행당 최초·정정 미결 예약은 한 건이며, 만료된 예약을 새 요청이 대체할 수 없다. 준비·감사·예약 중 실패하거나 호출자가 롤백하면 부분 저장이 없다. 커밋 전후 중단, 경합 및 분리 복원에서 고정 원문과 공개 DB 불변을 확인한다. 실제 인증·역할은 호출자의 전제이며 공개 정정 쓰기와 인수·해소는 후속이다.
+
+정정 요청 감사 이벤트는 이미 비공개에 있는 주체·정규 요청 본문·해시·nonce를 참조한다. 첫 예약은 검증된 후보 지문·부모·대상 리비전을 담고 두 종류의 미결 예약을 같은 잠금에서 확인한다. 기존 최초 예약의 최대 세대를 이어 사용한다. 정정 후보의 고정 원문은 복원에서 다시 검사된다. 첫 예약과 감사 삽입에 실패하면 준비도 저장점으로 롤백된다. 호출자가 오류를 처리해 바깥 트랜잭션을 커밋할 때 SQLite 비공개 헤더의 변경 카운터가 움직일 수 있다. 보호한 계약은 비공개 부분 행이 남지 않고 공개 파일이 바뀌지 않는 것이다.
+
+합성 시험에서 같은 요청의 분리 복원·재전송, 다른 주체의 충돌, 동시 요청 한 건, 만료·부팅 변경 및 최초 미결 예약의 차단을 확인했다. 저장 후보 없이 공통 검증만 통과한 입력과 부모 근거 없는 구 후보는 예약되지 않았다. 이미 저장한 후보도 현재 헤드가 이동하면 거부됐다. 준비 뒤 예약·감사 삽입 장애 및 호출자 롤백, 비공개 커밋 전후 강제 중단에서 세 행이 함께 복구됐다. 메모·주체·nonce는 비공개에 남았고 공개 DB 바이트는 보존됐다. Python 3.12.14 및 SQLite 3.53.1의 신규 시험 12건을 포함한 관련 시험 855건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation}.py \
+  tests/test_approval_{candidate,initialization,publication_reservation,publication_finalization,correction_store,correction_projection,correction_reservation}.py
+git diff --check
+```
+
+실제 운영자 인증·권한, 정정 거부 감사와 예약 인수·해소, 공개 정정 쓰기와 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `9bdd621`을 승인했다. `UNIQUE(run)`이 보호하는 미결 정정 예약은 해소되기 전까지 같은 실행의 다른 정정 요청을 대기시킨다. 만료나 부팅 변경만으로 새 요청이 예약되지는 않는다.
+
+### 11월 27일 — 만료·이전 부팅의 정정 예약 인수
+
+인수 기준은 기존 미결 예약과 검증된 후보·요청 감사가 일치하고, 같은 부팅의 유효 임대를 보호하며, 이전 소유자가 쓸 수 없음을 호출자가 확인하는 것이다. 인수는 같은 요청·부모·후보·시도 및 감사 ID를 보존하고 새로운 소유자·세대·임대와 공개 확인 대기만 기록한다. 인수 키 재전송은 같은 입력과 아직 현재인 인수 세대로 제한한다. 오래된 세대·다른 요청은 예약을 덮지 않는다. 동시 인수, 커밋 전후 중단과 분리 복원에서 기록 원자성·공개 원본·기존 감사를 확인한다. 공개 상태 확인·해소 및 실제 권한은 별도 단계다.
+
+비공개 스키마 13은 소유 이전과 인수 이력·공개 확인 대기 표식을 한 저장점으로 기록한다. 최초 예약과 같은 임대 및 세대 계산을 재사용했다. 인수 키에는 원 예약 입력의 지문이 연결되며 대기 표식은 현재 세대의 인수 이력과 함께 검증된다. 미결 행은 유지하므로 `UNIQUE(run)`의 대기 계약이 계속 적용된다.
+
+같은 부팅 만료 직전·정확한 만료 시각·다른 부팅, 이전 소유 확인 실패, 다중 요청의 동일·상이 인수 키와 오래된 세대, 인수 이력 누락을 대조했다. 인수 이력 저장 실패는 소유 변경을 롤백했고 커밋 전후 강제 종료와 분리 복원에서는 한 세대만 남았다. 비공개 후보·등록·요청 감사와 공개 DB 바이트는 보존됐다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 12건을 포함한 관련 시험 867건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_recovery.py tests/test_approval_correction_reservation.py \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation}.py \
+  tests/test_approval_{candidate,initialization,publication_reservation,publication_finalization,correction_store,correction_projection,correction_recovery}.py
+git diff --check
+```
+
+실제 이전 소유자의 쓰기 불가 검증과 권한, 성공·미게시·실패 해소 뒤의 새 요청, 공개 쓰기와 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `65790c4`를 독립 승인했다.
+
+### 11월 27일 — 인수한 정정 예약의 공개 결과 확인
+
+인수 기준은 확인 대기인 현재 세대·소유자·부팅·요청·시도/감사 ID와 검증된 정정 후보를 같은 비공개 잠금에서 먼저 대조하는 것이다. 하나의 안정 공개 스냅샷에서 부모 이력과 고정 부모 원문, 대상 리비전의 두 보고서·메타데이터·결정·선택 거래를 확인한다. 부모만 유효하면 미게시, 같은 정정이면 일치, 다른 유효 정정은 충돌로 반환한다. 공개 내용 손상, 파일 귀속을 확인할 수 없는 경우, WAL 변경·만료와 오래된 소유자는 각각 기존 오류 계약을 따른다. 구 후보의 부모 검증 우회는 허용하지 않는다. 분리 복원과 원본·감사 보존을 확인하며 이 관찰에서 예약을 해소하지 않는다.
+
+최초 공개 확인과 같은 파일 귀속·WAL 검사를 재사용했다. 공개 부모 이력과 후보의 고정 부모 원문을 같은 스냅샷에서 대조하며, 일치한 정정은 실제 메타데이터·두 BLOB·정규 결정·마감·거래 열 및 바이트를 검사한다. 미게시 반환은 유효한 부모만 남아 있다는 뜻이다. 소유 파일 미확인은 안정된 공개 손상과 구별한다.
+
+합성 SQLite에서 일치·미게시·경합·손상, 메타데이터와 결정·거래의 별도 변형, 메모가 유입된 공개 사본, 구 후보 체크섬 재계산, 검사 중 WAL·inode 변경과 만료를 대조했다. 분리 비공개 복원은 등록된 공개 파일에서 동작했고 그 파일을 복제본으로 바꾸면 미확정이었다. 공개 원본과 비공개 후보·예약·감사는 보존됐다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 17건을 포함한 관련 시험 884건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_confirmation.py tests/test_approval_correction_recovery.py \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation,approval_correction_store}.py \
+  tests/test_approval_correction_confirmation.py
+git diff --check
+```
+
+예약 해소와 감사 커밋, 실제 운영자 권한·파일 재등록, 공개 쓰기·운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `6898226`을 비차단 승인했다. 부모 결정 테이블 행은 기존 공개 이력의 JSON 의미 비교를 적용한다. 고정 부모 바이트 계약은 저장 당시 공개 부모의 JSON·Markdown·메타데이터 원문이며 부모 결정 행의 직렬화 공백은 별도의 고정 입력이 아니다. 대상 정정 결정 행은 후보의 정규 결정 바이트와 일치해야 한다. 따라서 부모 결정의 공백만 바뀌는 경우 기존 의미 비교를 유지한다.
+
+### 11월 27일 — 인수한 정정 예약의 비공개 결과 확정
+
+인수 기준은 현재 소유자·부팅·세대·예약 식별자와 새 안정 공개 스냅샷으로 결과를 다시 확인하는 것이다. 동일 게시의 성공은 기존 리비전을 기록하고, 유효한 부모만 남은 미게시 결과는 같은 고정 후보의 명시적 새 시도에만 재사용한다. 다른 유효 정정이나 안정된 손상은 예약 감사 ID의 단일 감사와 함께 거부를 커밋한다. 미확인·WAL 변경·만료·오래된 세대에서는 확정하지 않는다. 확정 뒤 다른 요청은 현재 부모의 정상 검증과 기존 권한 전제를 통과해야 한다. 동시 호출·중단·분리 복원과 공개 원본 및 비공개 후보 보존을 검증한다.
+
+스키마 14는 미결 시도만 실행당 한 건으로 제한하고 확정 시도와 감사 이력을 보존한다. 같은 고정 후보의 명시적 미게시 재시도는 새 시도/감사 쌍과 세대를 받는다. 정정 거부 뒤에는 같은 부모의 고정 원문과 거래를 다시 확인하므로 기존 손상을 새 후보의 기준으로 삼을 수 없다. 기존 최초 실패 감사의 코드·단일성 저장기를 재사용했고, 같은 정정 성공·거부 재전송에는 과거 결과를 반환한다.
+
+합성 SQLite에서 부모 결정 행 공백 허용, 공개 원문의 변경 거부, 새 공개 관찰로 이전 미게시 결과 갱신, 다른 정정·손상의 고정 오류와 감사 한 건을 확인했다. 동시 확정·임대 만료·세대 인수·WAL/소유 변경·강제 중단 전후 및 분리 복원을 대조했고 공개 원본과 후보·등록·기존 감사를 보존했다. `git archive 6898226 src tests`로 분리한 기존 코드가 만든 스키마 13의 인수 예약 및 초기화 감사도 새 저장기로 이행 후 외래 키와 미게시 확정을 확인했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 16건을 포함해 관련 시험 900건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_finalization.py tests/test_approval_correction_confirmation.py \
+  tests/test_approval_correction_recovery.py tests/test_approval_correction_reservation.py \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_initialization,approval_publication_reservation,approval_correction_reservation}.py \
+  tests/test_approval_{candidate,initialization,publication_reservation,publication_finalization,correction_store,correction_recovery,correction_finalization}.py
+git diff --check
+```
+
+실제 권한과 운영 연동, 공개 정정 쓰기, 두 저장소 사이의 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `7856a80`을 비차단 승인했다. 미게시 확정 뒤 이전 소유자가 합의한 잠금 순서를 위반해 늦게 공개 커밋하면 새 준비의 현재 헤드 검사는 충돌을 반환한다. 저장소의 잠금 전제를 우회한 외부 작성 자체를 막는 보장은 없다.
+
+### 11월 27일 — 내부 공개 정정 쓰기
+
+인수 기준은 비공개→공개 잠금 순서와 합계 1초 대기 예산을 사용해 이미 커밋된 현재 정정 예약·소유자·세대·시도/감사와 부모에 결속된 후보를 검증하는 것이다. 공개 쓰기 잠금 안에서 기대 헤드를 확인하고 새 결정, 두 보고서·메타데이터, 헤드와 현재 결정을 한 번에 커밋한다. 최초 원문·거래·마감은 고정하며 같은 정정은 바이트 대조 뒤 재전송하고 다른 정정은 충돌로 거부한다. 만료·인수·미검증 후보·WAL 변경·중간 쓰기 실패와 커밋 전후 중단·동시 작성·분리 복원을 합성 SQLite에서 검증한다. 권한과 정산 확인은 호출 전제이며 운영 연결이나 비공개 결과 확정은 이번 단위에 포함하지 않는다.
+
+최초 게시에서 파일 귀속 검사·잠금 순서·대기 예산과 보고서 삽입을 공통으로 사용했다. 정정은 비공개 쓰기 경계에서 검증된 미결 예약을 복원하고 공개 `BEGIN IMMEDIATE`로 들어간다. 인수 확인 대기나 오래된 세대는 쓰지 않는다. 정정 커밋 전 선택 거래·두 보고서·결정·마감과 부모 원문을 다시 대조하고, WAL 버전 변경을 확인한다.
+
+합성 SQLite에서 새 정정과 동일 바이트 재전송, 다른 정정·부모 변조·정정 BLOB 변조 거부, 메모·nonce·주체 비공개, 최초 원문·거래·마감 보존을 확인했다. 동시 두 프로세스는 한 번 커밋하고 한 번 재전송했다. 공개 커밋 전후 강제 종료, 잠금 대기와 WAL 파일 시각 변경, 임대 만료 및 쓰기/검증 오류의 롤백, 명시적 미게시 재시도, 큰 보고서와 분리 복원도 대조했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 17건을 포함한 관련 시험 917건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_publication.py tests/test_approval_correction_finalization.py \
+  tests/test_approval_correction_confirmation.py tests/test_approval_correction_recovery.py \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_publication,approval_correction_publication}.py \
+  tests/test_approval_correction_publication.py
+git diff --check
+```
+
+실제 역할·정산 확인과 운영 연동, 현재 소유자의 정정 성공 확정 및 실패 감사 연결, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `082ea99`를 비차단 승인했다. 독립 검토는 다중 프로세스 정정, 공개 커밋 경계 중단 및 비공개·공개 잠금의 공유 대기 예산을 합성 SQLite에서 확인했다.
+
+### 11월 27일 — 현재 소유자의 정정 성공 확정
+
+인수 기준은 공개 커밋 또는 동일 정정 재전송 뒤 새 비공개 쓰기 트랜잭션에서 현재 예약·소유자·부팅·세대·요청·부모·임대 기한을 확인하는 것이다. 새 공개 스냅샷과 고정 비공개 후보가 일치할 때만 성공을 기록한다. 미게시·충돌·손상·파일 귀속 미확인·일시 경합에는 예약을 미결로 두고 실패 감사를 추가하지 않는다. 인수한 예약은 별도 복구 경계를 사용한다. 동일 성공의 재전송, 공개 응답 유실, 동시 확정, 임대 만료·재인수, 비공개 커밋 전후 중단과 분리 복원을 합성 SQLite로 검증한다.
+
+현재 소유자 성공 확정은 최초 게시와 같은 별도 비공개 경계를 사용한다. 기존 정정 확인기의 파일 귀속·WAL 검사와 고정 후보 대조를 재사용하며 인수 이력이 없는 현재 세대에서 성공만 쓴다. 인수자의 경우에는 기존 복구 확정에서 결과를 처리한다. 현재 소유자 성공은 기존 스키마 14의 `published`를 사용하며 실패 감사 추가 시점과 운영 권한은 별도다.
+
+공개 신규 커밋과 동일 후보 재전송, 두 커밋 사이의 응답 유실, 비공개 커밋 전후 강제 종료, 동시 확정과 분리 복원을 합성 SQLite로 검증했다. 오래된 소유·세대·요청 및 부모, 미게시와 다른 정정·손상·파일 교체, WAL 변경·비공개 작성 경합·임대 만료에서 미결 예약과 기존 감사를 보존했다. 공개 원본·사이드카 바이트를 확인한 뒤 별도 읽기 사본에서 고정 원문과 거래를 재검증했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 12건을 포함한 관련 시험 929건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_completion.py tests/test_approval_correction_publication.py \
+  tests/test_approval_correction_finalization.py tests/test_approval_correction_confirmation.py \
+  tests/test_approval_correction_recovery.py tests/test_approval_correction_reservation.py \
+  tests/test_approval_correction_projection.py tests/test_approval_correction_store.py \
+  tests/test_approval_publication_failure_audit.py tests/test_approval_publication_completion.py \
+  tests/test_approval_publication.py tests/test_approval_publication_finalization.py \
+  tests/test_approval_publication_confirmation.py tests/test_approval_publication_reservation.py \
+  tests/test_approval_candidate.py tests/test_approval_initialization.py tests/test_public_run_schema.py \
+  tests/test_v2_write_guard.py tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_retrospective_accounting.py \
+  tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_correction_publication,approval_correction_reservation}.py \
+  tests/test_approval_correction_completion.py
+git diff --check
+```
+
+실제 권한·정산·운영 연결, 정정 실패 감사 호출 경계, 두 DB 사이 원자성, 다른 SQLite 환경과 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `185a262`를 독립 승인했다. 현재 소유자는 새 스냅샷에서 성공만 확정하며, 인수자는 별도 복구 경계에서 미게시와 안정 실패도 해소한다.
+
+### 11월 27일 — 공개 정정 롤백의 비공개 실패 감사
+
+인수 기준은 실제 공개 쓰기 경계에서 나온 고정 오류와 확인된 롤백에만 감사 시도를 여는 것이다. 공개·비공개 게시 잠금을 푼 뒤 현재 소유자·세대·요청·부모·예약 식별자를 새 안정 공개 스냅샷에 대조한다. 같은 정정이 이미 커밋됐으면 성공을 확정한다. 불분명한 커밋·롤백, 임대 만료·인수·경합에는 거짓 실패 감사를 남기지 않는다. 실패 감사의 에러 코드와 예약 쌍을 보존하고 동시 재전송에도 한 건만 기록한다. 감사 저장 장애는 원래 공개 오류와 함께 전달한다. 강제 종료 전후, 분리 복원, 메모 비공개와 기존 원본 보존을 합성 SQLite로 확인한다.
+
+최초 게시의 고정 오류·롤백 확인과 비공개 감사 저장기를 재사용한다. 명확한 정정 롤백은 새 스냅샷에서 같은 고정 오류 또는 유효한 미게시 부모와 대조한다. 동일 정정이 커밋됐으면 기존 성공 확정으로 처리하고 이미 확정된 같은 성공은 과거 결과를 재전송한다. 안정 실패 감사만 기록한 예약은 인수 복구 전까지 미결이다. 잠금 대기 시간 초과만으로 실패를 확정하지 않는다.
+
+실제 정정 DML 뒤 검증 실패의 롤백, 고정 손상과 다른 정정의 오류, 같은 쌍에 대한 두 롤백의 동시 기록, 인수 후 감사 재사용을 확인했다. 커밋·롤백 응답 유실, 감사 잠금·원래 오류 연결, 감사 기록 도중 WAL 변경, 만료·인수·동일 정정 커밋, 강제 종료 전후와 분리 복원을 대조했다. 공개 원본과 선택 거래, 비공개 후보·등록·기존 감사를 보존했으며 공개 바이트에 메모 원문과 nonce가 없음을 확인했다. Python 3.12.14 및 SQLite 3.53.1에서 신규 시험 14건을 포함한 관련 시험 943건과 Ruff를 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_correction_failure_audit.py tests/test_approval_correction_completion.py \
+  tests/test_approval_correction_publication.py tests/test_approval_correction_finalization.py \
+  tests/test_approval_correction_confirmation.py tests/test_approval_correction_recovery.py \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_correction_publication,approval_correction_reservation}.py \
+  tests/test_approval_correction_failure_audit.py
+git diff --check
+```
+
+실제 권한·정산·운영 연결, 운영 잠금 대기 감사, 두 DB 사이 원자성, 합성 시험에 없는 I/O 장애와 다른 SQLite 환경, 전체 스위트는 미검증이다. 이번 구현의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `18b5ccb`를 독립 검토해 비차단 승인했다. 관련 943건 및 Ruff와 diff 검사를 재현하고, 여섯 프로세스의 같은 예약 감사가 한 건으로 수렴하며 감사 커밋 전후 중단·분리 복원 뒤에도 이를 유지함을 확인했다. 실제 파일을 바꾸지 않은 무변경 UPDATE는 파일 변화 검사에 잡히지 않았고, 같은 실험에서 내용이 바뀐 경우는 거부됐다. 이 관찰에 따른 동작 변경은 없다.
+
+### 11월 27일 — 최초 게시부터 정정 확정까지의 오프라인 저장·복원
+
+인수 기준은 같은 합성 실행에서 실제 저장 진입점으로 등록·최초 후보 저장·예약·공개 게시·비공개 확정에 이어 정정 요청 및 예약·공개 정정·비공개 확정을 수행하는 것이다. SQLite 행을 시험에서 직접 게시하지 않는다. 최초 헤드를 읽는 연결이 열린 동안 정정을 게시해 WAL에 있는 최신 상태를 `RunDB.backup()`으로 보관하고, 연결 종료 뒤 체크포인트한 공개 본체도 따로 보관한다. 두 원본 폴더를 옮긴 뒤 각 사본에서 최초와 정정의 JSON·Markdown·결정·메타데이터 및 공개 인용과 거래를 게시 전 보관한 입력에 대조한다. 공개 사본에 비공개 메모·nonce가 없고 조회가 사본 바이트를 바꾸지 않아야 한다.
+
+기존 최초·정정 게시 시험은 단계별 분리 복원과 재전송을 다루고, 확정·감사 시험은 롤백·경합·응답 유실을 다룬다. 거래 조회 시험은 일관 백업과 CLI export의 별도 사례를 다룬다. 이번 시험은 두 실제 게시·확정 경로와 두 유형의 공개 사본을 같은 실행으로 연결한다. 권한·정산 원본의 확인은 저장 호출자의 전제이며 합성 입력은 그 전이의 구현 증거가 아니다.
+
+두 공개 커밋 뒤 비공개 예약을 다시 열어 확정 상태를 확인했다. 정정 커밋 뒤에도 고정 읽기 연결과 공개 본체는 최초 상태를 유지했으며, 별도 백업에는 WAL의 정정까지 포함됐다. 닫힌 본체 단독 사본과 일관 백업에서 각각 리비전 0·1의 두 보고서 BLOB, 결정 행 및 메타데이터 원문, 거래·스냅샷·워커 요약 인용과 선택 거래 원문이 고정 입력과 일치했다. 공개 허용 목록과 메모·nonce·주체 표식 부재를 확인했고 조회 전후 사본의 모든 파일 바이트가 같았다. Python 3.12.14·SQLite 3.53.1에서 새 통합 시험 1건과 관련 회귀를 포함한 944건 및 Ruff가 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_publication_roundtrip.py \
+  tests/test_approval_correction_failure_audit.py tests/test_approval_correction_completion.py \
+  tests/test_approval_correction_publication.py tests/test_approval_correction_finalization.py \
+  tests/test_approval_correction_confirmation.py tests/test_approval_correction_recovery.py \
+  tests/test_approval_correction_reservation.py tests/test_approval_correction_projection.py \
+  tests/test_approval_correction_store.py tests/test_approval_publication_failure_audit.py \
+  tests/test_approval_publication_completion.py tests/test_approval_publication.py \
+  tests/test_approval_publication_finalization.py tests/test_approval_publication_confirmation.py \
+  tests/test_approval_publication_reservation.py tests/test_approval_candidate.py \
+  tests/test_approval_initialization.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_approval_traffic_read.py tests/test_run_db_snapshot.py tests/test_run_db_cli.py \
+  tests/test_retrospective_accounting.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/ruff check tests/test_approval_publication_roundtrip.py
+git diff --check
+```
+
+같은 통합 시험을 별도 `--basetemp`로 실행한 뒤 사본의 `load_revision_view(directory, "fixed-run", revision, None, True)`를 Python에서 호출했다. 실제 승인 보고서 봉투는 리비전 0·1 모두 HTTP 상태에 대응하는 오류 `422 / revision_schema_unsupported`로 거부됐다. 원문 저장 조회를 통과한 사본이며 구조화 상세 조회는 남은 계약이었다. 평가 가져오기는 별개 계약이며 당시 활성 구현이나 이 버전 검사와의 공유 관계가 확인되지 않았다.
+
+승인 설계 대비 남은 계약과 의존 순서
+
+1. 인증 주체·현재 정책과 스냅샷을 권위 있는 비공개 사건에 결속하고, 승인 요청·완료와 증거 접수·평가와 독립 검토·마감의 버전 및 감사 전이를 내구성 있게 저장한다. 이 기록이 있어야 최종 검토 수락·정산 확정·고정 후보를 한 비공개 커밋으로 검증할 수 있다.
+2. 권위 있는 후보·요청 기록을 전제로 통합 재개에서 서로 다른 백업 시점과 이전 소유자의 쓰기 불가를 확인하고, 유실된 게시 확인만 복구한다. 정정의 운영 잠금 대기 초과에 대한 `publication_busy` 감사와 정책 재확인 호출도 남아 있다.
+3. 공개 읽기 쪽은 원문 조회와 별도로 실제 승인 봉투·리비전·참조를 구조화 상세 조회와 평가 가져오기에 연결한다. 이 작업은 비공개 권위 저장과 병행할 수 있다. 운영 게시와 종료 연결은 비공개 권위와 복구 계약에 의존한다. [승인 설계](../engineering/settlement-approval-design.md)
+
+실제 권한·정산·실행 및 제공자 호출, 서로 다른 백업 시점의 통합 복구, 다른 SQLite 환경과 전체 스위트는 이번 시험 범위 밖이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `15880b5`를 비차단 승인했다. 닫힌 본체와 WAL 백업을 원본 경로 없이 열어 두 리비전의 보고서 BLOB과 거래·스냅샷·워커 요약 인용의 SHA-256을 독립 재계산했다. 메모 원문·이스케이프, nonce 원시 바이트·hex 및 주체 표식 부재도 확인했다. 기존 시험의 공급 값 비교에는 해시 재계산이 빠져 있었으며, 두 사본의 구조화 상세 조회는 422로 재현됐다. 내부 게시 함수와 합성 정산 전제의 범위는 유지한다.
+
+### 11월 27일 — 승인 이력 스키마 2와 구조화 리비전 조회
+
+기준 `15880b5`에서 두 분리 사본의 리비전 0과 1을 각각 `load_revision_view`로 열어 모두 `422 revision_schema_unsupported`를 재현했다. 인수 기준은 등록 규칙셋으로 승인 봉투와 이력 스키마 2를 선택하는 것이다. 목록은 등록 메타데이터와 헤드를 검증한다. 상세·항목은 한 읽기 스냅샷에서 선택 번호의 두 보고서, 실행·결정·기준·마감 및 공개 참조를 검증하고 정정이면 최초 부모와 연결을 확인한다. 이전 리비전의 판정에는 현재 결정 포인터를 사용하지 않는다. 두 분리 사본의 허용 사례와 봉투·해시·결정·참조·부모 손상을 대조하고 입력에서 인용 해시를 독립 계산한다. v2 원문·구조화·회고 계약과 원본을 보존한다. 평가 가져오기와 운영 경로는 별도 단위다.
+
+`load_revision_view`의 SQLite 분기는 등록 규칙셋으로 승인 경로를 선택한다. 목록 응답은 이력 스키마 2와 등록 행의 결정 ID·두 해시를 내며 BLOB을 읽지 않는다. 상세는 읽기 스냅샷에서 선택 행의 봉투, 원문 두 해시와 표시, 결정·마감, 항목·인용 공급, 선택 거래, 직전 부모를 대조한다. 현재 결정 포인터는 선택 번호가 헤드일 때 사용한다. 등록된 결정 ID 중복은 거부하고, 정정에만 속하는 해시·본문·포인터·행 결손이 있어도 독립적으로 유효한 최초 번호는 읽을 수 있다.
+
+닫힌 본체와 WAL 백업의 리비전 0·1에서 목록·상세와 기존 원문 바이트를 확인했다. 입력 보관본의 거래와 내장 사본을 정규 JSON으로 별도 인코딩해 세 종류의 인용 해시를 검산했다. 빈 이력·항목 조회, 재해시한 손상 봉투·Markdown, 등록 소유·기준·마감, 결정·부모 결손, 중복 ID와 거래 스키마 오류를 확인했다. 별도 쓰기의 WAL 변경과 비어 있지 않은 롤백 저널을 대조했으며 조회는 공개 사본·사이드카를 변경하지 않았다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/ruff check src/base_harness/{approval_revision_read,run_db,approval_candidate,approval_initialization}.py \
+  src/base_harness/report/revision_view.py \
+  tests/test_{approval_revision_view,approval_publication_roundtrip,approval_traffic_read}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 관련 회귀 1,029건과 Ruff가 통과했다. 위 pytest에 `tests/test_architecture.py`를 추가한 실행에서는 1,057건 통과와 기존 실패 2건을 관찰했다. `git archive 15880b5 src tests/test_architecture.py`를 임시 디렉터리에 풀고 같은 pytest 옵션으로 기준 시험을 실행해 두 실패를 재현했다. 기존 `tools/builtin/run_archive.py → traffic`과 `run_db.py → traffic, report` 의존 검사다.
+
+이 단위는 승인 구조화 목록·상세·항목 및 기존 v2 회귀를 다뤘다. 평가 가져오기와 승인 회고·추적 내보내기·CLI 목록 전환, 실제 권한과 운영 실행, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `875721d`를 비차단 승인했다. Python 3.12.14·SQLite 3.53.1에서 관련 1,029건과 Ruff·diff 검사를 재현했다. 두 분리 사본에서 이전 422와 새 목록·상세·항목 오류를 비교하고, 정정의 부모·두 원문 해시·과거 리비전 독립성·오류 우선순위·WAL 일관성·저널 대기·파일 불변을 독립 확인했다. 결정 행 공백 변화는 허용됐고 기존 v2 구조화·회고·내보내기 시험 100건도 통과했다. 검토는 작업 항목이 든 상세의 독립 기대값과 새 상대 import를 후속으로 지목했다. `run_db`의 승인 리더 의존은 기존 아키텍처 실패 두 건과 별개이며 기존 검사가 상대 import를 세지 않아 드러나지 않았다.
+
+### 11월 27일 — 승인 조회 선택과 공개 저장소 의존 분리
+
+인수 기준은 `RunDB`에서 승인 리더를 가져오지 않고 기존 구조화 진입점에서 규칙셋을 읽고 리더를 선택하는 것이다. 승인 분기는 모드 선택과 본문 검증에 동일한 기존 읽기 연결을 사용한다. 공개 호출 시그니처와 과거 리비전 선택, 고정 오류의 우선순위 및 v2 동작을 보존한다. 승인 쓰기·후보·조회에 공통인 공개 검증은 한 구현을 사용한다. 두 리비전의 상세에서 비어 있지 않은 항목과 그 결정 귀속을 고정 입력에 대조하고 원본 불변을 확인한다. 아키텍처 검증은 상대·절대 import를 모두 검사하며 기준에 있던 별개 위반을 구분한다.
+
+`load_revision_view`가 기존 `RunDB.connect(private_read=True)` 연결에서 규칙셋을 읽고 같은 연결로 승인 리더를 호출한다. 리더와 양쪽 게시·조회가 재사용하는 공개 검증을 보고서 패키지에 두고 공유 저장소의 승인 리더 import를 제거했다. v2 및 과거 파일 조회는 기존 분기를 사용하며 호환 공개 호출 시그니처와 오류 분류를 유지했다.
+
+두 합성 작업 항목의 정규 입력과 결정·증거 해시를 게시 전에 고정했다. 실제 로컬 저장 경계를 거쳐 최초·정정을 게시한 뒤 닫힌 본체와 일관 WAL 백업을 각각 분리해 조회했다. 두 리비전의 상세가 같은 고정 항목 두 개를 각자의 결정 ID·부모·판정과 반환하고, 항목 지정은 `review-beta`만 같은 리비전에서 반환했다. 조회 전후 두 사본의 파일 바이트는 같았다. 기존 시험의 WAL 경합, 오류 우선순위, 과거 리비전 독립성 및 v2 원문·구조화·회고 대조군도 통과했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/{approval_candidate,approval_initialization,run_db}.py \
+  src/base_harness/report/{approval_revision_read,approval_validation,revision_view}.py \
+  tests/test_{approval_initialization,approval_revision_view,approval_publication_roundtrip,architecture}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,030건과 Ruff가 통과했다. 아키텍처 검사는 상대와 절대 경로를 같은 모듈 이름으로 해석한다. `git archive <commit> src`를 임시 디렉터리에 풀어 새 `tests/test_architecture.py`를 복사하고 위 아키텍처 명령을 실행했다. `15880b5`는 기존 두 실패와 29건 통과, `875721d`는 여기에 `run_db → approval_revision_read`가 더해져 세 실패와 28건 통과였다. 이번 변경은 신규 의존 전용 시험이 통과하고 기존 `tools/builtin/run_archive → traffic`, `run_db → traffic·report` 두 실패와 29건 통과가 재현됐다.
+
+승인 회고·추적 내보내기·CLI 전환, 평가 가져오기, 실제 정산 권위·권한·운영 실행 및 다른 SQLite 환경과 전체 스위트는 이번 검증 범위 밖이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `a2861de`를 비차단 승인했다. 관련 회귀 1,030건과 Ruff·diff 검사를 재현했고, 승인 분기의 동일 SQLite 연결, 독립 계산한 두 리비전의 결정과 증거 해시, 두 분리 사본의 응답·파일 보존, 이전 리더와 손상·경합 27사례의 응답 일치를 확인했다. 아키텍처 검사에는 기준의 `tools/builtin/run_archive → traffic`, `run_db → traffic·report` 실패 두 건이 남았다. 상대·절대 import 네 형태의 승인 의존은 검사에서 거부됐으며 동적 import는 검사 범위 밖이다.
+
+### 11월 27일 — CLI 승인 리비전 목록
+
+인수 기준은 기존 `run-db revisions DB`가 구조화 조회와 같은 읽기 스냅샷 및 승인 메타데이터 검증을 사용해 최상위 이력 스키마 2, `archive.head`와 리비전 번호순 메타데이터를 반환하는 것이다. 닫힌 본체와 WAL 백업에서 번호·결정 ID·두 해시를 게시 전 고정 바이트와 대조한다. 정상 빈 승인 목록은 `current_revision: null`과 빈 배열이다. 손상 목록은 stdout 0바이트, 고정 코드 stderr, 종료 1로 관찰하고 BLOB·결정 본문 손상만으로 목록이 거부되지 않는지 짝지어 검증한다. 기존 v2 목록 및 원문 export의 바이트와 기존 사이드카 거부를 보존한다. 공유 `RunDB`는 승인 리더에 의존하지 않는다.
+
+기준 `a2861de`에서 기존 왕복 시험을 별도 `--basetemp`로 실행한 뒤 `python -m base_harness.run_db_cli revisions`로 닫힌 본체와 WAL 백업을 조회했다. 둘 다 리비전 0·1과 현재 번호 1을 반환했지만 최상위 `schema_version`이 없었다. 이번 CLI는 상위 구조화 조회의 읽기 연결과 승인 등록 행 검사를 공유하고 승인 목록의 현재 번호를 그 연결의 헤드에서 가져온다. HTTP 목록 투영과 기존 v2 CLI의 메타데이터 직렬화는 유지했다.
+
+두 분리 사본의 실제 CLI 결과에서 최초·정정의 번호·결정 ID·JSON 및 Markdown 해시를 고정 입력과 대조했다. 두 형식의 원문 export, 정상 빈 목록, 등록 결손·헤드 불일치·중복 결정·잘못된 해시와 식별자·미지원 규칙셋의 종료 1과 stderr를 확인했다. 보고서와 결정 본문을 훼손한 뒤에도 등록이 유효하면 목록이 같았다. 승인 사이드카 거부와 기존 v2 및 규칙셋 없는 아카이브의 기존 stdout 바이트를 확인했다. 읽기 전후 사본의 파일 바이트와 수정 시각은 같았다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{approval_revision_read,revision_view}.py \
+  src/base_harness/run_db_cli.py tests/{test_approval_revision_cli,test_run_db_cli}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,059건과 Ruff가 통과했다. 아키텍처 검사는 29건 통과했고 위에 기록한 기준 실패 두 건을 재현했다. 승인 회고·추적 내보내기·평가 가져오기, 실제 권한·운영 실행, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `a0bacef`를 비차단 승인했다. 회귀 1,059건과 기존 아키텍처 실패 두 건을 재현했고 두 분리 사본의 CLI 이력과 두 원문·파일 불변을 독립 보관값에 대조했다. 목록은 등록 메타·헤드를 검사하며 BLOB·결정 본문 손상과 거래 삭제를 상세 검증에 맡긴다. 명시적 미지원 규칙셋의 v2형 자료는 명세대로 목록에서 거부되며, 같은 자료의 원문·요약 계약과 CLI 메타데이터 직렬화는 유지된다는 메모가 있었다.
+
+### 11월 27일 — 승인 리비전의 오프라인 회고 정산 읽기
+
+인수 기준은 기존 `retrospective DB --run-id ID --revision R`에서 승인 규칙셋을 판별하고 같은 오프라인 읽기 스냅샷의 선택 리비전 및 검증된 기준선 0으로 회고 v5를 반환하는 것이다. 최초·정정의 선택 결정, 출처와 두 BLOB 해시, 작업 항목 및 공개 증거 인용을 게시 전 고정값과 대조한다. 유효한 미완료 판정과 부분 공급은 정상으로 읽는다. 승인 자료 손상은 `RevisionReadError` 상태·코드와 CLI 종료 1·빈 stdout으로 전달한다. 회고용 HTTP 경로는 없으며 기존 조회 오류의 HTTP 상태 계약을 라이브러리에서 확인한다. v2의 정상·부분 `completeness` 계산과 결정 손상의 `settlement_integrity_error`·종료 0을 보존한다. 본체와 백업을 분리해 원본 보존 및 비공개 메모·주체·nonce 비노출을 검증한다.
+
+기준 `a0bacef`로 기존 왕복 시험을 별도 `--basetemp`에서 실행한 뒤 두 분리 사본의 리비전 0·1에 실제 회고 CLI를 호출했다. 네 호출 모두 `revision_schema_unsupported`였다. 현재는 기존 오프라인 연결에서 승인 리더가 검증한 선택 문서와 같은 연결에서 확인한 최초 기준선을 사용한다. 조회 통과 후 선택 결정의 공개 투영과 두 원문 해시를 v5에 담는다. v2 회고의 부분·정상·무결성 상태 계산과 출력은 기존 경로에 유지했다.
+
+닫힌 본체와 WAL 백업에서 최초 `achieved`, 정정 `incomplete` 및 부분 인용 공급을 읽었다. 각 리비전의 결정 ID·부모·두 작업 항목의 인용 및 증거 해시·두 원문 해시를 게시 전 입력에 대조했다. 원시·이스케이프 메모, 주체, 원시·hex nonce가 출력에 없고 읽기 전후 파일 바이트와 수정 시각이 같았다. 기준선·결정·공개 거래·해시 손상과 모드·식별자 오류, 과거 번호 독립성, 32 MiB 초과, 사이드카·심링크를 확인했다. 공유 승인 읽기 경계는 선택 또는 필요한 최초 보고서 형식의 크기 초과를 `413 export_too_large`로 분류한다. 등록 v2와 버전 열 없는 v2의 정상·부분·결정 결손 CLI는 각 대조군에서 바이트와 종료 코드가 같았다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{approval_validation,approval_revision_read}.py \
+  tests/{test_approval_retrospective,test_approval_revision_view}.py
+.venv/bin/ruff check --ignore E501 src/base_harness/report/retrospective_accounting.py \
+  tests/test_retrospective_accounting.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 저장·조회 회귀 1,081건이 통과했다. Ruff는 위 명령으로 통과했고 기존 회고 파일의 긴 줄은 기존 형식을 유지했다. 아키텍처 검사는 29건 통과했으며 기준 실패 두 건을 재현했다. HTTP 상태·코드는 라이브러리에서 검사했고 별도 회고 HTTP 경로는 없다. 승인 추적 내보내기·평가 가져오기·실제 운영 실행, 다른 SQLite 환경과 전체 스위트는 이번 검증 범위 밖이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `bcfbac0`를 비차단 승인했다. 회귀 1,081건과 기준 아키텍처 실패 두 건을 재현했고 두 분리 사본의 선택 결정·기준선·인용과 비공개 표식 부재를 독립 대조했다. 공유 승인 리더에서 상세의 32 MiB 초과가 `422`에서 명세의 `413 export_too_large`로 바뀌었으며 쓰기 기본 동작은 유지됐다. 규칙셋 없는/등록 v2 회고의 정상·부분·결정 결손과 두 리비전 출력은 기준과 바이트가 같았다. 명시적 미지원 규칙셋은 승인 조회 명세대로 거부된다.
+
+### 11월 27일 — 승인 리비전 추적 내보내기
+
+인수 기준은 기존 JSON·증거 ZIP 진입점이 한 읽기 스냅샷에서 승인 선택 리비전과 정정 부모를 검증하고 추적 스키마 2를 반환하는 것이다. 선택 결정과 전체 항목·참조·공개 작업 증거 및 부분 공급 표시를 게시 전 입력과 대조한다. ZIP은 동일한 `trace.json`과 항목 ID·증거 키 순으로 번호를 붙인 정규 공개 증거 사본을 포함해야 한다. 닫힌 본체와 일관 WAL 백업을 분리해 결과를 비교하고 마운트 사본에 파일이 생기지 않으며 메모·nonce·주체가 노출되지 않는지 확인한다. 선택 입력·최종 출력·ZIP 비압축 합계의 한도 및 미등록·손상·크기 오류 순서를 검사하고, v2의 출력·형식·경로·원문 계약을 보존한다. 평가 가져오기와 새 런타임 연결은 별도다.
+
+기준 `bcfbac0`에서 기존 왕복 시험을 별도 `--basetemp`로 실행한 뒤 두 분리 사본의 리비전 0·1을 `export_report_revision`에 전달했다. JSON 네 호출은 추적 스키마 1을 반환했고 ZIP 네 호출은 `422 revision_unreadable`이었다. 현재 승인 내보내기는 기존 구조화 리더에서 검증한 선택 문서의 작업 기록·참조 및 인용 공급을 사용한다. 정규 공개 증거 사본은 저장 해시를 보존하도록 바꾸지 않고 ZIP에 담는다. 마운트는 메모리로 반환하고 마운트하지 않은 기존 내보내기는 같은 첨부 경로에 저장한다.
+
+실제 마운트한 닫힌 본체와 WAL 백업의 최초·정정에서 결정 ID·부모 ID·항목·공개 증거 세 건과 부분 공급을 고정값과 대조했다. ZIP의 `trace.json`은 단독 JSON 출력과 같고 세 증거 멤버의 정규 바이트·순서·SHA-256을 독립 계산했다. 비공개 메모·주체·nonce 표식이 없고 마운트 사본의 파일과 수정 시각은 같았다. WAL에 선택 읽기 뒤 부모 손상을 커밋한 시험에서는 진행 중 호출이 기존 스냅샷으로 성공했고 재조회는 손상을 거부했다. 선택 입력과 최종 JSON, 비압축 ZIP 합계의 경계값과 1바이트 초과, 32 MiB 초과 BLOB 및 미등록·손상 복합 오류를 확인했다. 정정 검증용 부모에는 저장 한도를 적용한다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval*.py tests/test_revision_views.py tests/test_revision_exports.py \
+  tests/test_revision_export_limits.py tests/test_retrospective_review.py \
+  tests/test_retrospective_accounting.py tests/test_public_run_schema.py tests/test_v2_write_guard.py \
+  tests/test_run_db_snapshot.py tests/test_run_db_cli.py tests/test_objective_settlement.py \
+  tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{approval_validation,approval_revision_read,revision_view,revision_export}.py \
+  tests/test_approval_revision_export.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 v2 추적 ZIP·원문을 포함한 저장·조회 회귀 1,093건과 Ruff가 통과했다. 아키텍처 검사는 29건 통과했고 기존 실패 두 건을 재현했다. ZIP 압축 파일 전체 한도는 두 모드가 공유하는 검사로 적용하며, 이번 승인 고정 자료에서 압축 파일 크기만 비압축 합계를 앞서는 조건은 검증하지 않았다. 평가 가져오기, 새 서비스·실행기 및 실제 대상 연결, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `d9856c1`을 비차단 승인했다. 회귀 1,093건, 기준 아키텍처 실패 두 건, 분리 사본의 추적·정규 증거 해시와 비공개 표식 부재를 재현했다. 실제 DEFLATE 자료는 비압축 합계보다 작아 압축 파일만 한도를 넘는 경계에 이르지 않았다. 별도 프로세스 내에서 STORED로 바꾼 시험은 최종 ZIP 한도보다 1바이트 작을 때 413, 같은 한도에서 성공함을 확인했다.
+
+### 11월 27일 — 평가 입력의 공개 선택 리비전 검증
+
+인수 기준은 호출자가 고정한 닫힌 본체 또는 일관 백업을 읽기 전용으로 열고, 기대 파일 해시·실행 ID·명시 번호와 정본을 대조하는 것이다. 등록된 v2 전체·축약 및 승인 v1만 지원하고 선택 판정과 종료 사실, 필수 작업, 공개 사본의 귀속·해시와 부분 공급을 확인한다. 과거 번호에 현재 결정 포인터를 적용하지 않는다. 미지원·다른 실행·미게시·변경·손상·과대한 응답은 `assessment_source_invalid`로 처리하고, 유효한 부분 공급의 검증된 사본은 유지한다. 시험은 고정 입력과 분리 SQLite에 한정한다. 평가용 비공개 복사·권위 있는 승인·범위 교집합·마스킹·감사·평가 생성 및 운영 연결은 이 읽기 단위 밖이다.
+
+`read_assessment_source`는 호출자가 보관한 파일의 EOF까지 SHA-256을 읽기 전후 대조하고, 기존 오프라인 읽기 연결에서 선택 리비전만 확인한다. 승인 분기는 선택 리비전 검증기와 공개 거래 조회를 재사용한다. v2 입력은 선택 보고서와 등록된 결정 및 종료 사실을 대조하며, 완료는 사전 선언 대안의 확인된 기록으로 계산한다. v2 과거 리비전의 거래 전체 범위를 확인할 수 없을 때와 선택 거래를 얻을 수 없을 때는 `traffic`을 누락 종류로 표시한다. 승인 공급의 부분 상태는 확인된 사본과 함께 전달한다. 반환값에는 선택 출처·종료 사실·필수 작업 키와 정규 공개 입력 후보만 있으며, 후속 범위·마스킹은 별도 경계다.
+
+닫힌 본체와 일관 백업에서 선택 결정 ID·실행·리비전·전체 파일 해시와 증거의 정규 바이트·소유·해시를 고정값에 대조했다. 현재 결정과 후속 정정을 손상시킨 사본에서도 독립적으로 유효한 과거 번호를 읽었다. 데이터 손상 후 파일 해시가 맞아도 입력 검사는 거부했다. 파일 교체·사이드카·심링크, 등록 없는 규칙셋과 평가 DB 재입력, 다른 실행·귀속·과대 BLOB을 고정 오류로 처리했다. v2 두 전체 표식, 기존 게시기가 만든 실패 축약, 완료 축약의 선언 유무, 미완료 대안과 부분 거래 공급을 확인했다. 공개 파일 및 분리 보관한 비공개 파일은 바이트·수정 시각이 같았고 합성 승인 아카이브의 메모·nonce·주체 표식은 반환 사본에 없었다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_source.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{assessment_source,approval_revision_read}.py \
+  tests/test_assessment_source.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 회귀 1,128건과 Ruff가 통과했다. 아키텍처 검사는 기준 실패 두 건과 29건 통과를 재현했다. 운영자 승인 해시의 권위 확인, 비공개 후보 복사·감사, 평가 범위 및 마스킹·매니페스트, 평가 실행과 서비스 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `2c5e397`을 비차단 승인했다. 회귀 1,128건, 기준 아키텍처 실패 두 건, 분리 사본의 고정 해시·선택 결정·부분 공급·파일 불변을 재현했다. 하향 정정에서도 원본 종료 사실은 `completed`와 빈 `unfinished`일 수 있어 종료 사실만으로 선택 리비전의 목표 달성을 알 수 없다. 읽기 경계는 일시적인 `TrafficStoreBusy`도 고정 `assessment_source_invalid`로 전달한다. 이 분류만으로 운영 실패나 승인 거부를 확정할 근거는 없다.
+
+### 11월 27일 — 평가 입력의 비공개 원본 고정
+
+인수 기준은 평가 전용 호출자 소유 디렉터리에서 닫힌 SQLite 또는 완성된 백업의 바이트를 쓰기 제한 사본으로 설치하는 것이다. 기대 전체 해시·실행·선택 리비전을 임시 사본과 설치 사본에서 기존 읽기 검증기로 대조한다. 중단·교체·충돌에서 미완성 사본을 반환하지 않으며 동일 키·동일 입력 재전송은 기존 검증 사본을 사용한다. 다른 입력이나 기존 파일·부적합 접근 권한은 거부하고 원본·기존 사본을 보존한다. 닫힌 본체와 백업을 원본 경로에서 분리해 검증한다. 호출자 기대 해시는 바이트 결속이며 운영자 승인 권위·감사·평가 생성은 별개다. 선택 결정의 판정은 종료 사실과 분리해 보존하고 후속 소비자의 귀속 규칙을 원장에 명시한다.
+
+`freeze_assessment_source`는 접근 제한된 기존 디렉터리에서 소유자 전용 임시 사본을 만든다. 원본 이름과 열린 파일의 귀속을 대조하면서 전체 바이트를 복사하고 SHA-256을 확인한다. 기존 읽기 검증기로 사본의 전체 해시·실행·리비전을 확인한 뒤 복사본과 결속 파일을 읽기 전용으로 동기화하고 한 디렉터리로 설치한다. 디렉터리 동기화 후 설치본을 재검증한다. 같은 키는 바이트 해시·실행·리비전이 일치할 때만 재사용한다. 선택 결정의 `objective_outcome`는 읽기 결과에 포함하며, 원본 종료 사실과 별개로 보존한다. [평가 상세의 원본 고정 계약](../engineering/settlement-assessment-design.md#입력-자격과-원본-고정)
+
+닫힌 본체와 WAL 백업에서 보관 파일의 전체 바이트·해시, 최초·정정 결정과 종료 사실을 확인했다. 같은 종료 사실에서도 최초 `achieved`와 정정 `incomplete`가 유지됐다. 원본 경로를 제거하고 고정 자료를 다른 디렉터리에 옮긴 뒤 같은 키로 읽었다. 원본과 비공개 저장 디렉터리 교체, 쓰기 모드와 심링크·하드 링크, 다른 결속·기존 슬롯·파일 손상 및 동일/상이 입력 경합을 대조했다. 복사 도중과 설치 직전·직후의 프로세스 강제 종료, 설치 뒤 응답 오류에서 불완전 사본은 반환되지 않았으며 설치본이 있으면 동일 입력의 재시도에서 보존됐다. 처리한 오류는 고정 입력 오류이며 재시도 가능 여부나 승인 상태를 영속화하지 않는다. 강제 종료가 남긴 비공개 임시 사본은 고정 경로에서 읽지 않는다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_source.py tests/test_assessment_source_store.py tests/test_approval*.py \
+  tests/test_revision_views.py tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{assessment_source,assessment_source_store}.py \
+  tests/test_assessment_source_store.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 회귀 1,151건과 Ruff가 통과했다. 아키텍처 검사에서는 기준 실패 두 건과 29건 통과를 재현했다. 충돌 시험은 소유자 전용 디렉터리와 잠금을 따르는 호출을 대상으로 한다. 전원 장애, 권한이 있는 프로세스의 잠금 밖 개입, 남은 임시 자료의 운영 정리, 실제 승인 권위·감사·범위·마스킹·평가 실행과 제공자 연결, 다른 SQLite 환경 및 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `02b4a91`을 비차단 승인했다. 회귀 1,151건, 기준 아키텍처 실패 두 건, 고정 바이트와 하향 정정 판정, 분리 재전송을 재현했다. 여섯 프로세스의 같은 입력은 한 슬롯에 수렴했고 서로 다른 입력은 하나만 설치됐다. 강제 종료 뒤 소유자 전용 `.assessment-*` 임시 디렉터리가 남을 수 있다. 이름 변경은 협력 잠금 안에서 수행하며 잠금 밖 동일 소유자가 만든 빈 디렉터리에는 원자적 무교체를 보장하지 않는다. 전원 장애 내구성과 임시 자료의 운영 정리는 별도다.
+
+### 11월 27일 — 평가 입력의 비공개 감사
+
+인수 기준은 고정 직후와 봉투 확정 직전의 두 읽기 관찰에 대해, 실제 설치 사본의 파일 전체 해시·원본 실행·선택 리비전·결정과 함께 승인 주체·권위 기록 참조·범위 결속을 접근 제한 SQLite에 기록하는 것이다. 두 번째 관찰은 같은 결속의 첫 관찰을 요구한다. 실행 ID 없는 입력 키로 재전송을 멱등 처리하고 결속 변경과 선행 기록 결손은 거부한다. 운영자 권위를 재확인할 수 있는 내부 호출자만 기록할 수 있다. 해시만 일치한 오류·거부 입력에는 성공 관찰을 쓰지 않으며 감사 저장 장애를 독립 오류로 전달한다. 기존 감사와 공개 파일을 보존하고 동시 기록·커밋 전후 중단·분리 복원으로 재현한다. 실제 운영자 인증·설정 거부 및 취소의 상위 감사·봉투 확정·평가 생성은 후속 호출 경계다.
+
+내부 감사 연산은 `source_fixed`와 `before_envelope`의 각각에 대해 설치된 사본을 실제로 열어 전체 해시·원본 실행·리비전·결정 ID를 확인한다. 운영자 주체·독립 권위 기록 참조·범위 해시는 호출자의 권위 대조를 거쳐 비공개 행에 기록한다. 앞 관찰 없이 뒤 관찰을 기록하거나 같은 입력 키의 결속을 바꾸면 거부한다. 사본 및 결속 파일의 귀속은 감사 커밋 직전에도 확인한다. 운영자 권위 확인 의존성이나 저장 호출이 실패하면 `plan_unavailable`, 검증 불일치·결속 충돌·권위 거부는 `assessment_source_invalid`다. 권위 확인 콜백의 실제 인증 연결은 후속이다.
+
+닫힌 본체와 WAL 백업을 각각 고정해 원장의 해시·결정을 고정 입력과 대조했다. 두 단계의 동시 재전송은 단계마다 한 행에 수렴했다. 기존 행과 사본을 분리 복원하고 원본 경로 없이 같은 감사 키로 재기록했다. 두 단계 각각에서 SQLite 커밋 전후 프로세스를 종료한 뒤 실제 저장 연산으로 재시도했다. 커밋 직후 종료에서는 최초 기록 시각이 보존됐으며 직전 종료에서는 이전 행을 보존하고 새 행을 한 번 기록했다. 저장 경합·권위 확인 실패·손상 거부 및 행 삽입 뒤 결속 파일 교체의 대조에서 공개 원본과 기존 감사가 보존됐다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/{assessment_input_audit,assessment_source_store}.py \
+  tests/test_assessment_input_audit.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 회귀 1,165건과 Ruff가 통과했다. 아키텍처 검사에서는 29건 통과와 기준 실패 두 건을 재현했다. 실제 정책·운영자 인증, 고정 전 설정 실패·취소의 상위 감사, 봉투·평가 생성과 운영 실행, 권한 있는 프로세스의 잠금 밖 개입, 전원 장애, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `af21778`을 비차단 승인했다. 회귀 1,165건과 기준 아키텍처 실패 두 건을 재현했다. 비차단 관찰은 네 가지였다. 손상 사본과 권위 확인 의존성 장애가 함께 있으면 기존 호출 순서가 `plan_unavailable`을 반환했다. 감사 디렉터리 권한 이상은 DB 파일 권한 오류와 달리 `assessment_source_invalid`였다. 디렉터리 flock은 무기한 대기했고 SQLite는 기존 5초 대기를 적용했다. 호출 사이 동일 바이트로 교체된 `binding.json`은 내용 기준으로 수용됐다.
+
+### 11월 27일 — 평가 입력 감사의 오류 우선순위와 잠금
+
+인수 기준은 검증 가능한 손상 사본에서 권위 콜백을 호출하기 전에 `assessment_source_invalid`를 반환하는 것이다. 감사 디렉터리와 DB의 접근·잠금 장애는 `plan_unavailable`로 통일하고 내부 원인을 보존한다. 기존 SQLite 저장의 5초를 디렉터리와 SQLite의 단조 시계 잠금 예산으로 공유한다. 별도 프로세스가 잠금을 유지하면 대기 만료를 확인하고 해제 후 같은 입력을 재시도한다. 잠금 부족과 권위 거부는 새 감사 행을 만들지 않는다. 단계별 선행 조건, 원 기록 시각, 원본과 기존 감사, 호출 사이 동일 바이트 파일 교체의 수용은 유지한다.
+
+기준 `af21778`에서 복합 오류와 루트·감사 하위 디렉터리 모드 오류 대조 세 건이 모두 실패했다. 별도 프로세스가 루트 flock 또는 감사 DB의 SQLite 쓰기 잠금을 유지했을 때도 읽기·기록 대조 세 건이 2초 시험 제한을 넘겼다. 수정 후 검증 가능한 손상은 권위 콜백을 호출하지 않고 고정 오류를 냈다. 감사 저장 장애와 잠금 만료는 `plan_unavailable`을 냈고, 잠금 원인인 `BlockingIOError` 또는 `sqlite3.OperationalError`를 내부 예외에 유지했다. 잠금 시험은 실제 프로세스 사이에서 대기 예산을 0.2초로 줄여 검증했다. 해제 후 같은 입력은 앞 관찰의 행과 시각을 보존하고 뒷 관찰을 한 번 기록했다. 권위 거부는 고정 오류로 반환됐고 감사 DB를 만들지 않았다. 호출 사이 같은 바이트의 새 inode를 수용했고 기록 도중 바뀐 결속은 롤백했다. 공개 원본, 고정 사본 및 거부 시 기존 감사의 바이트를 대조했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_input_audit.py \
+  -k 'source_invalid_precedes or unsafe_audit_directories or separate_process_lock' --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_input_audit.py \
+  tests/test_assessment_source_store.py tests/test_approval_publication.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/{approval_initialization,sqlite_snapshot}.py \
+  src/base_harness/report/{assessment_input_audit,assessment_source_store}.py \
+  tests/test_assessment_input_audit.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 시험 70건, 회귀 1,172건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 29건 통과 및 기존 실패 두 건을 재현했다. 실제 운영자 인증·정책·평가 봉투 및 운영 실행, 잠금에 협력하지 않는 권한 있는 프로세스의 개입, 전원 장애, 다른 SQLite 환경과 전체 스위트는 미검증이다. 사본 고정 연산의 잠금 계약은 별개다. 이 수정의 독립 Claude 검토는 대기 중이다.
+
+Claude는 `bce9834`를 비차단 승인했다. 집중 70건과 회귀 1,172건, 기준 아키텍처 실패 두 건을 재현했다. 실제 프로세스의 flock과 SQLite 경합이 단독 또는 합산 5초에서 종료하고 예산 내에 풀리면 진행함을 확인했다. 승인 저장의 기존 오류 매핑, 감사의 원 기록 시각과 원본, 동일 바이트 결속 교체도 확인했다. 사본 고정의 무기한 flock은 이 검토의 수정 범위 밖이었다.
+
+### 11월 27일 — 평가 원본 사본 고정의 잠금 대기
+
+인수 기준은 소유자 전용 루트 잠금 획득에만 유한한 단조 시계 예산을 쓰고, 초과 시 원인을 보존한 `plan_unavailable`로 같은 입력의 재시도를 허용하는 것이다. 기존 고정 설계에는 대기 수치가 없었다. 같은 비공개 루트를 공유하는 감사의 잠금과 일반 로컬 저장 대기의 5초를 이번 고정 정책의 근거로 택했다. 평가 계획·모델의 예산과 복사·해시·검증에는 적용하지 않는다. 명세의 시간 초과와 원본 검증 오류 구분에 따라 잠금 경합만 일시 오류로 전달하고 기존 원본·접근 제한·결속 오류를 유지한다. 장기 점유 중에는 임시/최종 사본과 감사가 생기지 않으며 기존 슬롯·감사의 바이트·수정 시각과 접근 제한을 보존한다. 단기 점유와 해제 뒤 같은 결속은 정상 설치 또는 재전송을 완료한다.
+
+수정 전 `bce9834`에 새 경합 시험을 실행했다. 별도 프로세스가 잠금을 유지한 빈 루트와 기존 슬롯·실제 감사가 있는 루트 모두에서 고정 호출이 2초 시험 제한을 넘겼다. 단기 점유 해제 대조군은 통과했다. 수정 후 0.2초 시험 예산의 두 장기 경합은 `BlockingIOError`를 원인으로 보존한 `plan_unavailable`로 종료했다. 별도 수동 대조에서도 실제 닫힌 SQLite와 기본값으로 5.00초를 관찰했다. 해제 뒤 같은 입력을 재시도해 선택 결정과 원본 바이트를 대조했다. 짧은 점유에서는 기다리던 호출이 한 슬롯을 설치했다. 복사 지연이 잠금 예산을 넘겨도 해시 대조와 설치가 완료됐다. 경합 전후에 원본, 사본과 기존 감사의 바이트·수정 시각 및 디렉터리·파일 모드가 유지됐다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_source_store.py \
+  -k 'lock_timeout or short_directory' --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_source_store.py \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_source_store.py \
+  tests/test_assessment_source_store.py
+git diff --check
+```
+
+기본값 수동 대조는 `PYTHONPATH=tests .venv/bin/python`에서 고정 시험의 `_directory_holder`와 닫힌 DB 픽스처로 실행했다. Python 3.12.14·SQLite 3.53.1에서 집중 83건, 회귀 1,176건, Ruff와 공백 검사가 통과했다. 아키텍처는 29건 통과와 기준 실패 두 건을 재현했다. 운영 실행·실제 승인 및 상위 평가 설정의 오류 처리, 잠금 비협력 프로세스, 전원 장애, 다른 운영체제·파일시스템의 flock 동작과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `da3f6f3`을 비차단 승인했다. 집중 83건과 회귀 1,176건 및 기준 아키텍처 실패 두 건을 재현했다. 기본 경합 만료 5.00초, 단기 점유 뒤 설치, 잠금 획득 뒤 긴 복사·검증의 완료, 원본과 기존 감사 보존을 확인했다. 잘못된 기대 해시도 flock 경합 중에는 `plan_unavailable`이 먼저 관찰되고 잠금이 풀린 재시도에서 `assessment_source_invalid`를 확인한다. 같은 비공개 루트의 0755 모드 오류는 고정의 입력 접근 조건에서 `assessment_source_invalid`, 감사의 저장 접근 조건에서 `plan_unavailable`이다.
+
+### 11월 27일 — 사본 고정 전 평가 설정 실패·취소 감사
+
+인수 기준은 설계의 설정 실패 우선순위를 확인된 사유에 적용하고 고정 전 확정 취소를 별도 결과로 보관하는 것이다. 명세는 이 단계의 ID 형식과 최소 감사 필드를 정하지 않았다. 내부 호출자가 최초 기록 전에 생성하고 재사용하는 16바이트 불투명 사건 ID와 고정 결과·사유·최초 기록 시각만 저장한다. 계획 검토 단계의 `plan_rejected`는 고정 전 사건에서 제외한다. `plan_unavailable`은 상위 호출자가 이 시도의 최종 설정 실패로 확정한 경우에만 기록하며, 재시도 가능한 입력 잠금·감사 저장·권위 확인 장애는 그 자체로 행을 만들지 않는다. 호출자는 실제 설정 사실과 취소를 확정하고 이 사건의 감사 기록 권위를 독립적으로 확인해야 한다. 같은 사건과 고정 결과의 재전송은 첫 기록을 보존하고 다른 결과는 충돌한다. 사건 감사는 평가 ID, 봉투, 공개 결과와 사본을 생성하는 동작에 참여하지 않는다. 기존 성공 감사의 두 단계와 데이터를 보존하고 같은 저장 잠금·트랜잭션을 재사용하며, 경합·커밋 중단·분리 복원에서 원본과 기존 기록을 대조한다.
+
+기준 `da3f6f3`에는 이 사건의 저장 진입점이 없었다. 구현 후 실패 우선순위 인접 쌍, 확정한 의존성 불능 및 취소를 실제 SQLite에서 대조했다. 자유 형식 입력, 취소와 실패를 함께 주장한 사건, 권위 거부·불능은 새 감사에 손대지 않았다. 별도 프로세스가 SQLite 쓰기를 잠갔을 때 기록이 없었고 해제 뒤 같은 사건이 성공했다. 동시 동일 사건은 한 결과로 수렴했고 충돌과 권위 거부는 이미 기록된 바이트와 최초 시각을 보존했다. 기존 버전 1 감사에 첫 사건을 기록하다 프로세스를 종료한 분리 사본에서 커밋 직전에는 버전·표 추가가 롤백됐고 직후에는 버전 2와 사건 행이 함께 남았다. 재시도와 별도 폴더 복원에서 설정 사건과 성공 감사 두 단계를 읽었고 공개 원본과 고정 사본도 보존했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_input_audit.py \
+  tests/test_assessment_source_store.py tests/test_assessment_source.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_input_audit.py \
+  tests/test_assessment_input_audit.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 94건, 회귀 1,187건, Ruff와 공백 검사가 통과했다. 아키텍처는 기준 실패 두 건과 29건 통과를 재현했다. 구 코드로 버전 2 감사 DB를 여는 하위 호환은 제공하지 않는다. 상위 설정 처리기의 사실 확정·사건 ID 보관·취소 종료 코드 적용·실제 권위 확인과 평가 실행은 미연결이다. 전원 장애, 외부 잠금 비협력 쓰기, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+Claude는 `7a372b6`을 비차단 승인했다. 집중 94건, 회귀 1,187건과 기준 아키텍처 실패 두 건을 재현했다. 설정 감사는 사건 ID·결과·사유·시각만 저장하며 주체와 권위 참조는 남기지 않는다. 콜백의 명시적 `True`가 저장 경계의 권위 확인이며 사실 확정·무작위 사건 ID·취소 종료 코드 130은 호출자 전제다. 계획 검토 결과인 `plan_rejected`는 이 단계에서 제외된다. 커밋 직전 종료가 핫 저널을 남기면 다음 쓰기가 복구할 때까지 읽기 전용 감사자는 `plan_unavailable`을 받는다.
+
+### 11월 27일 — 고정 평가 원본의 범위 교집합
+
+인수 기준은 고정 파일 해시·실행·선택 리비전을 먼저 검증하고, 같은 결속의 독립 원본 범위 기록과 요청 범위에서 명시한 구체 자원의 교집합만 선택하는 것이다. 공개 기록의 정합성은 원본 범위의 권위를 증명할 수 없으므로 호출자가 권위 있는 기록과 치환 결과 및 증거의 자원 귀속을 제공해야 한다. 자원 귀속은 선택 리비전의 종류·ID·워커·정규 해시에 결속한다. 범위 기록 결손·잘못된 결속·귀속 충돌은 `assessment_source_invalid`다. 범위 밖 또는 범위가 섞인 사본은 선택하지 않는다. 귀속이 없는 증거는 인용할 수 없고 해당 종류는 누락으로 남기며, 원본의 부분 공급 표시는 보존한다. 명세에 별도 거부가 없는 명시적 빈 교집합은 빈 선택으로 기록하고 평가 가능성이나 권한을 선언하지 않는다. 고정된 데이터의 선택만 수행하고 원본과 기존 감사 보존을 검증한다.
+
+닫힌 승인 본체와 일관 백업을 각각 고정해 별도 폴더에서 리비전 0과 1을 선택했다. 합성 원본 범위와 요청 범위는 요청 경로·파일에만 교차했다. 원본에만 있는 거래와 요청에만 있는 자원이 섞인 요약을 제외했고 나머지 바이트·해시·결정 ID를 게시 시 보관한 값과 대조했다. 서로소 또는 명시적 빈 범위는 빈 선택을 반환했다. 귀속 결손은 기존 부분 공급과 함께 표시됐고, 종류·ID·워커·해시의 충돌과 결속 불일치, 범위 자체의 결손 및 선택 리비전 손상은 빈 요청에서도 거부됐다. v2 과거 리비전의 검증과 부분 공급도 확인했다. 공개 원본, 고정 사본과 기존 비공개 감사의 바이트 및 수정 시각을 보존했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_assessment_input_audit.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_scope.py tests/test_assessment_source.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 107건, 회귀 1,200건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 기준 실패 두 건과 29건 통과를 재현했다. 실제 운영자의 승인·원본 권위 검증, 사본 전체에 대한 자원 귀속 제공, 치환·패턴 해석, 비밀 마스킹 및 공개 투영, 평가 실행과 다른 SQLite 환경 및 전체 스위트는 미검증이다. 이 변경의 독립 Claude 검토가 남았다.
+
+Claude는 `fb39a5c`를 비차단 승인했다. 집중 107건, 회귀 1,200건과 기준 아키텍처 실패 두 건을 재현했다. 범위 밖·혼합 사본 제외는 공급 누락으로 표시하지 않으므로 반환 사본만으로 범위 제외와 원본의 빈 집합을 구분할 수 없다. 원본 승인 범위 밖 요청 점은 교집합에 남지 않는다. 범위 권위·치환 해석과 사본 전체의 자원 귀속은 호출자 전제이며, 선택기는 키·해시 결속과 교집합 포함을 검사한다.
+
+### 11월 27일 — 범위 선택 이후의 평가 증거 마스킹과 공개 사본
+
+인수 기준은 선택된 증거만 수집·투영하고 원본 및 기존 감사를 보존하는 것이다. 공개 사본에는 기존 인용 키와 안전한 근거 데이터 및 그 최종 정규 바이트의 SHA-256을 둔다. 거래 검색용 필드는 같은 마스킹 기록에서 도출한다. 호출자가 확인한 최소 8자 선언값과 선택한 거래에서 구조적으로 수집한 최소 4자 값을 비공개로 검사한다. 구조화 자격증명은 길이와 무관하게 제거하고 원값·명세의 인코딩 변형은 파싱 키·값과 최종 직렬화 및 거래 검색값에서 검사한다. 안전한 투영이 불가능하거나 한도를 넘긴 사본은 제외하며 기존 부분 공급을 보존한다. 입력 등록 오류는 고정 코드로 거부하고 원값이나 경로를 응답에 넣지 않는다. 반복 투영에서 같은 키·사본 바이트·해시를 확인한다.
+
+기준 `fb39a5c`에는 이 메모리 투영 연산이 없었다. v2 합성 SQLite를 고정해 비공개 감사와 함께 별도 폴더로 복사한 뒤 기존 범위 선택 진입점으로 읽었다. 선택 밖 거래와 양쪽 범위에 걸친 요약은 추가하지 않았다. 짧은 구조화 자격증명, 네 글자 구조화 수집값, 선언값과 Basic 합성값을 넣고 보관한 정규 마스킹 바이트·SHA-256·검색값에 대조했다. Base64·퍼센트 인코딩·폼 쿼리 공백·JSON 이스케이프 및 키에 남은 값은 해당 사본과 함께 제외됐다. URL 경로와 일반 문자열의 리터럴 `+`는 유지됐다. 사본 크기 초과와 256/257건 분기, 기존 부분 공급 및 선언 오류의 고정 코드를 확인했다. 반복 투영은 같은 결과를 반환했고 공개 원본·고정 사본·기존 감사의 바이트와 수정 시각이 유지됐다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_source.py tests/test_assessment_source_store.py \
+  tests/test_assessment_input_audit.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_projection.py \
+  tests/test_assessment_projection.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 122건, 회귀 1,215건, Ruff와 공백 검사가 통과했다. 아키텍처는 기준 실패 두 건과 29건 통과를 재현했다. 미등록 자유 텍스트, 명세 밖 인코딩 및 구조화 필드 밖 1~3자 값의 비노출은 보증 범위 밖이다. 실제 승인과 자격증명, 등록부 영속화, 평가 DB·공개 봉투·수신증·보고서, 운영 실행, 다른 SQLite 환경과 전체 스위트는 미검증이다. 독립 Claude 검토는 대기 중이다.
+
+### 11월 27일 — Basic 자격증명 구성요소의 평가 사본 노출
+
+Claude는 `c28f22b`의 집중 122건, 회귀 1,215건과 기준 아키텍처 실패 두 건을 재현했다. 합성 Basic 비밀번호가 HTML 응답에 단독 반복되면 공개 사본에 남는 차단 결함을 보고했다. 기존 코드는 Basic 토큰과 복호화한 합성값 전체만 수집했고, URL userinfo는 사용자명과 비밀번호를 각각 수집했다.
+
+인수 기준은 선택 자료의 Authorization·Proxy-Authorization Basic에서 첫 콜론으로 구분한 구성요소를 URL userinfo와 같은 최소 4자 기준으로 수집하고, 기존 합성값 보존·마스킹·변형 검사 경로를 그대로 쓰는 것이다. 비밀번호의 뒤쪽 콜론, 중복 및 대소문자 헤더를 지원한다. 복호 불능, 구분자 없는 값, 빈 값·마스킹 표식·짧은 구성요소는 별도 구성요소로 수집하지 않으며 구조화 헤더는 제거한다. 수정 전후 같은 합성 SQLite 사례에서 HTML 본문·거래 검색값·정규 바이트 및 지원 변형, 해시·결정성·누락 상태와 원본 보존을 대조한다.
+
+`c28f22b`에 새 시험만 적용했을 때 본문 원문과 인코딩 잔류 사례 10건이 실패했고 잘못된 입력과 짧은 값의 대조 1건은 통과했다. 수정 후 같은 11건이 통과했다. 콜론을 포함한 비밀번호는 본문과 URL 검색값에서 한 값으로 마스킹됐고, 대소문자·중복 헤더에서 별도 사용자명과 비밀번호도 보호됐다. 잔류 Base64 표준 및 URL 변형·퍼센트·JSON 이스케이프는 해당 사본만 누락시켰다. 기존 부분 공급, 반복 결과, 마스킹된 정규 바이트의 해시 및 원본 파일의 바이트와 수정 시각을 대조했다.
+
+```sh
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  -k basic --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_source.py tests/test_assessment_source_store.py \
+  tests/test_assessment_input_audit.py --tb=short
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_assessment_projection.py \
+  tests/test_assessment_input_audit.py tests/test_assessment_source.py \
+  tests/test_assessment_source_store.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py
+.venv/bin/pytest -o addopts='' -q -p no:cacheprovider tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/report/assessment_projection.py \
+  tests/test_assessment_projection.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1에서 집중 133건, 회귀 1,226건, Ruff와 공백 검사가 통과했다. 아키텍처 검사는 29건 통과와 기준 실패 두 건을 재현했다. UTF-8 복호화가 불가능한 값에서 별도 구성요소를 추정하지 않으며 미등록 자유 텍스트, 계약 밖 인코딩, 실제 자격증명·네트워크, 공개 DB 쓰기와 운영 실행 및 전체 스위트는 미검증이다. 같은 Claude의 독립 재검토가 남았다.
+
+### 평가 DB에 대한 일반 거래 쓰기
+
+`1394fab`에서 평가 규칙셋을 가진 합성 SQLite를 일반 `TrafficStore`로 열거나, 열린 연결이 평가 버전으로 전환된 뒤 거래를 추가해도 거부되지 않았다. 인수 기준은 평가 아카이브의 거래·스크립트 행과 파일 바이트 보존 및 기존 v2 거래 쓰기 허용이다. 저장된 규칙셋을 확인하는 기존 쓰기 검사에 `reviewed-evidence-v1`을 포함했다.
+
+Python 3.12.14·SQLite 3.53.1에서 `.venv/bin/pytest -q -o addopts='' tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py --tb=short` 결과 183건 통과. 즉시 열기·지연 추가, 쓰기 잠금 대기 중 버전 전환, WAL에만 반영된 전환을 검사했다. Claude 구현 검토(`1394fab` + `store.py` 및 해당 테스트 변경분)에서 추가 지적은 없었다. 실제 평가 생성·게시·복원 및 전체 스위트는 이 검증에 포함되지 않는다.
+
+**Antigravity 후속 인수 기준 (`e1de346`).** 일반 `TrafficStore`의 사전 검사 뒤 별도 SQLite 연결이 평가 버전을 WAL에만 커밋하면, 즉시 열기와 지연 추가 모두 `revision_schema_unsupported`로 거부한다. 이미 열린 작성기가 다른 작성자의 잠금으로 경합하면 SQLite의 사용 중 오류를 반환하며, 잠금 해제 뒤 같은 추가 요청은 커밋한 규칙셋을 확인해 거부한다. 각 경로에서 거부된 작성기가 마지막 연결을 닫아도 본체와 WAL의 파일 바이트 및 파일 목록을 보존한다. 별도 읽기 스냅샷에서 전환 커밋과 빈 거래·스크립트 표를 확인하며 캡처 세대도 유지한다. 명시적 v2와 레거시 보고서 전용 DB는 거래·스크립트를 커밋하고 정상 종료 시 WAL을 정리한다. 저장된 평가 표시가 손상된 경우는 기존 실행 귀속과 레거시 계약에 대조한다.
+
+`e1de346`에서 쓰기 거부 회귀 세 건은 파일 보존 비교에서 실패했고 허용 대조군 세 건은 통과했다. 즉시 열기와 지연 추가에서는 사전 검사 직후 별도 프로세스가 평가 버전을 WAL에 커밋하고 SQLite 종료 처리 없이 잠금을 해제했다. 열린 작성기에서는 별도 연결이 쓰기 잠금을 갖고 있을 때 `SQLITE_BUSY`가 발생했고, 커밋·연결 종료 뒤 추가 재시도는 평가 버전을 읽어 거부됐다. 세 건에서 거부된 마지막 연결을 닫자 WAL·SHM이 사라졌다. 닫힌 본체만 불변 연결로 열어 경쟁자가 커밋한 평가 버전을 읽었다.
+
+일반 `TrafficStore`의 디스크 쓰기 연결에서 WAL 종료 체크포인트를 끈 뒤 쓰기 잠금과 규칙셋을 검사한다. 초기화나 거래 쓰기가 허용되면 정상 종료 체크포인트를 다시 켠다. 회귀 시험에서 거부 뒤 파일 목록과 본체·WAL 바이트가 같았고, 비공개 읽기에서 평가 버전과 빈 두 표를 확인했다. 거부로 인한 캡처 세대 증가는 없었다. SQLite가 WAL 잠금 검사 중 갱신할 수 있는 SHM 읽기 표시는 바이트 비교 대상에서 제외했다. [거래 저장소](../../src/base_harness/traffic/store.py) · [합성 회귀 시험](../../tests/test_approval_traffic_read.py)
+
+표시 손상은 합성 평가 DB를 따로 만들어 확인했다. `DROP TABLE runs`, `ALTER TABLE runs DROP COLUMN version`, `UPDATE runs SET version=NULL`, 버전 문자열 오타, `CAST(version AS BLOB)`, `UPDATE runs SET run='other'`에서 일반 추가가 성공해 본체가 바뀌었다. 일치하는 평가 버전이 있는 DB는 정상 스키마와 스크립트 표 결손 양쪽에서 거부됐고 본체가 유지됐다. 이 가드의 계약은 같은 아카이브 ID에 귀속된 알려진 저장 문자열을 보호한다. `runs` 또는 버전 열이 없는 과거 파일과 다른 실행의 버전 행을 허용하는 대조군을 유지했다. 식별 정보가 손실된 아카이브의 진위 검증에는 별도 계약이 필요하다. [공개 거래와 v2 호환 설계](../engineering/settlement-publication-design.md#승인-공개-거래-스키마)
+
+Linux 7.3.6 x86_64, Python 3.12.14, SQLite 3.53.1, pytest 9.2.0에서 실행했다. 작업 트리의 `src`와 `base-harness` 기본 체크아웃의 가상환경 실행 파일을 사용했다. 기준 재현은 `git archive e1de346 src prompts`를 임시 디렉터리에 풀고 `PYTHONPATH`를 그 `src`로 바꿔 아래 첫 명령을 실행했다. 수정 후 동일 선택 6건과 관련 187건, Ruff와 공백 검사가 통과했다. 기존 체크포인트와 경합해 뒤늦게 빈 사이드카가 생성되는 경우, 기타 SQLite 빌드·파일시스템, 전체 스위트와 실제 평가 실행은 미검증 범위다. 독립 Claude 구현 검토는 코디네이터가 배정한다.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py \
+  -k 'late_wal_transition or busy_then_denied or still_writes_fixed_record' --tb=short
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py --tb=short
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+**후속 — 경쟁자가 체크포인트한 아카이브와 사용 중 오류의 종료 처리 (`6437b1c`).** 인수 기준은 이미 체크포인트된 경쟁 커밋의 본체 바이트와 규칙셋, 빈 거래·스크립트 표, 캡처 세대를 보존하고 즉시·지연 쓰기 거부를 같은 코드로 전달하는 것이다. 쓰기 잠금 경합 뒤 재시도 없이 닫을 때 v2는 정상 종료 체크포인트를 하고 보호 규칙셋이면 본체와 미체크포인트 WAL을 유지한다. 초기 쓰기 연결과 거래를 이미 저장한 열린 작성기에서 양쪽 규칙셋을 대조한다.
+
+`6437b1c`를 별도 디렉터리에 풀어 실행했다. 사전 조회 직후 경쟁 연결에서 평가 버전을 커밋했을 때 본체는 그대로였고 WAL은 4,152바이트였다. 경쟁 연결의 `PRAGMA wal_checkpoint(TRUNCATE)`가 본체를 바꾸고 WAL을 0바이트로 줄였다. 그 연결이 닫힌 뒤 본체만 남았다. 거부될 작성기는 이후 `PRAGMA main.journal_mode` 조회에서 0바이트 WAL과 32,768바이트 SHM을 만들었고 종료 뒤에도 두 파일이 남았다. 본체 바이트는 경쟁 연결이 닫은 직후와 같았고 거래·스크립트 행과 캡처 세대는 그대로였다. 사전 조회에서 이미 평가 버전이 보이는 대조군은 사이드카도 만들지 않았다. 빈 사이드카 잔존은 원래 쓰기 경합 설계에 기록된 동작이다. [공개 저장의 쓰기 경합](../engineering/settlement-publication-design.md#초기화와-규칙셋별-쓰기-제한)
+
+같은 재현의 지연 경로에서 `append()`가 반환한 `revision_schema_unsupported`를 컨텍스트 종료의 스냅샷 변경 검사에서 `TrafficStoreBusy`로 덮었다. 확인된 쓰기 거부를 내부 예외 유형으로 식별해 컨텍스트 밖에서도 같은 `TrafficSchemaError` 코드가 전달되도록 수정했다. 별도로 Claude의 `e1de346`·`6437b1c` 비교는 정상 v2의 잠금 실패 뒤 마지막 작성기가 WAL·SHM을 남기는 회귀를 지적했다. 체크포인트가 꺼진 작성기의 종료 시 대기 없이 배타 잠금을 얻어 현재 규칙셋이 쓰기를 허용하는 경우에만 정상 종료 체크포인트를 다시 켠다. 잠금을 얻지 못하거나 평가 규칙셋이면 이미 꺼진 설정으로 닫는다. 별도 SQLite 탐침에서 이 종료 판별의 배타 잠금을 보유하는 동안 경쟁 `UPDATE`가 `SQLITE_BUSY`였고, 허용된 연결의 마지막 종료 뒤 본체만 남았다. [종료 처리](../../src/base_harness/traffic/store.py) · [합성 회귀 시험](../../tests/test_approval_traffic_read.py)
+
+Python 3.12.14·SQLite 3.53.1에서 `git archive 6437b1c src prompts`로 고정한 소스를 `PYTHONPATH`에 놓고 아래 첫 명령을 실행하면 5건 실패·5건 통과였다. 지연 거부 오류가 바뀐 1건과 v2 사이드카가 남은 4건이 실패했다. v2 네 사례는 `e1de346`을 같은 방식으로 분리해 다시 실행했을 때 모두 통과했다. 수정 후 새 회귀와 앞선 보호·호환 사례 16건, 관련 217건 및 Ruff와 공백 검사가 통과했다. 별도 파일 관찰의 즉시·지연, 안정된 평가 거부와 v2 허용 대조군 6건을 기준과 수정본 양쪽에서 비교했다. 종료 순간까지 배타 잠금 경합이 이어지는 경우에는 보수적으로 체크포인트를 억제한다. 독립 재검토와 기타 SQLite 빌드·파일시스템, 전체 스위트는 후속 검증 범위다.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py \
+  -k 'rejection_survives_late_checkpoint or close_after_busy_without_retry or close_after_initial_write_lock_is_busy' --tb=short
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py \
+  tests/test_run_db_snapshot.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py --tb=short
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+**후속 — 성공 이력과 무관한 일반 거래 작성기의 마지막 종료.** Astra 설계 `e759678`을 `git show`로 읽고 `144ac8f`를 구현 기준으로 삼았다. 즉시 초기화 또는 지연 첫 추가가 성공한 일반 `TrafficStore`에서도 종료 전 경쟁자의 평가 커밋을 체크포인트하면 안 된다. 같은 경합에서 v2가 유지되면 마지막 종료 때 정리하고, 유휴 경쟁 연결이 남으면 그 연결의 종료가 정리한다. K1에서는 첫 경쟁자가 `SQLITE_BUSY`를 유발해 v2로 커밋하고, 두 번째 경쟁자가 별도 연결에서 고유 표식과 최종 규칙셋을 커밋한다. 정상 종료 및 K1의 각 평가 경로에서 마지막 종료 전후의 본체·WAL 바이트와 파일 목록을 비교한다. 별도 디렉터리에 옮긴 본체와 필요한 WAL로 규칙셋·경쟁자 표식·거래·스크립트를 복원하고 캡처 세대와 대조한다.
+
+`144ac8f`에서 집중 사례 16건 가운데 정상 초기화 또는 지연 첫 추가 뒤 평가 전환을 한 2건은 WAL과 SHM이 사라졌다. v2 정상 종료, 유휴 경쟁 연결, K1의 두 규칙셋 대조군을 포함한 13건은 통과했다. 나머지 1건은 지연 첫 쓰기가 busy로 실패한 뒤 경쟁자의 v2 커밋을 쓰기 연결 종료에서 체크포인트했을 때, 복구한 읽기 스냅샷의 변경 검사가 바깥 호출자의 쓰기 오류를 `TrafficStoreBusy`로 바꿨다. 이 순서는 설계의 기존 바깥 busy 탐침과 달리 컨텍스트가 닫히기 전에 실제로 본체를 체크포인트한다.
+
+디스크 작성기의 SQLite 종료 체크포인트는 연결을 열 때부터 계속 끈다. 마지막 종료에 필요한 배타 잠금을 즉시 얻고 같은 스냅샷의 규칙셋이 일반 쓰기를 허용한 경우에만, 잠금을 유지한 채 SQLite 정상 종료를 허용한다. 지연 컨텍스트 밖의 첫 쓰기 busy는 기존 `TrafficSchemaError('invalid or corrupted traffic database: database is locked')`와 SQLite 원인 코드 `SQLITE_BUSY`를 전달한다. 확정된 규칙셋 거부는 `revision_schema_unsupported`를 유지한다. [거래 저장소](../../src/base_harness/traffic/store.py) · [합성 회귀 시험](../../tests/test_approval_traffic_read.py)
+
+Linux, Python 3.12.14, SQLite 3.53.1에서 기준 소스를 `git archive 144ac8f src prompts`로 격리하고 그 `src`를 `PYTHONPATH`에 지정해 아래 첫 명령을 실행했다. 수정 후 집중 16건과 관련 223건, Ruff와 공백 검사가 통과했다. 검증 범위는 일반 `TrafficStore`다. 종료 배타 잠금 중 프로세스 강제 종료, 다른 SQLite 빌드·파일시스템, 전체 스위트와 실제 평가 실행은 미검증이다. 독립 구현 검토는 별도로 배정한다.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py \
+  -k 'last_close_after_success or close_after_busy_without_retry or close_after_initial_write_lock or rejection_survives_late_checkpoint' --tb=short
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_approval_traffic_read.py tests/test_v2_write_guard.py tests/test_traffic.py \
+  tests/test_run_db_snapshot.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py --tb=short
+.venv/bin/ruff check src/base_harness/traffic/store.py tests/test_approval_traffic_read.py
+git diff --check
+```
+
+### 11월 27일 — 오프라인 평가의 공개 초기화와 재전송
+
+`e1de346`에서 검증된 입력은 메모리에서 마스킹할 수 있었고, 평가의 초기 공개 상태를 만드는 저장 경계가 필요했다. Claude 설계 검토의 B1–B6은 `0095b90`에서 반영했고 해당 스냅샷의 조건부 승인 C1–C4는 `86a0955`와 구현 변경에서 반영했다. 구현의 독립 검토는 별도 진행한다. [초기화 인수 기준과 검토 이력](../engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
+
+내부 호출자는 승인된 계획 원문·HMAC 키·참조, 원본 당시 치환값·범위 귀속 및 운영자 승인 권위를 비공개 기록으로 확보한다. 초기화기는 두 입력 관측과 고정 파일을 확인하고 작업 키·평가 ID·경로·봉투·매니페스트 제출 ID를 비공개 SQLite에 결속한다. 공개 SQLite의 한 트랜잭션은 사본과 거래, 원본 종료 사실, 평가 상태, 첫 수신증을 함께 커밋한다. 공개 이름 설치 전의 별도 읽기 연결에는 초기화 행이 보이지 않았고, 설치 후 닫힌 파일과 백업에서 고정 합성 입력으로 계산한 거래 열과 정규 사본·매니페스트 해시를 확인했다.
+
+각 자료군 쓰기 후 실패, 사본·거래·매니페스트 불일치, 예약 중·공개 커밋 뒤 설치 전·설치 뒤 프로세스 중단, 응답 유실과 경합을 주입했다. 같은 요청은 기존 ID와 첫 수신증을 복원했고, 다른 예약·봉투·등록값 및 손상은 기존 DB에 쓰지 않았다. 재시도는 활성 WAL에 있던 취소 상태와 수락 이력을 보존했다. 공개 토큰 누출과 등록부 구성 실패는 비공개 설정 감사만 남겼다. 원본 교체 검사는 이름 설치 전 거부했고 생산자가 만든 원본은 보존했다.
+
+예약 전 승인 취소는 이미 커밋된 `setup_audit`을 판정의 근거로 사용한다. 고정 사본 없는 합성 대조군에서 내부 초기화 호출은 종료 코드 130을 전달하고 예약과 공개 경로는 비었다. 반대 순서는 승인 예약 뒤 원 프로세스를 종료한 다음 같은 사건으로 설정 취소를 기록하려 시도했다. 설정 감사 저장기는 예약을 보존했고, 고정 입력을 가진 권한 있는 호출자로 초기화를 재개하면 기존 ID와 첫 수신증 한 건을 얻었다. 설치 뒤 확정된 취소·호출 단계의 보존은 별도 SQLite 재전송 시험으로 확인했다.
+
+`9a0c8b4`의 새 D1 절차에서 취소 호출자는 같은 고정 입력과 작업 키로 설치를 복구하고, 이후 평가 취소 처리기가 공개 쓰기 잠금에서 상태·헤드를 판정한다. 초기화 복구는 구현했다. 취소 진입점의 고정 입력 복원 및 호출 연결, 취소 상태 쓰기·종료 코드·늦은 감사까지 이어지는 흐름은 후속 단위다. 기존 파일 점유는 초기화의 충돌과 파일 보존으로 검증했다. 영구 점유에서 취소의 상위 결과와 취소 진입점 전체의 모델 호출 수는 검증 범위 밖이다.
+
+D2의 신규 렌더 검사에 봉투 비밀과 첫 수신증 메타데이터 비밀을 각각 주입했다. 예약 커밋 전 롤백 후 같은 사건의 설정 감사 한 건과 기존 두 입력 관측, 공개 경로 부재를 확인했다. 예약 이후 재검사 실패는 예약별 `publication_projection_mismatch` 감사로 남겼다. 별도 디렉터리 잠금과 SQLite 연결의 실패 대조군에서 비공개 예약 잠금 해제 뒤 공개 잠금을 얻고, 공개 잠금 해제 뒤 비공개 실패 감사를 시작했다. 합성 호출자가 별도 키와 원문으로 계획 커밋먼트를 대조하는 정상군과 빈 매니페스트 정상군도 확인했다.
+
+Antigravity의 이스케이프된 인라인 URL의 폼 플러스, 미등록 워커·인텐트 스냅샷, 빈 참조 거래는 합성 회귀로 재현했다. `e1de346`의 해당 두 함수를 프로세스 안에서 치환하면 해당 세 시험이 실패했다. 수정 후 마스킹과 입력 귀속 검사를 통과했다. 중괄호로 시작하는 비JSON 응답은 해당 거래 종류의 누락을 보수적으로 남겼다. `token_budget`의 민감 이름 분류와 null Authorization의 `None` 오수집은 각각 기존 일반 마스킹 정책의 과잉 필터링과 수집 정밀도 문제로 재현했다. 이 단위는 기존 공통 분류 및 수집 의미를 유지한다.
+
+```sh
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment*.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py \
+  tests/test_portable_run.py --tb=short
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_architecture.py --tb=short
+.venv/bin/ruff check src/base_harness/assessment_initialization.py \
+  src/base_harness/report/assessment_{input_audit,projection,source}.py \
+  src/base_harness/{settlement,run_db}.py tests/test_assessment_{initialization,projection,source}.py
+git diff --check
+```
+
+Python 3.12.14·SQLite 3.53.1, 로컬 Linux의 합성 검증 1,284건과 Ruff·공백 검사가 통과했다. 아키텍처는 기준의 `run_archive.py`와 `run_db.py` 의존 실패 두 건과 29건 통과를 재현했다. 실제 승인·계획 생산기·모델, 후속 평가 접수·정산 및 공개 리비전 복원, 배포 파일시스템의 전원 손실과 저장소 전부 삭제, 전체 스위트는 검증 범위 밖이다. K1의 일반 트래픽 작성기 종료는 별도 변경이 소유한다.
+
+### 11월 27일 — 평가 초기화 검토의 순번·감사 권위·예약 복구
+
+`6f155ea`에 대한 독립 검토와 `7c6235f` 설계의 승인 범위 F1·F3·F4를 `4d25bc4`에서 구현했다. F2 취소 호출자의 복구·종결 설계는 별도 재검토 중이다. 승인 후 구현의 독립 재검토는 별도로 기록한다.
+
+| 계약 | 수정 전 반례와 수정 후 대조 |
+| --- | --- |
+| F1 · 공개 거래 조회 순번 | 거래 순번을 1에서 42로 바꾸거나 두 건의 순번만 서로 바꿔도 이전 재개 검사가 성공했다. 단건은 기준 진입점에서, 두 건은 `6f155ea`의 재개 검사를 프로세스에 다시 넣어 각각 재현했다. 준비 DB 검사와 재개가 매니페스트의 거래 순서대로 1부터 매긴 전체 행을 비교하도록 수정했다. 합성 정상군에서 거래 두 건과 다른 종류의 사본을 함께 기록했다. 변조군은 고정 오류와 비공개 실패 감사를 반환하며 공개 본체·활성 WAL·파일 목록, 기존 예약과 첫 제출 ID를 보존했다. |
+| F3 · C1 설정 감사 권위 | 준비 권위만 주면 이전 초기화기가 사건 ID를 비교해 설정 감사를 기록했다. 호출자가 독립 기록으로 요청과 사건의 주체·결과·사유를 대조하는 검증기를 제공하고 그 권위를 비공개 감사 커밋까지 유지하도록 했다. 초기화 준비 권위만으로는 설정 감사를 만들 수 없다. 별도 잠금 탐침과 합성 검증기로 주체·요청·결과·사유 불일치, 준비 뒤 권위 철회, 확인기 불능 및 성공한 사건의 재전송을 검사했다. 거부는 기존 관측·감사 행을 보존하며 새 평가를 만들지 않고, 정상 재전송은 같은 사건의 최초 시각을 반환했다. |
+| F4 · 내구화한 예약과 준비 사이의 중단 | 기존 시험은 예약 커밋 전과 준비 DB 커밋 후를 각각 끊었다. 새 시험은 비공개 커밋이 반환된 직후 공개 디렉터리 잠금 전에 자식에게 SIGKILL을 주고 부모의 별도 연결로 예약과 준비 파일 부재를 확인했다. 새 프로세스는 같은 예약의 평가 ID, 봉투 해시, 매니페스트 해시와 제출 ID로 첫 수신증 한 건을 복구했다. |
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment*.py tests/test_approval_initialization.py \
+  tests/test_v2_write_guard.py tests/test_portable_run.py --tb=short
+.venv/bin/ruff check src/base_harness/assessment_initialization.py \
+  tests/test_assessment_initialization.py
+git diff --check
+```
+
+Linux, Python 3.12.14·SQLite 3.53.1에서 합성 시험 639건과 Ruff 및 공백 검사가 통과했다. 운영 권위 제공자의 철회와 별도 승인 시스템, 실제 전원 손실, F2 취소 호출자, 후속 최초 게시와 정정은 검증 범위 밖이다.
+
+### 11월 27일 — 고정 평가 예약의 취소 복구와 호출 시작 확인
+
+독립 검토에서 `6f155ea`의 F2 취소 호출자는 미완료였다. 예약 커밋 뒤 원 초기화기가 멈추면 설정 사건 취소는 예약과 충돌했고, 고정 입력을 읽어 같은 공개 DB에서 취소를 확정하는 진입점이 없었다. Astra의 보강 설계 `e9540a2`와 `f04371c`를 기준으로 취소와 호출 시작 확인 진입점을 추가했다. 독립 구현 검토는 후속 기록으로 남긴다. [평가 취소·재개 설계](../engineering/settlement-assessment-design.md#초기화-구현-독립-검토의-후속-결정)
+
+권한 있는 호출자는 승인된 고정 입력과 대상 경로를 소유자 전용 저장소에 먼저 기록한다. 취소 호출자는 입력·작업 키로 그 기록을 복원하고 예약에 대한 초기화 권위와 현재 취소 사건의 권위를 따로 확인한다. 평가별 취소 호출자 잠금은 비공개 루트의 `.assessment-cancel-<입력·작업 키 해시>` 파일을 사용한다. 이 잠금 안에서 설치·검증을 마친 뒤 비공개 의도를 커밋하고 공개 SQLite 쓰기 잠금에서 상태와 헤드를 다시 확인한다. 공개 잠금을 해제한 다음 비공개 사건을 확정한다. 비공개 감사 DB의 `cancellation_audit`은 사건 ID와 증가하는 시도 번호로 직전 미적용 시도를 보존하며 평가마다 활성 의도 한 건을 제한한다.
+
+| 계약 | 실제 SQLite 대조 |
+| --- | --- |
+| 예약 전후의 취소와 소유 검증 | 자식 초기화기를 비공개 예약 커밋 직후 종료했다. 입력·작업 키와 사건을 받은 다른 프로세스가 소유자 전용 합성 기록을 읽어 같은 ID·수신증으로 설치하고 130을 반환했다. 예약 전 확정 취소는 설정 감사 한 건을 유지했고 확정 설정 실패는 기존 결과를 보존했다. 다른 예약이 설치한 취소 상태의 본체·활성 WAL·파일 목록, 기존 예약 및 기존 미완료 의도가 보존됐다. |
+| 확정 순서와 실패 재시도 | 두 취소 호출자 중 한 사건만 취소 확정자로 내구화됐다. 쓰기 실패 때 공개 상태는 롤백되고 직전 시도는 재개에서 미적용으로 남았다. 공개 커밋 뒤 감사 장애를 주입하고 합성 게시 상태를 기록했다. 같은 확정 사건을 재전송하면 130을 먼저 반환했고 새 사건은 게시 코드·헤드·두 BLOB을 보존해 늦은 감사 한 건을 남겼다. 합성 실패 선행 상태와 늦은 감사 장애도 재시도로 복구했다. |
+| 평가·검토 시작과 늦은 결과 | 첫 검사 전 취소는 호출 0건이었다. 평가 수신증 수락 후 검토 검사 전 취소는 `(ok,cancelled)`와 원래 인용을 보존했고 검토 호출 0건이었다. 각 검사 직후 취소를 끼운 합성 호출은 통과한 호출 한 건까지 진행했고, 마감 전 결과 재전송은 `receipt_after_evaluation_end` 감사 한 건만 만들었다. 취소 없는 대조군은 두 호출을 시작했다. |
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_cancellation.py --tb=short
+PYTHONPATH="$PWD/src" .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment*.py tests/test_approval*.py tests/test_revision_views.py \
+  tests/test_revision_exports.py tests/test_revision_export_limits.py \
+  tests/test_retrospective_review.py tests/test_retrospective_accounting.py \
+  tests/test_public_run_schema.py tests/test_v2_write_guard.py tests/test_run_db_snapshot.py \
+  tests/test_run_db_cli.py tests/test_objective_settlement.py tests/test_reporter.py \
+  tests/test_portable_run.py tests/test_traffic.py tests/test_traffic_snapshot_copy.py \
+  tests/test_traffic_page_snapshots.py --tb=short
+```
+
+로컬 Linux, Python 3.12.14·SQLite 3.53.1에서 F2 합성 17건과 통합 회귀 1,383건, Ruff·공백 검사를 통과했다. 아키텍처는 기존 의존 실패 2건을 재현했다. 운영 승인 및 입력 저장소와 실제 모델 호출·일반 평가 수신증 작성기 연결, 최초 게시기와의 실제 경합·정정·분리 리비전 조회 및 전원 손실은 검증 범위 밖이다.
+
+### 11월 27일 — 최초 취소 사건의 귀속과 구버전 감사 보존
+
+`c2dd3fa`에서 A가 먼저 취소한 뒤 B의 비공개 감사 커밋을 중단했다. 미게시 DB와 취소 상태로 게시된 DB의 두 회귀에서 같은 B를 재전송하자 두 번째 `cancelled` 확정이 생성됐다. Claude가 승인한 Astra 설계 `e10650d`, P1–P4의 `ea39648`, 문서 보정 `1551857`을 통합 커밋 `9d98ec6`에 고정했다. 독립 구현 검토는 별도다.
+
+신규 전이 시도와 비공개 v5 전이 근거는 같은 트랜잭션에서 커밋한다. 근거는 평가·사건·요청 해시·시도·관찰한 시작 상태를 담는다. 복구는 공개 상태와 해당 평가의 확정자 수를 확인한다. 전이 근거가 있는 유일한 미결 A는 공개 취소가 확인되면 확정한다. B는 미게시에서 `already_cancelled`와 130을, 게시 후에는 `late(0)`와 저장 코드·JSON·Markdown을 돌려준다. 신규 B의 늦은 결과는 공개 쓰기 연결과 전이 의도 없이 확정한다. 동일 A와 B의 재전송은 각각 원래 응답을 유지하며, 공개 또는 감사 무결성 오류는 재전송보다 먼저 반환한다.
+
+실제 SQLite에서 A의 공개 커밋 뒤 비공개 종결 유실, B의 감사 커밋 직전 장애와 커밋 직후 응답 유실, 공개 전이 롤백, 게시·실패 선행, v5 전환 중단을 대조했다. 기존 v4의 A 정상 중단과 의도 뒤 잠금 밖 공개 상태 변조를 별개로 만들었다. 증거가 같은 두 경우는 `assessment_source_invalid`로 끝나며 원본 미결 행을 보존한다. 기존 이중 확정 행을 그대로 둔 채 같은 감사 DB의 다른 평가가 v5로 전환하고 취소를 확정했다. 권한 있는 감사자가 증거 부족으로 남은 v4 건을 인계받는다.
+
+종결된 사건의 읽기와 게시 선행 읽기는 공개 본체 및 존재하는 보조 파일의 이름과 바이트를 보존했다. 게시자가 마지막 연결을 닫은 뒤 취소자가 쓰기 재검사를 수행한 경우, 빈 트랜잭션의 커밋과 롤백 양쪽에서 빈 WAL·SHM이 남지 않았다. 활성 WAL에 게시가 먼저 커밋되고 쓰기 재검사가 뒤따른 대조군에서는 본체·WAL 바이트와 파일 목록을 보존했고 SQLite의 SHM 읽기 표시는 바뀔 수 있었다. 그 결과의 재전송은 SHM도 바꾸지 않았다.
+
+```sh
+PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q -p no:cacheprovider \
+  tests/test_assessment_cancellation.py tests/test_assessment_initialization.py \
+  tests/test_assessment_input_audit.py --tb=short
+.venv/bin/ruff check src/base_harness/assessment_cancellation.py \
+  src/base_harness/report/assessment_input_audit.py tests/test_assessment_cancellation.py
+git diff --check
+```
+
+로컬 Linux·Python 3.12.14·SQLite 3.53.1에서 통합 회귀 1,404건과 최종 집중 회귀 123건, Ruff·공백 검사를 통과했다. 게시 선행은 고정 합성 보고서로 검증했으며 실제 게시기, 운영 감사 인계, 다른 SQLite 빌드와 전원 손실은 검증 범위 밖이다.
+
+### 11월 27일 — Artex 조회 서버의 승인 게시 사본 호환성
+
+Artex `27af911`과 통합 브랜치 `ec89fcd`의 병합 작업 트리에서 확인했다. Linux, Python 3.12.14, Node 26.13.1에서 [승인 게시 왕복 시험](../../tests/test_approval_publication_roundtrip.py)의 `_build_public_copies`가 만든 닫힌 SQLite 사본을 사용했다. 최초 게시와 정정 리비전이 모두 있는 합성 사본이다.
+
+- 빈 출력 루트에 `run-read-server --out-dir ROOT --mount COPY`를 실행하면 시작 중 `run-read-server: 'state'`로 종료된다. 실행 결과를 복원하는 [RunDB.result](../../src/base_harness/run_db.py)는 보고서에서 `state` 필드를 직접 읽는다.
+- 같은 사본을 `ROOT/<run_id>/run.sqlite3`에 놓고 마운트 옵션 없이 서버를 시작했다. Next 게이트웨이의 `GET /api/runs/<run_id>`는 500 `internal_error`를 반환했다. 해당 실행의 `report/revisions`와 리비전 0·1의 구조화 상세는 모두 200이었다. `0/published/json`과 `1/published/markdown`은 각각 500 `invalid_export`였다. 조회 전후 출력 루트의 파일 목록과 DB 해시·수정 시각이 일치했다.
+- `NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build`, `node --test web/test/*.test.mjs`(21건), `PYTHONPATH=src .venv/bin/python -m pytest -o addopts='' -q tests/test_artex*.py tests/test_read_runs.py`(20건)는 통과했다. 이 사례는 승인 게시 사본을 별도로 조회하면서 발견했다. 실제 운영 실행 사본과 전체 하네스 테스트는 미검증이다.
+
+**후속 — 승인 게시 원문의 공개 필드 검증.** 기준 `27af911`과 통합 입력 `ec89fcd`의 작업 트리에서 Claude가 설계와 구현을 별도로 검토했다. 최초 검토에서 리비전 0의 JSON에 비공개 필드를 추가하고 해시를 재계산하면 원문 요청이 200으로 해당 필드를 노출했다. 조회 서버의 공개 필드 검사와 회귀 사례를 반영한 뒤 독립 재검토했다. 검토 대상 SHA-256 접두사는 `read_runs.py`의 `bf84e84e`, `test_artex_approval_exports.py`의 `16e79591`이다.
+
+- 원래 노출 사례는 500으로 거부됐고 응답에 비공개 값이 없었다. 중첩 필드 주입 14건은 모두 422였고 집중 회귀 74건이 통과했다. 중첩 14건은 독립 검토의 추가 실험이다.
+- Artex의 원문 조회는 선택한 리비전과 그 조상에 대해 검증한다. 최신 리비전이 손상됐어도 독립적으로 검증되는 이전 리비전의 원문은 조회할 수 있다.
+- 게시기는 등록되지 않은 최상위 확장 필드를 보존할 수 있지만 Artex 조회기는 해당 필드가 있는 게시 원문을 거부한다. 현재 생산자가 이런 필드를 쓴 사례는 검토에서 발견되지 않았다. 검토는 이 읽기 계약을 기록하는 조건으로 차단 사항 없이 종료됐다.

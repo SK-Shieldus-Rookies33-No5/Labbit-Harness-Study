@@ -7,7 +7,7 @@ quote를 더했다. 버전 1의 키는 그대로다.
 import json
 from dataclasses import asdict
 
-from base_harness.redaction import sanitize_output, sanitize_output_text
+from base_harness.redaction import public_log_path, sanitize_output
 from base_harness.types import RunResult, Verdict
 
 
@@ -19,6 +19,7 @@ class JsonReporter:
         # Internal verifier attestations belong to settlement, not the public
         # report-v2 RunResult schema.
         run.pop("verified_xss_executions", None)
+        run.pop("verified_file_download_executions", None)
         findings = run.pop("findings")
         for finding in findings:
             for key in ("confirmed_impact", "potential_impact"):
@@ -41,5 +42,5 @@ class JsonReporter:
             "final_text": final_text,
         }
         safe = sanitize_output(payload)
-        safe["run"]["log_path"] = sanitize_output_text(run["log_path"], redact_paths=False)
+        safe["run"]["log_path"] = public_log_path(result.log_path)
         return json.dumps(safe, indent=2, ensure_ascii=False)

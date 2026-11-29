@@ -98,7 +98,7 @@ def test_scan_flow_links_finding_log_and_http_record(tmp_path):
     stored = {json.loads(line)["transaction_id"] for line in lines}
     assert cited <= logged and cited <= stored
     assert report["findings"][0]["evidence"][0]["quote"] == "200"
-    assert report["run"]["log_path"] == str(output.log_path)
+    assert report["run"]["log_path"] == output.log_path.name
     assert "보안 헤더 누락" in output.reports["markdown"].read_text(encoding="utf-8")
 
 

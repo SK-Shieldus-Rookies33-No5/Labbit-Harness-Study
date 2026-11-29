@@ -13,8 +13,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 VERSION = "csv-summary-v2"
+REVIEWED_EVIDENCE_VERSION = "reviewed-evidence-v1"
 XSS_EXECUTION_ARTIFACT = "xss_verified_execution"
 XSS_EXECUTION_COLUMNS = ("worker_run_id", "verifier_call_id")
+FILE_DOWNLOAD_VERIFICATION_ARTIFACT = "file_download_verified_chain"
+FILE_DOWNLOAD_VERIFICATION_COLUMNS = ("worker_run_id", "verifier_call_id")
 _XSS_VERIFIER_NAMES = frozenset({
     "xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
     "xss_verify_stored_generic",
@@ -74,7 +77,8 @@ class Rule:
             raise ValueError("attempts must be an array of nonblank identifiers")
         object.__setattr__(self, "attempts", tuple(sorted(set(self.attempts))))
         if self.producer not in (
-            "receipt", "worker_output", "evidence_inventory", "xss_verifier"
+            "receipt", "worker_output", "evidence_inventory", "xss_verifier",
+            "file_download_verifier",
         ):
             raise ValueError("unknown public artifact producer")
         if self.producer == "worker_output" and not self.attempts:
@@ -92,6 +96,15 @@ class Rule:
             or self.attempts
         ):
             raise ValueError("xss_verifier requires a required nonempty verifier CSV")
+        if self.producer == "file_download_verifier" and (
+            self.artifact != FILE_DOWNLOAD_VERIFICATION_ARTIFACT
+            or self.kind != "csv"
+            or self.columns != FILE_DOWNLOAD_VERIFICATION_COLUMNS
+            or self.allow_empty
+            or not self.required
+            or self.attempts
+        ):
+            raise ValueError("file_download_verifier requires a required nonempty verifier CSV")
         if (
             self.kind == "csv"
             and self.columns
@@ -260,16 +273,25 @@ def evaluate(criteria, receipts):
     )
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS runs(run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT
- NOT NULL, version TEXT NOT NULL, cutoff INTEGER, current TEXT);
-CREATE TABLE IF NOT EXISTS receipts(seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
+_RUNS_COLUMNS = (
+    "run TEXT PRIMARY KEY, criteria TEXT NOT NULL, criteria_hash TEXT\n NOT NULL, "
+    "version TEXT NOT NULL, cutoff INTEGER, current TEXT"
+)
+SETTLEMENT_SCHEMA_STATEMENTS = (
+    f"CREATE TABLE IF NOT EXISTS main.runs({_RUNS_COLUMNS})",
+    "CREATE TABLE IF NOT EXISTS main.receipts("
+    """seq INTEGER NOT NULL, run TEXT NOT NULL, artifact TEXT,
  origin TEXT, attempt TEXT, claimed TEXT, completed INTEGER, data BLOB, disposition TEXT,
- PRIMARY KEY(run,seq));
-CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
- body TEXT NOT NULL, UNIQUE(run,parent));
-CREATE TABLE IF NOT EXISTS alerts(run TEXT, decision TEXT, detail TEXT);
-"""
+ PRIMARY KEY(run,seq))""",
+    "CREATE TABLE IF NOT EXISTS main.decisions("
+    """id TEXT PRIMARY KEY, run TEXT NOT NULL, parent TEXT NOT NULL,
+ body TEXT NOT NULL, UNIQUE(run,parent))""",
+    "CREATE TABLE IF NOT EXISTS main.alerts(run TEXT, decision TEXT, detail TEXT)",
+)
+REVIEWED_RUNS_SCHEMA = (
+    f"CREATE TABLE main.runs({_RUNS_COLUMNS}, source_terminal_facts TEXT NOT NULL, "
+    "evaluation_status TEXT, evaluation_phases TEXT NOT NULL)"
+)
 
 
 class IntegrityError(ValueError):
@@ -354,6 +376,97 @@ def verified_xss_rows(run, workers, snapshots):
     return sorted(rows)
 
 
+def verified_file_download_rows(run, workers, snapshots):
+    """Accept only a restored, same-worker HTTP chain attested by the built-in verifier."""
+    rows = set()
+    for artifact in workers.values():
+        result, summary = artifact.result, artifact.summary
+        if (
+            summary is None
+            or result.stop_reason.value != "completed"
+            or result.run_id != artifact.worker_run_id
+            or summary.worker_run_id != artifact.worker_run_id
+            or summary.intent_id != artifact.intent_id
+        ):
+            continue
+        activities = [item for item in summary.tool_activities if item.status.value == "ok"]
+        positions = {item.call_id: index for index, item in enumerate(activities)}
+        by_id = {item.call_id: item for item in activities}
+        finder_positions = [
+            index for index, item in enumerate(activities)
+            if item.tool_name == "file_download_find_candidates"
+        ]
+        plan_positions = [
+            index for index, item in enumerate(activities)
+            if item.tool_name == "file_download_plan"
+        ]
+        evidence_ids = set(summary.evidence_ids)
+        for proof in result.verified_file_download_executions:
+            index = proof.finding_index
+            ids = proof.evidence_call_ids
+            verifier = by_id.get(proof.verifier_call_id)
+            if (
+                type(index) is not int
+                or not 0 <= index < len(result.findings)
+                or verifier is None
+                or verifier.tool_name != "file_download_verify"
+                or len(ids) < 3
+                or len(set(ids)) != len(ids)
+                or not set(ids).issubset(evidence_ids)
+            ):
+                continue
+            verifier_position = positions[proof.verifier_call_id]
+            if not any(
+                finder < plan < verifier_position
+                and positions.get(ids[0], verifier_position) < finder
+                and all(positions.get(call_id, -1) > plan for call_id in ids[1:])
+                for finder in finder_positions for plan in plan_positions
+            ):
+                continue
+            finding = result.findings[index]
+            if (
+                finding.check != "file-download-path-traversal"
+                or finding.verdict.value not in {"FAIL", "PASS"}
+                or finding.missing_evidence
+                or list(dict.fromkeys(ref.call_id for ref in finding.evidence)) != list(ids)
+            ):
+                continue
+            records = [artifact.masked_transactions.get(call_id) for call_id in ids]
+            if any(
+                (activity := by_id.get(call_id)) is None
+                or activity.tool_name not in {"http_request", "http_send"}
+                or positions[call_id] >= verifier_position
+                or record is None
+                or record.get("run_id") != artifact.worker_run_id
+                or record.get("transaction_id") != call_id
+                or not isinstance(record.get("request"), dict)
+                or not isinstance(record["request"].get("url"), str)
+                or record.get("response") is None
+                or (record.get("execution") or {}).get("error")
+                or (record.get("execution") or {}).get("timeout")
+                for call_id, record in zip(ids, records, strict=True)
+            ):
+                continue
+            urls = [record["request"]["url"] for record in records]
+            if urls[0] != urls[-1] or all(url == urls[0] for url in urls[1:-1]):
+                continue
+            if not all(
+                any(
+                    snap.run_id == run
+                    and snap.worker_run_id == artifact.worker_run_id
+                    and snap.intent_id == artifact.intent_id
+                    and snap.call_id == call_id
+                    and snap.finding_check == finding.check
+                    and snap.finding_target == finding.target
+                    for snap in snapshots
+                )
+                for call_id in ids
+            ):
+                continue
+            rows.add((artifact.worker_run_id, proof.verifier_call_id))
+    return sorted(rows)
+
+
 class SettlementStore:
     """One SQLite transaction serializes receipt, cutoff, publication and pointer changes."""
 
@@ -362,24 +475,29 @@ class SettlementStore:
 
     @contextmanager
     def _tx(self):
-        from base_harness.run_db import active_connection
+        from base_harness.run_db import RunDB, _require_v2_write, _sqlite_timeout, active_connection
 
         active = active_connection(self.path)
         if active is not None:
+            _require_v2_write(active)
             yield active
             return
-        with closing(sqlite3.connect(self.path)) as db, db:
+        deadline = RunDB(self.path)._check_v2_write_destination()
+        with closing(sqlite3.connect(self.path, timeout=_sqlite_timeout(deadline))) as db, db:
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             db.execute("BEGIN IMMEDIATE")
+            _require_v2_write(db)
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
             yield db
 
     def start(self, run, criteria: Criteria):
-        with closing(sqlite3.connect(self.path)) as db:
-            db.executescript(_SCHEMA)
         with self._tx() as db:
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive'").fetchone():
                 from base_harness.run_db import RunDB
 
                 RunDB.identity(db, run)
+            for statement in SETTLEMENT_SCHEMA_STATEMENTS:
+                db.execute(statement)
             frozen = canonical(asdict(criteria))
             if len(frozen.encode()) > 65536 or len(criteria.rules) > 128:
                 raise ValueError("settlement criteria exceed public storage limit")
@@ -507,6 +625,16 @@ class SettlementStore:
                     sha256=digest(data),
                     completed=True,
                     data=data,
+                )
+            elif rule.producer == "file_download_verifier":
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(rule.columns)
+                writer.writerows(verified_file_download_rows(run, workers, snapshots))
+                data = out.getvalue().encode()
+                self.receive(
+                    run, rule.artifact, origin=run, attempt="verifier", sha256=digest(data),
+                    completed=True, data=data,
                 )
 
     def settle(self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=()):

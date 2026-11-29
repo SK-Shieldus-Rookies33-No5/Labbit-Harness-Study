@@ -64,6 +64,10 @@ class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 
 
+class _CancellationClosed(EngineError):
+    """The run closed cancellation admission and has not finished publishing."""
+
+
 class PermissionRequestDenied(HarnessError):
     """A gate rejection with a public reason code and optional zero-based batch index."""
 

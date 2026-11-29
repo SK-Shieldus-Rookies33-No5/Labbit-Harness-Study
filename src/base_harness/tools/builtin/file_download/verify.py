@@ -12,6 +12,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .case import TraversalCase, url_key
+from .coverage import VerifiedDownloadSurfaces, surface_keys
 from .observed import ObservedDownloadCase, evaluate_observed
 from .plan import DownloadPlans
 from .verifier import evaluate
@@ -21,6 +22,7 @@ def file_download_verify_tool(
     store: TransactionStore,
     case: TraversalCase | None = None,
     plans: DownloadPlans | None = None,
+    coverage: VerifiedDownloadSurfaces | None = None,
 ) -> ToolSpec:
     """같은 실행의 모든 관련 HTTP 기록을 순서대로 검증한다."""
     if case is not None and not isinstance(case, TraversalCase):
@@ -68,6 +70,33 @@ def file_download_verify_tool(
                 return ToolOutput(
                     "Include all successful endpoint samples in collection order", is_error=True
                 )
+            if isinstance(selected, ObservedDownloadCase) and failed == 0:
+                expected_urls = [
+                    selected.baseline_url,
+                    *(request["url"] for request in selected.plan()),
+                ]
+                observed_urls = [record["request"]["url"] for record in records]
+                if observed_urls != expected_urls:
+                    mismatch = next(
+                        (
+                            index for index, (actual, expected) in enumerate(
+                                zip(observed_urls, expected_urls, strict=False)
+                            ) if actual != expected),
+                        min(len(observed_urls), len(expected_urls)),
+                    )
+                    return ToolOutput(
+                        json.dumps({
+                            "error": "incomplete_download_plan",
+                            "first_mismatch_evidence_index": mismatch,
+                            "observed_http_evidence_count": len(observed_urls),
+                            "required_http_evidence_count": len(expected_urls),
+                            "next_action": (
+                                "The planned order was broken. Start a fresh proof worker and "
+                                "execute every request, including non-200 probes and restoration."
+                            ),
+                        }),
+                        is_error=True,
+                    )
             finding = (
                 evaluate_observed(selected, records, failed)
                 if isinstance(selected, ObservedDownloadCase)
@@ -82,6 +111,14 @@ def file_download_verify_tool(
             if context.run_id in recorded:
                 return ToolOutput("A finding is already recorded for this run", is_error=True)
             recorded.add(context.run_id)
+        if coverage is not None and isinstance(selected, ObservedDownloadCase):
+            baseline = store.get(context.run_id, selected.baseline_transaction_id)
+            if baseline is not None:
+                coverage.mark(
+                    store, context.run_id,
+                    *surface_keys(baseline, selected.mutation_location, selected.parameter),
+                    finding.verdict.value,
+                )
         return output
 
     return ToolSpec(

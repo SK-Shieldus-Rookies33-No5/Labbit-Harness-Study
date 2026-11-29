@@ -66,11 +66,15 @@ class ModelConfig:
     api_key: str = field(default="lm-studio", repr=False)
     timeout_s: float = 600.0
     temperature: float = 0.0
-    max_output_tokens: int | None = None  # 미지정 시 provider/model 기본값 사용
+    max_output_tokens: int | None = None
     reasoning_effort: str = "none"  # 빈 문자열이면 요청에 넣지 않는다
     max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
     provider_file: str = field(default="", compare=False)
+
+    def __post_init__(self) -> None:
+        if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
+            object.__setattr__(self, "max_output_tokens", None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,10 +379,8 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
         temperature=_provider_number(
             document, where, "temperature", defaults.temperature, minimum=0.0, inclusive=True
         ),
-        max_output_tokens=(
-            _provider_integer(document, where, "max_output_tokens", 1, minimum=1)
-            if "max_output_tokens" in document
-            else None
+        max_output_tokens=_provider_integer(
+            document, where, "max_output_tokens", defaults.max_output_tokens, minimum=0
         ),
         reasoning_effort=reasoning_effort,
         max_retries=_provider_integer(
@@ -416,9 +418,9 @@ def _provider_number(
     return float(value)
 
 
-def _provider_integer(
-    document: Mapping[str, object], where: str, key: str, default: int, *, minimum: int
-) -> int:
+def _provider_integer[T](
+    document: Mapping[str, object], where: str, key: str, default: T, *, minimum: int
+) -> int | T:
     if key not in document:
         return default
     value = document[key]
@@ -490,14 +492,18 @@ def _approval(item: object, index: int) -> Approval:
     missing = [key for key in _APPROVAL_REQUIRED if not isinstance(item.get(key), str)]
     if unknown or missing:
         raise ConfigError(f"{where}: missing {missing}, unknown {sorted(unknown)}")
+    if not item["approval_ref"].strip():
+        raise ConfigError(f"{where}: approval_ref must not be blank")
     max_calls = item.get("max_calls", 1)
     if not isinstance(max_calls, int) or isinstance(max_calls, bool) or max_calls < 1:
         raise ConfigError(f"{where}: max_calls must be an integer >= 1")
     expires_at = item.get("expires_at", "")
+    if not isinstance(expires_at, str):
+        raise ConfigError(f"{where}: expires_at must be a string")
     if expires_at:
         try:
             parsed = datetime.fromisoformat(expires_at)
-        except (TypeError, ValueError) as exc:
+        except ValueError as exc:
             raise ConfigError(f"{where}: expires_at must be ISO 8601") from exc
         if parsed.tzinfo is None:
             raise ConfigError(f"{where}: expires_at must include a UTC offset")

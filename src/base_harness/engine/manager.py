@@ -6,20 +6,19 @@ import copy
 import json
 import re
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event, RLock
+from threading import RLock
 from typing import Any
 from uuid import uuid4
 
-from base_harness.errors import EngineError, PlanningError, RevisionReadError
+from base_harness.errors import EngineError, PlanningError, RevisionReadError, _CancellationClosed
 from base_harness.protocols import RunExporter
 from base_harness.redaction import sanitize_output
 from base_harness.run_db import NAME, RunDB, active_connection, publication
-from base_harness.settlement import SettlementStore
 from base_harness.types import (
     EngineEvent,
     EngineEventType,
@@ -39,11 +38,12 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.types import RunOperationResult as RunOperationResult
 
+from .managed_run import _ManagedRun as _ManagedRun
 from .runtime import (
     CancellationToken,
     ExplorationEngine,
-    PermissionWindow,
     unconfirmed_required_work,
 )
 
@@ -102,112 +102,16 @@ def _revision_event_summary(revision: Any) -> dict[str, Any]:
     }
 
 
-@dataclass(frozen=True)
-class RunOperationResult:
-    """Outcome of one post-run operation: its result and the revision it produced.
-
-    `revision` is a duck-typed report revision object (or None when the operation's
-    callback returned a bare EngineRunResult), captured atomically with `result`.
-    """
-
-    result: EngineRunResult
-    revision: Any | None = None
-
-
-@dataclass
-class _ManagedRun:
-    run_id: str
-    objective: ObjectiveSpec
-    run_dir: Path
-    cancel_token: CancellationToken
-    permission_window: PermissionWindow = field(init=False)
-    done_event: Event = field(default_factory=Event)
-    lock: RLock = field(default_factory=RLock)
-    operation_lock: RLock = field(default_factory=RLock)
-    status: RunLifecycleStatus = RunLifecycleStatus.QUEUED
-    stop_reason: EngineStopReason | None = None
-    state: ExplorationState = field(init=False)
-    vulnerabilities: tuple[VulnerabilityRecord, ...] = ()
-    evidence_snapshots: tuple[EvidenceSnapshot, ...] = ()
-    active_intent_ids: tuple[str, ...] = ()
-    last_seq: int = 0
-    finished_event: bool = False
-    events_path: Path = field(init=False)
-    result: EngineRunResult | None = None
-    last_report_revision: Any | None = None
-    exports: list[ExportArtifact] = field(default_factory=list)
-    started_at: str = ""
-    ended_at: str = ""
-    error: str = ""
-    future: Future[None] | None = None
-    engine_setup: Callable[[ExplorationEngine], None] | None = field(default=None, repr=False)
-
-    def __post_init__(self) -> None:
-        self.state = ExplorationState(run_id=self.run_id)
-        self.events_path = self.run_dir / NAME
-        self.permission_window = PermissionWindow(self.run_dir / ".permission-review.jsonl")
-
-    def snapshot(self) -> RunSnapshot:
-        with self.lock:
-            scheduled = sum(len(d.intents) for d in self.state.decisions)
-            result = self.current_result()
-            return RunSnapshot(
-                run_id=self.run_id,
-                objective=self.objective,
-                status=self.status,
-                stop_reason=self.stop_reason,
-                objective_outcome=result.objective_outcome if result else None,
-                settlement=result.settlement if result else None,
-                round_index=self.state.round_index,
-                steps_used=self.state.steps_used,
-                tool_calls_used=self.state.tool_calls_used,
-                planner_steps_used=self.state.planner_steps_used,
-                planner_tool_calls_used=self.state.planner_tool_calls_used,
-                intents_scheduled=scheduled,
-                intents_completed=self.state.intents_executed,
-                active_intent_ids=self.active_intent_ids,
-                findings_count=len(self.state.findings),
-                vulnerabilities_count=len(self.vulnerabilities),
-                evidence_snapshots_count=len(self.evidence_snapshots),
-                last_event_seq=self.last_seq,
-                started_at=self.started_at,
-                ended_at=self.ended_at,
-                error=self.error,
-                out_dir=str(self.run_dir),
-            )
-
-    @property
-    def ledger(self) -> SettlementStore:
-        return SettlementStore(self.run_dir / NAME)
-
-    def record_events(self, *events):
-        RunDB(self.events_path).append_events([sanitize_output(to_jsonable(e)) for e in events])
-        self.last_seq = events[-1].seq
-        self.finished_event |= any(
-            e.event == EngineEventType.ENGINE_RUN_FINISHED.value for e in events
-        )
-
-    def current_result(self) -> EngineRunResult | None:
-        result = self.result
-        if result is not None and result.settlement is not None:
-            decision = self.ledger.read(self.run_id)
-            if not decision:
-                raise EngineError("published settlement is missing")
-            if decision["id"] != result.settlement["id"]:
-                return replace(result, settlement=decision, exports=())
-        return result
-
-
 class RunManager:
     """Thread-safe, framework-independent service boundary for isolated iterative runs.
 
     State ownership & concurrency semantics:
     - Each run owns its own `_ManagedRun` lock, `CancellationToken`, event sequence, and directory.
     - Background runs execute on a bounded `ThreadPoolExecutor(max_workers=max_concurrent_runs)`.
-    - Cancellation is cooperative: `cancel_run` immediately transitions non-terminal runs to
+    - Before the settlement cutoff, a new `cancel_run` transitions the run to
       `CANCEL_REQUESTED` and signals `CancellationToken`; already terminal runs (`COMPLETED`,
       `FAILED`, `CANCELLED`) preserve their terminal status. Blocking I/O inside an active
-      handler is not forcibly terminated by the runtime.
+      handler is not forcibly terminated. A first request during publication raises EngineError.
     """
 
     def __init__(
@@ -226,6 +130,9 @@ class RunManager:
         revision_view: Callable[..., dict] | None = None,
         _revision_export: Callable[..., bytes] | None = None,
         on_run_cleanup: Callable[[Path], None] | None = None,
+        read_only: bool = False,
+        archive_snapshot: Callable[[RunDB, str], RunSnapshot | None] | None = None,
+        archive_state: Callable[[RunDB, str], ExplorationState | None] | None = None,
     ) -> None:
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
             raise ValueError("max_concurrent_runs must be a positive integer")
@@ -236,6 +143,9 @@ class RunManager:
         )
         # Pin the trusted configuration path before appending untrusted run/archive names.
         self._out_dir = Path(out_dir).resolve()
+        self._read_only = read_only
+        self._archive_snapshot = archive_snapshot if read_only else None
+        self._archive_state = archive_state if read_only else None
         self._exporter = exporter
         self._on_run_complete = on_run_complete
         self._update_report = update_report
@@ -263,6 +173,8 @@ class RunManager:
         engine_setup: Callable[[ExplorationEngine], None] | None = None,
     ) -> RunSnapshot:
         """Register and execute an isolated iterative run synchronously or in the background."""
+        if self._read_only:
+            raise EngineError("run creation is disabled for an archive reader")
         if engine_setup is not None and not callable(engine_setup):
             raise TypeError("engine_setup must be callable")
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
@@ -330,9 +242,10 @@ class RunManager:
                     raise EngineError(f"run ledger already exists: {effective_run_id}") from exc
                 raise
             self._runs[effective_run_id] = entry
+            if background:
+                entry.future = self._pool.submit(self._execute_run, entry)
 
         if background:
-            entry.future = self._pool.submit(self._execute_run, entry)
             return copy.deepcopy(entry.snapshot())
 
         self._execute_run(entry)
@@ -368,8 +281,12 @@ class RunManager:
         if entry:
             return copy.deepcopy(entry.snapshot())
         archive = self.archive(run_id)
-        metadata = archive.summary(run_id)
+        if self._archive_snapshot is not None:
+            snapshot = self._archive_snapshot(archive, run_id)
+            if snapshot is not None:
+                return snapshot
         result = archive.result(run_id)
+        metadata = archive.summary(run_id)
         decision = result.settlement
         state = result.state
         return RunSnapshot(
@@ -416,7 +333,11 @@ class RunManager:
         with entry.lock:
             if entry.status.is_terminal:
                 return copy.deepcopy(entry.snapshot())
-            entry.cancel_token.cancel(reason)
+            request = entry.cancel_token._request(reason)
+            if request is None:
+                raise _CancellationClosed(f"run {run_id} has not settled; cancellation is closed")
+            if request is False:
+                return copy.deepcopy(entry.snapshot())
             entry.permission_window.close()
             entry.status = RunLifecycleStatus.CANCEL_REQUESTED
 
@@ -445,12 +366,10 @@ class RunManager:
                         "settlement": decision,
                     },
                 )
-                entry.record_events(cancel_event, finish_event)
-                entry.status = RunLifecycleStatus.CANCELLED
-                entry.stop_reason = EngineStopReason.CANCELLED
-                entry.ended_at = ended
-                entry.error = reason
-                entry.result = EngineRunResult(
+                RunDB(entry.events_path).append_events([
+                    sanitize_output(to_jsonable(event)) for event in (cancel_event, finish_event)
+                ])
+                result = EngineRunResult(
                     run_id=entry.run_id,
                     objective=entry.objective,
                     status=RunLifecycleStatus.CANCELLED,
@@ -462,13 +381,29 @@ class RunManager:
                     ended_at=ended,
                     error=reason,
                 )
-                RunDB(entry.events_path).publish_summary(entry.result)
+                RunDB(entry.events_path).publish_summary(result)
+                return result, finish_event.seq
 
             if entry.future is not None and entry.future.cancel():
                 entry.engine_setup = None
-                with publication(entry.events_path):
-                    publish_queued_cancel()
-                entry.done_event.set()
+                entry.cancel_token._close_for_settlement()
+                try:
+                    with publication(entry.events_path):
+                        result, seq = publish_queued_cancel()
+                    entry.result = result
+                    entry.status = result.status
+                    entry.stop_reason = result.stop_reason
+                    entry.error = reason
+                    entry.ended_at = result.ended_at
+                    entry.last_seq = seq
+                    entry.finished_event = True
+                except BaseException as exc:
+                    entry.status = RunLifecycleStatus.FAILED
+                    entry.ended_at = _utc_now_iso()
+                    entry.error = str(redact_event_data(str(exc) or type(exc).__name__))
+                    raise
+                finally:
+                    entry.done_event.set()
             return copy.deepcopy(entry.snapshot())
 
     def get_events(
@@ -502,7 +437,12 @@ class RunManager:
 
     def get_state(self, run_id: str) -> ExplorationState:
         if run_id not in self._runs:
-            return self.archive(run_id).result(run_id).state
+            archive = self.archive(run_id)
+            if self._archive_state is not None:
+                state = self._archive_state(archive, run_id)
+                if state is not None:
+                    return state
+            return archive.result(run_id).state
         entry = self._require(run_id)
         with entry.lock:
             return copy.deepcopy(entry.state)
@@ -787,6 +727,8 @@ class RunManager:
 
     def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact:
         """Retrieve a concrete report or invoke an injected RunExporter extension."""
+        if self._read_only:
+            raise EngineError("export file creation is disabled for an archive reader")
         if fmt in {ExportFormat.JSON, ExportFormat.MARKDOWN}:
             archive = self.archive(run_id)
             try:
@@ -837,20 +779,29 @@ class RunManager:
             raise EngineError(f"unknown run_id: {run_id}")
         return entry
 
-    def archive(self, run_id):
+    def _archive_location(self, run_id):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id):
             raise EngineError("invalid run identifier")
         with self._table_lock:
             entry = self._runs.get(run_id)
             mounted = self._archives.get(run_id)
         path = mounted or (entry.run_dir if entry else self._out_dir / run_id) / NAME
+        return path, entry is not None, mounted is not None
+
+    def archive(self, run_id):
+        path, live, _ = self._archive_location(run_id)
         if not path.is_file():
             raise EngineError(f"unknown run_id: {run_id}")
-        return RunDB(path, live=entry is not None)
+        return RunDB(path, live=live, standalone=self._read_only)
+
+    def report_archive(self, run_id):
+        """Locate the configured SQLite report and identify earlier file-only runs."""
+        path, live, mounted = self._archive_location(run_id)
+        return RunDB(path, live=live, standalone=self._read_only), not mounted
 
     def mount_archive(self, database: Path) -> str:
         """Mount a copied DB read-only by its own recorded ID, irrespective of filename."""
-        archive = RunDB(database)
+        archive = RunDB(database, standalone=self._read_only)
         run = archive.run_id()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run):
             raise EngineError("invalid archived run identifier")
@@ -949,6 +900,7 @@ class RunManager:
                 on_state=on_state,
                 permission_window=entry.permission_window,
             )
+            cancelled = entry.cancel_token._close_for_settlement()
             # A custom engine can return a legacy result without emitting the terminal event.
             if not published or deferred_finish is not None:
                 with publication(entry.events_path):
@@ -956,6 +908,33 @@ class RunManager:
                     if decision is None:
                         if published or result.settlement is not None:
                             raise EngineError("published settlement is missing")
+                        audit_failure = (
+                            result.stop_reason is EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+                        )
+                        if cancelled and not audit_failure:
+                            result = replace(
+                                result, status=RunLifecycleStatus.CANCELLED,
+                                stop_reason=EngineStopReason.CANCELLED,
+                                error=entry.cancel_token.reason,
+                                planner_failure=None,
+                            )
+                            conn = active_connection(entry.events_path)
+                            if not conn.execute(
+                                "SELECT 1 FROM public_events WHERE event=? LIMIT 1",
+                                (EngineEventType.CANCEL_REQUESTED.value,),
+                            ).fetchone():
+                                on_event(EngineEvent(
+                                    run_id=entry.run_id, seq=entry.last_seq + 1, ts=_utc_now_iso(),
+                                    event=EngineEventType.CANCEL_REQUESTED.value,
+                                    data=redact_event_data({"reason": result.error}),
+                                ))
+                            if deferred_finish is not None:
+                                data = dict(deferred_finish.data)
+                                data.pop("planner_failure", None)
+                                deferred_finish = replace(
+                                    deferred_finish, seq=entry.last_seq + 1,
+                                    data={**data, "error": result.error},
+                                )
                         unfinished = {
                             w.intent_id for w in result.incomplete_work
                             if w.reason == "required_work_unfinished"
@@ -1002,6 +981,7 @@ class RunManager:
                 entry.error = final_result.error
                 entry.result = final_result
         except Exception as exc:
+            entry.cancel_token._close_for_settlement()
             entry.permission_window.close()
             ended = _utc_now_iso()
             stop_reason = (

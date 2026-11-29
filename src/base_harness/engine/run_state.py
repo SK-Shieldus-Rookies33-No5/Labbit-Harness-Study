@@ -1,0 +1,636 @@
+"""Accumulate evidence, budgets and the state of an exploration run."""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from base_harness.protocols import (
+    VulnerabilityRevalidator,
+)
+from base_harness.types import (
+    ActivityRecord,
+    BolaApiCandidate,
+    DiscoveredAsset,
+    EvidenceSnapshot,
+    ExplorationEdge,
+    ExplorationNode,
+    ExplorationState,
+    Finding,
+    IncompleteWork,
+    IntentExecutionSummary,
+    IntentTask,
+    ObjectiveOutcome,
+    ObjectiveSpec,
+    PlannerDecision,
+    StopReason,
+    SynthesisStatus,
+    ToolStatus,
+    Verdict,
+    VulnerabilityRecord,
+    VulnerabilityStatus,
+    WorkerExecutionArtifact,
+    XssCandidateAssessment,
+    XssInputCandidate,
+    to_jsonable,
+)
+
+
+def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
+    """Tool activity happened, at least one tool errored, and nothing useful came out."""
+    return (
+        summary.tool_error_count > 0
+        and not summary.findings
+        and not any(act.status is ToolStatus.OK for act in summary.tool_activities)
+    )
+
+
+def _clean_http_target(raw_url: str) -> tuple[str, str, int, str] | None:
+    """Compare the actual scheme, host, port and path, excluding probe query values."""
+    if not isinstance(raw_url, str):
+        return None
+    try:
+        parsed = urlsplit(raw_url.strip())
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return scheme, parsed.hostname.lower(), port, parsed.path.rstrip("/") or "/"
+
+
+def _query_values(raw_url: str) -> dict[str, tuple[str, ...]] | None:
+    if _clean_http_target(raw_url) is None:
+        return None
+    try:
+        query = urlsplit(raw_url).query
+        return {
+            key: tuple(values) for key, values in parse_qs(query, keep_blank_values=True).items()
+        }
+    except ValueError:
+        return None
+
+
+def _has_same_worker_get_query_probe(
+    *,
+    summary: IntentExecutionSummary,
+    candidate: XssInputCandidate,
+    finding: Finding,
+    successful_ids: set[str],
+    masked_transactions: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Bind a GET/query finding to a changed parameter in captured baseline/probe traffic."""
+    if candidate.method != "GET" or candidate.location != "query":
+        return False
+    target = _clean_http_target(candidate.url)
+    if target is None:
+        return False
+    parameter = candidate.parameter
+
+    eligible: dict[str, dict[str, tuple[str, ...]]] = {}
+    for call_id, record in masked_transactions.items():
+        if call_id not in successful_ids or not isinstance(record, Mapping):
+            continue
+        request = record.get("request")
+        response = record.get("response")
+        execution = record.get("execution")
+        if (
+            record.get("run_id") != summary.worker_run_id
+            or record.get("transaction_id") != call_id
+            or not isinstance(request, Mapping)
+            or not isinstance(response, Mapping)
+            or not isinstance(execution, Mapping)
+            or request.get("method") != "GET"
+            or type(response.get("status")) is not int
+            or not 200 <= response["status"] < 300
+            or execution.get("error") is not None
+            or execution.get("timeout") is not False
+        ):
+            continue
+        request_url = request.get("url")
+        if _clean_http_target(request_url) != target:
+            continue
+        query = _query_values(request_url)
+        if query is None or len(query.get(parameter, ())) != 1:
+            continue
+        eligible[call_id] = query
+
+    # The reflected verifier records baseline, then probe, then browser evidence.
+    # Its Finding.target deliberately omits the query, so only the referenced
+    # HTTP transaction order and actual captured queries can identify the probe.
+    evidenced_http_ids = [ref.call_id for ref in finding.evidence if ref.call_id in eligible]
+    for probe_index in range(1, len(evidenced_http_ids)):
+        probe_id = evidenced_http_ids[probe_index]
+        probe_query = eligible[probe_id]
+        probe_other = {key: val for key, val in probe_query.items() if key != parameter}
+        for baseline_id in evidenced_http_ids[:probe_index]:
+            baseline_query = eligible[baseline_id]
+            baseline_other = {key: val for key, val in baseline_query.items() if key != parameter}
+            if (
+                baseline_other == probe_other
+                and baseline_query[parameter] != probe_query[parameter]
+            ):
+                return True
+    return False
+
+
+def _assess_xss_candidate(
+    intent: IntentTask,
+    summary: IntentExecutionSummary,
+    candidate: XssInputCandidate | None,
+    masked_transactions: Mapping[str, Mapping[str, Any]],
+) -> XssCandidateAssessment:
+    """Adopt only a same-worker XSS finding with a matching target and successful evidence."""
+    unverified = XssCandidateAssessment(
+        candidate_id=intent.candidate_id,
+        intent_id=intent.id,
+        worker_run_id=summary.worker_run_id,
+        verdict=Verdict.REVIEW,
+        reason_code="XSS_CANDIDATE_UNVERIFIED",
+    )
+    if candidate is None or summary.intent_id != intent.id:
+        return unverified
+    clean_target = _clean_http_target(candidate.url)
+    if clean_target is None:
+        return unverified
+    successful_ids = {
+        activity.call_id for activity in summary.tool_activities if activity.status is ToolStatus.OK
+    } & set(summary.evidence_ids)
+    matched: list[Finding] = []
+    for finding in summary.findings:
+        refs = tuple(ref.call_id for ref in finding.evidence)
+        if (
+            finding.check != "xss"
+            or not isinstance(finding.verdict, Verdict)
+            or _clean_http_target(finding.target) != clean_target
+            or not refs
+            or any(not call_id or call_id not in successful_ids for call_id in refs)
+        ):
+            continue
+        if finding.verdict in {Verdict.PASS, Verdict.FAIL} and not _has_same_worker_get_query_probe(
+            summary=summary,
+            candidate=candidate,
+            finding=finding,
+            successful_ids=successful_ids,
+            masked_transactions=masked_transactions,
+        ):
+            continue
+        matched.append(finding)
+    if not matched or len({finding.verdict for finding in matched}) != 1:
+        return unverified
+    selected = matched[-1]
+    return XssCandidateAssessment(
+        candidate_id=intent.candidate_id,
+        intent_id=intent.id,
+        worker_run_id=summary.worker_run_id,
+        verdict=selected.verdict,
+        reason_code=selected.reason_code or "XSS_CANDIDATE_FINDING",
+        evidence_call_ids=tuple(dict.fromkeys(ref.call_id for ref in selected.evidence)),
+    )
+
+
+def unconfirmed_required_work(spec, artifacts, incomplete_work):
+    """Required work with no independently identifiable clean worker completion."""
+    incomplete_ids = {w.intent_id for w in incomplete_work}
+    completed_ids = {
+        intent_id
+        for intent_id, artifact in artifacts.items()
+        if (s := artifact.summary) is not None
+        and s.intent_id == intent_id == artifact.intent_id
+        and artifact.result.stop_reason is StopReason.COMPLETED
+        and s.stop_reason is StopReason.COMPLETED
+        and not (artifact.result.error or s.error or s.tool_error_count)
+        and intent_id not in incomplete_ids
+        and all(a.status is ToolStatus.OK for a in s.tool_activities)
+    }
+    return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
+
+
+class _RunAccumulator:
+    """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
+
+    def __init__(self, run_id: str, spec: ObjectiveSpec) -> None:
+        self.run_id = run_id
+        self.round_index = 0
+        self.steps_used = 0
+        self.tool_calls_used = 0
+        self.planner_steps_used = 0
+        self.planner_tool_calls_used = 0
+        self.intents_executed = 0
+        self.reserved_intents = 0
+        self.reserved_steps = 0
+        self.reserved_tool_calls = 0
+        self.no_progress_rounds = 0
+        self.last_no_progress_candidates: tuple[tuple[Any, ...], ...] | None = None
+        self.decisions: list[PlannerDecision] = []
+        self.summaries: list[IntentExecutionSummary] = []
+        self.assets: list[DiscoveredAsset] = []
+        self.nodes: list[ExplorationNode] = []
+        self.edges: list[ExplorationEdge] = []
+        self.activity: list[ActivityRecord] = []
+        self.findings: list[Finding] = []
+        self.vulnerabilities: list[VulnerabilityRecord] = []
+        self.snapshots: list[EvidenceSnapshot] = []
+        self.worker_artifacts: dict[str, WorkerExecutionArtifact] = {}
+        self.skipped_intent_ids: list[str] = []
+        self.active_intent_ids: set[str] = set()
+        self.incomplete_work: list[IncompleteWork] = []
+        self.final_synthesis = ""
+        self.synthesis_status = SynthesisStatus.NOT_ATTEMPTED
+        self.assessed_outcome: ObjectiveOutcome | None = None
+        # Diagnostics only (not part of ExplorationState): work abandoned on a deadline and what
+        # arrived from it later.
+        self.abandoned_intents = 0
+        self.late_results_discarded = 0
+        self.late_events_dropped = 0
+
+        self._seen_assets: set[tuple[str, str]] = set()
+        self.input_candidates: list[XssInputCandidate] = []
+        self._seen_input_candidate_ids: set[str] = set()
+        self.candidate_assessments: list[XssCandidateAssessment] = []
+        self.bola_candidates: list[BolaApiCandidate] = []
+        self._seen_bola_candidate_ids: set[str] = set()
+        self._seen_nodes: set[str] = set()
+        self._seen_edges: set[tuple[str, str, str]] = set()
+        self._seen_text_signatures: set[tuple[str, str]] = set()
+        self._seen_tool_observations: set[tuple[str, str, str]] = set()
+        self._seen_transactions: set[tuple[str, str]] = set()
+        self._seen_finding_signatures: set[tuple[str, str, str, str, str]] = set()
+
+        objective_node = f"objective:{run_id}"
+        self._add_node(
+            ExplorationNode(
+                node_id=objective_node,
+                kind="objective",
+                label=spec.objective,
+                metadata=to_jsonable(spec.scope),
+            )
+        )
+        for url in spec.scope.target_urls:
+            self._add_asset(
+                DiscoveredAsset(kind="target", value=url, source_intent_id="scope"),
+                parent_node=objective_node,
+                relation="seeded",
+            )
+
+    def reserve(self, intents: int, steps: int, tool_calls: int) -> None:
+        self.reserved_intents += intents
+        self.reserved_steps += steps
+        self.reserved_tool_calls += tool_calls
+
+    def release_reservation(self, intents: int, steps: int, tool_calls: int) -> None:
+        self.reserved_intents = max(0, self.reserved_intents - intents)
+        self.reserved_steps = max(0, self.reserved_steps - steps)
+        self.reserved_tool_calls = max(0, self.reserved_tool_calls - tool_calls)
+
+    def _add_node(self, node: ExplorationNode) -> None:
+        if node.node_id not in self._seen_nodes:
+            self._seen_nodes.add(node.node_id)
+            self.nodes.append(node)
+
+    def _add_edge(self, source_id: str, target_id: str, relation: str) -> None:
+        key = (source_id, target_id, relation)
+        if key not in self._seen_edges:
+            self._seen_edges.add(key)
+            self.edges.append(ExplorationEdge(source_id, target_id, relation))
+
+    def _add_asset(self, asset: DiscoveredAsset, *, parent_node: str, relation: str) -> bool:
+        key = (asset.kind, asset.value)
+        node_id = f"asset:{asset.kind}:{asset.value}"
+        self._add_node(ExplorationNode(node_id=node_id, kind="asset", label=asset.value))
+        self._add_edge(parent_node, node_id, relation)
+        if key in self._seen_assets:
+            return False
+        self._seen_assets.add(key)
+        self.assets.append(asset)
+        return True
+
+    def add_incomplete(
+        self,
+        intent_id: str,
+        round_index: int,
+        reason: str,
+        detail: str = "",
+        tool_error_count: int = 0,
+    ) -> None:
+        self.incomplete_work.append(
+            IncompleteWork(intent_id, round_index, reason, detail[:300], tool_error_count)
+        )
+
+    def review_required_work(self, spec: ObjectiveSpec) -> None:
+        """Record unmet obligations at settlement; never schedule work from this review."""
+        if not spec.required_work:
+            return
+        for work_id in unconfirmed_required_work(spec, self.worker_artifacts, self.incomplete_work):
+            self.add_incomplete(
+                work_id,
+                self.round_index,
+                "required_work_unfinished",
+                "No clean completion recorded for: " + ", ".join(spec.required_work[work_id]),
+            )
+
+    def record_planner_cost(self, steps: int, tool_calls: int) -> None:
+        self.planner_steps_used += steps
+        self.planner_tool_calls_used += tool_calls
+        self.steps_used += steps
+        self.tool_calls_used += tool_calls
+
+    def record_decision(self, decision: PlannerDecision) -> None:
+        """Record the EFFECTIVE decision (post-fit intents) in state and the exploration graph."""
+        self.decisions.append(decision)
+        objective_node = f"objective:{self.run_id}"
+        for item in decision.intents:
+            intent_node = f"intent:{item.id}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=intent_node,
+                    kind="intent",
+                    label=item.intent,
+                    metadata={
+                        "round": decision.round_index,
+                        "target": item.target,
+                        "candidate_id": item.candidate_id,
+                    },
+                )
+            )
+            self._add_edge(objective_node, intent_node, "scheduled")
+            if item.candidate_id in self._seen_input_candidate_ids:
+                self._add_edge(
+                    f"input_candidate:{item.candidate_id}", intent_node, "selected_for_assessment"
+                )
+            if item.target:
+                self._add_asset(
+                    DiscoveredAsset(kind="target", value=item.target, source_intent_id=item.id),
+                    parent_node=intent_node,
+                    relation="targeted",
+                )
+
+    def record_summary(
+        self,
+        intent: IntentTask,
+        summary: IntentExecutionSummary,
+        masked_transactions: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> bool:
+        self.steps_used += summary.steps
+        self.tool_calls_used += summary.tool_calls
+        self.intents_executed += 1
+        self.summaries.append(summary)
+
+        intent_node = f"intent:{intent.id}"
+        new_assets = False
+        for value in summary.discovered_assets:
+            kind = "url" if value.startswith(("http://", "https://")) else "asset"
+            if self._add_asset(
+                DiscoveredAsset(kind=kind, value=value, source_intent_id=intent.id),
+                parent_node=intent_node,
+                relation="observed",
+            ):
+                new_assets = True
+
+        new_input_candidates = False
+        for candidate in summary.discovered_input_candidates:
+            candidate_node = f"input_candidate:{candidate.candidate_id}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=candidate_node,
+                    kind="input_candidate",
+                    label=f"{candidate.method} {candidate.location}:{candidate.parameter}",
+                    metadata={"url": candidate.url},
+                )
+            )
+            self._add_edge(intent_node, candidate_node, "discovered")
+            if candidate.candidate_id in self._seen_input_candidate_ids:
+                continue
+            self._seen_input_candidate_ids.add(candidate.candidate_id)
+            self.input_candidates.append(candidate)
+            new_input_candidates = True
+
+        for candidate in summary.discovered_bola_candidates:
+            if candidate.candidate_id in self._seen_bola_candidate_ids:
+                continue
+            self._seen_bola_candidate_ids.add(candidate.candidate_id)
+            self.bola_candidates.append(candidate)
+            new_assets = True
+
+        if intent.candidate_id:
+            selected_candidate = next(
+                (
+                    item
+                    for item in self.input_candidates
+                    if item.candidate_id == intent.candidate_id
+                ),
+                None,
+            )
+            self.candidate_assessments.append(
+                _assess_xss_candidate(
+                    intent, summary, selected_candidate, masked_transactions or {}
+                )
+            )
+
+        new_observations = False
+        for act in summary.tool_activities:
+            self.activity.append(
+                ActivityRecord(
+                    round_index=summary.round_index,
+                    intent_id=summary.intent_id,
+                    worker_run_id=summary.worker_run_id,
+                    action=act.tool_name,
+                    status=act.status.value,
+                    detail=act.preview[:200],
+                )
+            )
+            if act.status is ToolStatus.OK:
+                obs_sig = (act.tool_name, act.target.strip(), act.preview.strip())
+                if obs_sig not in self._seen_tool_observations:
+                    self._seen_tool_observations.add(obs_sig)
+                    new_observations = True
+
+        login_failures = [
+            act
+            for act in summary.tool_activities
+            if act.tool_name == "browser_login" and act.status is not ToolStatus.OK
+        ]
+        if login_failures:
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "authentication_failed",
+                login_failures[-1].preview or "browser login did not complete",
+                len(login_failures),
+            )
+
+        new_transactions = False
+        for transaction_id in summary.transaction_ids:
+            tx_sig = (summary.worker_run_id, transaction_id)
+            if tx_sig not in self._seen_transactions:
+                self._seen_transactions.add(tx_sig)
+                new_transactions = True
+        if not summary.tool_activities:
+            self.activity.append(
+                ActivityRecord(
+                    round_index=summary.round_index,
+                    intent_id=summary.intent_id,
+                    worker_run_id=summary.worker_run_id,
+                    action="worker_finish",
+                    status=summary.stop_reason.value,
+                    detail=summary.error or summary.final_text[:200],
+                )
+            )
+
+        new_findings = False
+        for finding in summary.findings:
+            sig = (
+                finding.check,
+                finding.verdict.value,
+                finding.target,
+                finding.reason_code,
+                finding.title,
+            )
+            if sig not in self._seen_finding_signatures:
+                self._seen_finding_signatures.add(sig)
+                new_findings = True
+
+        novel_text = False
+        text_sig = (summary.target.strip(), summary.final_text.strip())
+        if text_sig[1] and text_sig not in self._seen_text_signatures:
+            self._seen_text_signatures.add(text_sig)
+            novel_text = True
+
+        if summary.tool_error_count and _only_tool_errors(summary):
+            if not login_failures:
+                self.add_incomplete(
+                    intent.id,
+                    summary.round_index,
+                    "tool_errors",
+                    summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
+                    summary.tool_error_count,
+                )
+            return False
+        if summary.stop_reason is not StopReason.COMPLETED:
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "timeout" if summary.stop_reason is StopReason.TIMEOUT else "worker_stopped",
+                summary.error or summary.stop_reason.value,
+                summary.tool_error_count,
+            )
+        progressed = (
+            new_findings
+            or new_transactions
+            or new_assets
+            or new_input_candidates
+            or new_observations
+            or novel_text
+        )
+        if not progressed and summary.stop_reason is StopReason.COMPLETED:
+            candidate = summary.target.strip() or summary.intent.strip()
+            self.add_incomplete(
+                intent.id,
+                summary.round_index,
+                "no_progress",
+                (
+                    f"candidate produced no new evidence: {candidate}"
+                    if candidate
+                    else "candidate produced no new evidence"
+                ),
+                summary.tool_error_count,
+            )
+        return progressed
+
+    def record_findings_and_snapshots(
+        self,
+        intent: IntentTask,
+        artifact: WorkerExecutionArtifact,
+        *,
+        revalidator: VulnerabilityRevalidator | None,
+    ) -> list[VulnerabilityRecord]:
+        created: list[VulnerabilityRecord] = []
+        intent_node = f"intent:{intent.id}"
+        for idx, finding in enumerate(artifact.result.findings):
+            self.findings.append(finding)
+            finding_node = f"finding:{artifact.worker_run_id}:{idx}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=finding_node,
+                    kind="finding",
+                    label=f"{finding.check} [{finding.verdict.value}] {finding.title}",
+                    metadata={"target": finding.target, "reason_code": finding.reason_code},
+                )
+            )
+            self._add_edge(intent_node, finding_node, "reported")
+
+            finding_snaps: list[EvidenceSnapshot] = []
+            for ref in finding.evidence:
+                tx = artifact.masked_transactions.get(ref.call_id)
+                snap = EvidenceSnapshot(
+                    snapshot_id=f"snap-{artifact.worker_run_id[:8]}-{len(self.snapshots) + 1}",
+                    run_id=self.run_id,
+                    intent_id=intent.id,
+                    worker_run_id=artifact.worker_run_id,
+                    call_id=ref.call_id,
+                    transaction_id=ref.call_id if tx is not None else "",
+                    finding_check=finding.check,
+                    finding_target=finding.target,
+                    note=ref.note,
+                    field=ref.field,
+                    quote=ref.quote,
+                    masked_transaction=copy.deepcopy(dict(tx)) if tx is not None else {},
+                )
+                self.snapshots.append(snap)
+                finding_snaps.append(snap)
+
+            status = {
+                Verdict.FAIL: VulnerabilityStatus.OPEN,
+                Verdict.REVIEW: VulnerabilityStatus.REVIEW,
+                Verdict.PASS: VulnerabilityStatus.PASSED,
+            }[finding.verdict]
+            record = VulnerabilityRecord(
+                vulnerability_id=f"vuln-{self.run_id[:8]}-{len(self.vulnerabilities) + 1}",
+                run_id=self.run_id,
+                intent_id=intent.id,
+                worker_run_id=artifact.worker_run_id,
+                finding=finding,
+                status=status,
+                snapshot_ids=tuple(s.snapshot_id for s in finding_snaps),
+            )
+            if revalidator is not None:
+                reval = revalidator.revalidate(record, finding_snaps)
+                record = replace(record, revalidation_status=reval.status)
+            self.vulnerabilities.append(record)
+            created.append(record)
+        return created
+
+    def build_state(self) -> ExplorationState:
+        return ExplorationState(
+            run_id=self.run_id,
+            round_index=self.round_index,
+            steps_used=self.steps_used,
+            tool_calls_used=self.tool_calls_used,
+            planner_steps_used=self.planner_steps_used,
+            planner_tool_calls_used=self.planner_tool_calls_used,
+            intents_executed=self.intents_executed,
+            no_progress_rounds=self.no_progress_rounds,
+            decisions=tuple(self.decisions),
+            summaries=tuple(self.summaries),
+            assets=tuple(self.assets),
+            input_candidates=tuple(self.input_candidates),
+            candidate_assessments=tuple(self.candidate_assessments),
+            bola_candidates=tuple(self.bola_candidates),
+            nodes=tuple(self.nodes),
+            edges=tuple(self.edges),
+            activity=tuple(self.activity),
+            findings=tuple(self.findings),
+            incomplete_work=tuple(self.incomplete_work),
+            final_synthesis=self.final_synthesis,
+            synthesis_status=self.synthesis_status,
+            assessed_outcome=self.assessed_outcome,
+        )

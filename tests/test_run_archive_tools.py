@@ -1,6 +1,12 @@
 """The general archive projection has a fixed, run-local output allowlist."""
 
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Event
+
+import pytest
 
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig
@@ -10,6 +16,60 @@ from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.traffic.store import TrafficStore
 from base_harness.types import ToolContext
+
+
+@pytest.mark.parametrize("tool_index", [0, 2], ids=["capture", "graph"])
+def test_live_archive_read_survives_concurrent_checkpoint(tmp_path, monkeypatch, tool_index):
+    archive = RunDB(tmp_path / "run.sqlite3")
+    archive.initialize("run-a")
+    with TrafficStore(archive.path) as traffic:
+        traffic.append(
+            run_id="run-a", worker_run_id="worker", source="proxy",
+            record={"transaction_id": "observation", "response": {"status": 200}},
+        )
+    assert set(tmp_path.iterdir()) == {archive.path}
+
+    tool = run_archive_tools(archive.path, "run-a")[tool_index]
+    reader_ready, writer_finished = Event(), Event()
+    identify = RunDB.identity
+
+    def paused_identity(db, run=None):
+        resolved = identify(db, run)
+        reader_ready.set()
+        assert writer_finished.wait(10)
+        return resolved
+
+    monkeypatch.setattr(RunDB, "identity", staticmethod(paused_identity))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reading = pool.submit(tool.handler, {}, None)
+        try:
+            assert reader_ready.wait(10)
+            with closing(sqlite3.connect(archive.path, timeout=0)) as writer:
+                with writer:
+                    writer.execute(
+                        "UPDATE archive SET ended_at='concurrent-write' WHERE singleton=1"
+                    )
+                wal = archive.path.with_name(archive.path.name + "-wal")
+                assert wal.stat().st_size > 0
+                busy, _, _ = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                assert busy in (0, 1)
+        finally:
+            writer_finished.set()
+        output = reading.result(timeout=10)
+
+    assert not output.is_error, output.content
+    page = json.loads(output.content)
+    if tool_index == 0:
+        assert page == {
+            "status": "ok", "observations": [{"seq": 1, "status_code": 200}], "next_cursor": None,
+        }
+    else:
+        assert page["status"] == "ok"
+        assert page["next_after"] == 1
+        assert [edge["provenance"]["transaction_id"] for edge in page["edges"]] == ["observation"]
+    with closing(sqlite3.connect(archive.path, timeout=0)) as writer:
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        assert writer.execute("SELECT ended_at FROM archive").fetchone() == ("concurrent-write",)
 
 
 def test_general_archive_tools_expose_only_allowlisted_fields(tmp_path):

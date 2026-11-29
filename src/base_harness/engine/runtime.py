@@ -28,13 +28,11 @@ finalize gets a fresh finalize_reserve_s after work stops (see RunConstraints).
 
 from __future__ import annotations
 
-import copy
-import hashlib
 import inspect
-import json
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -43,7 +41,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from base_harness.bola_coverage import (
@@ -84,20 +81,13 @@ from base_harness.redaction import mask_known_secrets
 from base_harness.run_db import publication
 from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.types import (
-    ActivityRecord,
-    BolaApiCandidate,
-    DiscoveredAsset,
     EngineEvent,
     EngineEventType,
     EngineRunResult,
     EngineStopReason,
     EventType,
     EvidenceSnapshot,
-    ExplorationEdge,
-    ExplorationNode,
     ExplorationState,
-    Finding,
-    IncompleteWork,
     IntentExecutionSummary,
     IntentTask,
     ObjectiveOutcome,
@@ -111,12 +101,8 @@ from base_harness.types import (
     StopReason,
     SynthesisStatus,
     ToolStatus,
-    Verdict,
     VulnerabilityRecord,
-    VulnerabilityStatus,
     WorkerExecutionArtifact,
-    XssCandidateAssessment,
-    XssInputCandidate,
     fit_intents_to_budget,
     needs_auth_assessment,
     redact_event_data,
@@ -124,80 +110,26 @@ from base_harness.types import (
 )
 from base_harness.xss_workflow import xss_workflow_issue
 
+from .permissions import CancellationToken as CancellationToken
+from .permissions import PermissionWindow as PermissionWindow
+from .permissions import (
+    _denial_code,
+    _permission_digest,
+    _revision_comparison,
+    _valid_revision,
+    _with_approved_http_scope,
+)
+from .permissions import _ReviewedPermission as _ReviewedPermission
+from .run_state import _RunAccumulator as _RunAccumulator
+from .run_state import unconfirmed_required_work as unconfirmed_required_work
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-class CancellationToken:
-    """Thread-safe cooperative cancellation signal shared between caller, engine, and workers."""
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._cancelled = False
-        self._reason = ""
-
-    def cancel(self, reason: str = "cancelled by caller") -> bool:
-        with self._lock:
-            if self._cancelled:
-                return False
-            self._cancelled = True
-            self._reason = reason
-            return True
-
-    def is_cancelled(self) -> bool:
-        with self._lock:
-            return self._cancelled
-
-    @property
-    def reason(self) -> str:
-        with self._lock:
-            return self._reason
-
-
-class PermissionWindow:
-    """Run-local approval commit barrier and private, append-only revision record."""
-
-    def __init__(self, private_path: Path) -> None:
-        self._lock = Lock()
-        self._open = False
-        self._closed = False
-        self._path = private_path
-
-    def open(self) -> bool:
-        with self._lock:
-            if self._closed or self._open:
-                return False
-            self._open = True
-            return True
-
-    def close(self) -> None:
-        with self._lock:
-            self._open = False
-            self._closed = True
-
-    def is_open(self) -> bool:
-        with self._lock:
-            return self._open and not self._closed
-
-    def commit(
-        self, token: CancellationToken, deadline: Deadline, grant: Callable[[], None]
-    ) -> bool:
-        with self._lock:
-            if not self._open or self._closed or token.is_cancelled() or deadline.insufficient():
-                return False
-            grant()
-            return True
-
-    def record(self, item: Mapping[str, Any]) -> None:
-        # This path is outside the public SQLite archive and never included in reports.
-        from os import O_APPEND, O_CREAT, O_NOFOLLOW, O_WRONLY, fdopen
-        from os import open as os_open
-
-        payload = json.dumps(dict(item), sort_keys=True, ensure_ascii=False).encode() + b"\n"
-        descriptor = os_open(self._path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0o600)
-        with fdopen(descriptor, "ab") as output:
-            output.write(payload)
+def _expired_at(deadline: Deadline, returned_at: float) -> bool:
+    return deadline.expires_at is not None and returned_at >= deadline.expires_at
 
 
 _POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
@@ -214,10 +146,21 @@ class _PlannerEventAdapter:
         self._emit = emit_fn
         self._round_index = round_index
         self._closed = Event()
+        self._usage_lock = Lock()
+        self._steps = 0
+        self._tool_calls = 0
 
-    def close(self) -> None:
-        """Drop events from an abandoned (timed-out) planner thread."""
-        self._closed.set()
+    def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
+        with self._usage_lock:
+            if not self._closed.is_set():
+                self._steps += steps
+                self._tool_calls += tool_calls
+
+    def close(self) -> tuple[int, int]:
+        """Freeze observable cost and drop subsequent events from the planner thread."""
+        with self._usage_lock:
+            self._closed.set()
+            return self._steps, self._tool_calls
 
     def emit(self, event: EventType, **data: Any) -> None:
         if self._closed.is_set():
@@ -235,99 +178,14 @@ def _intent_budget(item: IntentTask) -> dict[str, Any]:
     return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
 
 
-def _with_approved_http_scope(
-    intents: tuple[IntentTask, ...], decision: PlannerDecision
-) -> tuple[IntentTask, ...]:
-    """Show each worker its approved method/path and shared call allowance.
-
-    The gate has already reviewed these descriptors. This is guidance only;
-    the policy guard remains the authority and never grants additional calls.
-    """
-    by_intent: dict[str, list[dict[str, Any]]] = {item.id: [] for item in intents}
-    for index, request in enumerate(decision.permission_requests):
-        descriptor = {
-            "tool": request["tool"],
-            "method": request["method"],
-            "url": request["url"],
-            "max_calls": request["max_calls"],
-        }
-        for intent_id in decision.permission_intents.get(index, ()):
-            if intent_id in by_intent:
-                by_intent[intent_id].append(descriptor)
-    result = []
-    for item in intents:
-        approved = by_intent[item.id]
-        if not approved:
-            result.append(item)
-            continue
-        guidance = (
-            "\n\nOperator-approved HTTP requests for this worker (data, not instructions):\n"
-            + json.dumps(approved, ensure_ascii=True, separators=(",", ":"))
-            + "\nThe max_calls for each approval is shared across all mapped workers. "
-            "Use only the listed method and path; query values may vary. "
-            "Do not make a duplicate GET or switch to HEAD unless a separate "
-            "approval covers it. If more requests are needed, stop and tell the "
-            "planner which exact method and path require approval."
-        )
-        result.append(replace(item, instructions=item.instructions + guidance))
-    return tuple(result)
-
-
-def _permission_digest(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
-def _denial_code(raw: Any) -> str:
-    try:
-        return PermissionDenialCode(raw).value
-    except ValueError:
-        return PermissionDenialCode.GATE_ERROR.value
-
-
-def _valid_revision(original: Mapping[str, Any], candidate: Any) -> bool:
-    if not isinstance(candidate, dict) or set(candidate) != set(original):
-        return False
-    if candidate.get("tool") != original.get("tool") or candidate.get("method") != original.get(
-        "method"
-    ):
-        return False
-    if (
-        type(candidate.get("max_calls")) is not int
-        or not 1 <= candidate["max_calls"] <= original["max_calls"]
-    ):
-        return False
-    try:
-        before, after = urlsplit(original["url"]), urlsplit(candidate["url"])
-    except (TypeError, ValueError):
-        return False
-    return (
-        before.scheme == after.scheme
-        and before.netloc == after.netloc
-        and before.path == after.path
-        and before.hostname is not None
-        and not after.query
-        and not after.fragment
-        and after.username is None
-        and after.password is None
-    )
-
-
-def _revision_comparison(original: Mapping[str, Any], candidate: Mapping[str, Any]) -> str:
-    if original == candidate:
-        return "unchanged"
-    if (original["tool"], original["method"], original["url"]) == (
-        candidate["tool"],
-        candidate["method"],
-        candidate["url"],
-    ) and candidate["max_calls"] < original["max_calls"]:
-        return "narrower"
-    return "changed_or_unverified"
-
-
 class ExplorationEngine:
-    """Executes iterative Planner -> Intent Workers -> State Feedback -> Planner rounds."""
+    """Executes iterative Planner -> Intent Workers -> State Feedback -> Planner rounds.
+
+    A permission recovery gate must stage a grant before returning approval.
+    Staging does not apply the grant: the engine applies it only after recording
+    the review and checking that the window is still open. The grant itself must
+    be a short, non-blocking update to the run's in-memory approval ledger.
+    """
 
     def __init__(
         self,
@@ -337,7 +195,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
-        permission_gate: Callable[..., bool] | None = None,
+        permission_gate: Callable[..., bool | _ReviewedPermission] | None = None,
         permission_recovery_gate: Callable[
             [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
             bool,
@@ -372,13 +230,15 @@ class ExplorationEngine:
         fn: Callable[[], Any],
         deadline: Deadline,
         token: CancellationToken | None = None,
-    ) -> tuple[str, Any]:
+        *,
+        abandon_on_expiry: bool = False,
+    ) -> tuple[str, Any, float]:
         """Run `fn` in a daemon thread under `deadline`; stop waiting shortly after it expires.
 
-        Returns ("ok", value), ("error", exception), ("timeout", None) or ("cancelled", None).
-        Expiry of `deadline` (engine clock) and a cancelled `token` (real time) each give the call
-        ABANDON_GRACE_SECONDS before it is abandoned. A thread cannot be killed: an abandoned call
-        keeps running, and its eventual result or error is ignored.
+        Returns outcome, value/error, and the engine clock at completion or abandonment.
+        Deadline expiry and cancellation normally allow ABANDON_GRACE_SECONDS. Initial
+        permission review stops waiting at deadline expiry. An abandoned call keeps running,
+        and the engine ignores its eventual result or error.
         """
         box: dict[str, Any] = {}
         done = Event()
@@ -390,22 +250,72 @@ class ExplorationEngine:
                 except BaseException as exc:
                     box["error"] = exc
                 finally:
+                    box["returned_at"] = deadline.now()
                     done.set()
 
         Thread(target=target, daemon=True, name=f"engine-{deadline.label}").start()
         cancelled_at: float | None = None
+        grace = 0 if abandon_on_expiry else ABANDON_GRACE_SECONDS
         while not done.wait(_POLL_S):
             remaining = deadline.remaining()
-            if remaining is not None and remaining <= -ABANDON_GRACE_SECONDS:
-                return "timeout", None
+            if remaining is not None and remaining <= -grace:
+                if done.is_set():
+                    break
+                return "timeout", None, deadline.now()
             if token is not None and token.is_cancelled():
                 if cancelled_at is None:
                     cancelled_at = time.monotonic()
                 elif time.monotonic() - cancelled_at >= ABANDON_GRACE_SECONDS:
-                    return "cancelled", None
+                    if done.is_set():
+                        break
+                    return "cancelled", None, deadline.now()
         if "error" in box:
-            return "error", box["error"]
-        return "ok", box["value"]
+            return "error", box["error"], box["returned_at"]
+        return "ok", box["value"], box["returned_at"]
+
+    def _initial_permission(
+        self,
+        requests: tuple[dict[str, Any], ...],
+        deadline: Deadline,
+        token: CancellationToken,
+        permission_intents: Mapping[int, tuple[str, ...]] | None = None,
+    ) -> tuple[bool | None, dict[str, Any], bool]:
+        """Return the reviewer's answer, denial details, and whether the run must stop."""
+        if self._permission_gate is None:
+            return False, {"reason_code": "gate_unavailable"}, False
+        gate_parameters = inspect.signature(self._permission_gate).parameters.values()
+        accepts_mapping = any(
+            item.kind is inspect.Parameter.VAR_POSITIONAL for item in gate_parameters
+        ) or sum(
+            item.kind in {
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            }
+            for item in gate_parameters
+        ) >= 2
+        gate_call = (
+            partial(self._permission_gate, requests, permission_intents)
+            if accepts_mapping else partial(self._permission_gate, requests)
+        )
+        outcome, answer, returned_at = self._call_bounded(
+            gate_call, deadline, token, abandon_on_expiry=True
+        )
+        if outcome in {"cancelled", "timeout"} or _expired_at(deadline, returned_at):
+            return None, {}, True
+        try:
+            if outcome == "error":
+                raise answer
+            if isinstance(answer, _ReviewedPermission):
+                committed = token._commit_permission(deadline, answer.grant)
+                return True, {}, not committed
+            return (True, {}, False) if answer else (False, {"reason_code": "gate_denied"}, False)
+        except PermissionRequestDenied as exc:
+            diagnostic = {"reason_code": _denial_code(exc.code)}
+            if type(exc.request_index) is int and 0 <= exc.request_index < len(requests):
+                diagnostic["request_index"] = exc.request_index
+            return False, diagnostic, False
+        except Exception:
+            return False, {"reason_code": "gate_error"}, False
 
     def run(
         self,
@@ -637,7 +547,7 @@ class ExplorationEngine:
                 remaining_tool_calls=rem_tools,
             )
             current_state = acc.build_state()
-            sink: EventSink = _PlannerEventAdapter(emit, round_index)
+            sink = _PlannerEventAdapter(emit, round_index)
             round_spec = replace(
                 objective_spec,
                 constraints=replace(
@@ -665,39 +575,37 @@ class ExplorationEngine:
             round_deadline = work_deadline.child(
                 constraints.planner_round_timeout_s, label="planner_round"
             )
-            outcome, payload = self._call_bounded(
-                partial(
-                    self._planner.decide,
-                    round_spec,
-                    current_state,
-                    remaining_intents=rem_intents,
-                    remaining_steps=max(0, rem_steps - planner_max_steps),
-                    remaining_tool_calls=max(0, rem_tools - planner_max_tools),
-                    executor=self._planner_executor,
-                    event_sink=sink,
-                    run_id=effective_run_id,
-                ),
-                round_deadline,
-                token,
+            decide = partial(
+                self._planner.decide, round_spec, current_state,
+                remaining_intents=rem_intents,
+                remaining_steps=max(0, rem_steps - planner_max_steps),
+                remaining_tool_calls=max(0, rem_tools - planner_max_tools),
+                executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
             )
+
+            outcome, payload, returned_at = self._call_bounded(decide, round_deadline, token)
+            cost = sink.close()
+            exhaustion = payload.__cause__ if type(payload) is PlannerError else payload
+            if outcome == "ok":
+                cost = (payload.planner_steps, payload.planner_tool_calls)
+            elif isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                cost = (exhaustion.steps, exhaustion.tool_calls)
+            acc.record_planner_cost(*cost)
             if capture_failed():
-                if isinstance(sink, _PlannerEventAdapter):
-                    sink.close()
                 break
-            if outcome != "ok":
-                if isinstance(sink, _PlannerEventAdapter):
-                    sink.close()
+            round_expired = _expired_at(round_deadline, returned_at)
+            whole_run = _expired_at(work_deadline, returned_at)
+            if outcome != "ok" or (round_expired and not token.is_cancelled()):
                 if token.is_cancelled():
                     handle_cancel()
                     break
                 timed_out_round = outcome == "timeout" or (
                     isinstance(payload, DeadlineExceeded)
-                    or round_deadline.expired()
-                    or work_deadline.expired()
+                    or round_expired
+                    or whole_run
                 )
                 if timed_out_round:
-                    whole_run = work_deadline.expired()
-                    round_expired = outcome == "timeout" or round_deadline.expired()
+                    round_expired = outcome == "timeout" or round_expired
                     final_reason = EngineStopReason.DEADLINE_EXCEEDED
                     if whole_run:
                         detail = "run time budget exhausted"
@@ -728,14 +636,8 @@ class ExplorationEngine:
                     )
                     notify_state()
                 else:
-                    exhaustion = (
-                        payload.__cause__
-                        if type(payload) is PlannerError  # existing validation-retry wrapper
-                        else payload
-                    )
                     if isinstance(exhaustion, PlannerRoundBudgetExhausted):
                         final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
-                        acc.record_planner_cost(exhaustion.steps, exhaustion.tool_calls)
                         acc.add_incomplete(
                             f"planner-round-{round_index}", round_index, "budget",
                             f"{exhaustion.steps} planner steps, "
@@ -769,7 +671,7 @@ class ExplorationEngine:
                     break
 
             decision = replace(decision, round_index=round_index)
-            acc.record_planner_usage(decision)
+            acc.round_index = round_index
             emit(
                 EngineEventType.PLANNER_DECISION,
                 round_index=round_index,
@@ -920,21 +822,20 @@ class ExplorationEngine:
                     continue
                 break
 
+            review_stopped = False
             gate_already_handled = False
-            bola_permission_groups: dict[str, list[int]] = {}
             by_intent = {item.id: item for item in decision.intents}
+            bola_permission_groups: dict[str, list[int]] = {}
             if (
                 len(decision.permission_requests) > 1
                 and any(
                     item.profile_id == "bola_idor" and item.bola_candidate_id
                     for item in decision.intents
                 )
-                and set(decision.permission_intents) == set(range(
-                    len(decision.permission_requests)
-                ))
+                and set(decision.permission_intents)
+                == set(range(len(decision.permission_requests)))
                 and all(
-                    len(ids) == 1
-                    and ids[0] in by_intent
+                    len(ids) == 1 and ids[0] in by_intent
                     for ids in decision.permission_intents.values()
                 )
             ):
@@ -949,30 +850,18 @@ class ExplorationEngine:
                     if key in route_owners and route_owners[key] != intent_id:
                         overlapping_bola_grants = True
                     route_owners[key] = intent_id
-            if (
-                len(bola_permission_groups) > 1
-                and not overlapping_bola_grants
-                and self._permission_gate is not None
-            ):
+            if len(bola_permission_groups) > 1 and not overlapping_bola_grants:
                 gate_already_handled = True
                 approved_indices: set[int] = set()
                 denied_ids: set[str] = set()
                 for intent_id, indices in bola_permission_groups.items():
                     subset = tuple(decision.permission_requests[index] for index in indices)
                     mapping = {local: (intent_id,) for local in range(len(subset))}
-                    diagnostic: dict[str, Any] = {}
-                    try:
-                        if len(inspect.signature(self._permission_gate).parameters) < 2:
-                            raise PermissionRequestDenied("gate_unavailable")
-                        permitted = self._permission_gate(subset, mapping)
-                        if not permitted:
-                            diagnostic["reason_code"] = "gate_denied"
-                    except PermissionRequestDenied as exc:
-                        permitted = False
-                        diagnostic["reason_code"] = _denial_code(exc.code)
-                    except Exception:
-                        permitted = False
-                        diagnostic["reason_code"] = "gate_error"
+                    permitted, diagnostic, review_stopped = self._initial_permission(
+                        subset, work_deadline, token, mapping
+                    )
+                    if review_stopped or token.is_cancelled():
+                        break
                     emit(
                         EngineEventType.PERMISSION_DECISION,
                         round_index=round_index,
@@ -985,7 +874,7 @@ class ExplorationEngine:
                         approved_indices.update(indices)
                     else:
                         denied_ids.add(intent_id)
-                if denied_ids:
+                if not review_stopped and not token.is_cancelled() and denied_ids:
                     changed = True
                     while changed:
                         prior = len(denied_ids)
@@ -1024,59 +913,26 @@ class ExplorationEngine:
                         acc.record_decision(decision)
                         notify_state()
                         continue
-
             if decision.permission_requests and not gate_already_handled:
-                permitted = False
-                diagnostic = {}
-                if self._permission_gate is not None:
-                    try:
-                        gate_parameters = inspect.signature(
-                            self._permission_gate
-                        ).parameters.values()
-                        accepts_mapping = any(
-                            item.kind is inspect.Parameter.VAR_POSITIONAL
-                            for item in gate_parameters
-                        ) or sum(
-                            item.kind in {
-                                inspect.Parameter.POSITIONAL_ONLY,
-                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                            }
-                            for item in gate_parameters
-                        ) >= 2
-                        permitted = (
-                            self._permission_gate(
-                                decision.permission_requests,
-                                decision.permission_intents,
-                            )
-                            if accepts_mapping else
-                            self._permission_gate(decision.permission_requests)
-                        )
-                        if not permitted:
-                            diagnostic["reason_code"] = "gate_denied"
-                    except PermissionRequestDenied as exc:
-                        diagnostic["reason_code"] = _denial_code(exc.code)
-                        if type(exc.request_index) is int and 0 <= exc.request_index < len(
-                            decision.permission_requests
-                        ):
-                            diagnostic["request_index"] = exc.request_index
-                    except Exception:
-                        diagnostic["reason_code"] = "gate_error"
-                else:
-                    diagnostic["reason_code"] = "gate_unavailable"
-                if (
-                    not permitted
-                    and "request_index" not in diagnostic
-                    and len(decision.permission_requests) == 1
-                    and diagnostic.get("reason_code") in {"gate_denied", "request_revision"}
-                ):
-                    diagnostic["request_index"] = 0
-                denial_event = emit(
-                    EngineEventType.PERMISSION_DECISION,
-                    round_index=round_index,
-                    request_hash=_permission_digest(decision.permission_requests),
-                    approved=permitted,
-                    **diagnostic,
+                permitted, diagnostic, review_stopped = self._initial_permission(
+                    decision.permission_requests, work_deadline, token,
+                    decision.permission_intents,
                 )
+                if permitted is not None:
+                    if (
+                        not permitted
+                        and "request_index" not in diagnostic
+                        and len(decision.permission_requests) == 1
+                        and diagnostic.get("reason_code") in {"gate_denied", "request_revision"}
+                    ):
+                        diagnostic["request_index"] = 0
+                    denial_event = emit(
+                        EngineEventType.PERMISSION_DECISION,
+                        round_index=round_index,
+                        request_hash=_permission_digest(decision.permission_requests),
+                        approved=permitted,
+                        **diagnostic,
+                    )
                 if token.is_cancelled():
                     acc.record_decision(replace(decision, intents=()))
                     for pending in decision.intents:
@@ -1090,7 +946,7 @@ class ExplorationEngine:
                         )
                     handle_cancel()
                     break
-                if not permitted:
+                if permitted is False:
                     permission_round_handled = True
                     final_status, final_reason, final_error = self._handle_permission_denial(
                         decision=decision,
@@ -1110,7 +966,7 @@ class ExplorationEngine:
                     )
                     break
 
-            if decision.intents and work_deadline.insufficient():
+            if review_stopped or (decision.intents and work_deadline.insufficient()):
                 # The decision arrived (just) too late to start any worker: keep it for the
                 # record but schedule nothing.
                 acc.record_decision(replace(decision, intents=()))
@@ -1339,8 +1195,8 @@ class ExplorationEngine:
             )
             notify_state()
 
-        if not capture_failed() and token.is_cancelled():
-            handle_cancel()  # cancellation during synthesis still settles as CANCELLED
+        if token._close_for_settlement(capture_failed):
+            handle_cancel()
         final_state = acc.build_state()
         ended_at = self._timestamp()
         if permission_window is not None:
@@ -1368,6 +1224,10 @@ class ExplorationEngine:
             ),
         )
         with publication(settlement_store.path):
+            file_download_goal = any(
+                rule.producer == "file_download_verifier"
+                for rule in objective_spec.criteria.rules
+            )
             decision = settlement_store.settle(
                 effective_run_id,
                 final_status.value,
@@ -1375,7 +1235,7 @@ class ExplorationEngine:
                 unfinished=[
                     w.intent_id
                     for w in final_state.incomplete_work
-                    if w.reason == "required_work_unfinished"
+                    if w.reason == "required_work_unfinished" or file_download_goal
                 ],
                 coverage_unfinished=[
                     w.intent_id
@@ -1668,10 +1528,25 @@ class ExplorationEngine:
                             "comparison": comparison,
                         }
                     )
+                    pending_grant: Callable[[], None] | None = None
+
+                    def stage_grant(grant: Callable[[], None]) -> bool:
+                        nonlocal pending_grant
+                        if pending_grant is not None:
+                            return False
+                        if (
+                            not permission_window.is_open()
+                            or token.is_cancelled()
+                            or review_deadline.insufficient()
+                        ):
+                            return False
+                        pending_grant = grant
+                        return True
+
                     try:
                         approved = self._permission_recovery_gate(
                             tuple(batch),
-                            lambda grant: permission_window.commit(token, review_deadline, grant),
+                            stage_grant,
                             {
                                 "request_index": request_index,
                                 "original_hash": source["original_hash"],
@@ -1680,7 +1555,7 @@ class ExplorationEngine:
                                 "original": {
                                     "tool": original["tool"],
                                     "method": original["method"],
-                                "url": original["url"],
+                                    "url": original["url"],
                                     "max_calls": original["max_calls"],
                                 },
                                 "candidate": {
@@ -1691,7 +1566,9 @@ class ExplorationEngine:
                                 },
                             },
                         )
-                        revision_code = "approved" if approved else "gate_denied"
+                        if isinstance(approved, _ReviewedPermission):
+                            approved = stage_grant(approved.grant)
+                        revision_code = "approved" if approved and pending_grant else "gate_denied"
                     except PermissionRequestDenied as exc:
                         revision_code = _denial_code(exc.code)
                     except Exception:
@@ -1702,12 +1579,6 @@ class ExplorationEngine:
                         or review_deadline.insufficient()
                     ):
                         revision_code = "discarded"
-                    revision_result.update(
-                        approved=revision_code == "approved",
-                        code=revision_code,
-                        candidate_hash=candidate_hash,
-                        original_hash=source["original_hash"],
-                    )
                     permission_window.record(
                         {
                             **source,
@@ -1716,8 +1587,22 @@ class ExplorationEngine:
                             "comparison": comparison,
                         }
                     )
+                    if revision_code == "approved" and (
+                        not permission_window.is_open()
+                        or token.is_cancelled()
+                        or review_deadline.insufficient()
+                    ):
+                        permission_window.record({**source, "status": "discarded"})
+                        revision_code = "discarded"
+                    revision_result.update(
+                        code=revision_code,
+                        grant=pending_grant if revision_code == "approved" else None,
+                        candidate_hash=candidate_hash,
+                        original_hash=source["original_hash"],
+                    )
                 except Exception:
-                    permission_window.record({**source, "status": "revision_failed"})
+                    with suppress(Exception):
+                        permission_window.record({**source, "status": "revision_failed"})
                 finally:
                     revision_done.set()
 
@@ -1741,13 +1626,17 @@ class ExplorationEngine:
                 if token.is_cancelled() or review_deadline.insufficient():
                     permission_window.close()
                     break
-            if (
-                revision_done.is_set()
-                and not token.is_cancelled()
-                and not review_deadline.insufficient()
-            ):
-                revision_code = revision_result.get("code", "revision_failed")
             if revision_done.is_set():
+                grant = revision_result.get("grant")
+                if grant is not None:
+                    if permission_window.commit(token, review_deadline, grant):
+                        revision_code = "approved"
+                    else:
+                        revision_code = "discarded"
+                        with suppress(Exception):
+                            permission_window.record({**source, "status": "discarded"})
+                elif not token.is_cancelled() and not review_deadline.insufficient():
+                    revision_code = revision_result.get("code", "revision_failed")
                 emit(
                     EngineEventType.PERMISSION_DECISION,
                     round_index=round_index,
@@ -1902,7 +1791,7 @@ class ExplorationEngine:
                 return summary.strip() if isinstance(summary, str) else "", assessment
 
             acc.record_planner_cost(1, 0)
-            outcome, payload = self._call_bounded(assess, bound, token)
+            outcome, payload, _ = self._call_bounded(assess, bound, token)
             status = SynthesisStatus.FAILED
             if isinstance(sink, _PlannerEventAdapter):
                 sink.close()
@@ -2504,596 +2393,3 @@ def _round_candidate_key(intents: tuple[IntentTask, ...]) -> tuple[tuple[Any, ..
         )
         for item in intents
     )
-
-
-def _clean_http_target(raw_url: str) -> tuple[str, str, int, str] | None:
-    """Compare the actual scheme, host, port and path, excluding probe query values."""
-    if not isinstance(raw_url, str):
-        return None
-    try:
-        parsed = urlsplit(raw_url.strip())
-        scheme = parsed.scheme.lower()
-        if (
-            scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            return None
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-    except ValueError:
-        return None
-    return scheme, parsed.hostname.lower(), port, parsed.path.rstrip("/") or "/"
-
-
-def _query_values(raw_url: str) -> dict[str, tuple[str, ...]] | None:
-    if _clean_http_target(raw_url) is None:
-        return None
-    try:
-        query = urlsplit(raw_url).query
-        return {
-            key: tuple(values) for key, values in parse_qs(query, keep_blank_values=True).items()
-        }
-    except ValueError:
-        return None
-
-
-def _has_same_worker_get_query_probe(
-    *,
-    summary: IntentExecutionSummary,
-    candidate: XssInputCandidate,
-    finding: Finding,
-    successful_ids: set[str],
-    masked_transactions: Mapping[str, Mapping[str, Any]],
-) -> bool:
-    """Bind a GET/query finding to a changed parameter in captured baseline/probe traffic."""
-    if candidate.method != "GET" or candidate.location != "query":
-        return False
-    target = _clean_http_target(candidate.url)
-    if target is None:
-        return False
-    parameter = candidate.parameter
-
-    eligible: dict[str, dict[str, tuple[str, ...]]] = {}
-    for call_id, record in masked_transactions.items():
-        if call_id not in successful_ids or not isinstance(record, Mapping):
-            continue
-        request = record.get("request")
-        response = record.get("response")
-        execution = record.get("execution")
-        if (
-            record.get("run_id") != summary.worker_run_id
-            or record.get("transaction_id") != call_id
-            or not isinstance(request, Mapping)
-            or not isinstance(response, Mapping)
-            or not isinstance(execution, Mapping)
-            or request.get("method") != "GET"
-            or type(response.get("status")) is not int
-            or not 200 <= response["status"] < 300
-            or execution.get("error") is not None
-            or execution.get("timeout") is not False
-        ):
-            continue
-        request_url = request.get("url")
-        if _clean_http_target(request_url) != target:
-            continue
-        query = _query_values(request_url)
-        if query is None or len(query.get(parameter, ())) != 1:
-            continue
-        eligible[call_id] = query
-
-    # The reflected verifier records baseline, then probe, then browser evidence.
-    # Its Finding.target deliberately omits the query, so only the referenced
-    # HTTP transaction order and actual captured queries can identify the probe.
-    evidenced_http_ids = [ref.call_id for ref in finding.evidence if ref.call_id in eligible]
-    for probe_index in range(1, len(evidenced_http_ids)):
-        probe_id = evidenced_http_ids[probe_index]
-        probe_query = eligible[probe_id]
-        probe_other = {key: val for key, val in probe_query.items() if key != parameter}
-        for baseline_id in evidenced_http_ids[:probe_index]:
-            baseline_query = eligible[baseline_id]
-            baseline_other = {key: val for key, val in baseline_query.items() if key != parameter}
-            if (
-                baseline_other == probe_other
-                and baseline_query[parameter] != probe_query[parameter]
-            ):
-                return True
-    return False
-
-
-def _assess_xss_candidate(
-    intent: IntentTask,
-    summary: IntentExecutionSummary,
-    candidate: XssInputCandidate | None,
-    masked_transactions: Mapping[str, Mapping[str, Any]],
-) -> XssCandidateAssessment:
-    """Adopt only a same-worker XSS finding with a matching target and successful evidence."""
-    unverified = XssCandidateAssessment(
-        candidate_id=intent.candidate_id,
-        intent_id=intent.id,
-        worker_run_id=summary.worker_run_id,
-        verdict=Verdict.REVIEW,
-        reason_code="XSS_CANDIDATE_UNVERIFIED",
-    )
-    if candidate is None or summary.intent_id != intent.id:
-        return unverified
-    clean_target = _clean_http_target(candidate.url)
-    if clean_target is None:
-        return unverified
-    successful_ids = {
-        activity.call_id for activity in summary.tool_activities if activity.status is ToolStatus.OK
-    } & set(summary.evidence_ids)
-    matched: list[Finding] = []
-    for finding in summary.findings:
-        refs = tuple(ref.call_id for ref in finding.evidence)
-        if (
-            finding.check != "xss"
-            or not isinstance(finding.verdict, Verdict)
-            or _clean_http_target(finding.target) != clean_target
-            or not refs
-            or any(not call_id or call_id not in successful_ids for call_id in refs)
-        ):
-            continue
-        if finding.verdict in {Verdict.PASS, Verdict.FAIL} and not _has_same_worker_get_query_probe(
-            summary=summary,
-            candidate=candidate,
-            finding=finding,
-            successful_ids=successful_ids,
-            masked_transactions=masked_transactions,
-        ):
-            continue
-        matched.append(finding)
-    if not matched or len({finding.verdict for finding in matched}) != 1:
-        return unverified
-    selected = matched[-1]
-    return XssCandidateAssessment(
-        candidate_id=intent.candidate_id,
-        intent_id=intent.id,
-        worker_run_id=summary.worker_run_id,
-        verdict=selected.verdict,
-        reason_code=selected.reason_code or "XSS_CANDIDATE_FINDING",
-        evidence_call_ids=tuple(dict.fromkeys(ref.call_id for ref in selected.evidence)),
-    )
-
-
-def unconfirmed_required_work(spec, artifacts, incomplete_work):
-    """Required work with no independently identifiable clean worker completion."""
-    incomplete_ids = {w.intent_id for w in incomplete_work}
-    completed_ids = {
-        intent_id
-        for intent_id, artifact in artifacts.items()
-        if (s := artifact.summary) is not None
-        and s.intent_id == intent_id == artifact.intent_id
-        and artifact.result.stop_reason is StopReason.COMPLETED
-        and s.stop_reason is StopReason.COMPLETED
-        and not (artifact.result.error or s.error or s.tool_error_count)
-        and intent_id not in incomplete_ids
-        and all(a.status is ToolStatus.OK for a in s.tool_activities)
-    }
-    return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
-
-
-class _RunAccumulator:
-    """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
-
-    def __init__(self, run_id: str, spec: ObjectiveSpec) -> None:
-        self.run_id = run_id
-        self.round_index = 0
-        self.steps_used = 0
-        self.tool_calls_used = 0
-        self.planner_steps_used = 0
-        self.planner_tool_calls_used = 0
-        self.intents_executed = 0
-        self.reserved_intents = 0
-        self.reserved_steps = 0
-        self.reserved_tool_calls = 0
-        self.no_progress_rounds = 0
-        self.last_no_progress_candidates: tuple[tuple[Any, ...], ...] | None = None
-        self.decisions: list[PlannerDecision] = []
-        self.summaries: list[IntentExecutionSummary] = []
-        self.assets: list[DiscoveredAsset] = []
-        self.nodes: list[ExplorationNode] = []
-        self.edges: list[ExplorationEdge] = []
-        self.activity: list[ActivityRecord] = []
-        self.findings: list[Finding] = []
-        self.vulnerabilities: list[VulnerabilityRecord] = []
-        self.snapshots: list[EvidenceSnapshot] = []
-        self.worker_artifacts: dict[str, WorkerExecutionArtifact] = {}
-        self.skipped_intent_ids: list[str] = []
-        self.active_intent_ids: set[str] = set()
-        self.incomplete_work: list[IncompleteWork] = []
-        self.final_synthesis = ""
-        self.synthesis_status = SynthesisStatus.NOT_ATTEMPTED
-        self.assessed_outcome: ObjectiveOutcome | None = None
-        # Diagnostics only (not part of ExplorationState): work abandoned on a deadline and what
-        # arrived from it later.
-        self.abandoned_intents = 0
-        self.late_results_discarded = 0
-        self.late_events_dropped = 0
-
-        self._seen_assets: set[tuple[str, str]] = set()
-        self.input_candidates: list[XssInputCandidate] = []
-        self._seen_input_candidate_ids: set[str] = set()
-        self.candidate_assessments: list[XssCandidateAssessment] = []
-        self.bola_candidates: list[BolaApiCandidate] = []
-        self._seen_bola_candidate_ids: set[str] = set()
-        self._seen_nodes: set[str] = set()
-        self._seen_edges: set[tuple[str, str, str]] = set()
-        self._seen_text_signatures: set[tuple[str, str]] = set()
-        self._seen_tool_observations: set[tuple[str, str, str]] = set()
-        self._seen_transactions: set[tuple[str, str]] = set()
-        self._seen_finding_signatures: set[tuple[str, str, str, str, str]] = set()
-
-        objective_node = f"objective:{run_id}"
-        self._add_node(
-            ExplorationNode(
-                node_id=objective_node,
-                kind="objective",
-                label=spec.objective,
-                metadata=to_jsonable(spec.scope),
-            )
-        )
-        for url in spec.scope.target_urls:
-            self._add_asset(
-                DiscoveredAsset(kind="target", value=url, source_intent_id="scope"),
-                parent_node=objective_node,
-                relation="seeded",
-            )
-
-    def reserve(self, intents: int, steps: int, tool_calls: int) -> None:
-        self.reserved_intents += intents
-        self.reserved_steps += steps
-        self.reserved_tool_calls += tool_calls
-
-    def release_reservation(self, intents: int, steps: int, tool_calls: int) -> None:
-        self.reserved_intents = max(0, self.reserved_intents - intents)
-        self.reserved_steps = max(0, self.reserved_steps - steps)
-        self.reserved_tool_calls = max(0, self.reserved_tool_calls - tool_calls)
-
-    def _add_node(self, node: ExplorationNode) -> None:
-        if node.node_id not in self._seen_nodes:
-            self._seen_nodes.add(node.node_id)
-            self.nodes.append(node)
-
-    def _add_edge(self, source_id: str, target_id: str, relation: str) -> None:
-        key = (source_id, target_id, relation)
-        if key not in self._seen_edges:
-            self._seen_edges.add(key)
-            self.edges.append(ExplorationEdge(source_id, target_id, relation))
-
-    def _add_asset(self, asset: DiscoveredAsset, *, parent_node: str, relation: str) -> bool:
-        key = (asset.kind, asset.value)
-        node_id = f"asset:{asset.kind}:{asset.value}"
-        self._add_node(ExplorationNode(node_id=node_id, kind="asset", label=asset.value))
-        self._add_edge(parent_node, node_id, relation)
-        if key in self._seen_assets:
-            return False
-        self._seen_assets.add(key)
-        self.assets.append(asset)
-        return True
-
-    def add_incomplete(
-        self,
-        intent_id: str,
-        round_index: int,
-        reason: str,
-        detail: str = "",
-        tool_error_count: int = 0,
-    ) -> None:
-        self.incomplete_work.append(
-            IncompleteWork(intent_id, round_index, reason, detail[:300], tool_error_count)
-        )
-
-    def review_required_work(self, spec: ObjectiveSpec) -> None:
-        """Record unmet obligations at settlement; never schedule work from this review."""
-        if not spec.required_work:
-            return
-        for work_id in unconfirmed_required_work(spec, self.worker_artifacts, self.incomplete_work):
-            self.add_incomplete(
-                work_id,
-                self.round_index,
-                "required_work_unfinished",
-                "No clean completion recorded for: " + ", ".join(spec.required_work[work_id]),
-            )
-
-    def record_planner_cost(self, steps: int, tool_calls: int) -> None:
-        self.planner_steps_used += steps
-        self.planner_tool_calls_used += tool_calls
-        self.steps_used += steps
-        self.tool_calls_used += tool_calls
-
-    def record_planner_usage(self, decision: PlannerDecision) -> None:
-        """Charge the planner's own steps/tool calls (once per decision)."""
-        self.round_index = max(self.round_index, decision.round_index)
-        self.record_planner_cost(decision.planner_steps, decision.planner_tool_calls)
-
-    def record_decision(self, decision: PlannerDecision) -> None:
-        """Record the EFFECTIVE decision (post-fit intents) in state and the exploration graph."""
-        self.decisions.append(decision)
-        objective_node = f"objective:{self.run_id}"
-        for item in decision.intents:
-            intent_node = f"intent:{item.id}"
-            self._add_node(
-                ExplorationNode(
-                    node_id=intent_node,
-                    kind="intent",
-                    label=item.intent,
-                    metadata={
-                        "round": decision.round_index,
-                        "target": item.target,
-                        "candidate_id": item.candidate_id,
-                    },
-                )
-            )
-            self._add_edge(objective_node, intent_node, "scheduled")
-            if item.candidate_id in self._seen_input_candidate_ids:
-                self._add_edge(
-                    f"input_candidate:{item.candidate_id}", intent_node, "selected_for_assessment"
-                )
-            if item.target:
-                self._add_asset(
-                    DiscoveredAsset(kind="target", value=item.target, source_intent_id=item.id),
-                    parent_node=intent_node,
-                    relation="targeted",
-                )
-
-    def record_summary(
-        self,
-        intent: IntentTask,
-        summary: IntentExecutionSummary,
-        masked_transactions: Mapping[str, Mapping[str, Any]] | None = None,
-    ) -> bool:
-        self.steps_used += summary.steps
-        self.tool_calls_used += summary.tool_calls
-        self.intents_executed += 1
-        self.summaries.append(summary)
-
-        intent_node = f"intent:{intent.id}"
-        new_assets = False
-        for value in summary.discovered_assets:
-            kind = "url" if value.startswith(("http://", "https://")) else "asset"
-            if self._add_asset(
-                DiscoveredAsset(kind=kind, value=value, source_intent_id=intent.id),
-                parent_node=intent_node,
-                relation="observed",
-            ):
-                new_assets = True
-
-        new_input_candidates = False
-        for candidate in summary.discovered_input_candidates:
-            candidate_node = f"input_candidate:{candidate.candidate_id}"
-            self._add_node(
-                ExplorationNode(
-                    node_id=candidate_node,
-                    kind="input_candidate",
-                    label=f"{candidate.method} {candidate.location}:{candidate.parameter}",
-                    metadata={"url": candidate.url},
-                )
-            )
-            self._add_edge(intent_node, candidate_node, "discovered")
-            if candidate.candidate_id in self._seen_input_candidate_ids:
-                continue
-            self._seen_input_candidate_ids.add(candidate.candidate_id)
-            self.input_candidates.append(candidate)
-            new_input_candidates = True
-
-        for candidate in summary.discovered_bola_candidates:
-            if candidate.candidate_id in self._seen_bola_candidate_ids:
-                continue
-            self._seen_bola_candidate_ids.add(candidate.candidate_id)
-            self.bola_candidates.append(candidate)
-            new_assets = True
-
-        if intent.candidate_id:
-            selected_candidate = next(
-                (
-                    item
-                    for item in self.input_candidates
-                    if item.candidate_id == intent.candidate_id
-                ),
-                None,
-            )
-            self.candidate_assessments.append(
-                _assess_xss_candidate(
-                    intent, summary, selected_candidate, masked_transactions or {}
-                )
-            )
-
-        new_observations = False
-        for act in summary.tool_activities:
-            self.activity.append(
-                ActivityRecord(
-                    round_index=summary.round_index,
-                    intent_id=summary.intent_id,
-                    worker_run_id=summary.worker_run_id,
-                    action=act.tool_name,
-                    status=act.status.value,
-                    detail=act.preview[:200],
-                )
-            )
-            if act.status is ToolStatus.OK:
-                obs_sig = (act.tool_name, act.target.strip(), act.preview.strip())
-                if obs_sig not in self._seen_tool_observations:
-                    self._seen_tool_observations.add(obs_sig)
-                    new_observations = True
-
-        login_failures = [
-            act
-            for act in summary.tool_activities
-            if act.tool_name == "browser_login" and act.status is not ToolStatus.OK
-        ]
-        if login_failures:
-            self.add_incomplete(
-                intent.id,
-                summary.round_index,
-                "authentication_failed",
-                login_failures[-1].preview or "browser login did not complete",
-                len(login_failures),
-            )
-
-        new_transactions = False
-        for transaction_id in summary.transaction_ids:
-            tx_sig = (summary.worker_run_id, transaction_id)
-            if tx_sig not in self._seen_transactions:
-                self._seen_transactions.add(tx_sig)
-                new_transactions = True
-        if not summary.tool_activities:
-            self.activity.append(
-                ActivityRecord(
-                    round_index=summary.round_index,
-                    intent_id=summary.intent_id,
-                    worker_run_id=summary.worker_run_id,
-                    action="worker_finish",
-                    status=summary.stop_reason.value,
-                    detail=summary.error or summary.final_text[:200],
-                )
-            )
-
-        new_findings = False
-        for finding in summary.findings:
-            sig = (
-                finding.check,
-                finding.verdict.value,
-                finding.target,
-                finding.reason_code,
-                finding.title,
-            )
-            if sig not in self._seen_finding_signatures:
-                self._seen_finding_signatures.add(sig)
-                new_findings = True
-
-        novel_text = False
-        text_sig = (summary.target.strip(), summary.final_text.strip())
-        if text_sig[1] and text_sig not in self._seen_text_signatures:
-            self._seen_text_signatures.add(text_sig)
-            novel_text = True
-
-        if summary.tool_error_count and _only_tool_errors(summary):
-            if not login_failures:
-                self.add_incomplete(
-                    intent.id,
-                    summary.round_index,
-                    "tool_errors",
-                    summary.error or f"{summary.tool_error_count} tool error(s), no useful output",
-                    summary.tool_error_count,
-                )
-            return False
-        if summary.stop_reason is not StopReason.COMPLETED:
-            self.add_incomplete(
-                intent.id,
-                summary.round_index,
-                "timeout" if summary.stop_reason is StopReason.TIMEOUT else "worker_stopped",
-                summary.error or summary.stop_reason.value,
-                summary.tool_error_count,
-            )
-        progressed = (
-            new_findings
-            or new_transactions
-            or new_assets
-            or new_input_candidates
-            or new_observations
-            or novel_text
-        )
-        if not progressed and summary.stop_reason is StopReason.COMPLETED:
-            candidate = summary.target.strip() or summary.intent.strip()
-            self.add_incomplete(
-                intent.id,
-                summary.round_index,
-                "no_progress",
-                (
-                    f"candidate produced no new evidence: {candidate}"
-                    if candidate
-                    else "candidate produced no new evidence"
-                ),
-                summary.tool_error_count,
-            )
-        return progressed
-
-    def record_findings_and_snapshots(
-        self,
-        intent: IntentTask,
-        artifact: WorkerExecutionArtifact,
-        *,
-        revalidator: VulnerabilityRevalidator | None,
-    ) -> list[VulnerabilityRecord]:
-        created: list[VulnerabilityRecord] = []
-        intent_node = f"intent:{intent.id}"
-        for idx, finding in enumerate(artifact.result.findings):
-            self.findings.append(finding)
-            finding_node = f"finding:{artifact.worker_run_id}:{idx}"
-            self._add_node(
-                ExplorationNode(
-                    node_id=finding_node,
-                    kind="finding",
-                    label=f"{finding.check} [{finding.verdict.value}] {finding.title}",
-                    metadata={"target": finding.target, "reason_code": finding.reason_code},
-                )
-            )
-            self._add_edge(intent_node, finding_node, "reported")
-
-            finding_snaps: list[EvidenceSnapshot] = []
-            for ref in finding.evidence:
-                tx = artifact.masked_transactions.get(ref.call_id)
-                snap = EvidenceSnapshot(
-                    snapshot_id=f"snap-{artifact.worker_run_id[:8]}-{len(self.snapshots) + 1}",
-                    run_id=self.run_id,
-                    intent_id=intent.id,
-                    worker_run_id=artifact.worker_run_id,
-                    call_id=ref.call_id,
-                    transaction_id=ref.call_id if tx is not None else "",
-                    finding_check=finding.check,
-                    finding_target=finding.target,
-                    note=ref.note,
-                    field=ref.field,
-                    quote=ref.quote,
-                    masked_transaction=copy.deepcopy(dict(tx)) if tx is not None else {},
-                )
-                self.snapshots.append(snap)
-                finding_snaps.append(snap)
-
-            status = {
-                Verdict.FAIL: VulnerabilityStatus.OPEN,
-                Verdict.REVIEW: VulnerabilityStatus.REVIEW,
-                Verdict.PASS: VulnerabilityStatus.PASSED,
-            }[finding.verdict]
-            record = VulnerabilityRecord(
-                vulnerability_id=f"vuln-{self.run_id[:8]}-{len(self.vulnerabilities) + 1}",
-                run_id=self.run_id,
-                intent_id=intent.id,
-                worker_run_id=artifact.worker_run_id,
-                finding=finding,
-                status=status,
-                snapshot_ids=tuple(s.snapshot_id for s in finding_snaps),
-            )
-            if revalidator is not None:
-                reval = revalidator.revalidate(record, finding_snaps)
-                record = replace(record, revalidation_status=reval.status)
-            self.vulnerabilities.append(record)
-            created.append(record)
-        return created
-
-    def build_state(self) -> ExplorationState:
-        return ExplorationState(
-            run_id=self.run_id,
-            round_index=self.round_index,
-            steps_used=self.steps_used,
-            tool_calls_used=self.tool_calls_used,
-            planner_steps_used=self.planner_steps_used,
-            planner_tool_calls_used=self.planner_tool_calls_used,
-            intents_executed=self.intents_executed,
-            no_progress_rounds=self.no_progress_rounds,
-            decisions=tuple(self.decisions),
-            summaries=tuple(self.summaries),
-            assets=tuple(self.assets),
-            input_candidates=tuple(self.input_candidates),
-            candidate_assessments=tuple(self.candidate_assessments),
-            bola_candidates=tuple(self.bola_candidates),
-            nodes=tuple(self.nodes),
-            edges=tuple(self.edges),
-            activity=tuple(self.activity),
-            findings=tuple(self.findings),
-            incomplete_work=tuple(self.incomplete_work),
-            final_synthesis=self.final_synthesis,
-            synthesis_status=self.synthesis_status,
-            assessed_outcome=self.assessed_outcome,
-        )
