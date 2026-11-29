@@ -44,8 +44,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# A comma parses as an empty allowlist. This instance cannot start new runs.
-uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners ',' &
+# This local instance uses the default "local" principal; allow it to start jobs.
+uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners local &
 jobs_pid=$!
 pids+=("$jobs_pid")
 
