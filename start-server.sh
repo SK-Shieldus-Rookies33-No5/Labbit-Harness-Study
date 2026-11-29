@@ -2,7 +2,7 @@
 # Labbit Loop UI와 작업·제공자 목록 서버. 보관본 조회 서버는 별도 실행한다.
 set -euo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export HARNESS_JOBS_PORT="${HARNESS_JOBS_PORT:-8766}"
 
 if ! command -v npm >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
