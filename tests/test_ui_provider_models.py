@@ -1,10 +1,60 @@
 import fcntl
 import json
+import os
+import pty
+import re
+import select
+import subprocess
+import sys
+import termios
+import time
 
 import httpx
 import pytest
 
 from base_harness import ui_jobs
+
+
+def test_terminal_approval_accepts_carriage_return_and_restores_terminal():
+    master, slave = pty.openpty()
+    child = """
+import fcntl
+import termios
+from base_harness.ui_jobs import _confirm_provider_probe
+
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+print(f"approved={_confirm_provider_probe('https://provider.invalid/v1', 'TEST_KEY')}", flush=True)
+"""
+    try:
+        original = termios.tcgetattr(slave)
+        original[0] &= ~termios.ICRNL
+        termios.tcsetattr(slave, termios.TCSANOW, original)
+        os.write(master, b"prior-attempt\r")
+        with subprocess.Popen(
+            [sys.executable, "-c", child], stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+        ) as process:
+            try:
+                transcript = b""
+                deadline = time.monotonic() + 5
+                challenge = None
+                while time.monotonic() < deadline and select.select([master], [], [], 1)[0]:
+                    transcript += os.read(master, 4096)
+                    challenge = re.search(rb"Type ([a-f0-9]{8}) to approve", transcript)
+                    if challenge:
+                        break
+                assert challenge is not None, transcript
+                os.write(master, challenge[1] + b"\r")
+                assert process.wait(timeout=5) == 0
+                while select.select([master], [], [], 0)[0]:
+                    transcript += os.read(master, 4096)
+                assert b"approved=True" in transcript
+                assert termios.tcgetattr(slave) == original
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def test_tailscale_http_probe_requires_exact_approval_but_public_http_is_invalid(monkeypatch, tmp_path):

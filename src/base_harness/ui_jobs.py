@@ -14,6 +14,7 @@ import signal
 import sqlite3
 import stat
 import tempfile
+import termios
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -418,18 +419,26 @@ def _confirm_provider_probe(base_url: str, api_key_env: str) -> bool:
         try:
             if not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp():
                 return False
+            original_mode = termios.tcgetattr(fd)
+            line_mode = original_mode.copy()
+            line_mode[0] = (line_mode[0] & ~(termios.IGNCR | termios.INLCR)) | termios.ICRNL
+            line_mode[3] |= termios.ICANON
             prompt = (
                 f"\nLLM key destination approval (expires in 25 seconds)\n"
                 f"  Destination: {ascii(base_url + '/models')}\n"
                 f"  Key variable: {api_key_env}\n"
                 f"This saves or replaces approval for this URL. Type {challenge} to approve, or press Enter to deny: "
             )
-            os.write(fd, prompt.encode("ascii"))
-            ready, _, _ = select.select([fd], [], [], 25)
-            return bool(ready) and os.read(fd, 256).decode("ascii", errors="replace").strip() == challenge
+            termios.tcsetattr(fd, termios.TCSAFLUSH, line_mode)
+            try:
+                os.write(fd, prompt.encode("ascii"))
+                ready, _, _ = select.select([fd], [], [], 25)
+                return bool(ready) and os.read(fd, 256).decode("ascii", errors="replace").strip() == challenge
+            finally:
+                termios.tcsetattr(fd, termios.TCSANOW, original_mode)
         finally:
             os.close(fd)
-    except OSError:
+    except (OSError, termios.error):
         return False
 
 
