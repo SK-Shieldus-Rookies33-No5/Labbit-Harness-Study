@@ -9,8 +9,8 @@ for example an Oracle ORA-01756 quote error; the verifier names the DBMS it
 determined), an application-validation rejection (HTTP 400, layer
 application_validation), or an unchanged rows response. If the normal response uses
 a different field, such as `items`, or the error shape is unsupported, the profile
-cannot evaluate it. Explain the mismatch in the final summary, and
-do not rerun the same profile with different sample values.
+cannot evaluate it. Explain the mismatch in the final summary, and do not rerun the
+same profile with different sample values.
 
 **Collection and verification**
 
