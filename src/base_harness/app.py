@@ -30,6 +30,7 @@ from base_harness.audit import JsonlEventLog
 from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
+from base_harness.engine.runtime import _ReviewedPermission
 from base_harness.errors import (
     ModelError,
     ModelExchangeCaptureError,
@@ -1384,7 +1385,7 @@ class Harness:
             proxy_guard: DefaultPolicyGuard | None = None,
             commit_grant: Callable[[Callable[[], None]], bool] | None = None,
             review_details: Mapping[str, Any] | None = None,
-        ) -> bool:
+        ) -> bool | _ReviewedPermission:
             if permission_reviewer is None:
                 raise PermissionRequestDenied("reviewer_unavailable")
             proposals: list[Approval] = []
@@ -1454,11 +1455,10 @@ class Harness:
                     if proxy_guard is not None and approval.tool == "http_send":
                         proxy_guard.grant_approval(replace(approval, tool="http_proxy"))
 
-            if commit_grant is not None:
-                if not commit_grant(grant_all):
-                    raise PermissionRequestDenied("gate_unavailable")
-            else:
-                grant_all()
+            if commit_grant is None:
+                return _ReviewedPermission(grant_all)
+            if not commit_grant(grant_all):
+                raise PermissionRequestDenied("gate_unavailable")
             return True
 
         if self._custom_tools is not None:
@@ -1672,7 +1672,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         revalidator: VulnerabilityRevalidator | None,
         exporter: RunExporter | None,
         default_planner_tools: tuple[str, ...] = (),
-        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool | _ReviewedPermission] | None,
         permission_recovery_gate: Callable[
             [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
             bool,

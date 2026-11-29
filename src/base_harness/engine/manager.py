@@ -15,7 +15,7 @@ from threading import Event, RLock
 from typing import Any
 from uuid import uuid4
 
-from base_harness.errors import EngineError, PlanningError, RevisionReadError
+from base_harness.errors import EngineError, PlanningError, RevisionReadError, _CancellationClosed
 from base_harness.protocols import RunExporter
 from base_harness.redaction import sanitize_output
 from base_harness.run_db import NAME, RunDB, active_connection, publication
@@ -204,10 +204,10 @@ class RunManager:
     State ownership & concurrency semantics:
     - Each run owns its own `_ManagedRun` lock, `CancellationToken`, event sequence, and directory.
     - Background runs execute on a bounded `ThreadPoolExecutor(max_workers=max_concurrent_runs)`.
-    - Cancellation is cooperative: `cancel_run` immediately transitions non-terminal runs to
+    - Before the settlement cutoff, a new `cancel_run` transitions the run to
       `CANCEL_REQUESTED` and signals `CancellationToken`; already terminal runs (`COMPLETED`,
       `FAILED`, `CANCELLED`) preserve their terminal status. Blocking I/O inside an active
-      handler is not forcibly terminated by the runtime.
+      handler is not forcibly terminated. A first request during publication raises EngineError.
     """
 
     def __init__(
@@ -338,9 +338,10 @@ class RunManager:
                     raise EngineError(f"run ledger already exists: {effective_run_id}") from exc
                 raise
             self._runs[effective_run_id] = entry
+            if background:
+                entry.future = self._pool.submit(self._execute_run, entry)
 
         if background:
-            entry.future = self._pool.submit(self._execute_run, entry)
             return copy.deepcopy(entry.snapshot())
 
         self._execute_run(entry)
@@ -428,7 +429,11 @@ class RunManager:
         with entry.lock:
             if entry.status.is_terminal:
                 return copy.deepcopy(entry.snapshot())
-            entry.cancel_token.cancel(reason)
+            request = entry.cancel_token._request(reason)
+            if request is None:
+                raise _CancellationClosed(f"run {run_id} has not settled; cancellation is closed")
+            if request is False:
+                return copy.deepcopy(entry.snapshot())
             entry.permission_window.close()
             entry.status = RunLifecycleStatus.CANCEL_REQUESTED
 
@@ -457,12 +462,10 @@ class RunManager:
                         "settlement": decision,
                     },
                 )
-                entry.record_events(cancel_event, finish_event)
-                entry.status = RunLifecycleStatus.CANCELLED
-                entry.stop_reason = EngineStopReason.CANCELLED
-                entry.ended_at = ended
-                entry.error = reason
-                entry.result = EngineRunResult(
+                RunDB(entry.events_path).append_events([
+                    sanitize_output(to_jsonable(event)) for event in (cancel_event, finish_event)
+                ])
+                result = EngineRunResult(
                     run_id=entry.run_id,
                     objective=entry.objective,
                     status=RunLifecycleStatus.CANCELLED,
@@ -474,13 +477,29 @@ class RunManager:
                     ended_at=ended,
                     error=reason,
                 )
-                RunDB(entry.events_path).publish_summary(entry.result)
+                RunDB(entry.events_path).publish_summary(result)
+                return result, finish_event.seq
 
             if entry.future is not None and entry.future.cancel():
                 entry.engine_setup = None
-                with publication(entry.events_path):
-                    publish_queued_cancel()
-                entry.done_event.set()
+                entry.cancel_token._close_for_settlement()
+                try:
+                    with publication(entry.events_path):
+                        result, seq = publish_queued_cancel()
+                    entry.result = result
+                    entry.status = result.status
+                    entry.stop_reason = result.stop_reason
+                    entry.error = reason
+                    entry.ended_at = result.ended_at
+                    entry.last_seq = seq
+                    entry.finished_event = True
+                except BaseException as exc:
+                    entry.status = RunLifecycleStatus.FAILED
+                    entry.ended_at = _utc_now_iso()
+                    entry.error = str(redact_event_data(str(exc) or type(exc).__name__))
+                    raise
+                finally:
+                    entry.done_event.set()
             return copy.deepcopy(entry.snapshot())
 
     def get_events(
@@ -977,6 +996,7 @@ class RunManager:
                 on_state=on_state,
                 permission_window=entry.permission_window,
             )
+            cancelled = entry.cancel_token._close_for_settlement()
             # A custom engine can return a legacy result without emitting the terminal event.
             if not published or deferred_finish is not None:
                 with publication(entry.events_path):
@@ -984,6 +1004,33 @@ class RunManager:
                     if decision is None:
                         if published or result.settlement is not None:
                             raise EngineError("published settlement is missing")
+                        audit_failure = (
+                            result.stop_reason is EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+                        )
+                        if cancelled and not audit_failure:
+                            result = replace(
+                                result, status=RunLifecycleStatus.CANCELLED,
+                                stop_reason=EngineStopReason.CANCELLED,
+                                error=entry.cancel_token.reason,
+                                planner_failure=None,
+                            )
+                            conn = active_connection(entry.events_path)
+                            if not conn.execute(
+                                "SELECT 1 FROM public_events WHERE event=? LIMIT 1",
+                                (EngineEventType.CANCEL_REQUESTED.value,),
+                            ).fetchone():
+                                on_event(EngineEvent(
+                                    run_id=entry.run_id, seq=entry.last_seq + 1, ts=_utc_now_iso(),
+                                    event=EngineEventType.CANCEL_REQUESTED.value,
+                                    data=redact_event_data({"reason": result.error}),
+                                ))
+                            if deferred_finish is not None:
+                                data = dict(deferred_finish.data)
+                                data.pop("planner_failure", None)
+                                deferred_finish = replace(
+                                    deferred_finish, seq=entry.last_seq + 1,
+                                    data={**data, "error": result.error},
+                                )
                         unfinished = {
                             w.intent_id for w in result.incomplete_work
                             if w.reason == "required_work_unfinished"
@@ -1030,6 +1077,7 @@ class RunManager:
                 entry.error = final_result.error
                 entry.result = final_result
         except Exception as exc:
+            entry.cancel_token._close_for_settlement()
             entry.permission_window.close()
             ended = _utc_now_iso()
             stop_reason = (

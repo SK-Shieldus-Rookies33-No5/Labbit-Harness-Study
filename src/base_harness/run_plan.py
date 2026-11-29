@@ -32,6 +32,7 @@ import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from base_harness.config import (
     read_experiment_env,
 )
 from base_harness.engine.manager import RunManager
-from base_harness.errors import ConfigError
+from base_harness.errors import ConfigError, _CancellationClosed
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
@@ -682,7 +683,8 @@ def _run_lifecycle(
     try:
         return manager.wait(run_id, timeout_s=wait_timeout_s)
     except (TimeoutError, KeyboardInterrupt) as exc:
-        manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
+        with suppress(_CancellationClosed):
+            manager.cancel_run(run_id, reason=f"{type(exc).__name__}: stop requested")
         try:
             return manager.wait(run_id, timeout_s=CANCEL_WAIT_TIMEOUT_S)
         except TimeoutError:

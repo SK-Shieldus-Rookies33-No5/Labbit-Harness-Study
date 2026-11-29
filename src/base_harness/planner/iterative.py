@@ -489,14 +489,28 @@ def run_planner_conversation(
     error_cls: type[ValueError],
 ) -> tuple[str, int, int]:
     """Run 1..max_planner_steps_per_round model steps, guarding any planner tools."""
+    # The engine's round sink freezes these private counters when it stops waiting.
+    record_cost = getattr(event_sink, "_record_planner_cost", None)
+
+    def complete(schemas):
+        try:
+            response = complete_phase(model, "planner_decision", messages, schemas)
+        except DeadlineExceeded:
+            # This can be a preflight refusal, before the adapter sends any request.
+            raise
+        except Exception as exc:
+            if record_cost is not None:
+                record_cost(steps=1)
+            if isinstance(exc, ModelError):
+                raise error_cls(f"planning model failed: {exc}") from exc
+            raise
+        if record_cost is not None:
+            record_cost(steps=1)
+        return response
+
     planner_tools = spec.constraints.planner_tools
     if not planner_tools:
-        try:
-            response = complete_phase(model, "planner_decision", messages, [])
-        except DeadlineExceeded:
-            raise
-        except ModelError as exc:
-            raise error_cls(f"planning model failed: {exc}") from exc
+        response = complete([])
         if response.finish_reason is not FinishReason.STOP:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
@@ -544,23 +558,18 @@ def run_planner_conversation(
             # required JSON decision. Reserve this step even if the graph has
             # more pages or the model has not used its tool-call allowance.
             require_decision = True
-        try:
-            response = complete_phase(
-                model, "planner_decision", messages,
-                [] if require_decision or graph_exhausted else tool_schemas,
-            )
-            if graph_exhausted:
-                tool_free_decision_attempts += 1
-        except DeadlineExceeded:
-            raise
-        except ModelError as exc:
-            raise error_cls(f"planning model failed: {exc}") from exc
+        response = complete([] if require_decision or graph_exhausted else tool_schemas)
+        if graph_exhausted:
+            tool_free_decision_attempts += 1
         if response.finish_reason is FinishReason.LENGTH:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision truncated: {response.finish_reason}")
         if response.message.role != "assistant":
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner response must have assistant role")
+        if response.finish_reason is FinishReason.OTHER:
+            decision_outcome(model, "not_checked", "rejected")
+            raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
         if not response.message.tool_calls:
             if response.finish_reason is not FinishReason.STOP:
                 decision_outcome(model, "not_checked", "rejected")
@@ -715,6 +724,9 @@ def _execute_planner_tool(
     if skip_reason is not None:
         result = ToolResult(call.id, call.name, ToolStatus.SKIPPED, skip_reason)
     else:
+        record_cost = getattr(event_sink, "_record_planner_cost", None)
+        if record_cost is not None:
+            record_cost(tool_calls=1)
         try:
             result = executor.execute(call, context)
         except Exception as exc:

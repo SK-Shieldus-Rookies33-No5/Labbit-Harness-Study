@@ -34,7 +34,7 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from itertools import count
@@ -117,20 +117,51 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _expired_at(deadline: Deadline, returned_at: float) -> bool:
+    return deadline.expires_at is not None and returned_at >= deadline.expires_at
+
+
 class CancellationToken:
     """Thread-safe cooperative cancellation signal shared between caller, engine, and workers."""
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._cancelled = False
+        self._closed = False
         self._reason = ""
 
     def cancel(self, reason: str = "cancelled by caller") -> bool:
+        return self._request(reason) is True
+
+    def _request(self, reason: str) -> bool | None:
+        """True for a new request, False for a duplicate, None if admission closed."""
         with self._lock:
             if self._cancelled:
                 return False
+            if self._closed:
+                return None
             self._cancelled = True
             self._reason = reason
+            return True
+
+    def _close_for_settlement(self, capture_failed: Callable[[], bool] | None = None) -> bool:
+        """Close admission and determine whether cancellation wins over audit failure."""
+        # Read the audit outside the lock. If a first cancellation raced that read, retry
+        # once: the successful sample sees both signals at the same point in time.
+        while True:
+            cancelled = self.is_cancelled()
+            audit_failure = capture_failed is not None and capture_failed()
+            with self._lock:
+                if self._cancelled == cancelled:
+                    self._closed = True
+                    return cancelled and not audit_failure
+
+    def _commit_permission(self, deadline: Deadline, grant: Callable[[], None]) -> bool:
+        # Only the assembly layer's in-memory ledger update belongs in this section.
+        with self._lock:
+            if self._cancelled or self._closed or deadline.insufficient():
+                return False
+            grant()
             return True
 
     def is_cancelled(self) -> bool:
@@ -141,6 +172,13 @@ class CancellationToken:
     def reason(self) -> str:
         with self._lock:
             return self._reason
+
+
+@dataclass(frozen=True)
+class _ReviewedPermission:
+    """An approved batch from the assembly layer, pending a run-local ledger update."""
+
+    grant: Callable[[], None]
 
 
 class PermissionWindow:
@@ -202,10 +240,21 @@ class _PlannerEventAdapter:
         self._emit = emit_fn
         self._round_index = round_index
         self._closed = Event()
+        self._usage_lock = Lock()
+        self._steps = 0
+        self._tool_calls = 0
 
-    def close(self) -> None:
-        """Drop events from an abandoned (timed-out) planner thread."""
-        self._closed.set()
+    def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
+        with self._usage_lock:
+            if not self._closed.is_set():
+                self._steps += steps
+                self._tool_calls += tool_calls
+
+    def close(self) -> tuple[int, int]:
+        """Freeze observable cost and drop subsequent events from the planner thread."""
+        with self._usage_lock:
+            self._closed.set()
+            return self._steps, self._tool_calls
 
     def emit(self, event: EventType, **data: Any) -> None:
         if self._closed.is_set():
@@ -325,7 +374,8 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
-        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
+        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool | _ReviewedPermission]
+        | None = None,
         permission_recovery_gate: Callable[
             [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
             bool,
@@ -360,13 +410,15 @@ class ExplorationEngine:
         fn: Callable[[], Any],
         deadline: Deadline,
         token: CancellationToken | None = None,
-    ) -> tuple[str, Any]:
+        *,
+        abandon_on_expiry: bool = False,
+    ) -> tuple[str, Any, float]:
         """Run `fn` in a daemon thread under `deadline`; stop waiting shortly after it expires.
 
-        Returns ("ok", value), ("error", exception), ("timeout", None) or ("cancelled", None).
-        Expiry of `deadline` (engine clock) and a cancelled `token` (real time) each give the call
-        ABANDON_GRACE_SECONDS before it is abandoned. A thread cannot be killed: an abandoned call
-        keeps running, and its eventual result or error is ignored.
+        Returns outcome, value/error, and the engine clock at completion or abandonment.
+        Deadline expiry and cancellation normally allow ABANDON_GRACE_SECONDS. Initial
+        permission review stops waiting at deadline expiry. An abandoned call keeps running,
+        and the engine ignores its eventual result or error.
         """
         box: dict[str, Any] = {}
         done = Event()
@@ -378,22 +430,54 @@ class ExplorationEngine:
                 except BaseException as exc:
                     box["error"] = exc
                 finally:
+                    box["returned_at"] = deadline.now()
                     done.set()
 
         Thread(target=target, daemon=True, name=f"engine-{deadline.label}").start()
         cancelled_at: float | None = None
+        grace = 0 if abandon_on_expiry else ABANDON_GRACE_SECONDS
         while not done.wait(_POLL_S):
             remaining = deadline.remaining()
-            if remaining is not None and remaining <= -ABANDON_GRACE_SECONDS:
-                return "timeout", None
+            if remaining is not None and remaining <= -grace:
+                if done.is_set():
+                    break
+                return "timeout", None, deadline.now()
             if token is not None and token.is_cancelled():
                 if cancelled_at is None:
                     cancelled_at = time.monotonic()
                 elif time.monotonic() - cancelled_at >= ABANDON_GRACE_SECONDS:
-                    return "cancelled", None
+                    if done.is_set():
+                        break
+                    return "cancelled", None, deadline.now()
         if "error" in box:
-            return "error", box["error"]
-        return "ok", box["value"]
+            return "error", box["error"], box["returned_at"]
+        return "ok", box["value"], box["returned_at"]
+
+    def _initial_permission(
+        self, requests: tuple[dict[str, Any], ...], deadline: Deadline, token: CancellationToken
+    ) -> tuple[bool | None, dict[str, Any], bool]:
+        """Return the reviewer's answer, denial details, and whether the run must stop."""
+        if self._permission_gate is None:
+            return False, {"reason_code": "gate_unavailable"}, False
+        outcome, answer, returned_at = self._call_bounded(
+            partial(self._permission_gate, requests), deadline, token, abandon_on_expiry=True
+        )
+        if outcome in {"cancelled", "timeout"} or _expired_at(deadline, returned_at):
+            return None, {}, True
+        try:
+            if outcome == "error":
+                raise answer
+            if isinstance(answer, _ReviewedPermission):
+                committed = token._commit_permission(deadline, answer.grant)
+                return True, {}, not committed
+            return (True, {}, False) if answer else (False, {"reason_code": "gate_denied"}, False)
+        except PermissionRequestDenied as exc:
+            diagnostic = {"reason_code": _denial_code(exc.code)}
+            if type(exc.request_index) is int and 0 <= exc.request_index < len(requests):
+                diagnostic["request_index"] = exc.request_index
+            return False, diagnostic, False
+        except Exception:
+            return False, {"reason_code": "gate_error"}, False
 
     def run(
         self,
@@ -622,7 +706,7 @@ class ExplorationEngine:
                 remaining_tool_calls=rem_tools,
             )
             current_state = acc.build_state()
-            sink: EventSink = _PlannerEventAdapter(emit, round_index)
+            sink = _PlannerEventAdapter(emit, round_index)
             round_spec = replace(
                 objective_spec,
                 constraints=replace(
@@ -650,39 +734,37 @@ class ExplorationEngine:
             round_deadline = work_deadline.child(
                 constraints.planner_round_timeout_s, label="planner_round"
             )
-            outcome, payload = self._call_bounded(
-                partial(
-                    self._planner.decide,
-                    round_spec,
-                    current_state,
-                    remaining_intents=rem_intents,
-                    remaining_steps=max(0, rem_steps - planner_max_steps),
-                    remaining_tool_calls=max(0, rem_tools - planner_max_tools),
-                    executor=self._planner_executor,
-                    event_sink=sink,
-                    run_id=effective_run_id,
-                ),
-                round_deadline,
-                token,
+            decide = partial(
+                self._planner.decide, round_spec, current_state,
+                remaining_intents=rem_intents,
+                remaining_steps=max(0, rem_steps - planner_max_steps),
+                remaining_tool_calls=max(0, rem_tools - planner_max_tools),
+                executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
             )
+
+            outcome, payload, returned_at = self._call_bounded(decide, round_deadline, token)
+            cost = sink.close()
+            exhaustion = payload.__cause__ if type(payload) is PlannerError else payload
+            if outcome == "ok":
+                cost = (payload.planner_steps, payload.planner_tool_calls)
+            elif isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                cost = (exhaustion.steps, exhaustion.tool_calls)
+            acc.record_planner_cost(*cost)
             if capture_failed():
-                if isinstance(sink, _PlannerEventAdapter):
-                    sink.close()
                 break
-            if outcome != "ok":
-                if isinstance(sink, _PlannerEventAdapter):
-                    sink.close()
+            round_expired = _expired_at(round_deadline, returned_at)
+            whole_run = _expired_at(work_deadline, returned_at)
+            if outcome != "ok" or (round_expired and not token.is_cancelled()):
                 if token.is_cancelled():
                     handle_cancel()
                     break
                 timed_out_round = outcome == "timeout" or (
                     isinstance(payload, DeadlineExceeded)
-                    or round_deadline.expired()
-                    or work_deadline.expired()
+                    or round_expired
+                    or whole_run
                 )
                 if timed_out_round:
-                    whole_run = work_deadline.expired()
-                    round_expired = outcome == "timeout" or round_deadline.expired()
+                    round_expired = outcome == "timeout" or round_expired
                     final_reason = EngineStopReason.DEADLINE_EXCEEDED
                     if whole_run:
                         detail = "run time budget exhausted"
@@ -713,14 +795,8 @@ class ExplorationEngine:
                     )
                     notify_state()
                 else:
-                    exhaustion = (
-                        payload.__cause__
-                        if type(payload) is PlannerError  # existing validation-retry wrapper
-                        else payload
-                    )
                     if isinstance(exhaustion, PlannerRoundBudgetExhausted):
                         final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
-                        acc.record_planner_cost(exhaustion.steps, exhaustion.tool_calls)
                         acc.add_incomplete(
                             f"planner-round-{round_index}", round_index, "budget",
                             f"{exhaustion.steps} planner steps, "
@@ -754,7 +830,7 @@ class ExplorationEngine:
                     break
 
             decision = replace(decision, round_index=round_index)
-            acc.record_planner_usage(decision)
+            acc.round_index = round_index
             emit(
                 EngineEventType.PLANNER_DECISION,
                 round_index=round_index,
@@ -817,38 +893,26 @@ class ExplorationEngine:
                     continue
                 break
 
+            review_stopped = False
             if decision.permission_requests:
-                permitted = False
-                diagnostic = {}
-                if self._permission_gate is not None:
-                    try:
-                        permitted = self._permission_gate(decision.permission_requests)
-                        if not permitted:
-                            diagnostic["reason_code"] = "gate_denied"
-                    except PermissionRequestDenied as exc:
-                        diagnostic["reason_code"] = _denial_code(exc.code)
-                        if type(exc.request_index) is int and 0 <= exc.request_index < len(
-                            decision.permission_requests
-                        ):
-                            diagnostic["request_index"] = exc.request_index
-                    except Exception:
-                        diagnostic["reason_code"] = "gate_error"
-                else:
-                    diagnostic["reason_code"] = "gate_unavailable"
-                if (
-                    not permitted
-                    and "request_index" not in diagnostic
-                    and len(decision.permission_requests) == 1
-                    and diagnostic.get("reason_code") in {"gate_denied", "request_revision"}
-                ):
-                    diagnostic["request_index"] = 0
-                denial_event = emit(
-                    EngineEventType.PERMISSION_DECISION,
-                    round_index=round_index,
-                    request_hash=_permission_digest(decision.permission_requests),
-                    approved=permitted,
-                    **diagnostic,
+                permitted, diagnostic, review_stopped = self._initial_permission(
+                    decision.permission_requests, work_deadline, token
                 )
+                if permitted is not None:
+                    if (
+                        not permitted
+                        and "request_index" not in diagnostic
+                        and len(decision.permission_requests) == 1
+                        and diagnostic.get("reason_code") in {"gate_denied", "request_revision"}
+                    ):
+                        diagnostic["request_index"] = 0
+                    denial_event = emit(
+                        EngineEventType.PERMISSION_DECISION,
+                        round_index=round_index,
+                        request_hash=_permission_digest(decision.permission_requests),
+                        approved=permitted,
+                        **diagnostic,
+                    )
                 if token.is_cancelled():
                     acc.record_decision(replace(decision, intents=()))
                     for pending in decision.intents:
@@ -862,7 +926,7 @@ class ExplorationEngine:
                         )
                     handle_cancel()
                     break
-                if not permitted:
+                if permitted is False:
                     permission_round_handled = True
                     final_status, final_reason, final_error = self._handle_permission_denial(
                         decision=decision,
@@ -882,7 +946,7 @@ class ExplorationEngine:
                     )
                     break
 
-            if decision.intents and work_deadline.insufficient():
+            if review_stopped or (decision.intents and work_deadline.insufficient()):
                 # The decision arrived (just) too late to start any worker: keep it for the
                 # record but schedule nothing.
                 acc.record_decision(replace(decision, intents=()))
@@ -1084,8 +1148,8 @@ class ExplorationEngine:
             )
             notify_state()
 
-        if not capture_failed() and token.is_cancelled():
-            handle_cancel()  # cancellation during synthesis still settles as CANCELLED
+        if token._close_for_settlement(capture_failed):
+            handle_cancel()
         final_state = acc.build_state()
         ended_at = self._timestamp()
         if permission_window is not None:
@@ -1638,7 +1702,7 @@ class ExplorationEngine:
                 return summary.strip() if isinstance(summary, str) else "", assessment
 
             acc.record_planner_cost(1, 0)
-            outcome, payload = self._call_bounded(assess, bound, token)
+            outcome, payload, _ = self._call_bounded(assess, bound, token)
             status = SynthesisStatus.FAILED
             if isinstance(sink, _PlannerEventAdapter):
                 sink.close()
@@ -2430,11 +2494,6 @@ class _RunAccumulator:
         self.planner_tool_calls_used += tool_calls
         self.steps_used += steps
         self.tool_calls_used += tool_calls
-
-    def record_planner_usage(self, decision: PlannerDecision) -> None:
-        """Charge the planner's own steps/tool calls (once per decision)."""
-        self.round_index = max(self.round_index, decision.round_index)
-        self.record_planner_cost(decision.planner_steps, decision.planner_tool_calls)
 
     def record_decision(self, decision: PlannerDecision) -> None:
         """Record the EFFECTIVE decision (post-fit intents) in state and the exploration graph."""

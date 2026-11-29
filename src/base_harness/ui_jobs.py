@@ -32,7 +32,13 @@ from base_harness.config import (
     read_experiment_env,
 )
 from base_harness.engine import RunManager
-from base_harness.errors import ConfigError, EngineError, HarnessError, RevisionReadError
+from base_harness.errors import (
+    ConfigError,
+    EngineError,
+    HarnessError,
+    RevisionReadError,
+    _CancellationClosed,
+)
 from base_harness.protocols import ModelClient
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import read_verified_approval_revision
@@ -1298,7 +1304,8 @@ class UiJobService:
         except Exception as exc:
             with self._lock:
                 self._managers.pop(run_id, None)
-            manager.cancel_run(run_id, reason="start registration failed")
+            with suppress(_CancellationClosed):
+                manager.cancel_run(run_id, reason="start registration failed")
             manager.shutdown(wait=False)
             raise UiJobApiError(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
