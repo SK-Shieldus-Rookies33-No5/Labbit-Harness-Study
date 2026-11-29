@@ -4453,7 +4453,15 @@
     "offset": "从 {n} 条之后继续查询"
   },
   "Aegis": {
-    "attribution": "基于 ARTEX 的攻防平台",
+    "license": {
+      "title": "许可证",
+      "attribution": "Labbit Loop 主界面和归档查看器的部分界面改编自 Artex KO Plus（AegisLoop）。原版 ARTEX 由 Autumn-27 开发，韩语版 artex-ko 由 jiwoochris 开发。",
+      "terms": "改编自 Artex 的代码可按 GNU AGPL-3.0 再分发，并按许可证条款不提供担保。",
+      "source": "Labbit Loop 源代码",
+      "upstream": "Artex KO Plus 上游项目与贡献者声明",
+      "mainNotice": "主界面来源及声明",
+      "archiveNotice": "归档查看器来源及声明"
+    },
     "refresh": "刷新",
     "open": "打开",
     "all": "查看全部",

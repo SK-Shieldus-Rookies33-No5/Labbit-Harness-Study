@@ -204,7 +204,6 @@ export default function RunDetailPage() {
           <RunInspection key={`inspection:${runId}`} runId={runId} />
         </>
       )}
-      <footer className="source-credit">Artex KO Plus 기반 · AGPL-3.0</footer>
     </main>
   );
 }

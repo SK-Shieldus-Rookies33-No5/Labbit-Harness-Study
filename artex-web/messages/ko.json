@@ -4453,7 +4453,15 @@
     "offset": "{n}건 이후 조회"
   },
   "Aegis": {
-    "attribution": "ARTEX 기반 공격·방어 플랫폼",
+    "license": {
+      "title": "라이선스",
+      "attribution": "Labbit Loop의 메인 화면과 하네스 보관본 뷰어의 일부 UI는 Artex KO Plus(AegisLoop)에서 가져와 수정했습니다. 원본 ARTEX는 Autumn-27, 한국어판 artex-ko는 jiwoochris의 작업입니다.",
+      "terms": "Artex에서 가져와 수정한 코드는 GNU AGPL-3.0에 따라 재배포할 수 있으며, 라이선스에 명시된 바에 따라 보증 없이 제공됩니다.",
+      "source": "Labbit Loop 소스 코드",
+      "upstream": "Artex KO Plus 원본 및 기여자 고지",
+      "mainNotice": "메인 UI 출처 및 고지",
+      "archiveNotice": "보관본 뷰어 출처 및 고지"
+    },
     "refresh": "새로고침",
     "open": "열기",
     "all": "전체 보기",
