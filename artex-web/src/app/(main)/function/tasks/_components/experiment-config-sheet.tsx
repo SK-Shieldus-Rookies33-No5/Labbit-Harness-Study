@@ -235,9 +235,11 @@ export function ExperimentConfigSheet({
           {isEdit ? "선택 작업 편집" : "새 실험 설정"}
         </Button>
       </SheetTrigger>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
-        <SheetHeader>
-          <SheetTitle>{isEdit ? `실험 설정 편집 (${job!.job_id})` : "새 실험 설정 (experiment-1)"}</SheetTitle>
+      <SheetContent className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-2xl">
+        <SheetHeader className="wrap-anywhere pr-14">
+          <SheetTitle className="wrap-anywhere">
+            {isEdit ? `실험 설정 편집 (${job!.job_id})` : "새 실험 설정 (experiment-1)"}
+          </SheetTitle>
           <SheetDescription>
             CLI `run-plan`과 동일한 `experiment-1` 스키마를 검증해 `experiments/*.json`에 저장합니다.
           </SheetDescription>
@@ -249,7 +251,7 @@ export function ExperimentConfigSheet({
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
-          <FieldGroup>
+          <FieldGroup className="min-w-0 wrap-anywhere [&_[data-slot=field-label]]:block [&_[data-slot=field]]:min-w-0">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {!isEdit && (
                 <Field>
@@ -318,10 +320,11 @@ export function ExperimentConfigSheet({
               </Field>
               <Field>
                 <FieldLabel htmlFor={`${formId}-hosts`}>허용 호스트 (`target.allowed_hosts`, 쉼표/줄바꿈)</FieldLabel>
-                <Input
+                <Textarea
                   id={`${formId}-hosts`}
                   name="allowed_hosts"
-                  defaultValue={job?.target.allowed_hosts.join(", ") ?? "127.0.0.1:8080"}
+                  rows={2}
+                  defaultValue={job?.target.allowed_hosts.join("\n") ?? "127.0.0.1:8080"}
                   required
                 />
               </Field>
@@ -430,14 +433,24 @@ export function ExperimentConfigSheet({
                 <span>인증 헤더 선언 (`auth_header`)</span>
               </label>
               {useAuthHeader && (
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
-                    <FieldLabel className="text-xs">헤더 이름 (`name`)</FieldLabel>
-                    <Input name="auth_name" defaultValue={job?.auth_header?.name ?? "Authorization"} required />
+                    <FieldLabel htmlFor={`${formId}-auth-name`} className="text-xs">
+                      헤더 이름 (`name`)
+                    </FieldLabel>
+                    <Input
+                      id={`${formId}-auth-name`}
+                      name="auth_name"
+                      defaultValue={job?.auth_header?.name ?? "Authorization"}
+                      required
+                    />
                   </Field>
                   <Field>
-                    <FieldLabel className="text-xs">환경변수 이름 (`value_env`)</FieldLabel>
+                    <FieldLabel htmlFor={`${formId}-auth-env`} className="text-xs">
+                      환경변수 이름 (`value_env`)
+                    </FieldLabel>
                     <Input
+                      id={`${formId}-auth-env`}
                       name="auth_value_env"
                       defaultValue={job?.auth_header?.value_env ?? "LAB_AUTH_HEADER"}
                       required
@@ -456,20 +469,40 @@ export function ExperimentConfigSheet({
                 <span>파일 다운로드 탐색 프로필 (`file_download`)</span>
               </label>
               {useFileDownload && (
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
-                    <FieldLabel className="text-xs">target_path</FieldLabel>
-                    <Input name="fd_target_path" defaultValue={fd?.target_path ?? "/etc/passwd"} required />
-                  </Field>
-                  <Field>
-                    <FieldLabel className="text-xs">max_depth (1..6)</FieldLabel>
-                    <Input name="fd_max_depth" type="number" min="1" max="6" defaultValue={fd?.max_depth ?? 4} />
-                  </Field>
-                  <Field>
-                    <FieldLabel className="text-xs">expected_markers</FieldLabel>
+                    <FieldLabel htmlFor={`${formId}-fd-path`} className="text-xs">
+                      target_path
+                    </FieldLabel>
                     <Input
+                      id={`${formId}-fd-path`}
+                      name="fd_target_path"
+                      defaultValue={fd?.target_path ?? "/etc/passwd"}
+                      required
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor={`${formId}-fd-depth`} className="text-xs">
+                      max_depth (1..6)
+                    </FieldLabel>
+                    <Input
+                      id={`${formId}-fd-depth`}
+                      name="fd_max_depth"
+                      type="number"
+                      min="1"
+                      max="6"
+                      defaultValue={fd?.max_depth ?? 4}
+                    />
+                  </Field>
+                  <Field className="sm:col-span-2">
+                    <FieldLabel htmlFor={`${formId}-fd-markers`} className="text-xs">
+                      expected_markers (쉼표/줄바꿈)
+                    </FieldLabel>
+                    <Textarea
+                      id={`${formId}-fd-markers`}
                       name="fd_markers"
-                      defaultValue={Array.isArray(fd?.expected_markers) ? fd.expected_markers.join(", ") : ""}
+                      rows={2}
+                      defaultValue={Array.isArray(fd?.expected_markers) ? fd.expected_markers.join("\n") : ""}
                     />
                   </Field>
                 </div>
@@ -485,8 +518,11 @@ export function ExperimentConfigSheet({
                 <div className="grid gap-2">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Field>
-                      <FieldLabel className="text-xs">approval_url</FieldLabel>
+                      <FieldLabel htmlFor={`${formId}-sm-url`} className="text-xs">
+                        approval_url
+                      </FieldLabel>
                       <Input
+                        id={`${formId}-sm-url`}
                         name="sm_approval_url"
                         defaultValue={sm?.approval_url ?? "http://127.0.0.1:8080/*"}
                         required
@@ -503,18 +539,40 @@ export function ExperimentConfigSheet({
                       </label>
                     </div>
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <Field>
-                      <FieldLabel className="text-xs">max_requests</FieldLabel>
-                      <Input name="sm_max_requests" type="number" defaultValue={sm?.max_requests ?? 40} />
+                      <FieldLabel htmlFor={`${formId}-sm-requests`} className="text-xs">
+                        max_requests
+                      </FieldLabel>
+                      <Input
+                        id={`${formId}-sm-requests`}
+                        name="sm_max_requests"
+                        type="number"
+                        defaultValue={sm?.max_requests ?? 40}
+                      />
                     </Field>
                     <Field>
-                      <FieldLabel className="text-xs">timeout_s</FieldLabel>
-                      <Input name="sm_timeout_s" type="number" step="any" defaultValue={sm?.timeout_s ?? 540} />
+                      <FieldLabel htmlFor={`${formId}-sm-timeout`} className="text-xs">
+                        timeout_s
+                      </FieldLabel>
+                      <Input
+                        id={`${formId}-sm-timeout`}
+                        name="sm_timeout_s"
+                        type="number"
+                        step="any"
+                        defaultValue={sm?.timeout_s ?? 540}
+                      />
                     </Field>
                     <Field>
-                      <FieldLabel className="text-xs">max_calls</FieldLabel>
-                      <Input name="sm_max_calls" type="number" defaultValue={sm?.max_calls ?? 1} />
+                      <FieldLabel htmlFor={`${formId}-sm-calls`} className="text-xs">
+                        max_calls
+                      </FieldLabel>
+                      <Input
+                        id={`${formId}-sm-calls`}
+                        name="sm_max_calls"
+                        type="number"
+                        defaultValue={sm?.max_calls ?? 1}
+                      />
                     </Field>
                   </div>
                 </div>
@@ -539,10 +597,7 @@ export function ExperimentConfigSheet({
               <Field>
                 <FieldLabel htmlFor={`${formId}-criteria`}>criteria (JSON, 선택)</FieldLabel>
                 <label className="flex items-center gap-2 text-xs mb-1">
-                  <Checkbox
-                    checked={autoCriteria}
-                    onCheckedChange={(checked) => setAutoCriteria(checked === true)}
-                  />
+                  <Checkbox checked={autoCriteria} onCheckedChange={(checked) => setAutoCriteria(checked === true)} />
                   <span>기준 자동 생성 (auto_criteria)</span>
                 </label>
                 <Textarea
@@ -554,7 +609,8 @@ export function ExperimentConfigSheet({
                   placeholder='{"rules": [...]}'
                 />
                 <FieldDescription>
-                  `auto_criteria`를 켜면 실행 시 `evidence-inventory-v1` 기준을 자동 적용하며, 명시적 `criteria`는 함께 설정할 수 없습니다.
+                  `auto_criteria`를 켜면 실행 시 `evidence-inventory-v1` 기준을 자동 적용하며, 명시적 `criteria`는 함께
+                  설정할 수 없습니다.
                 </FieldDescription>
               </Field>
             </div>
