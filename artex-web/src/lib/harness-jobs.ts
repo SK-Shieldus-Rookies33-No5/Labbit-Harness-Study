@@ -1,5 +1,123 @@
 export type SafeId = string;
 
+const MAX_START_BYTES = 2 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 1024 * 1024;
+const START_SIZE_ERROR = "시작 요청 본문은 최대 2 MiB입니다.";
+const MAX_ATTACHMENTS = 20;
+const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
+const PDF_MEDIA_TYPE = "application/pdf";
+const PDF_HEADER = /%PDF-(?:1\.[0-7]|2\.0)(?![0-9])/;
+
+export interface HarnessAttachmentSummary {
+  name: string;
+  size_bytes: number;
+  id?: string;
+  media_type?: typeof PDF_MEDIA_TYPE;
+}
+
+type AttachmentInput =
+  | { name: string; text: string }
+  | { name: string; media_type: typeof PDF_MEDIA_TYPE; data_base64: string };
+export type HarnessAttachment = AttachmentInput & { size_bytes: number };
+
+export function parseAttachmentSummaries(value: unknown): HarnessAttachmentSummary[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_ATTACHMENTS) return null;
+  return value.every((item, index) =>
+    item && typeof item === "object" && typeof item.name === "string" &&
+    Number.isInteger(item.size_bytes) && item.size_bytes >= 0 && item.size_bytes <= MAX_ATTACHMENT_BYTES &&
+    (item.media_type === PDF_MEDIA_TYPE ? item.id === documentIdAt(index) :
+      item.id === undefined && item.media_type === undefined)
+  ) ? value : null;
+}
+
+export function documentIdAt(index: number): string {
+  return `d${String(index + 1).padStart(2, "0")}`;
+}
+
+function wireAttachment(file: HarnessAttachment): AttachmentInput {
+  return "text" in file
+    ? { name: file.name, text: file.text }
+    : { name: file.name, media_type: file.media_type, data_base64: file.data_base64 };
+}
+
+export function buildStartBody(requestId: string, files: HarnessAttachment[]): string {
+  const attachments = files.map(wireAttachment);
+  const body = JSON.stringify(
+    attachments.length ? { start_request_id: requestId, attachments } : { start_request_id: requestId },
+  );
+  if (byteLength(body) > MAX_START_BYTES) throw new RangeError(START_SIZE_ERROR);
+  return body;
+}
+
+function encodePdf(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  const size = 24 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += size) {
+    chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + size))));
+  }
+  return chunks.join("");
+}
+
+export async function readAttachments(
+  selected: HarnessAttachment[],
+  files: File[],
+): Promise<HarnessAttachment[]> {
+  if (selected.length + files.length > MAX_ATTACHMENTS) {
+    throw new RangeError("파일은 최대 20개까지 첨부할 수 있습니다.");
+  }
+  if (files.some((file) => file.size > MAX_ATTACHMENT_BYTES)) {
+    throw new RangeError("첨부 파일은 개당 최대 1 MiB입니다.");
+  }
+  const total = selected.reduce((size, file) => size + file.size_bytes, 0)
+    + files.reduce((size, file) => size + file.size, 0);
+  if (total > MAX_START_BYTES) throw new RangeError(START_SIZE_ERROR);
+
+  const candidates = await Promise.all(files.map(async (file) => {
+    if (
+      !file.name.trim() || file.name === "." || file.name === ".." || byteLength(file.name) > 255 ||
+      /[\\/\p{Cc}\p{Cf}\p{Cs}]/u.test(file.name) || /^[A-Za-z]:/.test(file.name)
+    ) {
+      throw new Error("첨부 파일 이름을 확인해 주세요.");
+    }
+    const header = new TextDecoder("latin1").decode(await file.slice(0, 1025).arrayBuffer());
+    const signature = PDF_HEADER.exec(header);
+    const isPdf = signature !== null && signature.index + signature[0].length <= 1024;
+    if (!isPdf && (file.type === PDF_MEDIA_TYPE || /\.pdf$/i.test(file.name))) {
+      throw new Error("PDF 파일의 형식을 확인해 주세요.");
+    }
+    return isPdf;
+  }));
+  const draftId = "req-000000000000000000000000";
+  const empty = files.map(({ name, size }, index): HarnessAttachment => candidates[index] ?
+    { name, size_bytes: size, media_type: PDF_MEDIA_TYPE, data_base64: "" } :
+    { name, size_bytes: size, text: "" });
+  const estimate = byteLength(buildStartBody(draftId, [...selected, ...empty])) +
+    files.reduce((sum, file, index) => sum + (candidates[index] ? 4 * Math.ceil(file.size / 3) : file.size), 0);
+  if (estimate > MAX_START_BYTES) throw new RangeError(START_SIZE_ERROR);
+
+  const next = [...selected];
+  for (const [index, file] of files.entries()) {
+    const { name, size } = file;
+    const bytes = await file.arrayBuffer();
+    if (candidates[index]) {
+      next.push({ name, size_bytes: size, media_type: PDF_MEDIA_TYPE, data_base64: encodePdf(new Uint8Array(bytes)) });
+      continue;
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      throw new Error("첨부 파일을 UTF-8 텍스트로 읽을 수 없습니다.");
+    }
+    if (text.includes("\0")) throw new Error("첨부 파일은 UTF-8 텍스트여야 합니다.");
+    next.push({ name, size_bytes: size, text });
+  }
+  // The request ID produced by createStartRequestId has a fixed wire length.
+  buildStartBody(draftId, next);
+  return next;
+}
+
 export interface HarnessProviderSummary {
   provider_id: string;
   schema_version: "provider-1";
@@ -170,12 +288,15 @@ export function onStartHttpResponse(
       jobId: state.jobId,
       startRequestId: state.startRequestId,
       runId: body.run_id,
-      replayed: body.idempotent_replay === true,
+      replayed: status === 200 || body.idempotent_replay === true,
     };
   }
-  if (status === 400 || status === 403 || status === 404) {
-    const err = body?.error as Record<string, unknown> | undefined;
-    const reason = typeof err?.message === "string" ? err.message : `시작이 거부되었습니다 (${status}).`;
+  const err = body?.error as Record<string, unknown> | undefined;
+  const pdf = pdfStartFailure(err?.code);
+  const isPdfError = typeof err?.code === "string" && err.code.startsWith("pdf_");
+  if (isPdfError ? status === pdf?.[0] : [400, 403, 404, 413, 415].includes(status)) {
+    const reason = pdf?.[1] ??
+      (typeof err?.message === "string" ? err.message : `시작이 거부되었습니다 (${status}).`);
     return {
       phase: "confirmed_not_created",
       jobId: state.jobId,
@@ -228,10 +349,10 @@ export function onLookupResponse(
       phase: "confirmed_not_created",
       jobId: state.jobId,
       startRequestId: state.startRequestId,
-      reason:
+      reason: pdfStartFailure(body.reason_code)?.[1] ?? (
         typeof body.reason_code === "string"
           ? `실행 시작 전 오류가 발생해 실행이 생성되지 않았습니다 (${body.reason_code}).`
-          : "실행 시작 전 오류가 발생해 실행이 생성되지 않았습니다.",
+          : "실행 시작 전 오류가 발생해 실행이 생성되지 않았습니다."),
     };
   }
   const err = body?.error as Record<string, unknown> | undefined;
@@ -245,6 +366,17 @@ export function onLookupResponse(
   }
   // Lookup failure (e.g. 500/502/503 or transport failure) is NEVER proof of non-creation.
   return state;
+}
+
+function pdfStartFailure(code: unknown): readonly [number, string] | undefined {
+  switch (code) {
+    case "pdf_unreadable": return [400, "PDF 구조를 읽을 수 없습니다."];
+    case "pdf_encrypted": return [400, "암호화되지 않은 PDF를 선택해 주세요."];
+    case "pdf_limit_exceeded": return [400, "PDF가 지원 한도를 초과했습니다."];
+    case "pdf_parser_unavailable": return [503, "PDF 판독기를 사용할 수 없습니다."];
+    case "pdf_parser_busy": return [503, "PDF 판독기가 사용 중입니다. 잠시 후 새 실행을 시작해 주세요."];
+    case "pdf_parser_timeout": return [503, "PDF 판독 시간이 초과되었습니다. 잠시 후 새 실행을 시작해 주세요."];
+  }
 }
 
 export function resetForExplicitNewRun(state: StartFlowState): StartFlowState {

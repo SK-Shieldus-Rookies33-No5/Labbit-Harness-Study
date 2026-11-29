@@ -60,10 +60,14 @@ const HARNESS_GET_ROUTES = [
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions$`),
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown)$`),
 ];
-const HARNESS_POST_ROUTES = [/^\/providers$/, /^\/jobs$/, new RegExp(`^/jobs/${HARNESS_SAFE_ID}/start$`)];
+const HARNESS_START_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/start$`);
+const HARNESS_ANALYSIS_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/documents/d(?:0[1-9]|1[0-9]|20)/analyze$`);
+const HARNESS_POST_ROUTES = [/^\/providers$/, /^\/jobs$/, HARNESS_START_ROUTE, HARNESS_ANALYSIS_ROUTE];
 const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`)];
 const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`)];
 const MAX_HARNESS_BODY_BYTES = 65_536;
+const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
+const MAX_HARNESS_ANALYSIS_BYTES = 1024;
 const MAX_HARNESS_RESP_BYTES = 16 * 1024 * 1024;
 
 async function proxyHarnessApi(req, res, rawPath, query) {
@@ -125,12 +129,17 @@ async function proxyHarnessApi(req, res, rawPath, query) {
   const hasBody = isPost || isPut;
   const bodyChunks = [];
   if (hasBody) {
+    let maxBytes = MAX_HARNESS_BODY_BYTES;
+    if (isPost && HARNESS_START_ROUTE.test(endpoint)) maxBytes = MAX_HARNESS_START_BYTES;
+    if (isPost && HARNESS_ANALYSIS_ROUTE.test(endpoint)) maxBytes = MAX_HARNESS_ANALYSIS_BYTES;
+    const tooLarge = () => replyJsonError(
+      res, 413, "payload_too_large", "request body exceeds limit", { Connection: "close" },
+    );
+    if (Number(req.headers["content-length"]) > maxBytes) return tooLarge();
     let total = 0;
-    for await (const chunk of req) {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
       total += chunk.length;
-      if (total > MAX_HARNESS_BODY_BYTES) {
-        return replyJsonError(res, 413, "payload_too_large", "request body exceeds limit");
-      }
+      if (total > maxBytes) return tooLarge();
       bodyChunks.push(chunk);
     }
   }

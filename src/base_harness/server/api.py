@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from base_harness.documents import encode_documents
 from base_harness.engine import RunManager
 from base_harness.errors import (
     EngineError,
@@ -1087,23 +1088,13 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         raw_documents = payload.pop("documents", None)
         documents = None
         if raw_documents is not None:
-            if (
-                not isinstance(raw_documents, dict)
-                or len(raw_documents) > 20
-                or any(
-                    not isinstance(key, str)
-                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key)
-                    or not isinstance(value, str)
-                    or len(value.encode("utf-8")) > 1 << 20
-                    for key, value in raw_documents.items()
-                )
-            ):
+            documents = encode_documents(raw_documents)
+            if documents is None:
                 raise _HttpApiError(
                     HTTPStatus.BAD_REQUEST,
                     "invalid_documents",
                     "documents must map up to 20 IDs to UTF-8 text of at most 1 MiB",
                 )
-            documents = {key: value.encode("utf-8") for key, value in raw_documents.items()}
         spec, run_id, background = _parse_start_run(payload)
         self._require_not_shutting_down()
         snap = self.server.manager.start_run(
