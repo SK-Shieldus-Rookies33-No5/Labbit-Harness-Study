@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from secrets import token_bytes
@@ -121,10 +122,22 @@ from base_harness.tools.auth import (
 )
 from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
 from base_harness.tools.builtin.bola.candidates import record_candidates
+from base_harness.tools.builtin.bola.discovery_seed import (
+    AccountDiscoverySeedRegistry,
+    ApprovedSeedDetail,
+    ApprovedSeedList,
+    bola_discovery_seed_tools,
+)
 from base_harness.tools.builtin.bola.family_receipts import (
     BolaFamilyClaim,
     BolaFamilyReceiptRegistry,
     BolaFamilySourceReview,
+)
+from base_harness.tools.builtin.bola.inquiry_discovery import (
+    ApprovedInquiryFamily,
+    CompositeDiscoverySeedRegistry,
+    InquiryDiscoverySeedRegistry,
+    bola_inquiry_discovery_tools,
 )
 from base_harness.tools.builtin.bola.list_receipts import (
     BolaListClaim,
@@ -1781,6 +1794,8 @@ class Harness:
         run_list_registry: BolaListReceiptRegistry | None = None
         run_read_gate: BolaReadGate | None = None
         planner: Planner | None = None
+        discovery_grants: dict[tuple[str, str, str, str], datetime] = {}
+        run_discovery_registry: AccountDiscoverySeedRegistry | None = None
         operator_review_packets: dict[str, Path] = {}
         run_post_gate = self._bola_post_gate
         run_post_registry = self._observed_post_registry
@@ -1819,6 +1834,7 @@ class Harness:
             proxy_guard: DefaultPolicyGuard | None = None,
             commit_grant: Callable[[Callable[[], None]], bool] | None = None,
             review_details: Mapping[str, Any] | None = None,
+            permission_intents: Mapping[int, tuple[str, ...]] | None = None,
         ) -> bool:
             if permission_reviewer is None:
                 raise PermissionRequestDenied("reviewer_unavailable")
@@ -1886,6 +1902,9 @@ class Harness:
                             if request["tool"] == "bola_send_normal_post_preview"
                             else f"RUN-POST-EXACT-{uuid4().hex[:12]}"
                             if exact_query_post
+                            else f"RUN-GET-EXACT-{uuid4().hex[:12]}"
+                            if request["tool"] == "http_request"
+                            and request["method"] == "GET"
                             else f"RUN-{uuid4().hex[:12]}"
                         ),
                         tool=request["tool"],
@@ -1894,6 +1913,76 @@ class Harness:
                         max_calls=request["max_calls"],
                     )
                 )
+            all_pending_cases = (
+                getattr(planner, "pending_bola_cases", {}) if planner is not None else {}
+            ) or {}
+            mapped_ids = {
+                intent_id for ids in (permission_intents or {}).values()
+                for intent_id in ids
+            }
+            if all_pending_cases and permission_intents is None:
+                raise PermissionRequestDenied("bola_intent_mapping_missing")
+            pending_cases = {
+                intent_id: case for intent_id, case in all_pending_cases.items()
+                if intent_id in mapped_ids
+            }
+            case_requests: dict[str, dict[str, Approval]] = {}
+            if pending_cases:
+                if permission_intents is None:
+                    raise PermissionRequestDenied("bola_intent_mapping_missing")
+                if (
+                    set(permission_intents) != set(range(len(requests)))
+                    or any(
+                        any(identifier in pending_cases for identifier in ids)
+                        and (len(ids) != 1 or ids[0] not in pending_cases)
+                        for ids in permission_intents.values()
+                    )
+                ):
+                    raise PermissionRequestDenied("bola_intent_mapping_mismatch")
+                assigned: dict[tuple[str, str, str], str] = {}
+                for intent_id, case in pending_cases.items():
+                    if case.get("intent_id") != intent_id:
+                        raise PermissionRequestDenied("bola_intent_mapping_mismatch")
+                    indices = [
+                        index for index, ids in permission_intents.items()
+                        if intent_id in ids
+                    ]
+                    if not indices or any(
+                        permission_intents[index] != (intent_id,) for index in indices
+                    ):
+                        raise PermissionRequestDenied("bola_intent_mapping_mismatch")
+                    scoped = [requests[index] for index in indices]
+                    if any(
+                        item["tool"] != "http_request" or item["method"] != "GET"
+                        or "*" in item["url"]
+                        for item in scoped
+                    ):
+                        raise PermissionRequestDenied("bola_permission_mismatch")
+                    actual = {item["url"]: item["max_calls"] for item in scoped}
+                    kind = case.get("kind")
+                    if kind == "discovery":
+                        expected = case["exact_urls"]
+                    elif kind in {"read", "family_read"}:
+                        expected = {case["owner_url"]: 2, case["requester_url"]: 1}
+                    else:
+                        raise PermissionRequestDenied("bola_case_kind_invalid")
+                    if len(scoped) != len(expected) or actual != expected:
+                        raise PermissionRequestDenied("bola_permission_mismatch")
+                    for index in indices:
+                        key = (requests[index]["tool"], requests[index]["method"],
+                               requests[index]["url"])
+                        if key in assigned and assigned[key] != intent_id:
+                            raise PermissionRequestDenied("bola_permission_overlap")
+                        assigned[key] = intent_id
+                    case_requests[intent_id] = {
+                        proposals[index].url: proposals[index] for index in indices
+                    }
+                for index, request in enumerate(requests):
+                    key = (request["tool"], request["method"], request["url"])
+                    if key in assigned and permission_intents.get(index) != (
+                        assigned[key],
+                    ):
+                        raise PermissionRequestDenied("bola_permission_overlap")
             try:
                 accepts_details = len(inspect.signature(permission_reviewer).parameters) >= 2
             except (TypeError, ValueError):
@@ -1913,11 +2002,23 @@ class Harness:
                 getattr(planner, "pending_family_read_case", None)
                 if planner is not None else None
             )
-            if read_case is not None and family_case is not None:
+            if not all_pending_cases and read_case is not None and family_case is not None:
                 raise PermissionRequestDenied("read_case_ambiguous")
+            discovery_case = (
+                getattr(planner, "pending_discovery_case", None)
+                if planner is not None else None
+            )
+            if not all_pending_cases and discovery_case is not None:
+                expected = discovery_case["exact_urls"]
+                actual = {request["url"]: request["max_calls"] for request in requests}
+                if (len(requests) != len(expected) or actual != expected
+                        or not all(request["tool"] == "http_request"
+                                   and request["method"] == "GET"
+                                   for request in requests)):
+                    raise PermissionRequestDenied("discovery_permission_mismatch")
             expected_read_calls: dict[str, int] | None = None
             active_read_case = read_case or family_case
-            if active_read_case is not None:
+            if not all_pending_cases and active_read_case is not None:
                 expected_read_calls = {
                     active_read_case["owner_url"]: 2,
                     active_read_case["requester_url"]: 1,
@@ -1933,7 +2034,92 @@ class Harness:
                 # PermissionWindow.commit invokes this callback only while the
                 # review window is still open. Claiming here leaves both receipts
                 # unspent when a late approval cannot be committed.
-                if read_case is not None and expected_read_calls is not None:
+                if pending_cases:
+                    for intent_id, case in pending_cases.items():
+                        approvals_by_url = case_requests[intent_id]
+                        if case["kind"] == "read":
+                            if run_list_registry is None:
+                                raise PermissionRequestDenied("read_receipt_unavailable")
+                            calls = {
+                                case["owner_url"]: 2, case["requester_url"]: 1,
+                            }
+                            owner_approval = approvals_by_url[case["owner_url"]]
+                            grants = tuple(
+                                (url, approvals_by_url[url].method,
+                                 approvals_by_url[url].max_calls,
+                                 approvals_by_url[url].approval_ref)
+                                for url in (case["owner_url"], case["requester_url"])
+                            )
+                            try:
+                                claim = run_list_registry.claim_pair(
+                                    case["run_id"], case["candidate_id"], intent_id,
+                                    owner_approval.approval_ref, case["template"],
+                                    case["owner_receipt_id"],
+                                    case["requester_receipt_id"], calls, grants,
+                                )
+                            except ValueError as exc:
+                                raise PermissionRequestDenied(
+                                    "read_receipt_unavailable"
+                                ) from exc
+                            if claim is None:
+                                raise PermissionRequestDenied("read_receipt_unavailable")
+                            with suppress(OSError):
+                                packet_path = _write_bola_operator_review_packet(
+                                    run_dir, claim, run_list_registry, case["template"]
+                                )
+                                if packet_path is not None:
+                                    operator_review_packets[intent_id] = packet_path
+                        elif case["kind"] == "family_read":
+                            owner = run_family_registry.receipt(case["owner_receipt_id"])
+                            requester = run_family_registry.receipt(
+                                case["requester_receipt_id"]
+                            )
+                            source = run_family_registry.source_for_candidate(
+                                case["run_id"], case["candidate_id"]
+                            )
+                            if (
+                                owner is None or requester is None or source is None
+                                or source.review is None
+                                or owner.account_id != case["owner_account_id"]
+                                or requester.account_id != case["requester_account_id"]
+                                or owner.family != case["family"]
+                                or requester.family != case["family"]
+                                or source.reviewed_read_ref != case["reviewed_read_ref"]
+                                or source.route_template != case["template"]
+                            ):
+                                raise PermissionRequestDenied(
+                                    "family_read_receipt_unavailable"
+                                )
+                            grants = tuple(
+                                (url, approvals_by_url[url].method,
+                                 approvals_by_url[url].max_calls,
+                                 approvals_by_url[url].approval_ref)
+                                for url in (case["owner_url"], case["requester_url"])
+                            )
+                            try:
+                                claim = run_family_registry.claim_pair(
+                                    case["run_id"], case["candidate_id"], intent_id,
+                                    case["owner_receipt_id"],
+                                    case["requester_receipt_id"], grants,
+                                )
+                            except ValueError as exc:
+                                raise PermissionRequestDenied(
+                                    "family_read_receipt_unavailable"
+                                ) from exc
+                            if not isinstance(claim, BolaFamilyClaim):
+                                raise PermissionRequestDenied(
+                                    "family_read_receipt_unavailable"
+                                )
+                            with suppress(OSError):
+                                packet_path = _write_bola_family_review_packet(
+                                    run_dir, claim, run_family_registry
+                                )
+                                if packet_path is not None:
+                                    operator_review_packets[intent_id] = packet_path
+                elif (
+                    not all_pending_cases and read_case is not None
+                    and expected_read_calls is not None
+                ):
                     assert run_list_registry is not None
                     approvals_by_url = {approval.url: approval for approval in proposals}
                     owner_approval = approvals_by_url[read_case["owner_url"]]
@@ -1960,7 +2146,10 @@ class Harness:
                         )
                         if packet_path is not None:
                             operator_review_packets[claim.intent_id] = packet_path
-                elif family_case is not None and expected_read_calls is not None:
+                elif (
+                    not all_pending_cases and family_case is not None
+                    and expected_read_calls is not None
+                ):
                     owner = run_family_registry.receipt(family_case["owner_receipt_id"])
                     requester = run_family_registry.receipt(
                         family_case["requester_receipt_id"]
@@ -2003,13 +2192,38 @@ class Harness:
                         )
                         if packet_path is not None:
                             operator_review_packets[family_claim.intent_id] = packet_path
-                for approval in proposals:
+                for approval_index, approval in enumerate(proposals):
+                    mapped_intents = (
+                        permission_intents.get(approval_index, ())
+                        if permission_intents is not None else ()
+                    )
+                    bound_intent = mapped_intents[0] if len(mapped_intents) == 1 else ""
                     if approval.tool in {
                         "http_send", "browser_login", "bola_send_normal_post_preview",
                     }:
-                        guard.grant_approval(approval)
+                        guard.grant_approval(approval, intent_id=bound_intent)
                     else:
-                        guard.grant_http_permission(approval)
+                        guard.grant_http_permission(
+                            approval, intent_id=bound_intent,
+                        )
+                    if pending_cases and approval.tool == "http_request":
+                        for intent_id, case in pending_cases.items():
+                            if (
+                                case["kind"] == "discovery"
+                                and approval.url in case_requests[intent_id]
+                            ):
+                                discovery_grants[(
+                                    intent_id, approval.method, approval.url,
+                                    approval.approval_ref,
+                                )] = datetime.now(UTC)
+                    elif (
+                        not all_pending_cases and discovery_case is not None
+                        and approval.tool == "http_request"
+                    ):
+                        discovery_grants[(
+                            discovery_case["intent_id"], approval.method,
+                            approval.url, approval.approval_ref,
+                        )] = datetime.now(UTC)
                     if proxy_guard is not None and approval.tool in {
                         "http_send", "bola_send_normal_post_preview",
                     }:
@@ -2019,7 +2233,7 @@ class Harness:
                                 2 if approval.tool == "bola_send_normal_post_preview"
                                 else approval.max_calls
                             ),
-                        ))
+                        ), intent_id=bound_intent)
 
             if commit_grant is not None:
                 if not commit_grant(grant_all):
@@ -2040,6 +2254,13 @@ class Harness:
             run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
             run_guard = DefaultPolicyGuard(
                 scoped_policy, require_http_permissions=permission_reviewer is not None
+            )
+            run_guard.set_worker_intent_resolver(
+                lambda worker_run_id: (
+                    binding[1] if (binding := run_store.get_worker_binding(
+                        worker_run_id
+                    )) is not None else None
+                )
             )
             run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
             planner = Planner(
@@ -2069,7 +2290,9 @@ class Harness:
                 worker=worker,
                 model_capture=capture,
                 planner_executor=run_executor,
-                permission_gate=lambda requests: permission_gate(requests, run_guard),
+                permission_gate=lambda requests, mapping=None: permission_gate(
+                    requests, run_guard, permission_intents=mapping,
+                ),
                 permission_recovery_gate=lambda requests, commit, details: permission_gate(
                     requests, run_guard, commit_grant=commit, review_details=details
                 ),
@@ -2089,6 +2312,103 @@ class Harness:
             ),
             transaction_store=run_store,
         )
+
+        def discovery_approval_lookup(
+            root_run_id: str, worker_run_id: str, method: str,
+            exact_url: str, approval_ref: str,
+        ) -> datetime | None:
+            binding = run_store.get_worker_binding(worker_run_id)
+            if binding is None or binding[0] != root_run_id:
+                return None
+            return discovery_grants.get((binding[1], method, exact_url, approval_ref))
+
+        run_discovery_registry = AccountDiscoverySeedRegistry(
+            run_store, run_auth_store, discovery_approval_lookup,
+            db_path=run_dir / "bola_discovery_seeds.sqlite3",
+        )
+        run_inquiry_registry = InquiryDiscoverySeedRegistry(
+            run_store, run_auth_store, discovery_approval_lookup,
+            db_path=run_dir / "bola_inquiry_seeds.sqlite3",
+        )
+        combined_discovery_registry = CompositeDiscoverySeedRegistry(
+            run_discovery_registry, run_inquiry_registry,
+        )
+
+        def discovery_list_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedSeedList | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] != "list"
+                    or binding[1] != phase["intent_id"]
+                    or args.get("account_id") not in phase["accounts"]
+                    or args.get("js_source_worker_run_id")
+                    != phase["lead"].source_worker_run_id
+                    or args.get("js_transaction_id")
+                    != phase["lead"].source_transaction_id):
+                return None
+            origin = phase["origin"]
+            refs = {}
+            for path in ("/api/users/me", "/api/accounts"):
+                matching = [ref for intent, method, url, ref in discovery_grants
+                            if intent == binding[1] and method == "GET"
+                            and url == origin + path]
+                if len(matching) != 1:
+                    return None
+                refs[path] = matching[0]
+            try:
+                return ApprovedSeedList(
+                    root_run_id=binding[0], worker_run_id=context.run_id,
+                    account_id=args["account_id"],
+                    auth_context_id=args["auth_context_id"],
+                    js_source_worker_run_id=args["js_source_worker_run_id"],
+                    js_transaction_id=args["js_transaction_id"],
+                    identity_transaction_id=args["identity_transaction_id"],
+                    list_transaction_id=args["list_transaction_id"],
+                    identity_approval_ref=refs["/api/users/me"],
+                    list_approval_ref=refs["/api/accounts"],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        def discovery_detail_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedSeedDetail | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] not in {"detail", "transactions"}
+                    or binding[1] != phase["intent_id"]
+                    or args.get("receipt_id") not in phase.get("receipt_ids", (
+                        phase.get("receipt_id"),
+                    ))):
+                return None
+            if phase["phase"] == "transactions":
+                receipt = run_discovery_registry.get_list_receipt(args["receipt_id"])
+                if receipt is None:
+                    return None
+                exact_url = receipt.transactions_url
+            else:
+                exact_url = next(iter(phase["exact_urls"]))
+            matching = [ref for intent, method, url, ref in discovery_grants
+                        if intent == binding[1] and method == "GET" and url == exact_url]
+            if len(matching) != 1:
+                return None
+            try:
+                return ApprovedSeedDetail(
+                    receipt_id=args["receipt_id"], worker_run_id=context.run_id,
+                    detail_transaction_id=args["detail_transaction_id"],
+                    detail_approval_ref=matching[0],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        discovery_tools = bola_discovery_seed_tools(
+            run_discovery_registry, discovery_list_review, discovery_detail_review,
+        )
         trusted_principal_binder: Callable[..., bool] | None = None
         if self._operator_trusted_principal_binder is not None:
             trusted_principal_binder = self._operator_trusted_principal_binder(
@@ -2103,6 +2423,89 @@ class Harness:
             run_store, run_auth_store,
             source_reviewer=self._operator_family_source_reviewer,
             db_path=run_dir / "bola_family_receipts.sqlite3",
+        )
+
+        def inquiry_list_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedSeedList | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] != "inquiry_list"
+                    or binding[1] != phase["intent_id"]
+                    or args.get("account_id") not in phase["accounts"]
+                    or args.get("js_source_worker_run_id")
+                    != phase["lead"].source_worker_run_id
+                    or args.get("js_transaction_id")
+                    != phase["lead"].source_transaction_id):
+                return None
+            origin = phase["origin"]
+            refs = {}
+            for path in ("/api/users/me", "/api/inquiries"):
+                matching = [ref for intent, method, url, ref in discovery_grants
+                            if intent == binding[1] and method == "GET"
+                            and url == origin + path]
+                if len(matching) != 1:
+                    return None
+                refs[path] = matching[0]
+            try:
+                return ApprovedSeedList(
+                    root_run_id=binding[0], worker_run_id=context.run_id,
+                    account_id=args["account_id"],
+                    auth_context_id=args["auth_context_id"],
+                    js_source_worker_run_id=args["js_source_worker_run_id"],
+                    js_transaction_id=args["js_transaction_id"],
+                    identity_transaction_id=args["identity_transaction_id"],
+                    list_transaction_id=args["list_transaction_id"],
+                    identity_approval_ref=refs["/api/users/me"],
+                    list_approval_ref=refs["/api/inquiries"],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        def inquiry_family_review(
+            args: dict[str, Any], context: ToolContext,
+        ) -> ApprovedInquiryFamily | None:
+            binding = run_store.get_worker_binding(context.run_id)
+            phase = planner.pending_discovery_case if planner is not None else None
+            if (binding is None or binding[0] != run_dir.name
+                    or phase is None or phase["phase"] != "inquiry_family"
+                    or binding[1] != phase["intent_id"]
+                    or args.get("receipt_id") != phase["receipt_id"]):
+                return None
+            receipt = run_inquiry_registry.get_list_receipt(args["receipt_id"])
+            if receipt is None:
+                return None
+            refs = {}
+            for url in (
+                receipt.origin + "/api/users/me",
+                receipt.origin + "/api/inquiries",
+                receipt.detail_url,
+            ):
+                matching = [ref for intent, method, exact_url, ref in discovery_grants
+                            if intent == binding[1] and method == "GET" and exact_url == url]
+                if len(matching) != 1:
+                    return None
+                refs[url] = matching[0]
+            try:
+                return ApprovedInquiryFamily(
+                    receipt_id=receipt.receipt_id, worker_run_id=context.run_id,
+                    identity_transaction_id=args["identity_transaction_id"],
+                    list_transaction_id=args["list_transaction_id"],
+                    detail_transaction_id=args["detail_transaction_id"],
+                    identity_approval_ref=refs[receipt.origin + "/api/users/me"],
+                    list_approval_ref=refs[receipt.origin + "/api/inquiries"],
+                    detail_approval_ref=refs[receipt.detail_url],
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            except (KeyError, TypeError):
+                return None
+
+        discovery_tools += bola_inquiry_discovery_tools(
+            run_inquiry_registry, inquiry_list_review,
+            lambda _args, _context: None,
+            run_family_registry, inquiry_family_review,
         )
         run_read_gate = BolaReadGate(
             run_store, run_auth_store, run_list_registry,
@@ -2249,6 +2652,13 @@ class Harness:
         run_guard = DefaultPolicyGuard(
             scoped_policy, require_http_permissions=permission_reviewer is not None
         )
+        run_guard.set_worker_intent_resolver(
+            lambda worker_run_id: (
+                binding[1] if (binding := run_store.get_worker_binding(
+                    worker_run_id
+                )) is not None else None
+            )
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
@@ -2262,6 +2672,7 @@ class Harness:
                 normal_flow_tool=normal_flow_tool,
                 preview_sender_tool=preview_sender_tool,
                 post_preview_sender_tool=post_preview_sender_tool,
+                discovery_seed_tools=discovery_tools,
                 bola_post_gate=run_post_gate,
                 observed_post_registry=run_post_registry,
                 observed_post_guard=run_guard,
@@ -2287,6 +2698,8 @@ class Harness:
             loop_limits=self._config.loop,
             bola_list_registry=run_list_registry,
             bola_family_registry=run_family_registry,
+            bola_discovery_registry=combined_discovery_registry,
+            auth_store=run_auth_store,
             operator_family_role_provider=self._operator_family_role_provider,
         )
 
@@ -2325,6 +2738,7 @@ class Harness:
             observed_post_gate=run_post_gate,
             bola_list_registry=run_list_registry,
             bola_family_registry=run_family_registry,
+            bola_discovery_registry=combined_discovery_registry,
             bola_read_gate=run_read_gate,
             source_pin_callback=(
                 pin_observed_sources
@@ -2348,6 +2762,13 @@ class Harness:
                 if effective_proxy:
                     proxy_policy = _proxy_policy(scoped_policy)
                     proxy_guard = DefaultPolicyGuard(proxy_policy)
+                    proxy_guard.set_worker_intent_resolver(
+                        lambda worker_run_id: (
+                            binding[1] if (binding := run_store.get_worker_binding(
+                                worker_run_id
+                            )) is not None else None
+                        )
+                    )
                     proxy_server = HttpForwardProxy(
                         traffic_store,
                         policy=proxy_policy,
@@ -2400,7 +2821,9 @@ class Harness:
             worker=worker,
             model_capture=capture,
             planner_executor=run_executor,
-            permission_gate=lambda requests: permission_gate(requests, run_guard, proxy_guard),
+            permission_gate=lambda requests, mapping=None: permission_gate(
+                requests, run_guard, proxy_guard, permission_intents=mapping,
+            ),
             permission_recovery_gate=lambda requests, commit, details: permission_gate(
                 requests, run_guard, proxy_guard, commit, details
             ),
@@ -3040,6 +3463,7 @@ class _LoopIntentWorker:
         observed_post_gate: BolaPostGate | None = None,
         bola_list_registry: BolaListReceiptRegistry | None = None,
         bola_family_registry: BolaFamilyReceiptRegistry | None = None,
+        bola_discovery_registry: AccountDiscoverySeedRegistry | None = None,
         bola_read_gate: BolaReadGate | None = None,
     ) -> None:
         self._snapshot = snapshot
@@ -3063,6 +3487,7 @@ class _LoopIntentWorker:
         self._observed_post_gate = observed_post_gate
         self._bola_list_registry = bola_list_registry
         self._bola_family_registry = bola_family_registry
+        self._bola_discovery_registry = bola_discovery_registry
         self._bola_read_gate = bola_read_gate
 
     def enable_operator_php_session(self, origin: str) -> None:
@@ -3214,6 +3639,10 @@ class _LoopIntentWorker:
                 tx_id for tx_id in masked_transactions
                 if self._store.normal_preview_source_status(worker_run_id, tx_id) is True
             )
+            eligible_discovery_get_ids = (
+                self._bola_discovery_registry.eligible_ids(worker_run_id)
+                if self._bola_discovery_registry is not None else frozenset()
+            )
         finally:
             if self._bola_list_registry is not None:
                 self._bola_list_registry.clear_selected_candidate(worker_run_id)
@@ -3244,6 +3673,7 @@ class _LoopIntentWorker:
             records=sink.records,
             masked_transactions=masked_transactions,
             eligible_normal_get_ids=eligible_normal_get_ids,
+            eligible_discovery_get_ids=eligible_discovery_get_ids,
             surface_maps=sink.xss_surface_maps,
             api_inventories=sink.api_inventories,
             api_inventory_failures=sink.api_inventory_failures,
@@ -3457,6 +3887,7 @@ def _extract_bola_api_candidates(
     intent: IntentTask,
     worker_run_id: str,
     eligible_normal_get_ids: frozenset[str] = frozenset(),
+    eligible_discovery_get_ids: frozenset[str] = frozenset(),
 ) -> tuple[tuple[BolaApiCandidate, ...], int]:
     """Keep bounded API leads only when a saved capture backs inventory provenance."""
     if policy is None:
@@ -3473,7 +3904,11 @@ def _extract_bola_api_candidates(
     # Keep the existing global cap while ensuring newly admitted POST leads cannot
     # crowd out previously covered GET routes, even across separate inventory calls.
     inventory_rows.sort(key=lambda item: item[1].get("method") != "GET")
-    for transaction_id in sorted(eligible_normal_get_ids):
+    for transaction_id in sorted(eligible_normal_get_ids | eligible_discovery_get_ids):
+        source_kind = (
+            "approved_discovery_get"
+            if transaction_id in eligible_discovery_get_ids else "observed_get"
+        )
         record = masked_transactions.get(transaction_id)
         if not isinstance(record, dict):
             continue
@@ -3534,7 +3969,7 @@ def _extract_bola_api_candidates(
                 continue
             found[candidate_id] = BolaApiCandidate(
                 candidate_id=candidate_id, method="GET", url=template_url,
-                source_kind="observed_get", source_intent_id=intent.id,
+                source_kind=source_kind, source_intent_id=intent.id,
                 source_worker_run_id=worker_run_id, source_call_id=transaction_id,
                 source_transaction_id=transaction_id, location="path",
                 selector_json=selector_json, original_id=original,
@@ -3791,7 +4226,11 @@ def _bola_read_verifications(
                 break
             urls.append(url)
         if len(urls) == len(ids):
-            verified.append(BolaReadVerification(call_id, tuple(ids), tuple(urls)))
+            case_id = args.get("case_id")
+            if isinstance(case_id, str) and case_id:
+                verified.append(BolaReadVerification(
+                    call_id, tuple(ids), tuple(urls), case_id,
+                ))
     return tuple(verified)
 
 
@@ -3936,6 +4375,7 @@ def _summarize_worker(
     records: list[dict[str, Any]],
     masked_transactions: dict[str, dict[str, Any]],
     eligible_normal_get_ids: frozenset[str] = frozenset(),
+    eligible_discovery_get_ids: frozenset[str] = frozenset(),
     surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
     api_inventories: Sequence[tuple[str, dict[str, Any]]] = (),
     api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
@@ -4005,6 +4445,7 @@ def _summarize_worker(
     bola_candidates, bola_candidate_omitted_count = _extract_bola_api_candidates(
         api_inventories, masked_transactions, candidate_policy, intent, worker_run_id,
         eligible_normal_get_ids,
+        eligible_discovery_get_ids,
     )
     observed_js_captures = tuple(
         BolaJsCapture(transaction_id, url)

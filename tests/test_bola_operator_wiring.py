@@ -98,6 +98,158 @@ def test_family_registry_has_no_unreviewed_case_by_default(tmp_path):
     assert engine._worker._observed_post_gate._on_completed_dispatch is None
 
 
+def test_two_discovery_candidates_receive_distinct_exact_get_grants(tmp_path):
+    engine = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        ),
+        model=ScriptedClient([]),
+    )._build_engine(
+        ObjectiveSpec("Check BOLA"), tmp_path, planner_model=None,
+        revalidator=None, exporter=None,
+        permission_reviewer=lambda _requests: True,
+    )
+    routes = {
+        "intent-a": "https://bank.test/api/cards/A1",
+        "intent-b": "https://bank.test/api/inquiries/B2",
+    }
+    engine._planner.pending_bola_cases = {
+        intent_id: {"kind": "discovery", "intent_id": intent_id,
+                    "exact_urls": {url: 1}}
+        for intent_id, url in routes.items()
+    }
+    requests = tuple(
+        {"tool": "http_request", "method": "GET", "url": url, "max_calls": 1}
+        for url in routes.values()
+    )
+    mapping = {0: ("intent-a",), 1: ("intent-b",)}
+    guard = engine._worker._executor.guard
+    guard.set_worker_intent_resolver({"worker-a": "intent-a", "worker-b": "intent-b"}.get)
+    assert engine._permission_gate(requests, mapping)
+    read = engine._worker._registry.get("http_request")
+    assert guard.check(read, {"method": "GET", "url": routes["intent-a"]},
+                       worker_run_id="worker-a").allowed
+    assert not guard.check(read, {
+        "method": "GET", "url": routes["intent-a"] + "?extra=1",
+    }, worker_run_id="worker-a").allowed
+    assert not guard.check(read, {"method": "GET", "url": routes["intent-a"]},
+                           worker_run_id="worker-b").allowed
+    assert guard.check(read, {"method": "GET", "url": routes["intent-b"]},
+                       worker_run_id="worker-b").allowed
+
+
+def test_two_candidates_cannot_share_one_exact_get_grant(tmp_path):
+    engine = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        ), model=ScriptedClient([]),
+    )._build_engine(
+        ObjectiveSpec("Check BOLA"), tmp_path, planner_model=None,
+        revalidator=None, exporter=None,
+        permission_reviewer=lambda _requests: True,
+    )
+    url = "https://bank.test/api/items/1"
+    engine._planner.pending_bola_cases = {
+        intent_id: {"kind": "discovery", "intent_id": intent_id,
+                    "exact_urls": {url: 1}}
+        for intent_id in ("intent-a", "intent-b")
+    }
+    requests = (
+        {"tool": "http_request", "method": "GET", "url": url, "max_calls": 1},
+        {"tool": "http_request", "method": "GET", "url": url, "max_calls": 1},
+    )
+    with pytest.raises(PermissionRequestDenied, match="bola_permission_overlap"):
+        engine._permission_gate(requests, {0: ("intent-a",), 1: ("intent-b",)})
+
+
+def test_family_candidate_denial_preserves_other_receipts_and_claims_once(
+    tmp_path, monkeypatch,
+):
+    cases = {}
+    receipts = {}
+    sources = {}
+    for suffix in ("a", "b"):
+        template = f"https://bank.test/api/{suffix}/{{object}}"
+        owner_url = f"https://bank.test/api/{suffix}/A1"
+        requester_url = f"https://bank.test/api/{suffix}/B2"
+        cases[f"intent-{suffix}"] = {
+            "kind": "family_read", "intent_id": f"intent-{suffix}",
+            "run_id": tmp_path.name, "candidate_id": f"candidate-{suffix}",
+            "template": template, "family": suffix,
+            "owner_receipt_id": f"owner-{suffix}",
+            "requester_receipt_id": f"requester-{suffix}",
+            "owner_url": owner_url, "requester_url": requester_url,
+            "owner_account_id": "owner", "requester_account_id": "requester",
+            "reviewed_read_ref": f"review-{suffix}",
+        }
+        receipts[f"owner-{suffix}"] = SimpleNamespace(account_id="owner", family=suffix)
+        receipts[f"requester-{suffix}"] = SimpleNamespace(
+            account_id="requester", family=suffix,
+        )
+        sources[f"candidate-{suffix}"] = SimpleNamespace(
+            review=SimpleNamespace(), reviewed_read_ref=f"review-{suffix}",
+            route_template=template,
+        )
+    monkeypatch.setattr(
+        BolaFamilyReceiptRegistry, "receipt",
+        lambda _self, receipt_id: receipts.get(receipt_id),
+    )
+    monkeypatch.setattr(
+        BolaFamilyReceiptRegistry, "source_for_candidate",
+        lambda _self, _run_id, candidate_id: sources.get(candidate_id),
+    )
+    claimed = set()
+    def claim_pair(_self, run_id, candidate_id, intent_id, owner_id, requester_id, grants):
+        if intent_id in claimed:
+            raise ValueError("receipt already claimed")
+        claimed.add(intent_id)
+        case = cases[intent_id]
+        return BolaFamilyClaim(
+            run_id, candidate_id, case["family"], intent_id, owner_id, requester_id,
+            case["owner_url"], case["requester_url"], "ctx-a", "ctx-b", "snap-a",
+            "snap-b", "A1", "B2", case["template"], grants,
+        )
+    monkeypatch.setattr(BolaFamilyReceiptRegistry, "claim_pair", claim_pair)
+    monkeypatch.setattr(
+        "base_harness.app._write_bola_family_review_packet",
+        lambda *_args: None,
+    )
+    engine = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        ), model=ScriptedClient([]),
+    )._build_engine(
+        ObjectiveSpec("Check BOLA"), tmp_path, planner_model=None,
+        revalidator=None, exporter=None,
+        permission_reviewer=lambda approvals: not any(
+            "/api/a/" in item.url for item in approvals
+        ),
+    )
+    engine._planner.pending_bola_cases = cases
+    def proposal(intent_id):
+        case = cases[intent_id]
+        return (
+            {"tool": "http_request", "method": "GET",
+             "url": case["owner_url"], "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": case["requester_url"], "max_calls": 1},
+        )
+    with pytest.raises(PermissionRequestDenied, match="reviewer_declined"):
+        engine._permission_gate(proposal("intent-a"),
+                                {0: ("intent-a",), 1: ("intent-a",)})
+    assert claimed == set()
+    assert engine._permission_gate(proposal("intent-b"),
+                                   {0: ("intent-b",), 1: ("intent-b",)})
+    assert claimed == {"intent-b"}
+    with pytest.raises(PermissionRequestDenied, match="family_read_receipt_unavailable"):
+        engine._permission_gate(proposal("intent-b"),
+                                {0: ("intent-b",), 1: ("intent-b",)})
+    assert claimed == {"intent-b"}
+
+
 def test_family_exact_permission_commit_requires_bound_roles(tmp_path, monkeypatch):
     calls = []
     candidate = "family-candidate"

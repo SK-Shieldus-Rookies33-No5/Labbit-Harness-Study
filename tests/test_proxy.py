@@ -221,6 +221,164 @@ def _unused_local_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _trusted_proxy_request(
+    proxy: HttpForwardProxy, client: httpx.Client, method: str, url: str,
+    headers: dict[str, str], body: bytes = b"",
+) -> httpx.Response:
+    request = client.build_request(method, url, headers=headers, content=body)
+    digest = prepared_request_digest(
+        request.method, str(request.url), request.headers.multi_items(), request.content,
+    )
+    request.headers["X-Harness-Binding-Ticket"] = proxy.register_binding_ticket(
+        headers[CORRELATION_HEADER_WORKER_RUN_ID],
+        headers[CORRELATION_HEADER_TRANSACTION_ID], method, str(request.url), digest,
+        headers[CORRELATION_HEADER_RUN_ID],
+        headers.get(CORRELATION_HEADER_INTENT_ID, ""),
+    )
+    return client.send(request)
+
+
+def test_bound_post_proxy_requires_one_use_sender_ticket(tmp_path: Path) -> None:
+    body = b'{"note":"test"}'
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "binding.sqlite3") as store,
+    ):
+        url = f"http://{authority}/api/alias"
+        guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=(authority,)))
+        guard.set_worker_intent_resolver({
+            "worker-a": "intent-a", "worker-b": "intent-b",
+        }.get)
+        guard.grant_approval(
+            Approval("POST-A", "http_proxy", "POST", url, max_calls=2),
+            intent_id="intent-a",
+        )
+        with HttpForwardProxy(
+            store, allowed_hosts=(authority,), guard=guard,
+        ) as proxy, httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+            def prepared(worker_id: str, transaction_id: str) -> httpx.Request:
+                return client.build_request(
+                    "POST", url, content=body,
+                    headers={
+                        CORRELATION_HEADER_RUN_ID: "run",
+                        CORRELATION_HEADER_WORKER_RUN_ID: worker_id,
+                        CORRELATION_HEADER_TRANSACTION_ID: transaction_id,
+                        "Content-Type": "application/json",
+                    },
+                )
+
+            # A client-controlled worker header alone cannot spend A's grant.
+            assert client.send(prepared("worker-a", "spoof")).status_code == 403
+            assert upstream.requests == []
+
+            request = prepared("worker-a", "valid")
+            digest = prepared_request_digest(
+                request.method, str(request.url),
+                request.headers.multi_items(), request.content,
+            )
+            ticket = proxy.register_binding_ticket(
+                "worker-a", "valid", "POST", url, digest, "run", "",
+            )
+            request.headers["X-Harness-Binding-Ticket"] = ticket
+            assert client.send(request).status_code == 200
+            assert len(upstream.requests) == 1
+            assert client.send(request).status_code == 403  # replay
+
+            cross = prepared("worker-b", "cross")
+            cross_digest = prepared_request_digest(
+                cross.method, str(cross.url),
+                cross.headers.multi_items(), cross.content,
+            )
+            cross.headers["X-Harness-Binding-Ticket"] = proxy.register_binding_ticket(
+                "worker-a", "cross", "POST", url, cross_digest, "run", "",
+            )
+            assert client.send(cross).status_code == 403
+            wrong_run = prepared("worker-a", "wrong-run")
+            wrong_run_digest = prepared_request_digest(
+                wrong_run.method, str(wrong_run.url),
+                wrong_run.headers.multi_items(), wrong_run.content,
+            )
+            wrong_run.headers["X-Harness-Binding-Ticket"] = proxy.register_binding_ticket(
+                "worker-a", "wrong-run", "POST", url, wrong_run_digest,
+                "different-run", "",
+            )
+            assert client.send(wrong_run).status_code == 403
+            assert len(upstream.requests) == 1
+
+
+def test_http_sender_registers_bound_post_ticket_before_proxy_dispatch(
+    tmp_path: Path,
+) -> None:
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "sender-binding.sqlite3") as sink,
+    ):
+        url = f"http://{authority}/api/alias"
+        store = TransactionStore(durable_sink=sink)
+        store.bind_worker("worker-a", "run", "intent-a")
+        store.bind_worker("worker-b", "run", "intent-b")
+        guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=(authority,)))
+        guard.set_worker_intent_resolver(
+            lambda worker_id: (
+                binding[1] if (binding := store.get_worker_binding(worker_id)) else None
+            )
+        )
+        guard.grant_approval(
+            Approval("POST-A", "http_proxy", "POST", url, max_calls=1),
+            intent_id="intent-a",
+        )
+        with HttpForwardProxy(sink, allowed_hosts=(authority,), guard=guard) as proxy:
+            send = {tool.name: tool for tool in http_tools(
+                store, ToolLimits(), proxy=proxy,
+            )}["http_send"]
+            args = {"url": url, "method": "POST", "body": "test"}
+            wrong = send.handler(args, ToolContext("worker-b", "tx-b"))
+            assert not wrong.is_error
+            assert store.get("worker-b", "tx-b")["response"]["status"] == 403
+            assert upstream.requests == []
+            good = send.handler(args, ToolContext("worker-a", "tx-a"))
+            assert not good.is_error
+            assert store.get("worker-a", "tx-a")["response"]["status"] == 200
+        assert len(upstream.requests) == 1
+        assert all(
+            name.lower() != "x-harness-binding-ticket"
+            for name, _value in upstream.requests[0].headers
+        )
+
+
+def test_spoofed_get_headers_cannot_create_worker_evidence(tmp_path: Path) -> None:
+    with (
+        _local_upstream() as (authority, upstream),
+        TrafficStore(tmp_path / "get-binding.sqlite3") as sink,
+    ):
+        url = f"http://{authority}/api/accounts/A1"
+        store = TransactionStore(durable_sink=sink)
+        store.bind_worker("worker-a", "run", "intent-a")
+        with HttpForwardProxy(sink, allowed_hosts=(authority,)) as proxy:
+            with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
+                spoof = client.get(url, headers={
+                    CORRELATION_HEADER_RUN_ID: "run",
+                    CORRELATION_HEADER_INTENT_ID: "intent-a",
+                    CORRELATION_HEADER_WORKER_RUN_ID: "worker-a",
+                    CORRELATION_HEADER_TRANSACTION_ID: "fake-baseline",
+                })
+                assert spoof.status_code == 200
+            assert sink.search(run_id="run", worker_run_id="worker-a") == ()
+            untrusted = sink.search(run_id="run")
+            assert len(untrusted) == 1
+            assert untrusted[0].worker_run_id.startswith("untrusted-proxy-")
+            assert untrusted[0].transaction_id != "fake-baseline"
+
+            request = {tool.name: tool for tool in http_tools(
+                store, ToolLimits(), proxy=proxy,
+            )}["http_request"]
+            output = request.handler({"url": url}, ToolContext("worker-a", "real-baseline"))
+            assert not output.is_error
+            assert store.get("worker-a", "real-baseline")["response"]["status"] == 200
+        assert len(upstream.requests) == 2
+        assert len(sink.search(run_id="run", worker_run_id="worker-a")) == 1
+
+
 def test_direct_proxy_post_requires_exact_case_grant(tmp_path: Path) -> None:
     body = b'{"account_id":"A","note":"unique"}'
     with (
@@ -255,15 +413,17 @@ def test_direct_proxy_post_requires_exact_case_grant(tmp_path: Path) -> None:
                 CORRELATION_HEADER_RUN_ID: "run", CORRELATION_HEADER_WORKER_RUN_ID: "worker",
                 "Authorization": "Bearer B", "Content-Type": "application/json",
             }
-            assert client.post(
-                url, content=body, headers={**headers, CORRELATION_HEADER_TRANSACTION_ID: "other"},
+            assert _trusted_proxy_request(
+                proxy, client, "POST", url,
+                {**headers, CORRELATION_HEADER_TRANSACTION_ID: "other"}, body,
             ).status_code == 403
-            assert client.post(
-                url, content=body + b" ",
-                headers={**headers, CORRELATION_HEADER_TRANSACTION_ID: "cross"},
+            assert _trusted_proxy_request(
+                proxy, client, "POST", url,
+                {**headers, CORRELATION_HEADER_TRANSACTION_ID: "cross"}, body + b" ",
             ).status_code == 403
-            assert client.post(
-                url, content=body, headers={**headers, CORRELATION_HEADER_TRANSACTION_ID: "cross"},
+            assert _trusted_proxy_request(
+                proxy, client, "POST", url,
+                {**headers, CORRELATION_HEADER_TRANSACTION_ID: "cross"}, body,
             ).status_code == 200
         assert len(upstream.requests) == 1
         assert gate.proxy_attested("worker", "cross")
@@ -320,8 +480,9 @@ def test_read_proxy_rejects_wrong_auth_and_duplicate_call_before_upstream(
 
             def request(token):
                 with httpx.Client(proxy=proxy.proxy_url, timeout=5.0) as client:
-                    return client.get(
-                        url, headers={**correlation, "Authorization": token},
+                    return _trusted_proxy_request(
+                        proxy, client, "GET", url,
+                        {**correlation, "Authorization": token},
                     ).status_code
 
             assert request("Bearer B") == 403
@@ -532,16 +693,20 @@ def test_proxy_rejects_added_or_changed_harness_role_before_upstream(
                 CORRELATION_HEADER_WORKER_RUN_ID: "worker",
                 CORRELATION_HEADER_TRANSACTION_ID: "cross",
             }
-            assert client.post(
-                url, content=body, headers={**headers, "X-Harness-Role": "admin"},
+            assert _trusted_proxy_request(
+                proxy, client, "POST", url,
+                {**headers, "X-Harness-Role": "admin"}, body,
             ).status_code == 403
             assert upstream.requests == []
             if granted_role is not None:
-                assert client.post(
-                    url, content=body, headers={**headers, "Connection": "X-Harness-Role"},
+                assert _trusted_proxy_request(
+                    proxy, client, "POST", url,
+                    {**headers, "Connection": "X-Harness-Role"}, body,
                 ).status_code == 403
                 assert upstream.requests == []
-            assert client.post(url, content=body, headers=headers).status_code == 200
+            assert _trusted_proxy_request(
+                proxy, client, "POST", url, headers, body,
+            ).status_code == 200
         assert len(upstream.requests) == 1
         assert gate.proxy_attested("worker", "cross")
 
@@ -661,9 +826,9 @@ def test_proxy_forwards_http_strips_internal_headers_and_captures_durably(
         assert len(entries) == 4
         first = entries[0]
         assert first.source == "proxy"
-        assert first.intent_id == "intent-1"
-        assert first.worker_run_id == "worker-1"
-        assert first.transaction_id == "tx-get-1"
+        assert first.intent_id == ""
+        assert first.worker_run_id.startswith("untrusted-proxy-")
+        assert first.transaction_id != "tx-get-1"
         assert first.method == "GET"
         assert first.status_code == 200
         assert entries[1].method == "POST"
@@ -888,10 +1053,8 @@ def test_proxy_correlation_checks_and_duplicate_tx_rejection(tmp_path: Path) -> 
         assert store.count(run_id="run-shared") == 1
         bound_entries = store.search(run_id="run-bound")
         assert len(bound_entries) == 1
-        assert (bound_entries[0].intent_id, bound_entries[0].worker_run_id) == (
-            "int-bound",
-            "w-bound",
-        )
+        assert bound_entries[0].intent_id == ""
+        assert bound_entries[0].worker_run_id.startswith("untrusted-proxy-")
 
 
 def test_proxy_resource_bounds_timeouts_errors_and_concurrency_cap(tmp_path: Path) -> None:

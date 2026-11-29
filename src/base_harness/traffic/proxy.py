@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
+from secrets import token_urlsafe
 from threading import Lock, Thread, current_thread
 from typing import Any, Protocol
 from urllib.parse import SplitResult, parse_qsl, urlsplit
@@ -31,6 +32,7 @@ from base_harness.bola_post_gate import (
 )
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import PolicyConfig
+from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import PolicyGuard
 from base_harness.traffic.store import (
     RECORD_SCHEMA_VERSION,
@@ -46,6 +48,7 @@ CORRELATION_HEADER_INTENT_ID = "X-Harness-Intent-Id"
 CORRELATION_HEADER_WORKER_RUN_ID = "X-Harness-Worker-Run-Id"
 CORRELATION_HEADER_TRANSACTION_ID = "X-Harness-Transaction-Id"
 CORRELATION_HEADER_CALL_ID = "X-Harness-Call-Id"
+CORRELATION_HEADER_BINDING_TICKET = "X-Harness-Binding-Ticket"
 
 _INTERNAL_CORRELATION_HEADERS = CORRELATION_HEADERS
 _INTERNAL_HEADER_PREFIX = "x-base-harness-"
@@ -531,6 +534,9 @@ class _ProxyState:
         self._active_threads: set[Thread] = set()
         self._closing = False
         self._total_requests = 0
+        self._binding_tickets: dict[
+            str, tuple[str, str, str, str, str, str, str, float]
+        ] = {}
         self._read_spec = ToolSpec(
             name="http_proxy",
             description="Policy-scoped read-only HTTP forward proxy",
@@ -595,6 +601,53 @@ class _ProxyState:
             self._total_requests += 1
             return True
 
+    def register_binding_ticket(
+        self, worker_run_id: str, transaction_id: str, method: str,
+        url: str, request_sha256: str, parent_run_id: str, intent_id: str,
+    ) -> str:
+        """Register one exact prepared request from the in-process HTTP sender."""
+        if (
+            not worker_run_id or not transaction_id or not url or not parent_run_id
+            or len(request_sha256) != 64
+        ):
+            raise ValueError("invalid proxy binding ticket")
+        with self._lock:
+            if self._closing:
+                raise RuntimeError("proxy is closing")
+            now = time.monotonic()
+            self._binding_tickets = {
+                token: item for token, item in self._binding_tickets.items()
+                if item[7] > now
+            }
+            if len(self._binding_tickets) >= 256:
+                raise RuntimeError("proxy binding ticket capacity exhausted")
+            ticket = token_urlsafe(32)
+            self._binding_tickets[ticket] = (
+                worker_run_id, transaction_id, method.upper(), url,
+                request_sha256, parent_run_id, intent_id, now + 30.0,
+            )
+            return ticket
+
+    def consume_binding_ticket(
+        self, ticket: str, worker_run_id: str, transaction_id: str,
+        method: str, url: str, request_sha256: str,
+        parent_run_id: str, intent_id: str,
+    ) -> bool:
+        """Consume before policy approval; a wrong request burns the ticket."""
+        with self._lock:
+            item = self._binding_tickets.pop(ticket, None)
+        return bool(
+            item is not None and item[7] > time.monotonic()
+            and item[:7] == (
+                worker_run_id, transaction_id, method.upper(), url, request_sha256,
+                parent_run_id, intent_id,
+            )
+        )
+
+    def revoke_binding_ticket(self, ticket: str) -> None:
+        with self._lock:
+            self._binding_tickets.pop(ticket, None)
+
     def get_correlation_defaults(self) -> tuple[str, str, str]:
         with self._lock:
             return self._pinned_run_id, self._default_intent_id, self._default_worker_run_id
@@ -610,7 +663,8 @@ class _ProxyState:
             return prev
 
     def check_target_allowed(
-        self, method: str, target_url: str, hostname: str, port: int
+        self, method: str, target_url: str, hostname: str, port: int,
+        worker_run_id: str = "",
     ) -> str | None:
         upper_method = method.upper()
         if self.has_host_allowlist and not _host_covered_by(
@@ -627,7 +681,14 @@ class _ProxyState:
 
         if self.guard is not None:
             spec = self._mutating_spec if is_mutating else self._read_spec
-            decision = self.guard.check(spec, {"url": target_url, "method": upper_method})
+            decision = (
+                self.guard.check(
+                    spec, {"url": target_url, "method": upper_method},
+                    worker_run_id=worker_run_id,
+                )
+                if isinstance(self.guard, DefaultPolicyGuard)
+                else self.guard.check(spec, {"url": target_url, "method": upper_method})
+            )
             if not decision.allowed:
                 return decision.reason or f"denied by policy rule {decision.rule}"
         return None
@@ -928,15 +989,12 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         # omits it.  Canonicalize before every exact gate, approval, digest,
         # and durable capture check.  The path and query remain untouched.
         normalized_target_url = _canonical_target_url(parsed, target_port)
-        deny_reason = state.check_target_allowed(
-            method, normalized_target_url, target_host, target_port
-        )
-        if deny_reason is not None:
-            self._send_json_error(403, deny_reason)
-            return
-
         header_lookup = {name.lower(): value.strip() for name, value in raw_headers}
         pinned_run_id, default_intent_id, default_worker_run_id = state.get_correlation_defaults()
+        effective_worker_run_id = (
+            header_lookup.get(CORRELATION_HEADER_WORKER_RUN_ID.lower()) or default_worker_run_id
+        )
+
         header_run_id = header_lookup.get(CORRELATION_HEADER_RUN_ID.lower(), "")
         if pinned_run_id:
             if header_run_id and header_run_id != pinned_run_id:
@@ -955,9 +1013,6 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         effective_intent_id = (
             header_lookup.get(CORRELATION_HEADER_INTENT_ID.lower()) or default_intent_id
-        )
-        effective_worker_run_id = (
-            header_lookup.get(CORRELATION_HEADER_WORKER_RUN_ID.lower()) or default_worker_run_id
         )
         explicit_tx_id = (
             header_lookup.get(CORRELATION_HEADER_TRANSACTION_ID.lower())
@@ -999,6 +1054,37 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json_error(400, "incomplete client request body")
                 return
 
+        request_digest = prepared_request_digest(
+            method, normalized_target_url, raw_headers, req_body
+        )
+        binding_ticket = header_lookup.get(
+            CORRELATION_HEADER_BINDING_TICKET.lower(), ""
+        )
+        if binding_ticket:
+            if not state.consume_binding_ticket(
+                binding_ticket, effective_worker_run_id, transaction_id,
+                method, normalized_target_url, request_digest,
+                effective_run_id, effective_intent_id,
+            ):
+                self._send_json_error(403, "invalid or spent proxy binding ticket")
+                return
+            policy_worker_run_id = effective_worker_run_id
+        else:
+            policy_worker_run_id = ""
+            if effective_worker_run_id:
+                # Neither client headers nor proxy defaults can create a trusted
+                # worker transaction or claim an exact BOLA gate without a ticket.
+                effective_worker_run_id = f"untrusted-proxy-{uuid4().hex}"
+                effective_intent_id = ""
+                transaction_id = f"proxy-{uuid4().hex}"
+        deny_reason = state.check_target_allowed(
+            method, normalized_target_url, target_host, target_port,
+            worker_run_id=policy_worker_run_id,
+        )
+        if deny_reason is not None:
+            self._send_json_error(403, deny_reason)
+            return
+
         if explicit_tx_id and state.store.get(
             effective_run_id, effective_worker_run_id, explicit_tx_id
         ):
@@ -1013,7 +1099,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         read_gate = state.bola_read_gate
         if read_gate is not None and not read_gate.check_proxy(
-            effective_worker_run_id, transaction_id, method, normalized_target_url,
+            policy_worker_run_id, transaction_id, method, normalized_target_url,
             tuple(raw_headers), req_body, reserve=True,
         ):
             self._send_json_error(403, "exact BOLA read case grant required")
@@ -1021,7 +1107,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         gate = state.bola_post_gate
         if gate is not None and not gate.check(
-            channel="proxy", run_id=effective_worker_run_id, call_id=transaction_id,
+            channel="proxy", run_id=policy_worker_run_id, call_id=transaction_id,
             method=method, url=normalized_target_url, headers=raw_headers, body=req_body,
             reserve_proxy=True,
         ):
@@ -1029,13 +1115,9 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         gated_post = (
             gate is not None and method == "POST"
-            and (grant := gate.grant_for(effective_worker_run_id, transaction_id)) is not None
+            and (grant := gate.grant_for(policy_worker_run_id, transaction_id)) is not None
             and grant.url == normalized_target_url
         )
-        request_digest = prepared_request_digest(
-            method, normalized_target_url, raw_headers, req_body
-        )
-
         dynamic_hop = _connection_header_tokens(raw_headers)
         strip_names = (
             _HOP_BY_HOP_HEADERS
@@ -1086,6 +1168,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "execution": {
                 "sent_at": datetime.now(UTC).isoformat(),
                 "proxy_request_sha256": request_digest,
+                "sender_binding_verified": bool(policy_worker_run_id),
                 "upstream_dispatched": False,
                 "redirects": [],
                 "error": None,
@@ -1425,6 +1508,18 @@ class HttpForwardProxy:
 
     def client_ssl_context(self) -> ssl.SSLContext:
         return self._state.tls.client_context()
+
+    def register_binding_ticket(
+        self, worker_run_id: str, transaction_id: str, method: str,
+        url: str, request_sha256: str, parent_run_id: str, intent_id: str,
+    ) -> str:
+        return self._state.register_binding_ticket(
+            worker_run_id, transaction_id, method, url, request_sha256,
+            parent_run_id, intent_id,
+        )
+
+    def revoke_binding_ticket(self, ticket: str) -> None:
+        self._state.revoke_binding_ticket(ticket)
 
     def start(self) -> HttpForwardProxy:
         """Bind the listening socket and start the proxy server thread."""

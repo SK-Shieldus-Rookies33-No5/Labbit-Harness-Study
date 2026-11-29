@@ -635,10 +635,10 @@ class _FakeLocator:
         return True
 
     def is_enabled(self) -> bool:
-        return True
+        return self.selector != "#save" or bool(self.page.filled.get("#nickname"))
 
-    def fill(self, *_: object, **__: object) -> None:
-        pass
+    def fill(self, value: str, **__: object) -> None:
+        self.page.filled[self.selector] = value
 
     def element_handles(self) -> list[_FakeElement]:
         return [_FakeElement(self.page, self.selector)]
@@ -646,7 +646,7 @@ class _FakeLocator:
     def click(self, **_: object) -> None:
         if self.selector == "#submit":
             method, url = "POST", "https://bank.test/api/login"
-        elif self.selector == "#view":
+        elif self.selector in {"#view", "#save"}:
             method, url = self.page.context.target_method, "https://bank.test/api/accounts/a-1"
             background = _FakeRoute(
                 SimpleNamespace(
@@ -667,13 +667,15 @@ class _FakeLocator:
             post_data_buffer=(
                 object()
                 if self.selector == "#view" and self.page.context.target_malformed
+                else json.dumps({"nickname": self.page.filled["#nickname"]}).encode()
+                if self.selector == "#save"
                 else b'{"nickname":"new"}'
                 if self.selector == "#view"
                 else b""
             ),
         )
         route = _FakeRoute(req)
-        if self.selector == "#view":
+        if self.selector in {"#view", "#save"}:
             self.page.context.target_route = route
         self.page.context.route_handler(route)
         if (
@@ -697,6 +699,7 @@ class _FakePage:
         self.context = context
         self.url = ""
         self.pending = None
+        self.filled: dict[str, str] = {}
 
     def goto(self, url: str, **_: object) -> None:
         background = _FakeRoute(
@@ -846,6 +849,50 @@ def test_playwright_post_preview_aborts_target_before_send(monkeypatch):
     assert result.body == b'{"nickname":"new"}'
     assert result.target_requests_seen == 1
     assert browser.closed
+
+
+def test_playwright_alias_save_requires_reviewed_fill_and_aborts_post(monkeypatch):
+    browser = _FakeBrowser("POST")
+    playwright = SimpleNamespace(
+        chromium=SimpleNamespace(
+            launch=lambda **_: browser,
+            executable_path="/tmp/chromium",
+        )
+    )
+
+    class _Sync:
+        def __enter__(self) -> object:
+            return playwright
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: _Sync())
+    )
+    manifest = {
+        ("POST", "https://bank.test/api/login"): 1,
+        ("GET", "https://bank.test/login"): 1,
+        ("GET", "https://bank.test/accounts"): 1,
+        ("GET", "https://bank.test/static/app.js"): 1,
+    }
+    args = _args("POST")
+    args["action_selectors"] = ["#edit", "#save"]
+    lease = _playwright_lease(manifest, "POST")
+    with pytest.raises(ValueError, match="final action selector"):
+        _playwright_observe(args, POLICY, 30, manifest, lease)
+    assert browser.context.target_route is None
+
+    browser = _FakeBrowser("POST")
+    playwright.chromium.launch = lambda **_: browser
+    args["action_fills"] = [{"selector": "#nickname", "value": "reviewed-alias"}]
+    lease = _playwright_lease(manifest, "POST")
+    result = _playwright_observe(args, POLICY, 30, manifest, lease)
+    lease.close()
+    assert result.body == b'{"nickname": "reviewed-alias"}'
+    assert result.target_requests_seen == 1
+    assert browser.context.target_route.aborted
+    assert not browser.context.target_route.continued
 
 
 def test_playwright_malformed_target_bytes_still_abort_before_upstream(monkeypatch):

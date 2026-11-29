@@ -269,6 +269,46 @@ def test_normal_flow_review_grants_exact_run_scoped_browser_requests(tmp_path):
     ) is None
 
 
+def test_normal_flow_alias_fill_values_are_operator_bound(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    target = "https://bank.test/api/accounts/B2"
+    login = "https://bank.test/api/login"
+    requests = {("POST", login): 1, ("GET", "https://bank.test/login"): 1}
+    entries = [
+        {"method": "GET", "url": "https://bank.test/login", "max_calls": 1},
+        {"method": "POST", "url": login, "max_calls": 1},
+    ]
+    key = f"worker:intent:test2:approval:POST:{target}"
+    for folder, reviewed_value, accepted in (
+        ("mismatch", "different-value", False),
+        ("matching", "new-alias", True),
+    ):
+        answers: list[str] = []
+        session = OperatorReviewSession(
+            tmp_path / folder, run_dir, "run",
+            prompt=lambda _message, selected=answers: selected[0],
+        )
+        _, path = session._packet_path("capture", key)
+        answers.append(_write_private(path, {
+            "stage": "capture", "run_id": "run", "worker_run_id": "worker",
+            "intent_id": "intent", "account_id": "test2", "approval_ref": "approval",
+            "login_url": login, "requests": entries,
+            "preview": {"method": "POST", "url": target, "max_calls": 1},
+            "action_fills": [{"selector": "#nick", "value": reviewed_value}],
+            "action_selectors": ["#edit", "#save"],
+            "expires_at": (datetime.now(UTC) + timedelta(minutes=3)).isoformat(),
+        }))
+        grants = session.review_normal_flow(
+            run_id="run", worker_run_id="worker", intent_id="intent",
+            account_id="test2", approval_ref="approval", allowed_requests=requests,
+            preview_method="POST", preview_url=target, login_url=login,
+            action_fills=(("#nick", "new-alias"),),
+            action_selectors=("#edit", "#save"),
+        )
+        assert (grants is not None) is accepted
+
+
 def test_experiment_run_injects_providers_only_with_explicit_opt_in(tmp_path, monkeypatch):
     import base_harness.run_plan as run_plan
 

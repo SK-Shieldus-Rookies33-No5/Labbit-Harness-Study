@@ -1052,7 +1052,7 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
                 traffic = tuple(
                     ToolActivitySummary(
                         f"request_{index}", "http_request", ToolStatus.OK,
-                        route.url.replace("{object}", str(index)),
+                        route.url.replace("{object}", str((1, 2, 1)[index])),
                     )
                     for index in range(3)
                 )
@@ -1073,9 +1073,10 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
                         BolaReadVerification(
                             "verify", ("owner", "own", "cross"),
                             tuple(
-                                route.url.replace("{object}", str(index))
-                                for index in range(3)
+                                route.url.replace("{object}", str(number))
+                                for number in (1, 2, 1)
                             ),
+                            case_id=route.candidate_id,
                         ),
                     ) if intent.id == "check_limit" else (),
                 )
@@ -1126,6 +1127,7 @@ def test_get_finishes_before_script_post_lead_receives_terminal_review():
                         "verify", ("a", "b", "c"), tuple(
                             f"https://bank.example/api/accounts/{n}" for n in (1, 2, 1)
                         ),
+                        case_id=get.candidate_id,
                     ),))
             return replace(artifact, summary=summary)
 
@@ -1357,6 +1359,7 @@ def test_bola_two_mismatched_review_verifications_block_repeated_route():
                             f"https://bank.example/api/accounts/{number}"
                             for number in (1, 2, 1)
                         ),
+                        case_id=route.candidate_id,
                     ),),
                 )
             return replace(artifact, summary=summary)

@@ -59,6 +59,7 @@ def _install_fake_playwright(
     grants: list[tuple[list[str], str]] | None = None,
     missing_selectors: set[str] | tuple[str, ...] = (),
     hidden_selectors: set[str] | tuple[str, ...] = (),
+    visible_selectors: set[str] | tuple[str, ...] = (),
     multiple_selectors: set[str] | tuple[str, ...] = (),
     disabled_selectors: set[str] | tuple[str, ...] = (),
     unrelated_form_selectors: set[str] | tuple[str, ...] = (),
@@ -157,6 +158,7 @@ def _install_fake_playwright(
             def is_hidden() -> bool:
                 return selector in hidden_selectors or (
                     selector != activation_selector
+                    and selector not in visible_selectors
                     and not (
                         self._activation_index < len(activation_sequence)
                         and selector == activation_sequence[self._activation_index]
@@ -975,6 +977,55 @@ def test_dynamic_post_path_is_redacted_and_activation_ambiguity_does_not_retry(
     assert len(routes) == previous
 
 
+@pytest.mark.parametrize(
+    "activation_key", ["form_activation_selector", "form_activation_selectors"]
+)
+def test_login_narrows_ambiguous_plain_text_to_unique_exact_tab(
+    monkeypatch, activation_key,
+) -> None:
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_selector=exact,
+        multiple_selectors={broad}, visible_selectors={broad, exact},
+        actions=actions, routes=routes,
+    )
+    value = broad if activation_key == "form_activation_selector" else [broad]
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(**{activation_key: value}), ToolContext("run", "narrowed"),
+    )
+    assert not output.is_error, output.content
+    assert f"click:{exact}" in actions
+    assert sum(route.request.method == "POST" and not route.aborted for route in routes) == 1
+
+
+@pytest.mark.parametrize("unavailable", ["multiple", "hidden", "disabled"])
+def test_login_rejects_ambiguous_or_unavailable_exact_tab_without_post(
+    monkeypatch, unavailable,
+) -> None:
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    actions: list[str] = []
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch, activation_selector=exact,
+        multiple_selectors={broad, exact} if unavailable == "multiple" else {broad},
+        hidden_selectors={exact} if unavailable == "hidden" else (),
+        visible_selectors={broad, exact},
+        disabled_selectors={exact} if unavailable == "disabled" else (),
+        actions=actions, routes=routes,
+    )
+    output = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(form_activation_selector=broad), ToolContext("run", "unavailable"),
+    )
+    assert output.is_error
+    assert "multiple matches" in output.content
+    assert actions == []
+    assert all(route.request.method != "POST" for route in routes)
+
+
 def test_ordered_ambiguous_activation_is_not_retried_across_workers(
     monkeypatch,
 ) -> None:
@@ -1028,7 +1079,7 @@ class _LocalServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
-                           api_wrapper=False):
+                           api_wrapper=False, duplicate_tab_label=False):
     expected_user = "test1"
     expected_password = "xptmxm1!@"
     issued_token = "live-test-bearer-token-991"
@@ -1073,6 +1124,11 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
   </body>
 </html>
 """
+    if duplicate_tab_label:
+        login_html = login_html.replace(
+            '<form id="password-form" hidden>',
+            '<p>아이디·비밀번호</p><form id="password-form" hidden>',
+        )
     if api_wrapper:
         login_html = login_html.replace(
             'const resp = await fetch("/auth/login/password", {',
@@ -1131,6 +1187,14 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
                     200,
                     "application/json",
                     json.dumps(account_payload).encode("utf-8"),
+                )
+                return
+            if self.path == "/api/users/me":
+                if self.headers.get("Authorization") != f"Bearer {issued_token}":
+                    self._send_bytes(401, "application/json", b'{"error":"unauthorized"}')
+                    return
+                self._send_bytes(
+                    200, "application/json", json.dumps({"id": expected_user}).encode("utf-8")
                 )
                 return
             self._send_bytes(404, "application/json", b'{"error":"not_found"}')
@@ -1335,6 +1399,51 @@ def test_live_inspect_scopes_duplicate_login_buttons_and_login_rejects_ambiguity
         thread.join(timeout=5)
 
 
+def test_live_ambiguous_plain_text_uses_unique_password_tab(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server, thread, user_id, password, _ = _start_local_login_app(
+        duplicate_tab_label=True
+    )
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{server.server_address[1]}",))
+        broad = "text=아이디·비밀번호"
+        inspected = prepare_e2e_body_tool(policy).handler(
+            {"mode": "inspect", "page_url": f"{base_url}/login",
+             "form_activation_selector": broad},
+            ToolContext("inspect", "call", timeout_s=20.0),
+        )
+        assert not inspected.is_error, inspected.content
+        inspected_inputs = json.loads(inspected.content)["inputs"]
+        assert any(field["id"] == "login-user-id" for field in inspected_inputs)
+        assert server.post_count == 0
+
+        logged_in = module.browser_login_tool(AuthContextStore(), policy).handler(
+            {
+                "url": f"{base_url}/auth/login/password",
+                "page_url": f"{base_url}/login",
+                "user_id": user_id,
+                "password": password,
+                "user_selector": "#login-user-id",
+                "password_selector": "#login-password",
+                "submit_selector": "#login-submit",
+                "form_activation_selector": broad,
+                "storage_key": "labbit.tokens",
+                "token_field": "accessToken",
+                "context_id": "local-unique-tab",
+                "method": "POST",
+            },
+            ToolContext("login", "call", timeout_s=20.0),
+        )
+        assert not logged_in.is_error, logged_in.content
+        assert server.post_count == 1
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
 def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
@@ -1427,6 +1536,26 @@ def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
         assert unauth_record is not None
         assert unauth_record["response"]["status"] == 401
         assert "acct-test1-001" not in unauth_record["response"]["body"]["text"]
+
+        before_identity = http_request.handler(
+            {"url": f"{base_url}/api/me", "auth_context_id": auth_context_id},
+            ToolContext("run1", "me_before_identity"),
+        )
+        assert before_identity.is_error
+        before_record = tx_store.get("run1", "me_before_identity")
+        assert before_record is not None
+        assert before_record["execution"]["error"] == "AuthContextError"
+
+        identity_output = http_request.handler(
+            {"url": f"{base_url}/api/users/me", "auth_context_id": auth_context_id},
+            ToolContext("run1", "identity"),
+        )
+        assert not identity_output.is_error, identity_output.content
+        assert tx_store.get("run1", "identity")["response"]["status"] == 200
+        auth_store.verify_account(
+            "run1", base_url, user_id, auth_context_id,
+            principal_id=user_id, proof_id="run1:identity",
+        )
 
         auth_output = http_request.handler(
             {"url": f"{base_url}/api/me", "auth_context_id": auth_context_id},

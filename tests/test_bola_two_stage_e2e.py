@@ -256,7 +256,8 @@ def test_observed_lists_claim_exact_reads_verify_and_restore(tmp_path):
         StopReason.COMPLETED, "Object reads require policy review", 4, 4,
         findings=(reviewed.findings[0],), transaction_ids=("owner", "own", "cross"),
         bola_read_verifications=(BolaReadVerification(
-            "verify", ("owner", "own", "cross"), (owner_url, own_url, owner_url)
+            "verify", ("owner", "own", "cross"), (owner_url, own_url, owner_url),
+            candidate,
         ),),
     )
     state = ExplorationState(

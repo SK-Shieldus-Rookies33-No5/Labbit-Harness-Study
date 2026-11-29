@@ -498,6 +498,9 @@ def _exchange(
                     bola_read_gate=bola_read_gate,
                     require_read_proxy_attestation=bool(proxy_url),
                     reject_host_override=proxy_url is None,
+                    proxy_instance=proxy_instance,
+                    parent_run_id=corr_run_id if proxy_url else context.run_id,
+                    intent_id=corr_intent_id if proxy_url else "",
                 )) as response,
             ):
                 filtered_req_headers = [
@@ -578,6 +581,9 @@ def _send_prepared(
     *, reject_host_override: bool = False,
     bola_read_gate: BolaReadGate | None = None,
     require_read_proxy_attestation: bool = False,
+    proxy_instance: HttpProxy | None = None,
+    parent_run_id: str = "",
+    intent_id: str = "",
 ) -> httpx.Response:
     # The digest excludes transport-generated Host; a caller override must not
     # inherit authorization from the ordinary URL-derived Host.
@@ -614,6 +620,15 @@ def _send_prepared(
         bola_read_gate.bind_prepared(
             run_id, call_id, record["execution"]["prepared_request_sha256"]
         )
+    binding_ticket = ""
+    register_ticket = getattr(proxy_instance, "register_binding_ticket", None)
+    if callable(register_ticket):
+        binding_ticket = register_ticket(
+            run_id, call_id, request.method, str(request.url),
+            record["execution"]["prepared_request_sha256"],
+            parent_run_id, intent_id,
+        )
+        request.headers["X-Harness-Binding-Ticket"] = binding_ticket
     send_started = False
     try:
         if bola_read_gate is not None and not require_read_proxy_attestation:
@@ -643,6 +658,10 @@ def _send_prepared(
             else:
                 bola_read_gate.cancel(run_id, call_id)
         raise
+    finally:
+        revoke_ticket = getattr(proxy_instance, "revoke_binding_ticket", None)
+        if binding_ticket and callable(revoke_ticket):
+            revoke_ticket(binding_ticket)
 
 
 def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool]:

@@ -46,11 +46,18 @@ def is_exact_query_post_approval(approval: Approval) -> bool:
     return approval.approval_ref.startswith("RUN-POST-EXACT-")
 
 
+def is_exact_interactive_get_approval(approval: Approval) -> bool:
+    """A reviewed GET descriptor binds the entire raw URL, including query."""
+    return approval.approval_ref.startswith("RUN-GET-EXACT-")
+
+
 def interactive_permission_url_matches(
     approval: Approval, tool_name: str, actual_url: str,
 ) -> bool:
     """Query-bearing interactive POSTs need their own reviewed raw URL."""
     if tool_name == "bola_send_normal_post_preview":
+        return exact_post_preview_url_matches(approval.url, actual_url)
+    if tool_name == "http_request" and is_exact_interactive_get_approval(approval):
         return exact_post_preview_url_matches(approval.url, actual_url)
     if tool_name == "http_send" and urlsplit(actual_url).query:
         return (
@@ -83,7 +90,10 @@ class ApprovalLedger:
         with self._lock:
             self._approvals = (*self._approvals, approval)
 
-    def check(self, spec: ToolSpec, arguments: dict[str, Any]) -> PolicyDecision | None:
+    def check(
+        self, spec: ToolSpec, arguments: dict[str, Any], *,
+        allowed_refs: frozenset[str] | None = None,
+    ) -> PolicyDecision | None:
         """상태 변경 도구가 아니면 의견 없음(None). 맞는 기록이 없으면 거부한다."""
         if not spec.mutating:
             return None
@@ -105,6 +115,7 @@ class ApprovalLedger:
         matches = [
             a
             for a in self._approvals
+            if allowed_refs is None or a.approval_ref in allowed_refs
             if a.tool == spec.name
             and a.method == method
             and (not exact_query_scope or is_exact_query_post_approval(a))

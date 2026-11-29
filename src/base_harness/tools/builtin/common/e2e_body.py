@@ -13,7 +13,7 @@ from base_harness.config import PolicyConfig, read_e2e_secret
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import grant_scoped_loopback_access
-from .login_activation import activation_selectors
+from .login_activation import activation_selectors, unique_exact_password_tab
 
 _ENV_NAME = re.compile(r"HARNESS_E2E_[A-Z0-9_]{1,52}\Z")
 _SECRET_SELECTOR = re.compile(r"password|passwd|secret|token|pin", re.IGNORECASE)
@@ -154,6 +154,11 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                             state="visible", timeout=remaining_ms()
                         )
                     matches = activation_control.count()
+                    if matches > 1:
+                        narrowed = unique_exact_password_tab(page, activation, matches)
+                        if narrowed is not None:
+                            activation_control = narrowed
+                            matches = 1
                     if matches != 1:
                         raise E2EPreparationError(
                             "form_activation", f"activation selector matched {matches} controls"

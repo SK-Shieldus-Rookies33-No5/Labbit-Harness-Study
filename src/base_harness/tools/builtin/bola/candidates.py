@@ -21,7 +21,7 @@ ID_KEY = re.compile(
     r"(^id$|(^|[_-])(id|uuid|key|ref|reference|number)$|"
     r"account|user|customer|owner|profile|order|invoice|document|file|item|resource|object|"
     r"transaction|payment|card|ticket|attachment|download|upload|media|avatar|image|"
-    r"blob|export|report|inquiry|message)",
+    r"blob|export|report|inquir|message)",
     re.IGNORECASE,
 )
 UUID = re.compile(
@@ -36,6 +36,7 @@ ROUTE_WORDS = {
     "search",
     "list",
     "all",
+    "transactions",
     "me",
     "current",
     "download",

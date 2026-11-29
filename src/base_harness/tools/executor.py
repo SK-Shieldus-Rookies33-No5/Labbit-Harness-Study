@@ -108,7 +108,11 @@ class DefaultToolExecutor:
             str(call.arguments.get("auth_context_id", "")),
         ):
             return result(ToolStatus.BLOCKED, "blocked by BOLA read case grant")
-        decision = self.guard.check(spec, call.arguments)
+        decision = (
+            self.guard.check(spec, call.arguments, worker_run_id=context.run_id)
+            if isinstance(self.guard, DefaultPolicyGuard)
+            else self.guard.check(spec, call.arguments)
+        )
         if not decision.allowed:
             if read_reserved:
                 self.bola_read_gate.cancel(context.run_id, context.call_id)

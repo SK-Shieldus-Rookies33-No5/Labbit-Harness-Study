@@ -204,6 +204,24 @@ class AuthContextStore:
                 raise AuthContextError("no current verified account context")
             return context_id
 
+    def verified_accounts(self, run_id: str, origin: str) -> tuple[str, ...]:
+        """Return account aliases with fresh, separately published contexts.
+
+        This is a scheduling signal only. It is not ownership or delegation proof.
+        """
+        canonical = _origin(origin)
+        with self._lock:
+            return tuple(sorted(
+                account_id
+                for (bound_run, bound_origin, account_id), context_id
+                in self._account_contexts.items()
+                if bound_run == run_id and bound_origin == canonical
+                and (context := self._contexts.get(context_id)) is not None
+                and not context.invalidated
+                and bool(context.observed_principal_id)
+                and context.verified_until > time.monotonic()
+            ))
+
     def revalidation_candidate(self, run_id: str, origin: str, account_id: str) -> str:
         """Return only a previously verified account context for an identity GET."""
         key = (run_id, _origin(origin), account_id)

@@ -17,7 +17,7 @@ from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
-from .login_activation import activation_selectors
+from .login_activation import activation_selectors, unique_exact_password_tab
 
 
 class BrowserLoginError(RuntimeError):
@@ -522,6 +522,16 @@ def _browser_login(
                             ),
                         )
                     count = _at_stage("login_form_activation", locator.count)
+                    if count > 1:
+                        narrowed = _at_stage(
+                            "login_form_activation",
+                            lambda: unique_exact_password_tab(
+                                page, activation_selector, count
+                            ),
+                        )
+                        if narrowed is not None:
+                            locator = narrowed
+                            count = 1
                     if count != 1:
                         if args.get("form_activation_selectors") is None:
                             reason = (

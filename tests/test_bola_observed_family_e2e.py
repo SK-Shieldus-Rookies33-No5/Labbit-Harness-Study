@@ -366,7 +366,8 @@ def test_observed_get_family_read_review_and_detached_public_revision(
         StopReason.COMPLETED, "Identity requires independent sender proof", 4, 4,
         findings=(finding,), transaction_ids=("owner", "own", "cross"),
         bola_read_verifications=(BolaReadVerification(
-            "verify", ("owner", "own", "cross"), (owner_url, own_url, owner_url)
+            "verify", ("owner", "own", "cross"), (owner_url, own_url, owner_url),
+            "candidate",
         ),),
     )
     selected = IntentTask(

@@ -10,6 +10,7 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 from base_harness.bola_coverage import (
+    approved_discovery_get_source_ready,
     candidate_attempts,
     candidate_route_mismatches,
     effective_inventory_partial_counts,
@@ -49,6 +50,11 @@ from base_harness.types import (
 )
 from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
 
+from .bola_queue import (
+    distinct_bola_candidates,
+    functional_route,
+    rejected_same_source_ids,
+)
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -233,6 +239,7 @@ def build_decision_messages(
     round_index: int,
     budgets: tuple[int, int, int, int],
     snapshot: CapabilitySnapshot | None = None,
+    bola_discovery_registry: Any | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
@@ -330,6 +337,7 @@ def build_decision_messages(
         if candidate["candidate_id"] in latest_assessments
     ]
     selected_bola = candidate_attempts(state)
+    rejected_bola = rejected_same_source_ids(state)
     mismatched_bola = candidate_route_mismatches(state)
     bola_candidates = [
         {
@@ -350,6 +358,10 @@ def build_decision_messages(
                 if candidate.candidate_id in selected_bola
                 else "object_get_attempted_review"
                 if get_read_investigated(candidate, state)
+                else "approved_own_detail_captured"
+                if approved_discovery_get_source_ready(
+                    candidate, bola_discovery_registry
+                )
                 else "normal_request_captured"
                 if observed_get_source_ready(candidate)
                 or (candidate.method == "POST" and candidate.source_kind == "observed_post"
@@ -357,6 +369,9 @@ def build_decision_messages(
                 else "route_lead"
             ),
             "status": (
+                "planner_case_rejected_review"
+                if candidate.candidate_id in rejected_bola
+                else
                 "attempted_error"
                 if candidate.candidate_id in selected_bola
                 and selected_bola[candidate.candidate_id].tool_error_count
@@ -375,6 +390,15 @@ def build_decision_messages(
         }
         for candidate in state.bola_candidates[:50]
     ]
+    # Highlight only candidates with an observed request source. A JavaScript
+    # route hint stays in bola_candidates as unassessed; listing it in the
+    # dispatch queue prompted the model to spend workers on empty captures.
+    distinct_queue = tuple(candidate for candidate in distinct_bola_candidates(
+        state, limit=len(state.bola_candidates),
+    ) if (candidate.source_kind != "javascript"
+          or approved_discovery_get_source_ready(
+              candidate, bola_discovery_registry
+          )))[:3]
     bola_js_gaps = inventory_gaps(state, spec.objective)
     prior_summaries = []
     for summary, partial_count in zip(
@@ -451,6 +475,11 @@ def build_decision_messages(
         "candidate_assessments": candidate_assessments,
         "bola_candidates": bola_candidates,
         "bola_candidate_count": len(state.bola_candidates),
+        "bola_distinct_route_queue": [
+            {"candidate_id": item.candidate_id, "method": item.method,
+             "url": item.url, "functional_route": functional_route(item)}
+            for item in distinct_queue
+        ],
         "bola_candidate_omitted_count": sum(
             summary.bola_candidate_omitted_count for summary in state.summaries
         ),
@@ -468,13 +497,20 @@ def build_decision_messages(
         "bola_candidate_guidance": (
             "GET and POST routes from saved JavaScript are investigation leads only. A script "
             "POST lead is not an executable candidate and supplies no body, selector, ownership, "
-            "restoration, or HTTP approval. Investigate each safe, in-scope POST lead at most "
-            "once while budget permits. An intercepted UI POST with post_sent=false is not a "
+            "restoration, or HTTP approval. Keep unready JavaScript leads unassessed/REVIEW; "
+            "do not assign a new worker with only api_inventory or http_extract because those "
+            "tools cannot read another worker's captures. Prioritize login, approved list/detail "
+            "discovery, and ready normal GET cases. An intercepted UI POST with "
+            "post_sent=false is not a "
             "normal transmitted source. Never send a POST to resolve a script lead without the "
             "separate exact case grants and restoration safeguards. Observed POST cases require "
             "an actual saved normal POST request and exact source/selector hash. Assess distinct "
             "in-scope routes while "
-            "budget permits; select one lead using bola_candidate_id. One failed case must "
+            "budget permits; schedule up to three source-ready distinct functional routes "
+            "in separate "
+            "bola_idor workers using each route's bola_candidate_id. One failed case must "
+            "not be retried from the same source after planner_case_rejected_review; "
+            "a new observed request receives a new candidate ID. One failed case must "
             "not end coverage of other leads. A new worker must collect fresh authentication "
             "and HTTP evidence. For a selected GET route, a collection/list GET alone does "
             "not assess the object route. Continue that exact route at most once with a "
@@ -920,6 +956,22 @@ def validate_decision_payload(
     if action is PlannerAction.CONTINUE and "proposed_outcome" in data:
         raise error_cls("only a terminal decision proposes an outcome")
     raw_intents = data["intents"]
+    # The model occasionally copies a BOLA ledger ID into the generic XSS/input
+    # candidate field. Repair only an unambiguous ID already in this run's BOLA
+    # ledger; the later evidence and permission checks remain unchanged.
+    input_ids = {candidate.candidate_id for candidate in state.input_candidates}
+    bola_ids = {candidate.candidate_id for candidate in state.bola_candidates}
+    normalized_intents = []
+    for item in raw_intents:
+        generic_id = item.get("candidate_id", "")
+        bola_id = item.get("bola_candidate_id", "")
+        if generic_id in bola_ids:
+            if generic_id in input_ids:
+                raise error_cls(f"ambiguous input and BOLA candidate in intent {item['id']}")
+            if not bola_id or bola_id == generic_id:
+                item = {**item, "candidate_id": "", "bola_candidate_id": generic_id}
+        normalized_intents.append(item)
+    raw_intents = normalized_intents
     if action is PlannerAction.CONTINUE and not raw_intents:
         raise error_cls("continue decision must include at least one intent")
     if action is not PlannerAction.CONTINUE and raw_intents:
@@ -1003,6 +1055,30 @@ def validate_decision_payload(
     )
     if len({item.id for item in intents}) != len(intents):
         raise error_cls("duplicate intent IDs in decision")
+
+    bola_by_id = {candidate.candidate_id: candidate for candidate in state.bola_candidates}
+    bola_intents = [item for item in intents if item.bola_candidate_id in bola_by_id]
+    if len(bola_intents) > 3:
+        raise error_cls("one round may select at most three BOLA candidate intents")
+    routes = [functional_route(bola_by_id[item.bola_candidate_id])
+              for item in bola_intents]
+    if len(set(routes)) != len(routes):
+        raise error_cls("BOLA candidate intents must cover distinct functional routes")
+    for index, ids in permission_intents.items():
+        if any(identifier in {item.id for item in bola_intents} for identifier in ids):
+            if len(ids) != 1:
+                raise error_cls("BOLA HTTP permission must bind exactly one intent")
+            item = next(item for item in bola_intents if item.id == ids[0])
+            candidate = bola_by_id[item.bola_candidate_id]
+            if candidate.source_kind == "javascript" and candidate.method == "POST" \
+                    and requests[index]["method"] != "GET":
+                raise error_cls("JavaScript POST lead cannot receive a mutation grant")
+    mutating_bola = [item for item in bola_intents
+                     if bola_by_id[item.bola_candidate_id].method == "POST"
+                     and ("http_send" in item.tools
+                          or "bola_observed_post_case" in item.tools)]
+    if mutating_bola and len(bola_intents) > 1:
+        raise error_cls("mutating BOLA POST case must run without parallel BOLA intents")
 
     used_ids = {s.intent_id for s in state.summaries} | {
         i.id for d in state.decisions for i in d.intents

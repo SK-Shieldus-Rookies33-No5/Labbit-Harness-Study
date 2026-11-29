@@ -7,9 +7,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from base_harness.app import Harness
+from base_harness.app import Harness, _extract_bola_api_candidates
 from base_harness.audit import MemoryEventLog, read_events
-from base_harness.bola_coverage import observed_get_candidate_id
+from base_harness.bola_coverage import (
+    approved_discovery_get_source_ready,
+    observed_get_candidate_id,
+)
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
 from base_harness.errors import ModelError, PermissionRequestDenied
@@ -37,6 +40,7 @@ from base_harness.types import (
     ToolResult,
     ToolSpec,
     ToolStatus,
+    XssInputCandidate,
 )
 
 
@@ -96,6 +100,476 @@ def observed_account_route():
         "GET", url, "observed_get", "normal", "w-normal", "http-normal",
         transaction_id, "path", selector, original_id, request_hash,
     )
+
+
+def javascript_account_route():
+    return BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "source", "js-worker", "inventory-call", "js-transaction",
+    )
+
+
+def test_js_transactions_discovery_uses_two_exact_own_get_grants():
+    lead = BolaApiCandidate(
+        "bola_2222222222222222", "GET",
+        "https://bank.example/api/accounts/{object}/transactions",
+        "javascript", "source", "js-worker", "inventory-call", "js-transaction",
+    )
+    receipts = (
+        SimpleNamespace(
+            account_id="A", js_transaction_id="js-transaction", object_id="owner-id",
+            auth_context_id="ctx-a",
+            receipt_id="receipt-a",
+            transactions_url="https://bank.example/api/accounts/owner-id/transactions",
+        ),
+        SimpleNamespace(
+            account_id="B", js_transaction_id="js-transaction", object_id="requester-id",
+            auth_context_id="ctx-b",
+            receipt_id="receipt-b",
+            transactions_url="https://bank.example/api/accounts/requester-id/transactions",
+        ),
+    )
+
+    class Seeds:
+        def transactions_route_lead(self, run, worker, transaction, origin):
+            assert (run, worker, transaction, origin) == (
+                "run", "js-worker", "js-transaction", "https://bank.example",
+            )
+            return True
+
+        def list_receipts(self, run):
+            assert run == "run"
+            return receipts
+
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in (
+        "http_request", "auth_context_handoff", "bola_seed_account_transactions",
+    ))
+    plan = {
+        "action": "continue", "summary": "approved transactions discovery", "intents": [{
+            "id": "seed-transactions", "profile_id": "bola_idor",
+            "intent": "seed transactions", "task": "Capture two own pages",
+            "instructions": "Use exact approved GETs",
+            "tools": [
+                "http_request", "auth_context_handoff", "bola_seed_account_transactions",
+            ],
+            "max_steps": 8, "max_tool_calls": 8,
+            "bola_candidate_id": lead.candidate_id,
+        }],
+        "permission_requests": [{
+            "tool": "http_request", "method": "GET",
+            "url": receipt.transactions_url, "max_calls": 1,
+        } for receipt in receipts],
+        "permission_intents": {
+            "0": ["seed-transactions"], "1": ["seed-transactions"],
+        },
+    }
+    spec = ObjectiveSpec(
+        "Check BOLA", constraints=RunConstraints(max_planner_steps_per_round=3),
+    )
+    selected = Planner(
+        ScriptedClient([text(json.dumps(plan))]), registry,
+        bola_list_registry=object(), bola_discovery_registry=Seeds(),
+    )
+    decision = selected.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
+    assert decision.action is PlannerAction.CONTINUE
+    assert selected.pending_discovery_case["phase"] == "transactions"
+    assert selected.pending_discovery_case["receipt_ids"] == (
+        "receipt-a", "receipt-b",
+    )
+    assert "request provenance" in decision.intents[0].instructions
+
+    unsafe = json.loads(json.dumps(plan))
+    unsafe["permission_requests"][1]["url"] += "?size=20"
+    model = ScriptedClient([text(json.dumps(unsafe)), text(json.dumps(plan))])
+    retried = Planner(
+        model, registry, bola_list_registry=object(), bola_discovery_registry=Seeds(),
+    )
+    assert retried.decide(spec, ExplorationState(
+        "run", bola_candidates=(lead,),
+    )).action is PlannerAction.CONTINUE
+    assert len(model.calls) == 2  # query-bearing grant was rejected and retried
+
+    shared = list(receipts)
+    shared[1] = SimpleNamespace(
+        account_id="B", js_transaction_id="js-transaction", object_id="owner-id",
+        auth_context_id="ctx-b", receipt_id="receipt-b",
+        transactions_url=shared[0].transactions_url,
+    )
+
+    class SharedSeeds(Seeds):
+        def list_receipts(self, run):
+            assert run == "run"
+            return tuple(shared)
+
+    blocked = Planner(
+        ScriptedClient([text(json.dumps({
+            "action": "complete", "summary": "REVIEW: no distinct account objects",
+            "proposed_outcome": "incomplete", "intents": [],
+            "permission_requests": [], "permission_intents": {},
+        }))]), registry, bola_list_registry=object(),
+        bola_discovery_registry=SharedSeeds(),
+    )
+    blocked.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
+    assert blocked.pending_discovery_case is None
+
+
+def test_inquiry_list_discovery_uses_only_exact_identity_and_list_gets():
+    lead = BolaApiCandidate(
+        "bola_3333333333333333", "GET",
+        "https://bank.example/api/inquiries/{object}",
+        "javascript", "source", "js-worker", "inventory-call", "js-transaction",
+    )
+
+    class Seeds:
+        def inquiry_list_route_lead(self, run, worker, transaction, origin):
+            assert (run, worker, transaction, origin) == (
+                "run", "js-worker", "js-transaction", "https://bank.example",
+            )
+            return True
+
+        def inquiry_ready_lists(self, run, transaction):
+            assert (run, transaction) == ("run", "js-transaction")
+            return ()
+
+    class Auth:
+        def verified_accounts(self, run, origin):
+            assert (run, origin) == ("run", "https://bank.example")
+            return ("A", "B")
+
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in (
+        "http_request", "auth_context_handoff", "bola_seed_inquiry_list",
+    ))
+    plan = {
+        "action": "continue", "summary": "approved inquiry list discovery", "intents": [{
+            "id": "seed-inquiries", "profile_id": "bola_idor",
+            "intent": "seed inquiry lists", "task": "Capture two own inquiry lists",
+            "instructions": "Use exact approved GETs",
+            "tools": ["http_request", "auth_context_handoff", "bola_seed_inquiry_list"],
+            "max_steps": 8, "max_tool_calls": 8,
+            "bola_candidate_id": lead.candidate_id,
+        }],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/users/me", "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/inquiries", "max_calls": 2},
+        ],
+        "permission_intents": {"0": ["seed-inquiries"], "1": ["seed-inquiries"]},
+    }
+    selected = Planner(
+        ScriptedClient([text(json.dumps(plan))]), registry,
+        bola_discovery_registry=Seeds(), bola_family_registry=object(),
+        auth_store=Auth(),
+    )
+    decision = selected.decide(
+        ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_planner_steps_per_round=3)),
+        ExplorationState("run", bola_candidates=(lead,)),
+    )
+    assert decision.action is PlannerAction.CONTINUE
+    assert selected.pending_discovery_case["phase"] == "inquiry_list"
+    assert "nonempty" in decision.intents[0].instructions
+
+
+def test_inquiry_family_source_stage_requires_three_exact_own_gets():
+    lead = BolaApiCandidate(
+        "bola_4444444444444444", "GET",
+        "https://bank.example/api/inquiries/{object}",
+        "javascript", "source", "js-worker", "inventory-call", "js-transaction",
+    )
+    receipts = (
+        SimpleNamespace(account_id="A", receipt_id="receipt-a", object_id="inq-a",
+                        detail_url="https://bank.example/api/inquiries/inq-a"),
+        SimpleNamespace(account_id="B", receipt_id="receipt-b", object_id="inq-b",
+                        detail_url="https://bank.example/api/inquiries/inq-b"),
+    )
+
+    class Seeds:
+        def inquiry_list_route_lead(self, *_args):
+            return True
+
+        def inquiry_ready_lists(self, *_args):
+            return receipts
+
+        def inquiry_family_candidate_id(self, _run):
+            return None
+
+    class Auth:
+        def verified_accounts(self, *_args):
+            return ("A", "B")
+
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in (
+        "http_request", "auth_context_handoff", "bola_pin_inquiry_family",
+    ))
+    plan = {
+        "action": "continue", "summary": "review inquiry source", "intents": [{
+            "id": "source-inquiry", "profile_id": "bola_idor",
+            "intent": "review inquiry source", "task": "Capture same-worker own inquiry",
+            "instructions": "Use exact approved GETs",
+            "tools": ["http_request", "auth_context_handoff", "bola_pin_inquiry_family"],
+            "max_steps": 8, "max_tool_calls": 8,
+            "bola_candidate_id": lead.candidate_id,
+        }],
+        "permission_requests": [{
+            "tool": "http_request", "method": "GET", "url": url, "max_calls": 1,
+        } for url in (
+            "https://bank.example/api/users/me",
+            "https://bank.example/api/inquiries",
+            receipts[0].detail_url,
+        )],
+        "permission_intents": {str(i): ["source-inquiry"] for i in range(3)},
+    }
+    selected = Planner(
+        ScriptedClient([text(json.dumps(plan))]), registry,
+        bola_discovery_registry=Seeds(), bola_family_registry=object(),
+        auth_store=Auth(),
+    )
+    decision = selected.decide(
+        ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_planner_steps_per_round=3)),
+        ExplorationState("run", bola_candidates=(lead,)),
+    )
+    assert decision.action is PlannerAction.CONTINUE
+    assert selected.pending_discovery_case["phase"] == "inquiry_family"
+    assert selected.pending_discovery_case["receipt_id"] == "receipt-a"
+    assert "independent operator" in decision.intents[0].instructions
+
+
+def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
+    lead = javascript_account_route()
+    class Auth:
+        def verified_accounts(self, run, origin):
+            assert (run, origin) == ("run", "https://bank.example")
+            return ("A", "B")
+    class Seeds:
+        grounded = True
+        receipts = ()
+        marker = None
+        def list_route_lead(self, run, worker, transaction, origin):
+            assert (run, worker, transaction, origin) == (
+                "run", "js-worker", "js-transaction", "https://bank.example"
+            )
+            return self.grounded
+        def list_receipts(self, run):
+            assert run == "run"
+            return self.receipts
+        def eligible(self, worker, transaction):
+            if (worker, transaction) == ("detail-worker", "detail-tx"):
+                return self.marker
+            return None
+    seeds = Seeds()
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in ("http_request", "auth_context_handoff", "bola_seed_account_list",
+                   "bola_seed_account_detail", "bola_pin_account_list", "bola_verify_case"))
+    list_plan = {
+        "action": "continue", "summary": "approved discovery list", "intents": [{
+            "id": "seed-list", "profile_id": "bola_idor", "intent": "seed account list",
+            "task": "Capture two account lists", "instructions": "Use exact approved GETs",
+            "tools": ["http_request", "auth_context_handoff", "bola_seed_account_list"],
+            "max_steps": 10, "max_tool_calls": 10, "bola_candidate_id": lead.candidate_id,
+        }],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/users/me", "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/accounts", "max_calls": 2},
+        ],
+        "permission_intents": {"0": ["seed-list"], "1": ["seed-list"]},
+    }
+    spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_planner_steps_per_round=3))
+    first_planner = Planner(ScriptedClient([text(json.dumps(list_plan))]), registry,
+        bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
+    first = first_planner.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
+    assert first.action is PlannerAction.CONTINUE
+    assert first_planner.pending_discovery_case["phase"] == "list"
+    assert "does not assess cross-user" in first.intents[0].instructions
+    for steps, calls in ((7, 8), (8, 7)):
+        under_budget = json.loads(json.dumps(list_plan))
+        under_budget["intents"][0]["max_steps"] = steps
+        under_budget["intents"][0]["max_tool_calls"] = calls
+        model = ScriptedClient([
+            text(json.dumps(under_budget)), text(json.dumps(list_plan)),
+        ])
+        retry_planner = Planner(model, registry, bola_list_registry=object(),
+            bola_discovery_registry=seeds, auth_store=Auth())
+        retried = retry_planner.decide(spec, ExplorationState(
+            "run", bola_candidates=(lead,)
+        ))
+        assert retried.action is PlannerAction.CONTINUE
+        assert retry_planner.pending_discovery_case["phase"] == "list"
+        retry_text = model.calls[1][0][-1].content
+        assert "list discovery" in retry_text
+        assert "max_steps >= 8" in retry_text
+        assert "max_tool_calls >= 8" in retry_text
+        assert "bola_seed_account_list" in retry_text
+    summary = IntentExecutionSummary(
+        "seed-list", "w-list", 1, "seed account list", "", StopReason.COMPLETED,
+        "Pinned lists", 10, 10,
+    )
+    seeds.receipts = (
+        SimpleNamespace(account_id="A", js_transaction_id="js-transaction",
+                        object_id="owner-id", detail_url="https://bank.example/api/accounts/owner-id",
+                        receipt_id="seed-A"),
+        SimpleNamespace(account_id="B", js_transaction_id="js-transaction",
+                        object_id="requester-id", detail_url="https://bank.example/api/accounts/requester-id",
+                        receipt_id="seed-B"),
+    )
+    detail_plan = {
+        "action": "continue", "summary": "approved discovery detail", "intents": [{
+            "id": "seed-detail", "profile_id": "bola_idor", "intent": "seed account detail",
+            "task": "Capture own detail", "instructions": "Use exact approved GET",
+            "tools": ["http_request", "auth_context_handoff", "bola_seed_account_detail"],
+            "max_steps": 5, "max_tool_calls": 4, "bola_candidate_id": lead.candidate_id,
+        }],
+        "permission_requests": [{"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/accounts/owner-id", "max_calls": 1}],
+        "permission_intents": {"0": ["seed-detail"]},
+    }
+    state = ExplorationState("run", round_index=1, decisions=(first,),
+                             summaries=(summary,), bola_candidates=(lead,))
+    second_planner = Planner(ScriptedClient([text(json.dumps(detail_plan))]), registry,
+        bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
+    second = second_planner.decide(spec, state)
+    assert second.action is PlannerAction.CONTINUE
+    assert second_planner.pending_discovery_case["receipt_id"] == "seed-A"
+    assert second_planner.pending_discovery_case["exact_urls"] == {
+        "https://bank.example/api/accounts/owner-id": 1,
+    }
+    for steps, calls in ((4, 4), (5, 3)):
+        under_budget = json.loads(json.dumps(detail_plan))
+        under_budget["intents"][0]["max_steps"] = steps
+        under_budget["intents"][0]["max_tool_calls"] = calls
+        model = ScriptedClient([
+            text(json.dumps(under_budget)), text(json.dumps(detail_plan)),
+        ])
+        retry_planner = Planner(model, registry, bola_list_registry=object(),
+            bola_discovery_registry=seeds, auth_store=Auth())
+        retried = retry_planner.decide(spec, state)
+        assert retried.action is PlannerAction.CONTINUE
+        assert retry_planner.pending_discovery_case["phase"] == "detail"
+        retry_text = model.calls[1][0][-1].content
+        assert "detail discovery" in retry_text
+        assert "max_steps >= 5" in retry_text
+        assert "max_tool_calls >= 4" in retry_text
+        assert "bola_seed_account_detail" in retry_text
+        assert "https://bank.example/api/accounts/owner-id" in retry_text
+
+    detail_template = "https://bank.example/api/accounts/{object}"
+    selector = '{"path_index": 2}'
+    approved = BolaApiCandidate(
+        observed_get_candidate_id(detail_template, "detail-tx", "a" * 64,
+                                  "path", selector, "owner-id"),
+        "GET", detail_template, "approved_discovery_get", "seed-detail",
+        "detail-worker", "detail-tx", "detail-tx", "path", selector,
+        "owner-id", "a" * 64,
+    )
+    seeds.marker = SimpleNamespace(transaction_id="detail-tx", object_id="owner-id")
+    stages = ExplorationState("run", round_index=2, decisions=(first, second),
+        summaries=(summary, IntentExecutionSummary(
+            "seed-detail", "detail-worker", 2, "seed account detail", "",
+            StopReason.COMPLETED, "Pinned detail", 5, 4,
+        )), bola_candidates=(lead, approved))
+    collection_plan = json.loads(json.dumps(list_plan))
+    collection_plan["intents"][0]["id"] = "account-list-case"
+    collection_plan["intents"][0]["bola_candidate_id"] = approved.candidate_id
+    collection_plan["intents"][0]["tools"] = [
+        "http_request", "auth_context_handoff", "bola_pin_account_list",
+    ]
+    collection_plan["permission_intents"] = {
+        "0": ["account-list-case"], "1": ["account-list-case"],
+    }
+    third_planner = Planner(ScriptedClient([text(json.dumps(collection_plan))]), registry,
+        bola_list_registry=SimpleNamespace(list_receipts=lambda *_args: ()),
+        bola_discovery_registry=seeds, auth_store=Auth())
+    third = third_planner.decide(spec, stages)
+    assert third.action is PlannerAction.CONTINUE
+    assert third.intents[0].bola_candidate_id == approved.candidate_id
+    payload = json.loads(build_decision_messages(
+        spec, stages, registry, LoopLimits(), 3,
+        compute_budgets(spec, stages, None, None, None),
+        bola_discovery_registry=seeds,
+    )[1].content)
+    stages_by_id = {item["candidate_id"]: item["evidence_stage"]
+                    for item in payload["bola_candidates"]}
+    assert stages_by_id[approved.candidate_id] == "approved_own_detail_captured"
+    seeds.marker = None
+    payload_without_marker = json.loads(build_decision_messages(
+        spec, stages, registry, LoopLimits(), 3,
+        compute_budgets(spec, stages, None, None, None),
+        bola_discovery_registry=seeds,
+    )[1].content)
+    stages_without_marker = {item["candidate_id"]: item["evidence_stage"]
+                             for item in payload_without_marker["bola_candidates"]}
+    assert stages_without_marker[approved.candidate_id] == "route_lead"
+
+
+def test_js_account_discovery_denial_does_not_promote_candidate():
+    lead = javascript_account_route()
+    class Auth:
+        def verified_accounts(self, _run, _origin):
+            return ("A", "B")
+    class Seeds:
+        def list_route_lead(self, *_args):
+            return False
+        def eligible(self, *_args):
+            return None
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        "read", "read", {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for _ in range(1))
+    terminal = {"action": "complete", "summary": "REVIEW JS route lacks approved discovery",
+                "intents": [], "proposed_outcome": "incomplete"}
+    plan = Planner(ScriptedClient([text(json.dumps(terminal))]), registry,
+        bola_list_registry=object(), bola_discovery_registry=Seeds(), auth_store=Auth())
+    result = plan.decide(ObjectiveSpec("Check BOLA"),
+                         ExplorationState("run", bola_candidates=(lead,)))
+    assert result.action is PlannerAction.COMPLETE
+    assert plan.pending_discovery_case is None
+
+
+def test_discovery_candidate_extraction_needs_private_marker(monkeypatch):
+    from base_harness import app as app_module
+    url = "https://bank.example/api/accounts/owner-id"
+    record = {
+        "request": {"method": "GET", "url": url},
+        "response": {"status": 200, "body": {"state": "captured", "truncated": False}},
+        "execution": {"prepared_request_sha256": "a" * 64, "error": None},
+    }
+    monkeypatch.setattr(app_module, "record_candidates", lambda _record: [{
+        "source": "request", "location": "path", "selector": {"path_index": 2},
+        "value": "owner-id",
+    }])
+    intent = IntentTask("detail", "detail", "Capture detail", "", (), 8, 8)
+    kwargs = dict(inventories=(), masked_transactions={"detail-tx": record},
+                  policy=PolicyConfig(allowed_hosts=("bank.example",)),
+                  intent=intent, worker_run_id="detail-worker")
+    assert _extract_bola_api_candidates(**kwargs)[0] == ()
+    candidates, omitted = _extract_bola_api_candidates(
+        **kwargs, eligible_discovery_get_ids=frozenset({"detail-tx"}),
+    )
+    assert omitted == 0
+    assert len(candidates) == 1
+    assert candidates[0].source_kind == "approved_discovery_get"
+    assert candidates[0].original_id == "owner-id"
+
+    class NoMarker:
+        def eligible(self, *_args):
+            return None
+    class Marker:
+        def eligible(self, worker, tx):
+            assert (worker, tx) == ("detail-worker", "detail-tx")
+            return SimpleNamespace(transaction_id=tx, object_id="owner-id")
+    assert not approved_discovery_get_source_ready(candidates[0], NoMarker())
+    assert approved_discovery_get_source_ready(candidates[0], Marker())
 
 
 def test_selected_get_two_round_list_then_receipt_urls():
@@ -410,6 +884,14 @@ def test_read_case_failed_permission_commit_does_not_claim(tmp_path, monkeypatch
 
 def test_prior_selected_list_only_can_collect_pinned_lists_once():
     route = observed_account_route()
+    next_url = "https://bank.example/api/accounts/{object}/limit"
+    later_route = replace(
+        route, url=next_url,
+        candidate_id=observed_get_candidate_id(
+            next_url, route.source_transaction_id, route.source_request_sha256,
+            route.location, route.selector_json, route.original_id,
+        ),
+    )
     prior = IntentTask(
         "old_list", "inspect", "Fetch list", "Use observed list", ("http_request",),
         3, 2, bola_candidate_id=route.candidate_id,
@@ -425,7 +907,7 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
     state = ExplorationState(
         "run", round_index=11,
         decisions=(PlannerDecision(11, PlannerAction.CONTINUE, "list", (prior,)),),
-        summaries=(old_summary,), bola_candidates=(route,),
+        summaries=(old_summary,), bola_candidates=(route, later_route),
     )
     class EmptyReceipts:
         def list_receipts(self, _run_id, _candidate_id):
@@ -624,6 +1106,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
             ("https://bank.example/api/accounts/owner-id",
              "https://bank.example/api/accounts/own-id",
              "https://bank.example/api/accounts/owner-id"),
+            route.candidate_id,
         ),))
     done_state = replace(state, round_index=12,
         decisions=state.decisions + (result,), summaries=state.summaries + (verified,))
@@ -743,6 +1226,108 @@ def test_bola_candidate_selection_must_name_observed_ledger_entry():
         ExplorationState("run", bola_candidates=(candidate,)),
     )
     assert decision.intents[0].bola_candidate_id == candidate.candidate_id
+
+
+def test_bola_id_misfiled_as_input_candidate_is_repaired_only_when_unambiguous():
+    """Replay the run-24be decision shape without promoting its JS lead."""
+    candidate = BolaApiCandidate(
+        "bola_93c68ddd4f24772c", "GET",
+        "https://bank.example/api/accounts/{object}",
+        "javascript", "discover", "w-js", "inventory", "bundle",
+    )
+    intent = task(
+        "collect_account_receipts", [], intent="collect observed account evidence",
+        profile_id="bola_idor", candidate_id=candidate.candidate_id,
+        bola_candidate_id=candidate.candidate_id,
+    )
+    decision = {
+        "action": "continue", "summary": "collect account evidence", "intents": [intent],
+    }
+    state = ExplorationState("run", bola_candidates=(candidate,))
+    parsed = planner().parse_decision(ObjectiveSpec("Check BOLA"), json.dumps(decision), state)
+    assert parsed.intents[0].candidate_id == ""
+    assert parsed.intents[0].bola_candidate_id == candidate.candidate_id
+
+    intent.pop("bola_candidate_id")
+    parsed = planner().parse_decision(ObjectiveSpec("Check BOLA"), json.dumps(decision), state)
+    assert parsed.intents[0].candidate_id == ""
+    assert parsed.intents[0].bola_candidate_id == candidate.candidate_id
+
+    # The ID is still just a JavaScript lead. Selecting it cannot schedule a
+    # direct object request without a separately saved normal request.
+    scripted = ScriptedClient([text(json.dumps(decision)) for _ in range(3)])
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    result = Planner(scripted, registry).decide(
+        ObjectiveSpec("Check BOLA", constraints=RunConstraints(
+            max_planner_steps_per_round=3,
+        )), state,
+    )
+    assert result.action is PlannerAction.COMPLETE
+    assert result.proposed_outcome == "incomplete"
+    assert "REVIEW" in result.summary
+    assert result.intents == ()
+
+    intent["bola_candidate_id"] = "bola_2222222222222222"
+    with pytest.raises(PlannerError, match="unknown input candidate"):
+        planner().parse_decision(ObjectiveSpec("Check BOLA"), json.dumps(decision), state)
+
+    intent["candidate_id"] = "bola_2222222222222222"
+    intent.pop("bola_candidate_id")
+    with pytest.raises(PlannerError, match="unknown input candidate"):
+        planner().parse_decision(ObjectiveSpec("Check BOLA"), json.dumps(decision), state)
+
+    intent["candidate_id"] = candidate.candidate_id
+    state_with_collision = replace(state, input_candidates=(XssInputCandidate(
+        candidate.candidate_id, "GET", "https://bank.example/search", "query", "q", False,
+    ),))
+    with pytest.raises(PlannerError, match="ambiguous input and BOLA candidate"):
+        planner().parse_decision(
+            ObjectiveSpec("Check BOLA"), json.dumps(decision), state_with_collision,
+        )
+
+
+def test_unselected_observed_get_receives_bounded_collection_before_terminal():
+    route = observed_account_route()
+
+    class EmptyReceipts:
+        def list_receipts(self, _run_id, _candidate_id):
+            return ()
+
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in ("http_request", "auth_context_handoff", "bola_pin_account_list"))
+    collect = {
+        "action": "continue", "summary": "collect pinned lists", "intents": [{
+            "id": "collect", "profile_id": "bola_idor", "intent": "collect lists",
+            "task": "Collect lists", "instructions": route.url,
+            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
+            "max_steps": 8, "max_tool_calls": 8,
+            "bola_candidate_id": route.candidate_id,
+        }],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/users/me", "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/accounts", "max_calls": 2},
+        ],
+        "permission_intents": {"0": ["collect"], "1": ["collect"]},
+    }
+    model = ScriptedClient([
+        text('{"action":"complete","summary":"done","intents":[]}'),
+        text(json.dumps(collect)),
+    ])
+    decision = Planner(model, registry, bola_list_registry=EmptyReceipts()).decide(
+        ObjectiveSpec("Check BOLA", constraints=RunConstraints(
+            max_planner_steps_per_round=3,
+        )), ExplorationState("run", bola_candidates=(route,)),
+    )
+    assert decision.action is PlannerAction.CONTINUE
+    assert decision.intents[0].bola_candidate_id == route.candidate_id
+    assert decision.intents[0].profile_id == "bola_idor"
+    assert all(request["method"] == "GET" for request in decision.permission_requests)
+    assert route.candidate_id in model.calls[1][0][-1].content
 
 
 def test_plan_runs_different_isolated_loops_and_preserves_artifacts(tmp_path):

@@ -103,6 +103,359 @@ def test_ordinary_harness_exposes_review_when_post_proof_is_unavailable():
     )
 
 
+def test_bank_alias_path_uuid_replay_needs_real_state_proof():
+    """A real alias DTO has no version/audit, so today's verifier cannot settle it."""
+    owner_id = "11111111-1111-4111-8111-111111111111"
+    own_id = "22222222-2222-4222-8222-222222222222"
+    owner_url = f"https://site.test/api/accounts/{owner_id}"
+    own_url = f"https://site.test/api/accounts/{own_id}"
+    auth = AuthContextStore()
+    auth.register(
+        "a", origin="https://site.test", headers={"Authorization": "Bearer A"},
+        principal_id="A", owned_object_ids=frozenset({owner_id}),
+        delegated_object_ids=frozenset(),
+    )
+    auth.register(
+        "b", origin="https://site.test", headers={"Authorization": "Bearer B"},
+        principal_id="B", owned_object_ids=frozenset({own_id}),
+        delegated_object_ids=frozenset(),
+    )
+    store = TransactionStore(durable_sink=_ProxyReceiptSink())
+    source_body = '{"nickname":"BOLA-unique-test"}'
+    restore_b_body = '{"nickname":"B-old"}'
+    restore_a_body = '{"nickname":"A-old"}'
+    _saved(store, auth, "a-me", "a", "GET", "https://site.test/me", {"principal": "A"})
+    _saved(store, auth, "b-me", "b", "GET", "https://site.test/me", {"principal": "B"})
+    a_pre = {"id": owner_id, "nickname": "A-old"}
+    b_pre = {"id": own_id, "nickname": "B-old"}
+    b_changed = {"id": own_id, "nickname": "BOLA-unique-test"}
+    _saved(store, auth, "a-get", "a", "GET", owner_url, a_pre)
+    _saved(store, auth, "b-get", "b", "GET", own_url, b_pre)
+    _saved(store, auth, "b-pre", "b", "GET", own_url, b_pre)
+    source = _saved(store, auth, "source", "b", "POST", own_url, b_changed, source_body)
+    _saved(store, auth, "b-post", "b", "GET", own_url, b_changed)
+    _saved(store, auth, "b-restore", "b", "POST", own_url, b_pre, restore_b_body)
+    _saved(store, auth, "b-final", "b", "GET", own_url, b_pre)
+    inverse = _saved(store, auth, "a-inverse", "a", "POST", owner_url, a_pre,
+                     restore_a_body)
+    selector = {"path_index": 2}
+    candidate_id = observed_post_candidate_id(
+        own_url, "source", source["execution"]["prepared_request_sha256"],
+        "path", json.dumps(selector, sort_keys=True), own_id,
+    )
+    from base_harness.tools.builtin.bola.replay import _replay
+
+    cross = _replay(source, {
+        "location": "path", "path_index": 2, "original_value": own_id,
+        "replacement": owner_id, "auth_context_id": "b",
+    }, source_body.encode())
+    assert cross["arguments"]["url"] == owner_url
+    assert cross["arguments"]["body"] == source_body
+    _prove_cross_wire_differential(
+        source, source_body.encode(), cross["arguments"], cross["mutation"],
+        own_id, owner_id, auth,
+    )
+    source_grant = replace(
+        _grant(auth, "b", "source", "source", source_body, own_url, candidate_id),
+        selector="/api/accounts/{id}", source_side_effect_free=False,
+        required_restore_call_id="b-restore",
+    )
+    restore_grant = replace(
+        _grant(auth, "b", "b-restore", "requester_restore", restore_b_body,
+               own_url, candidate_id, source["execution"]["prepared_request_sha256"]),
+        selector=source_grant.selector,
+    )
+    gate = BolaPostGate([own_url], (source_grant, restore_grant))
+    for call_id, body in (("source", source_body), ("b-restore", restore_b_body)):
+        request = _prepared(auth, "b", "POST", own_url, body,
+                            {"Content-Type": "application/json"})
+        assert gate.check(
+            channel="tool", run_id="run", call_id=call_id, method="POST", url=own_url,
+            headers=request.headers.multi_items(), body=request.content,
+            auth_context_id="b", auth_snapshot_id=auth.snapshot_id("b", own_url),
+            principal_id="B",
+        )
+        assert gate.check(
+            channel="proxy", run_id="run", call_id=call_id, method="POST", url=own_url,
+            headers=request.headers.multi_items(), body=request.content,
+        )
+    case = ObservedPostCase(
+        case_id=candidate_id, run_id="run", source_transaction_id="source",
+        source_sha256=_digest(source), owner_read_transaction_id="a-get",
+        requester_read_transaction_id="b-get",
+        owner_restore_transaction_id="a-inverse",
+        owner_restore_sha256=_digest(inverse),
+        owner_identity_transaction_id="a-me", requester_identity_transaction_id="b-me",
+        owner_principal_id="A", requester_principal_id="B", identity_pointer="/principal",
+        owner_context_id="a", requester_context_id="b", owner_object_id=owner_id,
+        requester_object_id=own_id, object_pointer="/id", version_pointer="/version",
+        audit_pointer="/audit", mutation={"location": "path", "path_index": 2},
+        cross_call_id="cross", restore_call_id="a-restore",
+        policy_evidence_ref="operator-reviewed", policy_complete=True,
+        isolated_object=True, unique_test_value="BOLA-unique-test",
+        expected_final_sha256=_digest(a_pre), source_b_pre_id="b-pre",
+        source_b_post_id="b-post", source_b_final_id="b-final",
+        source_b_restore_id="b-restore", source_may_change=True,
+        source_b_expected_final_sha256=_digest(b_pre), requester_object_url=own_url,
+    )
+    with pytest.raises(ValueError, match="metadata pointer"):
+        _preflight(case, ToolContext("run", "case", frozenset(store.ids("run"))),
+                   store, auth, gate, require_derived_grants=False)
+
+
+@pytest.mark.parametrize(
+    ("cross_mode", "expected"),
+    [
+        ("changed", "FAIL"), ("denied", "PASS"),
+        ("restore_failed", "REVIEW"), ("other_field", "REVIEW"),
+        ("no_b_change", "REVIEW"), ("no_policy", "REVIEW"),
+        ("b_drift", "REVIEW"), ("stale_owner", "REVIEW"),
+    ],
+)
+def test_bank_alias_path_uuid_state_evidence_mode(cross_mode, expected):
+    owner_id = "11111111-1111-4111-8111-111111111111"
+    own_id = "22222222-2222-4222-8222-222222222222"
+    owner_url = f"https://site.test/api/accounts/{owner_id}"
+    own_url = f"https://site.test/api/accounts/{own_id}"
+    me_url = "https://site.test/api/users/me"
+    nonce = "BOLA-550e8400e29b41d4a716446655440000"
+    store = TransactionStore(durable_sink=_ProxyReceiptSink())
+    store.bind_worker("run", "run", "alias-case")
+    auth = AuthContextStore(transaction_store=store)
+    principals = {
+        "a": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "b": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    }
+    trust_expiry = datetime.now(UTC) + timedelta(minutes=2)
+    for context_id, alias in (("a", "account-a"), ("b", "account-b")):
+        principal = principals[context_id]
+        auth.begin_account_login("run", "https://site.test", alias)
+        auth.register(
+            context_id, origin="https://site.test",
+            headers={"Authorization": "Bearer " + context_id.upper()},
+        )
+        auth.finish_account_login("run", "https://site.test", alias, context_id)
+        tx_id = "login-" + context_id
+        proof_id = "run:" + tx_id
+        injected = auth.inject(context_id, me_url, {}, identity_proof_id=proof_id)
+        request = httpx.Request("GET", me_url, headers=injected)
+        store.add("run", {
+            "run_id": "run", "transaction_id": tx_id,
+            "request": {
+                "method": "GET", "url": me_url, "auth_context_id": context_id,
+                "headers": [
+                    {"name": name, "value": value}
+                    for name, value in request.headers.multi_items()
+                ],
+            },
+            "response": {
+                "status": 200,
+                "body": {"state": "captured", "truncated": False,
+                         "text": json.dumps({"id": principal})},
+            },
+            "execution": {
+                "sent_at": datetime.now(UTC).isoformat(),
+                "auth_snapshot_id": auth.snapshot_id(context_id, me_url),
+                "prepared_request_sha256": prepared_request_digest(
+                    "GET", me_url, request.headers.multi_items(), request.content,
+                ),
+                "error": None, "timeout": False, "redirects": [],
+            },
+        })
+        auth.finish_identity_attempt(context_id, proof_id, complete=True)
+        auth.verify_account(
+            "run", "https://site.test", alias, context_id,
+            principal_id=principal, proof_id=proof_id,
+        )
+        auth.bind_trusted_principal(
+            "run", "https://site.test", alias, context_id, principal, tx_id,
+            "d" * 64, trust_expiry,
+        )
+    policy_ref = "f" * 64
+    if cross_mode != "no_policy":
+        auth.bind_reviewed_inventory_pair(
+            run_id="run", case_run_id="run", origin="https://site.test",
+            family="accounts", policy_ref=policy_ref, expires_at=trust_expiry,
+            owner_context_id="a", requester_context_id="b",
+            owner_account_id="account-a", requester_account_id="account-b",
+            owner_principal_id=principals["a"], requester_principal_id=principals["b"],
+            owner_object_id=owner_id, requester_object_id=own_id,
+            owner_owned=frozenset({owner_id}), owner_delegated=frozenset(),
+            owner_shared=frozenset(), requester_owned=frozenset({own_id}),
+            requester_delegated=frozenset(), requester_shared=frozenset(),
+        )
+    a_pre = {"id": owner_id, "nickname": "A-old", "balance": 100}
+    b_pre = {"id": own_id, "nickname": "B-old", "balance": 200}
+    b_changed = (
+        b_pre if cross_mode == "no_b_change" else {**b_pre, "nickname": nonce}
+    )
+    body = json.dumps({"nickname": nonce}, separators=(",", ":"))
+    b_restore_body = '{"nickname":"B-old"}'
+    a_restore_body = '{"nickname":"A-old"}'
+    _saved(store, auth, "a-me", "a", "GET", me_url,
+           {"principal": principals["a"]})
+    _saved(store, auth, "b-me", "b", "GET", me_url,
+           {"principal": principals["b"]})
+    _saved(store, auth, "a-get", "a", "GET", owner_url, a_pre)
+    _saved(store, auth, "b-get", "b", "GET", own_url,
+           {**b_pre, "balance": 201} if cross_mode == "b_drift" else b_pre)
+    _saved(store, auth, "b-pre", "b", "GET", own_url, b_pre)
+    source = _saved(store, auth, "source", "b", "POST", own_url, b_changed, body)
+    _saved(store, auth, "b-post", "b", "GET", own_url, b_changed)
+    _saved(store, auth, "b-restore", "b", "POST", own_url, b_pre, b_restore_body)
+    _saved(store, auth, "b-final", "b", "GET", own_url, b_pre)
+    inverse = _saved(store, auth, "a-inverse", "a", "POST", owner_url, a_pre,
+                     a_restore_body)
+    candidate_id = observed_post_candidate_id(
+        own_url, "source", source["execution"]["prepared_request_sha256"],
+        "path", json.dumps({"path_index": 2}, sort_keys=True), own_id,
+    )
+    source_grant = replace(
+        _grant(auth, "b", "source", "source", body, own_url, candidate_id),
+        selector="/api/accounts/{id}", source_side_effect_free=False,
+        required_restore_call_id="b-restore",
+    )
+    b_restore_grant = replace(
+        _grant(auth, "b", "b-restore", "requester_restore", b_restore_body,
+               own_url, candidate_id, source["execution"]["prepared_request_sha256"]),
+        selector=source_grant.selector,
+    )
+    gate = BolaPostGate([own_url, owner_url], (source_grant, b_restore_grant))
+    for call_id, payload in (("source", body), ("b-restore", b_restore_body)):
+        request = _prepared(auth, "b", "POST", own_url, payload,
+                            {"Content-Type": "application/json"})
+        assert gate.check(
+            channel="tool", run_id="run", call_id=call_id, method="POST", url=own_url,
+            headers=request.headers.multi_items(), body=request.content,
+            auth_context_id="b", auth_snapshot_id=auth.snapshot_id("b", own_url),
+            principal_id=principals["b"],
+        )
+        assert gate.check(
+            channel="proxy", run_id="run", call_id=call_id, method="POST", url=own_url,
+            headers=request.headers.multi_items(), body=request.content,
+        )
+    case = ObservedPostCase(
+        case_id=candidate_id, run_id="run", source_transaction_id="source",
+        source_sha256=_digest(source), owner_read_transaction_id="a-get",
+        requester_read_transaction_id="b-get",
+        owner_restore_transaction_id="a-inverse",
+        owner_restore_sha256=_digest(inverse),
+        owner_identity_transaction_id="a-me", requester_identity_transaction_id="b-me",
+        owner_principal_id=principals["a"], requester_principal_id=principals["b"],
+        identity_pointer="/principal",
+        owner_context_id="a", requester_context_id="b", owner_object_id=owner_id,
+        requester_object_id=own_id, object_pointer="/id", version_pointer="/version",
+        audit_pointer="/audit", mutation={"location": "path", "path_index": 2},
+        cross_call_id="cross", restore_call_id="a-restore", policy_evidence_ref=policy_ref,
+        policy_complete=True, isolated_object=True, unique_test_value=nonce,
+        expected_final_sha256=_digest(a_pre), source_b_pre_id="b-pre",
+        source_b_post_id="b-post", source_b_final_id="b-final",
+        source_b_restore_id="b-restore", source_may_change=True,
+        source_b_expected_final_sha256=_digest(b_pre), requester_object_url=own_url,
+        state_evidence_mode="alias_nickname",
+    )
+    if cross_mode in {"no_b_change", "no_policy", "b_drift"}:
+        with pytest.raises(ValueError, match=(
+            "did not change B" if cross_mode == "no_b_change" else
+            "trusted principals or complete access policy missing"
+            if cross_mode == "no_policy" else
+            "current B baseline differs"
+        )):
+            _preflight(case, ToolContext("run", "case", frozenset(store.ids("run"))),
+                       store, auth, gate, require_derived_grants=False)
+    else:
+        _preflight(case, ToolContext("run", "case", frozenset(store.ids("run"))),
+                   store, auth, gate, require_derived_grants=False)
+    a_state = (
+        {**a_pre, "nickname": "changed-by-someone-else"}
+        if cross_mode == "stale_owner" else dict(a_pre)
+    )
+    sent: list[str] = []
+
+    def approve(preview):
+        assert preview.cross_args["url"] == owner_url
+        assert preview.cross_args["body"] == body
+        assert preview.restore_args["body"] == a_restore_body
+        return (
+            replace(_grant(auth, "b", "cross", "cross", body, owner_url,
+                           candidate_id, _digest(source)),
+                    selector=source_grant.selector),
+            replace(_grant(auth, "a", "a-restore", "owner_restore", a_restore_body,
+                           owner_url, candidate_id, _digest(source)),
+                    selector=source_grant.selector),
+        )
+
+    def respond(request):
+        actor = request.headers["Authorization"].split()[-1].lower()
+        if request.url.path == "/api/users/me":
+            return httpx.Response(200, json={"principal": principals[actor]},
+                                  headers={"Cache-Control": "no-store"})
+        if request.method == "POST":
+            call_id = "cross" if nonce.encode() in request.content else "a-restore"
+            digest = prepared_request_digest(
+                request.method, str(request.url), request.headers.multi_items(),
+                request.content,
+            )
+            assert gate.check(
+                channel="proxy", run_id="run", call_id=call_id,
+                method="POST", url=str(request.url),
+                headers=request.headers.multi_items(), body=request.content,
+                reserve_proxy=True,
+            )
+            gate.attest_proxy_dispatch("run", call_id, digest)
+            sent.append(call_id)
+            if call_id == "cross":
+                if cross_mode == "denied":
+                    return httpx.Response(404, json={"denied": True},
+                                          headers={"Cache-Control": "no-store"})
+                a_state["nickname"] = nonce
+                if cross_mode == "other_field":
+                    a_state["balance"] = 101
+            elif cross_mode != "restore_failed":
+                a_state["nickname"] = "A-old"
+            return httpx.Response(
+                503 if call_id == "a-restore" and cross_mode == "restore_failed" else 200,
+                json={"ok": True}, headers={"Cache-Control": "no-store"},
+            )
+        return httpx.Response(200, json=a_state if request.url.path.endswith(owner_id)
+                              else b_pre, headers={"Cache-Control": "no-store"})
+
+    registry = ObservedPostRegistry((case,), grant_reviewer=approve)
+    guard = DefaultPolicyGuard(PolicyConfig(
+        allowed_hosts=("site.test",),
+        approvals=(Approval("alias", "http_send", "POST", owner_url, max_calls=2),),
+    ))
+    tool = bola_observed_post_case_tool(
+        registry, store, auth, ToolLimits(), guard, gate,
+        transport=httpx.MockTransport(respond),
+    )
+    result = tool.handler(
+        {"case_id": candidate_id},
+        ToolContext("run", "case", frozenset(store.ids("run"))),
+    )
+    payload = json.loads(result.content)
+    assert payload["status"] == expected, payload
+    if cross_mode in {"no_b_change", "no_policy", "b_drift", "stale_owner"}:
+        assert sent == []
+        assert store.get("run", "cross") is None
+        return
+    assert result.findings, payload
+    assert result.findings[0].verdict.value == expected
+    if cross_mode == "denied":
+        assert sent == ["cross"]
+        assert a_state == a_pre
+    elif cross_mode == "changed":
+        assert sent == ["cross", "a-restore"]
+        assert a_state == a_pre
+    else:
+        assert payload["manual_recovery_required"] is True
+        if cross_mode == "restore_failed":
+            assert a_state["nickname"] == nonce
+        else:
+            assert a_state["nickname"] == "A-old"
+            assert a_state["balance"] == 101
+
+
 class _ProxyReceiptSink:
     def __init__(self):
         self.records = {}
@@ -141,7 +494,7 @@ def _grant(
         request_sha256=prepared_request_digest(
             "POST", url, request.headers.multi_items(), request.content,
         ),
-        principal_id="A" if context_id == "a" else "B", auth_context_id=context_id,
+        principal_id=auth.principal_id(context_id), auth_context_id=context_id,
         auth_snapshot_id=auth.snapshot_id(context_id, url),
         source_transaction_id="source" if purpose != "source" else "",
         source_sha256=source_hash, candidate_id=candidate_id, selector="/account_id",

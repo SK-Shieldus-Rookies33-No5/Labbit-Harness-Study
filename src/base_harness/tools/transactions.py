@@ -25,6 +25,7 @@ from base_harness.redaction import (
     mask_record,
     mask_text,
     public_transaction,
+    redact_traffic_record,
 )
 from base_harness.tools.cookie_sessions import CookieSessionStore
 
@@ -117,6 +118,9 @@ class _ProxySecretCapture:
     url: str
     request_sha256: str
     status: int | None
+    response_body_hmac: bytes | None = field(repr=False)
+    durable_response_hmac: bytes = field(repr=False)
+    proxy_sent_at: datetime | None
 
 
 class PointerError(LookupError):
@@ -365,12 +369,43 @@ class TransactionStore:
                 execution = record["execution"]
                 digest = execution["proxy_request_sha256"]
                 status = response["status"] if response is not None else None
+                response_body = response.get("body") if isinstance(response, dict) else None
+                response_text = (
+                    response_body.get("text") if isinstance(response_body, dict) else None
+                )
+                response_hmac = (
+                    hmac.digest(index.key, response_text.encode("utf-8"), "sha256")
+                    if isinstance(response_text, str)
+                    and response_body.get("state") == "captured"
+                    and response_body.get("truncated") is False
+                    else None
+                )
+                projected_response = (
+                    redact_traffic_record(
+                        record,
+                        max_body_bytes=getattr(sink, "_max_body_bytes", None),
+                    ).get("response")
+                    if sink is not None else None
+                )
+                try:
+                    proxy_sent_at = datetime.fromisoformat(execution["sent_at"])
+                    if proxy_sent_at.tzinfo is None:
+                        proxy_sent_at = None
+                except (KeyError, TypeError, ValueError):
+                    proxy_sent_at = None
                 if (
                     entry is None or entry.source != "proxy"
                     or entry.method != request["method"]
                     or entry.url != request["url"]
                     or entry.status_code != status
+                    or json.dumps(
+                        entry.record.get("response"), sort_keys=True, ensure_ascii=False
+                    ) != json.dumps(
+                        projected_response, sort_keys=True, ensure_ascii=False
+                    )
                     or entry.record["execution"]["proxy_request_sha256"] != digest
+                    or (entry.record.get("execution") or {}).get("sent_at")
+                    != execution.get("sent_at")
                     or not isinstance(digest, str) or len(digest) != 64
                 ):
                     index.complete = False
@@ -387,11 +422,81 @@ class TransactionStore:
                 self._proxy_secret_captures[(worker_run_id, transaction_id)] = (
                     _ProxySecretCapture(
                         parent_run_id, request["method"], request["url"],
-                        digest, status,
+                        digest, status, response_hmac,
+                        hmac.digest(
+                            index.key,
+                            json.dumps(
+                                entry.record.get("response"), sort_keys=True,
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            "sha256",
+                        ),
+                        proxy_sent_at,
                     )
                 )
             except (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError):
                 index.complete = False
+
+    def matches_proxy_response(
+        self, worker_run_id: str, transaction_id: str,
+        record: Record, approved_at: datetime,
+    ) -> bool:
+        """Privately compare sender response with raw proxy ingress and approval order."""
+        with self._lock:
+            binding = self._worker_bindings.get(worker_run_id)
+            if binding is None or approved_at.tzinfo is None:
+                return False
+            capture = self._proxy_secret_captures.get((worker_run_id, transaction_id))
+            index = self._run_secret_indices.get(binding[0])
+            if capture is None or index is None or not index.complete:
+                return False
+            response = record.get("response") or {}
+            body = response.get("body") or {}
+            text = body.get("text")
+            execution = record.get("execution") or {}
+            request = record.get("request") or {}
+            sink = self._durable_sink
+            try:
+                entry = sink.get(
+                    run_id=binding[0], worker_run_id=worker_run_id,
+                    transaction_id=transaction_id,
+                ) if sink is not None else None
+                actual_sent = capture.proxy_sent_at
+                return bool(
+                    capture.parent_run_id == binding[0]
+                    and capture.method == request.get("method")
+                    and capture.url == request.get("url")
+                    and capture.request_sha256 == execution.get("prepared_request_sha256")
+                    and capture.status == response.get("status") == 200
+                    and capture.response_body_hmac is not None
+                    and isinstance(text, str)
+                    and body.get("state") == "captured"
+                    and body.get("truncated") is False
+                    and hmac.compare_digest(
+                        capture.response_body_hmac,
+                        hmac.digest(index.key, text.encode("utf-8"), "sha256"),
+                    )
+                    and actual_sent is not None
+                    and approved_at <= actual_sent <= datetime.now(UTC)
+                    and entry is not None and entry.source == "proxy"
+                    and entry.status_code == capture.status
+                    and hmac.compare_digest(
+                        capture.durable_response_hmac,
+                        hmac.digest(
+                            index.key,
+                            json.dumps(
+                                entry.record.get("response"), sort_keys=True,
+                                ensure_ascii=False,
+                            ).encode("utf-8"),
+                            "sha256",
+                        ),
+                    )
+                    and datetime.fromisoformat(
+                        (entry.record.get("execution") or {})["sent_at"]
+                    ) == actual_sent
+                )
+            except (AttributeError, KeyError, TypeError, ValueError, UnicodeError):
+                return False
 
     def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
         """Fingerprint browser-login credentials without retaining raw values or adding captures."""

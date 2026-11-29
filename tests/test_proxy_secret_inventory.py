@@ -126,6 +126,24 @@ def _upstream():
         thread.join(timeout=2)
 
 
+def _untrusted_proxy_entry(
+    traffic: TrafficStore, *, run_id: str, url: str,
+    claimed_worker: str, claimed_transaction: str,
+):
+    """Direct proxy clients may be indexed, but cannot assert worker evidence."""
+    assert traffic.get(run_id, claimed_worker, claimed_transaction) is None
+    matches = tuple(
+        entry for entry in traffic.search(run_id=run_id, url_prefix=url)
+        if entry.url == url
+    )
+    assert len(matches) == 1
+    entry = matches[0]
+    assert entry.worker_run_id.startswith("untrusted-proxy-")
+    assert entry.transaction_id.startswith("proxy-")
+    assert entry.intent_id == ""
+    return entry
+
+
 @pytest.mark.parametrize("observer_enabled", [True, False])
 def test_proxy_capture_inventory_requires_raw_secret_observer(
     tmp_path: Path, observer_enabled: bool,
@@ -234,8 +252,9 @@ def test_no_body_gzip_header_does_not_poison_inventory(
                 )
                 assert response.status_code == status
                 assert response.content == b""
-            entry = traffic.get(
-                run_id="main", worker_run_id="first", transaction_id="no-body",
+            entry = _untrusted_proxy_entry(
+                traffic, run_id="main", url=f"{origin}{path}",
+                claimed_worker="first", claimed_transaction="no-body",
             )
             assert entry is not None
             assert entry.record["response"]["body"] == {
@@ -287,7 +306,7 @@ def test_proxy_binary_media_requires_matching_type_and_signature(
         raw_asset_body_bytes: list[int] = []
 
         def observe(parent_run_id: str, worker_run_id: str, record: dict) -> None:
-            if record["transaction_id"] == "asset":
+            if record["request"]["url"].endswith(asset_path):
                 raw_asset_body_bytes.append(record["response"]["body"]["bytes"])
             store.observe_proxy_secret_capture(parent_run_id, worker_run_id, record)
 
@@ -306,8 +325,9 @@ def test_proxy_binary_media_requires_matching_type_and_signature(
                 )
                 assert response.status_code == 200
                 assert response.content == expected_body
-            entry = traffic.get(
-                run_id="main", worker_run_id="browser", transaction_id="asset",
+            entry = _untrusted_proxy_entry(
+                traffic, run_id="main", url=f"{origin}{asset_path}",
+                claimed_worker="browser", claimed_transaction="asset",
             )
             assert entry is not None
             body = entry.record["response"]["body"]
@@ -459,8 +479,9 @@ def test_unverified_gzip_is_durable_but_not_forwarded_to_client(
                 assert response.status_code == 502
                 assert "content-encoding" not in response.headers
                 assert len(response.content) < 256
-            captured = traffic.get(
-                run_id="main", worker_run_id="first", transaction_id="encoded",
+            captured = _untrusted_proxy_entry(
+                traffic, run_id="main", url=f"{origin}{path}",
+                claimed_worker="first", claimed_transaction="encoded",
             )
             assert captured is not None
             assert captured.record["response"]["status"] == 200
@@ -503,8 +524,9 @@ def test_generic_proxy_keeps_existing_gzip_relay_without_secret_observer(
                 )
                 assert response.status_code == 200
                 assert response.content == b"x" * 300_000
-            captured = traffic.get(
-                run_id="main", worker_run_id="generic", transaction_id="encoded",
+            captured = _untrusted_proxy_entry(
+                traffic, run_id="main", url=f"http://{authority}/generic-over-gzip.js",
+                claimed_worker="generic", claimed_transaction="encoded",
             )
             assert captured is not None
             assert captured.record["response"]["body"]["truncated"] is True
@@ -530,6 +552,10 @@ def test_proxy_only_browser_capture_is_indexed_without_tool_record(tmp_path: Pat
                 )
                 assert response.status_code == 200
             assert store.ids("browser") == []
+            _untrusted_proxy_entry(
+                traffic, run_id="main", url=f"{origin}/api/me",
+                claimed_worker="browser", claimed_transaction="browser-get",
+            )
             store.bind_worker("second", "main", "inventory")
             request = next(tool for tool in http_tools(
                 store, ToolLimits(), proxy=proxy,

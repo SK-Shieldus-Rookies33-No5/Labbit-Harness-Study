@@ -115,6 +115,28 @@ def test_observed_get_requires_private_eligible_sender_marker():
     assert observed_get_source_ready(lead)
 
 
+def test_approved_transactions_page_promotes_distinct_account_route_only_with_marker():
+    source = record(
+        "transactions-tx",
+        "https://bank.example/api/accounts/account-a/transactions",
+        '{"items":[],"nextCursor":null,"totalCount":0}',
+    )
+    source["execution"]["prepared_request_sha256"] = "b" * 64
+    intent = IntentTask("seed", "seed", "seed", "seed", (), 1, 0)
+    args = (
+        [], {"transactions-tx": source},
+        PolicyConfig(allowed_hosts=("bank.example",)), intent, "worker",
+    )
+    assert _extract_bola_api_candidates(*args) == ((), 0)
+    found, omitted = _extract_bola_api_candidates(
+        *args, eligible_discovery_get_ids=frozenset({"transactions-tx"}),
+    )
+    assert omitted == 0 and len(found) == 1
+    assert found[0].source_kind == "approved_discovery_get"
+    assert found[0].url == "https://bank.example/api/accounts/{object}/transactions"
+    assert found[0].original_id == "account-a"
+
+
 def test_large_inventory_reaches_candidates_before_public_truncation(tmp_path: Path):
     store = TransactionStore()
     body = "\n".join(
@@ -576,6 +598,7 @@ def test_candidate_attempt_requires_exact_executed_route():
         bola_read_verifications=(BolaReadVerification(
             "verify", ("owner", "own", "cross"),
             tuple(f"https://bank.example/api/accounts/{number}" for number in (1, 2, 1)),
+            "lead",
         ),),
     )
     assert candidate_attempted(candidate, summary)
@@ -1127,7 +1150,8 @@ def test_bola_verification_summary_binds_exact_transactions_and_result():
     events = [
         {"event": "tool_call", "data": {
             "name": "bola_verify_case", "call_id": "verify",
-            "arguments": {"operation": "read", "transaction_ids": ["owner", "own", "cross"]},
+            "arguments": {"operation": "read", "case_id": "case",
+                          "transaction_ids": ["owner", "own", "cross"]},
         }},
         {"event": "tool_result", "data": {
             "name": "bola_verify_case", "call_id": "verify", "status": "ok",
@@ -1139,6 +1163,7 @@ def test_bola_verification_summary_binds_exact_transactions_and_result():
     ]
     verified = _bola_read_verifications(events, transactions)
     assert len(verified) == 1
+    assert verified[0].case_id == "case"
     assert verified[0].transaction_ids == ("owner", "own", "cross")
     events[1]["data"]["status"] = "error"
     assert _bola_read_verifications(events, transactions) == ()

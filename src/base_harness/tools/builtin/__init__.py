@@ -155,6 +155,7 @@ def default_tools(
     normal_flow_tool: ToolSpec | None = None,
     preview_sender_tool: ToolSpec | None = None,
     post_preview_sender_tool: ToolSpec | None = None,
+    discovery_seed_tools: tuple[ToolSpec, ...] = (),
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -167,6 +168,7 @@ def default_tools(
         *([normal_flow_tool] if normal_flow_tool is not None else []),
         *([preview_sender_tool] if preview_sender_tool is not None else []),
         *([post_preview_sender_tool] if post_preview_sender_tool is not None else []),
+        *discovery_seed_tools,
         *http_tools(
             store,
             limits,

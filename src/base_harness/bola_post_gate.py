@@ -23,7 +23,7 @@ _TRANSPORT_HEADERS = frozenset({
 })
 CORRELATION_HEADERS = frozenset({
     "x-harness-run-id", "x-harness-intent-id", "x-harness-worker-run-id",
-    "x-harness-transaction-id", "x-harness-call-id",
+    "x-harness-transaction-id", "x-harness-call-id", "x-harness-binding-ticket",
 })
 
 

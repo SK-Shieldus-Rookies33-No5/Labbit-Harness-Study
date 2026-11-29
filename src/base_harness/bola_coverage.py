@@ -60,6 +60,39 @@ def observed_get_source_ready(candidate: BolaApiCandidate) -> bool:
     )
 
 
+def approved_discovery_get_source_ready(candidate: BolaApiCandidate, registry: object) -> bool:
+    """A discovery GET is actionable only while its private attested marker exists."""
+    if candidate.source_kind != "approved_discovery_get" or registry is None:
+        return False
+    if not (
+        candidate.method == "GET"
+        and candidate.source_transaction_id
+        and candidate.source_worker_run_id
+        and candidate.location == "path"
+        and candidate.selector_json
+        and candidate.original_id
+        and re.fullmatch(r"[0-9a-f]{64}", candidate.source_request_sha256)
+        and candidate.candidate_id == observed_get_candidate_id(
+            candidate.url, candidate.source_transaction_id,
+            candidate.source_request_sha256, candidate.location,
+            candidate.selector_json, candidate.original_id,
+        )
+    ):
+        return False
+    try:
+        marker = registry.eligible(
+            candidate.source_worker_run_id, candidate.source_transaction_id
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return bool(
+        marker is not None
+        and getattr(marker, "transaction_id", None)
+        == candidate.source_transaction_id
+        and getattr(marker, "object_id", None) == candidate.original_id
+    )
+
+
 def get_read_investigated(
     candidate: BolaApiCandidate, state: ExplorationState,
 ) -> bool:
@@ -120,6 +153,56 @@ def post_lead_matches_source(lead: BolaApiCandidate, source: BolaApiCandidate) -
     )
 
 
+def get_lead_matches_source(lead: BolaApiCandidate, source: BolaApiCandidate) -> bool:
+    """A captured object GET can discharge an equivalent script route lead."""
+    if (lead.method != "GET" or lead.source_kind != "javascript"
+            or source.method != "GET"
+            or source.source_kind not in {"observed_get", "approved_discovery_get"}
+            or lead.url.count("{object}") != 1
+            or not _bound_get_source(source)):
+        return False
+    template = urlsplit(lead.url)
+    observed = urlsplit(source.url)
+    path = re.escape(template.path).replace(r"\{object\}", r"[^/]+")
+    query = re.escape(template.query).replace(r"\{object\}", r"[^&#]+")
+    return bool(
+        observed.scheme == template.scheme
+        and observed.netloc == template.netloc
+        and re.fullmatch(path, observed.path)
+        and re.fullmatch(query, observed.query)
+    )
+
+
+def _bound_get_source(candidate: BolaApiCandidate) -> bool:
+    try:
+        selector = json.loads(candidate.selector_json)
+        parts = urlsplit(candidate.url)
+        segments = [part for part in parts.path.split("/") if part]
+    except (TypeError, ValueError):
+        return False
+    return bool(
+        candidate.method == "GET"
+        and candidate.source_transaction_id
+        and candidate.source_worker_run_id
+        and candidate.location == "path"
+        and candidate.selector_json
+        and candidate.original_id
+        and parts.path.count("{object}") == 1
+        and "{object}" not in parts.query
+        and isinstance(selector, dict)
+        and isinstance(selector.get("path_index"), int)
+        and not isinstance(selector["path_index"], bool)
+        and 0 <= selector["path_index"] < len(segments)
+        and segments[selector["path_index"]] == "{object}"
+        and re.fullmatch(r"[0-9a-f]{64}", candidate.source_request_sha256)
+        and candidate.candidate_id == observed_get_candidate_id(
+            candidate.url, candidate.source_transaction_id,
+            candidate.source_request_sha256, candidate.location,
+            candidate.selector_json, candidate.original_id,
+        )
+    )
+
+
 def candidate_attempted(candidate: BolaApiCandidate, summary: IntentExecutionSummary) -> bool:
     """Require a verifier-cited transmission bound to the exact source candidate."""
     if candidate.method == "POST" and candidate.source_kind == "javascript":
@@ -150,12 +233,22 @@ def candidate_attempted(candidate: BolaApiCandidate, summary: IntentExecutionSum
         )
     if candidate.method != "GET":
         return False
+    if candidate.source_kind == "javascript" and candidate.url.count("{object}") != 1:
+        return False
+    if (candidate.source_kind in {"observed_get", "approved_discovery_get"}
+            and not _bound_get_source(candidate)):
+        return False
     template = urlsplit(candidate.url)
     route = re.escape(template.path).replace(r"\{object\}", r"[^/]+")
+    query = re.escape(template.query).replace(r"\{object\}", r"[^&#]+")
     for verification in summary.bola_read_verifications:
+        if verification.case_id != candidate.candidate_id:
+            continue
         if not 3 <= len(verification.transaction_ids) <= 4:
             continue
         if len(verification.request_urls) != len(verification.transaction_ids):
+            continue
+        if len(set(verification.transaction_ids)) != len(verification.transaction_ids):
             continue
         if any(item not in summary.transaction_ids for item in verification.transaction_ids):
             continue
@@ -167,8 +260,15 @@ def candidate_attempted(candidate: BolaApiCandidate, summary: IntentExecutionSum
             url.scheme == template.scheme
             and url.netloc == template.netloc
             and re.fullmatch(route, url.path) is not None
+            and re.fullmatch(query, url.query) is not None
             for url in urls
         ):
+            if urls[0] != urls[2] or urls[1] == urls[0]:
+                continue
+            if (candidate.source_kind in {"observed_get", "approved_discovery_get"}
+                    and candidate.url.replace("{object}", candidate.original_id)
+                    not in verification.request_urls[:2]):
+                continue
             return True
     return False
 
@@ -188,17 +288,25 @@ def candidate_attempts(state: ExplorationState) -> dict[str, IntentExecutionSumm
             ):
                 attempts[candidate.candidate_id] = summary
     for candidate in candidates.values():
-        if candidate.method != "POST":
+        if candidate.method != "POST" and candidate.source_kind != "javascript":
             continue
         for summary in state.summaries:
-            if candidate.source_kind == "javascript":
+            if candidate.method == "POST" and candidate.source_kind == "javascript":
                 verified = any(
                     post_lead_matches_source(candidate, observed)
                     and candidate_attempted(observed, summary)
                     for observed in candidates.values()
                 )
-            else:
+            elif candidate.method == "POST":
                 verified = candidate_attempted(candidate, summary)
+            elif candidate.method == "GET":
+                verified = any(
+                    get_lead_matches_source(candidate, observed)
+                    and candidate_attempted(observed, summary)
+                    for observed in candidates.values()
+                )
+            else:
+                verified = False
             if verified:
                 attempts[candidate.candidate_id] = summary
                 break
@@ -255,6 +363,8 @@ def candidate_route_mismatches(state: ExplorationState) -> dict[str, int]:
                     counts[candidate.candidate_id] = counts.get(candidate.candidate_id, 0) + 1
                 continue
             if any(
+                verification.case_id == candidate.candidate_id
+                and
                 3 <= len(verification.transaction_ids) <= 4
                 and len(verification.request_urls) == len(verification.transaction_ids)
                 and all(item in summary.transaction_ids for item in verification.transaction_ids)

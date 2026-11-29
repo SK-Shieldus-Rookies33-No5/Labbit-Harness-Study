@@ -213,6 +213,8 @@ class OperatorReviewSession:
         account_id: str, approval_ref: str,
         allowed_requests: Mapping[tuple[str, str], int],
         preview_method: str, preview_url: str, login_url: str,
+        action_fills: tuple[tuple[str, str], ...] = (),
+        action_selectors: tuple[str, ...] = (),
     ) -> tuple[NormalFlowApproval, ...] | None:
         """Human-review the exact browser send set before reserving a lease."""
         if run_id != self.run_id or not allowed_requests:
@@ -238,6 +240,23 @@ class OperatorReviewSession:
                 "login_url": login_url, "requests": entries, "preview": preview,
                 "note": "Preview is aborted; each sent request needs an exact grant.",
             }
+            if action_fills:
+                if (
+                    preview_method != "POST"
+                    or not action_selectors
+                    or len(action_fills) > 2
+                    or any(
+                        not isinstance(selector, str) or not selector
+                        or not isinstance(value, str) or not value
+                        for selector, value in action_fills
+                    )
+                ):
+                    return None
+                packet["action_fills"] = [
+                    {"selector": selector, "value": value}
+                    for selector, value in action_fills
+                ]
+                packet["action_selectors"] = list(action_selectors)
             key = (
                 f"{worker_run_id}:{intent_id}:{account_id}:"
                 f"{approval_ref}:{preview_method}:{preview_url}"
@@ -246,13 +265,10 @@ class OperatorReviewSession:
             if result is None:
                 return None
             value, _digest = result
-            if set(value) != {"stage", "run_id", "worker_run_id", "intent_id", "account_id",
-                              "approval_ref", "login_url", "requests", "preview", "expires_at"}:
+            reviewed_fields = {key: item for key, item in packet.items() if key != "note"}
+            if set(value) != set(reviewed_fields) | {"expires_at"}:
                 return None
-            if any(value.get(field) != packet[field] for field in (
-                "stage", "run_id", "worker_run_id", "intent_id", "account_id",
-                "approval_ref", "login_url", "requests", "preview",
-            )):
+            if any(value.get(field) != expected for field, expected in reviewed_fields.items()):
                 return None
             expiry = datetime.fromisoformat(value["expires_at"])
             if (

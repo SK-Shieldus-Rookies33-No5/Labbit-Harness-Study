@@ -41,6 +41,8 @@ def _fake_playwright(
     monkeypatch, *, leak_plaintext: bool = False, activation_counts: dict[str, int] | None = None,
     activation_sequence: tuple[str, ...] = (),
     redirect_on_activation: str | None = None,
+    hidden_selectors: frozenset[str] = frozenset(),
+    disabled_selectors: frozenset[str] = frozenset(),
 ):
     state: dict = {"routes": [], "fields": {}, "grants": [], "clicks": []}
 
@@ -80,10 +82,10 @@ def _fake_playwright(
                 assert state_map[self.selector] == len(outer_state["clicks"])
 
         def is_visible(self):
-            return True
+            return self.selector not in hidden_selectors
 
         def is_enabled(self):
-            return True
+            return self.selector not in disabled_selectors
 
         def fill(self, value: str, *, timeout: int):
             state["fields"][self.selector] = value
@@ -200,6 +202,49 @@ def test_inspect_uses_single_observed_login_activation(monkeypatch):
     )
     assert not output.is_error
     assert state["clicks"] == [selector]
+
+
+@pytest.mark.parametrize(
+    "activation_key", ["form_activation_selector", "form_activation_selectors"]
+)
+def test_inspect_narrows_ambiguous_plain_text_to_unique_exact_tab(
+    monkeypatch, activation_key,
+):
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    state = _fake_playwright(
+        monkeypatch, activation_counts={broad: 2, exact: 1}
+    )
+    activation = broad if activation_key == "form_activation_selector" else [broad]
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", activation_key: activation},
+        CONTEXT,
+    )
+    assert not output.is_error
+    assert state["clicks"] == [exact]
+    assert all(route.request.method == "GET" for route in state["routes"])
+
+
+@pytest.mark.parametrize("unavailable", ["multiple", "hidden", "disabled"])
+def test_inspect_does_not_click_ambiguous_or_unavailable_exact_tab(
+    monkeypatch, unavailable,
+):
+    broad = "text=아이디·비밀번호"
+    exact = 'button[role="tab"]:text-is("아이디·비밀번호")'
+    state = _fake_playwright(
+        monkeypatch,
+        activation_counts={broad: 2, exact: 2 if unavailable == "multiple" else 1},
+        hidden_selectors=frozenset({exact}) if unavailable == "hidden" else frozenset(),
+        disabled_selectors=frozenset({exact}) if unavailable == "disabled" else frozenset(),
+    )
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login",
+         "form_activation_selector": broad}, CONTEXT,
+    )
+    assert output.is_error
+    assert "activation selector matched 2 controls" in output.content
+    assert state["clicks"] == []
+    assert all(route.request.method == "GET" for route in state["routes"])
 
 
 def test_inspect_replays_two_observed_gates_without_sending_post(monkeypatch):

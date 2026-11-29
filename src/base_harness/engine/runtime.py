@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import time
 from collections.abc import Callable, Mapping
@@ -336,7 +337,7 @@ class ExplorationEngine:
         planner_executor: ToolExecutor | None = None,
         revalidator: VulnerabilityRevalidator | None = None,
         exporter: RunExporter | None = None,
-        permission_gate: Callable[[tuple[dict[str, Any], ...]], bool] | None = None,
+        permission_gate: Callable[..., bool] | None = None,
         permission_recovery_gate: Callable[
             [tuple[dict[str, Any], ...], Callable[[Callable[[], None]], bool], Mapping[str, Any]],
             bool,
@@ -919,12 +920,137 @@ class ExplorationEngine:
                     continue
                 break
 
-            if decision.permission_requests:
+            gate_already_handled = False
+            bola_permission_groups: dict[str, list[int]] = {}
+            by_intent = {item.id: item for item in decision.intents}
+            if (
+                len(decision.permission_requests) > 1
+                and any(
+                    item.profile_id == "bola_idor" and item.bola_candidate_id
+                    for item in decision.intents
+                )
+                and set(decision.permission_intents) == set(range(
+                    len(decision.permission_requests)
+                ))
+                and all(
+                    len(ids) == 1
+                    and ids[0] in by_intent
+                    for ids in decision.permission_intents.values()
+                )
+            ):
+                for index, ids in decision.permission_intents.items():
+                    bola_permission_groups.setdefault(ids[0], []).append(index)
+            route_owners: dict[tuple[str, str, str], str] = {}
+            overlapping_bola_grants = False
+            for intent_id, indices in bola_permission_groups.items():
+                for index in indices:
+                    request = decision.permission_requests[index]
+                    key = (request["tool"], request["method"], request["url"])
+                    if key in route_owners and route_owners[key] != intent_id:
+                        overlapping_bola_grants = True
+                    route_owners[key] = intent_id
+            if (
+                len(bola_permission_groups) > 1
+                and not overlapping_bola_grants
+                and self._permission_gate is not None
+            ):
+                gate_already_handled = True
+                approved_indices: set[int] = set()
+                denied_ids: set[str] = set()
+                for intent_id, indices in bola_permission_groups.items():
+                    subset = tuple(decision.permission_requests[index] for index in indices)
+                    mapping = {local: (intent_id,) for local in range(len(subset))}
+                    diagnostic: dict[str, Any] = {}
+                    try:
+                        if len(inspect.signature(self._permission_gate).parameters) < 2:
+                            raise PermissionRequestDenied("gate_unavailable")
+                        permitted = self._permission_gate(subset, mapping)
+                        if not permitted:
+                            diagnostic["reason_code"] = "gate_denied"
+                    except PermissionRequestDenied as exc:
+                        permitted = False
+                        diagnostic["reason_code"] = _denial_code(exc.code)
+                    except Exception:
+                        permitted = False
+                        diagnostic["reason_code"] = "gate_error"
+                    emit(
+                        EngineEventType.PERMISSION_DECISION,
+                        round_index=round_index,
+                        request_hash=_permission_digest(subset),
+                        approved=permitted,
+                        intent_id=intent_id,
+                        **diagnostic,
+                    )
+                    if permitted:
+                        approved_indices.update(indices)
+                    else:
+                        denied_ids.add(intent_id)
+                if denied_ids:
+                    changed = True
+                    while changed:
+                        prior = len(denied_ids)
+                        denied_ids.update(
+                            item.id for item in decision.intents
+                            if any(dep in denied_ids for dep in item.depends_on)
+                        )
+                        changed = len(denied_ids) != prior
+                    for item in decision.intents:
+                        if item.id in denied_ids:
+                            acc.skipped_intent_ids.append(item.id)
+                            acc.add_incomplete(
+                                item.id, round_index, "permission_denied",
+                                "candidate-specific HTTP approval declined",
+                            )
+                            emit(
+                                EngineEventType.INTENT_SKIPPED,
+                                round_index=round_index, intent_id=item.id,
+                                reason="permission_denied",
+                            )
+                    retained_requests = []
+                    retained_mapping = {}
+                    for index in sorted(approved_indices):
+                        intent_id = decision.permission_intents[index][0]
+                        if intent_id not in denied_ids:
+                            retained_mapping[len(retained_requests)] = (intent_id,)
+                            retained_requests.append(decision.permission_requests[index])
+                    decision = replace(
+                        decision,
+                        intents=tuple(item for item in decision.intents
+                                      if item.id not in denied_ids),
+                        permission_requests=tuple(retained_requests),
+                        permission_intents=retained_mapping,
+                    )
+                    if not decision.intents:
+                        acc.record_decision(decision)
+                        notify_state()
+                        continue
+
+            if decision.permission_requests and not gate_already_handled:
                 permitted = False
                 diagnostic = {}
                 if self._permission_gate is not None:
                     try:
-                        permitted = self._permission_gate(decision.permission_requests)
+                        gate_parameters = inspect.signature(
+                            self._permission_gate
+                        ).parameters.values()
+                        accepts_mapping = any(
+                            item.kind is inspect.Parameter.VAR_POSITIONAL
+                            for item in gate_parameters
+                        ) or sum(
+                            item.kind in {
+                                inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            }
+                            for item in gate_parameters
+                        ) >= 2
+                        permitted = (
+                            self._permission_gate(
+                                decision.permission_requests,
+                                decision.permission_intents,
+                            )
+                            if accepts_mapping else
+                            self._permission_gate(decision.permission_requests)
+                        )
                         if not permitted:
                             diagnostic["reason_code"] = "gate_denied"
                     except PermissionRequestDenied as exc:
@@ -2256,7 +2382,7 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
 
 
 def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
-    """Keep script POST leads open for one bounded investigation, never a replay."""
+    """Keep script POST leads open until a trustworthy normal source exists."""
     state = acc.build_state()
     attempted = candidate_attempts(state)
     blocked = candidate_route_mismatches(state)

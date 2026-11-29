@@ -598,6 +598,10 @@ def _playwright_observe(
             if _origin(page.url) != origin:
                 raise ValueError("action page changed origin")
             selectors = args["action_selectors"]
+            # Once the reviewed action begins, no incidental browser request may
+            # consume a pre-action GET grant. Only the exact target is captured
+            # and aborted by route_request.
+            counts["action_started"] = True
             for selector in selectors[:-1]:
                 locator = page.locator(selector)
                 if locator.count() != 1 or not locator.is_visible() or not locator.is_enabled():
@@ -605,10 +609,16 @@ def _playwright_observe(
                 locator.click(timeout=remaining_ms())
                 if _origin(page.url) != origin:
                     raise ValueError("action changed origin")
+            for fill in args.get("action_fills", ()):
+                locator = page.locator(fill["selector"])
+                if locator.count() != 1 or not locator.is_visible() or not locator.is_enabled():
+                    raise ValueError("action fill selector is not unique and usable")
+                locator.fill(fill["value"], timeout=remaining_ms())
+                if _origin(page.url) != origin:
+                    raise ValueError("action fill changed origin")
             last = page.locator(selectors[-1])
             if last.count() != 1 or not last.is_visible() or not last.is_enabled():
                 raise ValueError("final action selector is not unique and usable")
-            counts["action_started"] = True
             with page.expect_request(
                 lambda request: (
                     request.url == args["expected_url"]
@@ -673,6 +683,18 @@ def browser_observe_normal_request_tool(
             or not isinstance(args.get("action_selectors"), list)
             or not 1 <= len(args["action_selectors"]) <= 3
             or any(not isinstance(item, str) or not item for item in args["action_selectors"])
+            or not isinstance(args.get("action_fills", []), list)
+            or len(args.get("action_fills", [])) > 2
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"selector", "value"}
+                or not isinstance(item["selector"], str)
+                or not 1 <= len(item["selector"]) <= 200
+                or not isinstance(item["value"], str)
+                or not 1 <= len(item["value"]) <= 128
+                or any(ord(char) < 32 for char in item["value"])
+                for item in args.get("action_fills", [])
+            )
             or not isinstance(args.get("resource_urls", []), list)
             or len(args.get("resource_urls", [])) > 20
             or login_parts.query
@@ -718,16 +740,25 @@ def browser_observe_normal_request_tool(
                 is_error=True,
             )
         try:
+            review_kwargs = {
+                "run_id": run_id,
+                "worker_run_id": worker_run_id,
+                "intent_id": intent_id,
+                "account_id": args["account_id"],
+                "approval_ref": args["approval_ref"],
+                "allowed_requests": allowed_requests.copy(),
+                "preview_method": method,
+                "preview_url": args["expected_url"],
+                "login_url": args["login_url"],
+            }
+            if args.get("action_fills"):
+                review_kwargs["action_fills"] = tuple(
+                    (item["selector"], item["value"])
+                    for item in args["action_fills"]
+                )
+                review_kwargs["action_selectors"] = tuple(args["action_selectors"])
             returned_grants = operator_review_provider(
-                run_id=run_id,
-                worker_run_id=worker_run_id,
-                intent_id=intent_id,
-                account_id=args["account_id"],
-                approval_ref=args["approval_ref"],
-                allowed_requests=allowed_requests.copy(),
-                preview_method=method,
-                preview_url=args["expected_url"],
-                login_url=args["login_url"],
+                **review_kwargs,
             )
         except Exception:
             returned_grants = None
@@ -900,6 +931,23 @@ def browser_observe_normal_request_tool(
                     "items": {"type": "string", "minLength": 1, "maxLength": 200},
                     "minItems": 1,
                     "maxItems": 3,
+                },
+                "action_fills": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                            "value": {"type": "string", "minLength": 1, "maxLength": 128},
+                        },
+                        "required": ["selector", "value"],
+                        "additionalProperties": False,
+                    },
+                    "maxItems": 2,
+                    "description": (
+                        "Reviewed text fills before the final action click; "
+                        "target request remains aborted"
+                    ),
                 },
                 "resource_urls": {
                     "type": "array",

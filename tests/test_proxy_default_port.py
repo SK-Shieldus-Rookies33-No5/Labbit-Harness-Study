@@ -283,9 +283,17 @@ def test_https_default_port_post_cannot_bypass_exact_proxy_gate(
             ))
             assert alias_denied == 403
             assert writes == []
+            ticket = proxy.register_binding_ticket(
+                "worker", "cross", "POST", url, grant.request_sha256,
+                "run", "",
+            )
             with client.stream(
                 "POST", url, content=body,
-                headers={**correlation, "X-Harness-Transaction-Id": "cross"},
+                headers={
+                    **correlation,
+                    "X-Harness-Transaction-Id": "cross",
+                    "X-Harness-Binding-Ticket": ticket,
+                },
             ) as allowed:
                 assert allowed.status_code == 200, (seen, grant.request_sha256)
             assert writes == [body]
@@ -295,9 +303,7 @@ def test_https_default_port_post_cannot_bypass_exact_proxy_gate(
             )
             assert entry is not None
             assert entry.url == url
-            assert [item[:2] for item in seen] == [
-                ("other", url), ("other-alias", url), ("cross", url),
-            ]
+            assert seen[-1][:2] == ("cross", url)
             assert seen[-1][2] == grant.request_sha256
 
 

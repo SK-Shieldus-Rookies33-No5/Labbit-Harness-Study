@@ -803,6 +803,7 @@ class BolaReadVerification:
     call_id: str
     transaction_ids: tuple[str, ...]
     request_urls: tuple[str, ...]
+    case_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

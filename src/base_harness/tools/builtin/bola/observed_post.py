@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
+from uuid import UUID
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -83,6 +85,7 @@ class ObservedPostCase:
     source_b_expected_final_sha256: str = ""
     source_b_reviewed_version_hashes: tuple[str, str, str] = ()
     source_b_reviewed_audit_hashes: tuple[str, str, str] = ()
+    state_evidence_mode: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -728,16 +731,17 @@ class ObservedPostRegistry:
             after = _state(post)
             end = _state(final)
             own = _state(requester)
+            alias_mode = case.state_evidence_mode == "alias_nickname"
             if (
                 str(resolve_pointer(before, case.object_pointer)) != case.owner_object_id
                 or str(resolve_pointer(own, case.object_pointer)) != case.requester_object_id
                 or str(resolve_pointer(after, case.object_pointer)) != case.owner_object_id
                 or str(resolve_pointer(end, case.object_pointer)) != case.owner_object_id
-                or any(
+                or (not alias_mode and any(
                     resolve_pointer(state, pointer) is None
                     for state in (before, after, end)
                     for pointer in (case.version_pointer, case.audit_pointer)
-                )
+                ))
                 or _digest(end) != case.expected_final_sha256
                 or case.unique_test_value in json.dumps(before, ensure_ascii=False)
             ):
@@ -764,7 +768,11 @@ class ObservedPostRegistry:
                 return finding(
                     Verdict.PASS,
                     "BOLA_POST_DENIED_IN_SCOPE",
-                    "비소유자 POST가 거부되고 소유자 전체 상태·버전·감사 기준이 유지됨",
+                    (
+                        "비소유자 POST가 거부되고 소유자 전체 계좌 상태가 유지됨"
+                        if alias_mode else
+                        "비소유자 POST가 거부되고 소유자 전체 상태·버전·감사 기준이 유지됨"
+                    ),
                 )
             if 200 <= status < 300 and before != after and len(ids) == 8:
                 restore = records[4]
@@ -778,18 +786,28 @@ class ObservedPostRegistry:
                     or gate.receipts(case.run_id, case.restore_call_id)[1] is None
                     or restore["response"]["status"] not in range(200, 300)
                     or not (
-                        (case.isolated_object and case.unique_test_value in json.dumps(
-                            after, ensure_ascii=False
-                        ))
-                        or self.signed_audit_confirms(case, cross, after, gate)
+                        _alias_state_transition(
+                            before, after, end, case.owner_object_id,
+                            case.unique_test_value,
+                        ) if alias_mode else (
+                            (case.isolated_object and case.unique_test_value in json.dumps(
+                                after, ensure_ascii=False
+                            ))
+                            or self.signed_audit_confirms(case, cross, after, gate)
+                        )
                     )
                 ):
                     raise ValueError("causal change or restoration not proven")
                 return finding(
                     Verdict.FAIL,
                     "BOLA_POST_CHANGE_CONFIRMED",
-                    "격리 객체의 고유값 또는 서명된 서버 감사로 교차 POST의 변경을 확인하고 "
-                    "사전 승인된 소유자 복구와 최종 상태를 확인함",
+                    (
+                        "격리 계좌의 고유 별칭으로 교차 POST의 변경을 확인하고 "
+                        "사전 승인된 소유자 복구와 최종 전체 상태를 확인함"
+                        if alias_mode else
+                        "격리 객체의 고유값 또는 서명된 서버 감사로 교차 POST의 변경을 확인하고 "
+                        "사전 승인된 소유자 복구와 최종 상태를 확인함"
+                    ),
                 )
         except (AttributeError, KeyError, PointerError, TypeError, ValueError, UnicodeError):
             return finding(
@@ -809,6 +827,41 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _alias_unique_nonce(value: str) -> bool:
+    """Require an explicit high-entropy test marker, never an ordinary nickname."""
+    if not re.fullmatch(r"BOLA-[0-9a-f]{32}", value):
+        return False
+    try:
+        return UUID(hex=value[5:]).version == 4
+    except ValueError:
+        return False
+
+
+def _alias_state_transition(
+    before: Any, after: Any, final: Any, object_id: str, unique: str,
+) -> bool:
+    """Prove one account's nickname changed and the complete DTO was restored."""
+    if not all(isinstance(state, dict) for state in (before, after, final)):
+        return False
+    if any(
+        state.get("id") != object_id
+        or not isinstance(state.get("nickname"), str)
+        or "version" in state or "audit" in state
+        for state in (before, after, final)
+    ):
+        return False
+    if (
+        before["nickname"] == unique
+        or after["nickname"] != unique
+        or final != before
+    ):
+        return False
+    return (
+        {key: value for key, value in before.items() if key != "nickname"}
+        == {key: value for key, value in after.items() if key != "nickname"}
+    )
 
 
 def _without_reviewed_metadata(state: Any, pointers: tuple[str, str]) -> Any:
@@ -1003,6 +1056,9 @@ def _preflight(
     trusted_audit_available: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     own_parts = urlsplit(case.requester_object_url)
+    if case.state_evidence_mode not in {"", "alias_nickname"}:
+        raise ValueError("unknown POST state evidence mode")
+    alias_mode = case.state_evidence_mode == "alias_nickname"
     own_segments = own_parts.path.strip("/").split("/")
     family = (
         own_segments[1] if len(own_segments) == 3
@@ -1036,6 +1092,27 @@ def _preflight(
         ) != "none"
     ):
         raise ValueError("trusted principals or complete access policy missing")
+    if alias_mode and (
+        family != "accounts"
+        or not case.isolated_object
+        or not case.source_may_change
+        or not _alias_unique_nonce(case.unique_test_value)
+        or case.source_b_reviewed_version_hashes
+        or case.source_b_reviewed_audit_hashes
+        or auth.reviewed_object_access(
+            case.owner_context_id, case.owner_object_id, run_id=case.run_id,
+            family=family, policy_ref=case.policy_evidence_ref, origin=origin,
+        ) != "owner"
+        or auth.reviewed_object_access(
+            case.requester_context_id, case.requester_object_id, run_id=case.run_id,
+            family=family, policy_ref=case.policy_evidence_ref, origin=origin,
+        ) != "owner"
+        or auth.reviewed_object_access(
+            case.requester_context_id, case.owner_object_id, run_id=case.run_id,
+            family=family, policy_ref=case.policy_evidence_ref, origin=origin,
+        ) != "none"
+    ):
+        raise ValueError("alias mode lacks scoped operator-reviewed policy")
     local_required = (
         case.owner_read_transaction_id,
         case.requester_read_transaction_id,
@@ -1088,6 +1165,25 @@ def _preflight(
         or not 200 <= (restore_source.get("response") or {}).get("status", 0) < 300
     ):
         raise ValueError("source or owner restoration request is not exact observed POST")
+    if alias_mode:
+        try:
+            source_document = json.loads(source_raw)
+            restore_document = json.loads(
+                store.raw_request_body(case.run_id, case.owner_restore_transaction_id)
+            )
+            owner_before = _state(records[case.owner_read_transaction_id])
+        except (TypeError, ValueError, UnicodeError):
+            raise ValueError("alias source or restore body is not complete JSON") from None
+        if (
+            source["request"].get("url") != case.requester_object_url
+            or restore_source["request"].get("url")
+            != origin + "/api/accounts/" + quote(case.owner_object_id, safe="")
+            or source_document != {"nickname": case.unique_test_value}
+            or not isinstance(owner_before, dict)
+            or not isinstance(owner_before.get("nickname"), str)
+            or restore_document != {"nickname": owner_before["nickname"]}
+        ):
+            raise ValueError("alias source or owner restore differs from reviewed account")
     local_records = (records[item] for item in local_required) if capsule else records.values()
     for record in local_records:
         if not attested_capture(store, auth, case.run_id, record):
@@ -1104,6 +1200,7 @@ def _preflight(
         if (
             identity["request"].get("method") != "GET"
             or identity["request"].get("auth_context_id") != context_id
+            or (alias_mode and identity["request"].get("url") != origin + "/api/users/me")
             or resolve_pointer(_state(identity), case.identity_pointer) != expected
         ):
             raise ValueError("fresh normal identity differs from trusted account roster")
@@ -1141,6 +1238,10 @@ def _preflight(
     b_pre = _state(records[case.source_b_pre_id])
     b_post = _state(records[case.source_b_post_id])
     b_final = _state(records[case.source_b_final_id])
+    if alias_mode and _state(own_read) != b_final:
+        raise ValueError("current B baseline differs from restored source state")
+    if alias_mode and b_pre == b_post:
+        raise ValueError("alias source POST did not change B before restoration")
     if b_pre != b_post:
         if (
             not case.source_may_change
@@ -1149,28 +1250,36 @@ def _preflight(
             or (not capsule and case.source_b_restore_id not in context.evidence_ids)
             or not case.source_b_expected_final_sha256
             or _digest(b_final) != case.source_b_expected_final_sha256
-            or _without_reviewed_metadata(
+        ):
+            raise ValueError("source POST changed B state without verified restoration")
+        if alias_mode:
+            if not _alias_state_transition(
+                b_pre, b_post, b_final, case.requester_object_id,
+                case.unique_test_value,
+            ):
+                raise ValueError("B alias change or full restoration unverified")
+        else:
+            if _without_reviewed_metadata(
                 b_final, (case.version_pointer, case.audit_pointer)
             ) != _without_reviewed_metadata(
                 b_pre, (case.version_pointer, case.audit_pointer)
+            ):
+                raise ValueError("source POST changed B state without verified restoration")
+            version_hashes = tuple(
+                _digest(resolve_pointer(state, case.version_pointer))
+                for state in (b_pre, b_post, b_final)
             )
-        ):
-            raise ValueError("source POST changed B state without verified restoration")
-        version_hashes = tuple(
-            _digest(resolve_pointer(state, case.version_pointer))
-            for state in (b_pre, b_post, b_final)
-        )
-        audit_hashes = tuple(
-            _digest(resolve_pointer(state, case.audit_pointer))
-            for state in (b_pre, b_post, b_final)
-        )
-        if (
-            case.source_b_reviewed_version_hashes != version_hashes
-            or case.source_b_reviewed_audit_hashes != audit_hashes
-            or len(set(version_hashes)) != 3
-            or len(set(audit_hashes)) != 3
-        ):
-            raise ValueError("B version and audit deltas lack exact operator review")
+            audit_hashes = tuple(
+                _digest(resolve_pointer(state, case.audit_pointer))
+                for state in (b_pre, b_post, b_final)
+            )
+            if (
+                case.source_b_reviewed_version_hashes != version_hashes
+                or case.source_b_reviewed_audit_hashes != audit_hashes
+                or len(set(version_hashes)) != 3
+                or len(set(audit_hashes)) != 3
+            ):
+                raise ValueError("B version and audit deltas lack exact operator review")
         b_restore = (capsule.b_records.get(case.source_b_restore_id) if capsule else
                      store.get(case.run_id, case.source_b_restore_id))
         source_receipt = gate.receipts(source_run_id, case.source_transaction_id)[0]
@@ -1258,6 +1367,10 @@ def _preflight(
     )
     if case.case_id != expected_case_id:
         raise ValueError("selected candidate is not this exact source and selector")
+    if alias_mode and cross["mutation"] != {
+        "location": "path", "selector": {"path_index": 2},
+    }:
+        raise ValueError("alias mode requires only the account path identifier")
     cross_args = cross["arguments"]
     if (
         case.unique_test_value not in cross_args["body"]
@@ -1405,7 +1518,7 @@ def bola_observed_post_case_tool(
         def collect(
             label: str, tool: ToolSpec, call_args: dict[str, Any], call_id: str
         ) -> dict | None:
-            if not guard.check(tool, call_args).allowed:
+            if not guard.check(tool, call_args, worker_run_id=context.run_id).allowed:
                 problems.append(label + ":policy_denied")
                 return None
             output = tool.handler(
@@ -1422,8 +1535,22 @@ def bola_observed_post_case_tool(
         try:
             owner_state = _state(owner)
             own_state = _state(own)
-            resolve_pointer(owner_state, case.version_pointer)
-            resolve_pointer(owner_state, case.audit_pointer)
+            if case.state_evidence_mode == "alias_nickname":
+                if (
+                    not isinstance(owner_state, dict)
+                    or not isinstance(own_state, dict)
+                    or not isinstance(owner_state.get("nickname"), str)
+                    or not isinstance(own_state.get("nickname"), str)
+                    or "version" in owner_state or "audit" in owner_state
+                    or "version" in own_state or "audit" in own_state
+                    or owner_state != _state(sources[case.owner_read_transaction_id])
+                    or _digest(owner_state) != case.expected_final_sha256
+                    or own_state != _state(sources[case.requester_read_transaction_id])
+                ):
+                    raise ValueError("fresh alias baselines differ from reviewed state")
+            else:
+                resolve_pointer(owner_state, case.version_pointer)
+                resolve_pointer(owner_state, case.audit_pointer)
             if (
                 str(resolve_pointer(owner_state, case.object_pointer)) != case.owner_object_id
                 or str(resolve_pointer(own_state, case.object_pointer)) != case.requester_object_id
@@ -1468,11 +1595,15 @@ def bola_observed_post_case_tool(
                 "status": "REVIEW", "reason": "cross_approval_unverified", "ids": ids,
             }))
         # Reserve both legacy policy approvals before any cross-account write.
-        if not guard.check(send_tool, restore_args).allowed:
+        if not guard.check(
+            send_tool, restore_args, worker_run_id=context.run_id,
+        ).allowed:
             return ToolOutput(
                 json.dumps({"status": "REVIEW", "reason": "restore_not_approved", "ids": ids})
             )
-        if not guard.check(send_tool, cross_args).allowed:
+        if not guard.check(
+            send_tool, cross_args, worker_run_id=context.run_id,
+        ).allowed:
             return ToolOutput(
                 json.dumps({"status": "REVIEW", "reason": "cross_not_approved", "ids": ids})
             )

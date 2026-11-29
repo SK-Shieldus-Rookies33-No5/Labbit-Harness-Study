@@ -1,5 +1,6 @@
 """정책 범위와 검사 오류의 차단 동작을 검증한다."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -253,3 +254,115 @@ def test_interactive_http_permission_limits_read_calls_and_keeps_host_scope() ->
     assert guard.check(read, arguments).rule == "permission"
     outside = guard.check(read, {"url": "http://other.test/api/items", "method": "GET"})
     assert outside.rule == "url_scope"
+
+
+def test_intent_bound_read_grants_do_not_cross_consume_same_url() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True
+    )
+    guard.set_worker_intent_resolver({"worker-a": "intent-a", "worker-b": "intent-b"}.get)
+    read = ToolSpec(
+        "http_request", "read", {"type": "object"}, lambda args, ctx: "", url_params=("url",)
+    )
+    arguments = {"url": "http://localhost/api/items/1", "method": "GET"}
+    guard.grant_http_permission(
+        Approval("READ-A", "http_request", "GET", arguments["url"], max_calls=1),
+        intent_id="intent-a",
+    )
+    guard.grant_http_permission(
+        Approval("READ-B", "http_request", "GET", arguments["url"], max_calls=1),
+        intent_id="intent-b",
+    )
+    assert guard.check(read, arguments).rule == "permission"
+    assert guard.check(read, arguments, worker_run_id="worker-a").approval_ref == "READ-A"
+    assert guard.check(read, arguments, worker_run_id="worker-a").rule == "permission"
+    assert guard.check(read, arguments, worker_run_id="worker-b").approval_ref == "READ-B"
+    assert guard.check(read, arguments, worker_run_id="worker-b").rule == "permission"
+
+
+def test_bound_grant_does_not_fall_back_to_legacy_unbound_wildcard() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True
+    )
+    guard.set_worker_intent_resolver({"worker-b": "intent-b"}.get)
+    read = ToolSpec(
+        "http_request", "read", {"type": "object"}, lambda args, ctx: "", url_params=("url",)
+    )
+    guard.grant_http_permission(
+        Approval("LEGACY", "http_request", "GET", "http://localhost/api/*", max_calls=2)
+    )
+    guard.grant_http_permission(
+        Approval("BOUND", "http_request", "GET", "http://localhost/api/items/1"),
+        intent_id="intent-a",
+    )
+    arguments = {"url": "http://localhost/api/items/1", "method": "GET"}
+    assert guard.check(read, arguments, worker_run_id="worker-b").rule == "permission"
+    assert guard.check(read, {**arguments, "url": "http://localhost/api/items/2"},
+                       worker_run_id="worker-b").approval_ref == "LEGACY"
+
+
+@pytest.mark.parametrize("tool_name, interactive", [
+    ("http_send", True), ("http_proxy", False),
+])
+def test_mutating_grants_are_bound_to_worker_intent(
+    tool_name: str, interactive: bool,
+) -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)),
+        require_http_permissions=interactive,
+    )
+    guard.set_worker_intent_resolver({"worker-a": "intent-a", "worker-b": "intent-b"}.get)
+    send = ToolSpec(
+        tool_name, "send", {"type": "object"}, lambda args, ctx: "",
+        mutating=True, url_params=("url",),
+    )
+    url = "http://localhost/api/items/1"
+    arguments = {"url": url, "method": "POST"}
+    guard.grant_approval(
+        Approval("POST-A", tool_name, "POST", url, max_calls=1),
+        intent_id="intent-a",
+    )
+    guard.grant_approval(
+        Approval("POST-B", tool_name, "POST", url, max_calls=1),
+        intent_id="intent-b",
+    )
+    assert not guard.check(send, arguments).allowed
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refs = list(pool.map(
+            lambda worker_id: guard.check(
+                send, arguments, worker_run_id=worker_id,
+            ).approval_ref,
+            ("worker-a", "worker-b"),
+        ))
+    assert refs == ["POST-A", "POST-B"]
+    assert not guard.check(send, arguments, worker_run_id="worker-a").allowed
+    assert not guard.check(send, arguments, worker_run_id="worker-b").allowed
+
+
+def test_dynamic_get_grant_matches_raw_query_and_static_grant_keeps_path_scope() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
+    )
+    read = ToolSpec(
+        "http_request", "read", {"type": "object"}, lambda args, ctx: "",
+        url_params=("url",),
+    )
+    url = "http://localhost/api/items/1?view=private"
+    guard.grant_http_permission(Approval(
+        "RUN-GET-EXACT-1", "http_request", "GET", url,
+    ))
+    assert guard.check(read, {"url": url, "method": "GET"}).allowed
+    assert not guard.check(read, {
+        "url": url + "&extra=1", "method": "GET",
+    }).allowed
+    assert not guard.check(read, {
+        "url": "http://localhost/api/items/1", "method": "GET",
+    }).allowed
+    static = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
+    )
+    static.grant_http_permission(Approval(
+        "STATIC-READ", "http_request", "GET",
+        "http://localhost/api/items/1", max_calls=2,
+    ))
+    assert static.check(read, {"url": url, "method": "GET"}).allowed
