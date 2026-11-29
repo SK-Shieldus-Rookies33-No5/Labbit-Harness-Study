@@ -13,10 +13,13 @@ from base_harness.types import ToolContext
 
 
 def collect(mode="error"):
+    mutations = {"count": 0}
+
     def respond(request):
         mutated = request.url.params["id"].endswith("'")
         status, doc = 200, {"rows": [[1, "alpha"]]}
         if mutated:
+            mutations["count"] += 1
             if mode == "error":
                 status, doc = 500, {"engine": "sqlite3", "error": 'unrecognized token: "\'"'}
             elif mode == "validation":
@@ -29,6 +32,27 @@ def collect(mode="error"):
                 status, doc = 403, {"error": "blocked"}
             elif mode == "echo":
                 doc = {"echo": 'sqlite3 unrecognized token: "\'"'}
+            elif mode == "oracle":
+                status, doc = 500, {
+                    "code": "DB_ERROR",
+                    "message": "ORA-01756: quoted string not properly terminated",
+                }
+            elif mode == "oracle400":
+                status, doc = 400, {
+                    "code": "SQL_QUERY_FAILED",
+                    "message": "ORA-01756: quoted string not properly terminated",
+                }
+            elif mode == "value_echo":
+                status, doc = 500, {"error": "ORA-01756: quoted string not properly terminated"}
+            elif mode == "mixed":
+                if mutations["count"] == 2:
+                    status, doc = 500, {
+                        "error": "You have an error in your SQL syntax; check the manual"
+                    }
+                else:
+                    status, doc = 500, {
+                        "message": "ORA-01756: quoted string not properly terminated"
+                    }
         return httpx.Response(status, json=doc, headers={"Cache-Control": "no-store"})
 
     store = TransactionStore()
@@ -36,8 +60,10 @@ def collect(mode="error"):
         s.name: s
         for s in default_tools(store, ToolLimits(), transport=httpx.MockTransport(respond))
     }
+    baseline_id = "ORA-01756x" if mode == "value_echo" else "alpha"
     ids = [f"h{i}" for i in range(9)]
-    for cid, url in zip(ids, probe_urls("http://localhost/items?id=alpha", "id"), strict=True):
+    base = f"http://localhost/items?id={baseline_id}"
+    for cid, url in zip(ids, probe_urls(base, "id"), strict=True):
         output = specs["http_request"].handler({"url": url}, ToolContext("run", cid))
         assert not output.is_error
     return store, specs, ids
@@ -59,6 +85,10 @@ def verify(specs, ids):
         ("generic", "REVIEW"),
         ("waf", "REVIEW"),
         ("echo", "REVIEW"),
+        ("oracle", "FAIL"),
+        ("oracle400", "FAIL"),
+        ("value_echo", "REVIEW"),
+        ("mixed", "REVIEW"),
     ],
 )
 def test_verdicts(mode, verdict):
@@ -70,6 +100,26 @@ def test_verdicts(mode, verdict):
     assert len(finding.evidence) == 9
     assert finding.remediation and finding.limitations
     assert json.loads(output.content)["verdict"] == verdict
+
+
+def test_oracle_reproduction_records_dbms_determination():
+    _, specs, ids = collect("oracle")
+    finding = verify(specs, ids).findings[0]
+    assert finding.verdict == "FAIL"
+    assert finding.reason_code == "SQLI_REPRODUCED_ERROR_CONTROL"
+    assert "Oracle" in finding.rationale and "ORA-01756" in finding.rationale
+    assert finding.limitations[0] == (
+        "GET query / SQLite JSON rows / single-quote error + input validation / 3 sets"
+    )
+    assert any("DBMS 판정: Oracle" in text for text in finding.limitations)
+
+
+def test_sqlite_reproduction_keeps_original_rationale():
+    _, specs, ids = collect("error")
+    finding = verify(specs, ids).findings[0]
+    assert finding.verdict == "FAIL"
+    assert "SQLite 파서 오류" in finding.rationale
+    assert not any("DBMS 판정" in text for text in finding.limitations)
 
 
 def test_failed_attempt_is_retained_and_forces_review():
