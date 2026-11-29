@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-11-28 23:49 KST (UTC+09:00)
+수정 일시: 2026-11-29 16:03 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2009,3 +2009,26 @@ Artex `27af911`과 통합 브랜치 `ec89fcd`의 병합 작업 트리에서 확�
 - 원래 노출 사례는 500으로 거부됐고 응답에 비공개 값이 없었다. 중첩 필드 주입 14건은 모두 422였고 집중 회귀 74건이 통과했다. 중첩 14건은 독립 검토의 추가 실험이다.
 - Artex의 원문 조회는 선택한 리비전과 그 조상에 대해 검증한다. 최신 리비전이 손상됐어도 독립적으로 검증되는 이전 리비전의 원문은 조회할 수 있다.
 - 게시기는 등록되지 않은 최상위 확장 필드를 보존할 수 있지만 Artex 조회기는 해당 필드가 있는 게시 원문을 거부한다. 현재 생산자가 이런 필드를 쓴 사례는 검토에서 발견되지 않았다. 검토는 이 읽기 계약을 기록하는 조건으로 차단 사항 없이 종료됐다.
+
+### 11월 29일 — 공유 저장 의존 경계와 합성 회귀 다섯 건
+
+기준 `8382c6a`에서 지정 다섯 건이 실패했고 정상·체크포인트 경합 대조 두 건이 통과했다. 거래 스키마·게시 Markdown 판정 행·엄격 개정 JSON을 공유 계층으로 옮겼다. 호출자의 연결과 트랜잭션에서 같은 SQL과 오류를 사용한다. `traffic.store`와 `revision_view`는 기존 함수 객체를 공유 구현에서 가져오며 `revision_view`의 디코딩 호출은 모듈 전역 이름을 유지한다. 기본 등록 순서에서 이름 하나를 보완했고 서버 수명주기 픽스처에서 합성 모델 교환 캡처를 껐다.
+
+열린 거래 리더에서 지속 저널을 주입하면 보고서 요청이 `503 traffic_store_busy / rollback_journal_present / consult_store_owner`를 반환한다. DB·저널·부속 파일의 집합과 바이트를 보존했고 독립 사본의 헤드 0과 리비전 목록, 이전 JSON·Markdown 원문이 같았다. 정상 대조와 두 일시 경합 대조는 200과 개정 1을 반환했다. 일시 저널은 `verify_snapshot`의 실제 저널 예외를 받은 뒤 픽스처 소유자가 한 번 제거한다. 체크포인트 경합과 일시 저널은 거부된 바인딩 및 각 대기 사유를 공개 JSON과 Markdown에 기록했다.
+
+```sh
+bash /tmp/sol-five-CWsBQiNA/run_focused.sh /tmp/sol-five-CWsBQiNA/baseline before-focused-final five-and-controls
+bash /tmp/sol-five-CWsBQiNA/run_focused.sh "$PWD" after-five-final five
+bash /tmp/sol-five-CWsBQiNA/run_focused.sh "$PWD" after-regressions regressions
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=src \
+  .venv/bin/python -B -m pytest --collect-only -q -o addopts='' -p no:cacheprovider
+unshare -Ucn --keep-caps bash -c 'ip link set lo up && \
+  PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=src:/tmp/sol-five-CWsBQiNA \
+  .venv/bin/python -B -m pytest -o addopts="" -q -r s -p no:cacheprovider -p scope_plugin \
+  --basetemp=/tmp/sol-five-CWsBQiNA/after-broad-final --tb=short'
+git diff --check
+```
+
+Linux, Python 3.12.14, pytest 9.2.0, SQLite 3.53.1에서 지정 5건과 집중 45건이 통과했다. 독립 백업·복원, 공개 오류와 캡처를 포함한 관련 회귀는 수정 전후 403건씩 통과했다. 변경 파일의 Ruff에서는 기준과 같은 `E501` 세 건이 남았고 신규 공유 파일과 저널 회귀는 통과했다.
+
+수정 후 4,119건을 수집했다. 선별 실행에서 3,158건 통과, 실패 0건, 기존 권한 검사 1건 skip을 관찰했다. 해당 노드는 capability를 내린 별도 루프백 격리 실행에서 통과했다. 고유 통과 수는 3,159건이다. 실제 스캐너 호출·대상 탐색·취약점 재현·공격 흐름 범위의 960건은 수집만 했다. 처음 UID 0 매핑에서 실패한 페이지 캐시 네 건은 기준에서도 재현됐고 일반 사용자 UID를 유지한 최종 실행에서는 통과했다. 상세 명령·환경·제외 노드는 `/tmp/sol-five-CWsBQiNA/report.md`와 `excluded.tsv`에 기록했다. 실제 대상·외부 제공자 및 별도 JS 전체 스위트는 미검증이다.

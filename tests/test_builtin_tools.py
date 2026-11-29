@@ -29,6 +29,7 @@ def test_default_tools_register() -> None:
         "read_file",
         "discover_endpoints",
         "cve_applicability",
+        "file_download_discover_urls",
         "file_download_find_candidates",
         "file_download_plan",
         "file_download_verify",

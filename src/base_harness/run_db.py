@@ -36,7 +36,7 @@ from base_harness.settlement import (
     VERSION as V2_RULESET,
 )
 from base_harness.sqlite_snapshot import copy_wal_snapshot
-from base_harness.traffic.store import (
+from base_harness.traffic_schema import (
     APPROVAL_WORKFLOW_VERSION,
     _verify_traffic_schema,
     archive_uses_ruleset,
@@ -157,7 +157,7 @@ def _validate_json_verdict(doc, decision, outcome):
 
 
 def _validate_markdown_verdict(content, decision, outcome):
-    from base_harness.report.publication_markdown import (
+    from base_harness.publication_fields import (
         _V2_CORRECTION_FOOTER,
         decision_anchor,
         decision_header_lines,
@@ -219,7 +219,7 @@ def verified_revision_decision(
     may omit its embedded decision when the caller permits that legacy format.
     """
     from base_harness.redaction import sanitize_output
-    from base_harness.report.revision_view import _decode_json, _json_equal
+    from base_harness.revision_json import _decode_json, _json_equal
     from base_harness.types import EngineStopReason, ObjectiveOutcome, RunLifecycleStatus
 
     tables = {
@@ -929,7 +929,7 @@ def publish_correction(db, run, decision):
         lines = lines[: len(lines) - 1 - lines[::-1].index(marker)]
     # Only the report header carries authoritative decisions; identically named rows
     # in later evidence tables are historical observations, never decision fields.
-    from base_harness.report.publication_markdown import (
+    from base_harness.publication_fields import (
         decision_anchor,
         decision_header_lines,
         decision_row,

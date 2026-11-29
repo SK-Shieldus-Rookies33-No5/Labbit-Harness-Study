@@ -264,7 +264,7 @@ tests/            모듈별 test_<module>.py
 
 ## 의존 규칙
 
-1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
+1. `types`, `protocols`, `errors`, `config`, `worker_profiles`, `text_tools`, `traffic_schema`, `publication_fields`, `revision_json` 등 공유 모듈은 다른 구현 모듈에 의존하지 않는다 (`tests/test_architecture.py`).
 2. `model`, `tools`, `policy`, `audit`, `report`, `loop`, `safety`, `planner`, `engine`는 공유 모듈만 import한다. **서로를 import하지 않는다.**
    예외는 하나다: `tools/executor.py`는 같은 패키지의 registry를 쓴다.
 3. 구현끼리 연결하는 곳은 `app.py` 하나다. 구현을 바꾸려면 `app.py`만 고친다.
