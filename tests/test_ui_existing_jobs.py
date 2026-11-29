@@ -856,6 +856,51 @@ def _fake_running_manager(run: str):
     return SimpleNamespace(get_snapshot=lambda _run: snapshot)
 
 
+def test_cancel_run_requires_owner_and_active_manager(tmp_path, monkeypatch):
+    run = "stop-run"
+    archive = _snapshot_archive(tmp_path, run)
+    service = _snapshot_service(tmp_path)
+    try:
+        _register_snapshot_run(service, run, archive.path.parent)
+        state = {"status": RunLifecycleStatus.RUNNING, "calls": 0}
+
+        def snapshot(_run):
+            return RunSnapshot(run, ObjectiveSpec("Inspect"), state["status"])
+
+        def cancel(_run, *, reason):
+            assert reason == "stopped by operator"
+            state["calls"] += 1
+            state["status"] = RunLifecycleStatus.CANCEL_REQUESTED
+            return snapshot(_run)
+
+        manager = SimpleNamespace(get_snapshot=snapshot, cancel_run=cancel)
+        monkeypatch.setattr(service, "_manager_for", lambda _: manager)
+        with UiJobServer(service, port=0, token_principals={"a": "alice", "b": "bob"}) as server:
+            url = f"{server.url}/runs/{run}/cancel"
+            assert _http_json(url, method="POST", body={})[0] == 401
+            assert _http_json(f"{server.url}/runs/absent/cancel", method="POST", body={}, token="a")[0] == 404
+            assert _http_json(url, method="POST", body={}, token="b")[0] == 403
+            assert state["calls"] == 0
+            assert any(row["outcome"] == "read_denied" and row["run_id"] == run
+                       for row in service.audit_rows())
+            assert _http_json(url, method="POST", body={"unexpected": 1}, token="a")[0] == 400
+            assert state["calls"] == 0
+            status, stopped = _http_json(url, method="POST", body={}, token="a")
+            assert status == 200
+            assert stopped["run_id"] == run
+            assert stopped["status"] == "cancel_requested"
+            assert state["calls"] == 1
+            state["status"] = RunLifecycleStatus.CANCELLED
+            assert _http_json(url, method="POST", body={}, token="a")[0] == 409
+            assert state["calls"] == 1
+        monkeypatch.setattr(service, "_manager_for", lambda _: None)
+        state["status"] = RunLifecycleStatus.RUNNING
+        with UiJobServer(service, port=0, token_principals={"a": "alice"}) as server:
+            assert _http_json(f"{server.url}/runs/{run}/cancel", method="POST", body={}, token="a")[0] == 409
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize("mode", ("v2", "approval"))
 def test_active_snapshot_reads_publication_head_before_memory(tmp_path, monkeypatch, mode):
     if mode == "approval":
@@ -1839,4 +1884,3 @@ def test_run_state_live_and_persisted_and_authz(tmp_path: Path) -> None:
             assert unpub_body["error"]["code"] == "run_not_finished"
     finally:
         restarted.close()
-

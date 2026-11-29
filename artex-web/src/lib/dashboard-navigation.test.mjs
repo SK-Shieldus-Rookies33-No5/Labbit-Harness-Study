@@ -1,5 +1,6 @@
 import { getNavigationLinks, sidebarItems } from "../navigation/sidebar/sidebar-items.ts";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const dashboard = ["dashboard", "/dashboard/"];
@@ -38,4 +39,14 @@ test("the search link projection exposes the same nine destinations and omits th
     getNavigationLinks(sidebarItems).map(({ groupId, link }) => [groupId, ...destination(link)]),
     [...[dashboard, ...offensive].map((item) => [1, ...item]), ...system.map((item) => [2, ...item])],
   );
+});
+
+test("the Offensive task link opens the existing Tasks screen with a harness execution label", () => {
+  const tasks = sidebarItems[0].items[1].subItems.find((item) => item.id === "tasks");
+  assert.equal(tasks.url, "/function/tasks/");
+  assert.equal(tasks.title, "Run harness task");
+  for (const locale of ["ko", "zh"]) {
+    const messages = JSON.parse(readFileSync(new URL(`../../messages/${locale}.json`, import.meta.url), "utf8"));
+    assert.match(messages.nav.item.tasks, /하네스 작업 실행|运行 Harness 任务/);
+  }
 });

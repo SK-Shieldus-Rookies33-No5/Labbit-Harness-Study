@@ -21,24 +21,25 @@ import {
   classifyPublication,
   classifyRunOutcome,
   createStartRequestId,
+  documentIdAt,
   formatPermissionStatus,
   type HarnessAttachment,
   type HarnessAttachmentSummary,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   type HarnessRunSnapshot,
-  documentIdAt,
   isHarnessJobSummary,
   isHarnessProviderSummary,
   isHarnessRunSnapshot,
   onLookupResponse,
   onStartHttpResponse,
   onStartTransportError,
-  parseAttachmentSummaries,
-  readAttachments,
   type PermissionRecord,
   type PublicationView,
+  parseAttachmentSummaries,
   type RevisionEntry,
+  readAttachments,
+  remainingRunSeconds,
   resetForExplicitNewRun,
   type StartFlowState,
 } from "@/lib/harness-jobs";
@@ -101,6 +102,9 @@ export function HarnessJobsPanel() {
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
+  const [now, setNow] = React.useState(() => Date.now());
+  const [stoppingRunId, setStoppingRunId] = React.useState<string | null>(null);
+  const [stopError, setStopError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [lookingUp, setLookingUp] = React.useState(false);
@@ -185,6 +189,17 @@ export function HarnessJobsPanel() {
     void loadCatalogAndRuns();
   }, [loadCatalogAndRuns]);
 
+  React.useEffect(() => {
+    const clock = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(clock);
+  }, []);
+
+  React.useEffect(() => {
+    if (!runs.some((run) => !run.is_terminal && !run.read_error)) return;
+    const poll = window.setInterval(() => void loadCatalogAndRuns(), 3000);
+    return () => window.clearInterval(poll);
+  }, [runs, loadCatalogAndRuns]);
+
   const selectedJob = jobs.find((item) => item.job_id === selectedJobId) ?? null;
   const canEditAttachments = Boolean(selectedJob && !readingAttachments && !analysis.busy && canSubmitNewStart(flow));
 
@@ -211,16 +226,21 @@ export function HarnessJobsPanel() {
     }
   }
 
-  async function handleStartNewRun(selection?: PdfSelection) {
-    if (!selectedJob || !canEditAttachments || submittingRef.current || attachmentRead.current) return;
+  async function handleStartNewRun(
+    selection?: PdfSelection,
+    job: HarnessJobSummary | null = selectedJob,
+    files: HarnessAttachment[] = attachments,
+  ) {
+    if (!job || !canSubmitNewStart(flow) || readingAttachments || analysis.busy ||
+      submittingRef.current || attachmentRead.current) return;
     const reqId = createStartRequestId();
     const context = startContext.current;
     const index = selection ? Number(selection.id.slice(1)) - 1 : -1;
-    const selectedPdf = attachments[index];
+    const selectedPdf = files[index];
     if (selection && (!selectedPdf || !("media_type" in selectedPdf))) return;
     let body: string;
     try {
-      body = buildStartBody(reqId, attachments);
+      body = buildStartBody(reqId, files);
     } catch (error) {
       setAttachmentError(error instanceof RangeError ? error.message : "시작 요청을 만들 수 없습니다.");
       return;
@@ -228,11 +248,11 @@ export function HarnessJobsPanel() {
     submittingRef.current = true;
     clearAnalysis();
     setAttachmentError(null);
-    const submitting = beginStart(flow, selectedJob.job_id, reqId);
+    const submitting = beginStart(flow, job.job_id, reqId);
     setFlow(submitting);
-    writePendingStart({ jobId: selectedJob.job_id, startRequestId: reqId });
+    writePendingStart({ jobId: job.job_id, startRequestId: reqId });
     try {
-      const response = await fetch(`/api/harness/jobs/${encodeURIComponent(selectedJob.job_id)}/start`, {
+      const response = await fetch(`/api/harness/jobs/${encodeURIComponent(job.job_id)}/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "omit",
@@ -245,10 +265,10 @@ export function HarnessJobsPanel() {
         writePendingStart(null);
       }
       if (next.phase === "started") {
-        setAttachments([]);
+        if (job.job_id === selectedJobId && files === attachments) setAttachments([]);
         if (
           response.status === 201 && data?.idempotent_replay === false &&
-          data.start_request_id === reqId && data.job_id === selectedJob.job_id &&
+          data.start_request_id === reqId && data.job_id === job.job_id &&
           context !== null && startContext.current === context && selection && selectedPdf
         ) {
           void analysis.analyze(next.runId, selection, async (signal) => {
@@ -268,6 +288,26 @@ export function HarnessJobsPanel() {
       setFlow(onStartTransportError(submitting));
     } finally {
       submittingRef.current = false;
+    }
+  }
+
+  async function handleStopRun(runId: string) {
+    if (stoppingRunId) return;
+    setStoppingRunId(runId);
+    setStopError(null);
+    try {
+      const response = await fetch(`/api/harness/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "omit",
+        body: "{}",
+      });
+      if (!response.ok) throw new Error("중지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.");
+    } catch {
+      setStopError("중지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.");
+    } finally {
+      await loadCatalogAndRuns();
+      setStoppingRunId(null);
     }
   }
 
@@ -342,9 +382,45 @@ export function HarnessJobsPanel() {
               <AlertDescription>{loadError}</AlertDescription>
             </Alert>
           )}
+          {stopError && <p role="alert" className="text-destructive text-sm">{stopError}</p>}
 
           {jobs.length > 0 && (
             <div className="grid gap-3">
+              <ul aria-label="실험 설정 목록" className="divide-y rounded-md border">
+                {jobs.map((job) => {
+                  const active = runs.find((run) => run.job_id === job.job_id && !run.is_terminal && !run.read_error);
+                  const remaining = remainingRunSeconds(job, active, now);
+                  return (
+                    <li key={job.job_id} className="flex flex-wrap items-center justify-between gap-2 p-3">
+                      <button
+                        type="button"
+                        className="min-w-0 text-left font-medium text-sm hover:underline"
+                        onClick={() => setSelectedJobId(job.job_id)}
+                        disabled={!canSubmitNewStart(flow)}
+                        aria-current={selectedJobId === job.job_id ? "true" : undefined}
+                      >
+                        {job.name} <span className="text-muted-foreground">({job.job_id})</span>
+                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-muted-foreground text-xs">
+                          {active ? `남은 시간(설정 기준 추정): ${remaining === null ? "확인 불가" :
+                            `${Math.floor(remaining / 60)}분 ${String(remaining % 60).padStart(2, "0")}초`}` : "실행 중 아님"}
+                        </span>
+                        <Button type="button" size="sm" variant="outline"
+                          disabled={!canSubmitNewStart(flow) || readingAttachments || analysis.busy || Boolean(stoppingRunId)}
+                          onClick={() => void handleStartNewRun(undefined, job, [])}>
+                          <PlayIcon /> 실행
+                        </Button>
+                        <Button type="button" size="sm" variant="destructive"
+                          disabled={!active || Boolean(stoppingRunId) || active.status === "cancel_requested"}
+                          onClick={() => { if (active) void handleStopRun(active.run_id); }}>
+                          중지
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
               <div className="flex flex-wrap items-center gap-3">
                 <label htmlFor="harness-job-select" className="text-sm font-medium">
                   작업 정의 선택

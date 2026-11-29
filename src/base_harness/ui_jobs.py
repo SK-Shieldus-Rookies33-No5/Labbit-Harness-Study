@@ -101,6 +101,7 @@ _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
+_RUN_CANCEL_RE = re.compile(r"^/runs/([^/]+)/cancel$")
 _ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
 _RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
 _RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
@@ -1844,6 +1845,20 @@ class UiJobService:
         rec = self._authorize_run(owner, run_id)
         return self._get_run_snapshot(rec)
 
+    def cancel_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        current = self._get_run_snapshot(rec)
+        if current["is_terminal"] or current.get("read_error"):
+            raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "run is not active")
+        manager = self._manager_for(rec["run_id"])
+        if manager is None:
+            raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "run is not active here")
+        try:
+            manager.cancel_run(rec["run_id"], reason="stopped by operator")
+        except _CancellationClosed as exc:
+            raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "cancellation is closed") from exc
+        return self._get_run_snapshot(rec)
+
     def get_run_detail(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
         snapshot = self._get_run_snapshot(rec)
@@ -2433,6 +2448,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 created = svc.create_job(body)
                 return self._send_json(HTTPStatus.CREATED, created)
+            if m := _RUN_CANCEL_RE.fullmatch(path):
+                if "?" in self.path or self._read_json_body(unique_keys=True):
+                    raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required")
+                return self._send_json(HTTPStatus.OK, svc.cancel_run(owner, m.group(1)))
             analysis = _ANALYZE_RE.fullmatch(path)
             if analysis is not None:
                 if "?" in self.path:

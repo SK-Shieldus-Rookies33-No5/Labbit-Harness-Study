@@ -50,7 +50,7 @@ export const sidebarItems: NavGroup[] = [
         icon: Target,
         subItems: [
           { id: "offensive-overview", title: "Offensive overview", url: "/offensive/", icon: LayoutDashboard },
-          { id: "tasks", title: "Tasks", url: "/function/tasks/", icon: Target },
+          { id: "tasks", title: "Run harness task", url: "/function/tasks/", icon: Target },
           { id: "assets", title: "Assets", url: "/function/assets/", icon: Network },
           { id: "findings", title: "Findings", url: "/function/findings/", icon: Bug },
           { id: "traffic", title: "Traffic", url: "/function/traffic/", icon: Activity },

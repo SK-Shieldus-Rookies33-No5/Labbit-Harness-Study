@@ -10,10 +10,23 @@ import {
   onStartTransportError,
   parseAttachmentSummaries,
   readAttachments,
+  remainingRunSeconds,
   resetForExplicitNewRun,
 } from "./harness-jobs.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+
+test("remaining run time uses the configured limit and a verified start timestamp", () => {
+  const job = { timeouts: { run_s: 120 } };
+  const run = { status: "running", started_at: "2026-01-01T00:00:00Z", is_terminal: false };
+  const now = Date.parse("2026-01-01T00:00:30Z");
+  assert.equal(remainingRunSeconds(job, run, now), 90);
+  assert.equal(remainingRunSeconds(job, run, now + 200_000), 0);
+  assert.equal(remainingRunSeconds(job, { ...run, is_terminal: true }, now), null);
+  assert.equal(remainingRunSeconds(job, { ...run, status: "cancel_requested" }, now), null);
+  assert.equal(remainingRunSeconds(job, { ...run, started_at: null }, now), null);
+  assert.equal(remainingRunSeconds({ timeouts: { run_s: null } }, run, now), null);
+});
 
 test("attachment reads preserve UTF-8 bytes, order, duplicate names and prior selections", async () => {
   const original = Buffer.from('\ufeff한글😀\r\n"\\\n');

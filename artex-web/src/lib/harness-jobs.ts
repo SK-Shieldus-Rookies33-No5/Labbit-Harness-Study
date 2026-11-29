@@ -175,6 +175,15 @@ export interface HarnessRunSnapshot {
   last_event_seq: number;
 }
 
+export function remainingRunSeconds(job: HarnessJobSummary, run: HarnessRunSnapshot | undefined, now: number): number | null {
+  const limit = job.timeouts.run_s;
+  if (!run || run.is_terminal || run.read_error || run.status === "cancel_requested" ||
+    typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0 || !run.started_at) return null;
+  const started = Date.parse(run.started_at);
+  if (!Number.isFinite(started)) return null;
+  return Math.max(0, Math.ceil(limit - (now - started) / 1000));
+}
+
 export interface PermissionRecord {
   status: string;
   approved: boolean;
