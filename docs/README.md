@@ -1,6 +1,6 @@
 # 문서 안내
 작성 일시: 2026-11-23 14:22 KST (UTC+09:00)
-수정 일시: 2026-11-26 18:55 KST (UTC+09:00)
+수정 일시: 2026-11-30 13:25 KST (UTC+09:00)
 
 ## 현재 동작과 API
 
@@ -12,8 +12,8 @@
 | 거래를 기록하고 보고서에서 검증하는 주체 | [트래픽 저장소](api/traffic.md) · [보고서](api/reporter.md) |
 | 플래너가 문서 요약·비교를 위임하는 방법, JSON으로 워커 전용 도구 추가 | [프로필 선택과 실행 권한](runtime/general-worker-profile.md#플래너의-선택과-워커의-실행-권한) |
 | `run.sqlite3`를 다른 위치로 복사해 게시된 보고서·이벤트 조회 | [보관·백업 계약](engineering/portable-run-storage.md) · [읽기 전용 CLI](api/run-db-cli.md) |
-| 외부 구성요소 연결과 테스트 | [어댑터](runtime/adapters.md) · [후처리](runtime/postprocess.md) · [테스트 전략](engineering/test-strategy.md) |
-| 어떤 테스트가 실제 계약 위반을 잡는지, 우선 개선 결과는 무엇인지 | [전수 조사](engineering/test-contract-audit.md) · [개선 계획과 검증 결과](engineering/test-improvement-plan.md) |
+| 외부 구성요소 연결 | [어댑터](runtime/adapters.md) · [후처리](runtime/postprocess.md) |
+| 테스트 추가·통합·제거를 판단하는 기준 | [현행 테스트 전략](engineering/test-strategy.md) |
 
 ## XSS 문서
 
@@ -37,6 +37,8 @@
 새 증거 관리 초안·검토 기록은 같은 주제의 하위 폴더에 둔다. API나 동작 계약을 바꾸면 해당 가이드와 로드맵에서 최신 기록으로 연결한다.
 
 ## 설계 이력과 검토 자료
+
+- [문서 보관함](archive/README.md): 특정 리비전의 테스트 조사표, 완료된 개선 계획, 이전 전략과 검증 결과를 찾는다.
 
 - [설계 결함과 버그 기록](reviews/defect-register.md): 실행 종료, 입력 계약, 증거 연결, 정보 공개, 저장소, 테스트 문제를 주제별로 찾고 각 주제 안에서 수정 경과를 확인한다.
 
