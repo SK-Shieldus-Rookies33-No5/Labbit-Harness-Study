@@ -202,6 +202,7 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
         "document_summary", "document_comparison",
         "capture_graph_review",
         "file_download_proof",
+        "xss_proof",
     }
     assert schema_data == baseline_data
     assert schema[schema_end:] == baseline_schema[baseline_end:]

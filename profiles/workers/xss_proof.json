@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "id": "xss_proof",
+  "allowed_tools": [
+    "http_request",
+    "xss_discover_inputs",
+    "xss_js_discover_inputs",
+    "xss_surface_map",
+    "xss_reflection_context",
+    "xss_probe_plan",
+    "xss_probe_feedback",
+    "xss_browser_probe",
+    "xss_verify_reflected",
+    "xss_verify_dom",
+    "xss_stored_get_write",
+    "xss_browser_observe",
+    "xss_verify_stored",
+    "xss_browser_observe_stored_generic",
+    "xss_verify_stored_generic",
+    "xss_capability_plan",
+    "xss_capability_summary",
+    "xss_canary_transfer",
+    "xss_goal_navigation"
+  ],
+  "skill_paths": ["xss-prove/SKILL.md"]
+}
