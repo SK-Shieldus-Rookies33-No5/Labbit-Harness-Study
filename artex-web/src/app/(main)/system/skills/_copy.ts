@@ -3,11 +3,15 @@ import { resolveLocale } from "@/i18n/config";
 const copy = {
   ko: {
     listTitle: "스킬",
-    listUnavailable: "이 서버는 스킬 목록을 제공하지 않습니다.",
+    loading: "스킬 목록을 불러오는 중입니다.",
+    empty: "등록된 스킬이 없습니다.",
+    unavailable: "스킬 목록을 불러올 수 없습니다.",
   },
   zh: {
     listTitle: "Skill",
-    listUnavailable: "此服务器不提供 Skill 列表。",
+    loading: "正在加载 Skill 列表。",
+    empty: "暂无 Skill。",
+    unavailable: "无法加载 Skill 列表。",
   },
 };
 

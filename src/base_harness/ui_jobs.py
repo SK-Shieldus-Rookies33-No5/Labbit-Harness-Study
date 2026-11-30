@@ -1506,6 +1506,15 @@ class UiJobService:
             jobs.append(public_job_summary(job_id, cfg, providers_dir=self._providers_dir))
         return {"jobs": jobs, "total": len(jobs)}
 
+    def list_skills(self) -> dict[str, list[str]]:
+        root = worker_profiles.ROOT / "skills"
+        paths = [
+            path.relative_to(root).as_posix()
+            for path in root.rglob("*.md")
+            if not path.is_symlink() and path.is_file()
+        ]
+        return {"skills": sorted(paths)}
+
     def list_worker_profiles(self) -> dict[str, Any]:
         try:
             snapshot = worker_profiles.load_snapshot()
@@ -2756,6 +2765,8 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, svc.get_provider(m.group(1)))
             if path == "/jobs":
                 return self._send_json(HTTPStatus.OK, svc.list_jobs())
+            if path == "/skills":
+                return self._send_json(HTTPStatus.OK, svc.list_skills())
             if path == "/worker-profiles":
                 if query:
                     raise UiJobApiError(
