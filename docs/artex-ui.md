@@ -1,7 +1,7 @@
 # Artex 실행 조회 UI 사용법
 
 작성 일시: 2026-11-26 18:55 KST (UTC+09:00)
-수정 일시: 2026-11-29 22:21 KST (UTC+09:00)
+수정 일시: 2026-11-30 17:24 KST (UTC+09:00)
 
 로컬 운영자와 검토자는 실행 ID로 현재 상태, 게시 보고서, 활동, 마스킹된 HTTP 트래픽, 인텐트와 워커의 관계를 조회할 수 있습니다. 하네스가 공개 실행 기록을 `run.sqlite3`에 저장하면 Python 조회 서버가 보관본을 읽고 Next 게이트웨이가 브라우저에 공개 응답을 전달합니다. 조회에는 모델 설정이나 API 키가 필요하지 않습니다.
 
@@ -55,6 +55,13 @@ Python 3.12 이상과 `uv`가 필요합니다. 조회 서버는 하네스가 저
    ```sh
    npm --prefix web ci --no-audit --no-fund
    NEXT_TELEMETRY_DISABLED=1 npm --prefix web run build:mounted
+   ```
+
+   Windows PowerShell에서는 두 번째 명령 대신 아래 두 줄을 사용합니다.
+
+   ```powershell
+   $env:NEXT_TELEMETRY_DISABLED = "1"
+   npm --prefix web run build:mounted
    ```
 
 3. Artex 대시보드의 보관본 링크 또는 `http://127.0.0.1:3000/harness-viewer/`를 엽니다. Python 기본 포트는 `8765`입니다. 바꿀 때는 Python의 `--port`와 Artex 서버의 `HARNESS_READ_PORT`를 같은 값으로 지정합니다. 두 서비스의 주소에는 숫자 IP `127.0.0.1`을 사용합니다.

@@ -1,4 +1,5 @@
-const mounted = process.env.HARNESS_VIEWER_MOUNTED === "1";
+const mounted = process.env.npm_lifecycle_event === "build:mounted"
+  || process.env.HARNESS_VIEWER_MOUNTED === "1";
 
 export default {
   output: "export",

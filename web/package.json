@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "next build",
-    "build:mounted": "HARNESS_VIEWER_MOUNTED=1 next build",
+    "build:mounted": "next build",
     "start": "node server.mjs"
   },
   "dependencies": {
