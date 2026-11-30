@@ -1,0 +1,62 @@
+---
+name: xss-prove
+description: Discover XSS input candidates on an authorized web target and verify one reflected, DOM, or stored XSS path with same-worker HTTP evidence, a program-owned browser observation, and the repository's deterministic XSS verifiers. Use for XSS candidate discovery and execution proof, not for cookie theft, session reuse, or flag retrieval.
+---
+
+# XSS 후보 탐색과 실행 입증
+
+작업에 지정된 대상, 계정, 실행 범위와 승인만 사용한다. 이 스킬은 **한 입력값과 한 표시 경로**에서 스크립트가 실행되는지를 입증한다. 후보 탐색과 구문 계획은 판정이 아니다. 실제 세션 쿠키 추출·외부 전송·세션 재사용·플래그 회수는 범위 밖이다.
+
+## 후보 탐색
+
+- 이 워커에서 성공한 `http_request` 응답을 기준으로 `xss_discover_inputs`(query·JSON·폼·링크 이름), `xss_js_discover_inputs`(저장된 JavaScript와 인라인 스크립트의 query 이름), `xss_surface_map`(같은 실행의 HTTP·HTML·정적 JS 후보 중복 제거와 순위, 호출 ID 최대 10개)을 쓴다. 세 도구 모두 요청을 보내지 않고 판정하지 않는다.
+- `xss_reflection_context`는 이미 저장된 HTML 응답에서 무해한 마커의 위치를 분류한다. 반사는 관찰일 뿐 실행 근거가 아니며 판정은 `REVIEW`로 남는다.
+- 후보나 surface map 순위는 프로브 권한이 아니다. GET도 상태를 바꿀 수 있으므로 반복 안전성이 확인되지 않은 GET은 프로브하지 않고 `REVIEW`로 남긴다. 상태를 바꾸는 GET은 전용 승인 도구로만 보낸다.
+- 플래너가 `candidate_id`를 지정했으면 그 후보 하나만 다룬다. 이전 워커의 호출 ID는 출처 참조일 뿐 이 워커의 도구에 근거로 넘길 수 없다. 한 후보의 `PASS`나 `REVIEW`는 다른 후보를 막거나 대신하지 않는다.
+
+## 반사형·DOM형 GET 검증 순서
+
+모든 HTTP·브라우저 근거는 같은 워커에서 새로 수집한다. 최소 6단계·5회 도구 호출, 그리고 대상 경로에 대한 query 없는 GET 승인(`max_calls` ≥ 2, 마커와 프로브)이 필요하다. 승인·예산·브라우저 도구 중 하나라도 없으면 부분 실행하지 말고 빠진 근거와 함께 `REVIEW`를 보고한다.
+
+1. 대상 파라미터에 무해한 마커(`[A-Za-z0-9_-]{8,80}`)를 넣은 GET을 `http_request`로 보낸다. 이 호출이 프로브 경로와 같으면 검증기 기준 응답으로 쓸 수 있다.
+2. `xss_probe_plan`에 `mode`(`reflected`/`dom`), 그 성공 호출의 `marker_call_id`, `marker`, `parameter`를 전달한다. DOM은 `input_location`을 `query` 또는 `fragment_query`로 지정한다. 기본 `core`는 `max_probes` 1–3이며, `expanded`는 작업에 지정되고 별도 상한 안에서만 쓴다. 예산이 빠듯하면 1개로 시작한다. 대상은 운영자가 반복 안전으로 확인한 경로여야 하며 계획 도구는 요청을 보내지 않는다.
+3. 계획이 반환한 승인 범위의 프로브 GET만 `http_request`로 보낸다. 계획에 없는 구문이나 공개 payload 목록을 직접 만들지 않는다. 필요하면 `xss_probe_feedback`으로 이 프로브 응답의 변환 분류를 읽어 다음 구문 순서의 힌트로만 쓴다.
+4. `xss_browser_probe`에 기준·프로브 호출 ID, `parameter`, `mode`, 프로브 값에 들어 있는 `probe_id`, 같은 `input_location`을 전달한다. 도구가 HTTP 순서와 응답을 확인하고 같은 페이지의 브라우저 동작을 비교한다. 브라우저 결과값을 모델이 대신 적지 않는다.
+5. 반사형은 `xss_verify_reflected`, DOM형은 `xss_verify_dom`에 기준·프로브 호출 ID, `parameter`, `probe_id`, 브라우저 관찰의 `observation_call_id`를 전달한다. DOM query 입력은 서버 HTML이 완전히 같고 마커 반사가 없어야 하며, fragment 입력은 서버 URL과 HTML이 모두 같아야 한다. 선택 파라미터 하나만 달라야 한다.
+
+여러 구문을 시도할 때는 구문마다 프로브 GET → 브라우저 관찰 → 검증을 반복하고, 연결된 첫 `FAIL`에서 그 입력의 추가 구문 시험을 멈춘다. 브라우저 자체가 오류를 반환하면 다음 구문을 이어서 보내지 않는다.
+
+## 저장형 검증 순서
+
+- 저장형 쓰기는 운영자가 선언한 쓰기 대상과 정확한 URL·호출 횟수 승인이 있을 때만 진행한다. 상태를 바꾸는 GET 쓰기는 `xss_stored_get_write`로 정확히 한 번 보낸다. `xss_probe_plan`의 `stored` 모드는 `max_probes` 1, `core`만 허용하며 `stored_write_url`과 기준 조회가 필요하다.
+- HTTP 순서는 **변경 전 조회 → 승인된 쓰기 → 변경 후 조회**다. 닉네임 사례는 `xss_browser_observe`(같은 출처 표시 페이지, 쓰기·조회 ID, `probe_id`, 조회에 쓴 `auth_context_id`) → `xss_verify_stored`(`baseline_call_id`, `write_call_id`, `read_call_id`, `observation_call_id`)를 쓴다. 그 밖의 같은 출처 표시 경로는 `xss_browser_observe_stored_generic` → `xss_verify_stored_generic`에 `baseline_call_id`, `write_call_id`, `read_call_id`, `probe_id`, `display_url`을 전달한다.
+- 표시 경로가 반복 안전으로 선언되지 않았으면 브라우저 재방문을 하지 않는다. HTTP 체인만으로는 `REVIEW`다.
+
+## FAIL 이후 선택 시험
+
+같은 실행에서 검증된 반사형·DOM형 `FAIL`이 있고 작업에 해당 시험이 지정된 경우에만 진행한다. 결과는 XSS 판정과 분리해 기록하고 판정을 바꾸지 않는다.
+
+- `xss_capability_plan` → 계획된 사례별 `http_request` → `xss_browser_probe` → `xss_capability_summary`: 최대 5개의 고정 구문·DOM 접근·읽기 가능 쿠키 존재 확인. 결과는 `OBSERVED / NOT_OBSERVED / INCONCLUSIVE`다.
+- `xss_canary_transfer`: 합성 쿠키의 전송 **시도**를 로컬 차단 지점에서 관찰한다. 실제 수신이나 세션 쿠키 탈취가 아니며 `HttpOnly` 여부도 알 수 없다.
+- `xss_goal_navigation`: 고정된 같은 출처 경로 하나로의 이동을 기준 화면과 비교한다. 목표 페이지 본문·플래그·쿠키 값은 수집하지 않는다.
+
+`NOT_OBSERVED`는 XSS `PASS`가 아니다. `xss_browser_fixture`는 오프라인 테스트의 합성 값이므로 실제 대상 판정의 근거로 쓰지 않는다.
+
+## 판정 기준
+
+| 단계 | `FAIL` | `PASS` | `REVIEW` |
+| --- | --- | --- | --- |
+| HTTP 연결 | 기준·프로브 또는 쓰기·후속 조회가 같은 대상·인증 문맥·시각 순서로 연결 | 동일 | 기록 누락, 응답 잘림, 순서·계정·경로 불일치 |
+| 브라우저 출처 | 같은 실행의 프로그램 관찰이 HTTP 값·호출 ID·표시 경로와 연결, 변조·차단 없음 | 동일 | 합성 관찰, 연결 실패, 수집 중 차단, 관찰 미완료 |
+| 실행 신호 | 프로브 화면에서 고유 `window.__xss_probe…` 신호 확인, 새로고침 후 재현, 기준 화면에는 신호 없음 | 입력이 문자 그대로 표시되고 요소 생성·실행 없음, 새로고침 후 재현 | 요소만 생성, 신호 없음, 텍스트 표시와 실행 주장 충돌, 재현 실패 |
+
+- HTTP `200`, 응답의 문자열 반사, 후보의 높은 순위, DOM 요소 생성, 제품 버전과 CVE 범위의 일치만으로 `FAIL`을 내지 않는다.
+- `PASS`는 시험한 구문·입력·표시 경로·브라우저 조건·관찰 시각에 한정한다. 미시도 구문이나 서비스 전체의 안전을 뜻하지 않으며, 모든 후보가 `PASS`여도 서비스 전체는 `REVIEW`다.
+- `REVIEW`는 안전 또는 취약의 대체 표현이 아니다. 부족한 근거를 채운 뒤 같은 경로를 재검증한다. 증거가 부족한 `REVIEW`를 `FAIL`로 승격하지 않는다.
+- 검증기만 `PASS`/`FAIL`을 정하며 모델은 판정을 인자로 넣을 수 없다. 검증기가 Finding을 직접 기록하므로 같은 건에 `report_finding`을 다시 호출하지 않는다.
+
+## 결과와 인계
+
+후보별로 URL·메서드·파라미터·`input_location`·모드, 시도한 구문 수와 적용 가능한 구문 중 남은 범위, 검증기 판정과 사유를 기록한다. 실행한 요청과 실행하지 못한 후보·구문을 구분하고, 승인·예산·브라우저 차단으로 멈춘 지점을 적는다.
+
+최종 요약에는 근거마다 출처 `intent_id`, `worker_run_id`, HTTP `transaction_id`(또는 call_id), 브라우저 관찰 호출 ID를 붙이고 각 ID가 뒷받침하는 주장을 밝힌다. 후속 작업에는 이 참조와 검사한 경로·입력·인증 문맥 참조만 넘긴다. 이 참조는 출처 설명이며 후속 워커는 근거를 새로 수집해야 한다. 쿠키 값, 응답 본문, 자격 증명, 토큰, 비밀 query 값은 요약이나 인계문에 복사하지 않는다.
