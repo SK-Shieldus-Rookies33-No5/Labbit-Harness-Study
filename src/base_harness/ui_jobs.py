@@ -1506,14 +1506,18 @@ class UiJobService:
             jobs.append(public_job_summary(job_id, cfg, providers_dir=self._providers_dir))
         return {"jobs": jobs, "total": len(jobs)}
 
-    def list_skills(self) -> dict[str, list[str]]:
+    def list_skills(self) -> dict[str, Any]:
         root = worker_profiles.ROOT / "skills"
-        paths = [
-            path.relative_to(root).as_posix()
-            for path in root.rglob("*.md")
-            if not path.is_symlink() and path.is_file()
-        ]
-        return {"skills": sorted(paths)}
+        contents: dict[str, str | None] = {}
+        for path in root.rglob("*.md"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            name = path.relative_to(root).as_posix()
+            try:
+                contents[name] = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                contents[name] = None
+        return {"skills": sorted(contents), "contents": contents}
 
     def list_worker_profiles(self) -> dict[str, Any]:
         try:

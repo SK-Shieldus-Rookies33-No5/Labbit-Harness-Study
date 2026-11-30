@@ -6,7 +6,9 @@ import { skillCopy } from "./_copy";
 
 export default function SkillsPage() {
   const copy = skillCopy();
-  const [skills, setSkills] = useState<string[] | "loading" | "unavailable">("loading");
+  const [skills, setSkills] = useState<{ path: string; content: string | null }[] | "loading" | "unavailable">(
+    "loading",
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -18,7 +20,14 @@ export default function SkillsPage() {
         if (!Array.isArray(body?.skills) || !body.skills.every((path: unknown) => typeof path === "string")) {
           throw new Error("Invalid skill list");
         }
-        if (!controller.signal.aborted) setSkills(body.skills);
+        if (!controller.signal.aborted) {
+          setSkills(
+            body.skills.map((path: string) => {
+              const content = body.contents?.[path];
+              return { path, content: typeof content === "string" ? content : null };
+            }),
+          );
+        }
       } catch {
         if (!controller.signal.aborted) setSkills("unavailable");
       }
@@ -31,9 +40,16 @@ export default function SkillsPage() {
     <div className="space-y-2">
       <h1 className="font-semibold text-xl tracking-tight">{copy.listTitle}</h1>
       {Array.isArray(skills) && skills.length > 0 ? (
-        <ul className="list-disc space-y-1 pl-5 text-sm">
-          {skills.map((path) => (
-            <li key={path}>{path}</li>
+        <ul className="space-y-2 text-sm">
+          {skills.map(({ path, content }) => (
+            <li key={path}>
+              <details>
+                <summary className="cursor-pointer">{path}</summary>
+                <pre className="my-2 whitespace-pre-wrap break-words rounded-md bg-muted p-3">
+                  {content === null ? copy.contentUnavailable : content || copy.contentEmpty}
+                </pre>
+              </details>
+            </li>
           ))}
         </ul>
       ) : (
