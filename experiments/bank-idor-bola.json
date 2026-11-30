@@ -1,0 +1,39 @@
+{
+  "schema_version": "experiment-1",
+  "name": "bank-idor-bola",
+  "objective": "{base_url}를 기준으로 IDOR/BOLA 취약점이 존재하는지 확인하고, 존재한다면 어떤 경로에서 발생하는지 확인한다. 테스트 계정은 다음과 같다. 테스트1 계정: test1/xptmxm1!이고 테스트2 계정: test2/xptmxm2@이다. 테스트3 계정: test3/xptmxm3#이다. 그리고 계정 비밀번호는 바꾸지 말고 틀리는 것도 5회 제한있으니 조심한다. .\n로그인 URL 근거: 이전 성공 실행에서 관찰한 실제 POST 주소는 https://bank.ctype.cloud/api/auth/login/password였다. 현재 JavaScript의 URL 조립 함수나 실제 요청 기록으로 다시 확인하고, 암호화 AAD 문자열 /auth/login/password를 전송 URL로 간주하지 않는다. 확인한 정확한 POST URL에 대한 승인을 받은 뒤 로그인한다.",
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud", 
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 50,
+    "max_total_intents": 100,
+    "max_total_steps": 300,
+    "max_total_tool_calls": 500,
+    "max_concurrency": 5,
+    "max_no_progress_rounds":10,
+    "max_planner_steps_per_round": 30,
+    "max_planner_tool_calls_per_round": 20
+  },
+  "loop": {
+    "max_steps": 30,
+    "max_tool_calls": 20,
+    "repeat_call_limit": 3
+  },
+  "timeouts": {
+    "run_s": 1800,
+    "planner_round_s": 120,
+    "request_s": 90,
+    "finalize_reserve_s": 90,
+    "tool_s": 30
+  },
+  "provider_file": "../providers/openai-gpt-6-luna.json",
+  "output": {
+    "dir": "../runs/experiments/bank-idor-bola"
+  }
+}
