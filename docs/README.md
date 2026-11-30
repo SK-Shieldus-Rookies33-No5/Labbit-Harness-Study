@@ -1,6 +1,6 @@
 # 문서 안내
 작성 일시: 2026-11-23 14:22 KST (UTC+09:00)
-수정 일시: 2026-11-30 13:25 KST (UTC+09:00)
+수정 일시: 2026-11-30 17:13 KST (UTC+09:00)
 
 ## 현재 동작과 API
 
@@ -14,6 +14,7 @@
 | `run.sqlite3`를 다른 위치로 복사해 게시된 보고서·이벤트 조회 | [보관·백업 계약](engineering/portable-run-storage.md) · [읽기 전용 CLI](api/run-db-cli.md) |
 | 외부 구성요소 연결 | [어댑터](runtime/adapters.md) · [후처리](runtime/postprocess.md) |
 | 테스트 추가·통합·제거를 판단하는 기준 | [현행 테스트 전략](engineering/test-strategy.md) |
+| macOS·Windows에서 실행 가능한 범위와 Mac UI 로딩 문제 확인 | [macOS·Windows 호환성 조사](engineering/macos-windows-compatibility.md) |
 
 ## XSS 문서
 
