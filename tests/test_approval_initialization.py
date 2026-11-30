@@ -1558,6 +1558,23 @@ def _resume_rows(private):
     )
 
 
+def _assert_rejected_resume(layout, registered, error, **options):
+    private, public = layout
+    public_before = _entries(public)
+    runs_before = _query(private, "SELECT * FROM approval_runs")
+    result = _resume_registered(layout, **options)
+    assert (result.state, result.error_code) == ("rejected", error)
+
+    private_after = _entries(private)
+    assert _resume_registered(layout, **options) == result
+    assert _complete_registration(layout, **options) == registered
+    assert _entries(private) == private_after
+    assert _entries(public) == public_before
+    assert _query(private, "SELECT * FROM approval_runs") == runs_before
+    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(result.event_id, error)]
+    return result
+
+
 def test_registered_resume_distinguishes_new_check_from_historical_replay(layout, monkeypatch):
     private, public = layout
     path = public / "run.sqlite3"
@@ -1621,16 +1638,9 @@ def test_registered_resume_rejects_current_damage_without_rewriting_original(lay
         }
         with closing(sqlite3.connect(path)) as writer, writer:
             writer.execute(changes[case]).fetchall()
-    before = _entries(public)
-    frozen = _query(private, "SELECT * FROM approval_runs")
-    result = _resume_registered(layout)
+    result = _assert_rejected_resume(layout, registered, error)
     event = _event("run-1", 1, "resume")
-    assert (result.event_id, result.state, result.error_code) == (event, "rejected", error)
-    assert _resume_registered(layout) == result
-    assert _complete_registration(layout) == registered
-    assert _entries(public) == before
-    assert _query(private, "SELECT * FROM approval_runs") == frozen
-    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(event, error)]
+    assert result.event_id == event
     assert _resume_rows(private) == [(1, event, error, registered.event_id, None)]
 
 
@@ -1808,7 +1818,7 @@ def test_registered_resume_defers_existing_publication_without_corruption_audit(
      "publication_metadata_invalid"),
 ])
 def test_registered_resume_rejects_invalid_published_structure(layout, changes, error):
-    private, public = layout
+    _, public = layout
     path = public / "run.sqlite3"
     registered = _registered_run(layout)
     with closing(sqlite3.connect(path)) as writer:
@@ -1818,48 +1828,51 @@ def test_registered_resume_rejects_invalid_published_structure(layout, changes, 
             writer.execute("BEGIN IMMEDIATE")
             for statement in changes:
                 writer.execute(statement)
-    before, frozen = _entries(public), _query(private, "SELECT * FROM approval_runs")
+    result = _assert_rejected_resume(layout, registered, error)
+    assert result.event_id == _event("run-1", 1, "resume")
+
+
+def _assert_resume_after_wal_repair(
+    layout, monkeypatch, registered, writer, repair_sql, params=(), **registration_options,
+):
+    private, public = layout
     event = _event("run-1", 1, "resume")
-    result = _resume_registered(layout)
-    assert (result.event_id, result.state, result.error_code) == (event, "rejected", error)
-    private_before = _entries(private)
-    assert _resume_registered(layout) == result
-    assert _complete_registration(layout) == registered
-    assert _entries(private) == private_before
-    assert _entries(public) == before
-    assert _query(private, "SELECT * FROM approval_runs") == frozen
-    assert _query(private, "SELECT event_id,code FROM approval_audit") == [(event, error)]
+    copy_snapshot = initialization.copy_wal_snapshot
+    repaired_entries = []
+
+    def repair_after_copy(*args):
+        snapshot = copy_snapshot(*args)
+        with writer:
+            writer.execute(repair_sql, params)
+        repaired_entries.append(_entries(public))
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
+        with pytest.raises(TrafficStoreBusy, match="WAL changed"):
+            _resume_registered(layout, **registration_options)
+    assert _entries(public) == repaired_entries[0]
+    assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
+    assert _query(private, "SELECT * FROM approval_audit") == []
+
+    result = _resume_registered(layout, **registration_options)
+    assert (result.event_id, result.state) == (event, "published_validation_required")
+    assert _resume_registered(layout, **registration_options) == result
+    assert _complete_registration(layout, **registration_options) == registered
+    assert _entries(public) == repaired_entries[0]
 
 
 def test_registered_resume_published_validation_uses_one_wal_snapshot(layout, monkeypatch):
     private, public = layout
-    path = public / "run.sqlite3"
     registered = _registered_run(layout)
-    event = _event("run-1", 1, "resume")
-    copy_snapshot = initialization.copy_wal_snapshot
-    snapshots = []
-    with closing(sqlite3.connect(path)) as writer:
+    with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
         _seed_published_head(writer)
         with writer:
             writer.execute("UPDATE runs SET current='stale-decision'")
-
-        def repair_after_copy(*args):
-            snapshot = copy_snapshot(*args)
-            with writer:
-                writer.execute("UPDATE runs SET current=?", (_FIRST_DECISION,))
-            snapshots.append(_entries(public))
-            return snapshot
-
-        with monkeypatch.context() as patch:
-            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
-            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
-                _resume_registered(layout)
-        assert _entries(public) == snapshots[0]
-        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
-        result = _resume_registered(layout)
-        assert (result.event_id, result.state) == (event, "published_validation_required")
-        assert _entries(public) == snapshots[0]
+        _assert_resume_after_wal_repair(
+            layout, monkeypatch, registered, writer, "UPDATE runs SET current=?", (_FIRST_DECISION,),
+        )
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
@@ -1973,7 +1986,7 @@ def test_published_history_preserves_fixed_bytes_in_detached_copy(layout, head):
 @pytest.mark.parametrize("column", ["json", "markdown"])
 @pytest.mark.parametrize("damage", ["bytes", "hash", "text", "null"])
 def test_head_blob_rejects_single_column_damage(layout, head, column, damage):
-    private, public = layout
+    _, public = layout
     path = public / "run.sqlite3"
     registered = _registered_run(layout)
     with closing(sqlite3.connect(path)) as writer:
@@ -2007,17 +2020,7 @@ def test_head_blob_rejects_single_column_damage(layout, head, column, damage):
             f"SELECT {other_column} FROM public_reports WHERE revision=?", (head,),
         ).fetchone() == (other,)
 
-    before = _entries(public)
-    result = _resume_registered(layout)
-    assert (result.state, result.error_code) == ("rejected", "publication_metadata_invalid")
-    after = _entries(private)
-    assert _resume_registered(layout) == result
-    assert _complete_registration(layout) == registered
-    assert _entries(private) == after
-    assert _entries(public) == before
-    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
-        (result.event_id, "publication_metadata_invalid"),
-    ]
+    _assert_rejected_resume(layout, registered, "publication_metadata_invalid")
 
 
 def test_head_blob_mismatch_precedes_projection_mismatch(layout):
@@ -2043,31 +2046,16 @@ def test_head_blob_wal_contention_keeps_same_resume_pending(layout, monkeypatch)
     private, public = layout
     path = public / "run.sqlite3"
     registered = _registered_run(layout)
-    event = _event("run-1", 1, "resume")
-    original_copy = initialization.copy_wal_snapshot
-    snapshots = []
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
         _, markdown = _seed_published_head(writer)
         with writer:
             writer.execute("UPDATE public_reports SET markdown=?", (markdown + b" ",))
 
-        def repair_after_copy(*args):
-            snapshot = original_copy(*args)
-            with writer:
-                writer.execute("UPDATE public_reports SET markdown=?", (markdown,))
-            snapshots.append(_entries(public))
-            return snapshot
-
-        with monkeypatch.context() as patch:
-            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
-            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
-                _resume_registered(layout)
-        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
-        assert _entries(public) == snapshots[0]
-        result = _resume_registered(layout)
-        assert (result.event_id, result.state) == (event, "published_validation_required")
-        assert _entries(public) == snapshots[0]
+        _assert_resume_after_wal_repair(
+            layout, monkeypatch, registered, writer,
+            "UPDATE public_reports SET markdown=?", (markdown,),
+        )
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
@@ -2126,7 +2114,7 @@ def test_head_decision_accepts_other_terminal_outcomes_at_zero_cutoff(
     "different_cutoff", "compound",
 ])
 def test_head_decision_rejects_inconsistent_body_and_cutoff(layout, head, damage):
-    private, public = layout
+    _, public = layout
     path = public / "run.sqlite3"
     registered = _registered_run(layout)
     decision_id = (_FIRST_DECISION, _CORRECTED_DECISION)[head]
@@ -2199,18 +2187,8 @@ def test_head_decision_rejects_inconsistent_body_and_cutoff(layout, head, damage
             if damage != "compound":
                 found_id, *_ = initialization._published_revision(writer, "run-1", head)
                 assert found_id == ("a" * 64 if damage == "wrong_decision_id" else decision_id)
-    public_before = _entries(public)
     expected = "publication_metadata_invalid" if damage == "compound" else _MISMATCH
-    result = _resume_registered(layout)
-    assert (result.state, result.error_code) == ("rejected", expected)
-    private_after = _entries(private)
-    assert _resume_registered(layout) == result
-    assert _complete_registration(layout) == registered
-    assert _entries(private) == private_after
-    assert _entries(public) == public_before
-    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
-        (result.event_id, expected),
-    ]
+    _assert_rejected_resume(layout, registered, expected)
 
 
 def test_head_decision_checks_first_cutoff_against_head(layout):
@@ -2242,9 +2220,6 @@ def test_head_decision_wal_change_retries_same_resume_without_audit(layout, monk
     private, public = layout
     path = public / "run.sqlite3"
     registered = _registered_run(layout)
-    event = _event("run-1", 1, "resume")
-    copy_snapshot = initialization.copy_wal_snapshot
-    repaired = []
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
         report, _ = _seed_published_head(writer)
@@ -2252,25 +2227,9 @@ def test_head_decision_wal_change_retries_same_resume_without_audit(layout, monk
         with writer:
             writer.execute("UPDATE runs SET cutoff=2")
 
-        def repair_after_copy(*args):
-            snapshot = copy_snapshot(*args)
-            with writer:
-                writer.execute("UPDATE runs SET cutoff=1")
-            repaired.append(_entries(public))
-            return snapshot
-
-        with monkeypatch.context() as patch:
-            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
-            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
-                _resume_registered(layout)
-        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
-        assert _query(private, "SELECT * FROM approval_audit") == []
-        assert _entries(public) == repaired[0]
-        result = _resume_registered(layout)
-        assert (result.event_id, result.state) == (event, "published_validation_required")
-        assert _resume_registered(layout) == result
-        assert _complete_registration(layout) == registered
-        assert _entries(public) == repaired[0]
+        _assert_resume_after_wal_repair(
+            layout, monkeypatch, registered, writer, "UPDATE runs SET cutoff=1",
+        )
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
@@ -2294,7 +2253,7 @@ def test_head_decision_wal_change_retries_same_resume_without_audit(layout, monk
     ("changed_supply", _MISMATCH),
 ])
 def test_published_history_rejects_invalid_links_and_history(layout, damage, error):
-    private, public = layout
+    _, public = layout
     incomplete = damage == "incomplete_parent"
     objective = _WORK_OBJECTIVE if incomplete else _PUBLIC_OBJECTIVE
     options = {"public_objective": objective}
@@ -2372,17 +2331,7 @@ def test_published_history_rejects_invalid_links_and_history(layout, damage, err
                     "WHERE revision=0", (blob, hashlib.sha256(blob).hexdigest()),
                 )
 
-    before = _entries(public)
-    result = _resume_registered(layout, **options)
-    assert (result.state, result.error_code) == ("rejected", error)
-    private_after = _entries(private)
-    assert _resume_registered(layout, **options) == result
-    assert _complete_registration(layout, **options) == registered
-    assert _entries(private) == private_after
-    assert _entries(public) == before
-    assert _query(private, "SELECT event_id,code FROM approval_audit") == [
-        (result.event_id, error),
-    ]
+    _assert_rejected_resume(layout, registered, error, **options)
 
 
 @pytest.mark.parametrize("damage", [
@@ -2717,9 +2666,6 @@ def test_approval_work_projection_retries_same_key_after_wal_repair(layout, monk
     private, public = layout
     options = {"public_objective": _WORK_OBJECTIVE}
     registered = _registered_run(layout, **options)
-    event = _event("run-1", 1, "resume")
-    copy_snapshot = initialization.copy_wal_snapshot
-    repaired = []
     with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
         raw, _ = _seed_published_head(
@@ -2730,25 +2676,11 @@ def test_approval_work_projection_retries_same_key_after_wal_repair(layout, monk
         with writer:
             _store_work_document(writer, altered)
 
-        def repair_after_copy(*args):
-            snapshot = copy_snapshot(*args)
-            with writer:
-                writer.execute(
-                    "UPDATE public_reports SET json=?,meta=json_set(meta,'$.json_sha256',?)",
-                    (raw, hashlib.sha256(raw).hexdigest()),
-                )
-            repaired.append(_entries(public))
-            return snapshot
-
-        with monkeypatch.context() as patch:
-            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
-            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
-                _resume_registered(layout, **options)
-        assert _entries(public) == repaired[0]
-        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
-        result = _resume_registered(layout, **options)
-        assert (result.event_id, result.state) == (event, "published_validation_required")
-        assert _entries(public) == repaired[0]
+        _assert_resume_after_wal_repair(
+            layout, monkeypatch, registered, writer,
+            "UPDATE public_reports SET json=?,meta=json_set(meta,'$.json_sha256',?)",
+            (raw, hashlib.sha256(raw).hexdigest()), **options,
+        )
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
@@ -2862,9 +2794,6 @@ def test_published_auxiliary_rows_follow_approval_contract(layout, head, damage)
 def test_published_auxiliary_wal_repair_retries_same_event(layout, monkeypatch):
     private, public = layout
     registered = _registered_run(layout)
-    event = _event("run-1", 1, "resume")
-    copy_snapshot = initialization.copy_wal_snapshot
-    repaired = []
     with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
         first, _ = _seed_published_head(writer)
@@ -2874,32 +2803,16 @@ def test_published_auxiliary_wal_repair_retries_same_event(layout, monkeypatch):
                 json.dumps(finish | {"run_id": "foreign"}),
             ))
 
-        def repair_after_copy(*args):
-            snapshot = copy_snapshot(*args)
-            with writer:
-                writer.execute("UPDATE public_events SET body=?", (json.dumps(finish),))
-            repaired.append(_entries(public))
-            return snapshot
-
-        with monkeypatch.context() as patch:
-            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
-            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
-                _resume_registered(layout)
-        assert _entries(public) == repaired[0]
-        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
-        result = _resume_registered(layout)
-        assert (result.event_id, result.state) == (event, "published_validation_required")
-        assert _resume_registered(layout) == result
-        assert _entries(public) == repaired[0]
+        _assert_resume_after_wal_repair(
+            layout, monkeypatch, registered, writer,
+            "UPDATE public_events SET body=?", (json.dumps(finish),),
+        )
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
 def test_published_history_wal_change_retries_ancestor_check(layout, monkeypatch):
     private, public = layout
     registered = _registered_run(layout)
-    event = _event("run-1", 1, "resume")
-    copy_snapshot = initialization.copy_wal_snapshot
-    repaired = []
     with closing(sqlite3.connect(public / "run.sqlite3")) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
         first, markdown = _seed_published_head(writer)
@@ -2909,26 +2822,10 @@ def test_published_history_wal_change_retries_ancestor_check(layout, monkeypatch
                 markdown + b" ",
             ))
 
-        def repair_after_copy(*args):
-            snapshot = copy_snapshot(*args)
-            with writer:
-                writer.execute("UPDATE public_reports SET markdown=? WHERE revision=0", (
-                    markdown,
-                ))
-            repaired.append(_entries(public))
-            return snapshot
-
-        with monkeypatch.context() as patch:
-            patch.setattr(initialization, "copy_wal_snapshot", repair_after_copy)
-            with pytest.raises(TrafficStoreBusy, match="WAL changed"):
-                _resume_registered(layout)
-        assert _entries(public) == repaired[0]
-        assert _resume_rows(private) == [(1, event, None, registered.event_id, None)]
-        assert _query(private, "SELECT * FROM approval_audit") == []
-        result = _resume_registered(layout)
-        assert (result.event_id, result.state) == (event, "published_validation_required")
-        assert _resume_registered(layout) == result
-        assert _entries(public) == repaired[0]
+        _assert_resume_after_wal_repair(
+            layout, monkeypatch, registered, writer,
+            "UPDATE public_reports SET markdown=? WHERE revision=0", (markdown,),
+        )
     assert _query(private, "SELECT * FROM approval_audit") == []
 
 
