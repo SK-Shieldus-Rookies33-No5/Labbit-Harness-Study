@@ -27,6 +27,7 @@ const supportedPages = new Set([
   "/system/agents",
   "/system/agents/detail",
   "/system/skills",
+  "/system/worker-profiles",
 ]);
 
 function DemoNotice() {
