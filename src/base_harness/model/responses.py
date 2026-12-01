@@ -10,8 +10,10 @@ from typing import Any
 from uuid import uuid4
 
 from base_harness.config import ModelConfig
-from base_harness.errors import ModelError
+from base_harness.errors import ModelContextLimitError, ModelError
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
+
+_CONTEXT_LIMIT_CODES = frozenset({"context_length_exceeded", "prompt_too_long", "input_too_long"})
 
 
 class ResponsesAdapter:
@@ -78,11 +80,21 @@ class ResponsesAdapter:
             payload["text"] = {"format": fmt}
         return payload
 
+    def estimate_payload_bytes(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> int:
+        return len(json.dumps(self.payload(messages, tools), ensure_ascii=False).encode("utf-8"))
+
     def normalize(self, response: Any, latency_s: float) -> ModelResponse:
         status = getattr(response, "status", None)
         error = getattr(response, "error", None)
         if error is not None or status == "failed":
             code = getattr(error, "code", "unknown")
+            provider_code = code.strip().lower() if isinstance(code, str) else None
+            if provider_code in _CONTEXT_LIMIT_CODES:
+                raise ModelContextLimitError(
+                    f"Responses request failed ({code})", provider_code=provider_code
+                )
             raise ModelError(
                 f"Responses request failed ({code})",
                 retryable=code in {"server_error", "rate_limit_exceeded"},

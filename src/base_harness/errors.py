@@ -25,6 +25,23 @@ class ModelError(HarnessError):
         self.retryable = retryable
 
 
+class ModelContextLimitError(ModelError):
+    """모델 입력이 컨텍스트 창 한도를 초과해 거부됨."""
+
+    code = "context_length_exceeded"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_code: str | None = None,
+        pre_send: bool = False,
+    ) -> None:
+        super().__init__(message, retryable=False)
+        self.provider_code = provider_code
+        self.pre_send = pre_send
+
+
 class ModelExchangeCaptureError(HarnessError):
     """The run cannot safely continue after a private audit failure."""
 

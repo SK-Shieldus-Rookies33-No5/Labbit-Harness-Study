@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from traceback import format_exception
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, patch
@@ -14,8 +15,9 @@ import pytest
 from openai.types.responses import Response
 
 from base_harness.config import ModelConfig
-from base_harness.errors import ModelError
+from base_harness.errors import ModelContextLimitError, ModelError
 from base_harness.model import OpenAICompatClient
+from base_harness.model.exchanges import ExchangeCapture, _AuditedModel
 from base_harness.protocols import ModelClient
 from base_harness.types import FinishReason, Message, ToolCall
 
@@ -79,6 +81,10 @@ def fake_client(*results: Any) -> tuple[openai.OpenAI, Mock]:
     return cast(openai.OpenAI, SimpleNamespace(responses=SimpleNamespace(create=create))), create
 
 
+def json_size(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
 def test_default_responses_text_protocol_usage_and_latency() -> None:
     fake, create = fake_client(response(text("one"), text("two")))
     client = OpenAICompatClient(ModelConfig(max_output_tokens=123), client=fake)
@@ -120,17 +126,12 @@ def test_medium_reasoning_function_and_tool_result_round_trip() -> None:
     )
     assert call.id != "fc_item_id"
     assert first.reasoning == "summary"
-    assert (
-        client.complete(
-            [
-                Message("user", "inspect"),
-                first.message,
-                Message("tool", "result", tool_call_id=call.id, name=call.name),
-            ],
-            [TOOL],
-        ).message.content
-        == "done"
-    )
+    user = Message("user", "검사")
+    history = [user, first.message, Message("tool", "결과", tool_call_id=call.id, name=call.name)]
+    estimate = client.estimate_payload_bytes(history, [TOOL])
+    without_call = client.estimate_payload_bytes([user], [TOOL])
+    assert create.call_count == 1
+    assert client.complete(history, [TOOL]).message.content == "done"
     for sent in create.call_args_list:
         payload = sent.kwargs
         assert payload["reasoning"] == {"effort": "medium"}
@@ -139,8 +140,9 @@ def test_medium_reasoning_function_and_tool_result_round_trip() -> None:
         assert payload["include"] == ["reasoning.encrypted_content"]
         assert not {"temperature", "top_p", "logprobs", "max_tokens"} & payload.keys()
         assert payload["tools"] == [{"type": "function", "strict": False, **TOOL["function"]}]
-    assert create.call_args.kwargs["input"] == [
-        {"role": "user", "content": "inspect"},
+    replay_payload = create.call_args.kwargs
+    assert replay_payload["input"] == [
+        {"role": "user", "content": "검사"},
         {**reasoning, "summary": []},
         {
             "type": "function_call",
@@ -148,8 +150,10 @@ def test_medium_reasoning_function_and_tool_result_round_trip() -> None:
             "name": "inspect",
             "arguments": call.raw_arguments,
         },
-        {"type": "function_call_output", "call_id": "call_test", "output": "result"},
+        {"type": "function_call_output", "call_id": "call_test", "output": "결과"},
     ]
+    assert estimate == json_size(replay_payload)
+    assert without_call == json_size({**replay_payload, "input": replay_payload["input"][:1]})
     assert original == TOOL
 
 
@@ -226,17 +230,116 @@ def test_malformed_responses_raise_model_error(malformed) -> None:
     assert create.call_count == 1
 
 
-@pytest.mark.parametrize("code", ["server_error", "rate_limit_exceeded", "invalid_prompt"])
-def test_failed_response_retry_and_exhaustion(code: str) -> None:
+@pytest.mark.parametrize(
+    ("code", "error_type", "retryable"),
+    [
+        ("server_error", ModelError, True),
+        ("rate_limit_exceeded", ModelError, True),
+        ("invalid_prompt", ModelError, False),
+        ("max_tokens_exceeded", ModelError, False),
+        ("string_above_max_length", ModelError, False),
+        ("unknown", ModelError, False),
+        ("context_length_exceeded", ModelContextLimitError, False),
+        (" PROMPT_TOO_LONG ", ModelContextLimitError, False),
+        ("input_too_long", ModelContextLimitError, False),
+    ],
+)
+def test_failed_response_retry_and_exhaustion(
+    code: str, error_type: type[ModelError], retryable: bool
+) -> None:
     failed = SimpleNamespace(status="failed", error=SimpleNamespace(code=code))
     fake, create = fake_client(failed, failed)
     sleep = Mock()
     with pytest.raises(ModelError) as caught:
         OpenAICompatClient(ModelConfig(max_retries=1), client=fake, sleep=sleep).complete([], [])
-    retryable = code != "invalid_prompt"
+    assert type(caught.value) is error_type
+    if isinstance(caught.value, ModelContextLimitError):
+        assert caught.value.provider_code == code.strip().lower()
+        assert caught.value.pre_send is False
     assert caught.value.retryable is retryable
     assert create.call_count == (2 if retryable else 1)
     assert sleep.call_count == int(retryable)
+
+
+@pytest.mark.parametrize(
+    ("error_class", "body", "detail", "expected_code"),
+    [
+        (
+            openai.BadRequestError,
+            {"code": "context_length_exceeded"},
+            "rejected",
+            "context_length_exceeded",
+        ),
+        (
+            openai.BadRequestError,
+            {"error": {"code": " PROMPT_TOO_LONG "}},
+            "rejected",
+            "prompt_too_long",
+        ),
+        (openai.APIStatusError, {"code": "input_too_long"}, "rejected", "input_too_long"),
+        (openai.BadRequestError, None, "CONTEXT_LENGTH_EXCEEDED", None),
+        (openai.BadRequestError, None, "Your input exceeds the context window", None),
+        (openai.BadRequestError, None, "The prompt is too long", None),
+        (openai.BadRequestError, None, "The input is too long", None),
+        (openai.BadRequestError, None, "Context length exceeded", None),
+        (
+            openai.APIStatusError,
+            {"code": "invalid_request_error"},
+            "This model's maximum context length is 1024",
+            "invalid_request_error",
+        ),
+    ],
+)
+def test_sdk_context_limit_errors_are_redacted_and_never_retried(
+    error_class, body, detail, expected_code
+) -> None:
+    key = "sk-context-test-secret"
+    request = httpx.Request("POST", "https://provider.example.invalid/v1/responses")
+    error = error_class(
+        f"{detail} (key {key})", response=httpx.Response(400, request=request), body=body
+    )
+    fake, create = fake_client(error)
+    sleep = Mock()
+    client = OpenAICompatClient(ModelConfig(api_key=key, max_retries=2), client=fake, sleep=sleep)
+    with pytest.raises(ModelContextLimitError) as caught:
+        client.complete([], [])
+    assert str(caught.value) == f"{detail} (key [redacted])"
+    assert key not in "".join(format_exception(caught.value))
+    assert caught.value.code == "context_length_exceeded"
+    assert caught.value.provider_code == expected_code
+    assert caught.value.retryable is False
+    assert caught.value.pre_send is False
+    assert create.call_count == 1
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "detail"),
+    [
+        (400, None, "Missing required schema field"),
+        (400, "invalid_request_error", "Unsupported parameter"),
+        (400, "max_tokens_exceeded", "Maximum context length setting is invalid"),
+        (400, "string_above_max_length", "Input is too long"),
+        (401, "context_length_exceeded", "Context length exceeded"),
+        (403, "context_length_exceeded", "Context length exceeded"),
+        (404, "context_length_exceeded", "Context length exceeded"),
+        (429, "context_length_exceeded", "Context length exceeded"),
+        (500, "context_length_exceeded", "Context length exceeded"),
+    ],
+)
+def test_other_sdk_status_errors_do_not_trigger_context_limit(status, code, detail) -> None:
+    request = httpx.Request("POST", "https://provider.example.invalid/v1/responses")
+    error = openai.APIStatusError(
+        detail, response=httpx.Response(status, request=request), body={"code": code}
+    )
+    fake, create = fake_client(error)
+    sleep = Mock()
+    with pytest.raises(ModelError) as caught:
+        OpenAICompatClient(ModelConfig(max_retries=2), client=fake, sleep=sleep).complete([], [])
+    assert type(caught.value) is ModelError
+    assert caught.value.retryable is False
+    assert create.call_count == 1
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["connection", "timeout", "rate", "internal", "bad_request"])
@@ -252,13 +355,18 @@ def test_sdk_api_error_mapping(kind: str) -> None:
             "internal": (openai.InternalServerError, 500),
             "bad_request": (openai.BadRequestError, 400),
         }[kind]
-        error = cls("test failure", response=httpx.Response(status, request=request), body=None)
+        error = cls(
+            "maximum context length",
+            response=httpx.Response(status, request=request),
+            body={"code": "invalid_schema" if kind == "bad_request" else "context_length_exceeded"},
+        )
     fake, create = fake_client(error, response(text()))
     sleep = Mock()
     client = OpenAICompatClient(ModelConfig(max_retries=1), client=fake, sleep=sleep)
     if kind == "bad_request":
         with pytest.raises(ModelError) as caught:
             client.complete([], [])
+        assert type(caught.value) is ModelError
         assert not caught.value.retryable
         assert caught.value.__cause__ is error
         assert create.call_count == 1
@@ -315,16 +423,47 @@ def test_reasoning_replay_is_isolated_when_provider_reuses_call_ids() -> None:
 def test_text_format_is_translated_and_scoped_to_tool_free_requests() -> None:
     fmt = {
         "type": "json_schema",
-        "json_schema": {"name": "plan", "schema": {"type": "object"}, "strict": True},
+        "json_schema": {
+            "name": "plan",
+            "schema": {"type": "object", "description": "계획"},
+            "strict": True,
+        },
     }
     fake, create = fake_client(response(text()), response(text()))
     client = OpenAICompatClient(ModelConfig(), client=fake, response_format=fmt)
-    client.complete([], [])
+    messages = [Message("system", "규칙"), Message("user", "계획")]
+    estimate = client.estimate_payload_bytes(messages, [])
+    create.assert_not_called()
+    client.complete(messages, [])
     assert create.call_args.kwargs["text"] == {
         "format": {"type": "json_schema", **fmt["json_schema"]}
     }
+    assert estimate == json_size(create.call_args.kwargs)
     client.complete([], [TOOL])
     assert "text" not in create.call_args.kwargs
+
+
+def test_model_payload_estimate_is_forwarded_when_capture_is_enabled(tmp_path) -> None:
+    config = ModelConfig()
+    client = OpenAICompatClient(config, capture_transport=True)
+    try:
+        capture = ExchangeCapture(tmp_path)
+        audited = ExchangeCapture.bind(client, capture)
+        unaudited = ExchangeCapture.bind(client, None)
+        assert isinstance(audited, _AuditedModel)
+        assert unaudited is client
+        assert audited.model_config is client.model_config is config
+        messages = [Message("user", "검사")]
+        tools = [TOOL]
+        with patch.object(client, "estimate_payload_bytes", return_value=123) as estimate:
+            assert audited.estimate_payload_bytes(messages, tools) == 123
+            estimate.assert_called_once_with(messages, tools)
+        assert list(tmp_path.iterdir()) == []
+        unsupported = _AuditedModel(object(), capture)
+        assert unsupported.model_config is None
+        assert unsupported.estimate_payload_bytes(messages, tools) is None
+    finally:
+        client._client.close()
 
 
 def test_json_object_format_and_invalid_format() -> None:

@@ -29,6 +29,7 @@ SHARED = {
     "auth_contract",
     "xss_workflow",
     "xss_browser_evidence",
+    "context_compaction",
 }
 MODULES = [
     "model",

@@ -344,6 +344,16 @@ class _AuditedModel:
         self._model = model
         self._capture = capture
 
+    @property
+    def model_config(self) -> Any:
+        return getattr(self._model, "model_config", None)
+
+    def estimate_payload_bytes(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> int | None:
+        fn = getattr(self._model, "estimate_payload_bytes", None)
+        return fn(messages, tools) if callable(fn) else None
+
     def complete(
         self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
     ) -> ModelResponse:

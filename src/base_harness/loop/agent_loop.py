@@ -6,11 +6,13 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from base_harness.config import LoopLimits
+from base_harness.context_compaction import compact_messages, input_token_budget
 from base_harness.deadline import DeadlineExceeded, current_deadline
-from base_harness.errors import ModelError, ModelExchangeCaptureError
+from base_harness.errors import ModelContextLimitError, ModelError, ModelExchangeCaptureError
 from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
 from base_harness.protocols import (
     EventSink,
@@ -38,6 +40,7 @@ from base_harness.types import (
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
+_MAX_REACTIVE_COMPACTIONS_PER_RUN = 3
 _XSS_VERIFIER_EVIDENCE_KEYS = {
     "xss_verify_reflected": ("baseline_call_id", "probe_call_id", "observation_call_id"),
     "xss_verify_dom": ("baseline_call_id", "probe_call_id", "observation_call_id"),
@@ -81,6 +84,9 @@ class _RunState:
     final_text: str = ""
     error: str = ""
     truncated_count: int = 0
+    reactive_compacted_this_turn: bool = False
+    reactive_compactions: int = 0
+    pending_compaction_diag: dict[str, Any] = field(default_factory=dict)
     # 도구 출력 경계 표식. 실행마다 새로 만들어 대상이 미리 알고 닫을 수 없게 한다.
     boundary: str = field(default_factory=lambda: uuid4().hex[:16])
     timed_out: bool = False  # 시간 예산이 소진되어 남은 도구 호출을 건너뜀
@@ -156,6 +162,40 @@ class AgentLoop:
                 state.error = exc.code
                 reason = StopReason.MODEL_EXCHANGE_CAPTURE_FAILED
                 break
+            except ModelContextLimitError as exc:
+                self._sink.emit(EventType.MODEL_ERROR, step=step, error=str(exc), retryable=False)
+                if self._time_is_up():
+                    state.error = str(exc)
+                    reason = StopReason.TIMEOUT
+                    break
+                if (
+                    not exc.pre_send
+                    and step < self._limits.max_steps
+                    and not state.reactive_compacted_this_turn
+                    and state.reactive_compactions < _MAX_REACTIVE_COMPACTIONS_PER_RUN
+                ):
+                    budget = input_token_budget(getattr(self._model, "model_config", None))
+                    result = compact_messages(
+                        state.messages,
+                        self._catalog.schemas(),
+                        target_tokens=budget,
+                        aggressive=True,
+                        mode="reactive",
+                        model=self._model,
+                    )
+                    if (
+                        result.compacted
+                        and result.after_chars < result.before_chars
+                        and (budget is None or result.fits_budget)
+                    ):
+                        state.messages = list(result.messages)
+                        state.pending_compaction_diag = result.diagnostic_fields()
+                        state.reactive_compacted_this_turn = True
+                        state.reactive_compactions += 1
+                        continue
+                state.error = str(exc)
+                reason = StopReason.MODEL_ERROR
+                break
             except ModelError as exc:
                 state.error = str(exc)
                 self._sink.emit(
@@ -168,6 +208,7 @@ class AgentLoop:
                 )
                 break
             self._record_response(state, response)
+            state.reactive_compacted_this_turn = False
             if response.finish_reason is FinishReason.LENGTH:
                 if self._handle_truncation(state, response):
                     reason = StopReason.OUTPUT_TRUNCATED
@@ -202,10 +243,33 @@ class AgentLoop:
         return deadline is not None and deadline.expired()
 
     def _request(self, state: _RunState) -> ModelResponse:
+        schemas = self._catalog.schemas()
+        diag_fields = state.pending_compaction_diag
+        budget = input_token_budget(getattr(self._model, "model_config", None))
+        if budget is not None:
+            result = compact_messages(
+                state.messages,
+                schemas,
+                target_tokens=budget,
+                aggressive=False,
+                mode="proactive",
+                model=self._model,
+            )
+            if result.compacted:
+                state.messages = list(result.messages)
+                diag_fields = result.diagnostic_fields()
+            if not result.fits_budget:
+                raise ModelContextLimitError(
+                    "input exceeds configured context window even after compaction", pre_send=True
+                )
         self._sink.emit(
-            EventType.MODEL_REQUEST, step=state.steps, message_count=len(state.messages)
+            EventType.MODEL_REQUEST,
+            step=state.steps,
+            message_count=len(state.messages),
+            **diag_fields,
         )
-        return self._model.complete(state.messages, self._catalog.schemas())
+        state.pending_compaction_diag = {}
+        return self._model.complete(state.messages, schemas)
 
     def _record_response(self, state: _RunState, response: ModelResponse) -> None:
         message = response.message

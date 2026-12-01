@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, replace
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 from uuid import uuid4
 
@@ -21,8 +22,21 @@ from base_harness.bola_coverage import (
     post_lead_skip_reason,
 )
 from base_harness.config import LoopLimits
+from base_harness.context_compaction import (
+    PayloadCompactionResult,
+    compact_finalize_payload,
+    compact_messages,
+    compact_planner_payload,
+    estimate_tokens,
+    input_token_budget,
+)
 from base_harness.deadline import DeadlineExceeded, current_deadline
-from base_harness.errors import ModelError, PlannerRoundBudgetExhausted
+from base_harness.errors import (
+    ModelContextLimitError,
+    ModelError,
+    PlannerError,
+    PlannerRoundBudgetExhausted,
+)
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     EventSink,
@@ -38,6 +52,7 @@ from base_harness.types import (
     FinishReason,
     IntentTask,
     Message,
+    ModelResponse,
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
@@ -60,6 +75,7 @@ from .restricted import RestrictedCatalog, RestrictedExecutor
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 _NONBLANK_TEXT = {"type": "string", "minLength": 1, "pattern": r"\S"}
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
+_PLANNER_INPUT_TOO_LARGE = "planner input exceeds configured context window even after compaction"
 
 
 def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError]) -> Any:
@@ -242,6 +258,9 @@ def build_decision_messages(
     budgets: tuple[int, int, int, int],
     snapshot: CapabilitySnapshot | None = None,
     bola_discovery_registry: Any | None = None,
+    *,
+    input_budget: int | None = None,
+    payload_out: dict[str, Any] | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
@@ -262,10 +281,11 @@ def build_decision_messages(
         schema=json.dumps(schema),
         worker_tool_schemas=json.dumps(catalog.schemas()),
     )
+    planner_schemas = advertised_catalog.schemas() if planner_tool_names else []
     if planner_tool_names:
         system_prompt += "\n" + load_prompt(
             "planner/iterative_planner_tools.md",
-            planner_tool_schemas=json.dumps(advertised_catalog.schemas()),
+            planner_tool_schemas=json.dumps(planner_schemas),
         )
     if "capture_graph" in planner_tool_names:
         system_prompt += "\n" + load_prompt("planner/capture_graph.md")
@@ -550,10 +570,23 @@ def build_decision_messages(
             "no_progress_rounds": state.no_progress_rounds,
         },
     }
-    return [
-        Message("system", system_prompt),
-        Message("user", json.dumps(user_payload, ensure_ascii=False)),
-    ]
+    if payload_out is not None:
+        payload_out.update(user_payload)
+    if input_budget is None:
+        serialized = json.dumps(user_payload, ensure_ascii=False)
+    else:
+        projection = compact_planner_payload(
+            user_payload,
+            target_tokens=input_budget,
+            system_tokens=estimate_tokens(system_prompt),
+            tool_tokens=estimate_tokens(json.dumps(planner_schemas, ensure_ascii=False)),
+            aggressive=False,
+            mode="proactive",
+        )
+        if not projection.fits_budget:
+            raise PlannerError(_PLANNER_INPUT_TOO_LARGE)
+        serialized = projection.serialized
+    return [Message("system", system_prompt), Message("user", serialized)]
 
 
 def _planner_summary(summary):
@@ -569,6 +602,7 @@ def build_finalize_messages(
     state: ExplorationState,
     *,
     remaining_steps: int | None,
+    input_budget: int | None = None,
 ) -> list[Message]:
     """Messages for the single tool-free final synthesis call."""
     system_prompt = load_prompt("planner/finalize_system.md")
@@ -588,10 +622,22 @@ def build_finalize_messages(
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
     }
-    return [
-        Message("system", system_prompt),
-        Message("user", json.dumps(payload, ensure_ascii=False)),
-    ]
+    if input_budget is None:
+        serialized = json.dumps(payload, ensure_ascii=False)
+    else:
+        projection = compact_finalize_payload(
+            payload,
+            target_tokens=input_budget,
+            system_tokens=estimate_tokens(system_prompt),
+            aggressive=False,
+            mode="proactive",
+        )
+        if not projection.fits_budget:
+            raise PlannerError(
+                "final synthesis input exceeds configured context window even after compaction"
+            )
+        serialized = projection.serialized
+    return [Message("system", system_prompt), Message("user", serialized)]
 
 
 def run_finalize_call(
@@ -623,6 +669,13 @@ def run_finalize_call(
     return text
 
 
+@dataclass(slots=True)
+class PlannerContextRecovery:
+    """Keep the reactive compaction count across validation attempts in one round."""
+
+    compactions: int = 0
+
+
 def run_planner_conversation(
     model: ModelClient,
     catalog: ToolCatalog,
@@ -633,17 +686,82 @@ def run_planner_conversation(
     event_sink: EventSink | None,
     run_id: str,
     error_cls: type[ValueError],
+    reproject_initial_user: Callable[[], PayloadCompactionResult | None] | None = None,
+    max_reactive_compactions: int = 2,
+    context_recovery: PlannerContextRecovery | None = None,
 ) -> tuple[str, int, int]:
     """Run 1..max_planner_steps_per_round model steps, guarding any planner tools."""
     # The engine's round sink freezes these private counters when it stops waiting.
     record_cost = getattr(event_sink, "_record_planner_cost", None)
+    recovery = context_recovery if context_recovery is not None else PlannerContextRecovery()
+    reactive_compacted_this_turn = False
+    max_steps = spec.constraints.max_planner_steps_per_round
 
-    def complete(schemas):
+    def compact_for_retry(schemas: list[dict[str, Any]], budget: int | None) -> bool:
+        result = compact_messages(
+            messages, schemas, target_tokens=budget, aggressive=True, mode="reactive", model=model
+        )
+        if result.compacted and result.after_chars < result.before_chars:
+            if not result.fits_budget:
+                return False
+            messages[:] = result.messages
+            return True
+        if reproject_initial_user is None or len(messages) < 2 or messages[1].role != "user":
+            return False
+        projection = reproject_initial_user()
+        if (
+            projection is None
+            or len(projection.serialized) >= len(messages[1].content)
+            or (budget is not None and not projection.fits_budget)
+        ):
+            return False
+        messages[1] = Message("user", projection.serialized)
+        return True
+
+    def complete(schemas: list[dict[str, Any]], step: int) -> ModelResponse | None:
+        nonlocal reactive_compacted_this_turn
+        budget = input_token_budget(getattr(model, "model_config", None))
+        if budget is not None:
+            result = compact_messages(
+                messages,
+                schemas,
+                target_tokens=budget,
+                aggressive=False,
+                mode="proactive",
+                model=model,
+            )
+            if result.compacted:
+                messages[:] = result.messages
+            if not result.fits_budget:
+                raise error_cls(_PLANNER_INPUT_TOO_LARGE)
         try:
             response = complete_phase(model, "planner_decision", messages, schemas)
         except DeadlineExceeded:
             # This can be a preflight refusal, before the adapter sends any request.
             raise
+        except ModelContextLimitError as exc:
+            if event_sink is not None:
+                event_sink.emit(
+                    EventType.MODEL_ERROR,
+                    phase="planner_decision",
+                    error=str(exc),
+                    retryable=False,
+                )
+            if record_cost is not None and not exc.pre_send:
+                record_cost(steps=1)
+            deadline = current_deadline()
+            if (
+                not exc.pre_send
+                and (deadline is None or not deadline.expired())
+                and step < max_steps
+                and not reactive_compacted_this_turn
+                and recovery.compactions < max_reactive_compactions
+                and compact_for_retry(schemas, budget)
+            ):
+                reactive_compacted_this_turn = True
+                recovery.compactions += 1
+                return None
+            raise error_cls(f"planning model failed: {exc}") from exc
         except Exception as exc:
             if record_cost is not None:
                 record_cost(steps=1)
@@ -652,18 +770,24 @@ def run_planner_conversation(
             raise
         if record_cost is not None:
             record_cost(steps=1)
+        reactive_compacted_this_turn = False
         return response
 
     planner_tools = spec.constraints.planner_tools
     if not planner_tools:
-        response = complete([])
+        for step in range(1, max_steps + 1):
+            response = complete([], step)
+            if response is not None:
+                break
+        else:
+            raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
         if response.finish_reason is not FinishReason.STOP:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
         if response.message.role != "assistant" or response.message.tool_calls:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner decision must be assistant JSON without tool calls")
-        return response.message.content, 1, 0
+        return response.message.content, step, 0
 
     if executor is None:
         raise error_cls("planner_tools requires a ToolExecutor for policy-guarded execution")
@@ -673,7 +797,6 @@ def run_planner_conversation(
         raise error_cls(f"invalid planner_tools: {exc}") from exc
     restricted_executor = RestrictedExecutor(executor, restricted_catalog)
     tool_schemas = restricted_catalog.schemas()
-    max_steps = spec.constraints.max_planner_steps_per_round
     max_calls = spec.constraints.max_planner_tool_calls_per_round
     planner_run_id = run_id or f"planner-{uuid4().hex}"
     boundary = uuid4().hex[:16]
@@ -704,7 +827,9 @@ def run_planner_conversation(
             # required JSON decision. Reserve this step even if the graph has
             # more pages or the model has not used its tool-call allowance.
             require_decision = True
-        response = complete([] if require_decision or graph_exhausted else tool_schemas)
+        response = complete([] if require_decision or graph_exhausted else tool_schemas, step)
+        if response is None:
+            continue
         if graph_exhausted:
             tool_free_decision_attempts += 1
         if response.finish_reason is FinishReason.LENGTH:

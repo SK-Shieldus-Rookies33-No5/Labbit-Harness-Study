@@ -18,6 +18,12 @@ from base_harness.bola_coverage import (
     observed_get_source_ready,
 )
 from base_harness.config import LoopLimits
+from base_harness.context_compaction import (
+    PayloadCompactionResult,
+    compact_planner_payload,
+    estimate_tokens,
+    input_token_budget,
+)
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
     ModelError,
@@ -55,6 +61,7 @@ from .bola_queue import (
     rejected_same_source_ids,
 )
 from .iterative import (
+    PlannerContextRecovery,
     build_decision_messages,
     build_finalize_messages,
     compute_budgets,
@@ -64,6 +71,7 @@ from .iterative import (
     run_planner_conversation,
     validate_decision_payload,
 )
+from .restricted import RestrictedCatalog
 
 _MAX_DECISION_ATTEMPTS = 3
 _DISCOVERY_BUDGETS = {
@@ -643,6 +651,8 @@ class Planner:
             remaining_steps,
             remaining_tool_calls,
         )
+        input_budget = input_token_budget(getattr(self._model, "model_config", None))
+        original_payload: dict[str, Any] = {}
         messages = build_decision_messages(
             normalized_spec,
             normalized_state,
@@ -652,7 +662,24 @@ class Planner:
             budgets,
             snapshot=self.snapshot,
             bola_discovery_registry=self._bola_discovery_registry,
+            input_budget=input_budget,
+            payload_out=original_payload,
         )
+        system_prompt = messages[0].content
+
+        def reproject_initial_user() -> PayloadCompactionResult:
+            tool_names = normalized_spec.constraints.planner_tools
+            schemas = RestrictedCatalog(self._catalog, tool_names).schemas() if tool_names else []
+            return compact_planner_payload(
+                original_payload,
+                target_tokens=input_budget,
+                system_tokens=estimate_tokens(system_prompt),
+                tool_tokens=estimate_tokens(json.dumps(schemas, ensure_ascii=False)),
+                aggressive=True,
+                mode="reactive",
+            )
+
+        context_recovery = PlannerContextRecovery()
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
@@ -1110,6 +1137,8 @@ class Planner:
                     event_sink=event_sink,
                     run_id=normalized_state.run_id,
                     error_cls=PlannerError,
+                    reproject_initial_user=reproject_initial_user,
+                    context_recovery=context_recovery,
                 )
             except PlannerError as exc:
                 if isinstance(exc, PlannerRoundBudgetExhausted):
@@ -1550,7 +1579,10 @@ class Planner:
         """Summarize and assess existing results in one tool-free model call."""
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
         messages = build_finalize_messages(
-            normalized_spec, normalized_state, remaining_steps=remaining_steps
+            normalized_spec,
+            normalized_state,
+            remaining_steps=remaining_steps,
+            input_budget=input_token_budget(getattr(self._model, "model_config", None)),
         )
         text = run_finalize_call(
             self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError

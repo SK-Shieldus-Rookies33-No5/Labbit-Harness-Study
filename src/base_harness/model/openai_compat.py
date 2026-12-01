@@ -13,10 +13,32 @@ from httpx2._decoders import SUPPORTED_DECODERS, DeflateDecoder, GZipDecoder, Mu
 
 from base_harness.config import ModelConfig
 from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
-from base_harness.errors import ModelError, ModelExchangeCaptureError
+from base_harness.errors import ModelContextLimitError, ModelError, ModelExchangeCaptureError
 from base_harness.model.exchanges import LogicalCall, active_call
-from base_harness.model.responses import ResponsesAdapter
+from base_harness.model.responses import _CONTEXT_LIMIT_CODES, ResponsesAdapter
 from base_harness.types import Message, ModelResponse
+
+_CONTEXT_LIMIT_MESSAGES = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context length exceeded",
+    "exceeds the context window",
+    "prompt is too long",
+    "input is too long",
+)
+
+
+def _api_error_code(exc: openai.APIError) -> str | None:
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error")
+    nested_code = error.get("code") if isinstance(error, dict) else None
+    generic_code = None
+    for value in (exc.code, nested_code, body.get("code")):
+        if isinstance(value, str) and (code := value.strip().lower()):
+            if code != "invalid_request_error":
+                return code
+            generic_code = code
+    return generic_code
 
 
 class _CaptureAbort(openai.OpenAIError):
@@ -163,6 +185,15 @@ class OpenAICompatClient:
         self._responses = ResponsesAdapter(config, copy.deepcopy(response_format))
 
     @property
+    def model_config(self) -> ModelConfig:
+        return self._config
+
+    def estimate_payload_bytes(
+        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    ) -> int:
+        return self._responses.estimate_payload_bytes(messages, tools)
+
+    @property
     def can_capture_exchanges(self) -> bool:
         return (
             type(self._client) is openai.OpenAI
@@ -199,15 +230,31 @@ class OpenAICompatClient:
                     raise ModelError(self._error_text(exc), retryable=True) from exc
                 self._backoff(attempt)
             except openai.APIError as exc:
-                raise ModelError(self._error_text(exc), retryable=False) from exc
+                message = self._error_text(exc)
+                status = getattr(exc, "status_code", None)
+                if status not in {401, 403, 404, 429} and not (
+                    isinstance(status, int) and status >= 500
+                ):
+                    code = _api_error_code(exc)
+                    provider_message = exc.message.lower()
+                    if code in _CONTEXT_LIMIT_CODES or (
+                        (isinstance(exc, openai.BadRequestError) or status == 400)
+                        and code in {None, "invalid_request_error"}
+                        and any(pattern in provider_message for pattern in _CONTEXT_LIMIT_MESSAGES)
+                    ):
+                        raise ModelContextLimitError(message, provider_code=code) from None
+                raise ModelError(message, retryable=False) from exc
         raise ModelError("max_retries must be nonnegative")
 
-    @staticmethod
-    def _error_text(exc: openai.APIError) -> str:
+    def _error_text(self, exc: openai.APIError) -> str:
         text = str(exc)
+        keys = {self._config.api_key}
+        if isinstance(key := getattr(self._client, "api_key", None), str) and key:
+            keys.add(key)
         if (call := active_call.get()) is not None:
-            for key in call.capture.keys:
-                text = text.replace(key, "[redacted]")
+            keys.update(call.capture.keys)
+        for key in sorted(filter(None, keys), key=len, reverse=True):
+            text = text.replace(key, "[redacted]")
         return text
 
     def _request_options(self, payload: dict[str, Any]) -> dict[str, Any]:
