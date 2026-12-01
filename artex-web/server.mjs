@@ -3,6 +3,7 @@ import next from "next";
 import { createServer, request as httpRequest } from "node:http";
 import { fileURLToPath } from "node:url";
 
+import { allowHmrUpgrade } from "./hmr-upgrade.mjs";
 import { loadTaskCatalog } from "./task-catalog.mjs";
 
 const host = "127.0.0.1";
@@ -307,12 +308,9 @@ async function dispatch(req, res) {
 const server = createServer({ headersTimeout: 10_000, requestTimeout: 10_000 }, dispatch);
 server.on("checkContinue", dispatch);
 server.on("checkExpectation", dispatch);
-server.on("upgrade", (req, socket, head) => {
-  const path = req.url.split("?", 1)[0];
-  if (dev && req.headers.host === allowedHost && path === "/_next/webpack-hmr") {
-    return app.getUpgradeHandler()(req, socket, head);
-  }
-  socket.destroy();
+server.on("upgrade", (req, socket) => {
+  // Next installs its own upgrade listener on its first HTTP request and owns the handshake.
+  if (!allowHmrUpgrade(req, dev, allowedHost, server.listenerCount("upgrade") > 1)) socket.destroy();
 });
 
 await app.prepare();
