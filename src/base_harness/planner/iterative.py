@@ -100,7 +100,9 @@ def decision_schema(
     tool_names = catalog.names()
     permission_tool_names = [
         name for name in tool_names if name in {
-            "http_request", "http_send", "browser_login", "bola_send_normal_post_preview",
+            "http_request", "http_send", "xss_send_marker_post",
+            "xss_send_planned_post", "xss_browser_probe_post", "browser_login",
+            "bola_send_normal_post_preview",
         }
     ]
     return {

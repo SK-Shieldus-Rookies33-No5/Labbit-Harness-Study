@@ -2,8 +2,8 @@
 
 Planning is read-only. The caller must execute the returned request through the
 normal HTTP Tool and then collect browser evidence before asking a verifier for
-a verdict. The operator, rather than the model, declares which GET targets may
-be repeated without a state change.
+a verdict. The operator declares repeat-safe GET targets and permitted POST
+surfaces; a POST write still requires a separate exact-request approval.
 """
 
 from __future__ import annotations
@@ -12,9 +12,10 @@ import json
 import re
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote_plus, urlsplit, urlunsplit
 from uuid import uuid4
 
+from base_harness.redaction import is_sensitive_name
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -30,6 +31,11 @@ _STORED_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,79}\Z")
 _DATA_ATTRIBUTE = re.compile(r"data-[a-z0-9:-]{1,30}\Z")
 _INERT_DATA_TAGS = frozenset({"article", "div", "main", "p", "section", "span"})
 _SOURCE = "internal:benign-browser-variable-probe-v1"
+_POST_BODY_LIMIT = 16_384
+_POST_MEDIA_TYPES = {
+    "form_body": "application/x-www-form-urlencoded",
+    "json_body": "application/json",
+}
 
 
 def _target(url: str) -> str | None:
@@ -88,6 +94,101 @@ def _replace_query_value(
         quote_plus(payload, safe="") if plus_space else quote(payload, safe="")
     )
     return "&".join(fields)
+
+
+def _replace_body_value(
+    body: str, location: str, parameter: str, marker: str, payload: str, *,
+    marker_prefix: str = "",
+) -> str | None:
+    """Replace exactly one marked top-level POST field, preserving all other bytes.
+
+    JSON is intentionally limited to a top-level string property whose literal
+    token occurs once. Nested paths, duplicate keys and parser-dependent JSON
+    encodings need a different, explicitly reviewed request contract.
+    """
+    if (
+        not isinstance(body, str)
+        or len(body) > _POST_BODY_LIMIT
+        or is_sensitive_name(parameter)
+    ):
+        return None
+    if location == "form_body":
+        if any(marker in unquote_plus(field.partition("=")[0]) for field in body.split("&")):
+            return None
+        return _replace_query_value(
+            body, parameter, marker, payload, marker_prefix=marker_prefix,
+            plus_space=True,
+        )
+    if location != "json_body":
+        return None
+
+    def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        document = json.loads(body, object_pairs_hook=no_duplicate_keys)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(document, dict) or document.get(parameter) != marker_prefix + marker:
+        return None
+    original_token = json.dumps(marker_prefix + marker, ensure_ascii=False)
+    if body.count(original_token) != 1 or body.count(marker) != 1:
+        return None
+    return body.replace(original_token, json.dumps(payload, ensure_ascii=False), 1)
+
+
+def _sensitive_body_field(body: str, location: str) -> bool:
+    """Stored write plans cannot display caller-provided credential fields."""
+    if location == "form_body":
+        return any(is_sensitive_name(name) for name, _ in parse_qsl(
+            body, keep_blank_values=True
+        ))
+    if location == "json_body":
+        try:
+            document = json.loads(body)
+        except (ValueError, TypeError):
+            return True
+        def contains_secret(value: Any) -> bool:
+            if isinstance(value, dict):
+                return any(
+                    is_sensitive_name(name) or contains_secret(item)
+                    for name, item in value.items()
+                )
+            if isinstance(value, list):
+                return any(contains_secret(item) for item in value)
+            return False
+        return contains_secret(document)
+    return True
+
+
+def _post_body_contract(
+    request: dict[str, Any], location: str,
+) -> tuple[str, str] | None:
+    """Return captured body and media type only for an unambiguous POST shape."""
+    body = request.get("body") or {}
+    headers = request.get("headers") or []
+    if (
+        not isinstance(body, dict)
+        or body.get("state") != "captured"
+        or body.get("truncated") is not False
+        or not isinstance(body.get("text"), str)
+        or len(body["text"]) > _POST_BODY_LIMIT
+        or not isinstance(headers, list)
+    ):
+        return None
+    media_types = [
+        str(item.get("value", "")).split(";", 1)[0].strip().lower()
+        for item in headers
+        if isinstance(item, dict) and str(item.get("name", "")).lower() == "content-type"
+    ]
+    if len(media_types) != 1 or media_types[0] != _POST_MEDIA_TYPES.get(location):
+        return None
+    return body["text"], media_types[0]
 
 
 def _replace_fragment_marker(url: str, parameter: str, marker: str, payload: str) -> str | None:
@@ -442,6 +543,8 @@ def xss_probe_plan_tool(
     *,
     repeat_safe_targets: tuple[str, ...] = (),
     stored_write_targets: tuple[str, ...] = (),
+    stored_write_target_check: Callable[[str, str], bool] | None = None,
+    linked_repeat_safe_target_check: Callable[[str], bool] | None = None,
     id_factory: Callable[[], str] = lambda: uuid4().hex,
 ) -> ToolSpec:
     """Plan bounded context-specific probes from trusted HTTP evidence, without sending them.
@@ -471,11 +574,14 @@ def xss_probe_plan_tool(
 
     def stored_plan(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         write_url = arguments.get("stored_write_url")
+        write_method = arguments.get("stored_write_method", "GET")
         if not isinstance(write_url, str):
             return review(
                 "XSS_MODE_PLAN_NOT_IMPLEMENTED",
-                "운영자가 지정한 저장형 GET 쓰기 URL과 승인 대상·후속 조회 경로",
+                "운영자가 지정한 저장형 쓰기 URL과 승인 대상·후속 조회 경로",
             )
+        if write_method not in {"GET", "POST"}:
+            return review("XSS_STORED_WRITE_METHOD_UNSUPPORTED", "GET 또는 POST 쓰기 메서드")
         call_id = arguments["marker_call_id"]
         marker, parameter = arguments["marker"], arguments["parameter"]
         if not _MARKER.fullmatch(marker) or not _STORED_NAME.fullmatch(parameter):
@@ -511,19 +617,31 @@ def xss_probe_plan_tool(
                 "XSS_GET_SIDE_EFFECT_UNKNOWN",
                 "운영자가 반복 조회해도 상태가 바뀌지 않는다고 확인한 정확한 GET 대상",
             )
-        if write_target not in trusted_write_targets:
+        try:
+            dynamically_allowed = (
+                stored_write_target_check(write_url, write_method)
+                if stored_write_target_check is not None else False
+            )
+        except (TypeError, ValueError):
+            dynamically_allowed = False
+        if write_target not in trusted_write_targets and dynamically_allowed is not True:
             return review(
                 "XSS_STORED_WRITE_TARGET_UNTRUSTED",
-                "운영자가 저장 동작과 범위를 확인한 정확한 쓰기 GET 대상",
+                "운영자가 저장 동작과 범위를 확인한 정확한 쓰기 대상",
             )
         headers = request.get("headers") or []
+        auth_context_id = request.get("auth_context_id", "")
         if (
-            request.get("auth_context_id", "") != ""
+            not isinstance(auth_context_id, str)
+            or (write_method == "GET" and auth_context_id != "")
             or not isinstance(headers, list)
             or any(
                 not isinstance(item, dict)
-                or str(item.get("name", "")).lower()
-                in {"authorization", "cookie", "proxy-authorization", "x-api-key"}
+                or (
+                    (write_method == "GET" or not auth_context_id)
+                    and str(item.get("name", "")).lower()
+                    in {"authorization", "cookie", "proxy-authorization", "x-api-key"}
+                )
                 for item in headers
             )
         ):
@@ -531,12 +649,38 @@ def xss_probe_plan_tool(
                 "XSS_STORED_AUTH_CONTEXT_UNSUPPORTED",
                 "인증 맥락을 안전하게 전달할 수 있는 별도 쓰기 Tool",
             )
-        fields = urlsplit(write_url).query.split("&")
-        if len(fields) != 1 or _replace_marker(write_url, parameter, marker, marker) is None:
-            return review(
-                "XSS_MARKER_INPUT_MISMATCH",
-                "쓰기 GET의 유일한 query 파라미터에 들어 있는 고유 마커",
-            )
+        write_location = "query"
+        write_body = None
+        write_media_type = None
+        if write_method == "GET":
+            fields = urlsplit(write_url).query.split("&")
+            if len(fields) != 1 or _replace_marker(write_url, parameter, marker, marker) is None:
+                return review(
+                    "XSS_MARKER_INPUT_MISMATCH",
+                    "쓰기 GET의 유일한 query 파라미터에 들어 있는 고유 마커",
+                )
+        else:
+            write_location = arguments.get("input_location", "form_body")
+            write_media_type = arguments.get("stored_write_content_type")
+            write_body = arguments.get("stored_write_body")
+            if (
+                write_location not in _POST_MEDIA_TYPES
+                or write_media_type != _POST_MEDIA_TYPES[write_location]
+                or not isinstance(write_body, str)
+                or marker in write_url
+                or _replace_body_value(
+                    write_body, write_location, parameter, marker, marker
+                ) is None
+            ):
+                return review(
+                    "XSS_MARKER_INPUT_MISMATCH",
+                    "쓰기 POST 본문의 단일 form/JSON 필드와 정확한 Content-Type",
+                )
+            if _sensitive_body_field(write_body, write_location):
+                return review(
+                    "XSS_STORED_BODY_SECRET_UNSAFE",
+                    "민감 보조 필드를 노출하지 않는 저장형 POST 쓰기 템플릿",
+                )
         context_output = xss_reflection_context_tool(store).handler(
             {"response_call_id": call_id, "marker": marker}, context
         )
@@ -560,8 +704,29 @@ def xss_probe_plan_tool(
             '<img src="data:image/png;base64,AA" '
             f'onerror="window.{probe_id}=1">'
         )
-        exact_write_url = _replace_marker(write_url, parameter, marker, value)
-        assert exact_write_url is not None
+        if write_method == "GET":
+            exact_write_url = _replace_marker(write_url, parameter, marker, value)
+            assert exact_write_url is not None
+            write_arguments = {"url": exact_write_url, "method": "GET"}
+            write_tool = "xss_stored_get_write"
+        else:
+            assert write_body is not None and write_media_type is not None
+            exact_write_body = _replace_body_value(
+                write_body, write_location, parameter, marker, value
+            )
+            assert exact_write_body is not None
+            write_arguments = {
+                "url": write_url,
+                "method": "POST",
+                "headers": {"Content-Type": write_media_type},
+                "body": exact_write_body,
+            }
+            if auth_context_id:
+                write_arguments["auth_context_id"] = auth_context_id
+            write_tool = "http_send"
+        read_arguments = {"url": read_url, "method": "GET"}
+        if auth_context_id:
+            read_arguments["auth_context_id"] = auth_context_id
         return ToolOutput(
             json.dumps(
                 {
@@ -571,8 +736,8 @@ def xss_probe_plan_tool(
                     "source_call_id": call_id,
                     "target": read_target,
                     "input": {
-                        "method": "GET",
-                        "location": "query",
+                        "method": write_method,
+                        "location": write_location,
                         "parameter": parameter,
                     },
                     "original_context": {
@@ -581,13 +746,17 @@ def xss_probe_plan_tool(
                     },
                     "probes": [
                         {
-                            "template_id": "stored_get_img_onerror_variable_v1",
+                            "template_id": (
+                                "stored_get_img_onerror_variable_v1"
+                                if write_method == "GET"
+                                else f"stored_post_{write_location}_img_onerror_variable_v1"
+                            ),
                             "source": _SOURCE,
                             "probe_id": probe_id,
                             "value": value,
-                            "request_tool": "xss_stored_get_write",
-                            "request_arguments": {"url": exact_write_url, "method": "GET"},
-                            "read_request_arguments": {"url": read_url, "method": "GET"},
+                            "request_tool": write_tool,
+                            "request_arguments": write_arguments,
+                            "read_request_arguments": read_arguments,
                             "expected_browser_signal": {
                                 "dom_tag": "img",
                                 "window_property": probe_id,
@@ -597,13 +766,13 @@ def xss_probe_plan_tool(
                     ],
                     "max_probe_requests": 1,
                     "next_tools": [
-                        "xss_stored_get_write",
+                        write_tool,
                         "http_request",
                         "xss_browser_observe_stored_generic",
                         "xss_verify_stored_generic",
                     ],
                     "missing_evidence": [
-                        "프로브 URL에 대한 Policy Guard의 일회성 정확한 쓰기 승인",
+                        "프로브 요청에 대한 Policy Guard의 일회성 정확한 쓰기 승인",
                         "승인된 쓰기 이후 동일 조회 경로의 HTTP·브라우저 실행 증거",
                         "테스트 후 원래 상태로 복구한 기록",
                     ],
@@ -647,10 +816,15 @@ def xss_probe_plan_tool(
         input_location = arguments.get(
             "input_location", "query" if mode == "reflected" else "fragment_query"
         )
-        if input_location not in {"query", "fragment_query"} or (
-            mode == "reflected" and input_location != "query"
+        if input_location not in {"query", "fragment_query", *_POST_MEDIA_TYPES} or (
+            mode == "reflected" and input_location == "fragment_query"
         ):
             return review("XSS_INVALID_INPUT_LOCATION", "점검 모드와 일치하는 입력 위치")
+        if mode == "dom" and input_location in _POST_MEDIA_TYPES:
+            return review(
+                "XSS_DOM_POST_SINK_UNPROVEN",
+                "POST 본문이 어떤 브라우저 DOM sink에 도달하는지 확인한 독립 증거",
+            )
 
         call_id = arguments["marker_call_id"]
         marker = arguments["marker"]
@@ -664,12 +838,20 @@ def xss_probe_plan_tool(
             return review("XSS_MARKER_RECORD_MISSING", "같은 워커 실행의 저장된 마커 HTTP 기록")
         request = record.get("request") or {}
         url = request.get("url")
-        if request.get("method") != "GET" or not isinstance(url, str):
-            return review("XSS_UNSUPPORTED_INPUT_SURFACE", "GET 입력이 포함된 HTTP 기록")
+        post_input = input_location in _POST_MEDIA_TYPES
+        expected_method = "POST" if post_input else "GET"
+        if request.get("method") != expected_method or not isinstance(url, str):
+            return review(
+                "XSS_UNSUPPORTED_INPUT_SURFACE",
+                f"{expected_method} 입력이 포함된 HTTP 기록",
+            )
         target = _target(url)
         if target is None:
             return review("XSS_INVALID_TARGET", "유효한 HTTP 대상 URL")
-        if target not in trusted_targets:
+        if not post_input and target not in trusted_targets and not (
+            linked_repeat_safe_target_check is not None
+            and linked_repeat_safe_target_check(target)
+        ):
             return review(
                 "XSS_GET_SIDE_EFFECT_UNKNOWN",
                 "운영자가 반복 조회해도 상태가 바뀌지 않는다고 확인한 정확한 GET 대상",
@@ -679,7 +861,31 @@ def xss_probe_plan_tool(
                 "XSS_INPUT_LOCATION_AMBIGUOUS",
                 "query 기반 DOM 점검에서는 fragment가 없는 마커 URL",
             )
-        if input_location == "query":
+        post_body = None
+        post_media_type = None
+        if post_input:
+            if is_sensitive_name(parameter):
+                return review(
+                    "XSS_POST_SENSITIVE_FIELD_UNSUPPORTED",
+                    "자격 증명이 아닌 POST 입력 필드",
+                )
+            contract = _post_body_contract(request, input_location)
+            if contract is None:
+                return review(
+                    "XSS_POST_BODY_CONTRACT_INVALID",
+                    "잘리지 않은 POST 본문과 한 개의 정확한 Content-Type",
+                )
+            post_body, post_media_type = contract
+            if marker in url or _replace_body_value(
+                post_body, input_location, parameter, marker, marker,
+                marker_prefix=marker_prefix,
+            ) is None:
+                return review(
+                    "XSS_MARKER_INPUT_MISMATCH",
+                    "POST 본문의 한 필드에만 고유 마커를 둔 요청",
+                )
+            marker_url = url
+        elif input_location == "query":
             marker_url = _replace_marker(
                 url, parameter, marker, marker, marker_prefix=marker_prefix
             )
@@ -690,6 +896,28 @@ def xss_probe_plan_tool(
                 "XSS_MARKER_INPUT_MISMATCH",
                 "한 query 또는 fragment-query 파라미터에만 고유 마커를 넣은 HTTP 요청",
             )
+        if (
+            mode == "reflected"
+            and not post_input
+            and context.scan_target
+            and _target(context.scan_target) == target
+        ):
+            original_fields = urlsplit(context.scan_target).query.split("&")
+            marker_fields = urlsplit(url).query.split("&")
+
+            def unchanged(fields: list[str]) -> tuple[str, ...]:
+                return tuple(
+                    field for field in fields
+                    if unquote_plus(field.partition("=")[0]) != parameter
+                )
+
+            if len(original_fields) > 1 and unchanged(marker_fields) != unchanged(
+                original_fields
+            ):
+                return review(
+                    "XSS_BASELINE_QUERY_CHANGED",
+                    "원래 대상 URL의 다른 query 항목과 순서를 유지한 마커 GET",
+                )
 
         context_output = xss_reflection_context_tool(store).handler(
             {"response_call_id": call_id, "marker": marker}, context
@@ -709,7 +937,7 @@ def xss_probe_plan_tool(
                 input_location=input_location,
                 auth_context_id=request.get("auth_context_id", ""),
             )
-            if payload_portfolio == "expanded" and mode == "reflected"
+            if payload_portfolio == "expanded" and mode == "reflected" and not post_input
             else {"status": "NOT_RUN"}
         )
         script_supported = False
@@ -1053,13 +1281,31 @@ def xss_probe_plan_tool(
         auth_context_id = request.get("auth_context_id")
         if auth_context_id and not isinstance(auth_context_id, str):
             return review("XSS_AUTH_CONTEXT_INVALID", "등록된 인증 맥락 식별자")
+        if post_input and not auth_context_id and any(
+            isinstance(item, dict)
+            and str(item.get("name", "")).lower()
+            in {"authorization", "cookie", "proxy-authorization", "x-api-key"}
+            for item in (request.get("headers") or [])
+        ):
+            return review(
+                "XSS_POST_AUTH_CONTEXT_REQUIRED",
+                "원본 POST 인증을 재사용할 등록된 인증 맥락 식별자",
+            )
         probes = []
         catalog_by_id = (
             {item.template_id: item for item in candidate_templates(portfolio_context)}
             if portfolio_context else {}
         )
         for planned_template, planned_value, planned_tag, planned_id in variants:
-            if input_location == "query":
+            if post_input:
+                assert post_body is not None and post_media_type is not None
+                probe_body = _replace_body_value(
+                    post_body, input_location, parameter, marker, planned_value,
+                    marker_prefix=marker_prefix,
+                )
+                assert probe_body is not None
+                probe_url = url
+            elif input_location == "query":
                 probe_url = _replace_marker(
                     url, parameter, marker, planned_value, marker_prefix=marker_prefix
                 )
@@ -1077,7 +1323,7 @@ def xss_probe_plan_tool(
                 "source": _SOURCE,
                 "probe_id": planned_id,
                 "value": planned_value,
-                "request_tool": "http_request",
+                "request_tool": "xss_send_planned_post" if post_input else "http_request",
                 "expected_browser_signal": {
                     "dom_tag": planned_tag,
                     "window_property": planned_id,
@@ -1090,35 +1336,42 @@ def xss_probe_plan_tool(
                     entry["variant_kind"] = "js_receiver"
             elif raw_text_templates:
                 entry["variant_kind"] = "raw_text_close"
-            if payload_portfolio == "core":
+            if payload_portfolio == "core" and not post_input:
                 request_arguments = {"url": probe_url}
                 if auth_context_id:
                     request_arguments["auth_context_id"] = auth_context_id
                 entry["request_arguments"] = request_arguments
             probes.append(entry)
-        # Expanded plans refer to the same-run marker HTTP record instead of
-        # repeating its URL. The caller replaces only its marked parameter
-        # with each vetted value. Even a long normal query cannot inflate the
-        # plan output; core retains executable per-probe URLs for compatibility.
+        # POST plans never expose the captured body: it may contain CSRF or
+        # other private auxiliary fields. The executor must materialize each
+        # value from this same-worker record and seek approval for that exact
+        # request. Expanded GET plans likewise omit repeated long URLs.
         compact_request = (
             {
-                "request_encoding": "source_call_marker_replacement_v1",
+                "request_encoding": (
+                    "source_call_body_marker_replacement_v1" if post_input
+                    else "source_call_marker_replacement_v1"
+                ),
                 "replacement_marker": marker,
                 "marker_prefix": marker_prefix,
                 "auth_context_id": auth_context_id or "",
+                **({"body_media_type": post_media_type} if post_input else {}),
             }
-            if payload_portfolio == "expanded" else {}
+            if post_input or payload_portfolio == "expanded" else {}
         )
         return ToolOutput(
             json.dumps(
                 {
-                    "plan_status": "ready",
-                    "reason_code": "XSS_PROBE_PLAN_READY",
+                    "plan_status": "approval_required" if post_input else "ready",
+                    "reason_code": (
+                        "XSS_POST_EXACT_WRITE_APPROVAL_REQUIRED"
+                        if post_input else "XSS_PROBE_PLAN_READY"
+                    ),
                     "mode": mode,
                     "source_call_id": call_id,
                     "target": target,
                     "input": {
-                        "method": "GET",
+                        "method": expected_method,
                         "location": input_location,
                         "parameter": parameter,
                     },
@@ -1130,12 +1383,17 @@ def xss_probe_plan_tool(
                     "probes": probes,
                     "max_probe_requests": len(probes),
                     "next_tools": [
-                        "http_request",
-                        "xss_browser_probe",
+                        "xss_send_planned_post" if post_input else "http_request",
+                        "xss_browser_probe_post" if post_input else "xss_browser_probe",
                         "xss_verify_reflected" if mode == "reflected" else "xss_verify_dom",
                     ],
                     "xss_verdict": "REVIEW",
-                    "interpretation": "Plan only; no request sent or browser execution observed",
+                    "interpretation": (
+                        "Plan only; every POST probe needs separate exact-request approval, "
+                        "HTTP and browser evidence"
+                        if post_input else
+                        "Plan only; no request sent or browser execution observed"
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -1144,14 +1402,17 @@ def xss_probe_plan_tool(
     return ToolSpec(
         name="xss_probe_plan",
         description=(
-            "Read-only XSS probe planner. Derives bounded vetted reflected GET query or DOM "
-            "query/fragment-query probe from a successful benign-marker HTTP call in this "
-            "same worker run; previous-worker call IDs are provenance only. The target must "
-            "be operator-confirmed repeat-safe. Core (default) accepts max_probes 1..3; "
+            "Read-only XSS probe planner. Derives bounded vetted reflected GET query, "
+            "reflected POST form/JSON body, or DOM query/fragment-query probes from a "
+            "successful benign-marker HTTP call in this same worker run; previous-worker "
+            "call IDs are provenance only. GET targets must be operator-confirmed repeat-safe; "
+            "each POST probe separately requires exact write approval. Core (default) "
+            "accepts max_probes 1..3; "
             f"expanded accepts 1..{MAX_EXPANDED_PROBES}. Expanded plans reference the source "
-            "record URL for exact marked-value replacement rather than repeating long URLs. "
-            "Stored GET planning additionally "
-            "requires an operator-declared write target, baseline read and exact approval."
+            "record URL for exact marked-value replacement rather than repeating long GET URLs. "
+            "Stored GET/POST planning additionally requires an operator-declared write target, "
+            "baseline read, separate write approval, post-write GET and restoration. POST body "
+            "without a proven DOM sink is not treated as DOM XSS."
         ),
         parameters={
             "type": "object",
@@ -1159,7 +1420,7 @@ def xss_probe_plan_tool(
                 "mode": {"type": "string", "enum": ["reflected", "dom", "stored"]},
                 "input_location": {
                     "type": "string",
-                    "enum": ["query", "fragment_query"],
+                    "enum": ["query", "fragment_query", "form_body", "json_body"],
                 },
                 "marker_call_id": {"type": "string", "minLength": 1},
                 "marker": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$"},
@@ -1167,6 +1428,12 @@ def xss_probe_plan_tool(
                 "calibration_call_id": {"type": "string", "minLength": 1},
                 "parameter": {"type": "string", "minLength": 1},
                 "stored_write_url": {"type": "string", "minLength": 1},
+                "stored_write_method": {"type": "string", "enum": ["GET", "POST"]},
+                "stored_write_body": {"type": "string", "maxLength": _POST_BODY_LIMIT},
+                "stored_write_content_type": {
+                    "type": "string",
+                    "enum": list(_POST_MEDIA_TYPES.values()),
+                },
                 "max_probes": {"type": "integer", "minimum": 1, "maximum": MAX_EXPANDED_PROBES},
                 "payload_portfolio": {"type": "string", "enum": ["core", "expanded"]},
             },

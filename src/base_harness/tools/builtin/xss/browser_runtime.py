@@ -7,6 +7,7 @@ browser networking. No live observer is registered by default.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -62,6 +63,7 @@ class BrowserObservationRequest:
     network_budget: NetworkRequestBudget | None = field(default=None, repr=False, compare=False)
     auth_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     record_blocked_requests: bool = False
+    baseline_control: bool = False
     # Stored-GET replay must never turn a queryless display into a query-based write.
     require_queryless_subrequests: bool = False
     # Operator-selected third-party CSS/fonts only; default keeps same-origin scope.
@@ -78,6 +80,15 @@ class BrowserObservationRequest:
     # Operator-approved, exact same-origin font path + numeric version query.
     # Never expands fetch/script requests or browser navigation.
     versioned_font_paths: tuple[str, ...] = ()
+    # A separate mutating ToolSpec must consume one approval before setting this
+    # reference. Browser replay of a POST is a new state-changing request.
+    post_replay_approval_ref: str = field(default="", repr=False, compare=False)
+    request_method: str = "GET"
+    request_body: str | None = field(default=None, repr=False, compare=False)
+    request_content_type: str | None = None
+    # Only headers required by the approved form submission may be replayed.
+    # Browser-managed Origin, Cookie, and Authorization stay under context control.
+    navigation_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +110,26 @@ class BrowserObservationResult:
     blocked_reason_counts: tuple[tuple[str, int], ...] = ()
     blocked_resource_types: tuple[tuple[str, int], ...] = ()
     blocked_other_origins: tuple[str, ...] = ()
+    # In-process recovery candidates from browser-initiated, same-origin GETs.
+    # These are never serialized into the public observation or finding.
+    recovery_static_paths: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    recovery_versioned_font_paths: tuple[str, ...] = field(
+        default=(), repr=False, compare=False
+    )
+    recovery_external_static_urls: tuple[str, ...] = field(
+        default=(), repr=False, compare=False
+    )
+    # Full URL hashes preserve baseline/probe comparison without exposing a
+    # third-party query or token in an observation record.
+    blocked_font_url_hashes: tuple[str, ...] = field(
+        default=(), repr=False, compare=False
+    )
+    navigation_method: str = "GET"
+    navigation_post_body_sha256: str = ""
+    navigation_post_count: int = 0
+    # Hash of the target's POST HTML entity bytes returned by route.fetch().
+    # Dynamic HTML may differ from an earlier HTTP probe response.
+    navigation_response_body_sha256: str = ""
 
 
 BrowserObserver = Callable[[BrowserObservationRequest], BrowserObservationResult]
@@ -387,7 +418,31 @@ def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
         "undetermined",
     }:
         return False
-    if not isinstance(result.requests_seen, int) or not 2 <= result.requests_seen <= max_requests:
+    minimum_requests = 1 if result.navigation_method == "POST" else 2
+    if (
+        type(result.requests_seen) is not int
+        or not minimum_requests <= result.requests_seen <= max_requests
+    ):
+        return False
+    if result.navigation_method == "POST":
+        if (
+            type(result.navigation_post_count) is not int
+            or result.navigation_post_count != 1
+            or not isinstance(result.navigation_post_body_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", result.navigation_post_body_sha256) is None
+            or not isinstance(result.navigation_response_body_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", result.navigation_response_body_sha256)
+            is None
+            or result.reproduced_after_reload is not False
+            or result.probe_after_reload is not None
+        ):
+            return False
+    elif (
+        result.navigation_method != "GET"
+        or result.navigation_post_count != 0
+        or result.navigation_post_body_sha256
+        or result.navigation_response_body_sha256
+    ):
         return False
     if type(result.blocked_requests) is not int or result.blocked_requests != 0:
         return False
@@ -431,14 +486,104 @@ def _result_valid(result: BrowserObservationResult, max_requests: int) -> bool:
     return True
 
 
+_POST_NAVIGATION_HEADERS = frozenset(
+    {"x-csrf-token", "x-xsrf-token", "x-requested-with"}
+)
+
+
+def _post_navigation_payload(request: BrowserObservationRequest) -> bytes | None:
+    """Validate a single, approved form POST before opening a browser."""
+    if request.request_method == "GET":
+        if (
+            request.request_body is not None
+            or request.request_content_type is not None
+            or request.post_replay_approval_ref
+            or request.navigation_headers
+        ):
+            raise ValueError("GET browser observation cannot carry POST replay data")
+        return None
+    if request.request_method != "POST":
+        raise ValueError("only GET or an approved form POST can be observed")
+    if (
+        not isinstance(request.post_replay_approval_ref, str)
+        or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request.post_replay_approval_ref)
+        is None
+    ):
+        raise ValueError("browser POST replay requires a separate approval reference")
+    if (
+        not isinstance(request.request_content_type, str)
+        or re.fullmatch(
+            r"application/x-www-form-urlencoded(?:;\s*charset=utf-8)?",
+            request.request_content_type,
+            flags=re.IGNORECASE,
+        ) is None
+    ):
+        raise ValueError("only form-urlencoded POST documents can be observed")
+    if not isinstance(request.request_body, str):
+        raise ValueError("browser POST replay requires an exact request body")
+    try:
+        body = request.request_body.encode("utf-8")
+    except UnicodeError as exc:
+        raise ValueError("browser POST body must be UTF-8") from exc
+    if not 1 <= len(body) <= 16_384 or b"\x00" in body:
+        raise ValueError("browser POST body exceeds the supported form bounds")
+    if any(char in request.request_body for char in "\r\n"):
+        raise ValueError("browser POST body must be URL encoded")
+    if (
+        not isinstance(request.navigation_headers, Mapping)
+        or len(request.navigation_headers) > 3
+        or any(
+            not isinstance(name, str)
+            or name.lower() not in _POST_NAVIGATION_HEADERS
+            or not isinstance(value, str)
+            or not 1 <= len(value) <= 2048
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            for name, value in request.navigation_headers.items()
+        )
+    ):
+        raise ValueError("unsupported browser POST navigation headers")
+    parts = urlsplit(request.display_url)
+    if parts.fragment or parts.username is not None or parts.password is not None:
+        raise ValueError("browser POST URL must be an exact HTTP target")
+    return body
+
+
+def _approved_post_document(
+    request: BrowserObservationRequest,
+    *,
+    target: str,
+    method: str,
+    resource_type: str,
+    is_navigation: bool,
+    is_main_frame: bool,
+    sent_count: int,
+) -> bool:
+    return (
+        request.request_method == "POST"
+        and bool(request.post_replay_approval_ref)
+        and method == "POST"
+        and resource_type == "document"
+        and target == request.display_url
+        and is_navigation
+        and is_main_frame
+        and sent_count == 0
+    )
+
+
 def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
-    """Observe two loads without altering responses or sending non-read requests.
+    """Observe GET twice, or one separately approved form POST navigation.
 
     All browser requests are routed through the same host/path policy. Service workers
-    are blocked because their requests can bypass Playwright routing.
+    are blocked because their requests can bypass Playwright routing. The POST's real
+    server response is observed at its target origin; the launcher is an inert,
+    locally fulfilled document at that origin and is never treated as evidence.
+    The POST fetch disables automatic redirects before fulfilling the browser's
+    navigation with the unmodified server response. Any browser follow-up POST
+    is blocked by the one-request limit.
     """
     if request.timeout_s < 5:
         raise ValueError("browser observation needs at least 5 seconds")
+    post_body = _post_navigation_payload(request)
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -469,11 +614,18 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         f"{json.dumps(_ABSENT)} : window[{json.dumps(request.probe_id)}];"
     )
     counts = {"seen": 0, "blocked": 0}
+    post_sent = {"count": 0}
+    post_response_digest = {"value": ""}
+    bootstrap = {"pending": post_body is not None}
     budget_denied_before = request.network_budget.denied if request.network_budget else 0
     blocked_reasons: dict[str, int] = {}
     blocked_types: dict[str, int] = {}
     blocked_origins: list[str] = []
     blocked_paths: list[str] = []
+    recovery_static_paths: list[str] = []
+    recovery_versioned_font_paths: list[str] = []
+    recovery_external_static_urls: list[str] = []
+    blocked_font_url_hashes: list[str] = []
     observation_window_ms = min(
         _DEFAULT_OBSERVATION_WINDOW_MS,
         max(_MIN_OBSERVATION_WINDOW_MS, int(request.timeout_s * 100)),
@@ -512,16 +664,65 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                 )
 
             def route_request(route: Any) -> None:
-                counts["seen"] += 1
                 target = route.request.url
-                reason = _browser_route_block_reason(
-                    request,
-                    target,
-                    route.request.method,
-                    display_origin,
-                    route.request.resource_type,
-                    counts["seen"],
+                method = route.request.method
+                resource_type = route.request.resource_type
+                if (
+                    bootstrap["pending"]
+                    and method == "GET"
+                    and resource_type == "document"
+                    and target == request.display_url
+                    and route.request.is_navigation_request()
+                ):
+                    bootstrap["pending"] = False
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body="<!doctype html><html><body></body></html>",
+                    )
+                    return
+                counts["seen"] += 1
+                approved_post = (
+                    post_body is not None
+                    and method == "POST"
+                    and _approved_post_document(
+                        request,
+                        target=target,
+                        method=method,
+                        resource_type=resource_type,
+                        is_navigation=route.request.is_navigation_request(),
+                        is_main_frame=(
+                            route.request.is_navigation_request()
+                            and route.request.frame == page.main_frame
+                        ),
+                        sent_count=post_sent["count"],
+                    )
                 )
+                if method == "POST":
+                    if not approved_post:
+                        reason = (
+                            "post_replay_limit"
+                            if post_body is not None and post_sent["count"]
+                            else "non_read_method"
+                        )
+                    elif counts["seen"] > request.max_requests:
+                        reason = "request_limit"
+                    elif (
+                        request.network_budget is not None
+                        and not request.network_budget.reserve("browser")
+                    ):
+                        reason = "network_budget_exhausted"
+                    else:
+                        reason = None
+                else:
+                    reason = _browser_route_block_reason(
+                        request,
+                        target,
+                        method,
+                        display_origin,
+                        resource_type,
+                        counts["seen"],
+                    )
                 if reason is not None:
                     counts["blocked"] += 1
                     blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1
@@ -548,7 +749,45 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                             blocked_origins.append(origin)
                     route.abort()
                 else:
-                    if _origin(target) != display_origin:
+                    if approved_post:
+                        post_sent["count"] += 1
+                        headers = {
+                            name: value
+                            for name, value in route.request.headers.items()
+                            if name.lower() != "content-length"
+                        }
+                        headers["content-type"] = request.request_content_type or ""
+                        headers.update(request.navigation_headers)
+                        server_response = route.fetch(
+                            headers=headers,
+                            method="POST",
+                            post_data=post_body,
+                            max_redirects=0,
+                            max_retries=0,
+                            timeout=max(1000, int(request.timeout_s * 1000 / 2)),
+                        )
+                        if server_response.url != target:
+                            route.abort()
+                            raise RuntimeError("browser POST response left the exact target")
+                        # Chromium can follow a fulfilled 307/308 POST without
+                        # re-entering this route, so never expose a redirect to it.
+                        if (
+                            not 200 <= server_response.status < 300
+                            or not server_response.headers.get("content-type", "")
+                            .lower()
+                            .startswith("text/html")
+                        ):
+                            route.abort()
+                            raise RuntimeError("browser POST response was not successful HTML")
+                        body_bytes = server_response.body()
+                        if len(body_bytes) > 1_000_000:
+                            route.abort()
+                            raise RuntimeError("browser POST response exceeds observation limit")
+                        post_response_digest["value"] = hashlib.sha256(
+                            body_bytes
+                        ).hexdigest()
+                        route.fulfill(response=server_response)
+                    elif _origin(target) != display_origin:
                         route.continue_(
                             headers=_external_request_headers(
                                 route.request.headers,
@@ -577,15 +816,41 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             page.add_init_script(script=init_script)
 
             def load_and_observe(reload: bool) -> tuple[bool, bool, bool, Any, Any]:
-                response = (
-                    page.reload(wait_until="domcontentloaded", timeout=navigation_timeout_ms)
-                    if reload
-                    else page.goto(
+                if post_body is not None:
+                    if reload:
+                        raise RuntimeError("browser POST replay cannot be reloaded")
+                    launcher = page.goto(
                         request.display_url,
                         wait_until="domcontentloaded",
                         timeout=navigation_timeout_ms,
                     )
-                )
+                    if launcher is None or not 200 <= launcher.status < 300:
+                        raise RuntimeError("browser POST launcher unavailable")
+                    with page.expect_navigation(
+                        wait_until="domcontentloaded", timeout=navigation_timeout_ms
+                    ) as navigation:
+                        page.evaluate(
+                            """target => {
+                              const form = document.createElement('form');
+                              form.method = 'POST';
+                              form.enctype = 'application/x-www-form-urlencoded';
+                              form.action = target;
+                              document.body.appendChild(form);
+                              form.submit();
+                            }""",
+                            request.display_url,
+                        )
+                    response = navigation.value
+                else:
+                    response = (
+                        page.reload(wait_until="domcontentloaded", timeout=navigation_timeout_ms)
+                        if reload
+                        else page.goto(
+                            request.display_url,
+                            wait_until="domcontentloaded",
+                            timeout=navigation_timeout_ms,
+                        )
+                    )
                 if (
                     response is None
                     or not 200 <= response.status < 300
@@ -594,6 +859,14 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                     .startswith("text/html")
                     or _origin(page.url) != display_origin
                     or request.policy.url_scope_error("url", page.url) is not None
+                    or (
+                        post_body is not None
+                        and (
+                            response.request.method != "POST"
+                            or response.url != request.display_url
+                            or post_sent["count"] != 1
+                        )
+                    )
                     or (counts["blocked"] and not request.record_blocked_requests)
                 ):
                     raise RuntimeError("browser navigation incomplete or outside read-only scope")
@@ -647,7 +920,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
 
             try:
                 first = load_and_observe(False)
-                second = load_and_observe(True)
+                second = load_and_observe(True) if post_body is None else None
                 if (
                     request.network_budget is not None
                     and request.network_budget.denied > budget_denied_before
@@ -668,7 +941,11 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             browser.close()
 
     first_literal, first_element, first_executed, first_before, first_after = first
-    second_literal, second_element, second_executed, second_before, second_after = second
+    if second is None:
+        second_literal, second_element, second_executed = False, False, False
+        second_before, second_after = _ABSENT, _ABSENT
+    else:
+        second_literal, second_element, second_executed, second_before, second_after = second
     if first_element:
         render_mode = "html"
     elif first_literal:
@@ -681,7 +958,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         literal_value_visible=first_literal,
         dom_element_created=first_element,
         probe_executed=first_executed,
-        reproduced_after_reload=(
+        reproduced_after_reload=(post_body is None and
             first_literal == second_literal
             and first_element == second_element
             and first_executed == second_executed
@@ -698,6 +975,16 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         blocked_reason_counts=tuple(sorted(blocked_reasons.items())),
         blocked_resource_types=tuple(sorted(blocked_types.items())),
         blocked_other_origins=tuple(blocked_origins),
+        recovery_static_paths=tuple(recovery_static_paths),
+        recovery_versioned_font_paths=tuple(recovery_versioned_font_paths),
+        recovery_external_static_urls=tuple(recovery_external_static_urls),
+        blocked_font_url_hashes=tuple(sorted(blocked_font_url_hashes)),
+        navigation_method=request.request_method,
+        navigation_post_body_sha256=(
+            hashlib.sha256(post_body).hexdigest() if post_body is not None else ""
+        ),
+        navigation_post_count=post_sent["count"],
+        navigation_response_body_sha256=post_response_digest["value"],
     )
 
 

@@ -31,6 +31,29 @@ Working rules
   probe and browser call IDs. An earlier worker's call ID is a provenance reference,
   not usable evidence for these tools. If approval, budget, the browser tool or
   linked evidence is missing, report REVIEW with the gap instead of a verdict.
+- For a reflected XSS target with several query fields, copy the entire assigned
+  target URL for the marker GET and replace only the selected parameter value.
+  Preserve all other raw query fields, empty values and their order; use the
+  exact probe request_arguments returned by xss_probe_plan for the probe GET.
+  For an observed detail link, the marker GET serves as the baseline; do not
+  spend an extra GET on the original record value.
+- For a POST body XSS candidate, use only an observed exact action and body template.
+  For an HTML form, capture the complete form with an approved same-worker GET,
+  then use xss_send_marker_post to submit the marker while keeping hidden helper
+  fields private. If an approved raw http_send marker POST is already captured,
+  use that as the baseline instead. Pass its same-worker call ID to
+  xss_probe_plan. The compact plan identifies the source and selected field without
+  exposing auxiliary body values. Use xss_send_planned_post with the planned probe
+  value; it changes exactly one marked field inside the private captured request.
+  Never copy CSRF tokens or other auxiliary fields into model-visible arguments.
+  Each POST send and browser POST navigation needs its own one-call approval;
+  never repeat a timed-out write. A reflected form POST uses xss_probe_plan,
+  separate approved baseline/probe xss_browser_probe_post observations, then
+  xss_verify_reflected. JSON POST browser document replay is unavailable; report
+  REVIEW unless a separately observed safe GET display shows the stored value.
+  For stored POST, use a baseline GET, one approved POST write, a follow-up GET,
+  xss_browser_observe_stored_generic, and xss_verify_stored_generic. The display
+  path must be repeat-safe and any test write needs an explicit restore approach.
 - For an assigned file-download check, use file_download_find_candidates on a same-worker
   successful attachment GET, prefer a filename-shaped selector when observed, then
   file_download_plan with that observed transaction ID and selector,

@@ -48,10 +48,12 @@ def _successful(record: Record) -> bool:
     response = record.get("response") or {}
     execution = record.get("execution") or {}
     return (
-        isinstance(response.get("status"), int)
+        type(response.get("status")) is int
         and 200 <= response["status"] < 300
+        and response["status"] != 206
         and not execution.get("error")
         and not execution.get("timeout")
+        and not execution.get("redirects")
     )
 
 
@@ -115,7 +117,10 @@ def _auth_key(record: Record) -> tuple[str, tuple[tuple[str, str], ...]] | None:
     if credentials and not auth_id:
         # Browser reuse of a raw credential requires a registered auth context.
         return None
-    return auth_id, tuple(sorted(credentials))
+    # Cookies can rotate between the baseline, write and read. The registered
+    # context ID is the stable identity; AuthContextStore prevents callers from
+    # overriding its protected headers when each HTTP request is sent.
+    return auth_id, () if auth_id else tuple(sorted(credentials))
 
 
 def _linked(
@@ -139,14 +144,25 @@ def _linked(
         or _url_contains_probe(read_url, probe_id)
     ):
         missing.append("프로브가 없는 동일 GET 조회 경로의 변경 전·후 기록")
-    auth_before, auth_after = _auth_key(baseline), _auth_key(read)
-    if auth_before is None or auth_before != auth_after:
-        missing.append("동일한 등록 인증 맥락의 변경 전·후 조회")
+    auth_before, auth_write, auth_after = (
+        _auth_key(baseline), _auth_key(write), _auth_key(read)
+    )
+    if auth_before is None or auth_before != auth_write or auth_before != auth_after:
+        missing.append("동일한 등록 인증 맥락의 변경 전 조회·쓰기·후속 조회")
     origin = _origin(baseline_url)
     if origin is None or origin != _origin(write_url) or origin != _origin(read_url):
         missing.append("동일 출처의 쓰기·조회 기록")
     if any(not _successful(record) for record in (baseline, write, read)):
         missing.append("오류·타임아웃 없는 성공 HTTP 응답")
+    if write_request.get("method") in {"POST", "PUT", "PATCH", "DELETE"}:
+        write_body = write_request.get("body") or {}
+        if (
+            not isinstance(write_body, dict)
+            or write_body.get("state") != "captured"
+            or write_body.get("truncated") is not False
+            or not isinstance(write_body.get("text"), str)
+        ):
+            missing.append("잘리지 않은 원본 쓰기 요청 본문")
     before_body = _body_text(baseline, response=True)
     after_body = _body_text(read, response=True)
     if before_body is None or after_body is None:

@@ -101,6 +101,20 @@ class ApprovalLedger:
         with self._lock:
             self._approvals = (*self._approvals, approval)
 
+    def has_available(self, tool: str, method: str, url: str) -> bool:
+        """Inspect a scoped, unspent approval without spending it."""
+        with self._lock:
+            now = self._clock()
+            return any(
+                item.tool == tool
+                and item.method == method
+                and "*" not in item.url
+                and approval_url_matches(item.url, url)
+                and (not item.expires_at or datetime.fromisoformat(item.expires_at) > now)
+                and self._used.get(item.approval_ref, 0) < item.max_calls
+                for item in self._approvals
+            )
+
     def check(
         self, spec: ToolSpec, arguments: dict[str, Any], *,
         allowed_refs: frozenset[str] | None = None,

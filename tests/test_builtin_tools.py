@@ -26,6 +26,8 @@ def test_default_tools_register() -> None:
         "http_send",
         "http_extract",
         "http_compare",
+        "xss_send_marker_post",
+        "xss_send_planned_post",
         "read_file",
         "discover_endpoints",
         "cve_applicability",

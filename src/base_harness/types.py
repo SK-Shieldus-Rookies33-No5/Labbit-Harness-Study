@@ -177,6 +177,7 @@ class ToolContext:
     timeout_s: float = 30.0
     scan_check: str = ""  # run_scan에서 전달한 신뢰된 점검 이름
     scan_target: str = ""  # run_scan에서 전달한 신뢰된 점검 대상
+    approval_ref: str = ""  # Policy Guard가 이 호출에 소비한 승인 기록; 모델 입력이 아님
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], "str | ToolOutput"]

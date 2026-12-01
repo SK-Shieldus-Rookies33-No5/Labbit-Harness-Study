@@ -52,7 +52,7 @@ def _record(
             "url": url,
             "headers": [{"name": "Content-Type", "value": content_type}],
             "auth_context_id": auth,
-            "body": {"text": body},
+            "body": {"state": "captured", "text": body, "truncated": False},
         },
         "response": {
             "status": 200,

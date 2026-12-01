@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator
 from base_harness.tools.builtin.xss.filter_profile import make_calibration
 from base_harness.tools.builtin.xss.payload_portfolio import MAX_EXPANDED_PROBES
 from base_harness.tools.builtin.xss.probe_plan import (
+    _replace_body_value,
     _replace_marker,
     _target,
     xss_probe_plan_tool,
@@ -49,6 +50,48 @@ def test_probe_plan_schema_exposes_portfolio_limits_and_same_worker_requirement(
 def test_target_normalizes_default_port_and_ipv6() -> None:
     assert _target("https://example.invalid/search?q=x") == "https://example.invalid:443/search"
     assert _target("http://[::1]:8080/search?q=x") == "http://[::1]:8080/search"
+
+
+@pytest.mark.parametrize("location,media", [
+    ("form_body", "application/x-www-form-urlencoded"),
+    ("json_body", "application/json"),
+])
+def test_post_probe_plan_preserves_other_fields_and_requires_approval(
+    location: str, media: str,
+) -> None:
+    record = _record(url=TARGET + "?view=list")
+    record["request"].update({
+        "method": "POST",
+        "headers": [{"name": "Content-Type", "value": media}],
+        "body": {
+            "state": "captured",
+            "text": (
+                "q=" + MARKER + "&lang=ko" if location == "form_body"
+                else '{"q":"' + MARKER + '","lang":"ko"}'
+            ),
+            "truncated": False,
+        },
+    })
+    store = TransactionStore()
+    store.add("run", record)
+    tool = xss_probe_plan_tool(store, id_factory=lambda: "abcdef0123456789")
+    output = tool.handler(
+        {"mode": "reflected", "input_location": location,
+         "marker_call_id": "marker_http", "marker": MARKER, "parameter": "q"},
+        ToolContext("run", "plan", frozenset({"marker_http"})),
+    )
+    assert not output.is_error
+    plan = json.loads(output.content)
+    assert plan["plan_status"] == "approval_required"
+    assert plan["reason_code"] == "XSS_POST_EXACT_WRITE_APPROVAL_REQUIRED"
+    assert plan["probes"][0]["request_tool"] == "xss_send_planned_post"
+    assert "request_arguments" not in plan["probes"][0]
+    changed = _replace_body_value(
+        record["request"]["body"]["text"], location, "q", MARKER,
+        plan["probes"][0]["value"],
+    )
+    assert changed is not None
+    assert "lang" in changed
 
 
 def _record(

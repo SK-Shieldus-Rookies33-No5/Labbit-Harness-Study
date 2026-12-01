@@ -42,7 +42,9 @@ def _request(value: object) -> dict:
             not isinstance(value[key], str) or not value[key] for key in ("tool", "method", "url")
         )
         or value["tool"] not in {
-            "http_request", "http_send", "browser_login", "bola_send_normal_post_preview",
+            "http_request", "http_send", "xss_send_marker_post",
+            "xss_send_planned_post", "xss_browser_probe_post", "browser_login",
+            "bola_send_normal_post_preview",
         }
         or value["method"] not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
         or type(value["max_calls"]) is not int

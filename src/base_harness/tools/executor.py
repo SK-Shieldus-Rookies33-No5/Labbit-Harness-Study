@@ -117,7 +117,16 @@ class DefaultToolExecutor:
             if not allowed:
                 return
             try:
-                output_queue.put(spec.handler(call.arguments, replace(context, timeout_s=timeout)))
+                output_queue.put(
+                    spec.handler(
+                        call.arguments,
+                        replace(
+                            context,
+                            timeout_s=timeout,
+                            approval_ref=decision.approval_ref,
+                        ),
+                    )
+                )
             except BaseException as exc:
                 output_queue.put(exc)
 

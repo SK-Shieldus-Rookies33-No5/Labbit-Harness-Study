@@ -815,7 +815,8 @@ class ExplorationEngine:
                 ),
             )
             xss_issue = xss_workflow_issue(
-                objective_spec, decision, fitted_intents=preview.kept
+                objective_spec, decision, fitted_intents=preview.kept,
+                state=acc.build_state(),
             )
             if xss_issue is not None:
                 if defer_xss_decision(decision, xss_issue, round_index):
@@ -1006,7 +1007,10 @@ class ExplorationEngine:
                 remaining_steps=post_rem_steps,
                 remaining_tool_calls=post_rem_tools,
             )
-            xss_issue = xss_workflow_issue(objective_spec, decision, fitted_intents=fit.kept)
+            xss_issue = xss_workflow_issue(
+                objective_spec, decision, fitted_intents=fit.kept,
+                state=acc.build_state(),
+            )
             if xss_issue is not None:
                 if defer_xss_decision(decision, xss_issue, round_index):
                     continue

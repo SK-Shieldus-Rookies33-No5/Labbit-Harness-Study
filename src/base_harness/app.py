@@ -1747,6 +1747,9 @@ class Harness:
                 if tool is None or request["tool"] not in {
                     "http_request",
                     "http_send",
+                    "xss_send_marker_post",
+                    "xss_send_planned_post",
+                    "xss_browser_probe_post",
                     "browser_login",
                     "bola_send_normal_post_preview",
                 }:
@@ -1762,6 +1765,20 @@ class Harness:
                 )
                 if request["method"] not in methods:
                     raise PermissionRequestDenied("method_not_allowed", index)
+                if (
+                    request["tool"] in {
+                        "xss_browser_probe_post", "xss_send_marker_post",
+                        "xss_send_planned_post",
+                    }
+                    and request["method"] != "POST"
+                ):
+                    raise PermissionRequestDenied("method_not_allowed", index)
+                if (
+                    spec.metadata.get("goal_kind") == "xss_execution"
+                    and request["method"] == "POST"
+                    and request["max_calls"] != 1
+                ):
+                    raise PermissionRequestDenied("xss_post_requires_single_request", index)
                 if tool.url_params != ("url",):
                     raise PermissionRequestDenied("unsupported_url_parameters", index)
                 try:
@@ -2101,7 +2118,9 @@ class Harness:
                     )
                     bound_intent = mapped_intents[0] if len(mapped_intents) == 1 else ""
                     if approval.tool in {
-                        "http_send", "browser_login", "bola_send_normal_post_preview",
+                        "http_send", "xss_send_marker_post", "xss_send_planned_post",
+                        "xss_browser_probe_post", "browser_login",
+                        "bola_send_normal_post_preview",
                     }:
                         guard.grant_approval(approval, intent_id=bound_intent)
                     else:
@@ -2127,7 +2146,8 @@ class Harness:
                             approval.url, approval.approval_ref,
                         )] = datetime.now(UTC)
                     if proxy_guard is not None and approval.tool in {
-                        "http_send", "bola_send_normal_post_preview",
+                        "http_send", "xss_send_marker_post", "xss_send_planned_post",
+                        "bola_send_normal_post_preview",
                     }:
                         proxy_guard.grant_approval(replace(
                             approval, tool="http_proxy",
@@ -2585,6 +2605,12 @@ class Harness:
                 xss_live_browser=xss_browser is not None,
                 xss_browser_policy=xss_browser[0] if xss_browser else None,
                 xss_browser_observer=xss_browser[1] if xss_browser else None,
+                xss_stored_write_target_check=lambda url, method: (
+                    run_guard.has_available_approval(
+                        "http_send" if method == "POST" else "xss_stored_get_write",
+                        method, url,
+                    )
+                ),
                 file_download_profile=self._config.file_download_profile,
             )
         )
@@ -2743,11 +2769,11 @@ class Harness:
 
 
 def _proxy_policy(policy: PolicyConfig) -> PolicyConfig:
-    """Mirror `http_send` approvals onto `http_proxy` for independent proxy enforcement."""
+    """Mirror mutating HTTP tool approvals for independent proxy enforcement."""
     proxy_approvals: list[Approval] = []
     for item in policy.approvals:
         proxy_approvals.append(item)
-        if item.tool == "http_send":
+        if item.tool in {"http_send", "xss_send_marker_post", "xss_send_planned_post"}:
             proxy_approvals.append(replace(item, tool="http_proxy"))
     return replace(policy, approvals=tuple(proxy_approvals))
 

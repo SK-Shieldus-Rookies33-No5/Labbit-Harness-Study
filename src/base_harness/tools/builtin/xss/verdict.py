@@ -121,8 +121,32 @@ class XssObservationStore:
                     record["render_mode"] = observation["render_mode"]
                 if observation.get("observation_kind") in {"reflected", "dom"}:
                     record["observation_kind"] = observation["observation_kind"]
-                    if observation.get("input_location") in {"query", "fragment_query"}:
+                    blocked = observation.get("blocked_requests")
+                    matched = observation.get("matched_passive_font_blocks", 0)
+                    if type(blocked) is int and blocked >= 0:
+                        record["blocked_requests"] = blocked
+                    if type(blocked) is int and type(matched) is int and 0 <= matched <= blocked:
+                        record["matched_passive_font_blocks"] = matched
+                    if observation.get("input_location") in {
+                        "query", "fragment_query", "form_body"
+                    }:
                         record["input_location"] = observation["input_location"]
+                    if observation.get("request_method") == "POST":
+                        record["request_method"] = "POST"
+                        if observation.get("observation_role") in {"baseline", "probe"}:
+                            record["observation_role"] = observation["observation_role"]
+                        if isinstance(observation.get("probe_transaction_id"), str):
+                            record["probe_transaction_id"] = observation["probe_transaction_id"]
+                        if observation.get("navigation_method") == "POST":
+                            record["navigation_method"] = "POST"
+                        if observation.get("navigation_post_count") == 1:
+                            record["navigation_post_count"] = 1
+                        body_hash = observation.get("navigation_post_body_sha256")
+                        if isinstance(body_hash, str) and len(body_hash) == 64:
+                            record["navigation_post_body_sha256"] = body_hash
+                        response_hash = observation.get("navigation_response_body_sha256")
+                        if isinstance(response_hash, str) and len(response_hash) == 64:
+                            record["navigation_response_body_sha256"] = response_hash
                     for field, label in (
                         ("baseline_url", "baseline_url_sha256"),
                         ("display_url", "probe_url_sha256"),

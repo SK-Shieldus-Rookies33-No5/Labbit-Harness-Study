@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import replace
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from base_harness.redaction import public_record_digest, same_recorded_context
 from base_harness.types import Finding, RunResult, ScanRequest, Verdict, to_jsonable
+from base_harness.xss_browser_evidence import browser_requests_complete
 
 from .json_reporter import JsonReporter
 from .markdown_reporter import MarkdownReporter, _cell
@@ -60,6 +62,58 @@ def _complete_original_get(record: dict) -> bool:
             and header["name"].lower() == "content-range"
             for header in headers
         )
+        and execution.get("error") is None
+        and execution.get("timeout") is False
+        and execution.get("redirects") == []
+    )
+
+
+def _complete_original_post(record: dict) -> bool:
+    """Accept only an original, complete form POST and HTML response."""
+    request = record.get("request") or {}
+    response = record.get("response") or {}
+    execution = record.get("execution") or {}
+    if not all(isinstance(part, dict) for part in (request, response, execution)):
+        return False
+    request_body = request.get("body") or {}
+    response_body = response.get("body") or {}
+    if not isinstance(request_body, dict) or not isinstance(response_body, dict):
+        return False
+    headers = request.get("headers") or []
+    response_headers = response.get("headers") or []
+    if not isinstance(headers, list) or not isinstance(response_headers, list):
+        return False
+    request_media = [
+        item.get("value", "").split(";", 1)[0].strip().lower()
+        for item in headers
+        if isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and isinstance(item.get("value"), str)
+        and item["name"].lower() == "content-type"
+    ]
+    response_media = [
+        item.get("value", "").split(";", 1)[0].strip().lower()
+        for item in response_headers
+        if isinstance(item, dict)
+        and isinstance(item.get("name"), str)
+        and isinstance(item.get("value"), str)
+        and item["name"].lower() == "content-type"
+    ]
+    return (
+        "reference" not in record
+        and request.get("method") == "POST"
+        and request_media == ["application/x-www-form-urlencoded"]
+        and request_body.get("state") == "captured"
+        and request_body.get("truncated") is False
+        and isinstance(request_body.get("text"), str)
+        and bool(request_body["text"])
+        and type(response.get("status")) is int
+        and 200 <= response["status"] < 300
+        and response["status"] != 206
+        and response_body.get("state") == "captured"
+        and response_body.get("truncated") is False
+        and isinstance(response_body.get("text"), str)
+        and response_media == ["text/html"]
         and execution.get("error") is None
         and execution.get("timeout") is False
         and execution.get("redirects") == []
@@ -130,6 +184,138 @@ def _simple_script_string_sink(script: str, original: str) -> bool:
         flags=re.DOTALL,
     )
     return assignment.fullmatch(match.group("body")) is not None
+
+
+def _simple_script_numeric_sink(script: str, original: str) -> tuple[int, int] | None:
+    """Locate one final numeric expression in a flat top-level function."""
+    if any(token in script for token in ("//", "/*", "*/", "`", "\\", "<", ">")):
+        return None
+    function = re.compile(
+        r"\bfunction\s+[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*"
+        r"(?:,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*)*)?\)\s*"
+        r"\{(?P<body>[^{}]*)\}",
+        flags=re.DOTALL,
+    )
+    assignment = re.compile(
+        r"\s*(?:(?:const|let|var)\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*=\s*"
+        r"(?:'[^'\\]*'\s*\+\s*)?"
+        rf"(?P<number>{re.escape(original)})\s*;\s*\Z",
+        flags=re.DOTALL,
+    )
+    matches: list[tuple[int, int]] = []
+    for match in function.finditer(script):
+        if original not in match.group("body"):
+            continue
+        quote: str | None = None
+        for char in script[: match.start()]:
+            if char in {"'", '"'}:
+                if quote is None:
+                    quote = char
+                elif quote == char:
+                    quote = None
+        if quote is not None or (
+            script[: match.start()].count("{") != script[: match.start()].count("}")
+        ):
+            return None
+        assigned = assignment.fullmatch(match.group("body"))
+        if assigned is None:
+            return None
+        matches.append((
+            match.start("body") + assigned.start("number"),
+            match.start("body") + assigned.end("number"),
+        ))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _linked_post_script_execution(
+    baseline: dict, probe: dict, parameter: str, probe_id: str, observation: dict
+) -> bool:
+    """Recheck a vetted POST script breakout using only published request/HTML facts."""
+    if (
+        not _complete_original_post(baseline)
+        or not _complete_original_post(probe)
+        or re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id) is None
+        or observation.get("render_mode") != "undetermined"
+        or observation.get("dom_element_created") is not False
+        or observation.get("literal_value_visible") is not False
+    ):
+        return False
+    base_fields, probe_fields = _unique_form_fields(baseline), _unique_form_fields(probe)
+    if (
+        base_fields is None or probe_fields is None
+        or parameter not in base_fields or parameter not in probe_fields
+        or list(base_fields) != list(probe_fields)
+        or [name for name in base_fields if base_fields[name] != probe_fields[name]]
+            != [parameter]
+    ):
+        return False
+    original, value = base_fields[parameter], probe_fields[parameter]
+    try:
+        before_html = baseline["response"]["body"]["text"]
+        after_html = probe["response"]["body"]["text"]
+    except (KeyError, TypeError):
+        return False
+    if (
+        not isinstance(before_html, str) or not isinstance(after_html, str)
+        or probe_id in before_html or after_html.count(value) != 1
+        or observation.get("observed_value_sha256")
+            != hashlib.sha256(value.encode("utf-8")).hexdigest()
+    ):
+        return False
+    expressions = (
+        f"window.{probe_id}=1",
+        f"window['{probe_id}']=1",
+        f"globalThis['{probe_id}']=1",
+        f"self['{probe_id}']=1",
+        f'this["{probe_id}"]=1',
+    )
+    before_scripts, after_scripts = _InlineScriptText(), _InlineScriptText()
+    before_scripts.feed(before_html)
+    after_scripts.feed(after_html)
+    prefix, delimiter, _ = value.partition("';}")
+    string_breakout = (
+        bool(delimiter)
+        and re.fullmatch(r"[A-Za-z0-9_-]{0,32}", prefix) is not None
+        and original.startswith(prefix)
+        and (
+            original == prefix
+            or re.fullmatch(r"[A-Za-z0-9_-]{8,80}", original[len(prefix):]) is not None
+        )
+        and any(
+            value == prefix + "';}" + expression
+                + f";function __harness_resume_{probe_id}(){{var _='"
+            for expression in expressions
+        )
+    )
+    if string_breakout:
+        literal = f"'{original}'"
+        candidates = [
+            script for script in before_scripts.scripts
+            if _simple_script_string_sink(script, original) and script.count(literal) == 1
+        ]
+        if len(candidates) == 1:
+            expected = candidates[0].replace(literal, f"'{value}'", 1)
+            if sum(script == expected for script in after_scripts.scripts) == 1:
+                return True
+    original_match = re.fullmatch(
+        r"(?P<number>0|[1-9][0-9]{0,11})(?:xssmark_[A-Za-z0-9]{8,32})?",
+        original,
+    )
+    if original_match is None or not any(
+        value == original_match.group("number") + ";}" + expression + ";{"
+        for expression in expressions
+    ):
+        return False
+    candidates = [
+        (script, span) for script in before_scripts.scripts
+        if (span := _simple_script_numeric_sink(script, original)) is not None
+    ]
+    if len(candidates) != 1:
+        return False
+    script, (start, end) = candidates[0]
+    expected = script[:start] + value + script[end:]
+    return sum(item == expected for item in after_scripts.scripts) == 1
 
 
 def _linked_script_string_execution(
@@ -327,6 +513,78 @@ def _probe_result_matches(result_data: dict, observation: dict, call_id: str) ->
     )
 
 
+def _post_probe_result_matches(
+    result_data: dict, observation: dict, call_id: str, record: dict
+) -> bool:
+    """Bind one separately approved POST navigation to its original form request."""
+    if result_data.get("truncated") is not False:
+        return False
+    try:
+        content = json.loads(result_data.get("content", ""))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(content, dict):
+        return False
+    # The persisted request body can mask CSRF and other helper fields. The
+    # browser tool checked the original body against its POST navigation before
+    # emitting these two hashes; do not hash the redacted public copy here.
+    body_hash = observation.get("navigation_post_body_sha256")
+    response_hash = observation.get("navigation_response_body_sha256")
+    if not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+        for value in (body_hash, response_hash)
+    ):
+        return False
+    expected = {
+        "observation_call_id": call_id,
+        "source_kind": "browser_runtime",
+        "observation_kind": "reflected",
+        "request_method": "POST",
+        "input_location": "form_body",
+        "observation_role": observation.get("observation_role"),
+        "baseline_transaction_id": observation.get("baseline_transaction_id"),
+        "source_transaction_id": observation.get("source_transaction_id"),
+        "display_url": observation.get("display_url"),
+        "http_record_sha256": public_record_digest(record),
+        "observed_value_sha256": observation.get("observed_value_sha256"),
+        "navigation_post_body_sha256": body_hash,
+        "navigation_response_body_sha256": response_hash,
+        "navigation_post_count": 1,
+        "observation_complete": observation.get("observation_complete"),
+        "probe_executed": observation.get("probe_executed"),
+        "blocked_requests": observation.get("blocked_requests"),
+    }
+    return (
+        all(type(content.get(key)) is type(value) and content.get(key) == value
+            for key, value in expected.items())
+        and observation.get("navigation_method") == "POST"
+        and observation.get("navigation_post_count") == 1
+        and observation.get("navigation_post_body_sha256") == body_hash
+        and observation.get("blocked_requests") == 0
+        and browser_requests_complete(observation)
+    )
+
+
+def _unique_form_fields(record: dict) -> dict[str, str] | None:
+    """Read only public form fields; reject ambiguous duplicate names."""
+    try:
+        body = record["request"]["body"]["text"]
+        pairs = parse_qsl(body, keep_blank_values=True, strict_parsing=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(body, str) or len({key for key, _ in pairs}) != len(pairs):
+        return None
+    return dict(pairs)
+
+
+def _ordered_timestamp(value: Any) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
 def _stored_generic_result_matches(result_data: dict, observation: dict, call_id: str) -> bool:
     """Compare the browser Tool's bounded result with its exported runtime facts."""
     if result_data.get("truncated") is not False:
@@ -402,8 +660,101 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
         request = record.get("request")
         tool_name = call.get("name")
         method = request.get("method") if isinstance(request, dict) else None
+        planned_context = False
+        marker_context = False
+        if tool_name == "xss_send_marker_post" and isinstance(args, dict):
+            source_id = args.get("source_call_id")
+            source_rows = [
+                row for row in records
+                if row.get("run_id") == result.run_id
+                and row.get("transaction_id") == source_id
+            ]
+            source_calls = (
+                event_lines(source_id, "tool_call") if isinstance(source_id, str) else []
+            )
+            source_results = (
+                event_lines(source_id, "tool_result") if isinstance(source_id, str) else []
+            )
+            if (
+                isinstance(source_id, str)
+                and source_id != cid
+                and isinstance(request, dict)
+                and len(source_rows) == len(source_calls) == len(source_results) == 1
+                and _complete_original_get(source_rows[0])
+                and matching_http_read(source_calls, source_results, source_rows[0])
+                and source_results[0] < calls[0]
+                and args.get("method") == "POST"
+                and isinstance(args.get("parameter"), str)
+                and isinstance(args.get("marker"), str)
+                and context_link(source_rows[0]["request"], request)
+            ):
+                source_url = source_rows[0]["request"]["url"]
+                source_html = source_rows[0]["response"]["body"]["text"]
+                fields = _unique_form_fields(record)
+                marker_context = (
+                    isinstance(source_url, str)
+                    and isinstance(source_html, str)
+                    and urlsplit(source_url).scheme == urlsplit(request["url"]).scheme
+                    and urlsplit(source_url).netloc == urlsplit(request["url"]).netloc
+                    and args["marker"] not in source_html
+                    and fields is not None
+                    and fields.get(args["parameter"]) == args["marker"]
+                )
+        if tool_name == "xss_send_planned_post" and isinstance(args, dict):
+            source_id = args.get("source_call_id")
+            source_rows = [
+                row for row in records
+                if row.get("run_id") == result.run_id
+                and row.get("transaction_id") == source_id
+            ]
+            source_calls = (
+                event_lines(source_id, "tool_call") if isinstance(source_id, str) else []
+            )
+            source_results = (
+                event_lines(source_id, "tool_result") if isinstance(source_id, str) else []
+            )
+            if (
+                isinstance(source_id, str)
+                and source_id != cid
+                and isinstance(request, dict)
+                and len(source_rows) == len(source_calls) == len(source_results) == 1
+                and events[source_calls[0] - 1]["data"].get("name") in {
+                    "http_send", "xss_send_marker_post",
+                }
+                and approved_xss_write(
+                    source_id, source_calls, source_results, source_rows[0]
+                )
+                and _complete_original_post(source_rows[0])
+                and source_rows[0].get("request", {}).get("url") == request.get("url")
+                and source_results[0] < calls[0]
+                and args.get("input_location") == "form_body"
+                and isinstance(args.get("parameter"), str)
+                and isinstance(args.get("replacement_marker"), str)
+                and isinstance(args.get("marker_prefix"), str)
+                and isinstance(args.get("probe_id"), str)
+                and isinstance(args.get("value"), str)
+                and args["probe_id"] in args["value"]
+                and context_link(source_rows[0]["request"], request)
+            ):
+                before = _unique_form_fields(source_rows[0])
+                after = _unique_form_fields(record)
+                parameter = args["parameter"]
+                planned_context = (
+                    before is not None and after is not None
+                    and list(before) == list(after)
+                    and before.get(parameter)
+                        == args["marker_prefix"] + args["replacement_marker"]
+                    and after.get(parameter) == args["value"]
+                    and all(
+                        before[name] == after[name]
+                        for name in before if name != parameter
+                    )
+                )
         return (
-            tool_name in {"http_send", "xss_stored_get_write"}
+            tool_name in {
+                "http_send", "xss_send_marker_post", "xss_send_planned_post",
+                "xss_stored_get_write",
+            }
             and tool_name == result_data.get("name") == approval.get("name")
             and result_data.get("status") == "ok"
             and result_data.get("synthetic") is False
@@ -412,12 +763,18 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             and args.get("method") == method
             and (
                 (tool_name == "xss_stored_get_write" and method == "GET")
-                or (tool_name == "http_send" and method != "GET")
+                or (tool_name in {
+                    "http_send", "xss_send_marker_post", "xss_send_planned_post",
+                } and method != "GET")
             )
             and args.get("url") == request.get("url")
             and _successful_http_record(record)
             and approval.get("arguments") == args
-            and context_link(args, request)
+            and (
+                planned_context if tool_name == "xss_send_planned_post"
+                else marker_context if tool_name == "xss_send_marker_post"
+                else context_link(args, request)
+            )
             and isinstance(approval.get("approval_ref"), str)
             and bool(approval["approval_ref"])
             and calls[0] < outcomes[0] < approval_lines[0]
@@ -477,6 +834,76 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             )
         )
         browser_name = events[calls[0] - 1]["data"].get("name") if len(calls) == 1 else ""
+        if browser_name == "xss_browser_probe_post":
+            browser_call = events[calls[0] - 1]["data"] if len(calls) == 1 else {}
+            browser_result = events[outcomes[0] - 1]["data"] if len(outcomes) == 1 else {}
+            args = browser_call.get("arguments")
+            source_record = records[http[0] - 1] if len(http) == 1 else {}
+            source_request = source_record.get("request") if isinstance(source_record, dict) else {}
+            approval_lines = event_lines(cid, "approval_used")
+            approval = events[approval_lines[0] - 1]["data"] if len(approval_lines) == 1 else {}
+            valid = (
+                valid
+                and isinstance(args, dict)
+                and isinstance(source_request, dict)
+                and args.get("method") == "POST"
+                and args.get("url") == source_request.get("url")
+                and args.get("input_location") == "form_body"
+                and args.get("observation_role") in {"baseline", "probe"}
+                and args.get("observation_role") == observation.get("observation_role")
+                and args.get("baseline_call_id") == observation.get("baseline_transaction_id")
+                and args.get("probe_call_id") == observation.get("probe_transaction_id")
+                and observation.get("request_method") == "POST"
+                and observation.get("input_location") == "form_body"
+                and observation.get("display_url") == urlunsplit((
+                    urlsplit(source_request.get("url", "")).scheme,
+                    urlsplit(source_request.get("url", "")).netloc,
+                    urlsplit(source_request.get("url", "")).path, "", "",
+                ))
+                and observation.get("source_transaction_id") == (
+                    args.get("baseline_call_id") if args["observation_role"] == "baseline"
+                    else args.get("probe_call_id")
+                )
+                and _complete_original_post(source_record)
+                and approved_xss_write(source_id, source_calls, source_results, source_record)
+                and browser_result.get("name") == browser_name
+                and browser_result.get("status") == "ok"
+                and browser_result.get("synthetic") is False
+                and _post_probe_result_matches(browser_result, observation, cid, source_record)
+                and observation.get("observation_complete") is True
+                and observation.get("response_modified") is False
+                and observation.get("devtools_injected") is False
+                and type(observation.get("observation_window_ms")) is int
+                and 1000 <= observation["observation_window_ms"] <= 10000
+                and len(approval_lines) == 1
+                and approval.get("name") == browser_name
+                and approval.get("arguments") == args
+                and isinstance(approval.get("approval_ref"), str)
+                and bool(approval["approval_ref"])
+                and source_results[0] < calls[0] < outcomes[0] < approval_lines[0]
+            )
+            base = {
+                "finding_index": finding_index,
+                "run_id": result.run_id,
+                "call_id": cid,
+                "source_call_id": source_id if isinstance(source_id, str) else "",
+                "source_tool_call_line": source_calls[0] if len(source_calls) == 1 else None,
+                "source_tool_result_line": source_results[0] if len(source_results) == 1 else None,
+                "status": "linked" if valid else "unresolved",
+                "events_path": str(Path(result.log_path).resolve()),
+                "tool_call_line": calls[0] if len(calls) == 1 else None,
+                "tool_result_line": outcomes[0] if len(outcomes) == 1 else None,
+            }
+            for path, line in (
+                (observations_path, observation_line if len(matches) == 1 else None),
+                (transactions, http[0] if len(http) == 1 else None),
+            ):
+                links.append(
+                    {**base, "transactions_path": str(path.resolve()), "transaction_line": line}
+                )
+            if not valid:
+                issues.append(f"POST 브라우저/HTTP/개별 승인 연결 불충분: {cid}")
+            return True
         probe_observation = (
             browser_name == "xss_browser_probe"
             or observation.get("observation_kind") in ("reflected", "dom")
@@ -776,6 +1203,184 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             issues.append(f"브라우저 관찰/HTTP/성공 Tool 로그 연결 불충분: {cid}")
         return True
 
+    def verified_post_reflected(
+        finding: Finding, entries: list[dict], args: dict, result_data: dict,
+        verifier_call_line: int, expected: dict,
+    ) -> bool:
+        """Recheck the four independent POST references from published records."""
+        keys = (
+            "baseline_call_id", "probe_call_id", "baseline_observation_call_id",
+            "observation_call_id", "parameter", "probe_id",
+        )
+        if (
+            finding.check not in {"xss", "reflected_xss"}
+            or finding.verdict not in {Verdict.PASS, Verdict.FAIL}
+            or not all(isinstance(args.get(key), str) and args[key] for key in keys)
+        ):
+            return False
+        ids = [args[key] for key in keys[:4]]
+        if len(set(ids)) != 4 or set(ids) != {ref.call_id for ref in finding.evidence}:
+            return False
+        try:
+            content = json.loads(result_data.get("content", ""))
+        except (TypeError, ValueError):
+            return False
+        if content != expected or result_data.get("truncated") is not False:
+            return False
+        http_rows: list[dict] = []
+        http_results: list[int] = []
+        for cid in ids[:2]:
+            rows = [
+                row for row in records
+                if row.get("run_id") == result.run_id and row.get("transaction_id") == cid
+            ]
+            calls = event_lines(cid, "tool_call")
+            outcomes = event_lines(cid, "tool_result")
+            if (
+                len(rows) != 1
+                or len(calls) != 1
+                or len(outcomes) != 1
+                or not _complete_original_post(rows[0])
+                or not approved_xss_write(cid, calls, outcomes, rows[0])
+            ):
+                return False
+            http_rows.append(rows[0])
+            http_results.append(outcomes[0])
+        baseline, probe = http_rows
+        base_request, probe_request = baseline["request"], probe["request"]
+        base_fields, probe_fields = _unique_form_fields(baseline), _unique_form_fields(probe)
+        parameter, marker = args["parameter"], args["probe_id"]
+        before_html = baseline["response"]["body"]["text"]
+        after_html = probe["response"]["body"]["text"]
+        if (
+            base_request.get("url") != probe_request.get("url")
+            or not context_link(base_request, probe_request)
+            or base_fields is None or probe_fields is None
+            or list(base_fields) != list(probe_fields)
+            or parameter not in base_fields
+            or marker in base_fields[parameter]
+            or marker not in probe_fields[parameter]
+            or marker in before_html
+            or marker not in after_html
+            or [name for name in base_fields if base_fields[name] != probe_fields[name]]
+                != [parameter]
+            or any(marker in value for name, value in probe_fields.items() if name != parameter)
+        ):
+            return False
+        url = base_request["url"]
+        parts = urlsplit(url)
+        target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        if finding.target != target:
+            return False
+        observed: list[dict] = []
+        browser_calls: list[int] = []
+        browser_results: list[int] = []
+        for cid, role, source in zip(
+            ids[2:], ("baseline", "probe"), ids[:2], strict=True
+        ):
+            matches = [
+                row for row in observations
+                if row.get("run_id") == result.run_id and row.get("call_id") == cid
+            ]
+            calls = event_lines(cid, "tool_call")
+            outcomes = event_lines(cid, "tool_result")
+            if len(matches) != 1 or len(calls) != 1 or len(outcomes) != 1:
+                return False
+            ob = matches[0]
+            browser_call = events[calls[0] - 1]["data"]
+            browser_result = events[outcomes[0] - 1]["data"]
+            browser_args = browser_call.get("arguments")
+            if (
+                browser_call.get("name") != "xss_browser_probe_post"
+                or browser_result.get("name") != "xss_browser_probe_post"
+                or browser_result.get("status") != "ok"
+                or browser_result.get("synthetic") is not False
+                or not isinstance(browser_args, dict)
+                or browser_args.get("baseline_call_id") != ids[0]
+                or browser_args.get("probe_call_id") != ids[1]
+                or browser_args.get("probe_id") != marker
+                or browser_args.get("parameter") != parameter
+                or browser_args.get("input_location") != "form_body"
+                or browser_args.get("method") != "POST"
+                or browser_args.get("url") != url
+                or browser_args.get("observation_role") != role
+                or ob.get("source_kind") != "browser_runtime"
+                or ob.get("observation_kind") != "reflected"
+                or ob.get("source_transaction_id") != source
+                or ob.get("baseline_transaction_id") != ids[0]
+                or ob.get("probe_transaction_id") != ids[1]
+                or ob.get("display_url") != target
+                or ob.get("request_method") != "POST"
+                or ob.get("input_location") != "form_body"
+                or ob.get("observation_role") != role
+                or ob.get("navigation_method") != "POST"
+                or ob.get("navigation_post_count") != 1
+                or ob.get("observed_value_sha256")
+                    != hashlib.sha256(probe_fields[parameter].encode()).hexdigest()
+                or ob.get("observation_complete") is not True
+                or ob.get("blocked_requests") != 0
+                or ob.get("response_modified") is not False
+                or ob.get("devtools_injected") is not False
+                or type(ob.get("observation_window_ms")) is not int
+                or not 1000 <= ob["observation_window_ms"] <= 10000
+                or not _post_probe_result_matches(
+                    browser_result, ob, cid, http_rows[0 if role == "baseline" else 1]
+                )
+            ):
+                return False
+            observed.append(ob)
+            browser_calls.append(calls[0])
+            browser_results.append(outcomes[0])
+        control, attack = observed
+        times = [
+            _ordered_timestamp(item)
+            for item in (
+                baseline.get("execution", {}).get("sent_at"),
+                probe.get("execution", {}).get("sent_at"),
+                control.get("observed_at"), attack.get("observed_at"),
+            )
+        ]
+        executed = finding.verdict == Verdict.FAIL
+        if (
+            any(value is None for value in times)
+            or not times[0] < times[1] < times[2] < times[3]
+            or not http_results[0] < http_results[1] < browser_calls[0]
+                < browser_results[0] < browser_calls[1] < browser_results[1]
+                < verifier_call_line
+            or control.get("probe_executed") is not False
+            or control.get("dom_element_created") is not False
+            or control.get("literal_value_visible") is not False
+            or attack.get("probe_executed") is not executed
+            or finding.reason_code != (
+                "XSS_BROWSER_EXECUTION" if executed else "XSS_BROWSER_SAFE_RENDER"
+            )
+            or not entries
+            or any(
+                link.get("status") != "linked"
+                or not isinstance(link.get("tool_result_line"), int)
+                or link["tool_result_line"] >= verifier_call_line
+                for link in entries
+            )
+        ):
+            return False
+        if executed:
+            return (
+                attack.get("render_mode") == "html"
+                and attack.get("dom_element_created") is True
+            ) or (
+                attack.get("render_mode") == "undetermined"
+                and attack.get("dom_element_created") is False
+                and attack.get("literal_value_visible") is False
+                and _linked_post_script_execution(
+                    baseline, probe, parameter, marker, attack
+                )
+            )
+        return (
+            attack.get("render_mode") == "text"
+            and attack.get("literal_value_visible") is True
+            and attack.get("dom_element_created") is False
+        )
+
     def verified_xss_event(finding: Finding, entries: list[dict]) -> bool:
         expected = to_jsonable(finding)
         emitted = [
@@ -802,6 +1407,17 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             "xss_verify_reflected": "reflected",
             "xss_verify_dom": "dom",
         }.get(call.get("name"))
+        if (
+            variant == "reflected"
+            and isinstance(args, dict)
+            and args.get("input_location") == "form_body"
+            and result_data.get("name") == "xss_verify_reflected"
+            and result_data.get("status") == "ok"
+            and result_data.get("synthetic") is False
+        ):
+            return verified_post_reflected(
+                finding, entries, args, result_data, calls[0], expected
+            )
         if variant is not None:
             if (
                 finding.check not in {"xss", f"{variant}_xss"}
@@ -1113,7 +1729,11 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                         and source_calls[0] < source_results[0]
                         and (source_id == ref.call_id or source_results[0] < calls[0])
                         and events[source_calls[0] - 1]["data"].get("name")
-                        in {"http_request", "http_send", "xss_stored_get_write"}
+                        in {
+                            "http_request", "http_send", "xss_send_marker_post",
+                            "xss_send_planned_post",
+                            "xss_stored_get_write",
+                        }
                         and events[source_results[0] - 1]["data"].get("name")
                         == events[source_calls[0] - 1]["data"].get("name")
                         and events[outcomes[0] - 1]["data"].get("name")

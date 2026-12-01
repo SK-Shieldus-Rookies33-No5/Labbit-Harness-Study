@@ -205,6 +205,16 @@ def test_call_budget_is_consumed() -> None:
     assert "budget exhausted" in guard.check(SEND, arguments).reason
 
 
+def test_xss_post_approval_availability_check_does_not_spend_budget() -> None:
+    guard = approval_guard(replace(LOGIN, max_calls=1))
+    target = "http://localhost/login?next=/"
+    assert guard.has_available_approval("http_send", "POST", target)
+    assert guard.has_available_approval("http_send", "POST", target)
+    assert not guard.has_available_approval("http_send", "GET", target)
+    assert guard.check(SEND, {"url": target, "method": "POST"}).allowed
+    assert not guard.has_available_approval("http_send", "POST", target)
+
+
 def test_out_of_scope_call_does_not_spend_budget() -> None:
     approval = replace(LOGIN, url="http://*.example.test/login", max_calls=1)
     guard = DefaultPolicyGuard(

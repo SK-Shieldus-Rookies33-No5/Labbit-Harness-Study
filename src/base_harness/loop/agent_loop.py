@@ -49,7 +49,8 @@ _XSS_VERIFIER_EVIDENCE_KEYS = {
     ),
 }
 _XSS_BROWSER_TOOL_NAMES = frozenset({
-    "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic"
+    "xss_browser_probe", "xss_browser_probe_post", "xss_browser_observe",
+    "xss_browser_observe_stored_generic",
 })
 
 
@@ -437,6 +438,15 @@ class AgentLoop:
             or finding.missing_evidence
         ):
             return False
+        post_reflected = (
+            call.name == "xss_verify_reflected"
+            and args.get("input_location") in {"form_body", "json_body"}
+        )
+        if post_reflected:
+            keys = (
+                "baseline_call_id", "probe_call_id",
+                "baseline_observation_call_id", "observation_call_id",
+            )
         ids = [args.get(key) for key in keys]
         refs = [ref.call_id for ref in finding.evidence]
         if (
@@ -446,13 +456,23 @@ class AgentLoop:
             or len(refs) != len(ids)
             or any(value not in state.successful_tool_names for value in ids)
             or state.successful_tool_names.get(args["observation_call_id"])
-            not in _XSS_BROWSER_TOOL_NAMES
+            not in (
+                {"xss_browser_probe_post"} if post_reflected else _XSS_BROWSER_TOOL_NAMES
+            )
         ):
             return False
+        if post_reflected and state.successful_tool_names.get(
+            args["baseline_observation_call_id"]
+        ) != "xss_browser_probe_post":
+            return False
         for key in keys:
-            if key != "observation_call_id" and state.successful_tool_names.get(args[key]) not in {
-                "http_request", "http_send"
-            }:
+            if key in {"observation_call_id", "baseline_observation_call_id"}:
+                continue
+            allowed = {
+                "baseline_call_id": {"http_send", "xss_send_marker_post"},
+                "probe_call_id": {"http_send", "xss_send_planned_post"},
+            }.get(key, set()) if post_reflected else {"http_request", "http_send"}
+            if state.successful_tool_names.get(args[key]) not in allowed:
                 return False
         try:
             return json.loads(result.content) == json.loads(json.dumps(asdict(finding)))

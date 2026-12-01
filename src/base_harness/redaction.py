@@ -9,6 +9,7 @@ import re
 import secrets
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
+from html.parser import HTMLParser
 from pathlib import PureWindowsPath
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
@@ -167,6 +168,107 @@ _SET_COOKIE_LINE_RE = re.compile(
 )
 _INLINE_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _PATH_SESSION_RE = re.compile(r"(?i)(;(?:jsessionid|sid|session|token)=)([^;/?#]+)")
+class _SensitiveHtmlValueCollector(HTMLParser):
+    """Harvest secrets from named HTML controls without changing raw evidence."""
+
+    def __init__(self, add_secret: Callable[[Any], None], source: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.add_secret = add_secret
+        self.source = source
+        self.line_starts = [0] + [match.end() for match in re.finditer(r"\n", source)]
+        self.sensitive_spans: list[tuple[int, int]] = []
+
+    @staticmethod
+    def _attribute_values(raw_tag: str) -> Iterable[tuple[str, int, int]]:
+        """Yield raw attribute value spans, respecting quoted attribute boundaries."""
+        pos = 1
+        while pos < len(raw_tag) and not raw_tag[pos].isspace() and raw_tag[pos] not in "/> ":
+            pos += 1
+        while pos < len(raw_tag):
+            while pos < len(raw_tag) and raw_tag[pos].isspace():
+                pos += 1
+            if pos >= len(raw_tag) or raw_tag[pos] in "/>":
+                return
+            start = pos
+            while pos < len(raw_tag) and not raw_tag[pos].isspace() and raw_tag[pos] not in "=/>" :
+                pos += 1
+            if start == pos:
+                pos += 1
+                continue
+            name = raw_tag[start:pos].lower()
+            while pos < len(raw_tag) and raw_tag[pos].isspace():
+                pos += 1
+            if pos >= len(raw_tag) or raw_tag[pos] != "=":
+                continue
+            pos += 1
+            while pos < len(raw_tag) and raw_tag[pos].isspace():
+                pos += 1
+            if pos >= len(raw_tag):
+                return
+            quote = raw_tag[pos] if raw_tag[pos] in "\"'" else ""
+            if quote:
+                pos += 1
+                value_start = pos
+                while pos < len(raw_tag) and raw_tag[pos] != quote:
+                    pos += 1
+                value_end = pos
+                if pos < len(raw_tag):
+                    pos += 1
+            else:
+                value_start = pos
+                while pos < len(raw_tag) and not raw_tag[pos].isspace() and raw_tag[pos] != ">":
+                    pos += 1
+                value_end = pos
+            yield name, value_start, value_end
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "input":
+            name_attr, value_attr = "name", "value"
+        elif tag == "meta":
+            name_attr, value_attr = "name", "content"
+        else:
+            return
+        sensitive = any(
+            key in {name_attr, "property"} and is_sensitive_name(value or "")
+            for key, value in attrs
+        )
+        if not sensitive:
+            return
+        for key, value in attrs:
+            if key == value_attr and value:
+                self.add_secret(value)
+        # HTMLParser decodes entities in attributes. Record and mask the exact
+        # source spelling as well, including short values that global harvesting
+        # intentionally ignores to prevent collateral replacements.
+        raw_tag = self.get_starttag_text() or ""
+        line, column = self.getpos()
+        absolute = self.line_starts[line - 1] + column
+        if self.source[absolute:absolute + len(raw_tag)] != raw_tag:
+            return
+        for key, start, end in self._attribute_values(raw_tag):
+            if key == value_attr:
+                raw_value = raw_tag[start:end]
+                if raw_value:
+                    self.add_secret(raw_value)
+                self.sensitive_spans.append((absolute + start, absolute + end))
+
+    def masked_source(self) -> str:
+        source = self.source
+        for start, end in reversed(self.sensitive_spans):
+            source = source[:start] + MASK + source[end:]
+        return source
+
+
+def _sensitive_html_values(
+    text: str, add_secret: Callable[[Any], None], *, mask: bool = False,
+) -> str:
+    if "<" not in text or not any(tag in text.lower() for tag in ("<input", "<meta")):
+        return text
+    parser = _SensitiveHtmlValueCollector(add_secret, text)
+    with suppress(ValueError, RecursionError):
+        parser.feed(text)
+        parser.close()
+    return parser.masked_source() if mask else text
 
 
 def is_sensitive_name(name: str) -> bool:
@@ -336,6 +438,7 @@ def _collect_body_secrets(text: str, add_secret: Callable[[Any], None]) -> None:
         if doc is not None:
             _collect_json_secrets(doc, add_secret)
             return
+    _sensitive_html_values(text, add_secret)
     if "=" in text and "\n" not in text and "<" not in text:
         for key, value in parse_qsl(text, keep_blank_values=True):
             if is_sensitive_name(key):
@@ -440,6 +543,7 @@ def _mask_body_text(text: str, headers: Any, secrets: Sequence[str]) -> str:
             segments.append(item)
         if changed:
             text = "&".join(segments)
+    text = _sensitive_html_values(text, lambda _value: None, mask=True)
     return mask_text(text, secrets)
 
 
