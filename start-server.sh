@@ -3,9 +3,95 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export ARTEX_UI_PORT="${ARTEX_UI_PORT:-3000}"
 export HARNESS_JOBS_PORT="${HARNESS_JOBS_PORT:-8766}"
+export HARNESS_READ_PORT="${HARNESS_READ_PORT:-8765}"
 
-if ! command -v npm >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
+show_ports_only=0
+if [[ "${1:-}" == "--ports" ]]; then
+  show_ports_only=1
+elif (( $# > 0 )); then
+  echo "사용법: $0 [--ports]" >&2
+  exit 1
+fi
+
+if ! command -v node >/dev/null || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
+  echo "UI 서버를 시작하려면 Node.js 22 이상과 npm이 필요합니다." >&2
+  exit 1
+fi
+
+validate_port() {
+  local name="$1"
+  local value="$2"
+  if [[ ! "$value" =~ ^[1-9][0-9]{0,4}$ ]] || (( value > 65535 )); then
+    echo "${name}는 1~65535 사이의 포트여야 합니다." >&2
+    exit 1
+  fi
+}
+
+validate_port "ARTEX_UI_PORT" "$ARTEX_UI_PORT"
+validate_port "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT"
+validate_port "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
+
+if (( ARTEX_UI_PORT == HARNESS_JOBS_PORT )); then
+  echo "ARTEX_UI_PORT와 HARNESS_JOBS_PORT는 서로 다른 포트여야 합니다 ($ARTEX_UI_PORT)." >&2
+  exit 1
+fi
+
+print_ports() {
+  echo "=== 사용 포트 목록 ==="
+  echo "[로컬 서버 (시작)]"
+  echo "  - UI 서버 (Labbit Loop / Artex): 포트 $ARTEX_UI_PORT | http://127.0.0.1:$ARTEX_UI_PORT (ARTEX_UI_PORT)"
+  echo "  - 작업 서버 (작업·제공자 목록): 포트 $HARNESS_JOBS_PORT | http://127.0.0.1:$HARNESS_JOBS_PORT (HARNESS_JOBS_PORT)"
+  echo "[연동 로컬 서버 (별도 실행)]"
+  echo "  - 보관본 조회 서버 (/harness-viewer/): 포트 $HARNESS_READ_PORT | http://127.0.0.1:$HARNESS_READ_PORT (HARNESS_READ_PORT, run-read-server)"
+  echo "[모델 서버 (providers/*.json)]"
+  node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const idRe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const dir = "providers";
+const rows = [];
+if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .sort((a, b) => a.name.localeCompare(b.name, "en"));
+  for (const entry of entries) {
+    const id = entry.name.slice(0, -5);
+    if (id.includes("..") || !idRe.test(id)) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(dir, entry.name), "utf8"));
+      if (!data || typeof data !== "object" || data.schema_version !== "provider-1") continue;
+      if (typeof data.base_url !== "string" || !data.base_url.trim()) continue;
+      const u = new URL(data.base_url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      const port = u.port || (u.protocol === "https:" ? "443" : "80");
+      const origin = u.port ? `${u.protocol}//${u.hostname}:${u.port}` : `${u.protocol}//${u.hostname}`;
+      const model = typeof data.model === "string"
+        ? data.model.replace(/[\r\n\t]+/g, " ").trim()
+        : "";
+      const suffix = model ? ` (model: ${model})` : "";
+      rows.push(`  - ${id}: 포트 ${port} | ${origin}${suffix}`);
+    } catch {
+      // 유효하지 않은 제공자 파일은 건너뛴다.
+    }
+  }
+}
+if (rows.length === 0) {
+  console.log("  - (등록된 모델 서버 없음)");
+} else {
+  for (const row of rows) console.log(row);
+}
+'
+  echo "======================"
+}
+
+if (( show_ports_only )); then
+  print_ports
+  exit 0
+fi
+
+if ! command -v npm >/dev/null; then
   echo "UI 서버를 시작하려면 Node.js 22 이상과 npm이 필요합니다." >&2
   exit 1
 fi
@@ -15,21 +101,23 @@ if ! command -v uv >/dev/null; then
   exit 1
 fi
 
-if [[ ! "$HARNESS_JOBS_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( HARNESS_JOBS_PORT > 65535 )); then
-  echo "HARNESS_JOBS_PORT는 1~65535 사이의 포트여야 합니다." >&2
-  exit 1
-fi
-
-jobs_port_open() {
-  (exec 3<>"/dev/tcp/127.0.0.1/$HARNESS_JOBS_PORT") 2>/dev/null
+port_open() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
 if [[ ! -x artex-web/node_modules/.bin/next ]]; then
   HUSKY=0 npm --prefix artex-web ci --no-audit --no-fund
 fi
 
-if jobs_port_open; then
+print_ports
+
+if port_open "$HARNESS_JOBS_PORT"; then
   echo "작업 서버 포트 $HARNESS_JOBS_PORT가 이미 사용 중입니다. 다른 HARNESS_JOBS_PORT를 지정하세요." >&2
+  exit 1
+fi
+
+if port_open "$ARTEX_UI_PORT"; then
+  echo "UI 서버 포트 $ARTEX_UI_PORT가 이미 사용 중입니다. 다른 ARTEX_UI_PORT를 지정하세요." >&2
   exit 1
 fi
 
@@ -50,7 +138,7 @@ jobs_pid=$!
 pids+=("$jobs_pid")
 
 deadline=$((SECONDS + 30))
-until jobs_port_open; do
+until port_open "$HARNESS_JOBS_PORT"; do
   if ! kill -0 "$jobs_pid" 2>/dev/null || (( SECONDS >= deadline )); then
     echo "작업 서버가 포트 $HARNESS_JOBS_PORT에서 시작되지 않았습니다." >&2
     exit 1
