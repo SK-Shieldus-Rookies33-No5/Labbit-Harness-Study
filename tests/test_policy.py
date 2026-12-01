@@ -244,6 +244,25 @@ def test_xss_post_approval_availability_respects_worker_intent() -> None:
     )
 
 
+def test_xss_post_approval_availability_binds_exact_query() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
+    )
+    guard.set_worker_intent_resolver({"worker-a": "intent-a"}.get)
+    approved = "http://localhost/api/comments?view=one"
+    different = "http://localhost/api/comments?view=two"
+    guard.grant_approval(
+        Approval("RUN-POST-EXACT-a", "http_send", "POST", approved, max_calls=1),
+        intent_id="intent-a",
+    )
+    assert guard.has_available_approval(
+        "http_send", "POST", approved, worker_run_id="worker-a",
+    )
+    assert not guard.has_available_approval(
+        "http_send", "POST", different, worker_run_id="worker-a",
+    )
+
+
 def test_out_of_scope_call_does_not_spend_budget() -> None:
     approval = replace(LOGIN, url="http://*.example.test/login", max_calls=1)
     guard = DefaultPolicyGuard(

@@ -113,7 +113,11 @@ class ApprovalLedger:
                 and (allowed_refs is None or item.approval_ref in allowed_refs)
                 and item.method == method
                 and "*" not in item.url
-                and approval_url_matches(item.url, url)
+                and (
+                    exact_post_preview_url_matches(item.url, url)
+                    if is_exact_query_post_approval(item)
+                    else approval_url_matches(item.url, url)
+                )
                 and (not item.expires_at or datetime.fromisoformat(item.expires_at) > now)
                 and self._used.get(item.approval_ref, 0) < item.max_calls
                 for item in self._approvals
