@@ -314,6 +314,9 @@ def test_bound_grant_does_not_fall_back_to_legacy_unbound_wildcard() -> None:
 
 @pytest.mark.parametrize("tool_name, interactive", [
     ("http_send", True), ("http_proxy", False),
+    ("xss_send_marker_post", True),
+    ("xss_send_planned_post", True),
+    ("xss_browser_probe_post", True),
 ])
 def test_mutating_grants_are_bound_to_worker_intent(
     tool_name: str, interactive: bool,

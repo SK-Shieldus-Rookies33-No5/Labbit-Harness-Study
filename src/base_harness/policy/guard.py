@@ -84,6 +84,8 @@ class DefaultPolicyGuard:
             allowed_refs: frozenset[str] | None = None
             interactive_tool = spec.name in {
                 "http_request", "http_send", "bola_send_normal_post_preview",
+                "xss_send_marker_post", "xss_send_planned_post",
+                "xss_browser_probe_post",
             }
             if name == "approval" and (interactive_tool or spec.name == "http_proxy"):
                 try:
