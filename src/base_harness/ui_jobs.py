@@ -314,6 +314,8 @@ def _provider_summary(
         "timeout_s": raw.get("timeout_s"),
         "temperature": raw.get("temperature"),
         "max_output_tokens": max_output_tokens,
+        "context_window_tokens": raw.get("context_window_tokens"),
+        "context_output_reserve_tokens": raw.get("context_output_reserve_tokens"),
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
     }
@@ -566,6 +568,7 @@ def save_provider(
             "invalid_provider_config",
             "field 'api_key' is forbidden; use 'api_key_env' instead",
         )
+    context_keys = ("context_window_tokens", "context_output_reserve_tokens")
     allowed_keys = {
         "schema_version",
         "base_url",
@@ -574,6 +577,7 @@ def save_provider(
         "timeout_s",
         "temperature",
         "max_output_tokens",
+        *context_keys,
         "reasoning",
         "max_retries",
     }
@@ -604,6 +608,25 @@ def save_provider(
         and not (type(max_output_tokens) is int and max_output_tokens == 0)
     ):
         doc["max_output_tokens"] = max_output_tokens
+
+    # Older clients omit these keys. Explicit null or an empty string clears a field.
+    omitted_context_keys = [key for key in context_keys if key not in payload]
+    if not create_only and omitted_context_keys:
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict):
+                raise ValueError("provider must be a JSON object")
+        except (OSError, ValueError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_provider_config",
+                "existing provider could not be read",
+            ) from exc
+        doc.update({key: existing[key] for key in omitted_context_keys if key in existing})
+    for key in context_keys:
+        value = payload.get(key)
+        if value is not None and value != "":
+            doc[key] = value
 
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(root))
     tmp_path = Path(tmp_name)
@@ -1478,14 +1501,17 @@ class UiJobService:
                 HTTPStatus.BAD_REQUEST, "invalid_identifier", "provider_id string is required"
             )
         body = {k: v for k, v in payload.items() if k != "provider_id"}
-        return save_provider(self._providers_dir, pid, body, create_only=True)
+        with self._lock:
+            return save_provider(self._providers_dir, pid, body, create_only=True)
 
     def update_provider(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = {k: v for k, v in payload.items() if k != "provider_id"}
-        return save_provider(self._providers_dir, provider_id, body, create_only=False)
+        with self._lock:
+            return save_provider(self._providers_dir, provider_id, body, create_only=False)
 
     def delete_provider(self, provider_id: str) -> dict[str, Any]:
-        delete_provider(self._providers_dir, provider_id)
+        with self._lock:
+            delete_provider(self._providers_dir, provider_id)
         return {"deleted": provider_id}
 
     def list_jobs(self) -> dict[str, Any]:

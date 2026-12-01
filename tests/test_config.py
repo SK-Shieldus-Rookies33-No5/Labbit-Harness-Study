@@ -109,6 +109,70 @@ def test_provider_omitted_output_limit_uses_model_default(tmp_path):
     assert ModelConfig().max_output_tokens is None
 
 
+@pytest.mark.parametrize(
+    ("settings", "window", "reserve"),
+    [
+        ({}, None, None),
+        ({"context_window_tokens": None, "context_output_reserve_tokens": None}, None, None),
+        ({"context_window_tokens": 1, "max_output_tokens": 0}, 1, None),
+        (
+            {
+                "context_window_tokens": 8192,
+                "context_output_reserve_tokens": 512,
+                "max_output_tokens": 8191,
+            },
+            8192,
+            512,
+        ),
+    ],
+)
+def test_provider_context_budget_loads(tmp_path, settings, window, reserve):
+    config = load_model_config(
+        _provider_file(tmp_path, {**PROVIDER, **settings}), {"PROVIDER_API_KEY": "test-only"}
+    )
+    assert config.context_window_tokens == window
+    assert config.context_output_reserve_tokens == reserve
+    assert config.max_output_tokens == (settings.get("max_output_tokens") or None)
+
+
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.0, "1024"])
+@pytest.mark.parametrize("field", ["context_window_tokens", "context_output_reserve_tokens"])
+def test_provider_context_budget_rejects_non_positive_integers(tmp_path, field, value):
+    settings = {"context_window_tokens": 8192, field: value}
+    with pytest.raises(ConfigError, match=rf"{field} must be a positive integer"):
+        ModelConfig(**settings)
+    with pytest.raises(ConfigError, match=rf"{field} must be a positive integer"):
+        load_model_config(
+            _provider_file(tmp_path, {**PROVIDER, **settings}), {"PROVIDER_API_KEY": "test-only"}
+        )
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        ({"context_output_reserve_tokens": 1}, "requires context_window_tokens"),
+        ({"context_window_tokens": 8, "context_output_reserve_tokens": 8}, "must be less than"),
+        ({"context_window_tokens": 8, "context_output_reserve_tokens": 9}, "must be less than"),
+        (
+            {
+                "context_window_tokens": 8,
+                "context_output_reserve_tokens": 1,
+                "max_output_tokens": 8,
+            },
+            "must be less than",
+        ),
+        ({"context_window_tokens": 8, "max_output_tokens": 9}, "must be less than"),
+    ],
+)
+def test_provider_context_budget_requires_room_for_input(tmp_path, settings, match):
+    with pytest.raises(ConfigError, match=match):
+        ModelConfig(**settings)
+    with pytest.raises(ConfigError, match=match):
+        load_model_config(
+            _provider_file(tmp_path, {**PROVIDER, **settings}), {"PROVIDER_API_KEY": "test-only"}
+        )
+
+
 def test_provider_reasoning_is_explicit_opt_in(tmp_path):
     path = _provider_file(tmp_path, {**PROVIDER, "reasoning": {"effort": "high"}})
     config = HarnessConfig.from_env(

@@ -1527,6 +1527,79 @@ def test_provider_edit_preserves_validated_environment_name(tmp_path: Path, monk
         service.close()
 
 
+def test_provider_context_budget_round_trips_and_survives_legacy_put(tmp_path: Path) -> None:
+    providers = tmp_path / "providers"
+    path = providers / "sample.json"
+    service = UiJobService(
+        experiments_dir=tmp_path / "experiments",
+        providers_dir=providers,
+        out_dir=tmp_path / "runs",
+    )
+    legacy = {
+        "base_url": "https://provider.example.invalid/v1",
+        "model": "sample",
+        "api_key_env": "EXAMPLE_MODEL_KEY",
+    }
+    window = "context_window_tokens"
+    reserve = "context_output_reserve_tokens"
+    budget = {window: 8192, reserve: 1024}
+    try:
+        with UiJobServer(service, port=0) as server:
+            collection = f"{server.url}/providers"
+            detail = f"{collection}/sample"
+            status, created = _http_json(
+                collection, method="POST", body={"provider_id": "sample", **legacy, **budget}
+            )
+            assert status == 201
+            assert {key: created[key] for key in budget} == budget
+            assert _http_json(detail) == (200, created)
+            assert _http_json(collection) == (200, {"providers": [created], "total": 1})
+
+            edit = {**legacy, "model": "edited"}
+            status, updated = _http_json(detail, method="PUT", body=edit)
+            assert status == 200
+            assert updated["model"] == "edited"
+            assert {key: updated[key] for key in budget} == budget
+            assert _http_json(detail) == (200, updated)
+            saved = path.read_bytes()
+            assert json.loads(saved) == {"schema_version": "provider-1", **edit, **budget}
+
+            for invalid in (
+                {window: True},
+                {window: 0},
+                {window: -1},
+                {reserve: False},
+                {reserve: "1024"},
+                {reserve: 1.5},
+                {reserve: 8192},
+                {"max_output_tokens": 8192},
+                {window: None},
+            ):
+                status, error = _http_json(detail, method="PUT", body={**edit, **invalid})
+                assert status == 400, invalid
+                assert error["error"]["code"] == "invalid_provider_config"
+                assert path.read_bytes() == saved
+
+            status, cleared_reserve = _http_json(detail, method="PUT", body={**edit, reserve: None})
+            assert status == 200
+            assert cleared_reserve[reserve] is None
+            assert cleared_reserve[window] == budget[window]
+            assert json.loads(path.read_bytes()) == {
+                "schema_version": "provider-1",
+                **edit,
+                window: budget[window],
+            }
+
+            status, cleared = _http_json(detail, method="PUT", body={**edit, window: ""})
+            assert status == 200
+            assert cleared[window] is None
+            assert cleared[reserve] is None
+            assert json.loads(path.read_bytes()) == {"schema_version": "provider-1", **edit}
+            assert _http_json(detail) == (200, cleared)
+    finally:
+        service.close()
+
+
 def test_provider_and_full_experiment_crud_roundtrip(tmp_path: Path, monkeypatch) -> None:
     exp_dir = tmp_path / "experiments"
     prov_dir = tmp_path / "providers"

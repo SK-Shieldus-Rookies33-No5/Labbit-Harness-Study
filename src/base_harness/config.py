@@ -71,10 +71,34 @@ class ModelConfig:
     max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
     provider_file: str = field(default="", compare=False)
+    context_window_tokens: int | None = None
+    context_output_reserve_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
             object.__setattr__(self, "max_output_tokens", None)
+
+        window = self.context_window_tokens
+        reserve = self.context_output_reserve_tokens
+        where = f"provider file {self.provider_file!r} " if self.provider_file else ""
+        for key, value in (
+            ("context_window_tokens", window),
+            ("context_output_reserve_tokens", reserve),
+        ):
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ConfigError(f"{where}{key} must be a positive integer")
+        if window is None:
+            if reserve is not None:
+                raise ConfigError(
+                    f"{where}context_output_reserve_tokens requires context_window_tokens"
+                )
+            return
+        effective_reserve = max(reserve or 0, self.max_output_tokens or 0)
+        if effective_reserve >= window:
+            raise ConfigError(
+                f"{where}max(context_output_reserve_tokens, max_output_tokens) "
+                "must be less than context_window_tokens"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +306,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "timeout_s",
         "temperature",
         "max_output_tokens",
+        "context_window_tokens",
+        "context_output_reserve_tokens",
         "reasoning",
         "max_retries",
     }
@@ -394,6 +420,8 @@ def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> Mod
         ),
         api_key_env=api_key_env,
         provider_file=source,
+        context_window_tokens=document.get("context_window_tokens"),
+        context_output_reserve_tokens=document.get("context_output_reserve_tokens"),
     )
 
 
