@@ -215,6 +215,35 @@ def test_xss_post_approval_availability_check_does_not_spend_budget() -> None:
     assert not guard.has_available_approval("http_send", "POST", target)
 
 
+def test_xss_post_approval_availability_respects_worker_intent() -> None:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
+    )
+    guard.set_worker_intent_resolver({"worker-a": "intent-a", "worker-b": "intent-b"}.get)
+    target = "http://localhost/api/comments"
+    guard.grant_approval(
+        Approval("POST-A", "http_send", "POST", target, max_calls=1),
+        intent_id="intent-a",
+    )
+    assert not guard.has_available_approval("http_send", "POST", target)
+    assert guard.has_available_approval(
+        "http_send", "POST", target, worker_run_id="worker-a",
+    )
+    assert not guard.has_available_approval(
+        "http_send", "POST", target, worker_run_id="worker-b",
+    )
+    send = ToolSpec(
+        "http_send", "send", {"type": "object"}, lambda args, ctx: "",
+        mutating=True, url_params=("url",),
+    )
+    assert guard.check(
+        send, {"url": target, "method": "POST"}, worker_run_id="worker-a",
+    ).allowed
+    assert not guard.has_available_approval(
+        "http_send", "POST", target, worker_run_id="worker-a",
+    )
+
+
 def test_out_of_scope_call_does_not_spend_budget() -> None:
     approval = replace(LOGIN, url="http://*.example.test/login", max_calls=1)
     guard = DefaultPolicyGuard(

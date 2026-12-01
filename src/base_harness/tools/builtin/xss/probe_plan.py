@@ -543,7 +543,7 @@ def xss_probe_plan_tool(
     *,
     repeat_safe_targets: tuple[str, ...] = (),
     stored_write_targets: tuple[str, ...] = (),
-    stored_write_target_check: Callable[[str, str], bool] | None = None,
+    stored_write_target_check: Callable[[str, str, str], bool] | None = None,
     linked_repeat_safe_target_check: Callable[[str], bool] | None = None,
     id_factory: Callable[[], str] = lambda: uuid4().hex,
 ) -> ToolSpec:
@@ -619,7 +619,7 @@ def xss_probe_plan_tool(
             )
         try:
             dynamically_allowed = (
-                stored_write_target_check(write_url, write_method)
+                stored_write_target_check(write_url, write_method, context.run_id)
                 if stored_write_target_check is not None else False
             )
         except (TypeError, ValueError):

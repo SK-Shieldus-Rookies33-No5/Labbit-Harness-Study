@@ -2605,10 +2605,10 @@ class Harness:
                 xss_live_browser=xss_browser is not None,
                 xss_browser_policy=xss_browser[0] if xss_browser else None,
                 xss_browser_observer=xss_browser[1] if xss_browser else None,
-                xss_stored_write_target_check=lambda url, method: (
+                xss_stored_write_target_check=lambda url, method, worker_run_id: (
                     run_guard.has_available_approval(
                         "http_send" if method == "POST" else "xss_stored_get_write",
-                        method, url,
+                        method, url, worker_run_id=worker_run_id,
                     )
                 ),
                 file_download_profile=self._config.file_download_profile,

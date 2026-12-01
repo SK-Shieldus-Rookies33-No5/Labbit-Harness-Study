@@ -143,7 +143,7 @@ def default_tools(
     xss_browser_policy: PolicyConfig | None = None,
     xss_browser_observer: BrowserObserver | None = None,
     xss_repeat_safe_target_check: Callable[[str], bool] | None = None,
-    xss_stored_write_target_check: Callable[[str, str], bool] | None = None,
+    xss_stored_write_target_check: Callable[[str, str, str], bool] | None = None,
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,

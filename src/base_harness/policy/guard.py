@@ -50,9 +50,30 @@ class DefaultPolicyGuard:
         self._ledger.grant(approval)
         self.grant_http_permission(approval, intent_id=intent_id)
 
-    def has_available_approval(self, tool: str, method: str, url: str) -> bool:
+    def has_available_approval(
+        self, tool: str, method: str, url: str, *, worker_run_id: str = "",
+    ) -> bool:
         """Check an exact write approval without consuming its allowance."""
-        return self._ledger.has_available(tool, method, url)
+        with self._permission_lock:
+            matching = tuple(
+                item for item in self._http_permissions
+                if item.tool == tool and item.method == method
+                and interactive_permission_url_matches(item, tool, url)
+            )
+            if any(item.approval_ref in self._permission_intents for item in matching):
+                intent_id = (
+                    self._worker_intent_resolver(worker_run_id)
+                    if worker_run_id and self._worker_intent_resolver else None
+                )
+                allowed_refs = frozenset(
+                    item.approval_ref for item in matching
+                    if intent_id and self._permission_intents.get(item.approval_ref) == intent_id
+                )
+            else:
+                allowed_refs = None
+        return self._ledger.has_available(
+            tool, method, url, allowed_refs=allowed_refs,
+        )
 
     def set_worker_intent_resolver(
         self, resolver: Callable[[str], str | None],
