@@ -53,6 +53,10 @@ def xss_workflow_issue(
         selected = set(original.tools)
         if not selected.intersection(_VERIFICATION_TOOLS):
             continue
+        if original.profile_id != "xss_proof":
+            return original.id, "xss_profile_required", (
+                "XSS proof intent requires the xss_proof worker profile."
+            )
         candidate = next(
             (
                 value for value in state.input_candidates

@@ -1382,7 +1382,7 @@ def test_unadvertised_tool_is_blocked_and_allowed_tool_still_passes_policy(tmp_p
     assert "status=ok" in blocked[2]
 
 
-def test_plan_profile_narrows_tools_and_appends_skill(tmp_path, monkeypatch):
+def test_plan_profile_rejects_excluded_tool_and_appends_skill(tmp_path, monkeypatch):
     from base_harness import worker_profiles
 
     profile_dir = tmp_path / "profiles" / "workers"
@@ -1403,14 +1403,60 @@ def test_plan_profile_narrows_tools_and_appends_skill(tmp_path, monkeypatch):
     executed = []
     model = ScriptedClient([text("done")])
     harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    with pytest.raises(PlannerError, match="tools not allowed by profile reader.*other"):
+        planner().parse(
+            "check", json.dumps({"tasks": [task(tools=["read", "other"], profile_id="reader")]})
+        )
+    assert not model.calls and not executed
     plan = planner().parse(
-        "check", json.dumps({"tasks": [task(tools=["read", "other"], profile_id="reader")]})
+        "check", json.dumps({"tasks": [task(tools=["read"], profile_id="reader")]})
     )
     assert harness.run_plan(plan).completed
     messages, schemas = model.calls[0]
     assert "Specialist for first" in messages[0].content
     assert "Read only the assigned evidence." in messages[0].content
     assert [s["function"]["name"] for s in schemas] == ["read"]
+
+
+def test_xss_proof_intent_selects_specialist_profile():
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    registry.register(ToolSpec(
+        "xss_verify_reflected", "Verify XSS", {"type": "object"}, lambda _a, _c: "ok"
+    ))
+    registry.register(ToolSpec(
+        "xss_discover_inputs", "Discover XSS inputs", {"type": "object"}, lambda _a, _c: "ok"
+    ))
+    base = {
+        "action": "continue", "summary": "verify one XSS input",
+        "intents": [task(tools=["xss_verify_reflected"])],
+    }
+    plan = Planner(ScriptedClient([]), registry)
+    with pytest.raises(PlannerError, match="requires profile xss_proof"):
+        plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
+    base["intents"][0]["profile_id"] = "xss_proof"
+    proof = plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
+    assert proof.intents[0].profile_id == "xss_proof"
+    base["intents"][0]["profile_id"] = "file_download_proof"
+    with pytest.raises(PlannerError, match="tools not allowed by profile"):
+        plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
+    base["intents"][0]["profile_id"] = "general"
+    base["intents"][0]["tools"] = ["xss_discover_inputs"]
+    discovery = plan.parse_decision(ObjectiveSpec("Discover XSS inputs"), json.dumps(base))
+    assert discovery.intents[0].profile_id == "general"
+
+
+def test_xss_proof_task_selects_specialist_profile():
+    registry = ToolRegistry()
+    registry.register(ToolSpec(
+        "xss_verify_reflected", "Verify XSS", {"type": "object"}, lambda _a, _c: "ok"
+    ))
+    plan = Planner(ScriptedClient([]), registry)
+    data = {"tasks": [task(tools=["xss_verify_reflected"])]}
+    with pytest.raises(PlannerError, match="requires profile xss_proof"):
+        plan.parse("Check XSS", json.dumps(data))
+    data["tasks"][0]["profile_id"] = "xss_proof"
+    assert plan.parse("Check XSS", json.dumps(data)).tasks[0].profile_id == "xss_proof"
 
 
 @pytest.mark.parametrize(

@@ -29,6 +29,7 @@ def _case(location: str = "form_body") -> tuple[ObjectiveSpec, ExplorationState,
     intent = IntentTask(
         id="check-post", intent="Check POST q", task="Check reflected XSS",
         instructions="Use observed form", target=TARGET, candidate_id=candidate.candidate_id,
+        profile_id="xss_proof",
         tools=(
             "http_send", "xss_probe_plan", "xss_send_planned_post",
             "xss_browser_probe_post", "xss_verify_reflected",
@@ -58,6 +59,12 @@ def test_reflected_form_post_needs_four_single_call_permissions() -> None:
     requests[1] = {**requests[1], "max_calls": 2}
     bad = replace(decision, permission_requests=tuple(requests))
     assert xss_workflow_issue(spec, bad, state=state)[1] == "xss_post_approval_missing"
+
+
+def test_reflected_post_requires_xss_proof_profile_before_permission() -> None:
+    spec, state, decision = _case()
+    general = replace(decision, intents=(replace(decision.intents[0], profile_id="general"),))
+    assert xss_workflow_issue(spec, general, state=state)[1] == "xss_profile_required"
 
 
 def test_json_post_does_not_claim_original_browser_document_proof() -> None:

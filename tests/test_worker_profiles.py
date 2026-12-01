@@ -78,6 +78,17 @@ def test_file_download_profile_loads_skill_and_limits_tools():
     assert "file_download_verify" in instructions
 
 
+def test_xss_proof_profile_matches_planned_post_tools():
+    profile = worker_profiles.select_profile("xss_proof")
+    post = (
+        "http_request", "http_send", "xss_send_marker_post", "xss_probe_plan",
+        "xss_send_planned_post", "xss_browser_probe_post", "xss_verify_reflected",
+    )
+    assert profile.tools_for(post) == post
+    assert not ({"xss_stored_get_write", "xss_canary_transfer", "xss_goal_navigation"}
+                & set(profile.allowed_tools or ()))
+
+
 def test_ordered_skills_are_cwd_independent(
     roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

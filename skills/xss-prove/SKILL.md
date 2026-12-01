@@ -11,7 +11,7 @@ description: Discover XSS input candidates on an authorized web target and verif
 
 - 이 워커에서 성공한 `http_request` 응답을 기준으로 `xss_discover_inputs`(query·JSON·폼·링크 이름), `xss_js_discover_inputs`(저장된 JavaScript와 인라인 스크립트의 query 이름), `xss_surface_map`(같은 실행의 HTTP·HTML·정적 JS 후보 중복 제거와 순위, 호출 ID 최대 10개)을 쓴다. 세 도구 모두 요청을 보내지 않고 판정하지 않는다.
 - `xss_reflection_context`는 이미 저장된 HTML 응답에서 무해한 마커의 위치를 분류한다. 반사는 관찰일 뿐 실행 근거가 아니며 판정은 `REVIEW`로 남는다.
-- 후보나 surface map 순위는 프로브 권한이 아니다. GET도 상태를 바꿀 수 있으므로 반복 안전성이 확인되지 않은 GET은 프로브하지 않고 `REVIEW`로 남긴다. 상태를 바꾸는 GET은 전용 승인 도구로만 보낸다.
+- 후보나 surface map 순위는 프로브 권한이 아니다. GET도 상태를 바꿀 수 있으므로 반복 안전성이 확인되지 않은 GET은 프로브하지 않고 `REVIEW`로 남긴다. 상태를 바꾸는 GET 쓰기는 일반 계획 워커의 도구가 아니므로 여기서는 `REVIEW`로 남긴다.
 - 플래너가 `candidate_id`를 지정했으면 그 후보 하나만 다룬다. 이전 워커의 호출 ID는 출처 참조일 뿐 이 워커의 도구에 근거로 넘길 수 없다. 한 후보의 `PASS`나 `REVIEW`는 다른 후보를 막거나 대신하지 않는다.
 
 ## 반사형·DOM형 GET 검증 순서
@@ -26,19 +26,22 @@ description: Discover XSS input candidates on an authorized web target and verif
 
 여러 구문을 시도할 때는 구문마다 프로브 GET → 브라우저 관찰 → 검증을 반복하고, 연결된 첫 `FAIL`에서 그 입력의 추가 구문 시험을 멈춘다. 브라우저 자체가 오류를 반환하면 다음 구문을 이어서 보내지 않는다.
 
+## 반사형 폼 POST 검증 순서
+
+POST 입력은 관찰된 원본 폼과 별개의 정확한 POST 승인 없이는 보내지 않는다. 같은 워커에서 폼 GET → `xss_send_marker_post` → `xss_probe_plan` → `xss_send_planned_post` → 기준·프로브 각각의 `xss_browser_probe_post` → `xss_verify_reflected` 순서로 진행한다. 이미 승인받고 캡처한 POST 마커 요청이 있으면 `http_send`를 기준 요청으로 쓸 수 있다. 각 POST 전송과 두 브라우저 POST 이동에는 정확한 경로의 1회 승인을 따로 요청한다. CSRF 값과 숨은 폼 필드는 모델 인자로 복사하지 않는다. JSON POST 응답은 원본 브라우저 문서로 재생할 수 없으므로 이 경로로 `FAIL`을 주장하지 않는다.
+
 ## 저장형 검증 순서
 
-- 저장형 쓰기는 운영자가 선언한 쓰기 대상과 정확한 URL·호출 횟수 승인이 있을 때만 진행한다. 상태를 바꾸는 GET 쓰기는 `xss_stored_get_write`로 정확히 한 번 보낸다. `xss_probe_plan`의 `stored` 모드는 `max_probes` 1, `core`만 허용하며 `stored_write_url`과 기준 조회가 필요하다.
-- HTTP 순서는 **변경 전 조회 → 승인된 쓰기 → 변경 후 조회**다. 닉네임 사례는 `xss_browser_observe`(같은 출처 표시 페이지, 쓰기·조회 ID, `probe_id`, 조회에 쓴 `auth_context_id`) → `xss_verify_stored`(`baseline_call_id`, `write_call_id`, `read_call_id`, `observation_call_id`)를 쓴다. 그 밖의 같은 출처 표시 경로는 `xss_browser_observe_stored_generic` → `xss_verify_stored_generic`에 `baseline_call_id`, `write_call_id`, `read_call_id`, `probe_id`, `display_url`을 전달한다.
+- 저장형 쓰기는 운영자가 선언한 쓰기 대상과 정확한 URL·호출 횟수 승인이 있을 때만 진행한다. 이 계획 워커에서 지원하는 쓰기는 승인된 POST `http_send`이며, 변경 전·후 표시 경로 GET을 별도로 승인받아야 한다. `xss_probe_plan`의 `stored` 모드는 `max_probes` 1, `core`만 허용하며 `stored_write_url`과 기준 조회가 필요하다.
+- HTTP 순서는 **변경 전 조회 → 승인된 POST 쓰기 → 변경 후 조회**다. 닉네임 JSON 계정 경로는 `xss_browser_observe` → `xss_verify_stored`로 연결한다. 그 밖의 같은 출처 표시 경로에는 `xss_browser_observe_stored_generic` → `xss_verify_stored_generic`을 사용하고 `baseline_call_id`, `write_call_id`, `read_call_id`, `probe_id`, `display_url`을 연결한다.
 - 표시 경로가 반복 안전으로 선언되지 않았으면 브라우저 재방문을 하지 않는다. HTTP 체인만으로는 `REVIEW`다.
+- 상태 변경 GET의 정확 URL 쓰기, 카나리 전송, 목표 경로 이동은 별도 운영자 설정을 받는 CLI 예제 경로다. 이 계획 워커가 사용할 수 있는 도구로 간주하지 않는다.
 
 ## FAIL 이후 선택 시험
 
 같은 실행에서 검증된 반사형·DOM형 `FAIL`이 있고 작업에 해당 시험이 지정된 경우에만 진행한다. 결과는 XSS 판정과 분리해 기록하고 판정을 바꾸지 않는다.
 
 - `xss_capability_plan` → 계획된 사례별 `http_request` → `xss_browser_probe` → `xss_capability_summary`: 최대 5개의 고정 구문·DOM 접근·읽기 가능 쿠키 존재 확인. 결과는 `OBSERVED / NOT_OBSERVED / INCONCLUSIVE`다.
-- `xss_canary_transfer`: 합성 쿠키의 전송 **시도**를 로컬 차단 지점에서 관찰한다. 실제 수신이나 세션 쿠키 탈취가 아니며 `HttpOnly` 여부도 알 수 없다.
-- `xss_goal_navigation`: 고정된 같은 출처 경로 하나로의 이동을 기준 화면과 비교한다. 목표 페이지 본문·플래그·쿠키 값은 수집하지 않는다.
 
 `NOT_OBSERVED`는 XSS `PASS`가 아니다. `xss_browser_fixture`는 오프라인 테스트의 합성 값이므로 실제 대상 판정의 근거로 쓰지 않는다.
 

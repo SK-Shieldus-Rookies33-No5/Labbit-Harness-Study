@@ -1234,12 +1234,22 @@ def validate_decision_payload(
             raise error_cls("document intent input count does not match profile")
         if item.profile_id not in snapshot.profiles:
             raise error_cls("unknown worker profile")
-        if item.tools and snapshot.profiles[item.profile_id].allowed_tools == ():
+        profile = snapshot.profiles[item.profile_id]
+        if item.tools and profile.allowed_tools == ():
             raise error_cls("profile requires tools=[]")
         if any(type(v) is not int for v in (item.max_steps, item.max_tool_calls)):
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):
             raise error_cls(f"unknown tool in intent {item.id}")
+        rejected = set(item.tools) - set(profile.tools_for(item.tools))
+        if rejected:
+            raise error_cls(
+                f"tools not allowed by profile {item.profile_id} in intent {item.id}: "
+                + ", ".join(sorted(rejected))
+            )
+        if any(name.startswith("xss_verify_") for name in item.tools) \
+                and item.profile_id != "xss_proof":
+            raise error_cls(f"XSS proof intent {item.id} requires profile xss_proof")
         if item.candidate_id and item.candidate_id not in {
             candidate.candidate_id for candidate in state.input_candidates
         }:

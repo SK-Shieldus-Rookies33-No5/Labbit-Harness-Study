@@ -609,12 +609,22 @@ class Planner:
         for task in tasks:
             if task.profile_id not in self.snapshot.profiles:
                 raise PlannerError("unknown worker profile")
-            if task.tools and self.snapshot.profiles[task.profile_id].allowed_tools == ():
+            profile = self.snapshot.profiles[task.profile_id]
+            if task.tools and profile.allowed_tools == ():
                 raise PlannerError("profile requires tools=[]")
             if any(type(v) is not int for v in (task.max_steps, task.max_tool_calls)):
                 raise PlannerError("task budgets must be integers")
             if any(self._catalog.get(name) is None for name in task.tools):
                 raise PlannerError(f"unknown tool in task {task.id}")
+            rejected = set(task.tools) - set(profile.tools_for(task.tools))
+            if rejected:
+                raise PlannerError(
+                    f"tools not allowed by profile {task.profile_id} in task {task.id}: "
+                    + ", ".join(sorted(rejected))
+                )
+            if any(name.startswith("xss_verify_") for name in task.tools) \
+                    and task.profile_id != "xss_proof":
+                raise PlannerError(f"XSS proof task {task.id} requires profile xss_proof")
         if sum(t.max_steps for t in tasks) > self._limits.max_total_steps:
             raise PlannerError("plan exceeds total step budget")
         if sum(t.max_tool_calls for t in tasks) > self._limits.max_total_tool_calls:
