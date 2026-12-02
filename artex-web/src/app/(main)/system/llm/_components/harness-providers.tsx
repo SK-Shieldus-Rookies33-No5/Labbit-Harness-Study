@@ -72,7 +72,12 @@ function ProviderKeySheet({ provider, onSaved }: { provider: HarnessProviderSumm
         body: JSON.stringify({ api_key: key }),
       });
       if (!response.ok) {
-        setError("API 키를 적용하지 못했습니다. 입력값과 작업 서버 연결을 확인하세요.");
+        const result = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
+        setError(result?.error?.code === "invalid_api_key"
+          ? "API 키는 빈 값 없이 인쇄 가능한 영문 ASCII 문자로 입력하세요. 최대 4096바이트입니다."
+          : result?.error?.code === "not_found"
+            ? "UI 서버가 API 키 경로를 지원하지 않습니다. UI 서버를 다시 시작하세요."
+            : `API 키를 적용하지 못했습니다 (HTTP ${response.status}). 작업 서버 연결을 확인하세요.`);
         return;
       }
       if (keyInput.current) keyInput.current.value = "";
@@ -93,7 +98,7 @@ function ProviderKeySheet({ provider, onSaved }: { provider: HarnessProviderSumm
         method: "DELETE", credentials: "omit", cache: "no-store",
       });
       if (!response.ok) {
-        setError("서버에 입력한 API 키를 지우지 못했습니다.");
+        setError(`서버에 입력한 API 키를 지우지 못했습니다 (HTTP ${response.status}).`);
         return;
       }
       if (keyInput.current) keyInput.current.value = "";

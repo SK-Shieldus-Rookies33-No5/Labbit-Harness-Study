@@ -67,6 +67,7 @@ const HARNESS_GET_ROUTES = [
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown)$`),
 ];
 const HARNESS_START_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/start$`);
+const HARNESS_PROVIDER_KEY_ROUTE = new RegExp(`^/providers/${HARNESS_SAFE_ID}/key$`);
 const HARNESS_CANCEL_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/cancel$`);
 const HARNESS_ANALYSIS_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/documents/d(?:0[1-9]|1[0-9]|20)/analyze$`);
 const HARNESS_POST_ROUTES = [
@@ -79,8 +80,8 @@ const HARNESS_POST_ROUTES = [
   HARNESS_CANCEL_ROUTE,
   HARNESS_ANALYSIS_ROUTE,
 ];
-const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
-const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
+const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
+const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
 const MAX_HARNESS_BODY_BYTES = 65_536;
 const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
 const MAX_HARNESS_ANALYSIS_BYTES = 1024;
