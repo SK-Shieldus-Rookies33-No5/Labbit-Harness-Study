@@ -523,7 +523,10 @@ export function HarnessJobsPanel({
                   </dl>
                 </div>
               )}
+            </div>
+          )}
 
+          <div className="grid gap-3">
               <div className="grid gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
                 <div className="grid gap-1 sm:max-w-lg">
                   <label htmlFor="harness-run-api-key" className="text-sm font-medium">LLM API 키 (선택)</label>
@@ -540,6 +543,9 @@ export function HarnessJobsPanel({
                   <p className="text-xs text-muted-foreground">
                     선택한 LLM 제공자의 이번 실행에만 사용합니다. 입력값은 점검 설정과 실행 기록에 저장되지 않습니다.
                   </p>
+                  {!selectedJob && (
+                    <p className="text-xs text-muted-foreground">먼저 새 점검 설정을 저장하거나 기존 설정을 선택해 주세요.</p>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
@@ -598,8 +604,7 @@ export function HarnessJobsPanel({
                 start
               />
               {attachmentError && <p role="alert" className="text-sm text-destructive">{attachmentError}</p>}
-            </div>
-          )}
+          </div>
 
           {flow.phase === "uncertain" && (
             <Alert variant="destructive">
