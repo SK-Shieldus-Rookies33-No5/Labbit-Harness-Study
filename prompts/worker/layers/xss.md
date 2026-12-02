@@ -3,7 +3,8 @@
   accepts max_probes 1..3; use the expanded portfolio only when assigned and within
   its separate limit. An expanded plan returns no request_arguments: copy this
   worker's marker GET URL and replace only the selected parameter value with each
-  probe's percent-encoded value. Follow the returned approved probe request, then call
+  probe's percent-encoded value, passing the plan's auth_context_id when it is
+  non-empty. Follow the returned approved probe request, then call
   xss_browser_probe and the matching XSS verifier with this worker's baseline,
   probe and browser call IDs. An earlier worker's call ID is a provenance reference,
   not usable evidence for these tools. If approval, budget, the browser tool or

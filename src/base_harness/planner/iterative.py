@@ -33,6 +33,7 @@ from base_harness.context_compaction import (
     input_token_budget,
     project_conversation,
 )
+from base_harness.coverage import bola_scope, planner_ledger
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import (
     ModelContextLimitError,
@@ -139,6 +140,35 @@ def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError])
         raise error_cls(f"malformed plan JSON: {exc}") from exc
 
 
+# complete/abort must carry proposed_outcome. Kept in the schema the planner reads (the
+# providers get only a json_object hint, never this schema as strict structured output) and
+# enforced by the validator, whose error names the field and its allowed values.
+_TERMINAL_OUTCOME_RULE: dict[str, Any] = {
+    "if": {
+        "required": ["action"],
+        "properties": {
+            "action": {"enum": [PlannerAction.COMPLETE.value, PlannerAction.ABORT.value]}
+        },
+    },
+    "then": {"required": ["proposed_outcome"]},
+}
+_MISSING_TERMINAL_OUTCOME = (
+    "invalid decision at $: a complete or abort decision requires proposed_outcome: "
+    "\"achieved\" or \"incomplete\""
+)
+
+
+def _schema_error_message(error: Any) -> str:
+    if error.validator == "required" and "then" in error.absolute_schema_path \
+            and "'proposed_outcome'" in error.message:
+        return _MISSING_TERMINAL_OUTCOME
+    return (
+        "invalid decision at "
+        f"{'.'.join(map(str, error.absolute_path)) or '$'}: "
+        f"{error.message[:_ERROR_DETAIL_CHARS]}"
+    )
+
+
 def permission_tools_text() -> str:
     """Planner prose list of PERMISSION_REQUEST_TOOLS, sorted, for {{permission_tools}}."""
     *head, last = sorted(PERMISSION_REQUEST_TOOLS)
@@ -166,6 +196,8 @@ def decision_schema(
         "type": "object",
         "additionalProperties": False,
         "required": ["action", "summary", "intents"],
+        # A terminal decision must state its outcome; continue may not (checked semantically).
+        "allOf": [_TERMINAL_OUTCOME_RULE],
         "properties": {
             "action": {"type": "string", "enum": [a.value for a in PlannerAction]},
             "summary": _NONBLANK_TEXT,
@@ -336,9 +368,52 @@ def _prior_work_uses(
     return any(tool(record.action) for record in state.activity)
 
 
+def _coverage_status(ledger: Any, state: ExplorationState) -> dict[str, Any]:
+    """What the BOLA coverage ledger still holds open, for a run that declares coverage.
+
+    Every open unit names one member candidate so the planner can delegate it, and every gap
+    names the URL to act on when there is one (an HTML document or script to inventory)."""
+    candidates = {candidate.candidate_id: candidate for candidate in state.bola_candidates}
+    open_units = ledger.open_units()
+    return {
+        "check": "bola",
+        "methods": ["GET"],
+        "closed_unit_count": sum(unit.state == "review" for unit in ledger.units),
+        "out_of_scope_count": sum(unit.state == "out_of_scope" for unit in ledger.units),
+        "open_units": [
+            {
+                "unit_id": unit.unit_id,
+                "method": unit.method,
+                "url": unit.url,
+                "query_keys": list(unit.query_keys),
+                "reason": unit.reason,
+                # Prefer a member with a captured request: it can start a case.
+                "candidate_id": min(
+                    unit.candidate_ids,
+                    key=lambda item: candidates[item].source_kind == "javascript",
+                ),
+                "candidate_count": len(unit.candidate_ids),
+            }
+            for unit in open_units[:50]
+        ],
+        "open_unit_omitted_count": max(0, len(open_units) - 50),
+        "gaps": [
+            {"gap_id": gap.unit_id, "reason": gap.reason, "detail": gap.detail, "url": gap.url}
+            for gap in ledger.gaps[:50]
+        ],
+        "gap_omitted_count": max(0, len(ledger.gaps) - 50),
+    }
+
+
 def _bola_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
     return bool(
-        bola_assessment_active(state, spec.objective)
+        bola_scope(spec) is not None
+        or bola_assessment_active(state, spec.objective)
+        or _prior_work_uses(
+            state,
+            profiles=frozenset({"bola_idor"}),
+            tool=lambda name: name.startswith("bola_"),
+        )
         or state.bola_candidates
         or inventory_gaps(state, spec.objective)
         or any(effective_inventory_partial_counts(state))
@@ -351,9 +426,21 @@ def _bola_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
     )
 
 
-def _xss_guidance_active(state: ExplorationState) -> bool:
+# Spelled-out XSS in the objective; "XSS" needs word boundaries ("XSSI" is not XSS).
+_XSS_OBJECTIVE = re.compile(
+    r"(?<![A-Za-z0-9])XSS(?![A-Za-z0-9])|cross[\s_-]*site[\s_-]*scripting"
+    r"|(?:교차|크로스)\s*사이트\s*스크립팅",
+    re.I,
+)
+
+
+def _xss_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
     return bool(
-        state.input_candidates
+        spec.metadata.get("goal_kind") == "xss_execution"
+        or spec.metadata.get("xss_browser") == "enabled"
+        or any(rule.producer == "xss_verifier" for rule in spec.criteria.rules)
+        or _XSS_OBJECTIVE.search(spec.objective)
+        or state.input_candidates
         or state.candidate_assessments
         or any(
             intent.candidate_id
@@ -370,7 +457,8 @@ def _xss_guidance_active(state: ExplorationState) -> bool:
 
 # Same word-boundary approach as bola_assessment_active, plus the Korean spellings.
 _SQLI_OBJECTIVE = re.compile(
-    r"(?<![A-Za-z0-9])(?:SQLi|SQL[\s_-]*injections?)(?![A-Za-z0-9])|(?<![A-Za-z0-9])SQL\s*(?:인젝션|삽입)",
+    r"(?<![A-Za-z0-9])(?:SQLi|SQL[\s_-]*injections?)(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])SQL\s*(?:인젝션|삽입|주입|注入|インジェクション)",
     re.I,
 )
 
@@ -388,8 +476,12 @@ def _sqli_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
 # Structured marker set by run_plan/ui_jobs when the experiment configures file_download.
 FILE_DOWNLOAD_METADATA_KEY = "file_download"
 FILE_DOWNLOAD_METADATA_VALUE = "configured"
+# A bare "download ... file" verb phrase is not a signal; the named check or its attack is.
 _FILE_DOWNLOAD_OBJECTIVE = re.compile(
-    r"(?<![A-Za-z0-9])file[\s_-]*downloads?(?![A-Za-z0-9])|파일\s*다운로드", re.I,
+    r"(?<![A-Za-z0-9])(?:file|attachment)[\s_-]*downloads?(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])(?:path|directory)[\s_-]*traversal(?![A-Za-z0-9])"
+    r"|(?:파일|첨부)\s*(?:파일\s*)?다운로드|(?:경로|디렉터리|디렉토리)\s*(?:조작|순회)",
+    re.I,
 )
 
 
@@ -530,7 +622,13 @@ def build_decision_messages(
         for candidate in input_candidates
         if candidate["candidate_id"] in latest_assessments
     ]
-    selected_bola = candidate_attempts(state)
+    # Declared BOLA coverage: a candidate is done when its route unit is closed in the ledger,
+    # the function the engine settles on. `coverage_ledger` is None for every other run.
+    coverage_ledger = planner_ledger(spec, state)
+    closed_bola = (
+        frozenset() if coverage_ledger is None else coverage_ledger.closed_candidate_ids()
+    )
+    selected_bola = candidate_attempts(state) if coverage_ledger is None else {}
     rejected_bola = rejected_same_source_ids(state)
     mismatched_bola = candidate_route_mismatches(state)
     bola_candidates = [
@@ -550,8 +648,9 @@ def build_decision_messages(
             "evidence_stage": (
                 "verifier_recorded"
                 if candidate.candidate_id in selected_bola
+                or candidate.candidate_id in closed_bola
                 else "object_get_attempted_review"
-                if get_read_investigated(candidate, state)
+                if coverage_ledger is None and get_read_investigated(candidate, state)
                 else "approved_own_detail_captured"
                 if approved_discovery_get_source_ready(
                     candidate, bola_discovery_registry
@@ -571,6 +670,11 @@ def build_decision_messages(
                 and selected_bola[candidate.candidate_id].tool_error_count
                 else "attempted"
                 if candidate.candidate_id in selected_bola
+                or candidate.candidate_id in closed_bola
+                else "out_of_scope"
+                if coverage_ledger is not None and candidate.method != "GET"
+                else "unassessed"
+                if coverage_ledger is not None
                 else "blocked_route_mismatch"
                 if mismatched_bola.get(candidate.candidate_id, 0) >= 2
                 else "skipped_review"
@@ -588,12 +692,12 @@ def build_decision_messages(
     # route hint stays in bola_candidates as unassessed; listing it in the
     # dispatch queue prompted the model to spend workers on empty captures.
     distinct_queue = tuple(candidate for candidate in distinct_bola_candidates(
-        state, limit=len(state.bola_candidates),
+        state, limit=len(state.bola_candidates), ledger=coverage_ledger,
     ) if (candidate.source_kind != "javascript"
           or approved_discovery_get_source_ready(
               candidate, bola_discovery_registry
           )))[:3]
-    bola_js_gaps = inventory_gaps(state, spec.objective)
+    bola_js_gaps = inventory_gaps(state, spec.objective, declared=coverage_ledger is not None)
     prior_summaries = []
     incomplete_ids = frozenset(_blocking_incomplete(state))
     for summary, partial_count in zip(
@@ -689,7 +793,7 @@ def build_decision_messages(
             for intent_id, worker_id, transaction_id, url in bola_js_gaps[:50]
         ],
         "bola_inventory_gap_omitted_count": max(0, len(bola_js_gaps) - 50),
-        "findings": to_jsonable(state.findings),
+        "findings": _planner_findings(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
         "failed_candidates": failed_candidates,
         "candidate_guidance": (
@@ -703,10 +807,16 @@ def build_decision_messages(
             "no_progress_rounds": state.no_progress_rounds,
         },
     }
+    if coverage_ledger is not None:
+        user_payload["coverage_status"] = _coverage_status(coverage_ledger, state)
     # Domain guidance rides in the user payload so messages[0] stays fixed for the run.
     if _bola_guidance_active(spec, state):
         user_payload["bola_guidance"] = load_prompt("planner/bola_guidance.md")
-    if _xss_guidance_active(state):
+    if coverage_ledger is not None:
+        user_payload["bola_coverage_guidance"] = load_prompt(
+            "planner/bola_coverage_guidance.md"
+        )
+    if _xss_guidance_active(spec, state):
         user_payload["xss_guidance"] = load_prompt("planner/xss_guidance.md")
     if _sqli_guidance_active(spec, state):
         user_payload["sqli_guidance"] = load_prompt("planner/sqli_guidance.md")
@@ -772,8 +882,40 @@ def _summary_clean(summary, incomplete_ids) -> bool:
     )
 
 
+# Coverage ledger inputs of a worker summary. The planner reads the ledger through
+# `coverage_status`, never these raw records, so its input for a run without a declaration is
+# the same text as before the ledger existed.
+_LEDGER_SUMMARY_FIELDS = (
+    "bola_inventory_examined_ok_count", "observed_html_documents", "observed_html_omitted_count",
+    "inventoried_html_documents", "inventoried_html_omitted_count", "login_results",
+)
+_LEDGER_VERIFICATION_FIELDS = (
+    "verdict", "reason_code", "chain_evaluation", "evidence_call_ids", "response_statuses",
+    "context_refs",
+)
+
+
+def _planner_findings(findings: Any) -> Any:
+    """Findings as the planner reads them: without the verifier's ledger marker."""
+    data = to_jsonable(findings)
+    for finding in data:
+        collection = finding.get("collection") if isinstance(finding, dict) else None
+        if isinstance(collection, dict) and "chain_evaluation" in collection:
+            remaining = {k: v for k, v in collection.items() if k != "chain_evaluation"}
+            # A finding whose collection held nothing else had none before the marker existed.
+            finding["collection"] = remaining or None
+    return data
+
+
 def _planner_summary(summary, incomplete_ids=frozenset()):
     data = to_jsonable(summary)
+    for key in _LEDGER_SUMMARY_FIELDS:
+        data.pop(key, None)
+    for record in data.get("bola_read_verifications") or ():
+        for key in _LEDGER_VERIFICATION_FIELDS:
+            record.pop(key, None)
+    if "findings" in data:
+        data["findings"] = _planner_findings(summary.findings)
     data["tool_activities"] = [
         a for a in data["tool_activities"] if not a["tool_name"].startswith("text_")
     ]
@@ -864,7 +1006,7 @@ def build_finalize_messages(
             )
         ],
         "discovered_assets": to_jsonable(state.assets),
-        "findings": to_jsonable(state.findings),
+        "findings": _planner_findings(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
     }
     if spec.required_work:
@@ -1571,9 +1713,7 @@ def validate_decision_payload(
     # schema and per-intent caps stay hard. The prompt advertises max_intents_this_round.
     schema = decision_schema(catalog, loop_limits, None, snapshot)
     schema_errors = [
-        "invalid decision at "
-        f"{'.'.join(map(str, error.absolute_path)) or '$'}: "
-        f"{error.message[:_ERROR_DETAIL_CHARS]}"
+        _schema_error_message(error)
         for error in Draft202012Validator(schema).iter_errors(data)
     ]
     if schema_errors:

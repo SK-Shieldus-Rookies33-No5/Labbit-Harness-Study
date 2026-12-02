@@ -924,7 +924,8 @@ def test_plan003_budget_exhausted_uses_reserved_finalizer_call(tmp_path: Path):
 @pytest.mark.parametrize("complete", [False, True])
 def test_one_step_budget_runs_only_the_planner(tmp_path: Path, complete: bool):
     model = _Model(
-        (lambda _: _text('{"action":"complete","summary":"done","intents":[]}'))
+        (lambda _: _text('{"action":"complete","proposed_outcome":"achieved",'
+            '"summary":"done","intents":[]}'))
         if complete
         else _stalled_planner
     )
@@ -1016,7 +1017,8 @@ def test_plan003_planner_complete_without_evidence_exit_two_end_to_end(tmp_path:
     def planner_fn(payload: dict[str, Any]) -> ModelResponse:
         if payload["round_index"] == 1:
             return _stalled_planner(payload)
-        return _text(json.dumps({"action": "complete", "summary": "done", "intents": []}))
+        return _text(json.dumps({"action": "complete", "proposed_outcome": "achieved",
+            "summary": "done", "intents": []}))
 
     model = _Model(planner_fn)
     result = _basic_harness(tmp_path, model).run_iterative(ObjectiveSpec("Goal"))
@@ -1627,7 +1629,8 @@ def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_f
                 _intent_json("probe_c", tools=[], steps=4, calls=0),
             ]
             return _text(json.dumps({"action": "continue", "summary": "wide", "intents": intents}))
-        return _text(json.dumps({"action": "complete", "summary": "done", "intents": []}))
+        return _text(json.dumps({"action": "complete", "proposed_outcome": "achieved",
+            "summary": "done", "intents": []}))
 
     model = _Model(planner_fn)
     result = _basic_harness(tmp_path, model).run_iterative(
@@ -1904,7 +1907,8 @@ def test_validate_decision_reports_multiple_errors_at_once():
     model = ScriptedClient([
         ModelResponse(Message("assistant", json.dumps(bad)), FinishReason.STOP),
         ModelResponse(
-            Message("assistant", '{"action":"complete","summary":"done","intents":[]}'),
+            Message("assistant", '{"action":"complete","proposed_outcome":"achieved",'
+                '"summary":"done","intents":[]}'),
             FinishReason.STOP,
         ),
     ])
@@ -1941,7 +1945,8 @@ def test_empty_capture_graph_notice_is_domain_neutral():
             FinishReason.TOOL_CALLS,
         ),
         ModelResponse(
-            Message("assistant", '{"action":"complete","summary":"done","intents":[]}'),
+            Message("assistant", '{"action":"complete","proposed_outcome":"achieved",'
+                '"summary":"done","intents":[]}'),
             FinishReason.STOP,
         ),
     ])

@@ -68,7 +68,10 @@ def _calls(*items: tuple[str, str, dict[str, Any]]) -> ModelResponse:
 
 
 def _decision_json(action: str, summary: str, intents: list[dict[str, Any]] | None = None):
-    return _text(json.dumps({"action": action, "summary": summary, "intents": intents or []}))
+    payload = {"action": action, "summary": summary, "intents": intents or []}
+    if action != "continue":
+        payload["proposed_outcome"] = "achieved" if action == "complete" else "incomplete"
+    return _text(json.dumps(payload))
 
 
 def _intent_dict(
@@ -546,7 +549,8 @@ def test_negative_requests_bounds_loopback_and_path_defense(tmp_path: Path):
     assert ServerConfig(host="localhost").host == "localhost"
     assert ServerConfig(host="0.0.0.0", allow_non_loopback=True).allow_non_loopback
 
-    decision = json.dumps({"action": "complete", "summary": "done", "intents": []})
+    decision = json.dumps({"action": "complete", "proposed_outcome": "achieved",
+        "summary": "done", "intents": []})
     harness = Harness(
         HarnessConfig(
             log_dir=tmp_path,
@@ -820,7 +824,8 @@ def test_tampered_export_path_and_secret_error_redaction_and_connection_bounds(t
 
 
 def test_ownership_and_shutdown_semantics(tmp_path: Path):
-    decision = json.dumps({"action": "complete", "summary": "done", "intents": []})
+    decision = json.dumps({"action": "complete", "proposed_outcome": "achieved",
+        "summary": "done", "intents": []})
     harness = Harness(
         HarnessConfig(log_dir=tmp_path),
         model=ScriptedClient(
@@ -1058,7 +1063,8 @@ def test_traffic_report_and_revalidation_endpoints(tmp_path: Path):
 
 
 def test_shutdown_aborts_partial_request_and_joins_handler_threads(tmp_path: Path):
-    decision = json.dumps({"action": "complete", "summary": "done", "intents": []})
+    decision = json.dumps({"action": "complete", "proposed_outcome": "achieved",
+        "summary": "done", "intents": []})
     harness = Harness(
         HarnessConfig(log_dir=tmp_path),
         model=ScriptedClient([ModelResponse(Message("assistant", decision), FinishReason.STOP)]),

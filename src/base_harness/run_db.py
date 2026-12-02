@@ -31,6 +31,8 @@ from base_harness.settlement import (
     REVIEWED_RUNS_SCHEMA,
     SETTLEMENT_SCHEMA_STATEMENTS,
     IntegrityError,
+    settled_objective_outcome,
+    unverified_guarded_rules,
 )
 from base_harness.settlement import (
     VERSION as V2_RULESET,
@@ -858,6 +860,15 @@ _PUBLIC_TABLES = frozenset(
 )
 
 
+# Settlement reasons for mandatory work left unfinished; a correction may not mark them complete.
+# required_work_unfinished also covers file-download runs settled before
+# file_download_unfinished existed. The reason only guards records without an `unfinished` list:
+# an earlier correction replaces the reason, so the list is the defence that survives revisions.
+_UNFINISHED_SETTLEMENT_REASONS = frozenset(
+    {"required_work_unfinished", "file_download_unfinished", "coverage_unfinished"}
+)
+
+
 def publish_correction(db, run, decision):
     """Advance the published report and settlement pointers in the writer's same transaction."""
     if not db.in_transaction:
@@ -884,15 +895,59 @@ def publish_correction(db, run, decision):
         public["assessment"] == "complete" or public["objective_outcome"] != "incomplete"
     ):
         raise ValueError("cannot mark an unfinished planner round complete")
-    if public["assessment"] == "complete" and any(
-        item.get("reason") == "required_work_unfinished"
-        for work in (
-            doc.get("incomplete_work", ()),
-            doc.get("state", {}).get("incomplete_work", ()),
+    # Same rule as SettlementStore.correct: unfinished work is never corrected to complete, and a
+    # correction carries its parent's unfinished list forward (correct copies the parent body), so
+    # a later revision cannot lose the list that blocks promotion.
+    parent_unfinished = (doc.get("settlement") or {}).get("unfinished") or ()
+    if not set(parent_unfinished) <= set(public.get("unfinished") or ()):
+        raise ValueError("cannot drop unfinished mandatory work in a correction")
+    if public["assessment"] == "complete" and (
+        parent_unfinished
+        or public.get("unfinished")
+        or (doc.get("settlement") or {}).get("reason") in _UNFINISHED_SETTLEMENT_REASONS
+        or any(
+            item.get("reason") == "required_work_unfinished"
+            for work in (
+                doc.get("incomplete_work", ()),
+                doc.get("state", {}).get("incomplete_work", ()),
+            )
+            for item in work
         )
-        for item in work
     ):
         raise ValueError("cannot mark unfinished mandatory work complete")
+    # Same rule as SettlementStore.correct, read from this transaction's pinned criteria and the
+    # head report's settlement, not from the report's objective: a minimal report carries none.
+    # A file without settlement rows has no pinned criteria and keeps the checks above only.
+    if public["assessment"] == "complete" and db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runs'"
+    ).fetchone():
+        pinned = db.execute("SELECT criteria FROM runs WHERE run=?", (run,)).fetchone()
+        if pinned is not None and unverified_guarded_rules(
+            pinned[0], doc.get("settlement") or {}
+        ):
+            raise ValueError("cannot mark unverified coverage complete")
+    # Same rule as SettlementStore.correct, which copies the parent body: a correction keeps the
+    # parent's status and stop reason and changes only the assessment, and its outcome is the one
+    # settle derives from them. Without this a decision assessed incomplete but stating achieved
+    # (or a status the run did not end with) skips the complete-only guards above and publishes
+    # achieved with exit code 0.
+    # The parent is the ledger row when this file holds one, else the head report's settlement
+    # or report fields; a minimal report that states neither leaves only the outcome rule below.
+    parent_body = doc.get("settlement") or {}
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='decisions'").fetchone():
+        stored = db.execute(
+            "SELECT body FROM decisions WHERE run=? AND id=?", (run, public["parent"])
+        ).fetchone()
+        if stored is not None:
+            parent_body = json.loads(stored[0])
+    for field in ("status", "stop_reason"):
+        expected = parent_body.get(field, doc.get(field))
+        if expected is not None and public.get(field) != expected:
+            raise ValueError(f"correction {field} differs from its parent")
+    if public.get("objective_outcome") != settled_objective_outcome(
+        public.get("status"), public.get("assessment"), public.get("stop_reason")
+    ):
+        raise ValueError("correction objective_outcome does not match its assessment")
     replaces_correction = "operator_correction" in doc
     revision = n + 1
     if revision > 9999:

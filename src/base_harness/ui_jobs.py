@@ -75,6 +75,9 @@ from base_harness.run_plan import (
     EFFECTIVE_CONFIG_NAME,
     ExperimentConfig,
     apply_auto_criteria,
+    apply_coverage_checks,
+    auto_criteria_approval,
+    coverage_metadata,
     backfill_provider_models,
     effective_config,
     harness_config_for_selections,
@@ -91,6 +94,7 @@ from base_harness.types import (
     ExplorationState,
     ObjectiveOutcome,
     ObjectiveSpec,
+    REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
     RunLifecycleStatus,
@@ -796,10 +800,10 @@ def public_job_summary(
         "budgets": eff["budgets"],
         "loop": eff["loop"],
         "timeouts": eff["timeouts"],
-        "required_work": eff.get("required_work", {}),
         "has_criteria": bool(cfg.criteria.rules),
         "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
         "auto_criteria": cfg.auto_criteria,
+        "coverage_checks": eff.get("coverage_checks"),
         "output_subdir": output_subdir,
         "provider_id": _declared_id(cfg.provider_file),
         "planner_provider_id": _declared_id(cfg.planner_provider_file),
@@ -886,12 +890,16 @@ def save_job(
         "output_subdir",
         "file_download",
         "auth_header",
-        "required_work",
         "criteria",
         "auto_criteria",
+        "coverage_checks",
         "private_tools",
         "worker_profile_provider_ids",
     }
+    if "required_work" in payload:
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_job_config", REQUIRED_WORK_UNSUPPORTED
+        )
     unknown = sorted(set(payload) - allowed_top)
     if unknown:
         raise UiJobApiError(
@@ -914,9 +922,9 @@ def save_job(
         "timeouts",
         "file_download",
         "auth_header",
-        "required_work",
         "criteria",
         "auto_criteria",
+        "coverage_checks",
     ):
         val = payload.get(key)
         if val is not None:
@@ -1886,7 +1894,9 @@ class UiJobService:
         harness: Harness | None = None
         try:
             cfg = load_job(self._experiments_dir, safe_job)
+            cfg = apply_coverage_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
+            criteria_approval = auto_criteria_approval(cfg, auto_criteria)
             if self._start_authorizer is not None:
                 allowed, reason_code = self._start_authorizer(owner, safe_job, cfg)
                 if not allowed:
@@ -2006,11 +2016,8 @@ class UiJobService:
                         if cfg.file_download is not None
                         else {}
                     ),
-                    **(
-                        {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
-                        if auto_criteria
-                        else {}
-                    ),
+                    **({"criteria_approval": criteria_approval} if criteria_approval else {}),
+                    **coverage_metadata(cfg),
                     **(
                         {
                             "declared_auth_header": cfg.auth_header.name,
@@ -2020,15 +2027,14 @@ class UiJobService:
                         else {}
                     ),
                 },
-                required_work=cfg.required_work,
                 criteria=cfg.criteria,
             )
 
             run_dir = self._out_dir / run_id
             run_dir.mkdir(parents=True, exist_ok=False)
             record = effective_config(cfg, out_dir=self._out_dir)
-            if auto_criteria:
-                record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
+            if criteria_approval:
+                record["criteria_approval"] = criteria_approval
             record["permission_approval"] = (
                 "auto_in_scope"
                 if self._auto_approve_in_scope

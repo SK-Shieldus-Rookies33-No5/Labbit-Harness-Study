@@ -1,11 +1,81 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-03 00:05 KST (UTC+09:00)
+수정 일시: 2026-12-03 04:10 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-03 BOLA 읽기 커버리지를 선언한 실행의 플래너 입력
+
+근거: 커버리지 정산 1b단계 구현(`task_8bfb460a08cf`). 설계 "탐색형 점검 커버리지 정산 설계" 4판 3.9절과 최종 확인 검토의 I-1b-Final-1·3. **`coverage_checks` 를 선언하지 않은 실행의 플래너 입력은 한 글자도 바뀌지 않는다**(같은 상태에서 새 키와 새 기록 필드가 없음을 `tests/test_bola_coverage_ledger.py::test_undeclared_planner_input_carries_none_of_the_ledger` 가 본다). `messages[0]` 은 선언 여부와 무관하게 같은 문자열이다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/bola_coverage_guidance.md` (신규, user payload 키 `bola_coverage_guidance`) | 선언형 실행에만 싣는 여섯 항목: 결과는 엔진이 장부에서 계산한다, 단위는 GET 객체 경로이고 두 계정의 세 요청과 검증기 기록으로만 닫힌다, 권한 거부·경로 불일치·예산·워커 중단·직접 쓴 REVIEW 는 닫지 않는다, 검증기는 두 계정이 세 요청을 다 보낸 뒤에 부른다, POST 후보는 범위 밖이다, HTML 을 받은 워커는 끝내기 전에 `api_inventory` 를 부르고 `next_fetches` 의 스크립트를 같은 워커에서 받아 인벤토리한다, 두 계정이 `browser_login` 으로 로그인한다 | 플래너가 닫힌 경로의 다른 계정 후보를 다시 배정하거나, 닫히지 않는 사유로 종료를 제안하지 않게 한다. 검토는 HTML 규칙을 `bola_guidance.md` 에 넣으라고 했으나 그 파일은 선언하지 않은 실행도 읽으므로 별도 파일로 뒀다 |
+| user payload 키 `coverage_status` (코드, `planner/iterative.py` `_coverage_status`) | 선언형 실행에만: 열린 단위(단위 ID, 메서드, URL, 쿼리 키, 사유, 대표 후보 ID), 공백(ID, 사유, 설명, 조치할 URL), 닫힌 단위 수, 범위 밖 수. 각 50개 상한과 생략 수 | 인벤토리하지 않은 HTML 문서의 URL 이 플래너에 보이지 않으면 회복 워커를 배정할 수 없다(I-1b-Final-1) |
+| `bola_candidates[].status`·`evidence_stage` (코드) | 선언형 실행에서 GET 후보는 단위가 닫히면 `attempted`·`verifier_recorded`, 아니면 `unassessed` 와 출처 단계. POST 후보는 `out_of_scope`. `investigated_review`, `blocked_route_mismatch`, `object_get_attempted_review` 는 선언형에서 쓰지 않는다 | 한 계정으로 세 번 보낸 사례 같은 술어 미통과 시도가 "시도됨"으로 숨겨지지 않게 하고, 상태와 증거 단계가 서로 어긋나지 않게 한다(I-1b-Final-3) |
+| `bola_guidance` 의 켜짐 조건 (코드) | 선언형 실행은 1라운드부터 싣는다. 문장은 그대로 | 선언이 BOLA 점검의 활성 조건이다 |
+
+`experiments/bank-idor-bola-coverage.json` 을 더했다. `objective` 는 `bank-idor-bola.json` 과 글자까지 같고 `coverage_checks`·이름·출력 폴더만 다르다. 기존 실험 JSON 은 고치지 않았다. 실제 모델이 새 문장과 `coverage_status` 로 열린 단위를 닫는지는 실행으로 확인하지 않았다(스크립트 모델·스크립트 플래너 테스트만).
+
+## 2026-12-03 종료 결정의 `proposed_outcome` 필수화
+
+근거: 사용자 결정 2(결함 원장 12월 3일 `required_work` 항목, "플래너의 종료 결정에서 결과 제안을 필수로 한다")와 구현 작업(`task_0383731a2b6b`). 그전에는 선택 필드라 플래너가 생략하고 `complete` 하면 정산의 `planner_reported_incomplete` 하향이 작동하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` `## Terminal reporting` 첫 줄 | "On `complete` or `abort`, set `proposed_outcome` to `achieved` only if …" 를 "On `complete` or `abort`, `proposed_outcome` is required: set it to `achieved` only if …" 로 | 필수임을 한 구절로 밝힌다. `achieved`·`incomplete` 를 고르는 기준은 그대로다 |
+| 같은 프롬프트의 `{{schema}}` (`planner/iterative.py` `decision_schema`) | 최상위에 `"allOf": [{"if": {"required": ["action"], "properties": {"action": {"enum": ["complete", "abort"]}}}, "then": {"required": ["proposed_outcome"]}}]` 추가 | 플래너가 읽는 스키마에도 조건부 필수를 적는다. 제공자에는 `json_object` 힌트만 가고 이 스키마를 strict 구조화 출력으로 보내지 않으므로 조건부 키워드 제약이 없다 |
+| 결정 재시도 메시지(코드, 문장 틀은 그대로) | 필드가 빠진 종료 결정의 오류 문구: `invalid decision at $: a complete or abort decision requires proposed_outcome: "achieved" or "incomplete"` | 재시도 요청("The previous planner decision was rejected: …")에 실려 모델이 필드와 허용 값을 바로 알 수 있다 |
+
+`messages[0]` 은 여전히 실행 내내 같은 문자열이다(라운드마다 바뀌는 값 없음). 플래너 시스템 프롬프트에는 골든 해시·길이 고정 테스트가 없어(조건부 지침 테스트는 같은 실행 안의 동일성만 본다) 갱신할 값이 없었다. 실제 모델이 이 문장과 재시도 문구로 필드를 채우는지는 실행으로 확인하지 않았다(스크립트 모델 테스트만).
+
+## 2026-12-03 교차 검토(`83a4985`) 지적 반영: 조건부 지침 신호와 게이트, 사실과 다른 문장
+
+근거: 독립 구현 교차 검토 보고서 `reports/구현 교차 검토 83a4985 (carbon).md` 의 B-1~B-4, NB-2~NB-9 와 구현 작업(`task_0460d2e6c3fa`). 검토 재현 스크립트 출력으로 B-1~B-4, NB-3, NB-4 를 확인했고, 수정 뒤 같은 스크립트의 출력 값이 뒤집혔다. NB-1(`bola_routes.py` 배치)은 이 작업 범위가 아니다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` 파일 다운로드 게이트 (B-1) | "assign a file-download proof worker" 를 "assign a file_download_proof profile worker" 로 | 상세 지침이 켜지기 전 라운드에도 배정할 프로필 이름을 알 수 있게 한다 |
+| 같은 파일 XSS 게이트 (B-2) | "…only in a round after the target pages or scripts were captured and xss_surface_map listed the input in input_candidates; …" 를 "Separate XSS discovery and probing into different planner rounds: assign XSS probe, browser, or verifier tools only in a round after an earlier worker captured the target pages or scripts; …" 로. 끝 문장의 켜짐 조건에 "the run requests XSS" 를 넣음 | 83a4985 에서 새로 넣은 문장이다. `xss_surface_map` 은 `location.hash` 입력, 스크립트가 만드는 POST 본문·요청 함수 호출, 경로 파라미터, 잘린 출력을 `input_candidates` 에 올리지 못해, 기존 전제는 이런 입력의 점검을 영구히 막았다. "탐색과 프로브를 다른 라운드로 나눈다" 는 뜻만 남겼다 |
+| `prompts/planner/xss_guidance.md` 머리말, 반사·DOM GET, 반사 폼 POST (B-2, NB-5) | 적용 조건에 "the run requests XSS" 추가. "fresh benign-marker GET" 을 "fresh benign-marker http_request GET" 으로, "capture the form with an approved GET" 을 "…approved http_request GET" 으로 | 켜짐 조건 확장에 맞춘 설명. "list every chain tool named below" 라고 하면서 두 체인에서 `http_request` 이름이 빠져 있었다 |
+| `prompts/planner/bola_guidance.md` 인벤토리 파서 문장 (B-4) | "Any other dynamic JavaScript GET, such as a different request helper, a fetch or axios template, or string concatenation, is not a candidate and makes the analysis partial" 를 "Any other dynamic call whose first argument is "GET", such as a different request helper or a path built by string concatenation, is not a candidate and makes the analysis partial. A fetch or axios template is neither a candidate nor counted as partial." 로 | `api_inventory._has_unsupported_js_get` 은 첫 인자가 `"GET"` 인 호출만 본다. ``fetch(`/api/items/${id}`)``·``axios.get(`/api/items/${id}`)`` 은 후보도 partial 도 아니다(재현 출력 `analysis_status=completed`, `candidates=[]`). 앞 절의 "그 밖의 동적 GET 은 partial" 서술이 틀렸다 |
+| 같은 파일 Selected GET route (NB-5) | "Continue that exact route at most once, deriving…" 에 옛 인라인 문장의 "with a same-worker owner object baseline, requester own-object baseline, cross GET, and bola_verify_case" 를 복원 | 병합 중 빠져, 목록 핀 영수증 문장 밖에서는 검증 도구 이름이 보이지 않았다 |
+| `prompts/planner/file_download_guidance.md` 권한 문장 (NB-6) | "for the observed attachment path and planned probe path" 를 "for any page or API response the proof worker must re-collect, the observed attachment path, and the planned probe path" 로 | `file_download_discover_urls` 는 같은 워커의 HTTP 호출 ID 만 받으므로 증명 워커는 첨부 목록 페이지·API 를 다시 받아야 한다. 앞 절에서 지운 L46-S4 의 권한 측면을 플래너 문장으로 남긴다 |
+| `prompts/worker/required_work.md` (NB-4) | 예외를 invalid-argument 호출로 좁히고 "An unknown-tool call cannot be recovered this way, because a name outside your tool list never returns status=ok in this worker." 추가 | `settlement.clean_tool_activities` 는 같은 도구 이름의 이후 ok 호출만 회복으로 본다. 워커의 도구 목록은 실행 중 고정이라 모르는 이름은 그 워커에서 ok 가 될 수 없다. 플래너 쪽(`iterative_system.md` Terminal reporting 둘째 줄, `required_work_terminal.md`)은 "같은 도구의 이후 ok 호출" 이라는 엔진 규칙을 그대로 말하므로 바꾸지 않았다 |
+| `prompts/worker/layers/xss.md` (NB-8) | expanded 계획 문장 끝에 "passing the plan's auth_context_id when it is non-empty" 추가 | `skills/xss-prove/SKILL.md` 와 같은 내용. `general` 프로필이 읽는 레이어에만 빠져 있었다. 워커 골든 27,004 → 27,063자 |
+| 차단 사유 (`src/base_harness/policy/guard.py` `PERMISSION_EXACT_URL_MISMATCH`) (NB-2) | "this POST approval covers only its exact URL (query string included)" 를 83a4985 이전 문구 "this approval covers only its exact URL (query string included)" 로 되돌림. 코드 문자열과 가드 동작은 그대로 | 같은 분기가 `bola_send_normal_post_preview` 와, 경로 승인만 있는 `http_send` PUT·PATCH·DELETE 의 쿼리 요청에서도 난다 |
+
+켜짐 조건(코드, `planner/iterative.py`)도 바꿨다. 지침 문장은 그대로이고 언제 `user_payload` 에 실리는지만 달라진다. `messages[0]` 은 그대로다.
+
+- 파일 다운로드(B-1): 목표 정규식에 attachment download, path/directory traversal, 첨부(파일) 다운로드, 경로·디렉터리 조작·순회를 추가했다. "Download the report file" 같은 동사구와 "경로 탐색"(발견 단계와 겹침)은 넣지 않았다. `bank-file-download-basalt.json`·`-spark.json` 은 `file_download` 블록이 없지만 목표의 "attachment download links … path traversal" 로 1라운드부터 켜진다. 실험 JSON 은 바꾸지 않았다.
+- XSS(B-2): `goal_kind=xss_execution`, `xss_browser=enabled`, `xss_verifier` 기준, 목표의 XSS(단어 경계)·cross-site scripting·교차/크로스 사이트 스크립팅으로도 켜진다.
+- SQLi(B-3): 목표 정규식에 "SQL 주입", "SQL 注入", "SQL インジェクション" 을 추가했다(NoSQL·SQLite·mysqli 는 계속 비매칭). 목표 문구와 무관한 구조 신호는 넣지 않았다. private sqlmap 승인은 하네스 정책(`PolicyConfig.approvals`)과 `Harness(private_sqlmap=…)` 에만 있고 `ObjectiveSpec` 에는 실리지 않는다.
+- BOLA(NB-3): 요약이 없는 결정의 `bola_*` 도구와 `bola_idor` 프로필로도 켜진다(다른 세 점검과 같은 `_prior_work_uses`).
+
+## 2026-12-03 `83a4985` 에서 빠진 기록 보충
+
+근거: 교차 검토 보고서 NB-9. 같은 커밋에서 바뀐 모델 입력 중 이 기록에 없던 것이다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `experiments/bank-skill-checks.json` (신규) | BOLA/IDOR(`bola_idor`), SQLi(`sqli_proof`, 결함이 확인될 때만 `sqli_exposure`), XSS(`xss_proof`), 파일 다운로드 경로 조작(`file_download_proof`) 네 점검을 전용 프로필로 돌리고, 접근 가능한 경로마다 점검별 판정(양호·취약·REVIEW)을 남기게 하는 목표. `file_download`·`private_tools` 설정 포함 | 새 실험이라 이전 문장이 없다. 이 실험의 실행 기록은 이 문서에 없다 |
+| `experiments/lab-sqli-branches.json` (신규) | 공개 카탈로그 API 다섯 경로의 SQLi 점검, 로그인 없음 | 같은 이유 |
+| `experiments/lab-xss-security-tips.json` (신규) | 공개 카탈로그 API 일곱 경로의 XSS 점검, 로그인 없음 | 같은 이유 |
+| 플래너 user 메시지 (`src/base_harness/planner/planning.py` `_list_collection_brief`) | BOLA 목록 수집: 최초 선택 라운드에 결정 전 안내 메시지를 새로 넣고, `pending_get` 목록 수집 메시지 끝에 같은 안내(후보에 묶인 첫 `bola_idor` 작업, 필요한 도구, `max_steps`·`max_tool_calls` 하한, `http_send` 제외, 두 정확 GET 승인 URL 과 횟수, 두 계정의 신원·목록 수집 뒤 `bola_pin_account_list`, 이 라운드의 객체·교차 GET 금지)를 덧붙임. 그 밖의 플래너 메시지는 바이트 단위로 같다 | 이 안내 없이 첫 결정이 `_list_collection_issue` 에 거부되고 재시도에서야 이유가 보였다. 엔진 경로 분리 작업(구현 A) 보고서 8절 |
+
+## 2026-12-03 플래너가 받는 클린 완료 신호의 뜻을 상시 프롬프트에 둠
+
+근거: 사용자 결정 5(결함 원장 12월 3일 `required_work` 항목, "`required_work_clean` 신호는 남긴다")와 구현 작업(`task_ed68b1072de1`). 플래너 요약(`planner/iterative.py` `_planner_summary`)은 `required_work` 설정과 무관하게 모든 `prior_summaries` 항목에 `required_work_clean`·`non_ok_call_ids` 를 싣는다. 그런데 바로 앞 절(12월 3일 재배치)에서 이 필드를 설명하는 문장이 `required_work` 가 있을 때만 붙는 `planner/required_work_terminal.md` 로 옮겨졌고, 같은 날 `required_work` 를 설정 입력에서 막기로 해서 이제 모든 실험 실행에서 플래너는 이 필드를 받지만 뜻은 읽지 못했다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` `## Terminal reporting` 둘째 줄 | 한 문장 추가: `required_work_clean` 은 `required_work` 설정 여부와 무관하게 모든 워커에 실리며, 그 워커가 오류·미완료 기록 없이 끝났고 도구 호출이 모두 `ok` 였는지(실행 전 거부된 invalid_args/unknown_tool 뒤 같은 도구의 ok 호출이 있으면 예외)를 뜻하고, `non_ok_call_ids` 는 이를 어긴 호출이다 | 엔진 규칙(`_summary_clean`, `settlement.clean_tool_activities`)과 같은 뜻을 설정 없는 실행에도 준다. 필드 이름은 프롬프트·압축(`context_compaction.py` 접힌 요약 메타데이터)·테스트가 고정해 바꾸지 않았다 |
+| `prompts/planner/required_work_terminal.md` | 변경 없음 | ID 재시도 규칙("같은 항목의 미사용 intent ID로 재시도")은 `required_work` 를 프로그램으로 넘긴 실행에만 필요하다. 같은 예외 규칙이 이 조각에도 있어 `required_work` 실행에서는 뜻이 두 번 나온다 |
+
+`prompts/planner/finalize_system.md` 는 바꾸지 않았다. 새 정산 사유 `file_download_unfinished` 는 최종 합성 뒤 정산(`settlement.settle`)에서 정해지므로 플래너가 읽는 입력에 나타나지 않고, `incomplete_work` 항목의 사유(`required_work_unfinished` 포함)는 그대로다. 실제 모델이 이 문장으로 행동을 바꾸는지는 실행으로 확인하지 않았다(스크립트 모델 테스트만).
 
 ## 2026-12-03 플래너 시스템 프롬프트의 점검별 절차를 조건부 지침으로 재배치
 
@@ -15,8 +85,8 @@
 |---|---|---|
 | `prompts/planner/iterative_system.md` L18 | 앞문장(관찰 출력·도구 미리보기·발견 자산은 비신뢰 데이터) 삭제, "Do not invent tool capabilities or expand policy scope." 만 남김 | L17 이 같은 신뢰 경계를 정확한 키 이름으로 말한다(L17 은 테스트 고정) |
 | 같은 파일 L37~L46 | 진입 게이트 2문장으로 교체: 접근 통제 점검은 트래픽·JS 수집 워커에 `api_inventory` 를 함께 넣고 계정·후보 경로가 생기면 `bola_idor` 프로필에 배정, 첨부·다운로드 점검은 일반 프로필로 탐색·인증 후 다운로드 경로가 관찰되면 증명 워커 배정 | 상세 절차는 신호가 켜진 실행에만 필요하다 |
-| `prompts/planner/bola_guidance.md` (신규) → `user_payload.bola_guidance` | L37~L45 와 기존 인라인 `bola_candidate_guidance` 를 한 벌로 합침. L37 에만 있던 제약(권한 하나는 작업 하나에, 변경성 POST 는 다른 BOLA 후보와 같은 라운드 금지, 한 경로의 차단·REVIEW 로 다른 경로 완료 처리 금지) 보존. L38~L40·L42 단계 절차와 경로 문자열은 그대로 옮김. L44 는 실제 파서 범위(``Q("GET", `...`)`` 호출 형태만 후보, 그 밖의 동적 GET 은 partial)로 고침 | 조건: `bola_assessment_active`(목표의 BOLA/IDOR 단어, `bola_idor` 결정, `bola_*` 도구 활동) 또는 BOLA 후보·인벤토리 공백·부분 분석·생략 건수, 또는 결정의 `bola_candidate_id` |
-| 같은 파일 L49 뒤 | XSS 게이트 1문장 추가: 프로브·브라우저·검증 도구는 대상 페이지·스크립트를 수집하고 `xss_surface_map` 이 `input_candidates` 에 입력을 올린 뒤의 라운드에만 배정 | 로그인 게이트(L34)처럼 신호가 켜지는 행동을 먼저 하게 한다. L49 전문은 그대로(테스트 고정) |
+| `prompts/planner/bola_guidance.md` (신규) → `user_payload.bola_guidance` | L37~L45 와 기존 인라인 `bola_candidate_guidance` 를 한 벌로 합침. L37 에만 있던 제약(권한 하나는 작업 하나에, 변경성 POST 는 다른 BOLA 후보와 같은 라운드 금지, 한 경로의 차단·REVIEW 로 다른 경로 완료 처리 금지) 보존. L38~L40·L42 단계 절차와 경로 문자열은 그대로 옮김. L44 는 실제 파서 범위(``Q("GET", `...`)`` 호출 형태만 후보, 그 밖의 동적 GET 은 partial)로 고침. 12월 3일 정정: partial 은 첫 인자가 `"GET"` 인 다른 호출과 문자열 연결뿐이고 fetch·axios 템플릿은 partial 도 아니다(위 교차 검토 반영 절) | 조건: `bola_assessment_active`(목표의 BOLA/IDOR 단어, `bola_idor` 결정, `bola_*` 도구 활동) 또는 BOLA 후보·인벤토리 공백·부분 분석·생략 건수, 또는 결정의 `bola_candidate_id` |
+| 같은 파일 L49 뒤 | XSS 게이트 1문장 추가: 프로브·브라우저·검증 도구는 대상 페이지·스크립트를 수집하고 `xss_surface_map` 이 `input_candidates` 에 입력을 올린 뒤의 라운드에만 배정 | 로그인 게이트(L34)처럼 신호가 켜지는 행동을 먼저 하게 한다. L49 전문은 그대로(테스트 고정). 12월 3일 교차 검토 반영 절에서 `input_candidates` 전제를 뺐다 |
 | `prompts/planner/xss_guidance.md` (신규) → `user_payload.xss_guidance` | L50~L54 를 도구 이름과 함께 옮기고 L51-3, L52-1, L53-10 만 삭제. 인라인 `input_candidate_guidance` 를 합쳐 한 벌로(빠져 있던 "source-to-sink 흐름을 입증하지 않는다", "브라우저 근거도 새로 수집" 보존). 엔진 검사 최소 예산(반사·DOM GET 6단계·5회, 원시 POST·저장형 POST 7·6, HTML 폼 POST 8·7, 프로브 추가분 별도), 저장형 POST 의 GET 승인은 한 요청에 `max_calls` 2 이상, 작업 `target` 은 쿼리 없는 대상 경로라는 문장 추가 | 조건: `input_candidates`·`candidate_assessments` 가 비어 있지 않음, 또는 이전 결정·요약·활동에 `xss_proof` 프로필, `xss_` 도구, `candidate_id` |
 | 같은 파일 `{{sqli_guidance}}` | 자리표시자를 없애고 게이트 3문장(라이브 프로브 전 소스·설정 검토, 라이브 HTTP SQLi 는 `sqli_proof` 에 필요한 도구 이름과 함께, 데이터 노출은 범위에 명시됐을 때만 `sqli_exposure`)으로 교체. `sqli_guidance.md` 는 한 글자도 줄이지 않고 `user_payload.sqli_guidance` 로 이동 | 조건: 목표의 SQLi / SQL injection / SQL 인젝션 / SQL 삽입(단어 경계, 대소문자 무시), 또는 `sqli_proof`·`sqli_exposure` 프로필, `sqli_`·`blind_sqli_` 도구, `sqlmap_sqli_scan`. 단일 계획(`Planner.plan`)은 상태가 없어 전문을 그대로 넣는다 |
 | `prompts/planner/file_download_guidance.md` (신규) → `user_payload.file_download_guidance` | L46 의 플래너 문장 9개(S1, S2, S3, S6, S7, S9, S10, S11, S13) 이동. 워커 절차 S4·S5·S8·S12 는 `skills/file-download-prove/SKILL.md` 1·2·4단계와 `file_download_*` 도구 설명에 같은 뜻이 있음을 확인하고 삭제. `incomplete_download_plan` 뒤 새 워커 1회 재시도(S9)는 남김 | 조건: `cfg.file_download` 가 있는 실험이면 `run_plan.py`·`ui_jobs.py` 가 `ObjectiveSpec.metadata.file_download = "configured"` 를 넣어 첫 라운드부터, 또는 `file_download_verifier` 기준, `file_download_proof` 프로필·`file_download_` 도구, 목표의 file download / 파일 다운로드 |
@@ -43,7 +113,7 @@
 | `http_request` 도구 설명 (`src/base_harness/tools/builtin/common/http.py`) | "A planner-approved GET matches only its exact approved URL (RUN-GET-EXACT), so a GET with a query string runs only under a separate operator pre-approval that covers it." 를 "A planner-approved GET covers its approved scheme, host and path with any query values, and each such GET spends one approved call." 로 교체 | 워커가 읽는 도구 계약을 새 정책과 일치 |
 | `prompts/worker/layers/web_common.md` | "covers only its exact approved URL; a GET with a query string runs only under a separate operator pre-approval" 를 "covers its approved scheme, host and path with any query values, so each marker or probe GET to that path spends one call of it" 로, "approved method and URL listed" 를 "approved method and URL path listed" 로 교체 | 위와 같다 |
 | `skills/xss-prove/SKILL.md` 반사형·DOM형 GET 검증 순서 | "GET 승인은 query 를 포함한 전체 URL 이 정확히 같을 때만 일치 … 각각 그 정확한 URL 에 대한 운영자 사전 승인이 있어야" 를 "query 없는 scheme·host·path 로 발급되고 같은 경로라면 query 값이 달라도 일치 … 호출마다 승인 1회를 소비" 로, REVIEW 조건을 "보낼 URL 의 scheme·host·path 가 승인 목록에 없으면" 으로 교체 | 마커·프로브 GET 을 승인 경로로 보낼 수 있음을 스킬에 반영 |
-| 차단 사유 (`src/base_harness/policy/guard.py` `PERMISSION_EXACT_URL_MISMATCH`) | "this approval covers only its exact URL (query string included)" 를 "this POST approval covers only its exact URL (query string included)" 로 교체. 코드 문자열은 유지 | 이 사유는 이제 쿼리 POST(`http_send` `RUN-POST-EXACT-`)에만 난다 |
+| 차단 사유 (`src/base_harness/policy/guard.py` `PERMISSION_EXACT_URL_MISMATCH`) | "this approval covers only its exact URL (query string included)" 를 "this POST approval covers only its exact URL (query string included)" 로 교체. 코드 문자열은 유지 | 12월 3일 정정: GET 쿼리 요청에서는 더 이상 나지 않지만 쿼리 POST(`http_send` `RUN-POST-EXACT-`)만의 사유는 아니다. `bola_send_normal_post_preview` 와 경로 승인만 있는 `http_send` PUT·PATCH·DELETE 의 쿼리 요청에서도 나므로 문구를 메서드 중립으로 되돌렸다(위 교차 검토 반영 절) |
 
 넣지 않은 곳: `iterative_system.md` 의 L27 외 다른 줄(BOLA 발견 단계의 "exact queryless GET" 문장 등)은 승인 요청 URL 을 어떻게 만들지에 대한 지시이고 매칭 규칙이 아니므로 바꾸지 않았다. POST 정확 일치(`RUN-POST-EXACT-`, `BOLA-POST-`, `bola_send_normal_post_preview`) 문장, 승인 URL 에 쿼리·fragment·와일드카드 금지 문장도 그대로다.
 

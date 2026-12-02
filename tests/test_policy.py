@@ -604,6 +604,35 @@ def test_block_codes_distinguish_other_intent_exact_mismatch_budget() -> None:
     assert (spent.rule, spent.code) == ("permission", "PERMISSION_BUDGET_EXHAUSTED")
     assert "budget exhausted" in spent.reason
 
+    # A query-bearing http_send POST stays bound to its own exact reviewed URL.
+    own_post = "http://localhost/api/comments?view=one"
+    foreign_post = "http://localhost/api/b-comments?view=one"
+    guard.grant_approval(
+        Approval("RUN-POST-EXACT-a", "http_send", "POST", own_post, max_calls=1),
+        intent_id="intent-a",
+    )
+    guard.grant_approval(
+        Approval("RUN-POST-EXACT-b", "http_send", "POST", foreign_post, max_calls=1),
+        intent_id="intent-b",
+    )
+
+    def post(url: str, worker: str = "worker-a") -> PolicyDecision:
+        return guard.check(SEND, {"url": url, "method": "POST"}, worker_run_id=worker)
+
+    mismatch = post("http://localhost/api/comments?view=two")
+    assert (mismatch.rule, mismatch.code) == ("permission", "PERMISSION_EXACT_URL_MISMATCH")
+    assert "covers only its exact URL (query string included)" in mismatch.reason
+    assert "POST approval" not in mismatch.reason  # the same branch serves PUT/PATCH/DELETE
+    assert own_post not in mismatch.reason
+    # Another intent's same-path exact POST grant is not disclosed as an exact-URL mismatch.
+    hidden = post("http://localhost/api/b-comments?view=two")
+    assert (hidden.rule, hidden.code) == ("permission", "PERMISSION_NOT_GRANTED")
+    assert "RUN-POST-EXACT-b" not in hidden.reason and foreign_post not in hidden.reason
+    # Paired allow cases: each intent still sends its own exact URL once.
+    assert post(own_post).allowed
+    assert post(foreign_post, worker="worker-b").allowed
+    assert post(own_post).code == "PERMISSION_BUDGET_EXHAUSTED"
+
     guard.grant_http_permission(
         Approval(
             "RUN-c", "http_request", "GET", "http://localhost/old",

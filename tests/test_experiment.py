@@ -141,7 +141,8 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
                     "tools": [], "max_steps": 2, "max_tool_calls": 1,
                 }]}
             elif isinstance(state, dict) and "round_index" in state:
-                answer = {"action": "complete", "summary": "done", "intents": []}
+                answer = {"action": "complete", "proposed_outcome": "achieved",
+                    "summary": "done", "intents": []}
             else:
                 self.worker_tools = {item["function"]["name"] for item in tools}
                 answer = "done"
@@ -228,7 +229,8 @@ class Scripted:
                     ],
                 }
             else:
-                decision = {"action": "complete", "summary": "done", "intents": []}
+                decision = {"action": "complete", "proposed_outcome": "achieved",
+                    "summary": "done", "intents": []}
             return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
         return ModelResponse(Message("assistant", "nothing to do"), FinishReason.STOP)
 

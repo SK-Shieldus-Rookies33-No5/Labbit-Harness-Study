@@ -38,6 +38,9 @@ export async function loadTaskCatalog(base = root) {
       if (typeof config.name !== "string" || typeof config.objective !== "string") {
         throw new Error("Missing task description");
       }
+      // The harness rejects required_work (src/base_harness/run_plan.py), so a file that still
+      // declares it is an error here too; otherwise it would look valid only in this list.
+      if (Object.hasOwn(config, "required_work")) throw new Error("Unsupported required_work");
       // Only match providers already indexed; never open a path supplied by an experiment.
       const pick = (role) => {
         const ref = typeof role === "string" ? role : config.provider_file;

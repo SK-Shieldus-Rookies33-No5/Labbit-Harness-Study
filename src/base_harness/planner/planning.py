@@ -39,6 +39,7 @@ from base_harness.context_compaction import (
     estimate_tokens,
     input_token_budget,
 )
+from base_harness.coverage import planner_ledger
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
     ModelError,
@@ -105,18 +106,25 @@ _DISCOVERY_BUDGETS = {
 def _unfinished_selected_get(
     state: ExplorationState, budgets: tuple[int, int, int, int],
     discovery_registry: Any | None = None,
+    ledger: Any | None = None,
 ):
-    """Find one selected read lead eligible for a single case-specific continuation."""
+    """Find one selected read lead eligible for a single case-specific continuation.
+
+    With the coverage `ledger` of a declared run, only a closed route unit ends a lead: a sent
+    object GET or a verifier record that is not a valid attempt leaves it eligible, bounded
+    by two completed case rounds per candidate."""
     intents, steps, calls, round_intents = budgets
     if min(intents, round_intents) < 1 or steps < 8 or calls < 8:
         return None
-    attempted = candidate_attempts(state)
+    attempted: Any = (
+        candidate_attempts(state) if ledger is None else ledger.closed_candidate_ids()
+    )
     summaries = {summary.intent_id: summary for summary in state.summaries}
     for candidate in state.bola_candidates:
         if (not (observed_get_source_ready(candidate)
                  or approved_discovery_get_source_ready(candidate, discovery_registry))
                 or candidate.candidate_id in attempted
-                or get_read_investigated(candidate, state)):
+                or (ledger is None and get_read_investigated(candidate, state))):
             continue
         selected = [
             summaries[intent.id]
@@ -125,7 +133,15 @@ def _unfinished_selected_get(
         ]
         if not selected:
             continue
-        if any(summary.bola_read_verifications for summary in selected):
+        if ledger is not None:
+            case_rounds = sum(
+                intent.bola_candidate_id == candidate.candidate_id
+                and "bola_verify_case" in intent.tools and intent.id in summaries
+                for decision in state.decisions for intent in decision.intents
+            )
+            if case_rounds >= 2:
+                continue
+        elif any(summary.bola_read_verifications for summary in selected):
             continue  # a verifier already ran; its result, including REVIEW, is the evidence
         if any(
             activity.tool_name in {"http_request", "http_send"}
@@ -459,6 +475,7 @@ class Planner:
         self, decision: PlannerDecision, state: ExplorationState,
         budgets: tuple[int, int, int, int],
         *, exclude_candidate_ids: frozenset[str] = frozenset(),
+        ledger: Any | None = None,
     ) -> PlannerDecision:
         """Add independent reviewed GET cases with isolated exact approvals."""
         if decision.action is PlannerAction.ABORT:
@@ -484,7 +501,9 @@ class Planner:
         requests = list(decision.permission_requests)
         mapping = dict(decision.permission_intents)
         rejected_ids = rejected_same_source_ids(state) | exclude_candidate_ids
-        for candidate in distinct_bola_candidates(state, limit=len(state.bola_candidates)):
+        for candidate in distinct_bola_candidates(
+            state, limit=len(state.bola_candidates), ledger=ledger,
+        ):
             if spare < 1 or steps_left < 8 or calls_left < 8:
                 break
             if candidate.candidate_id in rejected_ids:
@@ -730,14 +749,22 @@ class Planner:
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
+        # Declared BOLA coverage: "done" is a closed route unit of the ledger, the same function
+        # the engine settles on. None for every other run, which keeps the candidate-level rules.
+        coverage_ledger = planner_ledger(normalized_spec, normalized_state)
+        closed_bola = (
+            frozenset() if coverage_ledger is None else coverage_ledger.closed_candidate_ids()
+        )
         pending_get = _unfinished_selected_get(
-            normalized_state, budgets, self._bola_discovery_registry
+            normalized_state, budgets, self._bola_discovery_registry, coverage_ledger
         )
         self.pending_read_case = None
         self.pending_family_read_case = None
         self.pending_discovery_case = None
         self.pending_bola_cases = {}
-        attempted_bola = candidate_attempts(normalized_state)
+        attempted_bola: Any = (
+            candidate_attempts(normalized_state) if coverage_ledger is None else closed_bola
+        )
         rejected_bola = rejected_same_source_ids(normalized_state)
         completed_intents = {summary.intent_id for summary in normalized_state.summaries}
         # A complete normal GET source is actionable for bounded list collection.
@@ -762,7 +789,8 @@ class Planner:
             for candidate in normalized_state.bola_candidates:
                 if (candidate.candidate_id in attempted_bola
                         or candidate.candidate_id in rejected_bola
-                        or get_read_investigated(candidate, normalized_state)
+                        or (coverage_ledger is None
+                            and get_read_investigated(candidate, normalized_state))
                         or not (observed_get_source_ready(candidate)
                                 or approved_discovery_get_source_ready(
                                     candidate, self._bola_discovery_registry,
@@ -796,6 +824,7 @@ class Planner:
             registry = self._bola_discovery_registry
             for lead in normalized_state.bola_candidates:
                 if (lead.method != "GET" or lead.source_kind != "javascript"
+                        or lead.candidate_id in closed_bola
                         or ACCOUNT_DETAIL_LEAD.fullmatch(urlsplit(lead.url).path) is None):
                     continue
                 origin = urlsplit(lead.url)
@@ -866,6 +895,7 @@ class Planner:
             registry = self._bola_discovery_registry
             for lead in normalized_state.bola_candidates:
                 if (lead.method != "GET" or lead.source_kind != "javascript"
+                        or lead.candidate_id in closed_bola
                         or ACCOUNT_TRANSACTIONS_LEAD.fullmatch(
                             urlsplit(lead.url).path,
                         ) is None):
@@ -933,6 +963,7 @@ class Planner:
             registry = self._bola_discovery_registry
             for lead in normalized_state.bola_candidates:
                 if (lead.method != "GET" or lead.source_kind != "javascript"
+                        or lead.candidate_id in closed_bola
                         or INQUIRY_DETAIL_LEAD.fullmatch(
                             urlsplit(lead.url).path,
                         ) is None):
@@ -1254,7 +1285,8 @@ class Planner:
                 )
             else:
                 initial_get = next((candidate for candidate in normalized_state.bola_candidates
-                    if _account_read_candidate(candidate, self._bola_discovery_registry) and any(
+                    if _account_read_candidate(candidate, self._bola_discovery_registry)
+                    and candidate.candidate_id not in closed_bola and any(
                         intent.bola_candidate_id == candidate.candidate_id
                         for intent in decision.intents)
                     and not any(intent.bola_candidate_id == candidate.candidate_id
@@ -1522,6 +1554,7 @@ class Planner:
                 decision = self._append_ready_family_reads(
                     decision, normalized_state, budgets,
                     exclude_candidate_ids=excluded_round_ids,
+                    ledger=coverage_ledger,
                 )
                 # JavaScript route hints cannot be inspected in a fresh worker:
                 # api_inventory/http_extract only see that worker's captures.

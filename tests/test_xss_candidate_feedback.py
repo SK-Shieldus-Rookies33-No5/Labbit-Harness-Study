@@ -76,7 +76,10 @@ def _decision(
         if candidate_id:
             intent["candidate_id"] = candidate_id
         intents.append(intent)
-    return _text(json.dumps({"action": action, "summary": action, "intents": intents}))
+    payload = {"action": action, "summary": action, "intents": intents}
+    if action != "continue":
+        payload["proposed_outcome"] = "achieved" if action == "complete" else "incomplete"
+    return _text(json.dumps(payload))
 
 
 class _Model:

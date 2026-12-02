@@ -54,6 +54,7 @@ export function ExperimentConfigSheet({
   const [useSqlmap, setUseSqlmap] = React.useState(Boolean(job?.private_tools?.sqlmap_sqli_scan));
   const [stopOnWorkerFailure, setStopOnWorkerFailure] = React.useState(Boolean(job?.budgets?.stop_on_worker_failure));
   const [autoCriteria, setAutoCriteria] = React.useState(Boolean(job?.auto_criteria));
+  const [coverageBola, setCoverageBola] = React.useState(Boolean(job?.coverage_checks?.bola));
   const [sqlmapGet, setSqlmapGet] = React.useState(true);
   const [sqlmapPost, setSqlmapPost] = React.useState(false);
 
@@ -68,6 +69,7 @@ export function ExperimentConfigSheet({
     setSqlmapPost(sqlmap?.methods ? sqlmap.methods.includes("POST") : false);
     setStopOnWorkerFailure(Boolean(job?.budgets?.stop_on_worker_failure));
     setAutoCriteria(Boolean(job?.auto_criteria));
+    setCoverageBola(Boolean(job?.coverage_checks?.bola));
   }, [open, job]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -136,17 +138,6 @@ export function ExperimentConfigSheet({
       if (v !== undefined && !Number.isNaN(v)) timeouts[k] = v;
     }
 
-    let requiredWork: Record<string, unknown> | undefined;
-    const rawReqWork = str("required_work");
-    if (rawReqWork) {
-      try {
-        requiredWork = JSON.parse(rawReqWork) as Record<string, unknown>;
-      } catch {
-        setError("required_work는 올바른 JSON 객체여야 합니다.");
-        return;
-      }
-    }
-
     let criteria: Record<string, unknown> | undefined;
     const rawCriteria = str("criteria");
     if (!autoCriteria && rawCriteria) {
@@ -186,9 +177,16 @@ export function ExperimentConfigSheet({
     if (profileProviderIds) payload.worker_profile_provider_ids = profileProviderIds;
     const outputSubdir = str("output_subdir");
     if (outputSubdir) payload.output_subdir = outputSubdir;
-    if (requiredWork && Object.keys(requiredWork).length > 0) payload.required_work = requiredWork;
     payload.auto_criteria = autoCriteria;
     if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
+    if (coverageBola) {
+      if (autoCriteria || useSqlmap) {
+        setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
+        return;
+      }
+      // 1b 단계가 받는 값은 이것 하나다(BOLA 읽기, GET 전용).
+      payload.coverage_checks = { bola: { methods: ["GET"] } };
+    }
 
     if (useAuthHeader) {
       payload.auth_header = {
@@ -660,21 +658,7 @@ export function ExperimentConfigSheet({
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field>
-                <FieldLabel htmlFor={`${formId}-reqwork`}>required_work (JSON, 선택)</FieldLabel>
-                <Textarea
-                  id={`${formId}-reqwork`}
-                  name="required_work"
-                  rows={2}
-                  defaultValue={
-                    job?.required_work && Object.keys(job.required_work).length > 0
-                      ? JSON.stringify(job.required_work, null, 2)
-                      : ""
-                  }
-                  placeholder='{"intent-id": ["tool_name"]}'
-                />
-              </Field>
+            <div className="grid grid-cols-1 gap-3">
               <Field>
                 <FieldLabel htmlFor={`${formId}-criteria`}>criteria (JSON, 선택)</FieldLabel>
                 <label className="flex items-center gap-2 text-xs mb-1">
@@ -692,6 +676,16 @@ export function ExperimentConfigSheet({
                 <FieldDescription>
                   `auto_criteria`를 켜면 실행 시 `evidence-inventory-v1` 기준을 자동 적용하며, 명시적 `criteria`는 함께
                   설정할 수 없습니다.
+                </FieldDescription>
+              </Field>
+              <Field>
+                <label className="flex items-center gap-2 text-xs">
+                  <Checkbox checked={coverageBola} onCheckedChange={(checked) => setCoverageBola(checked === true)} />
+                  <span>BOLA 읽기 커버리지 정산 (coverage_checks: bola, GET)</span>
+                </label>
+                <FieldDescription>
+                  켜면 관찰된 GET 객체 경로마다 두 계정의 교차 조회와 검증기 기록이 있어야 달성으로 정산합니다.
+                  `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
                 </FieldDescription>
               </Field>
             </div>

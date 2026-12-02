@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
+from support.bola_coverage_bank import settle_executed_case
 
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, PolicyConfig, ToolLimits
@@ -292,3 +293,27 @@ def test_observed_lists_claim_exact_reads_verify_and_restore(tmp_path):
     assert restored["state"]["findings"][0]["verdict"] == "REVIEW"
     public_review = restored["state"]["findings"][0]["collection"]["operator_policy_review"]
     assert public_review["audit_sha256"] == audit_id
+
+    # Coverage stage 1b (design 5.1): the same executed case in a run that declares BOLA read
+    # coverage. The summary carries the policy-reviewed finding, whose fourth evidence
+    # reference repeats the first capture; the route closes and the run is achieved.
+    assert [ref.call_id for ref in reviewed.findings[0].evidence] == [
+        "owner", "own", "cross", "owner",
+    ]
+    assert reviewed.findings[0].collection["chain_evaluation"] == "BOLA_CASE_READ_CONFIRMED"
+    declared_run, decision = settle_executed_case(
+        tmp_path / "declared", traffic=traffic, candidate=state.bola_candidates[0],
+        worker_run_id="case-worker", intent_id="case", call_id="review-proof",
+        arguments={
+            "operation": "read", "case_id": candidate,
+            "owner_receipt_id": pinned["a"], "requester_receipt_id": pinned["b"],
+            "transaction_ids": ["owner", "own", "cross"],
+            "owner_context_id": "ctx-a", "requester_context_id": "ctx-b",
+            "location": "path", "path_index": 2, "object_pointer": "/id",
+        },
+        finding=reviewed.findings[0],
+    )
+    assert declared_run.exit_code == 0
+    assert (decision["assessment"], decision["objective_outcome"]) == ("complete", "achieved")
+    assert decision["coverage"]["bola"]["details"] == [["BOLA_CASE_READ_CONFIRMED", 1]]
+    assert decision["coverage"]["bola"]["review_verifier"] == 1

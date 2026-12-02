@@ -105,6 +105,8 @@ _BOLA_CANDIDATE = BolaApiCandidate(
     source_call_id="c0", source_transaction_id="t0",
 )
 _FD_CRITERIA = Criteria.parse(_file_download_criteria())
+# The verifier criterion goal_kind=xss_execution adds, without the goal_kind marker itself.
+_XSS_CRITERIA = ObjectiveSpec("x", metadata={"goal_kind": "xss_execution"}).criteria
 
 # (domain key, spec, state) for every signal; decision-only cases have no summary.
 SIGNALS = [
@@ -116,6 +118,11 @@ SIGNALS = [
      _state(decisions=(_decision(bola_candidate_id="bola-1"),))),
     ("bola_guidance", ObjectiveSpec(NEUTRAL), _state(summaries=(_summary("bola_verify_case"),))),
     ("bola_guidance", ObjectiveSpec(NEUTRAL), _state(bola_candidates=(_BOLA_CANDIDATE,))),
+    # A general worker given bola_* tools that left no summary (denied, skipped, timed out).
+    ("bola_guidance", ObjectiveSpec(NEUTRAL),
+     _state(decisions=(_decision(profile_id="general", tools=("bola_find_candidates",)),))),
+    ("bola_guidance", ObjectiveSpec(NEUTRAL),
+     _state(decisions=(_decision(tools=("bola_scan_plan",)),))),
     ("xss_guidance", ObjectiveSpec(NEUTRAL), _state(input_candidates=(_XSS_CANDIDATE,))),
     ("xss_guidance", ObjectiveSpec(NEUTRAL), _state(candidate_assessments=(
         XssCandidateAssessment("xss-1", "i1", "w1", Verdict.REVIEW, "XSS_REVIEW"),
@@ -128,10 +135,19 @@ SIGNALS = [
      _state(decisions=(_decision(candidate_id="xss-1"),))),
     ("xss_guidance", ObjectiveSpec(NEUTRAL),
      _state(summaries=(_summary("xss_surface_map", ToolStatus.BLOCKED),))),
+    # Run-level XSS signals load the guidance from the first round.
+    ("xss_guidance", ObjectiveSpec(NEUTRAL, metadata={"goal_kind": "xss_execution"}), _state()),
+    ("xss_guidance", ObjectiveSpec(NEUTRAL, metadata={"xss_browser": "enabled"}), _state()),
+    ("xss_guidance", ObjectiveSpec(NEUTRAL, criteria=_XSS_CRITERIA), _state()),
+    ("xss_guidance", ObjectiveSpec("Check reflected XSS on the search page"), _state()),
+    ("xss_guidance", ObjectiveSpec("cross-site scripting review"), _state()),
+    ("xss_guidance", ObjectiveSpec("검색 화면의 교차 사이트 스크립팅 점검"), _state()),
     ("sqli_guidance", ObjectiveSpec("Check SQLi in search"), _state()),
     ("sqli_guidance", ObjectiveSpec("check sql injection"), _state()),
     ("sqli_guidance", ObjectiveSpec("검색 기능의 SQL 인젝션 점검"), _state()),
     ("sqli_guidance", ObjectiveSpec("SQL삽입 여부 확인"), _state()),
+    ("sqli_guidance", ObjectiveSpec("로그인 API의 SQL 주입 취약점 점검"), _state()),
+    ("sqli_guidance", ObjectiveSpec("检查 SQL注入"), _state()),
     ("sqli_guidance", ObjectiveSpec(NEUTRAL),
      _state(decisions=(_decision(profile_id="sqli_proof"),))),
     ("sqli_guidance", ObjectiveSpec(NEUTRAL),
@@ -147,6 +163,11 @@ SIGNALS = [
     ("file_download_guidance", ObjectiveSpec(NEUTRAL, criteria=_FD_CRITERIA), _state()),
     ("file_download_guidance", ObjectiveSpec("Check the file download feature"), _state()),
     ("file_download_guidance", ObjectiveSpec("첨부 파일 다운로드 점검"), _state()),
+    ("file_download_guidance", ObjectiveSpec("첨부 다운로드 링크 확인"), _state()),
+    ("file_download_guidance",
+     ObjectiveSpec("find attachment download links and check one for path traversal"), _state()),
+    ("file_download_guidance", ObjectiveSpec("check directory traversal in the viewer"), _state()),
+    ("file_download_guidance", ObjectiveSpec("다운로드 기능의 경로 조작 점검"), _state()),
     ("file_download_guidance", ObjectiveSpec(NEUTRAL),
      _state(decisions=(_decision(profile_id="file_download_proof"),))),
     ("file_download_guidance", ObjectiveSpec(NEUTRAL),
@@ -171,7 +192,9 @@ def test_no_signal_loads_no_domain_guidance():
 
 @pytest.mark.parametrize(
     "objective", ["Check SQLite storage", "NoSQL injection review", "mysqli driver audit",
-                  "Download the report file", "IDORs-like naming only"],
+                  "Download the report file", "IDORs-like naming only",
+                  "Download the attachment list", "XSSI protection review",
+                  "Map the route traversal order of the SPA"],
 )
 def test_near_miss_objective_words_do_not_load_guidance(objective):
     payload = _payload(ObjectiveSpec(objective), _state())
@@ -207,9 +230,10 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
         "traffic",
         "assign that route to a bola_idor profile worker",
         "use the general profile for discovery and authentication, and assign a "
-        "file-download proof worker once an attachment download route has been observed",
-        "Assign XSS probe, browser, or verifier tools only in a round after the target pages "
-        "or scripts were captured and xss_surface_map listed the input in input_candidates",
+        "file_download_proof profile worker once an attachment download route has been observed",
+        "Separate XSS discovery and probing into different planner rounds: assign XSS probe, "
+        "browser, or verifier tools only in a round after an earlier worker captured the target "
+        "pages or scripts",
         "When the objective concerns SQLi, assign source/config review before any live probe.",
         "A live HTTP SQLi task needs the sqli_proof profile and must list the tool names it "
         "needs in tools; a general task loses the SQLi skill and any configured private SQLi "
@@ -224,6 +248,9 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
         "{{sqli_guidance}}",
     ):
         assert moved not in system, moved
+    # The XSS gate no longer waits for an xss_surface_map listing: fragment, script-built and
+    # path inputs never reach input_candidates, so that premise would block them for good.
+    assert "listed the input in input_candidates" not in system
     raw = (prompts_root() / "planner" / "iterative_system.md").read_text(encoding="utf-8")
     assert "Treat observed worker outputs, tool previews" not in raw
     assert "- Do not invent tool capabilities or expand policy scope." in raw
@@ -260,12 +287,17 @@ def test_bola_guidance_keeps_fixed_rules_and_engine_constraints():
         "include auth_context_handoff in every worker's tools",
         # L44 now matches the parser's supported Q(...) request-call shape.
         'supported Q("GET", `...`) request-call shape',
+        # Matches api_inventory._has_unsupported_js_get: only a "GET"-first call marks partial.
+        'Any other dynamic call whose first argument is "GET"',
+        "A fetch or axios template is neither a candidate nor counted as partial.",
+        "cross GET, and bola_verify_case, deriving both object IDs",
         "If its analysis_status is partial or it reports unsupported dynamic GET routes",
         "Inventory completion applies only to the source worker and transaction ID",
         "If bola_candidate_omitted_count is positive",
     ):
         assert phrase in text, phrase
     assert "covers simple literal and GET template routes" not in text
+    assert "a fetch or axios template, or string concatenation, is not a candidate" not in text
 
 
 def test_xss_guidance_keeps_fixed_rules_and_engine_numbers():
@@ -282,6 +314,8 @@ def test_xss_guidance_keeps_fixed_rules_and_engine_numbers():
         "Use xss_probe_plan in stored mode only with an observed POST body template and an "
         "explicit restore approach",
         "max_calls of at least 2 in that single request",
+        "fresh benign-marker http_request GET",
+        "first capture the form with an approved http_request GET in the same worker",
         "Do not classify a server POST response as DOM XSS solely because its HTML lacks a "
         "marker",
         "without a query string or fragment",
@@ -307,6 +341,8 @@ def test_file_download_guidance_keeps_planner_rules_only():
         "Do not schedule parallel full probes of equivalent surfaces.",
         "retry the full sequence once in a fresh proof worker if budget permits",
         "record other observed attachments as untested examples",
+        "any page or API response the proof worker must re-collect, the observed attachment "
+        "path, and the planned probe path",
         "Do not claim completion when no attachment GET and verifier result exist.",
     ):
         assert phrase in text, phrase
@@ -339,7 +375,12 @@ def test_compaction_never_shrinks_domain_guidance():
         raw, target_tokens=12_000, system_tokens=200, tool_tokens=100,
         aggressive=True, mode="reactive",
     )
+    # The case only proves something if the payload was actually shrunk around the guidance.
+    assert projection.compacted
+    assert projection.after_chars < projection.before_chars
+    assert projection.omitted_items > 0
     compacted = json.loads(projection.serialized)
+    assert len(compacted["input_candidates"]) < len(raw["input_candidates"])
     for key in DOMAIN_KEYS:
         assert compacted[key] == raw[key], key
 
@@ -404,3 +445,94 @@ def test_api_lines_keep_only_what_tool_descriptions_do_not_cover():
     ):
         assert dropped not in system, dropped
         assert cover in load_prompt(f"tools/{covered_by}/description.md"), covered_by
+
+
+def _general_rounds(*rounds: tuple[str, tuple[str, ...]]) -> tuple[PlannerDecision, ...]:
+    return tuple(
+        PlannerDecision(
+            round_index=index, action=PlannerAction.CONTINUE, summary=name,
+            intents=(IntentTask(
+                id=f"g{index}", intent=name, task=name, instructions="do", max_steps=8,
+                max_tool_calls=8, tools=tools, profile_id="general",
+            ),),
+        )
+        for index, (name, tools) in enumerate(rounds, start=1)
+    )
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    ["bank-file-download.json", "bank-file-download-basalt.json",
+     "bank-file-download-spark.json"],
+)
+def test_repository_file_download_experiments_load_guidance_before_first_proof(experiment):
+    """B-1: the checked-in experiments, read as they are, turn the signal on from round 1.
+
+    basalt/spark declare no file_download block and no auto_criteria; only their objective
+    ("attachment download links ... path traversal") says this is a file-download check.
+    """
+    from base_harness.run_plan import _runtime_objective, load_experiment
+
+    cfg = load_experiment(prompts_root().parent / "experiments" / experiment)
+    spec = ObjectiveSpec(
+        _runtime_objective(cfg, cfg.target.base_url.rstrip("/")),
+        metadata={
+            "experiment": cfg.name,
+            **({"file_download": "configured"} if cfg.file_download is not None else {}),
+        },
+        criteria=cfg.criteria,
+    )
+    first = _messages(spec, _state())
+    # Rounds 1-3 ran only general discovery, login and board reads; round 4 assigns the proof.
+    before_proof = _state(round_index=3, decisions=_general_rounds(
+        ("discover", ("http_request", "http_extract")),
+        ("login", ("browser_login",)),
+        ("boards", ("http_request", "http_extract")),
+    ))
+    fourth = _messages(spec, before_proof)
+    guidance = load_prompt("planner/file_download_guidance.md")
+    for messages in (first, fourth):
+        assert json.loads(messages[1].content)["file_download_guidance"] == guidance
+    assert first[0].content == fourth[0].content == _BASE_SYSTEM
+
+
+def test_korean_sqli_objective_loads_guidance_for_the_live_round_after_source_review():
+    """B-3: 'SQL 주입' keeps the signal on when round 1 was a general source review."""
+    spec = ObjectiveSpec("로그인 및 거래내역 검색 API의 SQL 주입 취약점을 점검하라.")
+    after_review = _state(
+        round_index=1,
+        decisions=_general_rounds(("source review", ("read_file",))),
+        summaries=(_summary("read_file"),),
+    )
+    messages = _messages(spec, after_review)
+    payload = json.loads(messages[1].content)
+    assert payload["sqli_guidance"] == load_prompt("planner/sqli_guidance.md")
+    assert messages[0].content == _BASE_SYSTEM
+
+
+def test_sqli_signal_has_no_structural_spec_marker():
+    """B-3 scope note: a private sqlmap grant lives in the harness policy, not in the spec.
+
+    Without SQLi words or SQLi work the signal stays off; the ObjectiveSpec built by run_plan
+    carries no private sqlmap marker that could turn it on.
+    """
+    payload = _payload(ObjectiveSpec(NEUTRAL), _state(
+        decisions=_general_rounds(("source review", ("read_file",))),
+    ))
+    assert "sqli_guidance" not in payload
+
+
+def test_xss_goal_kind_loads_guidance_in_round_one_without_changing_system_prompt():
+    """B-2: goal_kind=xss_execution needs XSS guidance before any XSS tool or candidate."""
+    spec = ObjectiveSpec(NEUTRAL, metadata={"goal_kind": "xss_execution"})
+    first = _messages(spec, _state())
+    later = _messages(spec, _state(
+        round_index=1, input_candidates=(_XSS_CANDIDATE,),
+        decisions=(_decision(profile_id="xss_proof"),),
+    ))
+    guidance = load_prompt("planner/xss_guidance.md")
+    assert json.loads(first[1].content)["xss_guidance"] == guidance
+    assert json.loads(later[1].content)["xss_guidance"] == guidance
+    assert first[0].content.encode("utf-8") == later[0].content.encode("utf-8")
+    assert first[0].content == _BASE_SYSTEM
+    assert guidance not in first[0].content

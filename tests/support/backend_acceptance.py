@@ -295,7 +295,7 @@ class BackendAcceptanceOfflineModel:
             return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
 
         decision = {
-            "action": "complete",
+            "action": "complete", "proposed_outcome": "achieved",
             "summary": f"Completed acceptance exploration with {len(findings)} finding(s).",
             "intents": [],
         }

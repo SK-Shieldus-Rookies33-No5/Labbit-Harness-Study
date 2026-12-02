@@ -396,10 +396,13 @@ def bola_assessment_active(state: ExplorationState, objective: str) -> bool:
 
 
 def inventory_gaps(
-    state: ExplorationState, objective: str
+    state: ExplorationState, objective: str, *, declared: bool = False,
 ) -> tuple[tuple[str, str, str, str], ...]:
-    """A successful JavaScript fetch is a discovery lead until inventoried in that worker."""
-    if not bola_assessment_active(state, objective):
+    """A successful JavaScript fetch is a discovery lead until inventoried in that worker.
+
+    `declared` is true for a run that declares BOLA coverage: the declaration, not a word in
+    the objective, makes the gaps count."""
+    if not declared and not bola_assessment_active(state, objective):
         return ()
     gaps: list[tuple[str, str, str, str]] = []
     for summary in state.summaries:

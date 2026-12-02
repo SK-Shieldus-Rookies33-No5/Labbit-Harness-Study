@@ -19,6 +19,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
+from html.parser import HTMLParser
 from pathlib import Path
 from secrets import token_bytes
 from threading import Condition, Lock, RLock
@@ -201,6 +202,7 @@ from base_harness.types import (
     REVIEW_TOOL_NAMES,
     WORKER_PROFILE_ID_RE,
     BolaApiCandidate,
+    BolaHtmlDocument,
     BolaJsCapture,
     BolaPostVerification,
     BolaReadVerification,
@@ -212,6 +214,7 @@ from base_harness.types import (
     ExplorationState,
     IntentExecutionSummary,
     IntentTask,
+    LoginResult,
     Message,
     ModelResponse,
     ObjectiveSpec,
@@ -3589,7 +3592,10 @@ class _ForwardingEventSink:
         callback: Callable[[dict[str, Any]], None] | None,
         known_secrets: Callable[[], Sequence[str]] | None = None,
         public_task: str | None = None,
+        login_account_ref: Callable[[Mapping[str, Any]], str | None] | None = None,
     ) -> None:
+        self._login_account_ref = login_account_ref
+        self.login_results: list[LoginResult] = []
         self._jsonl = jsonl_sink
         self._worker_run_id = worker_run_id
         self._callback = callback
@@ -3620,6 +3626,26 @@ class _ForwardingEventSink:
             )
             if obs is not None and len(self.e2e_observations) < 50:
                 self.e2e_observations.append(obs)
+        if (
+            result.name == "browser_login"
+            and self._login_account_ref is not None
+            and isinstance(call.arguments, dict)
+            and len(self.login_results) < 50
+        ):
+            # The event record keeps a 240-character preview only; a successful login result
+            # also carries its transport observation and does not fit. Read the full content.
+            account_ref = self._login_account_ref(call.arguments)
+            if account_ref:
+                authenticated = False
+                if result.ok and not result.synthetic:
+                    try:
+                        document = json.loads(result.content)
+                    except (ValueError, RecursionError):
+                        document = None
+                    authenticated = (
+                        isinstance(document, dict) and document.get("authenticated") is True
+                    )
+                self.login_results.append(LoginResult(account_ref, authenticated))
         if result.name != "api_inventory" or not result.ok or result.synthetic:
             return
         origin = call.arguments.get("origin", "") if isinstance(call.arguments, dict) else ""
@@ -3868,6 +3894,34 @@ class _LoopIntentWorker:
         self._bola_discovery_registry = bola_discovery_registry
         self._bola_read_gate = bola_read_gate
 
+    def _login_account_ref(self, arguments: Mapping[str, Any]) -> str | None:
+        """Opaque account identity of one browser_login call, or None outside the target.
+
+        A configured credential reference and a direct user_id name the same account, so the
+        reference is resolved to its user first. Only the hash leaves this method."""
+        from base_harness.config import normalize_origin_from_url
+
+        url = arguments.get("url")
+        origin = normalize_origin_from_url(url, require_origin_only=False) if isinstance(
+            url, str
+        ) else None
+        if origin is None or (
+            self._candidate_policy is not None
+            and self._candidate_policy.url_scope_error("login url", url) is not None
+        ):
+            return None
+        user = arguments.get("user_id")
+        reference = arguments.get("credential_id")
+        if isinstance(reference, str) and reference:
+            configured = self._config.login_credentials.get(reference)
+            if configured is None:
+                return None
+            user = configured.user_id
+        if not isinstance(user, str) or not user.strip():
+            return None
+        material = json.dumps([origin, user.strip()], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(material.encode()).hexdigest()[:32]
+
     def enable_operator_php_session(self, origin: str) -> None:
         """Tell workers the non-secret context ID without exposing the session value."""
         self._run_notes.append(
@@ -4031,6 +4085,7 @@ class _LoopIntentWorker:
                     None if intent.inputs else event_callback,
                     known_secrets,
                     public_task=intent.task if user_task != intent.task else None,
+                    login_account_ref=self._login_account_ref,
                 )
                 loop = AgentLoop(
                     _CancellableModelClient(profile.model, cancel_check),
@@ -4106,6 +4161,7 @@ class _LoopIntentWorker:
             api_inventory_omitted_count=sink.api_inventory_omitted_count,
             e2e_observations=sink.e2e_observations,
             candidate_policy=self._candidate_policy,
+            login_results=sink.login_results,
         )
         if self._observed_post_gate is not None:
             for candidate in summary.discovered_bola_candidates:
@@ -4568,6 +4624,116 @@ def _captured_js_url(record: dict[str, Any]) -> str | None:
     return url if mask_text(url) == url else None
 
 
+_HTML_DOCUMENT_LIMIT = 50
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+class _RelativeReferences(HTMLParser):
+    """Whether a document holds a reference that resolves against its own path."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "base":
+            self.found = True  # a base element moves every relative reference
+            return
+        for name, value in attrs:
+            if name not in {"src", "href", "action", "data", "formaction"} or not value:
+                continue
+            value = value.strip()
+            if (
+                value
+                and not value.startswith(("/", "#"))
+                and _URL_SCHEME.match(value) is None
+            ):
+                self.found = True
+
+
+def _html_document(
+    transaction_id: str, record: dict[str, Any], policy: PolicyConfig | None,
+) -> BolaHtmlDocument | None | bool:
+    """A captured target HTML document; False when it is one but cannot be published."""
+    request = record.get("request") or {}
+    response = record.get("response") or {}
+    if request.get("method") != "GET" or not _xss_source_record_usable(record):
+        return None
+    if response.get("status") in {204, 205, 206}:
+        return None
+    media_types = [
+        str(header.get("value", "")).split(";", 1)[0].strip().lower()
+        for header in response.get("headers") or []
+        if isinstance(header, dict) and str(header.get("name", "")).lower() == "content-type"
+    ]
+    if media_types != ["text/html"]:
+        return None
+    raw_url = request.get("url")
+    if not isinstance(raw_url, str):
+        return None
+    try:
+        parts = urlsplit(raw_url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            return None
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
+    except ValueError:
+        return None
+    if policy is not None and policy.url_scope_error("html document", url) is not None:
+        return None
+    body = response.get("body") or {}
+    text = body.get("text")
+    if mask_text(url) != url or not isinstance(text, str):
+        return False
+    digest = body.get("sha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+    parser = _RelativeReferences()
+    try:
+        parser.feed(text)
+        relative = parser.found
+    except (ValueError, RecursionError):
+        relative = True
+    return BolaHtmlDocument(transaction_id, url, digest, relative)
+
+
+def _html_documents(
+    transaction_ids: Sequence[str],
+    masked_transactions: dict[str, dict[str, Any]],
+    policy: PolicyConfig | None,
+    proof_transaction_ids: frozenset[str] = frozenset(),
+) -> tuple[tuple[BolaHtmlDocument, ...], int]:
+    """Target HTML documents among the given captures, capped, with the omitted count.
+
+    Repeated captures of one document (same URL, body and relative-reference flag) count once.
+    A capture cited by a verifier call stays a document of its own: settlement exempts it by
+    transaction ID only when its attempt is valid, so it must not stand in for, or be stood in
+    for by, an ordinary capture of the same document.
+    """
+    documents: list[BolaHtmlDocument] = []
+    omitted = 0
+    seen: set[tuple[str, str, bool, str]] = set()
+    for transaction_id in transaction_ids:
+        document = _html_document(transaction_id, masked_transactions[transaction_id], policy)
+        if document is None:
+            continue
+        if document is False:
+            omitted += 1
+            continue
+        assert isinstance(document, BolaHtmlDocument)
+        key = (
+            document.url, document.body_sha256, document.relative_references,
+            transaction_id if transaction_id in proof_transaction_ids else "",
+        )
+        if key in seen:
+            continue
+        if len(documents) >= _HTML_DOCUMENT_LIMIT:
+            omitted += 1
+            continue
+        seen.add(key)
+        documents.append(document)
+    return tuple(documents), omitted
+
+
 def _inventory_record_origin(record: dict[str, Any]) -> tuple[str, str, int] | None:
     return _xss_source_origin(str((record.get("request") or {}).get("url", "")))
 
@@ -4606,9 +4772,16 @@ def _bola_read_verifications(
     records: Sequence[dict[str, Any]],
     masked_transactions: dict[str, dict[str, Any]],
 ) -> tuple[BolaReadVerification, ...]:
+    from base_harness.coverage import (
+        evidence_call_ids,
+        transaction_context_ref,
+        transaction_status,
+    )
+    from base_harness.tools.builtin.bola.case import CHAIN_EVALUATION_CODES
+
     calls: dict[str, dict[str, Any]] = {}
     results: set[str] = set()
-    findings: set[str] = set()
+    findings: dict[str, dict[str, Any]] = {}
     for record in records:
         data = record.get("data") or {}
         call_id = str(data.get("call_id", ""))
@@ -4630,7 +4803,27 @@ def _bola_read_verifications(
         elif record.get("event") == EventType.FINDING.value:
             finding = data.get("finding") or {}
             if isinstance(finding, dict) and finding.get("check") == "bola":
-                findings.add(call_id)
+                findings.setdefault(call_id, finding)
+
+    def ledger_fields(call_id: str, ids: list[str]) -> dict[str, Any]:
+        """Coverage ledger inputs from the verifier's own finding and the cited captures."""
+        finding = findings[call_id]
+        collection = finding.get("collection")
+        marker = collection.get("chain_evaluation") if isinstance(collection, dict) else None
+        return {
+            "verdict": str(finding.get("verdict") or ""),
+            "reason_code": str(finding.get("reason_code") or ""),
+            "chain_evaluation": marker if marker in CHAIN_EVALUATION_CODES else "",
+            # The operator policy review appends a reference that repeats the first capture.
+            "evidence_call_ids": evidence_call_ids(finding.get("evidence")),
+            "response_statuses": tuple(
+                transaction_status(masked_transactions[item]) for item in ids
+            ),
+            "context_refs": tuple(
+                transaction_context_ref(masked_transactions[item]) for item in ids
+            ),
+        }
+
     verified: list[BolaReadVerification] = []
     for call_id, args in calls.items():
         ids = args.get("transaction_ids")
@@ -4656,6 +4849,7 @@ def _bola_read_verifications(
             if isinstance(case_id, str) and case_id:
                 verified.append(BolaReadVerification(
                     call_id, tuple(ids), tuple(urls), case_id,
+                    **ledger_fields(call_id, ids),
                 ))
     return tuple(verified)
 
@@ -4809,6 +5003,7 @@ def _summarize_worker(
     api_inventory_omitted_count: int = 0,
     e2e_observations: Sequence[E2EObservation] = (),
     candidate_policy: PolicyConfig | None = None,
+    login_results: Sequence[LoginResult] = (),
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
     finding_calls: set[str] = set()
@@ -4904,6 +5099,7 @@ def _summarize_worker(
     complete_attempts: list[tuple[int, str, frozenset[str]]] = []
     partial_attempts: list[tuple[int, str, frozenset[str]]] = []
     pending_attempts: dict[int, tuple[str, ...]] = {}
+    inventoried_ids: dict[str, None] = {}
     for order, (kind, index) in enumerate(attempts):
         if kind == "failure":
             origin, scope = api_inventory_failures[index]
@@ -4933,6 +5129,8 @@ def _summarize_worker(
             )
         )
         scope = frozenset(ids) if valid_ids else frozenset()
+        if valid_ids:
+            inventoried_ids.update(dict.fromkeys(ids))
         if (
             valid_ids
             and document.get("analysis_status") == "completed"
@@ -4973,8 +5171,24 @@ def _summarize_worker(
     pending_fetches = tuple(
         fetches for _order, fetches in unresolved_attempts if fetches is not None
     )
+    # Discovery ran only if a complete inventory read at least one successful response.
+    inventory_examined_ok_count = sum(
+        any(_xss_source_record_usable(masked_transactions[item]) for item in scope)
+        for _order, _origin, scope in complete_attempts
+    )
     bola_read_verifications = _bola_read_verifications(records, masked_transactions)
     bola_post_verifications = _bola_post_verifications(records, masked_transactions)
+    proof_transaction_ids = frozenset(
+        item
+        for verification in (*bola_read_verifications, *bola_post_verifications)
+        for item in verification.transaction_ids
+    )
+    observed_html, observed_html_omitted = _html_documents(
+        tuple(masked_transactions), masked_transactions, candidate_policy, proof_transaction_ids
+    )
+    inventoried_html, inventoried_html_omitted = _html_documents(
+        tuple(inventoried_ids), masked_transactions, candidate_policy
+    )
     candidates = tuple(
         replace(
             item,
@@ -5025,6 +5239,12 @@ def _summarize_worker(
         bola_inventory_pending_fetches=pending_fetches,
         bola_completed_script_urls=completed_script_urls,
         e2e_observations=merged_e2e_observations,
+        bola_inventory_examined_ok_count=inventory_examined_ok_count,
+        observed_html_documents=observed_html,
+        observed_html_omitted_count=observed_html_omitted,
+        inventoried_html_documents=inventoried_html,
+        inventoried_html_omitted_count=inventoried_html_omitted,
+        login_results=tuple(login_results)[:50],
         error=result.error,
         progressed=progressed,
     )

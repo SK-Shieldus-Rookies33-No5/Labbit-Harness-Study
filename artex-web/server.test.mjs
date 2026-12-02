@@ -272,6 +272,19 @@ test("loadTaskCatalog rejects malformed worker_profile_provider_files as a whole
   }
 });
 
+test("loadTaskCatalog marks a task declaring required_work as an error, like the harness job list", async (t) => {
+  const byFile = await profileCatalog(t, {
+    empty: '"required_work":{}',
+    filled: '"required_work":{"report":["report"]}',
+    plain: '"provider_file":"../providers/luna.json"',
+  });
+  for (const name of ["empty", "filled"]) {
+    assert.deepEqual(byFile[`${name}.json`], { file: `${name}.json`, error: true }, name);
+  }
+  assert.equal(byFile["plain.json"].error, undefined);
+  assert.equal(byFile["plain.json"].name, "n");
+});
+
 test("loadTaskCatalog does not let a __proto__ profile key pollute prototypes", async (t) => {
   const byFile = await profileCatalog(t, {
     proto: '"worker_profile_provider_files":{"__proto__":"../providers/luna.json"}',

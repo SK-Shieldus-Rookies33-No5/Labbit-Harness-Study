@@ -90,6 +90,9 @@ def _decision_json(
     }
     if stop_reason:
         payload["stop_reason"] = stop_reason
+    if action != "continue":
+        # Terminal decisions must state their outcome (complete/abort require it).
+        payload["proposed_outcome"] = "achieved" if action == "complete" else "incomplete"
     return _text(json.dumps(payload))
 
 
@@ -924,10 +927,11 @@ def test_cancel_preserves_completed_and_failed_terminal_statuses(tmp_path: Path)
     "response",
     [
         _text("{"),
-        _text('```json\n{"action":"complete","summary":"x","intents":[]}\n```'),
+        _text('```json\n{"action":"complete","proposed_outcome":"achieved","summary":"x","intents":[]}\n```'),
         _text('{"action":"complete","action":"abort","summary":"x","intents":[]}'),
         ModelResponse(
-            Message("assistant", json.dumps({"action": "complete", "summary": "x", "intents": []})),
+            Message("assistant", json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                "summary": "x", "intents": []})),
             FinishReason.LENGTH,
         ),
         _calls(("c1", "read", {})),

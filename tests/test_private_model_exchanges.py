@@ -31,7 +31,10 @@ from base_harness.types import EngineStopReason, Message, StopReason, ToolSpec
 
 KEY = "synthetic-provider-key-184"
 PRIVATE = "synthetic-private-marker-943"
-DECISION = '{"action":"complete","summary":"synthetic decision","intents":[]}'
+DECISION = (
+    '{"action":"complete","proposed_outcome":"achieved",'
+    '"summary":"synthetic decision","intents":[]}'
+)
 FAILURE = "model_exchange_capture_failed"
 
 
@@ -630,7 +633,8 @@ KEY_W = "synthetic-worker-key-502"
 def _split_models(planner_calls, worker_calls, *, observable=True):
     """A planner and a worker client with different keys; the planner answers a decision."""
     summary = f"{KEY_P} {KEY_W} {PRIVATE}"
-    decision = json.dumps({"action": "complete", "summary": summary, "intents": []})
+    decision = json.dumps({"action": "complete", "proposed_outcome": "achieved",
+        "summary": summary, "intents": []})
 
     def planner_transport(request):
         planner_calls.append(request.content)
@@ -733,7 +737,8 @@ def _routing_models(sent):
         text = json.dumps(
             {"action": "continue", "summary": leak, "intents": intents}
             if state["n"] == 1
-            else {"action": "complete", "summary": leak, "intents": []}
+            else {"action": "complete", "proposed_outcome": "achieved",
+                "summary": leak, "intents": []}
         )
         return response(body(text, key=KEY_P))
 

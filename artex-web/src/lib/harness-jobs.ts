@@ -152,10 +152,11 @@ export interface HarnessJobSummary {
   budgets: Record<string, number | boolean>;
   loop: Record<string, number>;
   timeouts: Record<string, number | null>;
-  required_work: Record<string, string[]>;
   has_criteria: boolean;
   criteria?: Record<string, unknown> | null;
   auto_criteria?: boolean;
+  /** 선언한 커버리지 점검. 1b 단계가 받는 값은 `{ bola: { methods: ["GET"] } }` 하나다. */
+  coverage_checks?: { bola?: { methods: string[] } } | null;
   output_subdir?: string | null;
   provider_id?: string | null;
   planner_provider_id?: string | null;

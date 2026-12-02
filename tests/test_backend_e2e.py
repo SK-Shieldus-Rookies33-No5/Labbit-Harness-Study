@@ -221,7 +221,8 @@ def test_revalidation_error_inconclusive_cross_run_isolation_and_cancel(tmp_path
                             Message(
                                 "assistant",
                                 json.dumps(
-                                    {"action": "complete", "summary": "late", "intents": []}
+                                    {"action": "complete", "proposed_outcome": "achieved",
+                                        "summary": "late", "intents": []}
                                 ),
                             ),
                             FinishReason.STOP,
@@ -344,7 +345,8 @@ def test_provider_inspection_masks_secrets_and_blocks_external_tool_targets(
                     return ModelResponse(
                         Message(
                             "assistant",
-                            json.dumps({"action": "complete", "summary": "Done", "intents": []}),
+                            json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                                "summary": "Done", "intents": []}),
                         ),
                         FinishReason.STOP,
                     )
@@ -651,7 +653,7 @@ def test_metadata_capturing_wrapper_sanitizes_completion_and_excludes_raw_text()
                 content=[
                     SimpleNamespace(
                         type="output_text",
-                        text='```json\n{"action":"complete","summary":"done","intents":[]}\n```',
+                        text='```json\n{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}\n```',
                     )
                 ],
             ),
@@ -834,7 +836,8 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                     return ModelResponse(
                         Message(
                             "assistant",
-                            json.dumps({"action": "complete", "summary": "done", "intents": []}),
+                            json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                                "summary": "done", "intents": []}),
                         ),
                         FinishReason.STOP,
                     )
@@ -913,7 +916,8 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                 return ModelResponse(
                     Message(
                         "assistant",
-                        json.dumps({"action": "complete", "summary": "Completed", "intents": []}),
+                        json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                            "summary": "Completed", "intents": []}),
                     ),
                     FinishReason.STOP,
                 )
@@ -1030,7 +1034,8 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
                         ],
                     }
                 else:
-                    decision = {"action": "complete", "summary": "Completed", "intents": []}
+                    decision = {"action": "complete", "proposed_outcome": "achieved",
+                        "summary": "Completed", "intents": []}
                 return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
 
             url = messages[0].content.split("Assigned target: ")[1].splitlines()[0].strip()

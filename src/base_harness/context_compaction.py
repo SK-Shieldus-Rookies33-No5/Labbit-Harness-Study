@@ -1302,6 +1302,14 @@ def _pinned_references(payload: dict[str, Any]) -> set[str]:
     """IDs that chronological lists keep regardless of age."""
     references = _string_values(payload.get("required_work"))
     references |= _string_values(payload.get("incomplete_work"))
+    # A declared coverage run: the member candidate of every open ledger unit stays visible.
+    coverage = payload.get("coverage_status")
+    if isinstance(coverage, dict):
+        references |= {
+            unit["candidate_id"]
+            for unit in coverage.get("open_units") or ()
+            if isinstance(unit, dict) and isinstance(unit.get("candidate_id"), str)
+        }
     summaries = payload.get("prior_summaries")
     if isinstance(summaries, list):
         rounds = [

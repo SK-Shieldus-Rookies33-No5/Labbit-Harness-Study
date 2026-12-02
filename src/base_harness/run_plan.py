@@ -67,15 +67,23 @@ from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
 from base_harness.settlement import (
+    COVERAGE_COLUMNS,
+    COVERAGE_CRITERIA_UNSUPPORTED,
+    COVERAGE_PRODUCER,
+    COVERAGE_SCOPE_METADATA_KEY,
     FILE_DOWNLOAD_VERIFICATION_ARTIFACT,
     FILE_DOWNLOAD_VERIFICATION_COLUMNS,
     Criteria,
+    Rule,
+    canonical,
+    coverage_scope_attempt,
     digest,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
+    REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
     ObjectiveOutcome,
@@ -83,7 +91,6 @@ from base_harness.types import (
     RunConstraints,
     RunSnapshot,
     ScopeSpec,
-    normalize_required_work,
     objective_exit_code,
 )
 
@@ -136,11 +143,12 @@ class ExperimentConfig:
     source: Path  # 읽어 들인 JSON 파일(절대 경로)
     file_download: TraversalProfile | None = None
     private_sqlmap: PrivateSqlmapConfig | None = None
-    required_work: Mapping[str, tuple[str, ...]] = dataclasses.field(default_factory=dict)
     criteria: Criteria = dataclasses.field(default_factory=Criteria)
     criteria_declared: bool = False
     auto_criteria: bool = False
     auth_header: AuthHeaderDeclaration | None = None
+    # Declared coverage checks, e.g. {"bola": {"methods": ["GET"]}}; None when not declared.
+    coverage_checks: Mapping[str, Any] | None = None
     planner_provider_file: Path | None = None
     worker_provider_file: Path | None = None
     # `{profile_id: provider-1 path}` (absolute, key-sorted, read-only); empty when unset.
@@ -168,9 +176,12 @@ class ExperimentConfig:
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
-            **({"required_work": dict(self.required_work)} if self.required_work else {}),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
             **({"auto_criteria": True} if self.auto_criteria else {}),
+            **(
+                {"coverage_checks": json.loads(canonical(self.coverage_checks))}
+                if self.coverage_checks is not None else {}
+            ),
             "target": target,
             "budgets": c,
             "loop": lp,
@@ -365,6 +376,8 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     r = _Reader(source)
     base = source.parent
 
+    if isinstance(data, dict) and "required_work" in data:
+        raise r.fail("$.required_work", REQUIRED_WORK_UNSUPPORTED)
     top = r.obj(
         data,
         "$",
@@ -380,9 +393,9 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "output",
             "file_download",
             "auth_header",
-            "required_work",
             "criteria",
             "auto_criteria",
+            "coverage_checks",
             "private_tools",
         ),
     )
@@ -555,8 +568,11 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         else Path("runs/experiments").resolve() / name
     )
     try:
-        required_work = normalize_required_work(top.get("required_work", {}))
         criteria = Criteria.parse(top.get("criteria", {}))
+        if any(rule.producer == COVERAGE_PRODUCER for rule in criteria.rules):
+            # A coverage rule is bound to a scope pinned in the objective metadata, which an
+            # experiment file cannot carry; there is no declaration field for it yet.
+            raise r.fail("$.criteria", COVERAGE_CRITERIA_UNSUPPORTED)
         auto_criteria = (
             r.boolean(top["auto_criteria"], "$.auto_criteria")
             if "auto_criteria" in top
@@ -564,6 +580,10 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         )
         if auto_criteria and "criteria" in top:
             raise r.fail("$.auto_criteria", "cannot be true when criteria is explicitly set")
+        coverage_checks = _load_coverage_checks(
+            r, top, criteria=criteria, auto_criteria=auto_criteria,
+            private_sqlmap=private_sqlmap is not None,
+        )
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -593,7 +613,6 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     return ExperimentConfig(
         name=name,
         objective=objective,
-        required_work=required_work,
         criteria=criteria,
         criteria_declared="criteria" in top,
         auto_criteria=auto_criteria,
@@ -611,7 +630,81 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         file_download=file_download,
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
+        coverage_checks=coverage_checks,
     )
+
+
+# The coverage checks an experiment can declare, each with its only accepted value. BOLA is
+# read-only: `methods` is required so that leaving POST candidates out is written down.
+_COVERAGE_CHECKS = {"bola": {"methods": ["GET"]}}
+COVERAGE_CHECKS_APPROVAL = "auto_proposed:coverage-ledger-v1"
+
+
+def _load_coverage_checks(
+    r: _Reader, top: dict[str, Any], *, criteria: Criteria, auto_criteria: bool,
+    private_sqlmap: bool,
+) -> Mapping[str, Any] | None:
+    if "coverage_checks" not in top:
+        return None
+    raw = top["coverage_checks"]
+    if not isinstance(raw, dict) or not raw:
+        raise r.fail("$.coverage_checks", "must be a nonempty object of coverage checks")
+    for check, value in raw.items():
+        if check not in _COVERAGE_CHECKS:
+            raise r.fail(f"$.coverage_checks.{check}", "coverage check is not supported yet")
+        expected = _COVERAGE_CHECKS[check]
+        if not isinstance(value, dict) or set(value) != set(expected):
+            raise r.fail(
+                f"$.coverage_checks.{check}",
+                f"must be exactly {json.dumps(expected, separators=(',', ':'))}",
+            )
+        methods = value["methods"]
+        if (
+            not isinstance(methods, list)
+            or any(type(item) is not str for item in methods)
+            or methods != expected["methods"]
+        ):
+            raise r.fail(
+                f"$.coverage_checks.{check}.methods",
+                f"must be exactly {json.dumps(expected['methods'])}",
+            )
+    if auto_criteria:
+        raise r.fail("$.coverage_checks", "cannot be combined with auto_criteria")
+    if any(rule.artifact in {f"coverage_{check}" for check in raw} for rule in criteria.rules):
+        raise r.fail("$.coverage_checks", "criteria already declares the same coverage artifact")
+    if private_sqlmap:
+        # A sqlmap scan marks the run's secret coverage incomplete, after which every
+        # api_inventory is partial and the BOLA ledger can never close.
+        raise r.fail(
+            "$.coverage_checks", "cannot be combined with private_tools.sqlmap_sqli_scan"
+        )
+    return json.loads(canonical(raw))
+
+
+def apply_coverage_checks(cfg: ExperimentConfig) -> ExperimentConfig:
+    """Add one coverage_ledger rule per declared check, bound to the hash of the scope."""
+    if cfg.coverage_checks is None:
+        return cfg
+    attempt = coverage_scope_attempt(canonical(cfg.coverage_checks))
+    declared = {rule.artifact for rule in cfg.criteria.rules}
+    rules = tuple(
+        Rule(
+            artifact=f"coverage_{check}", kind="csv", required=True, allow_empty=True,
+            columns=COVERAGE_COLUMNS, producer=COVERAGE_PRODUCER, attempts=(attempt,),
+        )
+        for check in sorted(cfg.coverage_checks)
+        if f"coverage_{check}" not in declared
+    )
+    return dataclasses.replace(cfg, criteria=Criteria(
+        rules=(*cfg.criteria.rules, *rules), selection=cfg.criteria.selection,
+    ))
+
+
+def coverage_metadata(cfg: ExperimentConfig) -> dict[str, str]:
+    """Objective metadata pinning the declared scope as canonical JSON text."""
+    if cfg.coverage_checks is None:
+        return {}
+    return {COVERAGE_SCOPE_METADATA_KEY: canonical(cfg.coverage_checks)}
 
 
 def _load_worker_profile_provider_files(
@@ -933,6 +1026,17 @@ def apply_auto_criteria(cfg: ExperimentConfig) -> tuple[ExperimentConfig, bool]:
     return cfg, False
 
 
+def auto_criteria_approval(cfg: ExperimentConfig, auto_criteria: bool) -> str:
+    """The criteria_approval label for an auto-applied criterion; empty when none applied."""
+    if cfg.coverage_checks is not None:
+        return COVERAGE_CHECKS_APPROVAL
+    if not auto_criteria:
+        return ""
+    if cfg.file_download is not None:
+        return "auto_proposed:file-download-verification-v1"
+    return "auto_proposed:evidence-inventory-v1"
+
+
 def run_experiment(
     cfg: ExperimentConfig,
     *,
@@ -955,14 +1059,9 @@ def run_experiment(
     모델은 provider JSON(`HarnessConfig.from_env(provider_file=...)`)에서만 온다. 모든 설정·
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
+    cfg = apply_coverage_checks(cfg)
     cfg, auto_criteria = apply_auto_criteria(cfg)
-    criteria_approval = (
-        (
-            "auto_proposed:file-download-verification-v1"
-            if cfg.file_download is not None
-            else "auto_proposed:evidence-inventory-v1"
-        ) if auto_criteria else ""
-    )
+    criteria_approval = auto_criteria_approval(cfg, auto_criteria)
     if (bola_use_http_proxy or bola_proxy_upstream_ca_file is not None) and (
         bola_operator_review_dir is None
     ):
@@ -1174,6 +1273,7 @@ def run_experiment(
         metadata={
             "experiment": cfg.name,
             **({"criteria_approval": criteria_approval} if criteria_approval else {}),
+            **coverage_metadata(cfg),
             **(
                 {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
                 if cfg.file_download is not None
@@ -1182,7 +1282,6 @@ def run_experiment(
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
         },
-        required_work=cfg.required_work,
         criteria=cfg.criteria,
     )
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer

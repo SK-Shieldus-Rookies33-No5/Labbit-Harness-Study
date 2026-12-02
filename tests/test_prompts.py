@@ -488,12 +488,13 @@ def test_required_work_block_injected_only_for_required_intents(tmp_path):
         "Required deliverable: this intent fulfils required_work work_a, work_b."
     )
     assert "every tool call returns\nstatus=ok" in block
-    # Same rule as settlement.clean_tool_activities: a pre-dispatch invalid_args/unknown_tool
-    # call recovered by a later ok call of the same tool does not spoil the deliverable.
-    assert (
-        "invalid-argument or unknown-tool call that the\nharness rejected before running it"
-        in block
-    )
+    # Same rule as settlement.clean_tool_activities: a pre-dispatch invalid_args call recovered
+    # by a later ok call of the same tool does not spoil the deliverable. An unknown_tool call
+    # needs a later ok call of that same (unknown) name, which a worker's fixed tool list never
+    # produces, so the worker is not told it can recover one.
+    assert "invalid-argument call that the harness\nrejected before running it" in block
+    assert "An unknown-tool call cannot be recovered this\nway" in block
+    assert "unknown-tool call that the" not in block
     assert "One blocked, skipped, timed-out or failed call" in block
     raw = (ROOT / "prompts" / "worker" / "required_work.md").read_text("utf-8")
     assert raw.endswith(".\n") and not raw.endswith("\n\n")
@@ -951,6 +952,13 @@ _REQUIRED_DECISION = (
     "from that entry's list. These are alternative IDs for the same deliverable, not "
     "additional tasks or permissions."
 )
+_CLEAN_SIGNAL = (
+    "prior_summaries[].required_work_clean is reported for every worker, whether or not "
+    "required_work is configured: it is true only when that worker completed with no error and "
+    "no incomplete-work record and every tool call had status `ok`; a call rejected before "
+    "running as invalid_args or unknown_tool does not count against it when a later ok call of "
+    "the same tool follows. non_ok_call_ids lists the calls that broke this."
+)
 _SKIPPED_RULE = (
     "- A skipped call did not run; its reason and call ID are not evidence of a target response."
 )
@@ -988,4 +996,7 @@ def test_required_work_rules_render_only_for_required_work_runs(required):
         # Same order as before the split: the required_work bullet precedes the skipped rule.
         assert terminal.index(_REQUIRED_TERMINAL) < terminal.index(_SKIPPED_RULE)
         assert decision.index(_REQUIRED_DECISION) < decision.index("Write the human-readable")
+    # The clean-completion signal rides on every prior summary, so its meaning is always stated.
+    assert terminal.count(_CLEAN_SIGNAL) == 1 and prompt.count(_CLEAN_SIGNAL) == 1
+    assert terminal.index(_CLEAN_SIGNAL) < terminal.index(_SKIPPED_RULE)
     assert "{{" not in prompt[: prompt.index("\nSchema: ")]

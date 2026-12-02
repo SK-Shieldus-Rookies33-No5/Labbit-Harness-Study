@@ -351,7 +351,161 @@ def _read_claim_review() -> Finding:
     )
 
 
+# Codes `chain_evaluation` can carry. The coverage ledger decides which of them close a unit.
+CHAIN_EVALUATION_CODES = frozenset({
+    "BOLA_CASE_DENIED_IN_SCOPE", "BOLA_CASE_READ_CONFIRMED", "BOLA_CASE_FILE_READ_CONFIRMED",
+    "CONFLICTING", "OWNER_VIEW_NOT_CORROBORATED", "SUSPECTED_UNCONFIRMED",
+    "CHALLENGE_RESPONSE_NOT_DATA", "PUBLIC_OR_SHARED_RESOURCE",
+})
+
+
 def evaluate_case(
+    records: list[dict], args: dict[str, Any], auth_store: AuthContextStore
+) -> Finding:
+    """Public verdict plus, for a read case, how far the request chain was evaluated.
+
+    The verdict, reason code and return order are those of `_public_verdict`. The marker in
+    `collection["chain_evaluation"]` is computed independently of the branch the public result
+    came from: the ownership inventory lookup returns early for every run without a registered
+    inventory, yet the three requests were sent and the cross response can be evaluated.
+    """
+    finding = _public_verdict(records, args, auth_store)
+    if args.get("operation") != "read":
+        return finding
+    try:
+        marker = _chain_evaluation(records, args, auth_store)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
+        marker = ""
+    if not marker:
+        return finding
+    return replace(
+        finding, collection={**(finding.collection or {}), "chain_evaluation": marker}
+    )
+
+
+def _read_contexts_bound(
+    records: list[dict], args: dict[str, Any], auth_store: AuthContextStore
+) -> bool:
+    """The authentication-context checks of `_public_verdict`, as one predicate."""
+    owner, requester_own, cross = records[:3]
+    owner_context = args["owner_context_id"]
+    requester_context = args["requester_context_id"]
+    for record in records:
+        request = record.get("request")
+        if not isinstance(request, dict):
+            return False
+        principal = request.get("auth_context_id")
+        if not isinstance(principal, str) or not auth_store.exists(principal):
+            return False
+        url = resolve_http_url(request.get("url"))
+        parts = urlsplit(url) if url else None
+        if (
+            not parts
+            or f"{parts.scheme}://{parts.netloc}" != auth_store.metadata(principal)["origin"]
+        ):
+            return False
+    if len({auth_store.metadata(r["request"]["auth_context_id"])["origin"] for r in records}) != 1:
+        return False
+    if (
+        owner["request"].get("auth_context_id") != owner_context
+        or requester_own["request"].get("auth_context_id") != requester_context
+        or cross["request"].get("auth_context_id") != requester_context
+    ):
+        return False
+    if len(records) == 4:
+        bystander_context = args.get("bystander_context_id", "")
+        if not bystander_context:
+            return False
+        try:
+            relations = {
+                auth_store.credential_relation(owner_context, bystander_context),
+                auth_store.credential_relation(requester_context, bystander_context),
+            }
+        except AuthContextError:
+            return False
+        if relations & {"same", "unverified"}:
+            return False
+        if records[3]["request"].get("auth_context_id") != bystander_context:
+            return False
+    return True
+
+
+def _chain_evaluation(
+    records: list[dict], args: dict[str, Any], auth_store: AuthContextStore
+) -> str:
+    """Evaluation code of the cross response, or "" when a precondition does not hold."""
+    if len(records) not in {3, 4} or not _read_contexts_bound(records, args, auth_store):
+        return ""
+    owner, requester_own, cross = records[:3]
+    bystander = records[3] if len(records) == 4 else None
+    evidence_mode = args.get("evidence_mode", "json_object")
+    if evidence_mode == "json_object" and not args.get("object_pointer"):
+        return ""
+    # 1. Every response is observable. A success without `no-store` still is: the requests
+    # were sent, and why no verdict follows lies in the target's response.
+    if _unobservable(records, require_no_store=False):
+        return ""
+    # 2. Both baselines are normal reads.
+    if any(r["response"]["status"] != 200 for r in (owner, requester_own)):
+        return ""
+    # 3. Two distinct objects.
+    try:
+        if evidence_mode == "json_object":
+            owner_object = resolve_pointer(_json_body(owner), args["object_pointer"])
+            requester_object = resolve_pointer(_json_body(requester_own), args["object_pointer"])
+        else:
+            owner_object = _request_value(owner, args)
+            requester_object = _request_value(requester_own, args)
+    except (PointerError, ValueError, KeyError, IndexError, TypeError):
+        return ""
+    if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
+        return ""
+    if str(owner_object) == str(requester_object):
+        return ""
+    # 4. Digest mode reads the object IDs from the request URLs. Two guessed IDs answered by
+    # one shared body (an SPA shell, a common error page) are not two observed objects.
+    if evidence_mode == "body_digest" and _same_body(owner, requester_own):
+        return ""
+    # 5. The cross request targets the owner's object.
+    try:
+        requested_object = _request_value(cross, args)
+    except (ValueError, PointerError, KeyError, IndexError, TypeError):
+        return ""
+    if str(requested_object) != str(owner_object):
+        return ""
+    # 6. Evaluate the cross response.
+    if any(_challenge_reason(record) for record in records):
+        return "CHALLENGE_RESPONSE_NOT_DATA"
+    cross_status = cross["response"]["status"]
+    if cross_status in DENIED:
+        if (
+            evidence_mode == "json_object"
+            and _body_object(cross, args["object_pointer"]) == owner_object
+        ):
+            return "CONFLICTING"
+        return "BOLA_CASE_DENIED_IN_SCOPE"
+    if 200 <= cross_status < 300:
+        exposed = (
+            _body_object(cross, args["object_pointer"])
+            if evidence_mode == "json_object"
+            else _same_body(owner, cross)
+        )
+        if exposed == owner_object or exposed is True:
+            if evidence_mode == "json_object" and not _owner_view_corroborated(owner, cross):
+                return "OWNER_VIEW_NOT_CORROBORATED"
+            if bystander is not None and _bystander_can_read(
+                owner, bystander, args, evidence_mode, owner_object
+            ):
+                return "PUBLIC_OR_SHARED_RESOURCE"
+            return (
+                "BOLA_CASE_FILE_READ_CONFIRMED"
+                if evidence_mode == "body_digest"
+                else "BOLA_CASE_READ_CONFIRMED"
+            )
+    return "SUSPECTED_UNCONFIRMED"
+
+
+def _public_verdict(
     records: list[dict], args: dict[str, Any], auth_store: AuthContextStore
 ) -> Finding:
     owner, requester_own, cross = records[:3]

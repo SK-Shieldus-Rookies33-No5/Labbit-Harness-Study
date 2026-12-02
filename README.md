@@ -615,6 +615,43 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 
 오프라인 평가 초기화는 `runs.version=reviewed-evidence-v1`, 고정 원본 종료 사실과 초기 평가 상태, 공개 증거 사본 및 `reviewed_evidence_manifest`의 첫 수락을 한 SQLite 커밋으로 기록한다. 가져온 공개 거래의 고정 `traffic_entries.source` 값은 `assessment`다. 거래 행의 `run_id`는 평가에 귀속하며 마스킹된 거래 JSON의 `run_id`와 인용의 워커·거래 키는 원본 귀속을 보존한다. [평가 초기화 저장 계약](docs/engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
 
+### 커버리지 정산 계약 (1a단계)
+
+정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열이다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않는다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있다.
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+| --- | --- | --- |
+| 기준 생산자 | `coverage_ledger` | 호출자가 기준(`Rule.producer`)에 적고 정산이 검사한다. `required=true`, `allow_empty=true`, `kind=csv`, 아래 다섯 열, 시도 이름 하나를 생성 시 강제한다. 실험 JSON 과 UI 작업 저장은 이 생산자가 든 `criteria` 를 거부한다. |
+| 산출물 ID | `coverage_bola`, `coverage_xss`, `coverage_sqli`, `coverage_file_download` | 기준과 영수증의 `artifact`. 범위 문법이 받는 점검은 지금 `bola` 하나다. |
+| CSV 열 | `unit_id`, `state`, `reason`, `worker_run_id`, `verifier_call_id` | 엔진이 `SettlementStore.collect_outputs(coverage=…)` 로 넘기면 정산이 영수증으로 기록한다. |
+| `unit_id` | `<점검>_<16자리 hex>`(단위), `gap_<이름>` 또는 `gap_<이름>_<16자리 hex>`(공백) | 원문 URL·경로를 넣지 않는다(공개 출력 가리개가 바꾸면 영수증 본문이 버려진다). 단위 키의 해시는 `coverage_unit_id` 가 만든다. |
+| `state` | 닫힘 `pass`, `fail`, `review`, `out_of_scope` · 열림 `unassessed`, `gap` | 열린 행이 하나라도 있거나 형식이 어긋나면 영수증은 `invalid` 다. `gap` 상태와 `gap_` ID 는 서로만 짝이 된다. |
+| 닫힌 `review` 사유 | `coverage_bola`: `verifier_review` · 나머지 셋: 없음 | 코드 상수(`COVERAGE_REVIEW_REASONS`). 설정으로 바꿀 수 없다. 검증기가 닿지 못한 후보의 REVIEW 는 닫힌 단위가 아니다. |
+| 영수증 시도 이름 | `scope:<sha256>` | 범위의 정규 JSON 문자열의 SHA-256. 기준의 `attempts` 와 영수증의 `attempt` 가 같아야 한다. |
+| 목표 메타데이터 키 | `coverage_scope` | 범위의 정규 JSON 문자열. `ObjectiveSpec` 이 기준의 해시·산출물과 대조한다. 지금 받는 값은 `{"bola":{"methods":["GET"]}}` 뿐이다. |
+| 미완료 항목 | `coverage:<artifact>:unverified` | 유효한 장부 영수증이 없고 그 점검의 열린 항목(`<점검>:…`)도 없을 때 정산이 `unfinished` 에 스스로 더한다. 정산 사유는 기존 `coverage_unfinished` 다. |
+| 결정 본문의 추가 키 | `coverage`, `coverage_unfinished`, `file_download_unfinished` | 커버리지 규칙이 있는 실행의 결정에만 쓴다. `coverage` 는 점검별 건수(`pass`, `fail`, `review_verifier`, `unassessed`, `gaps`, `out_of_scope`, `details` 는 `[이름, 수]` 배열)다. 다른 실행의 결정 본문은 바뀌지 않는다. |
+| 정정 거부 문구 | `cannot mark unverified coverage complete` | `SettlementStore.correct` 와 `run_db.publish_correction` 이 커버리지 규칙의 영수증이 유효하지 않은 실행의 `complete` 정정을 거부한다. |
+
+### 커버리지 정산: BOLA 읽기 장부와 선언 (1b단계)
+
+운영자가 실험 설정에 `coverage_checks` 를 적으면, 엔진(`src/base_harness/coverage.py` 의 `bola_units`)이 실행 기록에서 BOLA 읽기 장부를 계산해 위 1a 계약의 영수증으로 낸다. 단위는 GET 객체 경로 하나이고, 닫히는 근거는 "두 계정 문맥이 세 요청을 보냈고 검증기가 교차 응답까지 평가했다"는 검증기 기록 하나다. 선언하지 않은 실행은 이 표의 어떤 값도 쓰지 않으며(아래 "모든 실행" 표시가 있는 기록 필드 제외) 정산 결과가 그대로다.
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+| --- | --- | --- |
+| 선언 필드 | `coverage_checks`: 받는 값은 `{"bola": {"methods": ["GET"]}}` 하나 | 운영자가 실험 JSON 또는 Artex 작업 설정에 적는다. `run_plan.apply_coverage_checks` 가 `coverage_ledger` 규칙 하나와 메타데이터 `coverage_scope` 를 만든다. `methods` 누락·빈 배열·`GET` 이외 값, 다른 점검 키, `auto_criteria: true`·같은 산출물의 `criteria`·`private_tools.sqlmap_sqli_scan` 병용은 설정 오류다. |
+| 승인 표시 | `criteria_approval`: `auto_proposed:coverage-ledger-v1` | 유효 설정 기록과 목표 메타데이터에 남는다. |
+| HTTP 거부 문구 | `coverage cannot be declared on a run start request; declare coverage_checks in an experiment config` | `POST /api/v1/runs` 는 `coverage_ledger` 기준이나 `coverage_scope` 메타데이터가 든 요청을 400 `invalid_request` 로 거부한다. 프로그램에서 `ObjectiveSpec` 을 직접 만드는 호출은 그대로 받는다. |
+| 범위 메타데이터의 양방향 검사 | `coverage_scope metadata requires a coverage_ledger criterion` | `ObjectiveSpec` 이 규칙 없는 범위 메타데이터도 거부한다. |
+| 검증기 표식 (모든 실행) | finding 의 `collection.chain_evaluation`: `BOLA_CASE_DENIED_IN_SCOPE`, `BOLA_CASE_READ_CONFIRMED`, `BOLA_CASE_FILE_READ_CONFIRMED`, `CONFLICTING`, `OWNER_VIEW_NOT_CORROBORATED`, `SUSPECTED_UNCONFIRMED`, `CHALLENGE_RESPONSE_NOT_DATA`, `PUBLIC_OR_SHARED_RESOURCE` | `bola_verify_case`(읽기)가 공개 판정·사유 코드와 별개로 쓴다. 두 문맥의 세 요청이 관찰 가능하고, 두 기준이 200 이며 서로 다른 객체이고(본문 해시 방식은 두 기준 본문도 달라야 함), 교차 요청이 소유자 객체를 향할 때만 남는다. 앞의 일곱 값이 단위를 닫고, `PUBLIC_OR_SHARED_RESOURCE` 는 그 경로에 시험하지 않은 다른 관찰 객체가 없을 때만 닫는다. |
+| 읽기 검증 기록의 추가 필드 (모든 실행) | `verdict`, `reason_code`, `chain_evaluation`, `evidence_call_ids`, `response_statuses`, `context_refs` | 워커 요약기(`app.py`)가 검증기의 finding 이벤트와 마스킹 거래에서 채워 `state.summaries[].bola_read_verifications[]` 에 싣는다. 장부가 읽고, 엔진은 정산할 때 워커 산출물의 마스킹 거래·finding 과 다시 대조한다. 플래너 입력에는 싣지 않는다. |
+| 워커 요약의 추가 필드 (모든 실행) | `bola_inventory_examined_ok_count`, `observed_html_documents`, `observed_html_omitted_count`, `inventoried_html_documents`, `inventoried_html_omitted_count`, `login_results`(`account_ref`, `ok`) | 요약기가 쓴다. `account_ref` 는 (origin, 정규화한 사용자 ID)의 해시이고 자격증명 참조와 직접 입력을 같은 계정으로 센다. 플래너 입력에는 싣지 않는다. |
+| 단위 행의 사유 | 닫힘 `verifier_review` · 범위 밖 `method_out_of_scope` · 열림 `not_dispatched`, `permission_denied`, `route_mismatch`, `budget`, `worker_incomplete`, `verifier_review_unqualified`, `unsupported_route_shape`, `public_resource_only` | 장부의 `reason` 열과 결정의 `coverage.bola.details`(`unassessed_<사유>`). 열린 사유는 진단용이며 어느 것도 단위를 닫지 않는다. |
+| 공백 행 | ID `gap_discovery_not_run`, `gap_accounts`, `gap_inventory_<16자리 hex>`, `gap_inventory_html_overflow` · 사유 `discovery_not_run`, `accounts`, `inventory_js`, `inventory_partial`, `inventory_secret_blocked`, `candidate_limit`, `inventory_html`, `inventory_html_overflow` | 장부가 비었든 아니든 계산한다. 결정의 `details` 에는 `gap_<사유>` 로 실린다. |
+| 정산 게이트 항목 | `bola:<unit_id>` | 열린 단위와 공백마다 하나. 영수증이 닫힘 ⇔ 이 접두의 항목이 없다. 선언형 실행은 레거시 사유 여섯 개(`bola_candidate_unassessed` 등)를 쓰지 않는다. |
+| 미완료 기록의 사유 | `coverage_unit_open`, `coverage_gap` | 선언형 실행에서 엔진이 `incomplete_work` 에 남긴다(`intent_id` 는 위 게이트 항목). |
+| 플래너 입력 | 키 `coverage_status`, `bola_coverage_guidance` · 후보 `status` 의 `out_of_scope` | 선언형 실행의 user payload 에만 실린다. `messages[0]` 은 그대로다. |
+
 ### 오프라인 회고 보고서의 인증 오류 기록
 
 [실행 후 보고서 조회 안내](docs/api/retrospective-cli.md): 게시 원문은 `export`, 리비전별 증거 대조는 `retrospective`를 사용한다.

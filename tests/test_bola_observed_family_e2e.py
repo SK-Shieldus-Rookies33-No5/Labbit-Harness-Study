@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from support.bola_coverage_bank import settle_executed_case
 
 from base_harness.bola_coverage import candidate_attempts
 from base_harness.bola_post_gate import prepared_request_digest
@@ -420,6 +421,27 @@ def test_observed_get_family_read_review_and_detached_public_revision(
     assert restored["state"]["summaries"][0]["bola_read_verifications"][0][
         "request_urls"
     ] == [owner_url, own_url, owner_url]
+
+    # Coverage stage 1b (design 5.2): the same executed family case in a run that declares
+    # BOLA read coverage. The cross GET was answered 404, so the route closes with no
+    # vulnerability and the run is achieved; the public verdict above stays REVIEW.
+    assert finding.collection["chain_evaluation"] == "BOLA_CASE_DENIED_IN_SCOPE"
+    declared_run, decision = settle_executed_case(
+        tmp_path / "declared", traffic=traffic, candidate=state.bola_candidates[0],
+        worker_run_id="case-worker", intent_id="case", call_id="verify",
+        arguments={
+            "operation": "read", "case_id": "candidate",
+            "owner_receipt_id": receipt_ids["a"], "requester_receipt_id": receipt_ids["b"],
+            "transaction_ids": ["owner", "own", "cross"],
+            "owner_context_id": claim.owner_context_id,
+            "requester_context_id": claim.requester_context_id,
+            "location": "path", "path_index": 2, "object_pointer": "/id",
+        },
+        finding=finding,
+    )
+    assert declared_run.exit_code == 0
+    assert (decision["assessment"], decision["objective_outcome"]) == ("complete", "achieved")
+    assert decision["coverage"]["bola"]["details"] == [["BOLA_CASE_DENIED_IN_SCOPE", 1]]
 
 
 def test_browser_post_preview_cannot_be_sent_as_normal_source():

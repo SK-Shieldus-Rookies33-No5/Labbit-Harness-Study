@@ -348,7 +348,7 @@ def test_custom_tools_path_wires_extra_secrets_to_worker(tmp_path: Path) -> None
                     "assistant",
                     json.dumps(
                         {
-                            "action": "complete",
+                            "action": "complete", "proposed_outcome": "achieved",
                             "summary": "Done",
                             "intents": [],
                         }

@@ -1712,10 +1712,27 @@ def test_provider_and_full_experiment_crud_roundtrip(tmp_path: Path, monkeypatch
                         "max_depth": 4,
                         "expected_markers": ["root:"],
                     },
-                    "required_work": {"intent-1": ["http_request"]},
                 },
             )
             assert st_j1 == 201
+            # required_work is no longer accepted from the UI: rejected, nothing written.
+            st_rw, rw = _http_json(
+                f"{srv.url}/jobs",
+                method="POST",
+                body={
+                    "job_id": "ui-rw-job",
+                    "objective": "Inspect {base_url}.",
+                    "target": {
+                        "base_url": "http://127.0.0.1:18080/",
+                        "allowed_hosts": ["127.0.0.1:18080"],
+                    },
+                    "required_work": {"intent-1": ["http_request"]},
+                },
+            )
+            assert (st_rw, rw["error"]["code"]) == (400, "invalid_job_config")
+            assert "no longer supported" in rw["error"]["message"]
+            assert "criteria" in rw["error"]["message"]
+            assert not (exp_dir / "ui-rw-job.json").exists()
             assert j1["provider_id"] == "custom-prov"
             assert j1["output_subdir"] == "ui-full-out"
             assert j1["budgets"]["stop_on_worker_failure"] is True
@@ -1860,7 +1877,8 @@ def test_run_state_live_and_persisted_and_authz(tmp_path: Path) -> None:
             yield ModelResponse(
                 Message(
                     "assistant",
-                    json.dumps({"action": "complete", "summary": "done", "intents": []}),
+                    json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                        "summary": "done", "intents": []}),
                 ),
                 FinishReason.STOP,
             )
@@ -2480,3 +2498,45 @@ def test_p2_t30_snapshot_only_loaded_when_overrides_present(tmp_path, monkeypatc
         assert "worker_profile_provider_files" not in _job_doc(tmp_path)
     finally:
         service.close()
+
+
+def test_ui_file_download_auto_criteria_records_file_download_label(tmp_path: Path) -> None:
+    """NB-7: the UI start path labels an auto file-download criterion like run_plan does."""
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    (exp_dir / "fd-auto-job.json").write_text(json.dumps({
+        "schema_version": "experiment-1", "name": "fd-auto-job", "auto_criteria": True,
+        "objective": "Inspect {base_url} with the declared capability.",
+        "target": {"base_url": "http://127.0.0.1:18080/", "allowed_hosts": ["127.0.0.1:18080"]},
+        "file_download": {
+            "target_path": "/etc/passwd", "max_depth": 2, "expected_markers": ["root:"],
+        },
+    }), encoding="utf-8")
+    out_dir = tmp_path / "runs"
+    svc = UiJobService(
+        experiments_dir=exp_dir,
+        providers_dir=tmp_path / "providers",
+        out_dir=out_dir,
+        model_factory=lambda _cfg: _ScriptedModel(),
+    )
+    try:
+        with UiJobServer(svc, port=0) as srv:
+            st_start, started = _http_json(
+                f"{srv.url}/jobs/fd-auto-job/start",
+                method="POST",
+                body={"start_request_id": "req-fdauto-0001"},
+            )
+            assert st_start == 201
+            run_id = started["run_id"]
+            svc.wait_run(run_id, timeout_s=5.0)
+        effective = json.loads((out_dir / run_id / "experiment.effective.json").read_text())
+        assert effective["criteria_approval"] == "auto_proposed:file-download-verification-v1"
+        assert [rule["producer"] for rule in effective["criteria"]["rules"]] == [
+            "file_download_verifier"
+        ]
+        report = json.loads(RunDB(out_dir / run_id / RUN_DB_NAME).report(run_id, "json"))
+        metadata = report["objective"]["metadata"]
+        assert metadata["criteria_approval"] == "auto_proposed:file-download-verification-v1"
+        assert metadata["file_download"] == "configured"
+    finally:
+        svc.close()

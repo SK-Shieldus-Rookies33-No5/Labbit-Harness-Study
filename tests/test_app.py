@@ -441,7 +441,8 @@ def test_harness_wires_output_guard_into_planner(tmp_path):
     )
     planner_model = ScriptedClient([
         _calls(ToolCall("p1", "probe", {})),
-        _text(json.dumps({"action": "complete", "summary": "완료", "intents": []})),
+        _text(json.dumps({"action": "complete", "proposed_outcome": "achieved",
+            "summary": "완료", "intents": []})),
     ])
     config = HarnessConfig(
         policy=PolicyConfig(allowed_hosts=("127.0.0.1:8080",)),
@@ -607,7 +608,8 @@ def test_planner_tool_output_escapes_forged_fence_delimiters(tmp_path):
     )
     planner_model = ScriptedClient([
         _calls(ToolCall("p1", "probe", {})),
-        _text(json.dumps({"action": "complete", "summary": "완료", "intents": []})),
+        _text(json.dumps({"action": "complete", "proposed_outcome": "achieved",
+            "summary": "완료", "intents": []})),
     ])
     config = HarnessConfig(
         policy=PolicyConfig(allowed_hosts=("127.0.0.1:8080",)),
@@ -1068,6 +1070,7 @@ def _decision(*profiles):
     return _text(json.dumps(dict(
         action="continue" if profiles else "complete", summary="s",
         intents=[_intent(p) for p in profiles],
+        **({} if profiles else {"proposed_outcome": "achieved"}),
     )))
 
 

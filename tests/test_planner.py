@@ -938,7 +938,7 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
         max_planner_steps_per_round=3,
     ))
     planner = Planner(ScriptedClient([
-        text('{"action":"complete","summary":"done","intents":[]}'),
+        text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}'),
         text(json.dumps(collect)),
     ]), registry, bola_list_registry=EmptyReceipts())
     next_round = planner.decide(spec, state)
@@ -953,7 +953,7 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
                         decisions=state.decisions + (next_round,),
                         summaries=state.summaries + (pinned_summary,))
     review = Planner(ScriptedClient([text(json.dumps({
-        "action": "complete", "summary": (
+        "action": "complete", "proposed_outcome": "achieved", "summary": (
             f"REVIEW {route.candidate_id}: missing pinned account-list receipts"
         ), "intents": [],
     }))]), registry, bola_list_registry=EmptyReceipts()).decide(spec, after_pin)
@@ -1021,7 +1021,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
         "permission_intents": {"0": ["verify_accounts"], "1": ["verify_accounts"]},
     }
     model = ScriptedClient([
-        text('{"action":"complete","summary":"done","intents":[]}'),
+        text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}'),
         text(json.dumps(continuation)),
     ])
     spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(
@@ -1114,7 +1114,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     done_state = replace(state, round_index=12,
         decisions=state.decisions + (result,), summaries=state.summaries + (verified,))
     done_model = ScriptedClient([
-        text('{"action":"complete","summary":"verified","intents":[]}'),
+        text('{"action":"complete","proposed_outcome":"achieved","summary":"verified","intents":[]}'),
     ])
     assert Planner(done_model, registry).decide(spec, done_state).action is PlannerAction.COMPLETE
     assert len(done_model.calls) == 1
@@ -1135,8 +1135,8 @@ def test_selected_get_with_no_object_evidence_stops_after_one_correction():
         decisions=(PlannerDecision(1, PlannerAction.CONTINUE, "list", (selected,)),),
         summaries=(summary,), bola_candidates=(route,))
     model = ScriptedClient([
-        text('{"action":"complete","summary":"done","intents":[]}'),
-        text(json.dumps({"action": "complete",
+        text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}'),
+        text(json.dumps({"action": "complete", "proposed_outcome": "achieved",
                          "summary": (f"REVIEW {route.candidate_id}: no observed owner "
                                      "or requester object IDs"),
                          "intents": []})),
@@ -1355,7 +1355,7 @@ def test_unselected_observed_get_receives_bounded_collection_before_terminal():
         "permission_intents": {"0": ["collect"], "1": ["collect"]},
     }
     model = ScriptedClient([
-        text('{"action":"complete","summary":"done","intents":[]}'),
+        text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}'),
         text(json.dumps(collect)),
     ])
     decision = Planner(model, registry, bola_list_registry=EmptyReceipts()).decide(
@@ -1617,11 +1617,12 @@ def test_iterative_decision_prompt_forbids_markdown_and_retains_strict_validatio
     assert "without markdown" in msgs_with_tools[0].content
 
     for bad_response in (
-        text('```json\n{"action":"complete","summary":"done","intents":[]}\n```'),
+        text('```json\n{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}\n```'),
         text(""),
         text("Here is the plan: {\"action\":\"complete\",\"summary\":\"done\",\"intents\":[]}"),
         ModelResponse(
-            Message("assistant", json.dumps({"action": "complete", "summary": "x", "intents": []})),
+            Message("assistant", json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                "summary": "x", "intents": []})),
             FinishReason.LENGTH,
         ),
     ):
@@ -1735,7 +1736,8 @@ def test_repeated_capture_graph_page_withdraws_tool_without_extra_budget():
             FinishReason.TOOL_CALLS,
         )
 
-    decision = text('{"action":"complete","summary":"No more work","intents":[]}')
+    decision = text('{"action":"complete","proposed_outcome":"achieved",'
+        '"summary":"No more work","intents":[]}')
     spec = ObjectiveSpec(
         "Inspect input",
         constraints=RunConstraints(
@@ -1813,7 +1815,8 @@ def test_failed_capture_graph_repeat_is_skipped_and_followed_by_decision():
         [
             graph_call("failed"),
             graph_call("repeated"),
-            text('{"action":"complete","summary":"Graph unavailable","intents":[]}'),
+            text('{"action":"complete","proposed_outcome":"achieved",'
+                '"summary":"Graph unavailable","intents":[]}'),
         ]
     )
     spec = ObjectiveSpec(
@@ -1872,7 +1875,8 @@ def test_planner_tool_budget_exhaustion_forces_decision_before_step_limit():
         FinishReason.TOOL_CALLS,
     )
     model = ScriptedClient(
-        [graph_call, text('{"action":"complete","summary":"Done","intents":[]}')]
+        [graph_call, text('{"action":"complete","proposed_outcome":"achieved",'
+            '"summary":"Done","intents":[]}')]
     )
     spec = ObjectiveSpec(
         "Inspect target",
@@ -1992,7 +1996,8 @@ def test_capture_graph_empty_followup_stray_call_recovers_without_execution():
             graph_call("page1", 0),
             graph_call("empty", 1),
             graph_call("stray", 1),
-            text('{"action":"complete","summary":"No more work","intents":[]}'),
+            text('{"action":"complete","proposed_outcome":"achieved",'
+                '"summary":"No more work","intents":[]}'),
         ]
     )
     spec = ObjectiveSpec(
@@ -2116,7 +2121,7 @@ def test_planner_decision_only_step_uses_tool_choice_none_when_supported():
         ),
         FinishReason.TOOL_CALLS,
     )
-    done = text('{"action":"complete","summary":"done","intents":[]}')
+    done = text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}')
     spec = ObjectiveSpec(
         "Inspect one target",
         constraints=RunConstraints(
@@ -2209,7 +2214,8 @@ class _OfferedToolModel:
                 Message("assistant", tool_calls=(ToolCall(f"o{index}", other, {}),)),
                 FinishReason.TOOL_CALLS,
             )
-        return text('{"action":"complete","summary":"done","intents":[]}')
+        return text('{"action":"complete","proposed_outcome":"achieved",'
+            '"summary":"done","intents":[]}')
 
 
 def _graph_registry(*extra: str) -> ToolRegistry:
@@ -2425,7 +2431,8 @@ class _ScriptedToolModel:
         index = len(self.calls)
         item = self._script.pop(0) if self._script else None
         if item is None:
-            return text('{"action":"complete","summary":"done","intents":[]}')
+            return text('{"action":"complete","proposed_outcome":"achieved",'
+                '"summary":"done","intents":[]}')
         if item == "BAD":
             return text('{"action":"bogus"}')
         return ModelResponse(

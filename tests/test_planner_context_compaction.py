@@ -242,7 +242,8 @@ def test_final_synthesis_and_public_revision_restore_from_detached_database(
 _ROUND_ERROR = "synthetic provider context limit"
 _ROUND_INPUT_BUDGET = 15_000
 _ROUND_DONE = ModelResponse(
-    Message("assistant", '{"action":"complete","summary":"Reviewed notes","intents":[]}'),
+    Message("assistant", '{"action":"complete","proposed_outcome":"achieved",'
+        '"summary":"Reviewed notes","intents":[]}'),
     FinishReason.STOP,
 )
 
