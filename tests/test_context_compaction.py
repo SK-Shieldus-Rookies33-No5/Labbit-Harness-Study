@@ -1,4 +1,5 @@
 import json
+import re
 from collections import Counter
 from copy import deepcopy
 from types import SimpleNamespace
@@ -6,6 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from base_harness.context_compaction import (
+    CompactionPlan,
+    _complete_turns,
+    _split_checkpoint,
+    checkpoint_header,
     compact_finalize_payload,
     compact_messages,
     compact_planner_payload,
@@ -17,8 +22,9 @@ from base_harness.context_compaction import (
     input_token_budget,
     is_context_limit_error_code,
     is_context_limit_error_message,
+    project_conversation,
 )
-from base_harness.types import Message, ToolCall
+from base_harness.types import CompactionPolicy, Message, ToolCall
 
 BOUNDARY = "run-abc123"
 OPEN = f"<<<UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
@@ -64,6 +70,33 @@ def _history():
         *_turn("latest", 20),
         Message("user", "latest requirement"),
     )
+
+
+COMPACTED = re.compile(r"\[harness: compacted call_id=\S+ kept=(\d+) omitted=(\d+) chars\]")
+CHECKPOINT = "[harness: context checkpoint v2]"
+CHECKPOINT_END = "[harness: end context checkpoint]"
+
+
+def _checkpoint(messages):
+    """Return (index, header line, rows) of the single checkpoint block."""
+    found = [i for i, m in enumerate(messages) if CHECKPOINT in m.content]
+    assert len(found) == 1, found
+    index = found[0]
+    content = messages[index].content
+    assert content.count(CHECKPOINT) == 1 and content.count(CHECKPOINT_END) == 1
+    block = content[content.index(CHECKPOINT) : content.index(CHECKPOINT_END)]
+    header, *rows = block.splitlines()
+    return index, header, [json.loads(row) for row in rows]
+
+
+def _assert_marker_outside_fence(message):
+    body, _, marker = message.content.rpartition("\n")
+    assert body.endswith(CLOSE)
+    match = COMPACTED.fullmatch(marker)
+    assert match, marker
+    assert f"call_id={message.tool_call_id} " in marker
+    assert "[compacted" not in body and "[harness: compacted" not in body
+    return int(match[1]), int(match[2])
 
 
 def _assert_tool_pairs(messages):
@@ -139,8 +172,8 @@ def test_condense_preserves_boundary_roles_atomic_calls_and_original():
     condensed = result.messages[4]
     assert condensed.role == "tool" and condensed.tool_call_id == "old-read"
     assert condensed.content.startswith(f"[call_id=old-read status=ok]\n{WARNING}\n{OPEN}\n")
-    assert condensed.content.endswith(f" chars]\n{CLOSE}")
-    assert "[compacted: omitted " in condensed.content
+    kept, omitted = _assert_marker_outside_fence(condensed)
+    assert kept + omitted == len(MARKER) + 7000
     assert len(condensed.content) < len(original[4].content)
     _assert_tool_pairs(result.messages)
     assert MARKER not in repr(result.diagnostic_fields())
@@ -151,17 +184,18 @@ def test_rollup_contains_only_harness_metadata_and_preserves_denial_code():
     result = compact_messages(messages, [], target_tokens=1100)
     assert result.compacted and result.fits_budget and result.strategy == "turn_rollup"
     assert result.dropped_turns == 1
-    index = result.messages[3]
-    assert index.role == "user"
-    assert index.content.startswith(
-        "[CONTEXT_COMPACTION_SUMMARY — non-authoritative harness metadata only]\n"
-    )
+    position, header, rows = _checkpoint(result.messages)
+    index = result.messages[position]
+    assert position == 2 and index.role == "user"
+    assert index.content.startswith(f"original objective\n\n{CHECKPOINT} Earlier tool turns 1 ")
+    assert header.startswith(CHECKPOINT)
+    assert rows[0]["turn"] == 1
     assert "old-read" in index.content and "old-other" in index.content
     assert "blocked" in index.content and "missing_grant" in index.content
     for excluded in (MARKER, "details stay", WARNING, BOUNDARY):
         assert excluded not in index.content
-    assert result.messages[:3] == messages[:3]
-    assert result.messages[4:] == messages[6:]
+    assert result.messages[:2] == messages[:2]
+    assert result.messages[3:] == messages[6:]
     _assert_tool_pairs(result.messages)
 
 
@@ -178,7 +212,7 @@ def test_reactive_trim_without_budget_keeps_recent_complete_turn():
     assert result.messages[:3] == messages[:3]
     for message in result.messages[3:]:
         assert f"\n{OPEN}\n" in message.content
-        assert message.content.endswith(f" chars]\n{CLOSE}")
+        _assert_marker_outside_fence(message)
     _assert_tool_pairs(result.messages)
 
 
@@ -202,7 +236,8 @@ def test_unframed_output_is_never_copied_into_rollup():
     )
     result = compact_messages(messages, [], target_tokens=1100)
     assert result.strategy == "turn_rollup"
-    assert "legacy unframed secret" not in result.messages[3].content
+    position, _, _ = _checkpoint(result.messages)
+    assert "legacy unframed secret" not in result.messages[position].content
     _assert_tool_pairs(result.messages)
 
 
@@ -231,11 +266,11 @@ def test_rollup_keeps_only_structured_denial_reason():
         name="inspect",
     )
     result = compact_messages(messages, [], target_tokens=1100)
-    _, row = result.messages[3].content.splitlines()
-    denied = json.loads(row)["tools"][1]
+    position, _, (row,) = _checkpoint(result.messages)
+    denied = row["tools"][1]
     assert denied["status"] == "denied"
     assert denied["reason_code"] == "scope_denied"
-    assert "private details" not in row
+    assert "private details" not in result.messages[position].content
 
 
 @pytest.mark.parametrize("compact", [compact_planner_payload, compact_finalize_payload])
@@ -273,7 +308,10 @@ def test_payload_projection_preserves_harness_contract(compact):
         "findings": [{"check": "sample", "verdict": "REVIEW", "evidence": [evidence]}],
         "prior_summaries": [old, *latest],
         "prior_decisions": [decision, {"round_index": 2, "summary": "new decision"}],
-        "discovered_assets": [asset for _ in range(20)],
+        "discovered_assets": [
+            {"value": f"auxiliary-{index} " * 40, "source_intent_id": "early"}
+            for index in range(20)
+        ],
         "bola_candidates": [asset for _ in range(20)],
         "bola_candidate_omitted_count": 4,
         "bola_inventory_gaps": [asset for _ in range(20)],
@@ -321,6 +359,10 @@ def test_payload_projection_preserves_harness_contract(compact):
         ("bola_inventory_gaps", "bola_inventory_gap_omitted_count", 7),
     ):
         assert result.payload[omitted_key] == previous + 20 - len(result.payload[key])
+        assert result.payload[omitted_key.removesuffix("_count") + "_from"] == "oldest"
+    # Chronological lists keep the newest items (B7).
+    kept = result.payload["discovered_assets"]
+    assert kept == original["discovered_assets"][-len(kept) :]
     assert "목표" not in repr(result.diagnostic_fields())
 
 
@@ -355,3 +397,428 @@ def test_aggressive_payload_trims_finding_prose_without_changing_evidence():
     assert len(projected["rationale"]) < len(finding["rationale"])
     for key in finding.keys() - {"rationale"}:
         assert projected[key] == finding[key]
+
+
+# --- Track B regression tests (TB-*) -------------------------------------------------
+
+
+def _call_turn(call_id, name, body, *, status="ok"):
+    return (
+        Message("assistant", tool_calls=(ToolCall(call_id, name, {"id": call_id}),)),
+        Message(
+            "tool",
+            f"[call_id={call_id} status={status}]\n{OPEN}\n{body}\n{CLOSE}",
+            tool_call_id=call_id,
+            name=name,
+        ),
+    )
+
+
+def _correction(seq):
+    return (
+        Message("assistant", f"{{rejected decision {seq}}}" + " d" * 200),
+        Message("user", f"The previous planner decision was rejected: issue {seq}."),
+    )
+
+
+def _no_consecutive_users(messages):
+    roles = [message.role for message in messages]
+    return all(not (a == b == "user") for a, b in zip(roles, roles[1:], strict=False))
+
+
+# TB-1
+def test_tool_free_assistant_is_never_a_turn():
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "payload"),
+        *_call_turn("read-1", "read", "one"),
+        *_correction(1),
+        *_call_turn("read-2", "read", "two"),
+    )
+    turns = _complete_turns(messages)
+    assert [(turn.span.start, turn.ordinal) for turn in turns] == [(2, 1), (6, 2)]
+    assert all(messages[turn.span.start].tool_calls for turn in turns)
+
+
+# TB-3
+def test_older_correction_pairs_roll_up_atomically_and_latest_pair_survives():
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "payload"),
+        *_call_turn("t-1", "read", "a" * 4000),
+        *_correction(1),
+        *_call_turn("t-2", "read", "b" * 4000),
+        *_correction(2),
+        *_call_turn("t-3", "read", "c" * 4000),
+        *_correction(3),
+        *_call_turn("t-4", "read", "d" * 40),
+        *_call_turn("t-5", "read", "e" * 40),
+    )
+    result = compact_messages(messages, [], target_tokens=1)
+    view = result.messages
+    _, _, rows = _checkpoint(view)
+    assert [row["turn"] for row in rows if "turn" in row] == [1, 2, 3]
+    rejected = [row for row in rows if row.get("kind") == "rejected_decision"]
+    assert [row["seq"] for row in rejected] == [1, 2]
+    assert all(set(row) == {"kind", "seq", "omitted_chars"} for row in rejected)
+    for seq in (1, 2):
+        assert f"issue {seq}." not in "".join(m.content for m in view)
+        assert f"rejected decision {seq}" not in "".join(m.content for m in view)
+    latest = next(i for i, m in enumerate(view) if "issue 3." in m.content)
+    assert view[latest - 1].content == messages[12].content
+    assert view[latest - 1].role == "assistant" and not view[latest - 1].tool_calls
+    assert _no_consecutive_users(view)
+    _assert_tool_pairs(view)
+
+
+def _xss_probe_plan_body():
+    """Shape of `xss_probe_plan` core GET output (tools/builtin/xss/probe_plan.py)."""
+    return json.dumps(
+        {
+            "plan_status": "ready",
+            "reason_code": "XSS_PROBE_PLAN_READY",
+            "mode": "reflected",
+            "source_call_id": "marker-1",
+            "target": "https://app.invalid/search",
+            "input": {"method": "GET", "location": "query", "parameter": "q"},
+            "original_context": {"context": "html_text", "notes": "context " * 300},
+            "filter_profile": {"observations": ["filter " * 40 for _ in range(10)]},
+            "selection_strategy": "context_filter_feedback_v1",
+            "available_template_count": 40,
+            "probes": [
+                {
+                    "template_id": f"tpl-{index}",
+                    "family": "img",
+                    "variant_kind": "core",
+                    "source": "vetted",
+                    "probe_id": f"probe{index}abcdef",
+                    "value": f"<img src=x onerror=probe{index}>",
+                    "request_tool": "http_request",
+                    "expected_browser_signal": {"dom_tag": "img", "value": 1},
+                    "request_arguments": {
+                        "url": f"https://app.invalid/search?q=probe{index}",
+                        "auth_context_id": "ctx-1",
+                    },
+                }
+                for index in range(3)
+            ],
+            "max_probe_requests": 3,
+            "next_tools": ["http_request", "xss_browser_probe", "xss_verify_reflected"],
+            "xss_verdict": "REVIEW",
+            "interpretation": "Plan only; no request sent or browser execution observed",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _policy(name):
+    from base_harness.config import ToolLimits
+    from base_harness.tools.builtin import default_tools
+    from base_harness.tools.transactions import TransactionStore
+
+    specs = {spec.name: spec for spec in default_tools(TransactionStore(), ToolLimits())}
+    return specs[name].compaction
+
+
+# TB-4
+def test_structured_plan_keeps_request_arguments_inside_fence():
+    policy = _policy("xss_probe_plan")
+    body = _xss_probe_plan_body()
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "task"),
+        *_call_turn("plan-1", "xss_probe_plan", body),
+        *_call_turn("r-1", "read", "x" * 40),
+        *_call_turn("r-2", "read", "y" * 40),
+    )
+    before = estimate_messages_tokens(messages, [])
+    result = compact_messages(
+        messages, [], target_tokens=before - 200, policies={"xss_probe_plan": policy}
+    )
+    assert result.fits_budget and result.plan.release_through == 0
+    plan = next(m for m in result.messages if m.tool_call_id == "plan-1")
+    fenced, _, marker = plan.content.rpartition("\n")
+    assert fenced.endswith(CLOSE)
+    assert re.fullmatch(
+        r"\[harness: compacted call_id=plan-1 projection=fields kept_paths=\d+ "
+        r"omitted=\d+ chars\]",
+        marker,
+    )
+    projected = json.loads(fenced.split(f"{OPEN}\n", 1)[1].removesuffix(f"\n{CLOSE}"))
+    original = json.loads(body)
+    assert [p["request_arguments"] for p in projected["probes"]] == [
+        p["request_arguments"] for p in original["probes"]
+    ]
+    assert [p["probe_id"] for p in projected["probes"]] == [
+        p["probe_id"] for p in original["probes"]
+    ]
+    assert projected["source_call_id"] == "marker-1"
+    assert "original_context" not in projected and "filter_profile" not in projected
+    assert len(plan.content) < len(messages[3].content)
+
+
+# TB-5
+def test_pinned_result_is_byte_identical_through_condense_and_rollup():
+    pinned = json.dumps({"auth_context_id": "ctx-9", "transaction_id": "tx-1", "pad": "p" * 3000})
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "task"),
+        *_call_turn("old-1", "read", "o" * 6000),
+        *_call_turn("hand-1", "auth_context_handoff", pinned),
+        *_call_turn("old-2", "read", "q" * 6000),
+        *_call_turn("r-1", "read", "x" * 40),
+        *_call_turn("r-2", "read", "y" * 40),
+    )
+    policies = {"auth_context_handoff": CompactionPolicy(mode="pinned")}
+    original = next(m for m in messages if m.tool_call_id == "hand-1")
+    for plan in (
+        CompactionPlan(condense_cap=96, condense_through=3, level=1),
+        CompactionPlan(rollup_through=3, condense_cap=96, condense_through=3, level=2),
+        CompactionPlan(
+            rollup_through=3, condense_cap=96, condense_through=3,
+            recent_cap=96, trim_through=5, level=3,
+        ),
+    ):
+        result = compact_messages(
+            messages, [], target_tokens=None, policies=policies, plan=plan
+        )
+        kept = [m for m in result.messages if m.tool_call_id == "hand-1"]
+        assert kept == [original]
+    rolled = compact_messages(
+        messages, [], target_tokens=None, policies=policies,
+        plan=CompactionPlan(rollup_through=3, level=2),
+    )
+    _, _, rows = _checkpoint(rolled.messages)
+    assert [row["turn"] for row in rows] == [1, 3]
+
+
+# TB-7, TB-8
+def test_derived_projection_keeps_one_checkpoint_with_original_ordinals():
+    def turn(index):
+        return _call_turn(f"t-{index}", "read", f"{index}" * 3000)
+
+    history = [Message("system", "instructions"), Message("user", "task")]
+    for index in range(1, 6):
+        history.extend(turn(index))
+    first = project_conversation(history, [], plan=CompactionPlan(), target_tokens=2000)
+    assert first.plan_changed and first.plan.rollup_through >= 1
+    for index in range(6, 9):
+        history.extend(turn(index))
+    second = project_conversation(history, [], plan=first.plan, target_tokens=2000)
+    assert second.plan.rollup_through > first.plan.rollup_through
+    for result in (first, second):
+        position, header, rows = _checkpoint(result.messages)
+        turns = [row["turn"] for row in rows]
+        assert turns == list(range(1, result.plan.rollup_through + 1))
+        assert position == 1 and result.messages[1].content.startswith("task\n\n")
+        assert _no_consecutive_users(result.messages)
+        assert f"Earlier tool turns 1-{turns[-1]} " in header
+    assert history[1].content == "task"
+
+
+# TB-9
+def test_legacy_v1_summary_merges_into_single_v2_block():
+    legacy = "\n".join(
+        [
+            "[CONTEXT_COMPACTION_SUMMARY — non-authoritative harness metadata only]",
+            json.dumps({"turn": 1, "omitted_chars": 10, "tools": [{"tool": "read"}]}),
+            json.dumps({"turn": 2, "omitted_chars": 10, "tools": [{"tool": "read"}]}),
+            json.dumps({"turn": 3, "tools": [{"tool": "x", "secret": "drop me"}]}),
+        ]
+    )
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "task"),
+        Message("user", legacy),
+        *_call_turn("t-a", "read", "a" * 5000),
+        *_call_turn("t-b", "read", "b" * 40),
+        *_call_turn("t-c", "read", "c" * 40),
+    )
+    result = compact_messages(messages, [], target_tokens=1)
+    position, _, rows = _checkpoint(result.messages)
+    assert position == 1
+    assert [row["turn"] for row in rows] == [1, 2, 3]
+    assert rows[2]["tools"][0]["call_id"] == "t-a"
+    assert "drop me" not in "".join(m.content for m in result.messages)
+    assert "CONTEXT_COMPACTION_SUMMARY" not in "".join(m.content for m in result.messages)
+    assert _no_consecutive_users(result.messages)
+    before, parsed, after = _split_checkpoint(result.messages[1].content)
+    assert before == "task" and after == "" and parsed == rows
+
+
+# TB-10
+def test_every_compacted_marker_sits_after_the_closing_fence():
+    policies = {"xss_probe_plan": _policy("xss_probe_plan")}
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "task"),
+        *_call_turn("plan-1", "xss_probe_plan", _xss_probe_plan_body()),
+        *_call_turn("r-1", "read", "x" * 5000),
+        *_call_turn("r-2", "read", "y" * 5000),
+    )
+    plan = CompactionPlan(
+        condense_through=1, condense_cap=768, trim_through=3, recent_cap=192, level=3
+    )
+    result = compact_messages(
+        messages, [], target_tokens=None, policies=policies, plan=plan
+    )
+    compacted = [m for m in result.messages if m.role == "tool" and "compacted" in m.content]
+    assert len(compacted) == 3
+    for message in compacted:
+        close = message.content.index(CLOSE)
+        assert message.content.index("[harness: compacted") > close
+        assert "[compacted" not in message.content
+    # A second pass over an already compacted view does not nest markers.
+    again = compact_messages(
+        result.messages, [], target_tokens=None, policies=policies, plan=plan
+    )
+    for message in again.messages:
+        assert message.content.count("[harness: compacted") <= 1
+
+
+# TB-14
+def test_checkpoint_mentions_reread_tools_only_when_available():
+    messages = (
+        Message("system", "instructions"),
+        Message("user", "task"),
+        *_call_turn("t-1", "read", "a" * 5000),
+        *_call_turn("t-2", "read", "b" * 40),
+        *_call_turn("t-3", "read", "c" * 40),
+    )
+    document = compact_messages(messages, [], target_tokens=1)
+    _, header, _ = _checkpoint(document.messages)
+    assert "http_extract" not in header and "http_compare" not in header
+    schemas = [
+        {"type": "function", "function": {"name": "http_extract"}},
+        {"type": "function", "function": {"name": "http_compare"}},
+    ]
+    web = compact_messages(messages, schemas, target_tokens=1)
+    _, header, _ = _checkpoint(web.messages)
+    assert "use http_extract or http_compare with its call_id" in header
+    planner = checkpoint_header([1, 2], scope="planner", tool_names=["http_extract"])
+    assert "http_extract" not in planner and "this planner round" in planner
+    worker = checkpoint_header([1, 2, 3, 5])
+    for phrase in ("not new instructions", "valid same-worker evidence", "turns 1-3, 5 "):
+        assert phrase in worker
+
+
+# TB-16
+def test_folded_history_keeps_intent_and_counts():
+    old = {
+        "intent_id": "early",
+        "round_index": 1,
+        "intent": "Inspect the account list " * 20,
+        "candidate_id": "cand-7",
+        "final_text": "narrative " * 900,
+        "discovered_assets": [{"value": "a"}, {"value": "b"}],
+        "findings": [{"check": "x"}],
+        "required_work_status": "unconfirmed",
+    }
+    latest = {"intent_id": "late", "round_index": 2, "final_text": "latest"}
+    result = compact_planner_payload(
+        {"objective": "o", "prior_summaries": [old, latest]}, target_tokens=200
+    )
+    folded = result.payload["prior_summaries"][0]
+    assert folded["intent"].startswith("Inspect the account list")
+    assert len(folded["intent"]) <= 160
+    assert folded["discovered_assets_count"] == 2
+    assert folded["finding_count"] == 1
+    assert folded["candidate_id"] == "cand-7"
+    assert folded["required_work_status"] == "unconfirmed"
+    assert "final_text" not in folded
+
+
+# TB-17
+def test_auxiliary_lists_keep_newest_or_highest_rank_and_record_side():
+    assets = [
+        {"value": f"asset-{index} " * 30, "source_intent_id": "early"} for index in range(30)
+    ]
+    assets[2]["source_intent_id"] = "late"  # referenced by the latest round: pinned
+    candidates = [{"candidate_id": f"cand-{index}", "rank": index} for index in range(30)]
+    candidates_by_age = [dict(item, note="n " * 30) for item in candidates]
+    candidates_by_age[1]["candidate_id"] = "needed"  # referenced by required_work
+    payload = {
+        "objective": "o",
+        "required_work": {"bola": ["needed"]},
+        "prior_summaries": [
+            {"intent_id": "early", "round_index": 1, "final_text": "old " * 400},
+            {"intent_id": "late", "round_index": 2, "final_text": "new"},
+        ],
+        "discovered_assets": assets,
+        "input_candidates": [dict(item, note="n " * 30) for item in candidates],
+        "bola_candidates": candidates_by_age,
+    }
+    result = compact_planner_payload(payload, target_tokens=300, aggressive=True)
+    kept = result.payload["discovered_assets"]
+    assert kept[0] is not None and kept[0]["value"].startswith("asset-2 ")
+    assert [item["value"] for item in kept[1:]] == [item["value"] for item in assets[-6:]]
+    assert result.payload["discovered_assets_omitted_from"] == "oldest"
+    assert result.payload["discovered_assets_omitted_count"] == 30 - len(kept)
+    ranked = result.payload["input_candidates"]
+    assert [item["rank"] for item in ranked] == list(range(len(ranked)))
+    assert result.payload["input_candidate_omitted_from"] == "lowest_rank"
+    bola = result.payload["bola_candidates"]
+    assert bola[0]["candidate_id"] == "needed"
+    assert [item["candidate_id"] for item in bola[1:]] == [f"cand-{i}" for i in range(24, 30)]
+    assert result.payload["bola_candidate_omitted_from"] == "oldest"
+
+
+def test_structured_preserve_paths_match_tool_output_keys():
+    """Golden preserve_paths per tool; each key must be written by that tool's builder."""
+    import inspect
+    import sys
+
+    from base_harness.config import ToolLimits
+    from base_harness.tools.builtin import default_tools
+    from base_harness.tools.builtin.bola.access_plan import bola_plan_tool
+    from base_harness.tools.builtin.bola.discovery_seed import bola_discovery_seed_tools
+    from base_harness.tools.builtin.bola.inquiry_discovery import bola_inquiry_discovery_tools
+    from base_harness.tools.builtin.bola.list_receipts import bola_pin_account_list_tool
+    from base_harness.tools.builtin.bola.replay import bola_replay_plan_tool
+    from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
+    from base_harness.tools.builtin.xss.capability import xss_capability_tools
+    from base_harness.tools.transactions import TransactionStore
+
+    specs = [
+        *default_tools(TransactionStore(), ToolLimits()),
+        bola_plan_tool(None),
+        bola_replay_plan_tool(None, None),
+        auth_context_handoff_tool(None, None),
+        *xss_capability_tools(None, None),
+        bola_pin_account_list_tool(None),
+        *bola_discovery_seed_tools(None, None, None),
+        *bola_inquiry_discovery_tools(None, None, None, None, None),
+    ]
+    modes = {
+        spec.name: spec.compaction.mode for spec in specs if spec.compaction.mode != "standard"
+    }
+    assert modes == {
+        "auth_context_handoff": "pinned",
+        "bola_pin_account_list": "pinned",
+        "bola_pin_inquiry_family": "pinned",
+        "bola_seed_account_list": "pinned",
+        "bola_seed_account_detail": "pinned",
+        "bola_seed_account_transactions": "pinned",
+        "bola_seed_inquiry_list": "pinned",
+        "xss_probe_plan": "structured",
+        "xss_capability_plan": "structured",
+        "file_download_plan": "structured",
+        "bola_plan": "structured",
+        "bola_replay_plan": "structured",
+        "bola_scan_plan": "structured",
+        "sqli_plan": "structured",
+        "blind_sqli_plan": "structured",
+    }
+    for spec in specs:
+        policy = spec.compaction
+        if policy.mode != "structured":
+            assert policy.preserve_paths == ()
+            continue
+        source = inspect.getsource(sys.modules[spec.handler.__module__])
+        assert policy.preserve_paths, spec.name
+        for path in policy.preserve_paths:
+            for key in path.strip("/").split("/"):
+                if key != "*":
+                    assert f'"{key}"' in source or f"{key}=" in source, (spec.name, path)
+    for spec in specs:
+        assert "compaction" not in json.dumps(spec.function_schema())

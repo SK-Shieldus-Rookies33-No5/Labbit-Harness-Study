@@ -11,7 +11,7 @@ from base_harness.prompts import load_prompt
 from base_harness.redaction import is_sensitive_name, mask_text, mask_url
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.urls import resolve_http_url
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 
 def _family(url: str) -> tuple[str, str, str]:
@@ -209,4 +209,15 @@ def bola_plan_tool(auth_store: AuthContextStore) -> ToolSpec:
         },
         handler=plan,
         url_params=("owner_url", "requester_own_url"),
+        compaction=CompactionPolicy(
+            mode="structured",
+            preserve_paths=(
+                "/profile",
+                "/operation",
+                "/credential_relation",
+                "/steps/*/label",
+                "/steps/*/tool",
+                "/steps/*/arguments",
+            ),
+        ),
     )

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "xss_proof",
-  "prompt_layers": ["base", "web_common", "xss"],
+  "prompt_layers": ["base", "web_common"],
   "allowed_tools": [
     "http_request",
     "http_send",

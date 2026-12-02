@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 from base_harness.prompts import load_prompt
 from base_harness.redaction import is_sensitive_name
 from base_harness.tools.urls import resolve_http_url
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 READ_METHODS = {"GET", "HEAD"}
 WRITE_METHODS = {"POST", "PUT", "PATCH"}
@@ -183,6 +183,19 @@ def bola_scan_plan_tool() -> ToolSpec:
         },
         plan,
         url_params=("origin",),
+        compaction=CompactionPolicy(
+            mode="structured",
+            preserve_paths=(
+                "/profile",
+                "/origin",
+                "/decision",
+                "/revision",
+                "/completed_case_ids",
+                "/next_case",
+                "/remaining_count",
+                "/remaining_case_ids",
+            ),
+        ),
     )
     validator = Draft202012Validator(spec.parameters)
     return spec

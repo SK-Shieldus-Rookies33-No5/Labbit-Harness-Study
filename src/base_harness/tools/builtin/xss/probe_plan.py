@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from base_harness.redaction import is_sensitive_name
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 from .filter_profile import make_calibration, profile_filter_response
 from .payload_portfolio import MAX_EXPANDED_PROBES, candidate_templates
@@ -1454,4 +1454,29 @@ def xss_probe_plan_tool(
             ],
         },
         handler=handler,
+        compaction=CompactionPolicy(
+            mode="structured",
+            preserve_paths=(
+                "/plan_status",
+                "/reason_code",
+                "/mode",
+                "/source_call_id",
+                "/target",
+                "/input",
+                "/request_encoding",
+                "/replacement_marker",
+                "/marker_prefix",
+                "/auth_context_id",
+                "/body_media_type",
+                "/next_tools",
+                "/probes/*/probe_id",
+                "/probes/*/template_id",
+                "/probes/*/value",
+                "/probes/*/request_tool",
+                "/probes/*/request_arguments",
+                "/probes/*/read_request_arguments",
+                "/probes/*/expected_browser_signal",
+            ),
+            max_preserved_chars=6144,
+        ),
     )

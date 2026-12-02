@@ -10,7 +10,12 @@ from typing import Any
 from uuid import uuid4
 
 from base_harness.config import LoopLimits
-from base_harness.context_compaction import compact_messages, input_token_budget
+from base_harness.context_compaction import (
+    CompactionPlan,
+    CompactionResult,
+    input_token_budget,
+    project_conversation,
+)
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelContextLimitError, ModelError, ModelExchangeCaptureError
 from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
@@ -61,6 +66,15 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _repeat_key(call: ToolCall) -> tuple[str, str]:
+    return (
+        call.name,
+        json.dumps(call.arguments, sort_keys=True)
+        if call.arguments is not None
+        else call.raw_arguments,
+    )
+
+
 @dataclass
 class _RunState:
     """한 실행에만 속하는 대화와 누적 집계."""
@@ -87,6 +101,10 @@ class _RunState:
     reactive_compacted_this_turn: bool = False
     reactive_compactions: int = 0
     pending_compaction_diag: dict[str, Any] = field(default_factory=dict)
+    # `messages` stays the append-only original. Requests send a projection of it under
+    # this monotonic plan; the plan only tightens, so unchanged plans keep the prefix.
+    compaction_plan: CompactionPlan = field(default_factory=CompactionPlan)
+    dropped_plan_calls: set[str] = field(default_factory=set)
     # 도구 출력 경계 표식. 실행마다 새로 만들어 대상이 미리 알고 닫을 수 없게 한다.
     boundary: str = field(default_factory=lambda: uuid4().hex[:16])
     timed_out: bool = False  # 시간 예산이 소진되어 남은 도구 호출을 건너뜀
@@ -175,20 +193,11 @@ class AgentLoop:
                     and state.reactive_compactions < _MAX_REACTIVE_COMPACTIONS_PER_RUN
                 ):
                     budget = input_token_budget(getattr(self._model, "model_config", None))
-                    result = compact_messages(
-                        state.messages,
-                        self._catalog.schemas(),
-                        target_tokens=budget,
-                        aggressive=True,
-                        mode="reactive",
-                        model=self._model,
+                    result = self._project(
+                        state, self._catalog.schemas(), budget, mode="reactive"
                     )
-                    if (
-                        result.compacted
-                        and result.after_chars < result.before_chars
-                        and (budget is None or result.fits_budget)
-                    ):
-                        state.messages = list(result.messages)
+                    if result.plan_changed and (budget is None or result.fits_budget):
+                        self._adopt_plan(state, result)
                         state.pending_compaction_diag = result.diagnostic_fields()
                         state.reactive_compacted_this_turn = True
                         state.reactive_compactions += 1
@@ -244,32 +253,64 @@ class AgentLoop:
 
     def _request(self, state: _RunState) -> ModelResponse:
         schemas = self._catalog.schemas()
-        diag_fields = state.pending_compaction_diag
         budget = input_token_budget(getattr(self._model, "model_config", None))
-        if budget is not None:
-            result = compact_messages(
-                state.messages,
-                schemas,
-                target_tokens=budget,
-                aggressive=False,
-                mode="proactive",
-                model=self._model,
+        result = self._project(state, schemas, budget, mode="proactive")
+        if result.plan_changed:
+            self._adopt_plan(state, result)
+        diag_fields = (
+            result.diagnostic_fields()
+            if result.plan_changed or not state.pending_compaction_diag
+            else state.pending_compaction_diag
+        )
+        if not result.fits_budget:
+            raise ModelContextLimitError(
+                "input exceeds configured context window even after compaction", pre_send=True
             )
-            if result.compacted:
-                state.messages = list(result.messages)
-                diag_fields = result.diagnostic_fields()
-            if not result.fits_budget:
-                raise ModelContextLimitError(
-                    "input exceeds configured context window even after compaction", pre_send=True
-                )
         self._sink.emit(
             EventType.MODEL_REQUEST,
             step=state.steps,
-            message_count=len(state.messages),
+            message_count=len(result.messages),
             **diag_fields,
         )
         state.pending_compaction_diag = {}
-        return self._model.complete(state.messages, schemas)
+        # Uncompacted requests keep sending the live history list, as before.
+        return self._model.complete(
+            list(result.messages) if result.compacted else state.messages, schemas
+        )
+
+    def _project(
+        self,
+        state: _RunState,
+        schemas: list[dict[str, Any]],
+        budget: int | None,
+        *,
+        mode: str,
+    ) -> CompactionResult:
+        policies = getattr(self._catalog, "compaction_policies", None)
+        return project_conversation(
+            state.messages,
+            schemas,
+            plan=state.compaction_plan,
+            target_tokens=budget,
+            aggressive=mode == "reactive",
+            mode=mode,
+            model=self._model,
+            policies=policies() if callable(policies) else None,
+        )
+
+    @staticmethod
+    def _adopt_plan(state: _RunState, result: CompactionResult) -> None:
+        state.compaction_plan = result.plan
+        dropped = set(result.dropped_plan_call_ids) - state.dropped_plan_calls
+        if not dropped:
+            return
+        state.dropped_plan_calls |= dropped
+        # A dropped plan may be re-issued with the same arguments; do not count the
+        # earlier call against the repeated-call guard.
+        for message in state.messages:
+            for call in message.tool_calls:
+                if call.id in dropped:
+                    state.repeats.pop(_repeat_key(call), None)
 
     def _record_response(self, state: _RunState, response: ModelResponse) -> None:
         message = response.message
@@ -315,12 +356,7 @@ class AgentLoop:
         budget_exhausted = False
         finding_limit_reached = False
         for call in calls:
-            key = (
-                call.name,
-                json.dumps(call.arguments, sort_keys=True)
-                if call.arguments is not None
-                else call.raw_arguments,
-            )
+            key = _repeat_key(call)
             count = state.repeats.get(key, 0)
             if self._time_is_up():
                 state.timed_out = True

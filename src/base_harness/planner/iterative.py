@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
@@ -23,12 +23,13 @@ from base_harness.bola_coverage import (
 )
 from base_harness.config import LoopLimits
 from base_harness.context_compaction import (
+    CompactionPlan,
     PayloadCompactionResult,
     compact_finalize_payload,
-    compact_messages,
     compact_planner_payload,
     estimate_tokens,
     input_token_budget,
+    project_conversation,
 )
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import (
@@ -769,9 +770,15 @@ def run_finalize_call(
 
 @dataclass(slots=True)
 class PlannerContextRecovery:
-    """Keep the reactive compaction count across validation attempts in one round."""
+    """Round-scoped compaction state shared across validation attempts.
+
+    The round's `messages` list stays the append-only original. Each request sends a
+    projection under `plan` (monotonic) with the optional re-projected initial payload.
+    """
 
     compactions: int = 0
+    plan: CompactionPlan = field(default_factory=CompactionPlan)
+    initial_user: str | None = None
 
 
 def run_planner_conversation(
@@ -795,45 +802,58 @@ def run_planner_conversation(
     reactive_compacted_this_turn = False
     max_steps = spec.constraints.max_planner_steps_per_round
 
-    def compact_for_retry(schemas: list[dict[str, Any]], budget: int | None) -> bool:
-        result = compact_messages(
-            messages, schemas, target_tokens=budget, aggressive=True, mode="reactive", model=model
+    policy_source = getattr(catalog, "compaction_policies", None)
+    policies = policy_source() if callable(policy_source) else None
+
+    def project(schemas: list[dict[str, Any]], budget: int | None, mode: str):
+        return project_conversation(
+            messages,
+            schemas,
+            plan=recovery.plan,
+            target_tokens=budget,
+            aggressive=mode == "reactive",
+            mode=mode,
+            model=model,
+            policies=policies,
+            scope="planner",
+            initial_user_override=recovery.initial_user,
         )
-        if result.compacted and result.after_chars < result.before_chars:
+
+    def compact_for_retry(schemas: list[dict[str, Any]], budget: int | None) -> bool:
+        result = project(schemas, budget, "reactive")
+        if result.plan_changed:
             if not result.fits_budget:
                 return False
-            messages[:] = result.messages
+            recovery.plan = result.plan
             return True
         if reproject_initial_user is None or len(messages) < 2 or messages[1].role != "user":
             return False
         projection = reproject_initial_user()
+        current = recovery.initial_user or messages[1].content
         if (
             projection is None
-            or len(projection.serialized) >= len(messages[1].content)
+            or len(projection.serialized) >= len(current)
             or (budget is not None and not projection.fits_budget)
         ):
             return False
-        messages[1] = Message("user", projection.serialized)
+        recovery.initial_user = projection.serialized
         return True
 
     def complete(schemas: list[dict[str, Any]], step: int) -> ModelResponse | None:
         nonlocal reactive_compacted_this_turn
         budget = input_token_budget(getattr(model, "model_config", None))
-        if budget is not None:
-            result = compact_messages(
-                messages,
-                schemas,
-                target_tokens=budget,
-                aggressive=False,
-                mode="proactive",
-                model=model,
-            )
-            if result.compacted:
-                messages[:] = result.messages
-            if not result.fits_budget:
-                raise error_cls(_PLANNER_INPUT_TOO_LARGE)
+        result = project(schemas, budget, "proactive")
+        if result.plan_changed:
+            recovery.plan = result.plan
+        if not result.fits_budget:
+            raise error_cls(_PLANNER_INPUT_TOO_LARGE)
         try:
-            response = complete_phase(model, "planner_decision", messages, schemas)
+            response = complete_phase(
+                model,
+                "planner_decision",
+                list(result.messages) if result.compacted else messages,
+                schemas,
+            )
         except DeadlineExceeded:
             # This can be a preflight refusal, before the adapter sends any request.
             raise

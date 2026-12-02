@@ -194,6 +194,22 @@ ToolHandler = Callable[[dict[str, Any], ToolContext], "str | ToolOutput"]
 
 
 @dataclass(frozen=True, slots=True)
+class CompactionPolicy:
+    """How context compaction treats one tool's results. Never sent to the model.
+
+    `standard` truncates old bodies. `structured` keeps only `preserve_paths` (JSON
+    pointer-like paths, `*` matches every list item or object member) of a JSON body.
+    `pinned` leaves the body unchanged. The latest `keep_latest` results of a non-standard
+    tool are kept out of turn rollup until every other stage has failed.
+    """
+
+    mode: Literal["standard", "structured", "pinned"] = "standard"
+    preserve_paths: tuple[str, ...] = ()
+    keep_latest: int = 2
+    max_preserved_chars: int = 4096
+
+
+@dataclass(frozen=True, slots=True)
 class ToolSpec:
     """등록 가능한 도구 정의.
 
@@ -210,6 +226,7 @@ class ToolSpec:
     timeout_s: float | None = None  # None 이면 설정의 기본값
     url_params: tuple[str, ...] = ()
     path_params: tuple[str, ...] = ()
+    compaction: CompactionPolicy = CompactionPolicy()
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""

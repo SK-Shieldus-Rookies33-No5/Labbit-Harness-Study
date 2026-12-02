@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from base_harness.prompts import load_prompt
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 from .case import TraversalCase
 from .coverage import VerifiedDownloadSurfaces, surface_keys
@@ -206,4 +206,15 @@ def file_download_plan_tool(
             }
         ),
         handler=handler,
+        compaction=CompactionPolicy(
+            mode="structured",
+            preserve_paths=(
+                "/profile",
+                "/case_id",
+                "/target",
+                "/requests",
+                "/required_http_evidence_count",
+            ),
+            max_preserved_chars=8192,
+        ),
     )

@@ -235,6 +235,7 @@ def test_final_synthesis_and_public_revision_restore_from_detached_database(
         assert _PRIVATE_MARKER.encode() not in artifact
         assert b"prior_summaries" not in artifact
         assert b"CONTEXT_COMPACTION_SUMMARY" not in artifact
+        assert b"[harness: context checkpoint" not in artifact
     assert list(detached.iterdir()) == [reader.path]
 
 
@@ -319,6 +320,7 @@ def _assert_round_projection(payload, spec, state):
     assert payload["incomplete_work"] == to_jsonable(state.incomplete_work)
     older, recent = payload["prior_summaries"]
     assert older["evidence_ids"] == [_EVIDENCE_ID]
+    assert older["intent"] == "Review section"
     assert older["tool_activities"][0]["status"] == "blocked"
     assert older["tool_activities"][0]["preview"] == "permission_denied"
     assert recent["final_text"] == _RECENT_TEXT
@@ -460,7 +462,9 @@ def test_decide_compacts_tool_result_without_running_tool_twice(round_tool, budg
     full_lines = failed[3].content.splitlines()
     projected_lines = retried[3].content.splitlines()
     assert projected_lines[:2] == full_lines[:2]
-    assert projected_lines[-1] == full_lines[-1]
+    closing = next(line for line in full_lines if line.startswith("<<<END_UNTRUSTED_TOOL"))
+    assert projected_lines[-2] == closing
+    assert projected_lines[-1].startswith("[harness: compacted call_id=read-1 ")
     assert projected_lines[1].startswith("<<<UNTRUSTED_TOOL_OUTPUT ")
     assert _PRIVATE_MARKER not in retried[3].content
     assert len(retried[3].content) < len(failed[3].content)
@@ -575,3 +579,64 @@ def test_decide_preserves_length_rejection_without_context_retry(with_tools):
     assert len(model.requests) == 1
     assert audit.costs == [(1, 0)]
     assert audit.records(EventType.MODEL_ERROR) == []
+
+
+# --- Track B regression tests (TB-*) -------------------------------------------------
+
+
+# TB-2
+def test_reactive_retry_keeps_rejected_decision_and_correction_adjacent(round_tool):
+    audit = _RoundAudit()
+    invalid = replace(_ROUND_DONE, message=Message("assistant", "{}"))
+    model = _RoundModel(
+        [
+            _read_note("read-1"), invalid,
+            _read_note("read-2"), ModelContextLimitError(_ROUND_ERROR), _ROUND_DONE,
+        ],
+        audit,
+    )
+    catalog, executor, executed = round_tool
+    spec = _round_spec(planner_tools=("read_note",), max_planner_steps_per_round=10)
+    decision = Planner(model, catalog).decide(spec, event_sink=audit, executor=executor)
+
+    assert decision.action is PlannerAction.COMPLETE
+    assert executed == ["read-1", "read-2"]
+    failed, retried = [messages for messages, _ in model.requests[-2:]]
+    [old_read] = [m for m in retried if m.tool_call_id == "read-1"]
+    assert _PRIVATE_MARKER not in old_read.content
+    assert old_read.content.endswith(" chars]")
+    assert any(_PRIVATE_MARKER in m.content for m in failed if m.tool_call_id == "read-1")
+    rejected = next(
+        index for index, message in enumerate(retried)
+        if message.role == "assistant" and message.content == "{}"
+    )
+    assert retried[rejected + 1].role == "user"
+    assert retried[rejected + 1].content.startswith("The previous planner decision was rejected")
+    roles = [message.role for message in retried]
+    assert all(not (a == b == "user") for a, b in zip(roles[1:], roles[2:], strict=False))
+
+
+# TB-18
+def test_planner_checkpoint_never_leaks_into_events_or_decision(round_tool):
+    audit = _RoundAudit()
+    reads = [_read_note(f"read-{index}") for index in range(1, 9)]
+    model = _RoundModel([*reads, _ROUND_DONE], audit, budget=_ROUND_INPUT_BUDGET)
+    catalog, executor, executed = round_tool
+    spec = _round_spec(
+        planner_tools=("read_note",),
+        max_planner_steps_per_round=12,
+        max_planner_tool_calls_per_round=10,
+    )
+    decision = Planner(model, catalog).decide(spec, event_sink=audit, executor=executor)
+
+    assert decision.action is PlannerAction.COMPLETE
+    assert len(executed) == 8
+    sent = "".join(m.content for messages, _ in model.requests for m in messages)
+    assert "[harness: context checkpoint v2] Earlier tool turns" in sent
+    assert "of this planner round" in sent and "http_extract" not in sent.split(
+        "[harness: context checkpoint v2]", 1
+    )[1].split("[harness: end context checkpoint]", 1)[0]
+    recorded = json.dumps([to_jsonable(data) for _, data in audit.events], default=str)
+    recorded += json.dumps(to_jsonable(decision), default=str)
+    assert "[harness: context checkpoint" not in recorded
+    assert "[harness: compacted" not in recorded

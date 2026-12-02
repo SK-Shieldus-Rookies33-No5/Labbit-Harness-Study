@@ -10,7 +10,7 @@ from uuid import UUID
 
 from base_harness.tools.auth import AuthContextError, AuthContextStore, canonical_http_origin
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 
 def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore) -> ToolSpec:
@@ -131,4 +131,5 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             "additionalProperties": False,
         },
         handler=handler,
+        compaction=CompactionPolicy(mode="pinned"),
     )
