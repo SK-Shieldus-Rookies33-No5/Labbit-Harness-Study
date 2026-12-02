@@ -1,6 +1,6 @@
 # XSS 프로필·사전 점검·지표 잔여 결함
 작성 일시: 2026-12-01 20:19 KST (UTC+09:00)
-수정 일시: 2026-12-02 09:16 KST (UTC+09:00)
+수정 일시: 2026-12-02 09:35 KST (UTC+09:00)
 
 기준: `fix/xss-profile-and-metrics`의 `02cca0d`에서 만든 `fix/xss-proof-followup` 작업 트리.
 
@@ -21,4 +21,6 @@
 
 기존 일반 저장형 GET 쓰기 계획에는 이번 POST 사전 검사가 적용되지 않는다. 메인 `xss_proof` 프로필에는 동적 GET 쓰기 도구가 없으며, 실제 실행은 도구 계층의 정확한 승인 및 증거 연결 검사를 따른다. 이번 변경은 그 경로의 사전 검사 확대를 포함하지 않는다. 지표의 동일 표시 대상·동일 닉네임 필드는 계정별 쓰기 URL이 달라도 같은 입력으로 중복 제거한다.
 
-번들 Python 3.12에서 테스트 함수를 직접 실행한 결과 `tests/test_xss_post_workflow.py`의 8개와 `tests/test_xss_performance.py`의 11개가 통과했다. 저장형의 별도 쓰기·조회 경로 테스트와 공유 승인 테스트는 수정 전에 실패하고 수정 후 통과했다. 변경 Python 파일 6개의 AST 파싱과 `git diff --check`도 통과했다. `tests/test_planner.py`의 파서 연결 테스트 및 전체 `pytest`·브라우저·모델 통합 경로는 `jsonschema`·`pytest` 등의 의존성이 없어 실행하지 못했다.
+번들 Python 3.12에서 테스트 함수를 직접 실행한 결과 `tests/test_xss_post_workflow.py`의 8개와 `tests/test_xss_performance.py`의 11개가 통과했다. 저장형의 별도 쓰기·조회 경로 테스트와 공유 승인 테스트는 수정 전에 실패하고 수정 후 통과했다. 변경 Python 파일 6개의 AST 파싱과 `git diff --check`도 통과했다.
+
+2026-12-02에 별도 `work/pytest-deps` 디렉터리에 프로젝트 런타임 의존성과 `pytest 9.2.0`을 설치해 실제 러너로 재검증했다. Windows에서 `PYTHONPATH=src;work/pytest-deps;.`와 짧은 `--basetemp`를 사용한 `pytest tests/test_xss_post_workflow.py tests/test_xss_performance.py tests/test_planner.py -q`는 **92개 통과**했다. 기존 플래너 XSS 테스트와 새 파서 연결 테스트에 빠진 필수 `intent` 필드를 보충했다. 전체 `pytest -q`는 수집 중 **40개 오류**로 중단됐다. `approval_initialization.py`의 `os.O_DIRECTORY`·`os.O_NOFOLLOW`와 `ui_jobs.py`의 `fcntl` 등 POSIX 전용 기능이 Windows Python에서 제공되지 않는다. 전체 회귀·실제 브라우저·모델 경로는 여전히 미검증이다.

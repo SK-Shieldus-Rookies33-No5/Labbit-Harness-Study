@@ -1429,7 +1429,7 @@ def test_xss_proof_intent_selects_specialist_profile():
     ))
     base = {
         "action": "continue", "summary": "verify one XSS input",
-        "intents": [task(tools=["xss_verify_reflected"])],
+        "intents": [task(tools=["xss_verify_reflected"], intent="verify XSS")],
     }
     plan = Planner(ScriptedClient([]), registry)
     with pytest.raises(PlannerError, match="requires profile xss_proof"):
@@ -1468,7 +1468,7 @@ def test_xss_stored_post_parser_checks_observed_candidate_write_path():
         "intents": [task(
             id="stored", tools=list(names), profile_id="xss_proof",
             candidate_id=candidate.candidate_id, target="https://site.test/ui/profile",
-            max_steps=7, max_tool_calls=6,
+            max_steps=7, max_tool_calls=6, intent="verify stored XSS",
         )],
         "permission_requests": [
             {"tool": "http_request", "method": "GET",
