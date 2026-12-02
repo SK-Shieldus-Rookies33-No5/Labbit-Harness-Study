@@ -8,9 +8,14 @@ import io
 import json
 import re
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # `types` imports this module at runtime; annotations only here.
+    from base_harness.types import ToolActivitySummary
 
 VERSION = "csv-summary-v2"
 REVIEWED_EVIDENCE_VERSION = "reviewed-evidence-v1"
@@ -25,6 +30,46 @@ _XSS_VERIFIER_NAMES = frozenset({
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
 })
+
+
+# Rejected before policy/network dispatch: no side effect, so a later OK call of the
+# SAME tool proves the worker recovered from a typo. BLOCKED/TIMEOUT/SKIPPED/ERROR are
+# never exempt (BLOCKED means missing authority, not a typo). Values of the
+# `types.ToolStatus` StrEnum (`types` imports this module, so no runtime import back).
+_TOOL_OK = "ok"
+_PRE_DISPATCH = frozenset({"invalid_args", "unknown_tool"})
+
+
+def blocking_tool_activities(
+    activities: Sequence[ToolActivitySummary],
+) -> tuple[ToolActivitySummary, ...]:
+    """Activities that keep a worker from counting as a clean completion."""
+    blocking = []
+    for i, act in enumerate(activities):
+        if act.status == _TOOL_OK:
+            continue
+        if act.status in _PRE_DISPATCH and any(
+            later.tool_name == act.tool_name and later.status == _TOOL_OK
+            for later in activities[i + 1:]
+        ):
+            continue
+        blocking.append(act)
+    return tuple(blocking)
+
+
+def clean_tool_activities(activities: Sequence[ToolActivitySummary]) -> bool:
+    """All OK, except pre-dispatch rejects recovered by a later OK call of the same tool."""
+    for i, act in enumerate(activities):
+        if act.status == _TOOL_OK:
+            continue
+        if act.status not in _PRE_DISPATCH:
+            return False  # BLOCKED/TIMEOUT/SKIPPED/ERROR: never exempt
+        if not any(
+            later.tool_name == act.tool_name and later.status == _TOOL_OK
+            for later in activities[i + 1:]
+        ):
+            return False
+    return True
 
 
 def canonical(value):

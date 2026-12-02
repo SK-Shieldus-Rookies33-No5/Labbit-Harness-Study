@@ -434,3 +434,93 @@ def test_queued_cancel_and_factory_failure_publish_once(tmp_path):
     finally:
         release.set()
         manager.shutdown()
+
+
+# --- Stage 2 P3: pre-dispatch typo exemption for required_work ---------------------
+
+
+def _p3_unconfirmed(*activities):
+    from base_harness.engine.run_state import unconfirmed_required_work
+    from base_harness.types import (
+        IntentExecutionSummary,
+        RunResult,
+        ToolActivitySummary,
+        WorkerExecutionArtifact,
+    )
+
+    acts = tuple(
+        ToolActivitySummary(f"c{n}", name, status) for n, (name, status) in enumerate(activities)
+    )
+    result = RunResult("w1", "task", StopReason.COMPLETED, "done", (), 1, len(acts), "t0", "t1")
+    summary = IntentExecutionSummary(
+        "a1", "w1", 1, "inspect", "target", StopReason.COMPLETED, "done", 1, len(acts),
+        tool_activities=acts, progressed=True,
+    )
+    artifact = WorkerExecutionArtifact("a1", "w1", result, "", "", summary=summary)
+    spec = ObjectiveSpec("Goal", required_work={"delivery": ("a1",)})
+    return unconfirmed_required_work(spec, {"a1": artifact}, ())
+
+
+def test_invalid_args_then_ok_same_tool_counts_clean():
+    from base_harness.settlement import blocking_tool_activities, clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    assert _p3_unconfirmed(
+        ("http_request", ToolStatus.INVALID_ARGS),
+        ("nope_tool", ToolStatus.UNKNOWN_TOOL),
+        ("nope_tool", ToolStatus.OK),
+        ("http_request", ToolStatus.OK),
+    ) == []
+    acts = (
+        ToolActivitySummary("c0", "http_request", ToolStatus.UNKNOWN_TOOL),
+        ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+    )
+    assert clean_tool_activities(acts) is True and blocking_tool_activities(acts) == ()
+    assert clean_tool_activities(()) is True
+    # settlement keeps raw StrEnum values (no runtime import of types): guard drift
+    from base_harness import settlement
+
+    pre_dispatch, tool_ok = settlement._PRE_DISPATCH, settlement._TOOL_OK
+    assert pre_dispatch == {ToolStatus.INVALID_ARGS, ToolStatus.UNKNOWN_TOOL}
+    assert tool_ok == ToolStatus.OK
+
+
+def test_invalid_args_without_later_ok_stays_unfinished():
+    from base_harness.settlement import clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    # the OK precedes the reject: no recovery AFTER the typo
+    assert _p3_unconfirmed(
+        ("http_request", ToolStatus.OK),
+        ("http_request", ToolStatus.INVALID_ARGS),
+    ) == ["delivery"]
+    assert clean_tool_activities(
+        (ToolActivitySummary("c0", "http_request", ToolStatus.UNKNOWN_TOOL),)
+    ) is False
+
+
+def test_invalid_args_followed_by_different_tool_ok_stays_unfinished():
+    from base_harness.types import ToolStatus
+
+    assert _p3_unconfirmed(
+        ("http_request", ToolStatus.INVALID_ARGS),
+        ("read_file", ToolStatus.OK),
+    ) == ["delivery"]
+
+
+@pytest.mark.parametrize("status", ["blocked", "timeout", "skipped", "error"])
+def test_blocked_call_followed_by_ok_stays_unfinished(status):
+    from base_harness.settlement import blocking_tool_activities, clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    failed = ToolStatus(status)
+    assert _p3_unconfirmed(
+        ("http_request", failed),
+        ("http_request", ToolStatus.OK),
+    ) == ["delivery"]
+    acts = (
+        ToolActivitySummary("c0", "http_request", failed),
+        ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+    )
+    assert clean_tool_activities(acts) is False
+    assert blocking_tool_activities(acts) == acts[:1]

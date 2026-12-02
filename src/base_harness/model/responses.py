@@ -9,11 +9,13 @@ from threading import Lock
 from typing import Any
 from uuid import uuid4
 
-from base_harness.config import ModelConfig
-from base_harness.errors import ModelContextLimitError, ModelError
+from base_harness.config import ModelConfig, validate_prompt_cache_key
+from base_harness.errors import ConfigError, ModelContextLimitError, ModelError
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 
 _CONTEXT_LIMIT_CODES = frozenset({"context_length_exceeded", "prompt_too_long", "input_too_long"})
+# String tool_choice modes accepted by the Responses API. Only "none" is gated by config.
+_TOOL_CHOICES = frozenset({"none", "auto", "required"})
 
 
 class ResponsesAdapter:
@@ -27,8 +29,25 @@ class ResponsesAdapter:
         self._reasoning_items: dict[tuple[str, ...], list[dict[str, Any]]] = {}
 
     def payload(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> dict[str, Any]:
+        """Build one stateless request.
+
+        `tool_choice=None` and no prompt_cache_key (argument or config) produce exactly the
+        historical payload. `tool_choice="none"` with tools keeps the `tools` array (and so
+        the cached request prefix) only when `config.supports_tool_choice_none`; otherwise the
+        request is sent tool-free, which forbids tool calls the way earlier callers did.
+        """
+        if tool_choice is not None and tool_choice not in _TOOL_CHOICES:
+            raise ModelError(f"Unsupported tool_choice: {tool_choice!r}")
+        cache_key = self._prompt_cache_key(prompt_cache_key)
+        if tool_choice == "none" and tools and not self._config.supports_tool_choice_none:
+            tools = ()
         items: list[dict[str, Any]] = []
         for message in messages:
             if message.role == "tool":
@@ -73,17 +92,41 @@ class ResponsesAdapter:
             payload["include"] = ["reasoning.encrypted_content"]
         if tools:
             payload["tools"] = [_wire_tool(tool) for tool in tools]
-        elif self._response_format is not None:
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+        if (not tools or tool_choice == "none") and self._response_format is not None:
             fmt = copy.deepcopy(dict(self._response_format))
             if fmt.get("type") == "json_schema":
                 fmt = {"type": "json_schema", **fmt["json_schema"]}
             payload["text"] = {"format": fmt}
+        if cache_key is not None:
+            payload["prompt_cache_key"] = cache_key
         return payload
 
     def estimate_payload_bytes(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> int:
-        return len(json.dumps(self.payload(messages, tools), ensure_ascii=False).encode("utf-8"))
+        payload = self.payload(
+            messages, tools, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+        )
+        return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _prompt_cache_key(self, override: str | None) -> str | None:
+        key = override if override is not None else self._config.prompt_cache_key
+        if key is None:
+            return None
+        try:
+            validate_prompt_cache_key(key)
+        except ConfigError as exc:
+            raise ModelError(str(exc)) from None
+        if self._config.api_key and key == self._config.api_key:
+            raise ModelError("prompt_cache_key must not be a secret")
+        return key
 
     def normalize(self, response: Any, latency_s: float) -> ModelResponse:
         status = getattr(response, "status", None)

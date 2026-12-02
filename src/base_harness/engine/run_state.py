@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
+from base_harness.settlement import clean_tool_activities
 from base_harness.types import (
     ActivityRecord,
     BolaApiCandidate,
@@ -210,7 +211,7 @@ def unconfirmed_required_work(spec, artifacts, incomplete_work):
         and s.stop_reason is StopReason.COMPLETED
         and not (artifact.result.error or s.error or s.tool_error_count)
         and intent_id not in incomplete_ids
-        and all(a.status is ToolStatus.OK for a in s.tool_activities)
+        and clean_tool_activities(s.tool_activities)
     }
     return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
 

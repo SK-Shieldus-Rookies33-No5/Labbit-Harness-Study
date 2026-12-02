@@ -73,14 +73,26 @@ class ModelConfig:
     provider_file: str = field(default="", compare=False)
     context_window_tokens: int | None = None
     context_output_reserve_tokens: int | None = None
+    # 요청 프리픽스 캐시 라우팅 힌트. 비밀값이 아닌 안전 문자열만 허용한다(None이면 생략).
+    prompt_cache_key: str | None = None
+    # True인 제공자에서만 tool_choice="none" 요청이 tools 배열을 유지한다(캐시 프리픽스 보존).
+    # False(기본)이면 tool_choice="none" 요청은 기존처럼 도구 없는 요청으로 보낸다.
+    supports_tool_choice_none: bool = False
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
             object.__setattr__(self, "max_output_tokens", None)
 
+        where = f"provider file {self.provider_file!r} " if self.provider_file else ""
+        if type(self.supports_tool_choice_none) is not bool:
+            raise ConfigError(f"{where}supports_tool_choice_none must be a boolean")
+        if self.prompt_cache_key is not None:
+            validate_prompt_cache_key(self.prompt_cache_key, where=where)
+            if self.api_key and self.prompt_cache_key == self.api_key:
+                raise ConfigError(f"{where}prompt_cache_key must not be a secret")
+
         window = self.context_window_tokens
         reserve = self.context_output_reserve_tokens
-        where = f"provider file {self.provider_file!r} " if self.provider_file else ""
         for key, value in (
             ("context_window_tokens", window),
             ("context_output_reserve_tokens", reserve),
@@ -99,6 +111,24 @@ class ModelConfig:
                 f"{where}max(context_output_reserve_tokens, max_output_tokens) "
                 "must be less than context_window_tokens"
             )
+
+
+_PROMPT_CACHE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+
+
+def validate_prompt_cache_key(value: object, *, where: str = "") -> str:
+    """Return a safe prompt_cache_key or raise ConfigError.
+
+    The key is sent to the provider verbatim and lands in exchange logs, so only short,
+    plain identifiers are allowed: 1-64 chars of letters, digits, '.', '_', ':' or '-',
+    starting with a letter or digit. Callers must never derive it from a secret.
+    """
+    if not isinstance(value, str) or not _PROMPT_CACHE_KEY.fullmatch(value):
+        raise ConfigError(
+            f"{where}prompt_cache_key must be 1-64 characters of letters, digits, "
+            "'.', '_', ':' or '-' starting with a letter or digit"
+        )
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +340,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "context_output_reserve_tokens",
         "reasoning",
         "max_retries",
+        "prompt_cache_key",
+        "supports_tool_choice_none",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -403,6 +435,16 @@ def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> Mod
         reasoning_effort = effort.strip()
     else:
         reasoning_effort = ""
+    prompt_cache_key = None
+    if "prompt_cache_key" in document:
+        prompt_cache_key = validate_prompt_cache_key(
+            document["prompt_cache_key"], where=f"{where} "
+        )
+    supports_tool_choice_none = document.get(
+        "supports_tool_choice_none", defaults.supports_tool_choice_none
+    )
+    if type(supports_tool_choice_none) is not bool:
+        raise ConfigError(f"{where} supports_tool_choice_none must be a boolean")
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -422,6 +464,8 @@ def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> Mod
         provider_file=source,
         context_window_tokens=document.get("context_window_tokens"),
         context_output_reserve_tokens=document.get("context_output_reserve_tokens"),
+        prompt_cache_key=prompt_cache_key,
+        supports_tool_choice_none=supports_tool_choice_none,
     )
 
 

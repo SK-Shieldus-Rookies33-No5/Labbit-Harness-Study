@@ -760,9 +760,54 @@ def sanitize_output(value: Any, *, redact_paths: bool = True) -> Any:
     return clean
 
 
+_FENCE_OPEN = "<<<"
+_FENCE_CLOSE = ">>>"
+_FENCE_OPEN_SAFE = "\u2039\u2039\u2039"  # ‹‹‹
+_FENCE_CLOSE_SAFE = "\u203a\u203a\u203a"  # ›››
+
+
+def escape_fence_delimiters(text: str) -> str:
+    """Neutralize forged fence markers inside untrusted text.
+
+    Every ``<<<``/``>>>`` run becomes a visible ``‹‹‹``/``›››`` sequence, so the
+    body can never open or close a fence. ``str.replace`` scans left to right
+    without overlap, so at most two raw angle brackets survive in any run.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    return text.replace(_FENCE_OPEN, _FENCE_OPEN_SAFE).replace(_FENCE_CLOSE, _FENCE_CLOSE_SAFE)
+
+
+def _fence_token(value: object, name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or ch in "<>" for ch in value)
+    ):
+        raise ValueError(f"{name} must be a nonempty token without whitespace or angle brackets")
+    return value
+
+
+def fence_untrusted(text: str, boundary: str, *, label: str = "UNTRUSTED_TOOL_OUTPUT") -> str:
+    """Wrap untrusted text in a boundary-tagged fence that only the same token closes.
+
+    The caller must declare the same ``boundary`` in its trusted (system) channel
+    so the model can tell the real END marker from a forged one.
+    """
+    boundary = _fence_token(boundary, "boundary")
+    label = _fence_token(label, "label")
+    return (
+        f"<<<{label} {boundary}>>>\n"
+        f"{escape_fence_delimiters(text)}\n"
+        f"<<<END_{label} {boundary}>>>"
+    )
+
+
 __all__ = [
     "DEFAULT_MAX_BODY_BYTES",
     "MASK",
+    "escape_fence_delimiters",
+    "fence_untrusted",
     "harvest_record_secrets",
     "is_sensitive_name",
     "mask_header_value",

@@ -923,3 +923,41 @@ def test_keep_latest_push_out_does_not_silently_roll_up_pinned_turn():
     assert any(m.tool_call_id == "t-1" for m in second.messages)
     # earlier request bytes repeat: the prefix is unchanged
     assert second.messages[: len(first.messages) - 1] == first.messages[:-1]
+
+
+def test_keep_latest_push_out_does_not_condense_large_pinned_body():
+    """A >2048-char pinned body pushed out of `keep_latest` keeps its emitted bytes."""
+    policies = {"auth_context_handoff": CompactionPolicy(mode="pinned")}
+    pinned = json.dumps({"auth_context_id": "ctx-1", "pad": "p" * 3000})
+
+    def pin(index):
+        return _call_turn(f"pin-{index}", "auth_context_handoff", pinned)
+
+    history = [
+        Message("system", "s"),
+        Message("user", "task"),
+        *pin(1),
+        *_call_turn("r-2", "read", "r" * 12000),
+        *pin(3),
+        *_call_turn("r-4", "read", "x" * 40),
+        *_call_turn("r-5", "read", "y" * 40),
+    ]
+    before = estimate_messages_tokens(history, [])
+    first = project_conversation(
+        history, [], plan=CompactionPlan(), target_tokens=before - 500, policies=policies
+    )
+    # condense-only plan (no rollup) still freezes today's protected turns
+    assert first.plan.level == 1 and first.plan.rollup_through == 0
+    assert first.plan.condense_through >= 3
+    assert {1, 3} <= set(first.plan.pinned_ordinals)
+    original = next(m for m in history if m.tool_call_id == "pin-1")
+    assert [m for m in first.messages if m.tool_call_id == "pin-1"] == [original]
+    history.extend(pin(6))
+    history.extend(pin(7))
+    second = project_conversation(
+        history, [], plan=first.plan, target_tokens=1_000_000, policies=policies
+    )
+    assert second.plan_changed is False
+    assert [m for m in second.messages if m.tool_call_id == "pin-1"] == [original]
+    # earlier request bytes repeat: the prefix is unchanged
+    assert second.messages[: len(first.messages)] == first.messages

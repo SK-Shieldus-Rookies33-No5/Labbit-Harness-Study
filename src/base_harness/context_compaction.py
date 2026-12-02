@@ -779,7 +779,12 @@ def _project(conversation: _Conversation, plan: CompactionPlan) -> _Projection:
             result = messages[position]
             policy = conversation.policies.get(calls[result.tool_call_id].name, _STANDARD)
             if policy.mode == "pinned":
-                if turn.ordinal in conversation.policy_protected:
+                # Frozen pins stay verbatim after `keep_latest` pushes them out, so the
+                # bytes the plan already emitted for this turn do not change (prefix cache).
+                if (
+                    turn.ordinal in conversation.policy_protected
+                    or turn.ordinal in plan.pinned_ordinals
+                ):
                     continue
                 policy = _STANDARD
             condensed = _condense_result(result, cap, policy)
@@ -884,8 +889,9 @@ def _escalate(
     """
 
     def build(plan: CompactionPlan, strategy: str) -> _Candidate:
-        if plan != base and plan.rollup_through:
-            # Freeze today's protected turns so later appends cannot silently unprotect them.
+        if plan != base and (plan.rollup_through or plan.condense_through or plan.trim_through):
+            # Freeze today's protected turns so later appends cannot silently unprotect them
+            # (neither roll them up nor condense their pinned bodies).
             plan = plan.tighten(pinned_ordinals=tuple(sorted(conversation.policy_protected)))
         projection = _project(conversation, plan)
         return _Candidate(

@@ -497,3 +497,50 @@ def test_harness_settings_still_read_from_env(tmp_path):
     assert config.tools.timeout_s == 2.5
     assert config.log_dir == Path("logs-x")
     assert config.policy.allowed_paths == ("/a", "/b")
+
+
+def test_model_cache_options_default_off_and_validate():
+    defaults = ModelConfig()
+    assert defaults.prompt_cache_key is None
+    assert defaults.supports_tool_choice_none is False
+    configured = ModelConfig(prompt_cache_key="planner:v1.2_a-b", supports_tool_choice_none=True)
+    assert configured.prompt_cache_key == "planner:v1.2_a-b"
+    assert configured.supports_tool_choice_none is True
+    for key in ("", " x", "a/b", "x" * 65, "키", "-lead"):
+        with pytest.raises(ConfigError, match="prompt_cache_key"):
+            ModelConfig(prompt_cache_key=key)
+    with pytest.raises(ConfigError, match="prompt_cache_key must not be a secret"):
+        ModelConfig(api_key="sk-test-only", prompt_cache_key="sk-test-only")
+    with pytest.raises(ConfigError, match="supports_tool_choice_none must be a boolean"):
+        ModelConfig(supports_tool_choice_none=1)  # type: ignore[arg-type]
+
+
+def test_provider_cache_options_are_optional(tmp_path):
+    env = {"PROVIDER_API_KEY": "test-only"}
+    plain = load_model_config(_provider_file(tmp_path), env)
+    assert plain.prompt_cache_key is None and plain.supports_tool_choice_none is False
+    path = _provider_file(
+        tmp_path,
+        {**PROVIDER, "prompt_cache_key": "scanner-planner", "supports_tool_choice_none": True},
+    )
+    loaded = load_model_config(path, env)
+    assert loaded.prompt_cache_key == "scanner-planner"
+    assert loaded.supports_tool_choice_none is True
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        ({"prompt_cache_key": ""}, "prompt_cache_key must be"),
+        ({"prompt_cache_key": None}, "prompt_cache_key must be"),
+        ({"prompt_cache_key": "has space"}, "prompt_cache_key must be"),
+        ({"prompt_cache_key": "test-only"}, "prompt_cache_key must not be a secret"),
+        ({"supports_tool_choice_none": "true"}, "supports_tool_choice_none must be a boolean"),
+        ({"supports_tool_choice_none": 1}, "supports_tool_choice_none must be a boolean"),
+        ({"supports_tool_choice_none": None}, "supports_tool_choice_none must be a boolean"),
+    ],
+)
+def test_provider_cache_options_are_strict(tmp_path, settings, match):
+    path = _provider_file(tmp_path, {**PROVIDER, **settings})
+    with pytest.raises(ConfigError, match=match):
+        load_model_config(path, {"PROVIDER_API_KEY": "test-only"})

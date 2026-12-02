@@ -35,6 +35,7 @@ from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     EventSink,
     ModelClient,
+    OutputGuard,
     ToolCatalog,
     ToolExecutor,
     complete_phase,
@@ -354,8 +355,11 @@ class Planner:
         bola_discovery_registry: Any | None = None,
         auth_store: Any | None = None,
         operator_family_role_provider: Callable[[str, str], tuple[str, str] | None] | None = None,
+        output_guard: OutputGuard | None = None,
     ) -> None:
         self._model = model
+        # Optional prompt-injection detector for planner tool output (same as workers).
+        self._output_guard = output_guard
         self.snapshot = snapshot if snapshot is not None else load_snapshot()
         self._catalog = catalog
         self._limits = limits if limits is not None else PlannerLimits()
@@ -1151,6 +1155,7 @@ class Planner:
                     error_cls=PlannerError,
                     reproject_initial_user=reproject_initial_user,
                     context_recovery=context_recovery,
+                    output_guard=self._output_guard,
                 )
             except PlannerError as exc:
                 if isinstance(exc, PlannerRoundBudgetExhausted):
@@ -1213,8 +1218,9 @@ class Planner:
                             f"{exc}. Return a corrected JSON decision for this same round. "
                             "Return exactly one complete JSON object with no markdown, "
                             "second value, or trailing characters after its closing brace. "
+                            "Fix every listed error; keep valid fields unchanged. "
                             "Use new intent IDs that do not appear in prior_decisions or "
-                            "executed_intent_ids; preserve the objective and scope.",
+                            "executed_intent_ids.",
                         ),
                     )
                 )
@@ -1530,10 +1536,16 @@ class Planner:
         messages = [
             Message(
                 "system",
-                "Revise one permission application after policy denial. "
-                "Return only JSON with request_index, operation, max_calls. Operation is "
-                "remove_query or reduce_calls. Preserve the tool, method, host, scheme "
-                "and path. Do not add a task. Lower the call limit if useful. URL is masked.",
+                "Revise one permission application after policy denial. Return only JSON "
+                "with exactly request_index, operation, and max_calls. The harness keeps "
+                "the tool, method, scheme, host, and path fixed; the URL is masked. "
+                "Choose operation from the request flags: if has_query or has_fragment is "
+                "true, use remove_query, which drops the query and fragment. Keep max_calls "
+                "unchanged for reason_code invalid_url or url_scope_rejected; for gate_denied "
+                "or request_revision, lower it to the fewest calls the purpose needs. If "
+                "both flags are false, use reduce_calls and set max_calls below the current "
+                "value (1 when it is already 1). max_calls is an integer from 1 to the "
+                "current max_calls. Do not add a task or another request.",
             ),
             Message(
                 "user",
