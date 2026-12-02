@@ -189,3 +189,32 @@ def test_settled_summary_never_reports_damaged_decision_as_running(tmp_path, dam
             read("sample")
     proc = cli("summary", path)
     assert proc.returncode == 1 and proc.stdout == b""
+
+
+def test_capture_graph_review_closes_its_client(tmp_path, monkeypatch):
+    import base_harness.capture_graph_review as review_module
+    import base_harness.model as model_module
+    from base_harness.config import HarnessConfig
+    from base_harness.run_db_cli import main
+
+    path = tmp_path / "run.db"
+    RunDB(path).initialize("sample")
+    closed = []
+
+    class FakeClient:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(model_module, "OpenAICompatClient", FakeClient)
+    monkeypatch.setattr(HarnessConfig, "from_env", classmethod(lambda cls, **_k: HarnessConfig()))
+
+    def failing_review(*_a, **_k):
+        raise RuntimeError("review failed")
+
+    monkeypatch.setattr(review_module, "review_capture_graph", failing_review)
+    with pytest.raises(RuntimeError, match="review failed"):
+        main(["capture-graph-review", str(path), "--provider-file", str(tmp_path / "p.json")])
+    assert closed == [True]

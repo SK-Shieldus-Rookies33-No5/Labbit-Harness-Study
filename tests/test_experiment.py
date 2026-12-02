@@ -912,3 +912,26 @@ def test_omitted_intent_floors_default_within_loop_and_explicit_overflow_fails(t
     bad["budgets"] |= {"min_intent_steps": 5}
     with pytest.raises(ExperimentError, match="min_intent_steps must not exceed loop.max_steps"):
         load_experiment(write(tmp_path, bad, "bad.json"))
+
+
+def test_run_experiment_closes_harness_even_if_shutdown_raises(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(exp.Harness, "close", lambda self: calls.append("close"))
+
+    def boom(self, *a, **k):
+        calls.append("shutdown")
+        raise RuntimeError("shutdown failed")
+
+    monkeypatch.setattr(exp.RunManager, "shutdown", boom)
+    cfg = load_experiment(write(tmp_path, BASE))
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        run_experiment(cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "o")
+    assert calls == ["shutdown", "close"]
+
+
+def test_run_experiment_closes_harness_on_success(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(exp.Harness, "close", lambda self: calls.append("close"))
+    cfg = load_experiment(write(tmp_path, BASE))
+    run_experiment(cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "o")
+    assert calls == ["close"]

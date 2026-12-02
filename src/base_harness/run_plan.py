@@ -945,7 +945,10 @@ def run_experiment(
             settlement=result.settlement if result else None,
         )
     finally:
-        manager.shutdown()
+        try:
+            manager.shutdown()
+        finally:
+            harness.close()
 
 
 # --------------------------------------------------------------------------- Reporting criteria

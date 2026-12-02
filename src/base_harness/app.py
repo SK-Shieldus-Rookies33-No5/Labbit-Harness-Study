@@ -1108,6 +1108,9 @@ class Harness:
             if model is None and config.model.base_url.rstrip("/") == "https://api.openai.com/v1"
             else self._model
         )
+        self._owned_clients: tuple[OpenAICompatClient, ...] = (
+            tuple(dict.fromkeys((self._model, self._planner_model))) if model is None else ()
+        )
         self._store = store if store is not None else TransactionStore()
         self._xss_observations = (
             xss_observations if xss_observations is not None else XssObservationStore()
@@ -1149,6 +1152,19 @@ class Harness:
     def open_traffic_store(self, path: Path | str) -> TrafficStore:
         """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
         return TrafficStore(path, max_body_bytes=max(1, self._config.tools.max_response_bytes))
+
+    def close(self) -> None:
+        """Close SDK clients this harness created; injected models are never closed."""
+        clients, self._owned_clients = self._owned_clients, ()
+        for client in clients:
+            with suppress(Exception):
+                client.close()
+
+    def __enter__(self) -> Harness:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def run(
         self,

@@ -1957,3 +1957,81 @@ def test_run_state_live_and_persisted_and_authz(tmp_path: Path) -> None:
             assert unpub_body["error"]["code"] == "run_not_finished"
     finally:
         restarted.close()
+
+
+class _HarnessCloseRecorder:
+    def __init__(self, monkeypatch) -> None:
+        self.events: list[str] = []
+        original = ui_jobs.Harness.close
+        recorder = self
+
+        def close(harness) -> None:  # noqa: ANN001
+            recorder.events.append("harness_close")
+            original(harness)
+
+        monkeypatch.setattr(ui_jobs.Harness, "close", close)
+
+
+def _start_service(tmp_path: Path) -> tuple[UiJobService, str]:
+    exp_dir = tmp_path / "experiments"
+    _write_cli_job(exp_dir, name="close-job")
+    service = UiJobService(
+        experiments_dir=exp_dir,
+        out_dir=tmp_path / "runs",
+        model_factory=lambda _cfg: _ScriptedModel(),
+    )
+    return service, "close-job"
+
+
+def test_service_close_shuts_managers_down_before_closing_harnesses(tmp_path, monkeypatch):
+    rec = _HarnessCloseRecorder(monkeypatch)
+    service, job = _start_service(tmp_path)
+    original_shutdown = ui_jobs.RunManager.shutdown
+
+    def shutdown(manager, *a, **k):  # noqa: ANN001
+        rec.events.append(f"shutdown_wait={k.get('wait', True)}")
+        return original_shutdown(manager, *a, **k)
+
+    monkeypatch.setattr(ui_jobs.RunManager, "shutdown", shutdown)
+    status, body = service.start_job("alice", job, "req-close-00000001")
+    assert status == 201
+    assert len(service._harnesses) == 1
+    service.close()
+    assert rec.events == ["shutdown_wait=True", "harness_close"]
+    assert service._harnesses == {}
+
+
+def test_start_registration_failure_keeps_harness_until_service_close(tmp_path, monkeypatch):
+    rec = _HarnessCloseRecorder(monkeypatch)
+    service, job = _start_service(tmp_path)
+
+    def fail(*_a, **_k):
+        raise RuntimeError("mark_started failed")
+
+    monkeypatch.setattr(service._store, "mark_started", fail)
+    with pytest.raises(ui_jobs.UiJobApiError) as info:
+        service.start_job("alice", job, "req-close-00000002")
+    assert info.value.code == "start_record_failed"
+    assert service._managers == {}
+    assert len(service._harnesses) == 1
+    assert rec.events == []
+    service.close()
+    assert rec.events == ["harness_close"]
+
+
+def test_start_run_failure_closes_harness_immediately(tmp_path, monkeypatch):
+    rec = _HarnessCloseRecorder(monkeypatch)
+    service, job = _start_service(tmp_path)
+
+    def fail(*_a, **_k):
+        raise RuntimeError("start_run failed")
+
+    monkeypatch.setattr(ui_jobs.RunManager, "start_run", fail)
+    try:
+        with pytest.raises(ui_jobs.UiJobApiError) as info:
+            service.start_job("alice", job, "req-close-00000003")
+        assert info.value.code == "start_failed"
+        assert rec.events == ["harness_close"]
+        assert service._harnesses == {}
+    finally:
+        service.close()

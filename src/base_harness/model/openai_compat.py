@@ -170,6 +170,7 @@ class OpenAICompatClient:
         ):
             raise ValueError("response_format must be a nonempty mapping")
         self._config = config
+        self._owns_client = client is None
         self._client = (
             client
             if client is not None
@@ -183,6 +184,11 @@ class OpenAICompatClient:
         )
         self._sleep = sleep
         self._responses = ResponsesAdapter(config, copy.deepcopy(response_format))
+
+    def close(self) -> None:
+        """Close the SDK client only when this instance created it."""
+        if self._owns_client:
+            self._client.close()
 
     @property
     def model_config(self) -> ModelConfig:

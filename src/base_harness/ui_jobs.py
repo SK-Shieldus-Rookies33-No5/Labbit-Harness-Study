@@ -1409,6 +1409,7 @@ class UiJobService:
         self._attachment_writers = threading.Condition(self._lock)
         self._active_attachment_writes = 0
         self._managers: dict[str, RunManager] = {}
+        self._harnesses: dict[str, Harness] = {}
         self._closed = False
 
     def close(self) -> None:
@@ -1419,16 +1420,27 @@ class UiJobService:
             self._attachment_writers.wait_for(lambda: self._active_attachment_writes == 0)
             managers = list(self._managers.values())
             self._managers.clear()
+            harnesses = list(self._harnesses.values())
+            self._harnesses.clear()
             lock_fd = self._lock_fd
             self._lock_fd = None
         for manager in managers:
             with suppress(Exception):
                 manager.shutdown(wait=True)
+        for harness in harnesses:
+            with suppress(Exception):
+                harness.close()
         if lock_fd is not None:
             with suppress(OSError):
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             with suppress(OSError):
                 os.close(lock_fd)
+
+    @staticmethod
+    def _close_unregistered_harness(harness: Harness | None) -> None:
+        if harness is not None:
+            with suppress(Exception):
+                harness.close()
 
     @contextmanager
     def _attachment_writer(self):
@@ -1759,6 +1771,7 @@ class UiJobService:
         reservation = (
             AttachmentReservation.from_row(self._out_dir, row) if attachments is not None else None
         )
+        harness: Harness | None = None
         try:
             cfg = load_job(self._experiments_dir, safe_job)
             cfg, auto_criteria = apply_auto_criteria(cfg)
@@ -1912,13 +1925,17 @@ class UiJobService:
                         "service is shutting down",
                     )
                 self._managers[run_id] = manager
+                self._harnesses[run_id] = harness
         except PdfAnalysisError as exc:
+            self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
             return exc.status, exc.payload()
         except UiJobApiError as exc:
+            self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
             raise
         except Exception as exc:
+            self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(
                 owner, safe_req, safe_job, "start_preparation_failed"
             )
@@ -1935,7 +1952,9 @@ class UiJobService:
         except Exception as exc:
             with self._lock:
                 self._managers.pop(run_id, None)
+                self._harnesses.pop(run_id, None)
             manager.shutdown(wait=False)
+            self._close_unregistered_harness(harness)
             if reservation is None:
                 self._store.mark_failed_before_start(owner, safe_req, safe_job, "start_failed")
             elif reservation.archive_status() == "absent":

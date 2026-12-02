@@ -340,6 +340,9 @@ def test_experiment_run_injects_providers_only_with_explicit_opt_in(tmp_path, mo
         def create_manager(self, **_kwargs):
             return Manager()
 
+        def close(self):
+            return None
+
     monkeypatch.setattr(run_plan, "Harness", Harness)
     monkeypatch.setattr(
         run_plan, "_run_lifecycle",

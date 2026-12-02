@@ -306,14 +306,18 @@ def main(argv=None):
 
             try:
                 config = HarnessConfig.from_env(provider_file=args.provider_file)
-                result = review_capture_graph(
-                    archive,
-                    OpenAICompatClient(
-                        config.model, capture_transport=config.capture_model_exchanges
-                    ),
-                    run_dir=args.run_dir,
-                    capture_model_exchanges=config.capture_model_exchanges,
+                client = OpenAICompatClient(
+                    config.model, capture_transport=config.capture_model_exchanges
                 )
+                try:
+                    result = review_capture_graph(
+                        archive,
+                        client,
+                        run_dir=args.run_dir,
+                        capture_model_exchanges=config.capture_model_exchanges,
+                    )
+                finally:
+                    client.close()
             except HarnessError:
                 parser.exit(1, "run-db: model-assisted review unavailable\n")
         elif args.command == "events":

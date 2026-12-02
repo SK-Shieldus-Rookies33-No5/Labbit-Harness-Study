@@ -736,3 +736,81 @@ def test_ui_jobs_provider_editor_allows_cache_and_tool_choice_keys(tmp_path):
     assert len(listed) == 1
     assert listed[0]["prompt_cache_key"] == "harness-v1:worker"
     assert listed[0]["supports_tool_choice_none"] is True
+
+
+class _CloseRecorder:
+    def __init__(self):
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def test_openai_compat_client_closes_only_owned_sdk_client(monkeypatch):
+    import openai
+
+    from base_harness.config import ModelConfig
+    from base_harness.model import OpenAICompatClient
+
+    created = []
+
+    class FakeSDK(_CloseRecorder):
+        def __init__(self, **_kwargs):
+            super().__init__()
+            created.append(self)
+
+    monkeypatch.setattr(openai, "OpenAI", FakeSDK)
+    config = ModelConfig(model="m", api_key="k", base_url="https://example.test/v1")
+    owned = OpenAICompatClient(config)
+    owned.close()
+    assert created[0].closed == 1
+
+    injected = _CloseRecorder()
+    OpenAICompatClient(config, client=injected).close()  # type: ignore[arg-type]
+    assert injected.closed == 0
+
+
+def _owned_harness(monkeypatch, tmp_path, base_url):
+    import base_harness.app as app
+    from base_harness.config import ModelConfig
+
+    made = []
+
+    class FakeClient(_CloseRecorder):
+        def __init__(self, *_a, **_k):
+            super().__init__()
+            made.append(self)
+
+    monkeypatch.setattr(app, "OpenAICompatClient", FakeClient)
+    config = HarnessConfig(
+        model=ModelConfig(model="m", api_key="k", base_url=base_url), log_dir=tmp_path
+    )
+    return Harness(config), made
+
+
+def test_harness_owns_and_closes_shared_client_idempotently(monkeypatch, tmp_path):
+    harness, made = _owned_harness(monkeypatch, tmp_path, "https://example.test/v1")
+    assert len(made) == 1
+    harness.close()
+    harness.close()
+    assert made[0].closed == 1
+
+
+def test_harness_closes_separate_planner_client(monkeypatch, tmp_path):
+    harness, made = _owned_harness(monkeypatch, tmp_path, "https://api.openai.com/v1")
+    assert len(made) == 2
+    with harness as entered:
+        assert entered is harness
+    assert [client.closed for client in made] == [1, 1]
+    harness.close()
+    assert [client.closed for client in made] == [1, 1]
+
+
+def test_harness_close_never_touches_injected_model(tmp_path):
+    fake = _CloseRecorder()
+    fake.complete = lambda *a, **k: None  # type: ignore[attr-defined]
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=fake)  # type: ignore[arg-type]
+    harness.close()
+    with harness:
+        pass
+    assert fake.closed == 0
