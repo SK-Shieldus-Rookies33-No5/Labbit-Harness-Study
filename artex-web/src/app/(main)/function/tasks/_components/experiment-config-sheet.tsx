@@ -71,7 +71,7 @@ export function ExperimentConfigSheet({
 }: {
   job?: HarnessJobSummary;
   providers: HarnessProviderSummary[];
-  onSaved: (savedJobId: string) => void;
+  onSaved: (savedJobId: string, apiKey?: string) => void;
   startOpen?: boolean;
 }) {
   const isEdit = Boolean(job);
@@ -83,6 +83,7 @@ export function ExperimentConfigSheet({
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const formId = React.useId();
+  const apiKeyInput = React.useRef<HTMLInputElement>(null);
   const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => selectedScanProfiles(job?.scan_profiles));
   const [scanProfilesTouched, setScanProfilesTouched] = React.useState(false);
 
@@ -285,8 +286,10 @@ export function ExperimentConfigSheet({
         setError(json?.error?.message ?? `저장 실패 (${res.status})`);
         return;
       }
+      const apiKey = apiKeyInput.current?.value || undefined;
+      if (apiKeyInput.current) apiKeyInput.current.value = "";
       setOpen(false);
-      onSaved(jobId);
+      onSaved(jobId, apiKey);
     } catch {
       setError("점검 설정을 저장하지 못했습니다.");
     } finally {
@@ -300,7 +303,10 @@ export function ExperimentConfigSheet({
     | undefined;
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet open={open} onOpenChange={(nextOpen) => {
+      if (!nextOpen && apiKeyInput.current) apiKeyInput.current.value = "";
+      setOpen(nextOpen);
+    }}>
       <SheetTrigger asChild>
         <Button size="sm" variant={isEdit ? "outline" : "default"}>
           {isEdit ? <PencilIcon /> : <PlusIcon />}
@@ -313,7 +319,7 @@ export function ExperimentConfigSheet({
             {isEdit ? `점검 설정 편집 (${job!.job_id})` : "새 점검 설정"}
           </SheetTitle>
           <SheetDescription>
-            대상과 점검 유형을 선택해 저장하세요. 저장 후 작업 화면에서 점검 시작 버튼을 누르면 실행됩니다.
+            대상, 점검 유형, 필요한 경우 API 키를 입력해 저장하세요. 저장 후 점검 시작 버튼을 누르면 실행됩니다.
           </SheetDescription>
         </SheetHeader>
         <form id={formId} onSubmit={save} className="grid gap-4 px-4 py-2">
@@ -349,10 +355,26 @@ export function ExperimentConfigSheet({
                   ))}
                 </NativeSelect>
                 <FieldDescription>
-                  제공자 설정에서 모델과 주소를 선택합니다. API 키는 설정 저장 후 점검을 시작할 때 입력할 수 있습니다.
+                  제공자 설정에서 모델과 주소를 선택합니다.
                 </FieldDescription>
               </Field>
             </div>
+
+            <Field className="rounded-lg border border-primary/40 bg-primary/5 p-3">
+              <FieldLabel htmlFor={`${formId}-api-key`}>LLM API 키 (선택)</FieldLabel>
+              <Input
+                id={`${formId}-api-key`}
+                ref={apiKeyInput}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={4096}
+                placeholder="서버에 키가 설정되어 있으면 비워두세요"
+              />
+              <FieldDescription>
+                이 키는 점검 설정에 저장되지 않고, 설정을 저장한 뒤 이번 실행의 키 입력칸으로 전달됩니다.
+              </FieldDescription>
+            </Field>
 
             <Field>
               <FieldLabel htmlFor={`${formId}-url`}>대상 URL</FieldLabel>

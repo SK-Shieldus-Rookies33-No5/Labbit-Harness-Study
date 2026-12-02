@@ -123,6 +123,7 @@ export function HarnessJobsPanel({
   const [readingAttachments, setReadingAttachments] = React.useState(false);
   const attachmentInput = React.useRef<HTMLInputElement>(null);
   const apiKeyInput = React.useRef<HTMLInputElement>(null);
+  const pendingSheetApiKey = React.useRef<string | null>(null);
   const attachmentRead = React.useRef<symbol | null>(null);
   const startContext = React.useRef<symbol | null>(null);
   const analysis = usePdfAnalysis();
@@ -133,6 +134,7 @@ export function HarnessJobsPanel({
     startContext.current = Symbol();
     const onPageHide = () => {
       startContext.current = null;
+      pendingSheetApiKey.current = null;
       if (apiKeyInput.current) apiKeyInput.current.value = "";
     };
     const onPageShow = () => { startContext.current = Symbol(); };
@@ -140,6 +142,10 @@ export function HarnessJobsPanel({
     window.addEventListener("pageshow", onPageShow);
     clearAnalysis();
     if (apiKeyInput.current) apiKeyInput.current.value = "";
+    if (pendingSheetApiKey.current && apiKeyInput.current) {
+      apiKeyInput.current.value = pendingSheetApiKey.current;
+      pendingSheetApiKey.current = null;
+    }
     setAttachments([]);
     setAttachmentError(null);
     setReadingAttachments(false);
@@ -357,6 +363,13 @@ export function HarnessJobsPanel({
     setFlow((prev) => resetForExplicitNewRun(prev));
   }
 
+  function handleConfigSaved(savedId: string, apiKey?: string) {
+    pendingSheetApiKey.current = savedId === selectedJobId ? null : (apiKey ?? null);
+    if (apiKeyInput.current) apiKeyInput.current.value = apiKey ?? "";
+    setSelectedJobId(savedId);
+    void loadCatalogAndRuns();
+  }
+
   return (
     <div className="flex flex-col gap-4 px-4 lg:px-6">
       <Card>
@@ -371,19 +384,13 @@ export function HarnessJobsPanel({
             <ExperimentConfigSheet
               startOpen={requestedCreate}
               providers={providers}
-              onSaved={(savedId) => {
-                setSelectedJobId(savedId);
-                void loadCatalogAndRuns();
-              }}
+              onSaved={handleConfigSaved}
             />
             {selectedJob && (
               <ExperimentConfigSheet
                 job={selectedJob}
                 providers={providers}
-                onSaved={(savedId) => {
-                  setSelectedJobId(savedId);
-                  void loadCatalogAndRuns();
-                }}
+                onSaved={handleConfigSaved}
               />
             )}
             <Button variant="outline" size="sm" onClick={() => void loadCatalogAndRuns()} disabled={loading}>
@@ -469,12 +476,13 @@ export function HarnessJobsPanel({
               </div>
 
               {selectedJob && (
-                <div className="rounded-md border bg-muted/30 p-3 text-sm grid gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium">{selectedJob.name}</span>
+                <details className="rounded-md border bg-muted/30 p-3 text-sm">
+                  <summary className="flex cursor-pointer flex-wrap items-center gap-2 font-medium">
+                    <span>{selectedJob.name} · 선택한 설정 자세히 보기</span>
                     {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
                     {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
-                  </div>
+                  </summary>
+                  <div className="mt-3 grid gap-2">
                   {selectedJob.scan_profiles == null ? (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <Badge variant="secondary">기존 설정 · 유형 제한 없음</Badge>
@@ -489,7 +497,10 @@ export function HarnessJobsPanel({
                       ))}
                     </div>
                   )}
-                  <p className="text-muted-foreground whitespace-pre-wrap break-words">{selectedJob.objective}</p>
+                  <details className="rounded border px-3 py-2">
+                    <summary className="cursor-pointer font-medium">점검 목표 자세히 보기</summary>
+                    <p className="mt-2 text-muted-foreground whitespace-pre-wrap break-words">{selectedJob.objective}</p>
+                  </details>
                   <dl className="grid grid-cols-1 gap-1 text-xs sm:grid-cols-2">
                     <div>
                       <dt className="font-medium inline">대상 URL: </dt>
@@ -521,7 +532,8 @@ export function HarnessJobsPanel({
                       </div>
                     )}
                   </dl>
-                </div>
+                  </div>
+                </details>
               )}
             </div>
           )}
