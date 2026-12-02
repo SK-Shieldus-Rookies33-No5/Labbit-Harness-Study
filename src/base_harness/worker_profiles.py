@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,7 +18,7 @@ from base_harness.prompts import (
 )
 from base_harness.redaction import private_metadata_is_sensitive
 from base_harness.text_tools import TextTool
-from base_harness.types import REVIEW_PROFILE_ID
+from base_harness.types import REVIEW_PROFILE_ID, WORKER_PROFILE_ID_RE
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[2]
 ROOT = (
@@ -27,7 +26,8 @@ ROOT = (
     if (_SOURCE_ROOT / "profiles" / "workers").is_dir()
     else Path(__file__).resolve().parent / "_assets"
 )
-_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+# Kept as `_ID`: ui_jobs reads `worker_profiles._ID` directly.
+_ID = WORKER_PROFILE_ID_RE
 
 
 @dataclass(frozen=True, slots=True)

@@ -1121,3 +1121,291 @@ def test_run_time_models_backfill_both_roles_in_effective_config(tmp_path, monke
     assert record["provider_selection"] == selections["worker"]
     assert record["provider_file"] == str(worker_file)
     assert record["planner_provider_file"] == str(planner_file)
+
+
+# --------------------------------------------------------------------------- 워커 프로필 provider
+def _prov_file(path: Path, model: str, key_env: str = "PROF_KEY") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "provider-1",
+                "base_url": "https://provider.example.invalid/v1",
+                "model": model,
+                "api_key_env": key_env,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _isolate_env(tmp_path, monkeypatch):
+    for name in ("LLM_PROVIDER_FILE", "LLM_PLANNER_PROVIDER_FILE", "LLM_WORKER_PROVIDER_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+def _profile_cfg(tmp_path, profiles, name="pf.json", **extra):
+    data = mutated(worker_profile_provider_files=profiles, **extra)
+    return load_experiment(write(tmp_path, data, name))
+
+
+def test_p2_t6_worker_profile_provider_files_schema(tmp_path):
+    cfg = _profile_cfg(tmp_path, {"sqli_proof": "sub/p.json", "general": "/abs/g.json"})
+    assert cfg.worker_profile_provider_files["sqli_proof"] == (tmp_path / "sub/p.json").resolve()
+    assert cfg.worker_profile_provider_files["general"] == Path("/abs/g.json")
+    assert cfg.to_dict()["worker_profile_provider_files"] == {
+        "general": "/abs/g.json",
+        "sqli_proof": str((tmp_path / "sub/p.json").resolve()),
+    }
+    empty = _profile_cfg(tmp_path, {}, "empty.json")
+    assert not empty.worker_profile_provider_files
+    assert "worker_profile_provider_files" not in empty.to_dict()
+    too_many = {f"p{i}": "x.json" for i in range(33)}
+    long_key = "k" * 100 + "!"
+    cases = [
+        ([], "must be an object"),
+        ("x.json", "must be an object"),
+        (too_many, "at most 32"),
+        ({"reporting_audit": "x.json"}, "reserved"),
+        ({"bad key": "x.json"}, "invalid worker profile id"),
+        ({"": "x.json"}, "invalid worker profile id"),
+        ({long_key: "x.json"}, "invalid worker profile id"),
+        ({"sqli_proof": ""}, "worker_profile_provider_files.sqli_proof"),
+        ({"sqli_proof": "   "}, "worker_profile_provider_files.sqli_proof"),
+        ({"sqli_proof": 5}, "worker_profile_provider_files.sqli_proof"),
+    ]
+    for index, (value, needle) in enumerate(cases):
+        with pytest.raises(ExperimentError, match=needle) as caught:
+            _profile_cfg(tmp_path, value, f"bad{index}.json")
+        assert "$.worker_profile_provider_files" in str(caught.value)
+        assert long_key not in str(caught.value)
+
+
+def test_p2_t7_cli_override_invalidates_profile_map_and_never_opens_files(
+    tmp_path, monkeypatch, capsys
+):
+    _isolate_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("PROF_KEY", raising=False)
+    prof = _prov_file(tmp_path / "prof.json", "prof-m")  # api key env never set
+    cfg = _profile_cfg(tmp_path, {"sqli_proof": str(prof)})
+    cli = tmp_path / "cli.json"
+    for flags, notice in (
+        ({"provider_file": cli}, "--provider-file overrides"),
+        ({"worker_provider_file": cli}, "--worker-provider-file overrides"),
+    ):
+        calls = _capture_from_env(monkeypatch)
+        with pytest.raises(ConfigError):
+            run_experiment(cfg, **flags)
+        assert all("worker_profile_provider_files" not in call for call in calls)
+        err = capsys.readouterr().err
+        assert err.count("worker_profile_provider_files") == 1
+        assert notice in err
+        record = exp.effective_config(cfg, **flags)
+        assert record["worker_profile_provider_files"] == {}
+        assert record["worker_profile_provider_overridden_by_cli"] == ["sqli_proof"]
+    # 비활성 프로필은 파일을 열지 않고 키도 요구하지 않는다(실제 from_env).
+    monkeypatch.undo()
+    _isolate_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("PROF_KEY", raising=False)
+    monkeypatch.setenv("CLI_KEY", "k")
+    cli_file = _prov_file(tmp_path / "cli2.json", "cli-m", "CLI_KEY")
+    config = exp.harness_config_for_selections(
+        exp.resolve_provider_selections(cfg, provider_file=cli_file)
+    )
+    assert config.model.model == "cli-m" and not config.worker_profile_models
+
+
+def test_p2_t8_profile_map_without_default_worker_provider_is_role_worker_error(
+    tmp_path, monkeypatch
+):
+    from base_harness.config import RoleProviderConfigError
+
+    _isolate_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PROF_KEY", "k")
+    planner = _prov_file(tmp_path / "pl.json", "pl-m")
+    prof = _prov_file(tmp_path / "prof.json", "prof-m")
+    cfg = load_experiment(
+        write(
+            tmp_path,
+            {
+                **{k: v for k, v in mutated().items() if k != "provider_file"},
+                "planner_provider_file": str(planner),
+                "worker_profile_provider_files": {"sqli_proof": str(prof)},
+            },
+            "t8.json",
+        )
+    )
+    with pytest.raises(RoleProviderConfigError) as caught:
+        run_experiment(cfg, out_dir=tmp_path / "o")
+    assert caught.value.role == "worker"
+    assert not (tmp_path / "o").exists()
+
+
+def test_p2_t9_effective_config_is_offline_and_backfills_profile_models(tmp_path, monkeypatch):
+    _isolate_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("LLM_API_KEY", "super-secret-key-value")
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    gone = tmp_path / "gone.json"
+    cfg = _profile_cfg(tmp_path, {"sqli_proof": str(broken), "general": str(gone)})
+    data = exp.effective_config(cfg)
+    entries = data["worker_profile_provider_selections"]
+    assert set(entries) == {"general", "sqli_proof"}
+    for entry in entries.values():
+        assert set(entry) == {"source", "file", "exists", "note"}
+    assert entries["sqli_proof"]["exists"] is True and entries["general"]["exists"] is False
+    assert data["worker_profile_provider_overridden_by_cli"] == []
+    text = json.dumps({k: data[k] for k in data if k.startswith("worker_profile_")})
+    for forbidden in ("base_url", "api_key_env", "api_key", "super-secret-key-value"):
+        assert forbidden not in text
+    assert exp.main(["check", str(tmp_path / "pf.json")]) == 0
+
+    sqli_file = tmp_path / "sqli.json"
+    base_config = HarnessConfig(
+        model=ModelConfig(model="worker-m", provider_file=str(tmp_path / "w.json")),
+        worker_profile_models={
+            "sqli_proof": ModelConfig(model="sqli-m", provider_file=str(sqli_file))
+        },
+    )
+    monkeypatch.setattr(
+        exp.HarnessConfig, "from_env", classmethod(lambda cls, *a, **k: base_config)
+    )
+
+    def stop(*a, **k):
+        raise _FromEnvStop
+
+    monkeypatch.setattr(exp, "Harness", stop)
+    cfg = _profile_cfg(tmp_path, {"sqli_proof": str(sqli_file)}, "run.json")
+    with pytest.raises(_FromEnvStop):
+        run_experiment(cfg, out_dir=tmp_path / "o")
+    (record_path,) = (tmp_path / "o").glob(f"*/{exp.EFFECTIVE_CONFIG_NAME}")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["worker_profile_provider_selections"]["sqli_proof"]["model"] == "sqli-m"
+    assert record["worker_profile_provider_files"] == {"sqli_proof": str(sqli_file)}
+
+
+def test_p2_t10_unknown_profile_passes_load_and_check_but_run_is_rejected(
+    tmp_path, monkeypatch
+):
+    cfg = _profile_cfg(tmp_path, {"sqli_prof": str(tmp_path / "x.json")})
+    assert exp.main(["check", str(tmp_path / "pf.json")]) == 0
+    calls = _capture_from_env(monkeypatch)
+    out = tmp_path / "never"
+    with pytest.raises(ExperimentError, match="unknown worker profile id.*sqli_prof"):
+        run_experiment(cfg, model=Scripted(), out_dir=out)
+    with pytest.raises(ExperimentError, match="unknown worker profile id"):
+        run_experiment(cfg, out_dir=out)
+    assert not out.exists()
+    assert calls == []
+    code = exp.main(["run", str(tmp_path / "pf.json"), "--out-dir", str(out)])
+    assert code == exp.CONFIG_ERROR_EXIT
+    assert not out.exists()
+
+
+def test_p2_t11_profile_models_do_not_leak_into_metadata_or_planner_messages(
+    tmp_path, monkeypatch
+):
+    from base_harness import worker_profiles
+
+    seen: list[str] = []
+
+    class Capturing(Scripted):
+        def complete(self, messages, tools):
+            seen.extend(item.content for item in messages)
+            return super().complete(messages, tools)
+
+    digest_before = worker_profiles.load_snapshot().digest
+    secret = _prov_file(tmp_path / "s.json", "secret-model-x")
+    cfg = _profile_cfg(tmp_path, {"sqli_proof": str(secret)})
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Capturing(), out_dir=tmp_path / "o"
+    )
+    archived = RunDB(result.run_dir / "run.sqlite3")
+    metadata = json.loads(archived.report(result.run_id, "json"))["objective"]["metadata"]
+    blob = json.dumps(metadata) + "\n".join(seen)
+    for needle in ("secret-model-x", "provider.example", "worker_profile_models"):
+        assert needle not in blob
+    assert worker_profiles.load_snapshot().digest == digest_before
+
+
+def test_p2_t22_copy_of_worker_provider_file_keeps_its_own_path(tmp_path, monkeypatch):
+    _isolate_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PROF_KEY", "k")
+    worker = _prov_file(tmp_path / "w.json", "same-m")
+    copy_path = tmp_path / "copy.json"
+    copy_path.write_bytes(worker.read_bytes())
+    cfg = _profile_cfg(tmp_path, {"sqli_proof": str(copy_path)}, provider_file=str(worker))
+    base_config = exp.harness_config_for_selections(exp.resolve_provider_selections(cfg))
+    assert base_config.worker_profile_models["sqli_proof"].provider_file == str(copy_path)
+    record = exp.effective_config(cfg)
+    exp.backfill_provider_models(record, base_config)
+    assert record["worker_profile_provider_selections"]["sqli_proof"]["file"] == str(copy_path)
+    assert record["worker_profile_provider_files"] == {"sqli_proof": str(copy_path)}
+
+
+def test_p2_t23_typo_profile_with_file_identical_to_worker_is_rejected(tmp_path, monkeypatch):
+    _isolate_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PROF_KEY", "k")
+    worker = _prov_file(tmp_path / "w.json", "same-m")
+    cfg = _profile_cfg(tmp_path, {"sqli_prof": str(worker)}, provider_file=str(worker))
+    with pytest.raises(ExperimentError, match="sqli_prof"):
+        run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "o")
+    assert not (tmp_path / "o").exists()
+
+
+def test_p2_t26_cli_worker_override_records_overridden_ids(tmp_path, monkeypatch, capsys):
+    _isolate_env(tmp_path, monkeypatch)
+    cfg = _profile_cfg(
+        tmp_path, {"sqli_proof": str(tmp_path / "a.json"), "general": str(tmp_path / "b.json")}
+    )
+    w = tmp_path / "W.json"
+    both = exp.effective_config(cfg, worker_provider_file=w)
+    assert both["worker_profile_provider_overridden_by_cli"] == ["general", "sqli_proof"]
+    assert both["worker_profile_provider_files"] == {}
+    assert str(tmp_path / "a.json") not in json.dumps(both["worker_profile_provider_selections"])
+    assert "b.json" not in json.dumps(
+        {k: v for k, v in both.items() if k.startswith("worker_profile_provider_")}
+    )
+    planner_only = exp.effective_config(cfg, planner_provider_file=tmp_path / "P.json")
+    assert planner_only["worker_profile_provider_overridden_by_cli"] == []
+    assert set(planner_only["worker_profile_provider_files"]) == {"general", "sqli_proof"}
+    _capture_from_env(monkeypatch)
+    capsys.readouterr()
+    with pytest.raises(ConfigError):
+        run_experiment(cfg, provider_file=w, worker_provider_file=w)
+    err = capsys.readouterr().err
+    assert err.count("worker_profile_provider_files") == 1
+    assert "--worker-provider-file overrides worker_profile_provider_files" in err
+
+
+def test_p2_t28_check_warns_on_unknown_profile_without_changing_output(
+    tmp_path, monkeypatch, capsys
+):
+    from base_harness import worker_profiles
+
+    unknown = mutated(worker_profile_provider_files={"sqli_prof": "x.json"})
+    cfg_path = write(tmp_path, unknown, "u.json")
+    assert exp.main(["check", str(cfg_path)]) == 0
+    captured = capsys.readouterr()
+    warnings = [line for line in captured.err.splitlines() if line.strip()]
+    assert warnings == [
+        "run-plan: warning: unknown worker profile id(s): sqli_prof (run will be rejected)"
+    ]
+    stdout = json.loads(captured.out)
+    assert "sqli_prof" in stdout["worker_profile_provider_files"]
+    # 프로필 맵이 없으면 스냅샷을 읽지 않는다.
+    def boom(**kwargs):
+        raise AssertionError("load_snapshot must not be called")
+
+    monkeypatch.setattr(worker_profiles, "load_snapshot", boom)
+    assert exp.main(["check", str(write(tmp_path, BASE, "plain.json"))]) == 0
+    assert capsys.readouterr().err == ""
+    # 스냅샷 로드 실패도 경고만 낸다.
+    def broken(**kwargs):
+        raise ValueError("bad snapshot")
+
+    monkeypatch.setattr(worker_profiles, "load_snapshot", broken)
+    assert exp.main(["check", str(cfg_path)]) == 0
+    assert "run-plan: warning: cannot load worker profiles" in capsys.readouterr().err

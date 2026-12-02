@@ -23,6 +23,7 @@ from pathlib import Path
 from secrets import token_bytes
 from threading import Condition, Lock, RLock
 from time import monotonic
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
@@ -32,7 +33,7 @@ from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
-from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfig
+from base_harness.config import Approval, HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.engine.runtime import _ReviewedPermission
@@ -191,6 +192,7 @@ from base_harness.types import (
     MUTATING_PERMISSION_TOOLS,
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
+    WORKER_PROFILE_ID_RE,
     BolaApiCandidate,
     BolaJsCapture,
     BolaPostVerification,
@@ -1102,7 +1104,8 @@ class Harness:
         self._active_captures: list[ExchangeCapture] = []
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
-        # An injected `model` serves both roles and `config.planner_model` is ignored.
+        # An injected `model` serves both roles and `config.planner_model` AND
+        # `config.worker_profile_models` are ignored (no client is created for profiles).
         # Otherwise the worker uses `config.model` and the planner uses
         # `config.effective_planner_model` (a separate client when it differs).
         self._model = model if model is not None else OpenAICompatClient(
@@ -1126,8 +1129,26 @@ class Harness:
                     **({"response_format": {"type": "json_object"}} if needs_json else {}),
                 )
             )
-        self._owned_clients: tuple[OpenAICompatClient, ...] = (
-            tuple(dict.fromkeys((self._model, self._planner_model))) if model is None else ()
+        profile_clients: dict[str, ModelClient] = {}
+        if model is None:
+            # Invariant: all clients in worker_pool are created without response_format;
+            # never add planner-only clients (a JSON-format planner client must not serve workers).
+            worker_pool: dict[ModelConfig, ModelClient] = {config.model: self._model}
+            for profile_id, profile_cfg in config.worker_profile_models.items():
+                client = worker_pool.get(profile_cfg)
+                if client is None:
+                    client = OpenAICompatClient(
+                        profile_cfg, capture_transport=config.capture_model_exchanges
+                    )
+                    worker_pool[profile_cfg] = client
+                profile_clients[profile_id] = client
+        self._worker_profile_models: Mapping[str, ModelClient] = MappingProxyType(profile_clients)
+        # Only clients this harness created are closed; injected models are never owned.
+        self._owned_clients: tuple[ModelClient, ...] = (
+            tuple(dict.fromkeys(
+                (self._model, self._planner_model, *self._worker_profile_models.values())
+            ))
+            if model is None else ()
         )
         self._store = (
             store
@@ -1327,16 +1348,22 @@ class Harness:
         scan_check: str = "",
         scan_target: str = "",
         exchange_dir: Path | None = None,
+        model: ModelClient | None = None,
+        extra_key_models: Sequence[ModelClient] = (),
     ) -> RunOutput:
         out_dir = out_dir if out_dir is not None else self._config.log_dir
         effective_run_id = run_id if run_id is not None else uuid4().hex
-        model = self._model
+        model = model if model is not None else self._model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges,
             exchange_dir if exchange_dir is not None else out_dir / effective_run_id,
             model,
+            *extra_key_models,
         )
         self._bind_literal_capture(capture)
+        # Bind the extra models too so every provider key of the run is masked.
+        for extra in extra_key_models:
+            ExchangeCapture.bind(extra, capture)
         model = ExchangeCapture.bind(model, capture)
         active_store = store if store is not None else self._store
         active_observations = observations if observations is not None else self._xss_observations
@@ -1416,13 +1443,47 @@ class Harness:
         *,
         limits: PlannerLimits | None = None,
         out_dir: Path | None = None,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> PlanOutput:
         """Validate every task first, then stop on the first incomplete task loop."""
         directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
-        return self._run_plan(plan, limits, directory)
+        return self._run_plan(
+            plan, limits, directory, worker_profile_models=worker_profile_models
+        )
 
-    def _run_plan(self, plan: Plan, limits: PlannerLimits | None, directory: Path) -> PlanOutput:
+    def _effective_profile_models(
+        self, worker_profile_models: Mapping[str, ModelClient] | None
+    ) -> dict[str, ModelClient]:
+        merged = dict(self._worker_profile_models)
+        merged.update(worker_profile_models or {})
+        return merged
+
+    @staticmethod
+    def _require_known_profiles(
+        profile_models: Mapping[str, ModelClient], snapshot: CapabilitySnapshot
+    ) -> None:
+        bad = sorted(
+            pid for pid in profile_models
+            if not isinstance(pid, str)
+            or not WORKER_PROFILE_ID_RE.fullmatch(pid)
+            or pid == REVIEW_PROFILE_ID
+            or pid not in snapshot.profiles
+        )
+        if bad:
+            raise ValueError(f"unknown worker profile model ids: {', '.join(map(str, bad))}")
+
+    def _run_plan(
+        self,
+        plan: Plan,
+        limits: PlannerLimits | None,
+        directory: Path,
+        *,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
+    ) -> PlanOutput:
         snapshot = worker_profiles.load_snapshot()
+        profile_models = self._effective_profile_models(worker_profile_models)
+        self._require_known_profiles(profile_models, snapshot)
+        extra_key_models = tuple(dict.fromkeys((self._model, *profile_models.values())))
         plan = Planner(
             self._model,
             self._registry,
@@ -1449,6 +1510,8 @@ class Harness:
                 catalog=catalog,
                 executor=executor,
                 capability_digest=snapshot.digest,
+                model=profile_models.get(task.profile_id, self._model),
+                extra_key_models=extra_key_models,
                 limits=replace(
                     self._config.loop, max_steps=task.max_steps, max_tool_calls=task.max_tool_calls
                 ),
@@ -1473,13 +1536,20 @@ class Harness:
         planner_model: ModelClient | None = None,
         limits: PlannerLimits | None = None,
         out_dir: Path | None = None,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> PlanOutput:
         """Plan and execute independent tasks with the existing policy-protected AgentLoop."""
-        if self._config.capture_model_exchanges and not ExchangeCapture.supports(self._model):
+        profile_models = self._effective_profile_models(worker_profile_models)
+        # Fail before spending a planner call (the plan stage itself creates run files).
+        if profile_models:
+            self._require_known_profiles(profile_models, worker_profiles.load_snapshot())
+        if self._config.capture_model_exchanges and not all(
+            ExchangeCapture.supports(m) for m in (self._model, *profile_models.values())
+        ):
             raise ModelExchangeCaptureError()
         directory = (out_dir if out_dir is not None else self._config.log_dir) / uuid4().hex
         plan = self.plan(objective, planner_model=planner_model, limits=limits, run_dir=directory)
-        return self._run_plan(plan, limits, directory)
+        return self._run_plan(plan, limits, directory, worker_profile_models=worker_profile_models)
 
     def run_scan(
         self, requests: Sequence[ScanRequest], *, out_dir: Path | None = None
@@ -1562,9 +1632,13 @@ class Harness:
         exporter: RunExporter | None = None,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> EngineRunResult:
         """Run iterative Planner -> Intent Workers -> State Feedback -> Planner exploration."""
         snapshot = worker_profiles.load_snapshot()
+        self._require_known_profiles(
+            self._effective_profile_models(worker_profile_models), snapshot
+        )
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         _scoped_policy(self._config.policy, objective_spec.scope)
         run_id = uuid4().hex
@@ -1587,6 +1661,7 @@ class Harness:
             exporter=exporter,
             use_http_proxy=use_http_proxy,
             proxy_config=proxy_config,
+            worker_profile_models=worker_profile_models,
         )
         reports = {}
         result = engine.run(
@@ -1596,7 +1671,10 @@ class Harness:
                 _write_engine_reports(
                     r,
                     run_dir,
-                    provider_keys=self._provider_keys(planner_model) + self._literal_secrets(),
+                    provider_keys=(
+                        self._provider_keys(planner_model, worker_profile_models)
+                        + self._literal_secrets()
+                    ),
                 )
             ),
             run_id=run_id,
@@ -1605,12 +1683,22 @@ class Harness:
         )
         return replace(result, events_path=str(events_path), reports=reports)
 
-    def _provider_keys(self, planner_model: ModelClient | None) -> tuple[str, ...]:
+    def _provider_keys(
+        self,
+        planner_model: ModelClient | None,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
+    ) -> tuple[str, ...]:
         if not self._config.capture_model_exchanges:
             return ()
         return tuple({
             model.exchange_api_key
-            for model in (self._model, self._planner_model, planner_model)
+            for model in (
+                self._model,
+                self._planner_model,
+                planner_model,
+                *self._worker_profile_models.values(),
+                *(worker_profile_models or {}).values(),
+            )
             if type(model) is OpenAICompatClient and model.can_capture_exchanges
         })
 
@@ -1626,6 +1714,7 @@ class Harness:
         proxy_config: ProxyConfig | None = None,
         permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
         permission_approval_mode: str = "interactive",
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> RunManager:
         """Create a framework-independent RunManager for concurrent UI/service lifecycle control."""
         base_dir = out_dir if out_dir is not None else self._config.log_dir
@@ -1651,6 +1740,7 @@ class Harness:
                 exporter=exporter,
                 use_http_proxy=use_http_proxy,
                 proxy_config=proxy_config,
+                worker_profile_models=worker_profile_models,
                 permission_reviewer=permission_reviewer,
                 permission_approval_mode=permission_approval_mode,
                 register_cleanup=register_cleanup,
@@ -1661,7 +1751,10 @@ class Harness:
             events_path = str(run_dir / NAME)
             reports = _write_engine_reports(
                 result, run_dir, events_path=events_path,
-                provider_keys=self._provider_keys(planner_model) + self._literal_secrets(),
+                provider_keys=(
+                    self._provider_keys(planner_model, worker_profile_models)
+                    + self._literal_secrets()
+                ),
             )
             return reports, events_path
 
@@ -1872,15 +1965,31 @@ class Harness:
         register_cleanup: Callable[[Path, Callable[[], None]], None] | None = None,
         pop_cleanup: Callable[[Path], None] | None = None,
         snapshot: CapabilitySnapshot | None = None,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> ExplorationEngine:
         snapshot = snapshot or worker_profiles.load_snapshot()
+        profile_models = self._effective_profile_models(worker_profile_models)
+        self._require_known_profiles(profile_models, snapshot)
         planning_model = planner_model if planner_model is not None else self._planner_model
+        unique_profile_clients = tuple(dict.fromkeys(profile_models.values()))
         capture = ExchangeCapture.for_models(
-            self._config.capture_model_exchanges, run_dir, planning_model, self._model
+            self._config.capture_model_exchanges, run_dir, planning_model, self._model,
+            *unique_profile_clients,
         )
         self._bind_literal_capture(capture)
+        # capture.keys is a tuple snapshot taken at worker construction, so every client
+        # must be bound (registering its key) BEFORE _LoopIntentWorker is constructed.
         planning_model = ExchangeCapture.bind(planning_model, capture)
-        worker_model = ExchangeCapture.bind(self._model, capture)
+        bound_cache: dict[int, ModelClient] = {}
+
+        def bind_once(client: ModelClient) -> ModelClient:
+            bound = bound_cache.get(id(client))
+            if bound is None:
+                bound = bound_cache[id(client)] = ExchangeCapture.bind(client, capture)
+            return bound
+
+        worker_model = bind_once(self._model)
+        bound_profile_models = {pid: bind_once(c) for pid, c in profile_models.items()}
         effective_proxy = (
             self._use_http_proxy
             if use_http_proxy is None
@@ -2416,6 +2525,7 @@ class Harness:
                 trusted_file_download_verifiers=False,
                 provider_keys=capture.keys if capture is not None else (),
                 extra_secrets=self._literal_secrets,
+                worker_profile_models=bound_profile_models,
             )
             return _ResourceScopedEngine(
                 planner=planner,
@@ -2894,6 +3004,7 @@ class Harness:
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
             extra_secrets=self._literal_secrets,
+            worker_profile_models=bound_profile_models,
             observed_post_registry=run_post_registry,
             observed_post_gate=run_post_gate,
             bola_list_registry=run_list_registry,
@@ -3714,6 +3825,7 @@ class _LoopIntentWorker:
         bola_discovery_registry: AccountDiscoverySeedRegistry | None = None,
         bola_read_gate: BolaReadGate | None = None,
         system_prompt: str | None = None,
+        worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> None:
         # `system_prompt` keeps its historical name; it is an override of the static layers.
         self._snapshot = snapshot
@@ -3721,6 +3833,7 @@ class _LoopIntentWorker:
         self._candidate_policy = candidate_policy
         self._private_sqlmap_tool = private_sqlmap_tool
         self._model = model
+        self._worker_profile_models = dict(worker_profile_models or {})
         self._registry = registry
         self._executor = executor
         self._store = store
@@ -3834,7 +3947,8 @@ class _LoopIntentWorker:
         log_path = worker_dir / f"{worker_run_id}.events.jsonl"
 
         definition = self._snapshot.profiles[intent.profile_id]
-        profile = WorkerProfile.general(model=self._model, intent=intent, limits=self._config.loop)
+        intent_model = self._worker_profile_models.get(intent.profile_id, self._model)
+        profile = WorkerProfile.general(model=intent_model, intent=intent, limits=self._config.loop)
         catalog, executor = _task_tooling(
             self._snapshot,
             definition,

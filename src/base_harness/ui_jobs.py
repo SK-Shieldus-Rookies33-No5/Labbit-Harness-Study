@@ -76,6 +76,7 @@ from base_harness.run_plan import (
     harness_config_for_selections,
     load_experiment,
     resolve_provider_selections,
+    unknown_worker_profile_ids,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
@@ -87,6 +88,7 @@ from base_harness.types import (
     ObjectiveOutcome,
     ObjectiveSpec,
     REVIEW_PROFILE_ID,
+    WORKER_PROFILE_ID_RE,
     RunLifecycleStatus,
     RunSnapshot,
     ScopeSpec,
@@ -690,6 +692,62 @@ def _resolve_ui_provider_relpath(
     return os.path.relpath(prov_path, exp_root)
 
 
+def _resolve_worker_profile_provider_files(
+    providers_dir: Path, exp_root: Path, raw: Any
+) -> dict[str, str]:
+    """`worker_profile_provider_ids` 입력을 검증해 `{profile_id: 상대경로}`로 바꾼다."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_job_config",
+            "worker_profile_provider_ids must be an object",
+        )
+    # 빈 값은 키 검증 전에 제거한다(삭제된 프로필 정리 허용).
+    active = {
+        key: value
+        for key, value in raw.items()
+        if not (value is None or (isinstance(value, str) and not value.strip()))
+    }
+    if len(active) > 32:
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST,
+            "invalid_job_config",
+            "worker_profile_provider_ids must contain at most 32 entries",
+        )
+    if not active:
+        return {}
+    try:
+        known = worker_profiles.load_snapshot().profiles
+    except (OSError, ValueError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            "invalid_worker_profiles",
+            "Worker profile configuration could not be loaded.",
+        ) from exc
+    out: dict[str, str] = {}
+    for pid, raw_prov_id in active.items():
+        shown = sanitize_output_text(str(pid)[:64])
+        if not (
+            isinstance(pid, str)
+            and WORKER_PROFILE_ID_RE.fullmatch(pid)
+            and pid != REVIEW_PROFILE_ID
+            and pid in known
+        ):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_job_config",
+                f"invalid worker profile id in worker_profile_provider_ids: {shown}",
+            )
+        relpath = _resolve_ui_provider_relpath(
+            providers_dir, exp_root, raw_prov_id, f"worker_profile_provider_ids[{pid}]"
+        )
+        if relpath is not None:
+            out[pid] = relpath
+    return dict(sorted(out.items()))
+
+
 def delete_provider(providers_dir: Path, provider_id: str) -> None:
     safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
     root = providers_dir.resolve()
@@ -716,7 +774,7 @@ def public_job_summary(
         return None
 
     def _resolved_summary(role: str) -> dict[str, Any]:
-        source, path = resolved_selections[role]
+        source, path = getattr(resolved_selections, role)
         return {
             "source": source,
             "file_name": path.name if path else None,
@@ -771,6 +829,21 @@ def public_job_summary(
             "name": sanitize_output_text(cfg.auth_header.name),
             "value_env": sanitize_output_text(cfg.auth_header.value_env),
         }
+    # 프로필 ID(session_fixation 등)가 마스킹되지 않도록 sanitize 이후에 주입한다.
+    declared_ids: dict[str, str] = {}
+    for pid, declared_path in cfg.worker_profile_provider_files.items():
+        declared = _declared_id(declared_path)
+        if declared is not None:
+            declared_ids[pid] = declared
+    sanitized["worker_profile_provider_ids"] = declared_ids
+    sanitized["worker_profile_providers"] = {
+        pid: {
+            "source": source,
+            "file_name": sanitize_output_text(path.name),
+            "exists": path.is_file(),
+        }
+        for pid, (source, path) in resolved_selections.worker_profiles.items()
+    }
     return sanitized
 
 
@@ -813,6 +886,7 @@ def save_job(
         "criteria",
         "auto_criteria",
         "private_tools",
+        "worker_profile_provider_ids",
     }
     unknown = sorted(set(payload) - allowed_top)
     if unknown:
@@ -850,6 +924,12 @@ def save_job(
         )
         if relpath is not None:
             doc[field.replace("_id", "_file")] = relpath
+
+    profile_files = _resolve_worker_profile_provider_files(
+        providers_dir, exp_root, payload.get("worker_profile_provider_ids")
+    )
+    if profile_files:
+        doc["worker_profile_provider_files"] = profile_files
 
     raw_out = payload.get("output_subdir")
     if isinstance(raw_out, str) and raw_out.strip():
@@ -1845,23 +1925,43 @@ class UiJobService:
             if attachments is not None and attachments.pdf_ids:
                 self._pdf_parser.validate(attachments.pins[key] for key in attachments.pdf_ids)
 
+            selections = resolve_provider_selections(cfg)
+            try:
+                unknown_profiles = unknown_worker_profile_ids(selections)
+            except (OSError, ValueError) as exc:
+                raise UiJobApiError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "invalid_worker_profiles",
+                    "Worker profile configuration could not be loaded.",
+                ) from exc
+            if unknown_profiles:
+                names = ", ".join(sanitize_output_text(p[:64]) for p in unknown_profiles)
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_job_config",
+                    f"unknown worker profile id(s) in worker_profile_provider_files: {names}",
+                )
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
                 base_config = (
                     HarnessConfig()
                     if model is not None
-                    else harness_config_for_selections(resolve_provider_selections(cfg))
+                    else harness_config_for_selections(selections)
                 )
             except ConfigError as exc:
-                failed_role = (
-                    exc.role if isinstance(exc, RoleProviderConfigError) else None
-                )
+                failed_role = exc.role if isinstance(exc, RoleProviderConfigError) else None
+                profile_id = exc.profile_id if isinstance(exc, RoleProviderConfigError) else None
+                if failed_role in ("planner", "worker"):
+                    message = f"{failed_role} provider configuration is invalid or unavailable"
+                elif failed_role == "worker_profile" and profile_id:
+                    message = (
+                        f"worker profile '{sanitize_output_text(profile_id[:64])}' "
+                        "provider configuration is invalid or unavailable"
+                    )
+                else:
+                    message = "provider configuration is invalid or unavailable"
                 raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST,
-                    "provider_config_error",
-                    f"{failed_role} provider configuration is invalid or unavailable"
-                    if failed_role in ("planner", "worker")
-                    else "provider configuration is invalid or unavailable",
+                    HTTPStatus.BAD_REQUEST, "provider_config_error", message
                 ) from exc
 
             worker_auth = _prepare_worker_auth(cfg)

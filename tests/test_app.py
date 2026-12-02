@@ -3,6 +3,7 @@
 import json
 
 import httpx
+import pytest
 
 from base_harness.app import Harness
 from base_harness.audit import read_events
@@ -940,3 +941,203 @@ def test_split_harness_routes_planner_and_worker_to_their_own_clients(monkeypatc
     assert harness._model is worker and harness._planner_model is planner
     harness.close()
     assert [client.closed for client in built] == [1, 1]
+
+
+# --- per-worker-profile model routing (Phase 2) ------------------------------------------
+
+
+def _profile_cfg(name, base_url=OTHER_URL, key="k"):
+    from base_harness.config import ModelConfig
+
+    return ModelConfig(model=name, api_key=key, base_url=base_url)
+
+
+def _fake_clients(monkeypatch):
+    import base_harness.app as app
+
+    made = []
+
+    class FakeClient(_CloseRecorder):
+        def __init__(self, config, **kwargs):
+            super().__init__()
+            self.config = config
+            self.kwargs = kwargs
+            made.append(self)
+
+    monkeypatch.setattr(app, "OpenAICompatClient", FakeClient)
+    return made
+
+
+def _profile_harness(tmp_path, planner=None, profiles=None, worker=None):
+    config = HarnessConfig(
+        model=worker or _profile_cfg("worker-m"),
+        planner_model=planner,
+        worker_profile_models=profiles or {},
+        log_dir=tmp_path,
+        capture_model_exchanges=False,
+    )
+    return Harness(config)
+
+
+def test_profile_clients_are_deduplicated_and_all_closed(monkeypatch, tmp_path):
+    made = _fake_clients(monkeypatch)
+    shared = _profile_cfg("shared-m")
+    harness = _profile_harness(
+        tmp_path,
+        profiles={
+            "sqli_proof": shared,
+            "document_summary": shared,
+            "general": _profile_cfg("worker-m"),
+        },
+    )
+    models = harness._worker_profile_models
+    assert models["sqli_proof"] is models["document_summary"]
+    assert models["general"] is harness._model  # equals config.model -> shares the worker client
+    assert len(made) == 2  # worker + one shared profile client
+    harness.close()
+    assert [c.closed for c in made] == [1, 1]
+
+
+def test_openai_planner_client_is_never_reused_by_profile(monkeypatch, tmp_path):
+    made = _fake_clients(monkeypatch)
+    planner = _profile_cfg("planner-m", OPENAI_URL)
+    harness = _profile_harness(tmp_path, planner=planner, profiles={"general": planner})
+    profile_client = harness._worker_profile_models["general"]
+    assert profile_client is not harness._planner_model
+    assert "response_format" not in profile_client.kwargs
+    assert harness._planner_model.kwargs["response_format"] == {"type": "json_object"}
+    assert len(made) == 3
+    harness.close()
+    assert [c.closed for c in made] == [1, 1, 1]
+
+
+def test_non_openai_planner_client_is_never_reused_by_profile(monkeypatch, tmp_path):
+    made = _fake_clients(monkeypatch)
+    planner = _profile_cfg("planner-m", OTHER_URL)
+    harness = _profile_harness(tmp_path, planner=planner, profiles={"general": planner})
+    assert harness._worker_profile_models["general"] is not harness._planner_model
+    assert harness._worker_profile_models["general"] is not harness._model
+    assert len(made) == 3
+    harness.close()
+    assert [c.closed for c in made] == [1, 1, 1]
+
+
+def test_injected_model_ignores_worker_profile_models(monkeypatch, tmp_path):
+    import base_harness.app as app
+
+    def boom(*_a, **_k):
+        raise AssertionError("OpenAICompatClient must not be constructed")
+
+    monkeypatch.setattr(app, "OpenAICompatClient", boom)
+    config = HarnessConfig(
+        worker_profile_models={"sqli_proof": _profile_cfg("p")},
+        planner_model=_profile_cfg("pl", OPENAI_URL),
+        log_dir=tmp_path,
+    )
+    fake = ScriptedClient([])
+    harness = Harness(config, model=fake)
+    assert dict(harness._worker_profile_models) == {}
+    assert harness._owned_clients == ()
+    harness.close()
+
+
+def test_no_response_format_client_serves_workers(monkeypatch, tmp_path):
+    made = _fake_clients(monkeypatch)
+    planner = _profile_cfg("planner-m", OPENAI_URL)
+    harness = _profile_harness(
+        tmp_path,
+        planner=planner,
+        profiles={"sqli_proof": planner, "general": _profile_cfg("x-m", OPENAI_URL)},
+    )
+    json_clients = [c for c in made if "response_format" in c.kwargs]
+    assert json_clients == [harness._planner_model]
+    assert harness._model not in json_clients
+    assert not any(c in json_clients for c in harness._worker_profile_models.values())
+    harness.close()
+    assert all(c.closed == 1 for c in made)
+
+
+def _intent(profile):
+    return dict(
+        id=profile, profile_id=profile, task=f"Do {profile}", instructions="Report.",
+        tools=[], max_steps=2, max_tool_calls=0, intent="check",
+    )
+
+
+def _decision(*profiles):
+    return _text(json.dumps(dict(
+        action="continue" if profiles else "complete", summary="s",
+        intents=[_intent(p) for p in profiles],
+    )))
+
+
+def test_run_iterative_routes_intents_to_profile_models(tmp_path):
+    default = ScriptedClient([_text("general-default")])
+    sqli = ScriptedClient([_text("sqli done")])
+    summary = ScriptedClient([_text("summary done")])
+    general = ScriptedClient([_text("general done")])
+    planner = ScriptedClient([_decision("sqli_proof", "document_summary", "general"), _decision()])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=default, tools=[])
+    result = harness.run_iterative(
+        "route",
+        planner_model=planner,
+        worker_profile_models={
+            "sqli_proof": sqli, "document_summary": summary, "general": general
+        },
+    )
+    assert len(planner.calls) == 2 and default.calls == []
+    assert len(sqli.calls) == len(summary.calls) == len(general.calls) == 1
+    assert "Do sqli_proof" in sqli.calls[0][0][-1].content
+    assert "Do document_summary" in summary.calls[0][0][-1].content
+    assert "Do general" in general.calls[0][0][-1].content
+    assert set(result.worker_artifacts) == {"sqli_proof", "document_summary", "general"}
+
+
+def test_run_iterative_unlisted_profile_falls_back_to_default_model(tmp_path):
+    default = ScriptedClient([_text("fallback")])
+    sqli = ScriptedClient([_text("sqli done")])
+    planner = ScriptedClient([_decision("sqli_proof", "general"), _decision()])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=default, tools=[])
+    harness.run_iterative(
+        "route", planner_model=planner, worker_profile_models={"sqli_proof": sqli}
+    )
+    assert len(sqli.calls) == 1 and len(default.calls) == 1
+
+
+def test_run_plan_routes_tasks_by_profile_id(tmp_path):
+    default = ScriptedClient([_text("default done")])
+    sqli = ScriptedClient([_text("sqli done")])
+    tasks = [
+        dict(_intent("sqli_proof"), id="a"),
+        dict(_intent("general"), id="b"),
+    ]
+    for t in tasks:
+        t.pop("intent")
+    planner = ScriptedClient([_text(json.dumps({"tasks": tasks}))])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=default, tools=[])
+    result = harness.run_planned(
+        "route", planner_model=planner, worker_profile_models={"sqli_proof": sqli}
+    )
+    assert result.completed
+    assert len(sqli.calls) == 1 and len(default.calls) == 1
+    assert "Do sqli_proof" in sqli.calls[0][0][-1].content
+    assert "Do general" in default.calls[0][0][-1].content
+
+
+@pytest.mark.parametrize("bad", ["nope", "reporting_audit", "Bad Id!"])
+def test_unknown_profile_model_key_fails_before_any_run_dir(tmp_path, bad):
+    from base_harness.planner import Plan
+
+    out = tmp_path / "runs"
+    out.mkdir()
+    harness = Harness(HarnessConfig(log_dir=out), model=ScriptedClient([]), tools=[])
+    models = {bad: ScriptedClient([])}
+    with pytest.raises(ValueError, match=bad):
+        harness.run_iterative("x", out_dir=out, worker_profile_models=models)
+    assert list(out.iterdir()) == []
+    with pytest.raises(ValueError, match=bad):
+        harness.run_plan(Plan("x", ()), out_dir=out, worker_profile_models=models)
+    assert list(out.iterdir()) == []
+    with pytest.raises(ValueError, match=bad):
+        harness.run_planned("x", out_dir=out, worker_profile_models=models)
+    assert list(out.iterdir()) == []

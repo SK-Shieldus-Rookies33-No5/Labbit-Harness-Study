@@ -26,6 +26,8 @@ from base_harness.settlement import (
 
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
+# Worker profile identifiers (capability profiles and per-profile provider overrides).
+WORKER_PROFILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read", "capture_graph")
 # Tools a planner may request operator HTTP permission for (single source of truth).
 PERMISSION_REQUEST_TOOLS: frozenset[str] = frozenset({

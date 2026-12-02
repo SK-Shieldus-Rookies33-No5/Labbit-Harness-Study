@@ -21,15 +21,26 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import type { HarnessJobSummary, HarnessProviderSummary } from "@/lib/harness-jobs";
+import {
+  buildWorkerProfileProviderIds,
+  type HarnessJobSummary,
+  type HarnessProviderSummary,
+  profileOverrideRows,
+} from "@/lib/harness-jobs";
+import type { WorkerProfile } from "@/lib/worker-profiles";
+
+const PROFILE_FIELD_PREFIX = "wpp:";
+const DOCUMENT_PROFILES = new Set(["document_summary", "document_comparison"]);
 
 export function ExperimentConfigSheet({
   job,
   providers,
+  workerProfiles,
   onSaved,
 }: {
   job?: HarnessJobSummary;
   providers: HarnessProviderSummary[];
+  workerProfiles: WorkerProfile[] | null;
   onSaved: (savedJobId: string) => void;
 }) {
   const isEdit = Boolean(job);
@@ -167,6 +178,12 @@ export function ExperimentConfigSheet({
     if (plannerProviderId) payload.planner_provider_id = plannerProviderId;
     const workerProviderId = str("worker_provider_id");
     if (workerProviderId) payload.worker_provider_id = workerProviderId;
+    const profileProviderIds = buildWorkerProfileProviderIds(
+      [...fd.entries()]
+        .filter(([key]) => key.startsWith(PROFILE_FIELD_PREFIX))
+        .map(([key, value]) => [key.slice(PROFILE_FIELD_PREFIX.length), String(value)] as const),
+    );
+    if (profileProviderIds) payload.worker_profile_provider_ids = profileProviderIds;
     const outputSubdir = str("output_subdir");
     if (outputSubdir) payload.output_subdir = outputSubdir;
     if (requiredWork && Object.keys(requiredWork).length > 0) payload.required_work = requiredWork;
@@ -227,6 +244,7 @@ export function ExperimentConfigSheet({
   }
 
   const fd = job?.file_download as { target_path?: string; max_depth?: number; expected_markers?: string[] } | null;
+  const overrideRows = profileOverrideRows(job, workerProfiles, providers);
   const sm = job?.private_tools?.sqlmap_sqli_scan as
     | { approval_url?: string; max_requests?: number; timeout_s?: number; max_calls?: number }
     | undefined;
@@ -318,6 +336,47 @@ export function ExperimentConfigSheet({
                 />
               </Field>
             </div>
+
+            <details className="rounded-md border p-3" open={overrideRows.some((row) => row.current !== "")}>
+              <summary className="cursor-pointer font-medium text-sm">워커 프로필별 제공자 오버라이드 (선택)</summary>
+              <div className="mt-3 grid gap-3">
+                {workerProfiles === null && (
+                  <p className="text-muted-foreground text-xs">프로필 목록을 불러오지 못했습니다.</p>
+                )}
+                {overrideRows.length === 0 && workerProfiles !== null && (
+                  <p className="text-muted-foreground text-xs">워커 프로필이 없습니다.</p>
+                )}
+                {overrideRows.map((row) => (
+                  <Field key={row.profileId}>
+                    <FieldLabel htmlFor={`${formId}-wpp-${row.profileId}`}>
+                      {row.profileId}
+                      {row.deleted && " (삭제된 프로필 — 해제 필요)"}
+                    </FieldLabel>
+                    <NativeSelect
+                      id={`${formId}-wpp-${row.profileId}`}
+                      name={`${PROFILE_FIELD_PREFIX}${row.profileId}`}
+                      defaultValue={row.current}
+                    >
+                      <NativeSelectOption value="">기본 워커 제공자 사용</NativeSelectOption>
+                      {row.missingOption && (
+                        <NativeSelectOption value={row.missingOption.value}>
+                          {row.missingOption.label}
+                        </NativeSelectOption>
+                      )}
+                      {providers.map((p) => (
+                        <NativeSelectOption key={p.provider_id} value={p.provider_id}>
+                          {p.provider_id} ({p.model})
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                    {row.external && <FieldDescription>외부 경로 — 저장하면 제거됨</FieldDescription>}
+                    {DOCUMENT_PROFILES.has(row.profileId) && (
+                      <FieldDescription>첨부 문서 내용이 이 제공자로 전송됩니다</FieldDescription>
+                    )}
+                  </Field>
+                ))}
+              </div>
+            </details>
 
             <Field>
               <FieldLabel htmlFor={`${formId}-obj`}>목표 (`objective`)</FieldLabel>

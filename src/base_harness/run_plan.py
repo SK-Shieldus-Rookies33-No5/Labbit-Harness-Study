@@ -20,6 +20,8 @@ CLI:
     JSON 파일이 있는 디렉터리 기준이다.
     provider 우선순위(역할 R별): CLI(--R-provider-file > --provider-file) >
     JSON(R_provider_file > provider_file) > 환경(LLM_R_PROVIDER_FILE > LLM_PROVIDER_FILE).
+    워커 프로필별 provider(`worker_profile_provider_files`)는 CLI 워커 override
+    (--provider-file 또는 --worker-provider-file)가 있으면 *전부* 무효화된다(파일도 열지 않는다).
     timeouts.request_s는 두 역할이 공유하는 상한이며,
     역할별 타임아웃은 provider의 timeout_s로 정한다.
 """
@@ -40,10 +42,12 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from base_harness import worker_profiles
 from base_harness.app import Harness
 from base_harness.config import (
     Approval,
@@ -68,6 +72,8 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
+    REVIEW_PROFILE_ID,
+    WORKER_PROFILE_ID_RE,
     ObjectiveOutcome,
     ObjectiveSpec,
     RunConstraints,
@@ -80,6 +86,7 @@ from base_harness.types import (
 SCHEMA_VERSION = "experiment-1"
 CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 2, 목표 INCOMPLETE도 2다.
 EFFECTIVE_CONFIG_NAME = "experiment.effective.json"
+MAX_WORKER_PROFILE_PROVIDERS = 32
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _PLACEHOLDER = "{base_url}"
 _ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
@@ -132,6 +139,10 @@ class ExperimentConfig:
     auth_header: AuthHeaderDeclaration | None = None
     planner_provider_file: Path | None = None
     worker_provider_file: Path | None = None
+    # `{profile_id: provider-1 path}` (absolute, key-sorted, read-only); empty when unset.
+    worker_profile_provider_files: Mapping[str, Path] = dataclasses.field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -174,6 +185,10 @@ class ExperimentConfig:
             role_path = getattr(self, role_key)
             if role_path is not None:
                 result[role_key] = str(role_path)
+        if self.worker_profile_provider_files:
+            result["worker_profile_provider_files"] = {
+                pid: str(path) for pid, path in sorted(self.worker_profile_provider_files.items())
+            }
         if self.file_download is not None:
             result["file_download"] = {
                 "target_path": self.file_download.target_path,
@@ -357,6 +372,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "provider_file",
             "planner_provider_file",
             "worker_provider_file",
+            "worker_profile_provider_files",
             "output",
             "file_download",
             "auth_header",
@@ -524,6 +540,9 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             if role_raw is not None
             else None
         )
+    worker_profile_files = _load_worker_profile_provider_files(
+        r, base, top.get("worker_profile_provider_files")
+    )
     out = r.obj(top.get("output", {}), "$.output", optional=("dir",))
     out_raw = out.get("dir")
     output_dir = (
@@ -583,11 +602,36 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         provider_file=provider,
         planner_provider_file=role_providers["planner_provider_file"],
         worker_provider_file=role_providers["worker_provider_file"],
+        worker_profile_provider_files=worker_profile_files,
         source=source,
         file_download=file_download,
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
     )
+
+
+def _load_worker_profile_provider_files(
+    r: _Reader, base: Path, raw: Any
+) -> Mapping[str, Path]:
+    """Syntax-only check of `$.worker_profile_provider_files` (no profile snapshot I/O)."""
+    path = "$.worker_profile_provider_files"
+    if raw is None:
+        return MappingProxyType({})
+    if not isinstance(raw, dict):
+        raise r.fail(path, f"must be an object, got {_kind(raw)}")
+    if len(raw) > MAX_WORKER_PROFILE_PROVIDERS:
+        raise r.fail(path, f"must have at most {MAX_WORKER_PROFILE_PROVIDERS} entries")
+    resolved: dict[str, Path] = {}
+    for profile_id in sorted(raw):
+        if not WORKER_PROFILE_ID_RE.fullmatch(profile_id):
+            raise r.fail(f"{path}.{profile_id[:64]}", "invalid worker profile id")
+        if profile_id == REVIEW_PROFILE_ID:
+            raise r.fail(
+                f"{path}.{profile_id}", "reserved for private retrospective review"
+            )
+        value = r.string(raw[profile_id], f"{path}.{profile_id}", max_len=1024)
+        resolved[profile_id] = _resolve(base, value)
+    return MappingProxyType(resolved)
 
 
 def _resolve(base: Path, value: str) -> Path:
@@ -639,13 +683,17 @@ def resolve_provider_selections(
     provider_file: str | Path | None = None,
     planner_provider_file: str | Path | None = None,
     worker_provider_file: str | Path | None = None,
-) -> dict[str, tuple[str, Path | None]]:
-    """역할별 provider 선택의 유일한 해석기: `{"planner": (출처, 경로), "worker": (...)}`.
+) -> ProviderSelections:
+    """역할별 provider 선택의 유일한 해석기(`ProviderSelections`).
 
     역할 R마다 계층 우선(CLI > JSON > ENV), 같은 계층 안에서는 역할 지정 우선:
     `("cli", --R-provider-file) > ("cli", --provider-file) > ("config", $.R_provider_file)
     > ("config", $.provider_file) > ("env", None)`. env는 실행 시점에
     `HarnessConfig.from_env`가 `LLM_<R>_PROVIDER_FILE > LLM_PROVIDER_FILE` 순으로 읽는다.
+    워커 프로필 오버라이드(`$.worker_profile_provider_files`)는 CLI 워커 오버라이드
+    (`--provider-file` 또는 `--worker-provider-file`)가 없을 때만 활성이다. 있으면
+    `worker_profiles`는 비고, 무효화된 프로필 ID(정렬)가 `overridden_worker_profiles`에 남는다
+    (덮어쓰인 파일은 열지 않는다).
     순수 함수: 환경 변수·파일을 읽지 않는다.
     """
     shared_cli = _cli_path(provider_file)
@@ -666,25 +714,63 @@ def resolve_provider_selections(
             selections[role] = ("config", cfg.provider_file)
         else:
             selections[role] = ("env", None)
-    return selections
+    declared = sorted(cfg.worker_profile_provider_files.items())
+    if role_cli["worker"] is not None or shared_cli is not None:
+        return ProviderSelections(
+            planner=selections["planner"],
+            worker=selections["worker"],
+            overridden_worker_profiles=tuple(pid for pid, _ in declared),
+        )
+    return ProviderSelections(
+        planner=selections["planner"],
+        worker=selections["worker"],
+        worker_profiles=MappingProxyType({pid: ("config", path) for pid, path in declared}),
+    )
 
 
-def _provider_selection(
-    cfg: ExperimentConfig, provider_file: str | Path | None
-) -> tuple[str, Path | None]:
-    """레거시 단일 선택 = `resolve_provider_selections`의 worker 항목."""
-    return resolve_provider_selections(cfg, provider_file=provider_file)["worker"]
+@dataclass(frozen=True, slots=True)
+class ProviderSelections:
+    """`resolve_provider_selections`의 결과. 각 항목은 `(출처, 경로)`다."""
+
+    planner: tuple[str, Path | None]
+    worker: tuple[str, Path | None]
+    # 활성 워커 프로필 오버라이드 `{profile_id: ("config", path)}`(키 정렬).
+    worker_profiles: Mapping[str, tuple[str, Path]] = dataclasses.field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    # CLI 워커 오버라이드가 무효화한 JSON 프로필 ID(정렬). 그 외에는 빈 튜플.
+    overridden_worker_profiles: tuple[str, ...] = ()
 
 
-def harness_config_for_selections(
-    selections: Mapping[str, tuple[str, Path | None]],
-) -> HarnessConfig:
+def unknown_worker_profile_ids(selections: ProviderSelections) -> tuple[str, ...]:
+    """스냅샷에 없는 활성 프로필 ID(정렬). 오버라이드가 없으면 스냅샷을 읽지 않는다.
+
+    스냅샷 로드 실패는 `OSError`/`ValueError`로 그대로 전파한다(호출자가 감싼다).
+    """
+    if not selections.worker_profiles:
+        return ()
+    known = worker_profiles.load_snapshot().profiles
+    return tuple(sorted(set(selections.worker_profiles) - set(known)))
+
+
+def harness_config_for_selections(selections: ProviderSelections) -> HarnessConfig:
     """역할별 선택으로 `HarnessConfig.from_env`를 호출한다(같은 경로면 단일 provider 호출)."""
-    planner_path, worker_path = selections["planner"][1], selections["worker"][1]
+    planner_path, worker_path = selections.planner[1], selections.worker[1]
+    profile_files = {pid: path for pid, (_, path) in selections.worker_profiles.items()}
+    if not profile_files:
+        if planner_path == worker_path:
+            return HarnessConfig.from_env(provider_file=planner_path)
+        return HarnessConfig.from_env(
+            planner_provider_file=planner_path, worker_provider_file=worker_path
+        )
     if planner_path == worker_path:
-        return HarnessConfig.from_env(provider_file=planner_path)
+        return HarnessConfig.from_env(
+            provider_file=planner_path, worker_profile_provider_files=profile_files
+        )
     return HarnessConfig.from_env(
-        planner_provider_file=planner_path, worker_provider_file=worker_path
+        planner_provider_file=planner_path,
+        worker_provider_file=worker_path,
+        worker_profile_provider_files=profile_files,
     )
 
 
@@ -702,6 +788,13 @@ def backfill_provider_models(record: dict[str, Any], base_config: HarnessConfig)
     record["provider_file"] = selections["worker"]["file"]
     record["planner_provider_file"] = selections["planner"]["file"]
     record["worker_provider_file"] = selections["worker"]["file"]
+    for profile_id, entry in record["worker_profile_provider_selections"].items():
+        model_cfg = base_config.worker_profile_models.get(profile_id)
+        if model_cfg is None:  # e.g. a substituted from_env: never guess a value
+            continue
+        entry["model"] = model_cfg.model
+        entry["file"] = model_cfg.provider_file or entry["file"]
+        record["worker_profile_provider_files"][profile_id] = entry["file"]
 
 
 def effective_config(
@@ -723,7 +816,7 @@ def effective_config(
         worker_provider_file=worker_provider_file,
     )
     entries: dict[str, dict[str, Any]] = {}
-    for role, (source, path) in chosen.items():
+    for role, (source, path) in (("planner", chosen.planner), ("worker", chosen.worker)):
         entries[role] = {
             "source": source,
             "file": str(path) if path else None,
@@ -740,6 +833,22 @@ def effective_config(
     data["provider_file"] = entries["worker"]["file"]
     data["planner_provider_file"] = entries["planner"]["file"]
     data["worker_provider_file"] = entries["worker"]["file"]
+    # Active per-profile overrides only (paths + existence; never base_url or key names).
+    data["worker_profile_provider_files"] = {
+        pid: str(path) for pid, (_, path) in chosen.worker_profiles.items()
+    }
+    data["worker_profile_provider_selections"] = {
+        pid: {
+            "source": source,
+            "file": str(path),
+            "exists": path.is_file(),
+            "note": "api key is read from the env var named in the provider JSON at run time",
+        }
+        for pid, (source, path) in chosen.worker_profiles.items()
+    }
+    data["worker_profile_provider_overridden_by_cli"] = list(
+        chosen.overridden_worker_profiles
+    )
     data["source"] = str(cfg.source)
     return data
 
@@ -876,6 +985,18 @@ def run_experiment(
         planner_provider_file=planner_provider_file,
         worker_provider_file=worker_provider_file,
     )
+    # 스냅샷에 없는 프로필 ID는 model 주입 여부와 무관하게, 어떤 디렉터리·설정 생성 전에 거부한다.
+    try:
+        unknown = unknown_worker_profile_ids(selections)
+    except (OSError, ValueError) as exc:
+        raise ExperimentError(
+            f"{cfg.source}: $.worker_profile_provider_files: cannot load worker profiles: {exc}"
+        ) from exc
+    if unknown:
+        raise ExperimentError(
+            f"{cfg.source}: $.worker_profile_provider_files: "
+            f"unknown worker profile id(s): {', '.join(unknown)}"
+        )
     if _cli_path(provider_file) is not None:
         overridden = [
             f"{role}_provider_file"
@@ -885,12 +1006,20 @@ def run_experiment(
             )
             if getattr(cfg, f"{role}_provider_file") is not None and _cli_path(cli_role) is None
         ]
+        if selections.overridden_worker_profiles and _cli_path(worker_provider_file) is None:
+            overridden.append("worker_profile_provider_files")  # --provider-file만 준 경우
         if overridden:
             print(
                 f"run-plan: --provider-file overrides {', '.join(overridden)} "
                 "from the experiment JSON",
                 file=sys.stderr,
             )
+    if selections.overridden_worker_profiles and _cli_path(worker_provider_file) is not None:
+        print(
+            "run-plan: --worker-provider-file overrides worker_profile_provider_files "
+            "from the experiment JSON",
+            file=sys.stderr,
+        )
 
     worker_auth: tuple[str, str, str] | None = None
     if cfg.auth_header is not None:
@@ -1210,12 +1339,14 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_)
         p.add_argument("config", type=Path, help="experiments/*.json")
-        p.add_argument("--provider-file", help="provider-1 JSON (JSON provider_file보다 우선)")
+        p.add_argument("--provider-file", help=("provider-1 JSON (JSON provider_file보다 우선; "
+                  "JSON worker_profile_provider_files 전체를 무효화)"))
         p.add_argument(
             "--planner-provider-file", help="planner 전용 provider JSON (--provider-file보다 우선)"
         )
         p.add_argument(
-            "--worker-provider-file", help="worker 전용 provider JSON (--provider-file보다 우선)"
+            "--worker-provider-file", help=("worker 전용 provider JSON (--provider-file보다 우선; "
+                  "JSON worker_profile_provider_files 전체를 무효화)")
         )
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
         if name == "run":
@@ -1242,6 +1373,21 @@ def build_parser() -> argparse.ArgumentParser:
                 help="로컬 프록시의 업스트림 HTTPS 검증용 PEM CA 파일",
             )
     return parser
+
+
+def _warn_unknown_worker_profiles(cfg: ExperimentConfig, **cli: Any) -> None:
+    """check 전용 경고(종료 코드·stdout 불변). 프로필 맵이 없으면 스냅샷을 읽지 않는다."""
+    try:
+        unknown = unknown_worker_profile_ids(resolve_provider_selections(cfg, **cli))
+    except (OSError, ValueError) as exc:
+        print(f"run-plan: warning: cannot load worker profiles: {exc}", file=sys.stderr)
+        return
+    if unknown:
+        print(
+            f"run-plan: warning: unknown worker profile id(s): {', '.join(unknown)} "
+            "(run will be rejected)",
+            file=sys.stderr,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1273,6 +1419,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cfg = load_experiment(args.config)
         if args.command == "check":
+            _warn_unknown_worker_profiles(
+                cfg,
+                provider_file=args.provider_file,
+                planner_provider_file=args.planner_provider_file,
+                worker_provider_file=args.worker_provider_file,
+            )
             print(
                 json.dumps(
                     effective_config(

@@ -1,3 +1,5 @@
+import type { WorkerProfile } from "./worker-profiles";
+
 export type SafeId = string;
 
 const MAX_START_BYTES = 2 * 1024 * 1024;
@@ -161,6 +163,10 @@ export interface HarnessJobSummary {
   provider: HarnessJobProviderSummary;
   planner_provider?: HarnessJobProviderSummary;
   worker_provider?: HarnessJobProviderSummary;
+  /** 선언된 프로필별 제공자 id (profile_id -> provider_id). */
+  worker_profile_provider_ids?: Record<string, string>;
+  /** 해석된 프로필별 제공자 (외부 경로 포함). */
+  worker_profile_providers?: Record<string, HarnessJobProviderSummary>;
   auth_header: { name: string; value_env: string } | null;
   file_download: Record<string, unknown> | null;
   private_tools: Record<string, unknown> | null;
@@ -257,6 +263,83 @@ export function isHarnessJobSummary(value: unknown): value is HarnessJobSummary 
     typeof item.objective === "string" &&
     Boolean(item.target && typeof item.target === "object")
   );
+}
+
+const PROFILE_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function declaredProfileProviderIds(job: HarnessJobSummary): Map<string, string> {
+  const out = new Map<string, string>();
+  const raw = plainRecord(job.worker_profile_provider_ids);
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    if (PROFILE_KEY_RE.test(key) && typeof value === "string" && value.trim()) out.set(key, value);
+  }
+  return out;
+}
+
+function resolvedProfileProviderIds(job: HarnessJobSummary): string[] {
+  const raw = plainRecord(job.worker_profile_providers);
+  return Object.entries(raw ?? {})
+    .filter(([key, value]) => PROFILE_KEY_RE.test(key) && plainRecord(value) !== null)
+    .map(([key]) => key);
+}
+
+export interface ProfileOverrideRow {
+  profileId: string;
+  /** 현재 선언된 provider id ("" = 기본 워커 제공자 사용). */
+  current: string;
+  /** 프로필 목록에 없는 오버라이드 (해제 필요). */
+  deleted: boolean;
+  /** 외부 경로로만 지정된 오버라이드 — 저장하면 제거됨. */
+  external: boolean;
+  /** 프로필 목록을 불러오지 못해 삭제 여부를 알 수 없음. */
+  profileListUnavailable: boolean;
+  /** providers 목록에 없는 현재 값을 유지하기 위한 합성 옵션. */
+  missingOption: { value: string; label: string } | null;
+}
+
+export function profileOverrideRows(
+  job: Pick<HarnessJobSummary, "worker_profile_provider_ids" | "worker_profile_providers"> | undefined,
+  workerProfiles: Pick<WorkerProfile, "id">[] | null,
+  providers: Pick<HarnessProviderSummary, "provider_id">[],
+): ProfileOverrideRow[] {
+  const declared = job ? declaredProfileProviderIds(job as HarnessJobSummary) : new Map<string, string>();
+  const external = new Set(
+    job ? resolvedProfileProviderIds(job as HarnessJobSummary).filter((id) => !declared.has(id)) : [],
+  );
+  const known = workerProfiles === null ? null : new Set(workerProfiles.map((p) => p.id));
+  const ids = new Set<string>([...(known ?? []), ...declared.keys(), ...external]);
+  const providerIds = new Set(providers.map((p) => p.provider_id));
+  return [...ids].sort().map((profileId) => {
+    const current = declared.get(profileId) ?? "";
+    return {
+      profileId,
+      current,
+      deleted: known !== null && !known.has(profileId),
+      external: external.has(profileId),
+      profileListUnavailable: known === null,
+      missingOption:
+        current && !providerIds.has(current) ? { value: current, label: `${current} (목록에 없음)` } : null,
+    };
+  });
+}
+
+/** 빈 값은 제거를 의미한다. 항목이 없으면 undefined (payload에서 생략). */
+export function buildWorkerProfileProviderIds(
+  entries: Iterable<readonly [string, string]>,
+): Record<string, string> | undefined {
+  const pairs: [string, string][] = [];
+  for (const [key, value] of entries) {
+    const trimmed = value.trim();
+    if (trimmed) pairs.push([key, trimmed]);
+  }
+  // fromEntries defines own properties, so a "__proto__" key cannot touch the prototype.
+  return pairs.length ? Object.fromEntries(pairs) : undefined;
 }
 
 export function isHarnessRunSnapshot(value: unknown): value is HarnessRunSnapshot {

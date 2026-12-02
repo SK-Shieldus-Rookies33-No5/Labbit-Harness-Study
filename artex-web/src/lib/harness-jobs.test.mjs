@@ -1,6 +1,7 @@
 import {
   beginStart,
   buildStartBody,
+  buildWorkerProfileProviderIds,
   canSubmitNewStart,
   classifyPublication,
   classifyRunOutcome,
@@ -9,6 +10,7 @@ import {
   onStartHttpResponse,
   onStartTransportError,
   parseAttachmentSummaries,
+  profileOverrideRows,
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
@@ -278,4 +280,73 @@ test("publication classifier separates unpublished, corrupt/mismatched read erro
     assert.equal(ok.revision, 1);
     assert.equal(ok.outcomeLabel, "목표 달성");
   }
+});
+
+const providers = [{ provider_id: "p1" }, { provider_id: "p2" }];
+const profiles = [{ id: "sqli_proof" }, { id: "general" }];
+const find = (rows, id) => rows.find((row) => row.profileId === id);
+
+test("rows are the sorted union of profiles and existing overrides", () => {
+  const job = { worker_profile_provider_ids: { sqli_proof: "p1", old_profile: "p2" } };
+  const rows = profileOverrideRows(job, profiles, providers);
+  assert.deepEqual(rows.map((row) => row.profileId), ["general", "old_profile", "sqli_proof"]);
+  assert.equal(find(rows, "sqli_proof").current, "p1");
+  assert.equal(find(rows, "general").current, "");
+  assert.equal(find(rows, "old_profile").deleted, true);
+  assert.equal(find(rows, "sqli_proof").deleted, false);
+});
+
+test("a failed profile list shows only existing overrides and never marks them deleted", () => {
+  const job = { worker_profile_provider_ids: { sqli_proof: "p1" } };
+  const rows = profileOverrideRows(job, null, providers);
+  assert.deepEqual(rows.map((row) => row.profileId), ["sqli_proof"]);
+  assert.equal(rows[0].deleted, false);
+  assert.equal(rows[0].profileListUnavailable, true);
+  assert.deepEqual(profileOverrideRows(undefined, null, providers), []);
+});
+
+test("a current provider id missing from providers gets a synthesized option, including an empty list", () => {
+  const job = { worker_profile_provider_ids: { sqli_proof: "gone" } };
+  for (const list of [providers, []]) {
+    const row = find(profileOverrideRows(job, profiles, list), "sqli_proof");
+    assert.deepEqual(row.missingOption, { value: "gone", label: "gone (목록에 없음)" });
+  }
+  assert.equal(find(profileOverrideRows({ worker_profile_provider_ids: { sqli_proof: "p1" } }, profiles, providers), "sqli_proof").missingOption, null);
+});
+
+test("external paths are flagged and carry no declared value", () => {
+  const job = {
+    worker_profile_provider_ids: {},
+    worker_profile_providers: { sqli_proof: { source: "path", file_name: "x.json", exists: true } },
+  };
+  const row = find(profileOverrideRows(job, profiles, providers), "sqli_proof");
+  assert.equal(row.external, true);
+  assert.equal(row.current, "");
+  const declared = profileOverrideRows(
+    { ...job, worker_profile_provider_ids: { sqli_proof: "p1" } },
+    profiles,
+    providers,
+  );
+  assert.equal(find(declared, "sqli_proof").external, false);
+});
+
+test("malformed optional fields are ignored", () => {
+  for (const bad of [null, "x", [], 7, { "bad key!": "p1", sqli_proof: 3, general: "  " }]) {
+    const rows = profileOverrideRows(
+      { worker_profile_provider_ids: bad, worker_profile_providers: bad },
+      profiles,
+      providers,
+    );
+    assert.deepEqual(rows.map((row) => row.profileId), ["general", "sqli_proof"]);
+    assert.ok(rows.every((row) => row.current === "" && !row.external));
+  }
+});
+
+test("buildWorkerProfileProviderIds drops blanks and returns undefined when empty", () => {
+  assert.deepEqual(buildWorkerProfileProviderIds([["a", "p1"], ["b", ""], ["c", "  "], ["d", " p2 "]]), {
+    a: "p1",
+    d: "p2",
+  });
+  assert.equal(buildWorkerProfileProviderIds([["a", ""]]), undefined);
+  assert.equal(buildWorkerProfileProviderIds([]), undefined);
 });

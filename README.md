@@ -182,6 +182,7 @@ CLI `--R-provider-file` > CLI `--provider-file` > 실험 JSON `R_provider_file` 
 - `run-worker`: `--provider-file`만 받으며 없으면 `LLM_WORKER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`.
 - `run-db capture-graph-review`: `--provider-file`이 없으면 플래너 역할(`LLM_PLANNER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`).
 - UI 작업: `provider_id` 외에 선택적 `planner_provider_id`/`worker_provider_id`.
+- 워커 프로필별 모델: 실험 JSON의 선택 필드 `worker_profile_provider_files`(`{profile_id: provider-1 경로}`)로 프로필마다 다른 provider를 지정할 수 있다. CLI 워커 override가 있으면 전부 무효. 문서 요약/비교 프로필은 비공개 첨부 문서를 다루므로 provider 변경 시 문서 내용이 전송된다. 자세한 규칙은 [experiments/README.md](experiments/README.md#프로필별-워커-모델-worker_profile_provider_files).
 - API 키는 각 provider JSON의 `api_key_env`에서만 읽으므로 플래너와 워커가 서로 다른 키 환경 변수를 쓸 수 있다.
 - `Harness`에 모델을 주입하면 `config.planner_model`은 무시된다. 플래너 엔드포인트가 `https://api.openai.com/v1`이면 플래너 클라이언트에 JSON `response_format` 힌트를 보낸다(플래너 설정 기준).
 - `timeouts.request_s`는 두 역할 공통 상한이고 역할별 차이는 provider `timeout_s`로 둔다.

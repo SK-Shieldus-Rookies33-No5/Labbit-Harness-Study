@@ -223,3 +223,62 @@ test("loadTaskCatalog resolves planner and worker providers per role against ind
   assert.deepEqual(byFile["c-override.json"].provider, model("shared"));
   assert.equal(byFile["d-unindexed.json"].provider, null);
 });
+
+async function profileCatalog(t, experiments) {
+  const base = await mkdtemp(join(tmpdir(), "task-catalog-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  await mkdir(join(base, "experiments"));
+  await mkdir(join(base, "providers"));
+  await writeFile(
+    join(base, "providers", "luna.json"),
+    JSON.stringify({ schema_version: "provider-1", model: "luna-model" }),
+  );
+  for (const [name, extra] of Object.entries(experiments)) {
+    await writeFile(
+      join(base, "experiments", `${name}.json`),
+      `{"schema_version":"experiment-1","name":"n","objective":"o","target":{"base_url":"http://127.0.0.1:1/x"},${extra}}`,
+    );
+  }
+  return Object.fromEntries((await loadTaskCatalog(base)).map((task) => [task.file, task]));
+}
+
+test("loadTaskCatalog resolves worker profile providers against indexed providers only", async (t) => {
+  const byFile = await profileCatalog(t, {
+    ok: '"worker_profile_provider_files":{"sqli_proof":"../providers/luna.json","other":"../../outside.json"}',
+    plain: '"provider_file":"../providers/luna.json"',
+    empty: '"worker_profile_provider_files":{}',
+  });
+  assert.deepEqual(byFile["ok.json"].worker_profile_providers, {
+    sqli_proof: { file: "luna.json", model: "luna-model" },
+    other: null,
+  });
+  assert.equal(Object.hasOwn(byFile["plain.json"], "worker_profile_providers"), false);
+  assert.equal(Object.hasOwn(byFile["empty.json"], "worker_profile_providers"), false);
+});
+
+test("loadTaskCatalog rejects malformed worker_profile_provider_files as a whole-task error", async (t) => {
+  const many = Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`p${i}`, "../providers/luna.json"]));
+  const byFile = await profileCatalog(t, {
+    array: '"worker_profile_provider_files":["../providers/luna.json"]',
+    string: '"worker_profile_provider_files":"../providers/luna.json"',
+    nul: '"worker_profile_provider_files":null',
+    badkey: '"worker_profile_provider_files":{"bad key":"../providers/luna.json"}',
+    audit: '"worker_profile_provider_files":{"reporting_audit":"../providers/luna.json"}',
+    badvalue: '"worker_profile_provider_files":{"a":3}',
+    many: `"worker_profile_provider_files":${JSON.stringify(many)}`,
+  });
+  for (const name of ["array", "string", "nul", "badkey", "audit", "badvalue", "many"]) {
+    assert.deepEqual(byFile[`${name}.json`], { file: `${name}.json`, error: true }, name);
+  }
+});
+
+test("loadTaskCatalog does not let a __proto__ profile key pollute prototypes", async (t) => {
+  const byFile = await profileCatalog(t, {
+    proto: '"worker_profile_provider_files":{"__proto__":"../providers/luna.json"}',
+  });
+  assert.equal({}.model, undefined);
+  assert.equal(Object.getPrototypeOf({}), Object.prototype);
+  const entry = byFile["proto.json"].worker_profile_providers;
+  assert.equal(Object.getPrototypeOf(entry), Object.prototype);
+  assert.deepEqual(Object.keys(entry), ["__proto__"]);
+});

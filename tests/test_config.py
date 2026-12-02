@@ -3,6 +3,7 @@ import os
 import secrets
 from dataclasses import fields, replace
 from pathlib import Path
+from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
@@ -666,7 +667,9 @@ def test_split_changes_only_the_worker_when_model_is_replaced(roles):
 def test_harness_config_has_no_worker_alias_and_planner_model_is_last_field():
     assert not hasattr(HarnessConfig(), "worker_model")
     assert not hasattr(HarnessConfig(), "effective_worker_model")
-    assert [f.name for f in fields(HarnessConfig)][-1] == "planner_model"
+    names = [f.name for f in fields(HarnessConfig)]
+    # worker_profile_models is intentionally the last field (spec D-2); planner_model precedes it.
+    assert names[-2:] == ["planner_model", "worker_profile_models"]
     assert HarnessConfig().planner_model is None
     default = HarnessConfig()
     assert default.effective_planner_model is default.model
@@ -891,3 +894,137 @@ def test_credential_reference_normalization_freezing_and_warnings(tmp_path, capl
     mutable["y"] = CredentialReference("y", "uy", "OtherValue!99", None)
     assert isinstance(direct_cfg.login_credentials, MappingProxyType)
     assert list(direct_cfg.login_credentials) == ["x"]
+
+
+# --- Phase 2: per-worker-profile model routing -------------------------------
+
+
+def _profile_setup(tmp_path):
+    worker = _role_file(tmp_path, "worker.json", model="worker-model", key_env="KEY_W")
+    a = _role_file(tmp_path, "a.json", model="model-a", key_env="KEY_A")
+    b = _role_file(tmp_path, "b.json", model="model-b", key_env="KEY_B")
+    env = {"KEY_W": "kw", "KEY_A": "ka", "KEY_B": "kb"}
+    return worker, a, b, env
+
+
+def test_from_env_loads_worker_profile_models_with_distinct_keys(tmp_path):
+    worker, a, b, env = _profile_setup(tmp_path)
+    cfg = HarnessConfig.from_env(
+        env,
+        provider_file=worker,
+        worker_profile_provider_files={"prof_b": b, "prof_a": a},
+    )
+    assert list(cfg.worker_profile_models) == ["prof_a", "prof_b"]
+    assert cfg.worker_model_for("prof_a").model == "model-a"
+    assert cfg.worker_model_for("prof_a").api_key_env == "KEY_A"
+    assert cfg.worker_model_for("prof_b").api_key_env == "KEY_B"
+    assert cfg.worker_model_for("unknown") is cfg.model
+    assert cfg.model.model == "worker-model"
+
+
+def test_identical_profile_provider_is_kept_with_its_own_provider_file(tmp_path):
+    worker, _, _, env = _profile_setup(tmp_path)
+    twin = _role_file(tmp_path, "twin.json", model="worker-model", key_env="KEY_W")
+    cfg = HarnessConfig.from_env(
+        env, provider_file=worker, worker_profile_provider_files={"twin": twin}
+    )
+    assert "twin" in cfg.worker_profile_models
+    assert Path(cfg.worker_model_for("twin").provider_file) == twin.resolve()
+    assert Path(cfg.worker_model_for("twin").provider_file) != Path(cfg.model.provider_file)
+
+
+def test_replace_model_keeps_declared_profiles_and_config_stays_hashable(tmp_path):
+    worker, a, _, env = _profile_setup(tmp_path)
+    cfg = HarnessConfig.from_env(
+        env, provider_file=worker, worker_profile_provider_files={"prof_a": a}
+    )
+    other = replace(cfg.model, model="x-model")
+    swapped = replace(cfg, model=other)
+    assert swapped.worker_model_for("prof_a") == cfg.worker_model_for("prof_a")
+    assert swapped.worker_model_for("undeclared") is other
+    assert isinstance(hash(cfg), int)
+    with pytest.raises(TypeError):
+        cfg.worker_profile_models["prof_a"] = other  # type: ignore[index]
+    unsorted = HarnessConfig(
+        worker_profile_models={"z_p": other, "a_p": cfg.model}  # type: ignore[arg-type]
+    )
+    assert isinstance(unsorted.worker_profile_models, MappingProxyType)
+    assert list(unsorted.worker_profile_models) == ["a_p", "z_p"]
+    same = HarnessConfig(worker_profile_models={"a_p": cfg.model, "z_p": other})
+    assert same == unsorted
+    assert HarnessConfig(worker_profile_models={"a_p": cfg.model}) != unsorted
+
+
+@pytest.mark.parametrize("role", ["planner", "worker"])
+def test_profile_files_require_role_both(tmp_path, role):
+    worker, a, _, env = _profile_setup(tmp_path)
+    with pytest.raises(ConfigError, match="requires role='both'"):
+        HarnessConfig.from_env(
+            env,
+            provider_file=worker,
+            role=role,
+            worker_profile_provider_files={"prof_a": a},
+        )
+
+
+@pytest.mark.parametrize("empty", [{}, None])
+@pytest.mark.parametrize("role", ["planner", "worker"])
+def test_empty_profile_files_pass_for_any_role(tmp_path, role, empty):
+    worker, _, _, env = _profile_setup(tmp_path)
+    cfg = HarnessConfig.from_env(
+        env,
+        provider_file=worker,
+        role=role,
+        worker_profile_provider_files=empty,
+    )
+    assert dict(cfg.worker_profile_models) == {}
+
+
+def test_broken_profile_file_reports_profile_error(tmp_path):
+    worker, a, _, env = _profile_setup(tmp_path)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    with pytest.raises(RoleProviderConfigError) as err:
+        HarnessConfig.from_env(
+            env,
+            provider_file=worker,
+            worker_profile_provider_files={"prof_a": a, "prof_bad": broken},
+        )
+    assert err.value.role == "worker_profile"
+    assert err.value.profile_id == "prof_bad"
+    assert "worker profile 'prof_bad' provider" in str(err.value)
+
+
+def test_harness_config_validates_worker_profile_models():
+    m = HarnessConfig().model
+    with pytest.raises(ConfigError):
+        HarnessConfig(worker_profile_models={"reporting_audit": m})
+    for bad in ("", "has space", "a/b", "x" * 65):
+        with pytest.raises(ConfigError):
+            HarnessConfig(worker_profile_models={bad: m})
+    with pytest.raises(ConfigError):
+        HarnessConfig(worker_profile_models={"ok": "not-a-model"})  # type: ignore[dict-item]
+    with pytest.raises(ConfigError):
+        HarnessConfig(worker_profile_models=[("ok", m)])  # type: ignore[arg-type]
+
+
+def test_invalid_profile_id_error_precedes_file_access(tmp_path):
+    worker, _, _, env = _profile_setup(tmp_path)
+    missing = tmp_path / "nonexistent.json"
+    with pytest.raises(ConfigError) as err:
+        HarnessConfig.from_env(
+            env,
+            provider_file=worker,
+            worker_profile_provider_files={"reporting_audit": missing},
+        )
+    assert "reporting_audit" in str(err.value)
+    assert "nonexistent" not in str(err.value)
+    long_key = "k" * 200
+    with pytest.raises(ConfigError) as err:
+        HarnessConfig.from_env(
+            env,
+            provider_file=worker,
+            worker_profile_provider_files={long_key: missing},
+        )
+    assert long_key not in str(err.value)
+    assert len(str(err.value)) < 200

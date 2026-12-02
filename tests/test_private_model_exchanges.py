@@ -686,3 +686,141 @@ def test_split_keys_are_not_in_the_redaction_set_when_capture_is_disabled(tmp_pa
     # Clients without the capture transport are never part of the set, even with capture on.
     on = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[])
     assert on._provider_keys(planner) == ()
+
+
+KEY_A = "synthetic-profile-a-key-503"
+KEY_B = "synthetic-profile-b-key-504"
+ALL_KEYS = (KEY_P, KEY_W, KEY_A, KEY_B)
+
+
+def _named_model(handler, name, key):
+    config = ModelConfig(
+        model=name, base_url="https://provider.invalid/v1", api_key=key, max_retries=0
+    )
+    client = openai.OpenAI(
+        api_key=key,
+        base_url=config.base_url,
+        max_retries=0,
+        http_client=ExchangeHTTPClient(transport=httpx2.MockTransport(handler)),
+    )
+    return OpenAICompatClient(config, client=client, sleep=lambda _: None)
+
+
+def _routing_models(sent):
+    """planner/worker/profile A/profile B clients with distinct keys and model names."""
+    leak = f"{KEY_P} {KEY_W} {KEY_A} {KEY_B} {PRIVATE}"
+
+    def make(name, key, text):
+        def transport(request):
+            sent.setdefault(name, []).append(request.content)
+            return response(body(text, key=key))
+
+        return _named_model(transport, name, key)
+
+    state = {"n": 0}
+
+    def planner_transport(request):
+        sent.setdefault("planner-m", []).append(request.content)
+        state["n"] += 1
+        intents = [
+            {
+                "id": pid, "profile_id": pid, "task": f"Do {pid} {leak}",
+                "instructions": "Report.", "tools": [], "max_steps": 2,
+                "max_tool_calls": 0, "intent": "check",
+            }
+            for pid in ("sqli_proof", "document_summary", "general")
+        ]
+        text = json.dumps(
+            {"action": "continue", "summary": leak, "intents": intents}
+            if state["n"] == 1
+            else {"action": "complete", "summary": leak, "intents": []}
+        )
+        return response(body(text, key=KEY_P))
+
+    return (
+        _named_model(planner_transport, "planner-m", KEY_P),
+        make("worker-m", KEY_W, f"worker says {leak}"),
+        make("model-a", KEY_A, f"A says {leak}"),
+        make("model-b", KEY_B, f"B says {leak}"),
+    )
+
+
+def test_profile_model_keys_are_masked_everywhere_and_models_are_routed(tmp_path):
+    sent = {}
+    planner, worker, model_a, model_b = _routing_models(sent)
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[])
+    profile_models = {"sqli_proof": model_a, "document_summary": model_b}
+    assert set(harness._provider_keys(planner, profile_models)) == set(ALL_KEYS)
+    result = harness.run_iterative(
+        "synthetic",
+        planner_model=planner,
+        worker_profile_models={"sqli_proof": model_a, "document_summary": model_b},
+    )
+    # every profile reached its own provider
+    assert {k: len(v) for k, v in sent.items()} == {
+        "planner-m": 2, "worker-m": 1, "model-a": 1, "model-b": 1
+    }
+    run_dir = Path(result.events_path).parent
+    stored = _all_bytes(run_dir)
+    for key in ALL_KEYS:
+        assert key.encode() not in stored
+    assert PRIVATE.encode() in audit_path(run_dir).read_bytes()
+    rows = read_exchanges(run_dir)
+    models_seen = set()
+    for row in rows:
+        request = json.loads(base64.b64decode(row["request_body"]))
+        models_seen.add(request["model"])
+        for key in ALL_KEYS:
+            assert key not in json.dumps(request)
+    assert models_seen == {"planner-m", "worker-m", "model-a", "model-b"}
+    events = json.dumps(RunDB(Path(result.events_path)).events(result.run_id, after=0, limit=1000))
+    for key in ALL_KEYS:
+        assert key not in events
+    for fmt in ("json", "markdown"):
+        report = RunDB(Path(result.events_path)).report(result.run_id, fmt, 0)
+        for key in ALL_KEYS:
+            assert key.encode() not in report
+
+
+def test_run_planned_masks_other_profile_keys_in_exchange_db(tmp_path):
+    sent = {}
+    leak = f"{KEY_W} {KEY_A} {KEY_B}"
+
+    def planner_transport(request):
+        sent.setdefault("planner-m", []).append(request.content)
+        tasks = [
+            {
+                "id": "a", "profile_id": "sqli_proof", "task": f"Do a {leak} {PRIVATE}",
+                "instructions": "Report.", "tools": [], "max_steps": 2, "max_tool_calls": 0,
+            }
+        ]
+        return response(body(json.dumps({"tasks": tasks}), key=KEY_P))
+
+    def worker_transport(request):
+        sent.setdefault("worker-m", []).append(request.content)
+        return response(body("worker", key=KEY_W))
+
+    def a_transport(request):
+        sent.setdefault("model-a", []).append(request.content)
+        return response(body("a done", key=KEY_A))
+
+    planner = _named_model(planner_transport, "planner-m", KEY_P)
+    worker = _named_model(worker_transport, "worker-m", KEY_W)
+    model_a = _named_model(a_transport, "model-a", KEY_A)
+    model_b = _named_model(lambda r: response(body("b", key=KEY_B)), "model-b", KEY_B)
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[])
+    output = harness.run_planned(
+        "synthetic", planner_model=planner,
+        worker_profile_models={"sqli_proof": model_a, "general": model_b},
+    )
+    assert output.completed
+    assert len(sent["model-a"]) == 1 and "worker-m" not in sent
+    (run_dir,) = [p for p in tmp_path.iterdir() if p.is_dir()]
+    # The plan stage (planner capture) cannot know worker keys; only task-run rows are checked.
+    bodies = [json.loads(base64.b64decode(r["request_body"])) for r in read_exchanges(run_dir)]
+    request_a = [b for b in bodies if b["model"] == "model-a"]
+    assert len(request_a) == 1
+    dumped = json.dumps(request_a[0])
+    assert "[redacted]" in dumped and PRIVATE in dumped
+    for key in (KEY_W, KEY_A, KEY_B):
+        assert key not in dumped

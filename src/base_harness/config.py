@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
+from base_harness.types import REVIEW_PROFILE_ID, WORKER_PROFILE_ID_RE
 
 logger = logging.getLogger(__name__)
 
@@ -288,17 +289,41 @@ class HarnessConfig:
     # Planner-only override. `None` means the planner uses `model`, which is always the
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
+    # Per-worker-profile model overrides (`{profile_id: ModelConfig}`); a profile without a
+    # key uses `model`. Normalized to a key-sorted read-only mapping. `hash=False` keeps
+    # `hash(HarnessConfig(...))` working; equality still compares the contents. Note that
+    # `copy.deepcopy` / `dataclasses.asdict` cannot copy a `mappingproxy`. Kept last for
+    # positional compatibility.
+    worker_profile_models: Mapping[str, ModelConfig] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.login_credentials, MappingProxyType):
             object.__setattr__(
                 self, "login_credentials", MappingProxyType(dict(self.login_credentials))
             )
+        if not isinstance(self.worker_profile_models, Mapping):
+            raise ConfigError("worker_profile_models must be a mapping")
+        normalized: dict[str, ModelConfig] = {}
+        for profile_id in sorted(self.worker_profile_models, key=str):
+            cfg = self.worker_profile_models[profile_id]
+            _check_worker_profile_id(profile_id)
+            if not isinstance(cfg, ModelConfig):
+                raise ConfigError(
+                    f"worker_profile_models[{profile_id!r}] must be a ModelConfig"
+                )
+            normalized[profile_id] = cfg
+        object.__setattr__(self, "worker_profile_models", MappingProxyType(normalized))
 
     @property
     def effective_planner_model(self) -> ModelConfig:
         """The model configuration the planner role uses (`planner_model` or `model`)."""
         return self.planner_model if self.planner_model is not None else self.model
+
+    def worker_model_for(self, profile_id: str) -> ModelConfig:
+        """The model configuration worker profile `profile_id` uses (override or `model`)."""
+        return self.worker_profile_models.get(profile_id, self.model)
 
     @classmethod
     def from_env(
@@ -310,6 +335,7 @@ class HarnessConfig:
         planner_provider_file: str | os.PathLike[str] | None = None,
         worker_provider_file: str | os.PathLike[str] | None = None,
         role: ProviderRole = "both",
+        worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
@@ -323,6 +349,11 @@ class HarnessConfig:
         `planner_model` is set only when the planner configuration differs by value.
         `role="planner"`/`"worker"` resolves and loads only that role and returns it as
         `model` with `planner_model=None`.
+
+        `worker_profile_provider_files` (`{profile_id: provider file}`, `role="both"` only)
+        loads one provider per worker profile into `worker_profile_models`. Every declared
+        profile is kept with its own `provider_file`, even when its configuration equals the
+        worker's. Profile ids are validated before any provider file is opened.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -334,12 +365,13 @@ class HarnessConfig:
                 "model settings are read only from the provider-1 JSON file; move them into the "
                 "JSON and remove them from the environment/.env"
             )
-        model, planner_model = _load_role_models(
+        model, planner_model, profile_models = _load_role_models(
             env,
             provider_file=provider_file,
             planner_provider_file=planner_provider_file,
             worker_provider_file=worker_provider_file,
             role=role,
+            worker_profile_provider_files=worker_profile_provider_files,
         )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
@@ -447,6 +479,7 @@ class HarnessConfig:
             planner_model=planner_model,
             login_credentials=MappingProxyType(login_credentials),
             enable_labbit_e2e_login=enable_labbit_e2e == "1",
+            worker_profile_models=profile_models,
         )
 
 
@@ -483,13 +516,27 @@ _ROLE_ENV = {"planner": "LLM_PLANNER_PROVIDER_FILE", "worker": "LLM_WORKER_PROVI
 class RoleProviderConfigError(ConfigError):
     """A provider selection/load failure attributed to a role.
 
-    `role` is `"planner"`, `"worker"` or `"both"` (both roles failed on the same
-    selection, reported once). The message names the role and the provider path.
+    `role` is `"planner"`, `"worker"`, `"both"` (both roles failed on the same
+    selection, reported once) or `"worker_profile"` (a per-worker-profile provider failed;
+    `profile_id` names the profile). The message names the role and the provider path.
     """
 
-    def __init__(self, role: str, message: str) -> None:
+    def __init__(self, role: str, message: str, *, profile_id: str | None = None) -> None:
         super().__init__(message)
         self.role = role
+        self.profile_id = profile_id
+
+
+def _check_worker_profile_id(profile_id: object) -> str:
+    """Return a valid, non-reserved worker profile id or raise ConfigError."""
+    if not isinstance(profile_id, str) or not WORKER_PROFILE_ID_RE.fullmatch(profile_id):
+        shown = profile_id[:64] if isinstance(profile_id, str) else profile_id
+        raise ConfigError(f"invalid worker profile id {shown!r}")
+    if profile_id == REVIEW_PROFILE_ID:
+        raise ConfigError(
+            f"worker profile id {profile_id!r} is reserved for private retrospective review"
+        )
+    return profile_id
 
 
 def _selected(value: str | os.PathLike[str] | None) -> str | None:
@@ -582,8 +629,18 @@ def _load_role_models(
     planner_provider_file: str | os.PathLike[str] | None,
     worker_provider_file: str | os.PathLike[str] | None,
     role: ProviderRole,
-) -> tuple[ModelConfig, ModelConfig | None]:
-    """Return `(model, planner_model)` for `HarnessConfig` (see `from_env`)."""
+    worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
+) -> tuple[ModelConfig, ModelConfig | None, dict[str, ModelConfig]]:
+    """Return `(model, planner_model, worker_profile_models)` for `HarnessConfig`.
+
+    See `from_env`. Profile ids are checked before any provider file is opened; profiles
+    are never dropped by value equality (each keeps its own `provider_file`).
+    """
+    profile_files = dict(worker_profile_provider_files or {})
+    if profile_files and role != "both":
+        raise ConfigError("worker_profile_provider_files requires role='both'")
+    for profile_id in profile_files:
+        _check_worker_profile_id(profile_id)
     selections = resolve_role_provider_files(
         env,
         provider_file=provider_file,
@@ -592,15 +649,38 @@ def _load_role_models(
         role=role,
     )
     if role != "both":
-        return _load_role(selections[role][0], env, role), None
+        return _load_role(selections[role][0], env, role), None, {}
     planner_path, worker_path = selections["planner"][0], selections["worker"][0]
     if planner_path == worker_path:
         # Same selection: load once and report a failure once, without a role prefix.
-        return _load_role(worker_path, env, "both"), None
-    planner_cfg = _load_role(planner_path, env, "planner")
-    worker_cfg = _load_role(worker_path, env, "worker")
-    # Value equality (wire-relevant fields only) decides whether the roles really differ.
-    return worker_cfg, (None if planner_cfg == worker_cfg else planner_cfg)
+        worker_cfg, planner_cfg = _load_role(worker_path, env, "both"), None
+    else:
+        loaded_planner = _load_role(planner_path, env, "planner")
+        worker_cfg = _load_role(worker_path, env, "worker")
+        # Value equality (wire-relevant fields only) decides whether the roles really differ.
+        planner_cfg = None if loaded_planner == worker_cfg else loaded_planner
+    return worker_cfg, planner_cfg, _load_profile_models(profile_files, env)
+
+
+def _load_profile_models(
+    profile_files: Mapping[str, str | os.PathLike[str]], env: Mapping[str, str]
+) -> dict[str, ModelConfig]:
+    """Load each profile's provider in sorted id order (one read per distinct path)."""
+    loaded: dict[str, ModelConfig] = {}
+    cache: dict[str, ModelConfig] = {}
+    for profile_id in sorted(profile_files):
+        path = os.fspath(profile_files[profile_id])
+        if path not in cache:
+            try:
+                cache[path] = load_model_config(path, env)
+            except ConfigError as exc:
+                raise RoleProviderConfigError(
+                    "worker_profile",
+                    f"worker profile {profile_id!r} provider: {exc}",
+                    profile_id=profile_id,
+                ) from exc
+        loaded[profile_id] = cache[path]
+    return loaded
 
 
 _PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})

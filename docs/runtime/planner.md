@@ -525,6 +525,17 @@ keys only while capture is enabled (`HARNESS_CAPTURE_MODEL_EXCHANGES=1`, the def
 When the planner endpoint is `https://api.openai.com/v1`, the planner client gets a JSON
 `response_format` hint (evaluated on the planner config).
 
+### Per-profile worker model routing
+
+Workers may use a different model per capability profile. `HarnessConfig.worker_profile_models`
+maps `profile_id` to a `ModelConfig`; each intent's worker model is
+`worker_profile_models.get(Intent.profile_id, default worker model)` (`HarnessConfig.worker_model_for`).
+The planner prompt never sees per-profile model information (no `spec.metadata`), and the
+capability profiles JSON and `CapabilitySnapshot.digest` are unchanged. Model-exchange key
+masking covers the keys of all profile clients. Configuration (experiment JSON
+`worker_profile_provider_files`, precedence, privacy note) is in
+[experiments/README.md](../../experiments/README.md).
+
 ### Live provider compatibility and observed-credential masking
 
 For providers supporting JSON mode, a separate planner client may be injected with

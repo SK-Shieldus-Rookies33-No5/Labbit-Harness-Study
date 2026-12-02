@@ -31,6 +31,7 @@
 | `provider_file` | | 플래너·워커가 함께 쓰는 기본 provider JSON 경로(아래 경로 규칙) |
 | `planner_provider_file` | | 플래너 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
 | `worker_provider_file` | | 워커 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
+| `worker_profile_provider_files` | | `{profile_id: provider-1 경로}`. 워커 프로필별로 모델을 달리 쓴다(아래 「프로필별 워커 모델」). 최대 32개, id는 `[A-Za-z0-9_-]{1,64}`, `reporting_audit`는 예약어. 경로는 JSON 기준 상대 경로 |
 | `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 
@@ -73,6 +74,28 @@
 - `timeouts.request_s`는 두 역할이 공유하는 상한 하나다. 역할별 차이는 provider의 `timeout_s`로 둔다(실제 타임아웃 = min(provider `timeout_s`, `request_s`, 남은 마감)).
 - `profiles/workers/*.json`은 모델 설정을 담지 않는다(능력 계약). 런타임 `WorkerProfile.model`은 워커 모델을 쓴다.
 - `check`는 모델·네트워크·API 키·`.env`를 읽지 않는다.
+
+## 프로필별 워커 모델 (`worker_profile_provider_files`)
+
+선택 필드다. 워커 프로필 id마다 다른 provider-1 파일을 지정하면 그 프로필의 intent만 해당 모델로 실행한다.
+
+```json
+{
+  "provider_file": "../providers/basalt.json",
+  "worker_profile_provider_files": {
+    "http_security_headers": "../providers/openai-gpt-6-luna.json",
+    "general": "../providers/basalt.json"
+  }
+}
+```
+
+- 키는 `[A-Za-z0-9_-]{1,64}`, 최대 32개, `reporting_audit`는 예약어(오류). `general`은 허용되며 general 프로필만 덮어쓴다.
+- 항목이 없는 프로필은 기본 워커 provider(`worker_provider_file`/`provider_file`/환경)를 쓴다. **기본 워커 provider는 여전히 필수**다.
+- 우선순위: CLI > JSON > ENV. CLI 워커 override(`--provider-file` 또는 `--worker-provider-file`)가 있으면 JSON의 `worker_profile_provider_files`는 **전부 무효**가 된다(파일을 열지 않고 stderr에 알림 한 줄, `effective.json`에 `worker_profile_provider_overridden_by_cli` 기록). Phase 2에는 프로필별 환경 변수와 `--worker-profile-provider-file` CLI 플래그가 없다.
+- 알 수 없는 프로필 id: `load`/`check`는 문법만 검사한다(`check`는 stderr 경고, 종료 코드 0). `run_experiment`와 UI 시작은 아무것도 만들기 전에 거부한다.
+- `experiment.effective.json` 키: `worker_profile_provider_files`, `worker_profile_provider_selections`(`{id: {source, file, exists, note}}`, run 후 `model` 추가; `base_url`·API 키 이름은 기록하지 않음), `worker_profile_provider_overridden_by_cli`.
+- **개인정보 주의(P2-9)**: `document_summary`/`document_comparison`은 사용자가 첨부한 비공개 문서를 다룬다. 이 프로필에 다른 provider를 지정하면 첨부 문서 내용이 그 provider로 전송된다.
+- **프로필 삭제 복구**: `delete_worker_profile`은 job 참조를 검사하지 않는다. 삭제된 id를 참조하는 job은 목록에 남고, 시작하면 해당 id를 명시한 `invalid_job_config`로 거부된다. job 편집 시트에서 그 행의 값을 비우고 저장하거나(또는 JSON에서 키를 제거) 하면 복구된다.
 
 ## 실행
 

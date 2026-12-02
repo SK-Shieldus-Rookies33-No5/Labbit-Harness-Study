@@ -2,6 +2,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const PROFILE_KEY = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_PROFILE_PROVIDERS = 32;
 const root = fileURLToPath(new URL("../", import.meta.url));
 
 async function jsonFiles(directory) {
@@ -41,6 +43,23 @@ export async function loadTaskCatalog(base = root) {
         const ref = typeof role === "string" ? role : config.provider_file;
         return (typeof ref === "string" ? models.get(resolve(experiments, ref)) : null) ?? null;
       };
+      // Strictly validate the per-profile declarations; any violation invalidates the whole task.
+      let profileFiles = [];
+      if (config.worker_profile_provider_files !== undefined) {
+        const declared = config.worker_profile_provider_files;
+        if (declared === null || typeof declared !== "object" || Array.isArray(declared)) {
+          throw new Error("Invalid worker_profile_provider_files");
+        }
+        profileFiles = Object.entries(declared);
+        if (
+          profileFiles.length > MAX_PROFILE_PROVIDERS ||
+          profileFiles.some(([id, ref]) => !PROFILE_KEY.test(id) || id === "reporting_audit" || typeof ref !== "string")
+        ) {
+          throw new Error("Invalid worker_profile_provider_files");
+        }
+      }
+      const profileProviders = Object.create(null);
+      for (const [id, ref] of profileFiles) profileProviders[id] = models.get(resolve(experiments, ref)) ?? null;
       const planner = pick(config.planner_provider_file);
       const worker = pick(config.worker_provider_file);
       tasks.push({
@@ -51,6 +70,7 @@ export async function loadTaskCatalog(base = root) {
         provider: worker,
         planner_provider: planner,
         worker_provider: worker,
+        ...(profileFiles.length ? { worker_profile_providers: { ...profileProviders } } : {}),
       });
     } catch {
       tasks.push({ file, error: true });
