@@ -207,12 +207,14 @@ class HarnessConfig:
         *,
         dotenv_path: Path | None = None,
         provider_file: str | os.PathLike[str] | None = None,
+        api_key_override: str | None = None,
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
         `env=None`이면 `.env`를 덮어쓰지 않고 읽은 뒤(프로세스 환경이 우선) `os.environ`을
         읽는다. `env`를 주면 그 매핑만 읽는다(`.env`와 `os.environ` 모두 무시). 모델 설정은
         provider JSON에서만 오며, 비어 있지 않은 레거시 LLM_* 모델 변수는 오류다.
+        `api_key_override`는 선택된 provider의 이번 실행에만 사용하고 환경에 쓰지 않는다.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -224,7 +226,9 @@ class HarnessConfig:
                 "model settings are read only from the provider-1 JSON file; move them into the "
                 "JSON and remove them from the environment/.env"
             )
-        model = load_model_config(resolve_provider_file(env, provider_file), env)
+        model = load_model_config(
+            resolve_provider_file(env, provider_file), env, api_key_override=api_key_override
+        )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
             raise ConfigError("HARNESS_CAPTURE_MODEL_EXCHANGES must be 0 or 1")
@@ -332,8 +336,13 @@ def _invalid_json_constant(value: str) -> object:
     raise _StrictJSONError(f"non-finite number {value!r} is not valid")
 
 
-def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, str]) -> ModelConfig:
-    """유일한 strict provider-1 파서. 비밀값은 env[api_key_env]에서만 읽는다."""
+def load_model_config(
+    provider_file: str | os.PathLike[str],
+    env: Mapping[str, str],
+    *,
+    api_key_override: str | None = None,
+) -> ModelConfig:
+    """유일한 strict provider-1 파서. 비밀값은 실행 override 또는 env에서 읽는다."""
     path = str(provider_file)
     where = f"provider file {path!r}"
     try:
@@ -342,10 +351,16 @@ def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, s
         raise ConfigError(f"{where} not found") from exc
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"{where} cannot be read: {exc}") from exc
-    return parse_model_config(text, env, source=path)
+    return parse_model_config(text, env, source=path, api_key_override=api_key_override)
 
 
-def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> ModelConfig:
+def parse_model_config(
+    text: str,
+    env: Mapping[str, str],
+    *,
+    source: str,
+    api_key_override: str | None = None,
+) -> ModelConfig:
     """Validate provider-1 contents already obtained by the caller."""
     where = f"provider file {source!r}"
     try:
@@ -385,7 +400,7 @@ def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> Mod
     api_key_env = _provider_string(document, where, "api_key_env")
     if not _ENV_NAME.fullmatch(api_key_env):
         raise ConfigError(f"{where} api_key_env must be an environment variable name")
-    api_key = env.get(api_key_env)
+    api_key = api_key_override if api_key_override is not None else env.get(api_key_env)
     if api_key is None or not api_key.strip():
         raise ConfigError(
             f"{where}: environment variable {api_key_env!r} named by api_key_env "

@@ -409,7 +409,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
               </FieldDescription>
             </Field>
             <Field>
-              <FieldLabel htmlFor={`${formId}-env`}>API Key 환경변수 이름 (`api_key_env`)</FieldLabel>
+              <FieldLabel htmlFor={`${formId}-env`}>API 키 환경변수 이름 (`api_key_env`)</FieldLabel>
               <Input
                 id={`${formId}-env`}
                 name="api_key_env"
@@ -421,7 +421,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                 pattern="[A-Za-z_][A-Za-z0-9_]*"
                 required
               />
-              <FieldDescription>실제 키 값은 서버 환경변수(`.env`)에서만 읽습니다.</FieldDescription>
+              <FieldDescription>서버 환경변수에 키를 설정하거나 점검 시작 화면에서 이번 실행에만 사용할 키를 입력할 수 있습니다.</FieldDescription>
             </Field>
             <div className="grid grid-cols-2 gap-3">
               <Field>
@@ -655,7 +655,7 @@ export function HarnessProvidersPanel() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <code className="text-xs">{item.api_key_env}</code>
                       <Badge variant={item.env_configured ? "default" : "secondary"}>
-                        {item.env_configured ? "환경변수 설정됨" : "환경변수 미설정"}
+                        {item.env_configured ? "서버 키 확인됨" : "서버 키 미확인 (실행 시 재확인)"}
                       </Badge>
                     </div>
                   </TableCell>

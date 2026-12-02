@@ -646,7 +646,7 @@ def effective_config(
         "exists": path.is_file() if path else None,
         "note": "source=env: LLM_PROVIDER_FILE is read at run time"
         if source == "env"
-        else "api key is read from the env var named in the provider JSON at run time",
+        else "api key is resolved at run time from the provider env var or a one-time UI input",
     }
     data["source"] = str(cfg.source)
     return data

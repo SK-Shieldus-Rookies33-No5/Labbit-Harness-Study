@@ -31,6 +31,38 @@ import {
   type ScanProfileId,
 } from "@/lib/scan-profiles";
 
+const budgetLabels: Record<string, string> = {
+  max_rounds: "최대 탐색 회차",
+  max_intents_per_round: "회차당 최대 작업 수",
+  max_total_intents: "전체 최대 작업 수",
+  max_total_steps: "전체 최대 단계 수",
+  max_total_tool_calls: "전체 최대 도구 호출 수",
+  min_intent_steps: "작업당 최소 단계 수",
+  min_intent_tool_calls: "작업당 최소 도구 호출 수",
+  max_concurrency: "동시 실행 작업 수",
+  max_no_progress_rounds: "진전 없을 때 중단 회차",
+  max_planner_steps_per_round: "회차당 계획 단계 수",
+  max_planner_tool_calls_per_round: "회차당 계획 도구 호출 수",
+  max_permission_revisions: "권한 요청 수정 횟수",
+};
+
+const loopLabels: Record<string, string> = {
+  max_steps: "워커당 최대 단계",
+  max_tool_calls: "워커당 최대 도구 호출",
+  repeat_call_limit: "동일 도구 호출 반복 제한",
+  max_truncated_retries: "응답 잘림 재시도 횟수",
+  stop_after_findings: "발견 건수 중단 기준 (0이면 사용 안 함)",
+};
+
+const timeoutLabels: Record<string, string> = {
+  run_s: "전체 점검 시간 (초)",
+  planner_round_s: "회차별 계획 시간 (초)",
+  request_s: "요청 처리 시간 (초)",
+  finalize_reserve_s: "최종 정리 예약 시간 (초)",
+  tool_s: "도구 호출 제한 시간 (초)",
+  run_wait_s: "실행 대기 제한 시간 (초)",
+};
+
 export function ExperimentConfigSheet({
   job,
   providers,
@@ -168,7 +200,7 @@ export function ExperimentConfigSheet({
       try {
         requiredWork = JSON.parse(rawReqWork) as Record<string, unknown>;
       } catch {
-        setError("required_work는 올바른 JSON 객체여야 합니다.");
+        setError("필수 작업 조건은 올바른 JSON 객체여야 합니다.");
         return;
       }
     }
@@ -179,7 +211,7 @@ export function ExperimentConfigSheet({
       try {
         criteria = JSON.parse(rawCriteria) as Record<string, unknown>;
       } catch {
-        setError("criteria는 올바른 JSON 객체여야 합니다.");
+        setError("완료 판정 기준은 올바른 JSON 객체여야 합니다.");
         return;
       }
     }
@@ -316,6 +348,9 @@ export function ExperimentConfigSheet({
                     </NativeSelectOption>
                   ))}
                 </NativeSelect>
+                <FieldDescription>
+                  제공자 설정에서 모델과 주소를 선택합니다. API 키는 설정 저장 후 점검을 시작할 때 입력할 수 있습니다.
+                </FieldDescription>
               </Field>
             </div>
 
@@ -343,7 +378,7 @@ export function ExperimentConfigSheet({
                 )}
                 {hasCustomCompletionRules && (
                   <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-                    점검 유형을 변경한다면 고급 설정의 criteria / required_work 완료 규칙도 확인하세요. 기존 규칙은 그대로 유지됩니다.
+                    점검 유형을 변경한다면 고급 설정의 완료 판정 기준과 필수 작업 조건도 확인하세요. 기존 규칙은 그대로 유지됩니다.
                   </p>
                 )}
               </div>
@@ -380,13 +415,13 @@ export function ExperimentConfigSheet({
               <div className="mt-4 grid gap-3">
                 {hasCustomCompletionRules && (
                   <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-                    기존 criteria / required_work 규칙이 선택한 점검 유형과 맞는지 확인하세요. 저장해도 자동으로 바뀌지 않습니다.
+                    기존 완료 판정 기준과 필수 작업 조건이 선택한 점검 유형과 맞는지 확인하세요. 저장해도 자동으로 바뀌지 않습니다.
                   </p>
                 )}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {!isEdit && (
                     <Field>
-                      <FieldLabel htmlFor={`${formId}-jid`}>작업 파일 ID</FieldLabel>
+                      <FieldLabel htmlFor={`${formId}-jid`}>설정 파일 이름</FieldLabel>
                       <Input
                         id={`${formId}-jid`}
                         name="job_id"
@@ -396,17 +431,17 @@ export function ExperimentConfigSheet({
                     </Field>
                   )}
                   <Field>
-                    <FieldLabel htmlFor={`${formId}-out`}>출력 하위 폴더 (`output.dir`)</FieldLabel>
+                    <FieldLabel htmlFor={`${formId}-out`}>결과 저장 폴더 이름</FieldLabel>
                     <Input
                       id={`${formId}-out`}
                       name="output_subdir"
                       defaultValue={job?.output_subdir ?? ""}
-                      placeholder="runs/experiments/<subdir>"
+                      placeholder="비워두면 설정 이름 사용"
                     />
                   </Field>
                 </div>
                 <Field>
-                  <FieldLabel htmlFor={`${formId}-obj`}>점검 목표 (`objective`)</FieldLabel>
+                  <FieldLabel htmlFor={`${formId}-obj`}>점검 목표</FieldLabel>
                   <Textarea
                     id={`${formId}-obj`}
                     name="objective"
@@ -416,7 +451,7 @@ export function ExperimentConfigSheet({
                   />
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor={`${formId}-hosts`}>추가 허용 호스트 (`target.allowed_hosts`)</FieldLabel>
+                  <FieldLabel htmlFor={`${formId}-hosts`}>추가 허용 호스트</FieldLabel>
                   <Textarea
                     id={`${formId}-hosts`}
                     name="allowed_hosts"
@@ -428,7 +463,7 @@ export function ExperimentConfigSheet({
                 </Field>
 
             <div className="rounded-md border p-3 grid gap-2">
-              <h3 className="font-medium text-sm">예산 (`budgets`)</h3>
+              <h3 className="font-medium text-sm">점검 작업량 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {[
                   ["max_rounds", 4],
@@ -446,7 +481,7 @@ export function ExperimentConfigSheet({
                 ].map(([key, defVal]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-b-${key}`} className="text-xs">
-                      {key}
+                      {budgetLabels[String(key)]}
                     </FieldLabel>
                     <Input
                       id={`${formId}-b-${key}`}
@@ -462,12 +497,12 @@ export function ExperimentConfigSheet({
                   checked={stopOnWorkerFailure}
                   onCheckedChange={(checked) => setStopOnWorkerFailure(checked === true)}
                 />
-                <span>stop_on_worker_failure</span>
+                <span>워커 실패 시 점검 중단</span>
               </label>
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
-              <h3 className="font-medium text-sm">워커 루프 (`loop`)</h3>
+              <h3 className="font-medium text-sm">워커 실행 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {[
                   ["max_steps", 6],
@@ -478,7 +513,7 @@ export function ExperimentConfigSheet({
                 ].map(([key, defVal]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-l-${key}`} className="text-xs">
-                      {key}
+                      {loopLabels[String(key)]}
                     </FieldLabel>
                     <Input
                       id={`${formId}-l-${key}`}
@@ -492,7 +527,7 @@ export function ExperimentConfigSheet({
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
-              <h3 className="font-medium text-sm">시간 제한 (`timeouts`, 초)</h3>
+              <h3 className="font-medium text-sm">시간 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {[
                   ["run_s", 600],
@@ -504,14 +539,16 @@ export function ExperimentConfigSheet({
                 ].map(([key, defVal]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-t-${key}`} className="text-xs">
-                      {key}
+                      {timeoutLabels[String(key)]}
                     </FieldLabel>
                     <Input
                       id={`${formId}-t-${key}`}
                       name={`t_${key}`}
                       type="number"
                       step="any"
-                      placeholder={key === "run_wait_s" ? "자동(run_s+60)" : "null"}
+                      placeholder={key === "run_wait_s" ? "자동 (전체 점검 시간 + 60초)" :
+                        ["run_s", "planner_round_s", "request_s"].includes(String(key)) ? "비워두면 제한 없음" :
+                        "비워두면 기본값 사용"}
                       defaultValue={
                         (key === "run_s" || key === "planner_round_s" || key === "request_s") &&
                         job?.timeouts?.[key] === null
@@ -527,13 +564,13 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <label className="flex items-center gap-2 font-medium text-sm">
                 <Checkbox checked={useAuthHeader} onCheckedChange={(checked) => setUseAuthHeader(checked === true)} />
-                <span>인증 헤더 선언 (`auth_header`)</span>
+                <span>인증 헤더 설정</span>
               </label>
               {useAuthHeader && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor={`${formId}-auth-name`} className="text-xs">
-                      헤더 이름 (`name`)
+                      인증 헤더 이름
                     </FieldLabel>
                     <Input
                       id={`${formId}-auth-name`}
@@ -544,7 +581,7 @@ export function ExperimentConfigSheet({
                   </Field>
                   <Field>
                     <FieldLabel htmlFor={`${formId}-auth-env`} className="text-xs">
-                      환경변수 이름 (`value_env`)
+                      인증 값의 환경변수 이름
                     </FieldLabel>
                     <Input
                       id={`${formId}-auth-env`}
@@ -563,13 +600,13 @@ export function ExperimentConfigSheet({
                   checked={useFileDownload}
                   onCheckedChange={(checked) => setUseFileDownload(checked === true)}
                 />
-                <span>파일 다운로드 탐색 프로필 (`file_download`)</span>
+                <span>파일 다운로드 검증 대상 지정</span>
               </label>
               {useFileDownload && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-path`} className="text-xs">
-                      target_path
+                      검증할 파일 경로
                     </FieldLabel>
                     <Input
                       id={`${formId}-fd-path`}
@@ -580,7 +617,7 @@ export function ExperimentConfigSheet({
                   </Field>
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-depth`} className="text-xs">
-                      max_depth (1..6)
+                      경로 이동 최대 깊이 (1~6)
                     </FieldLabel>
                     <Input
                       id={`${formId}-fd-depth`}
@@ -593,7 +630,7 @@ export function ExperimentConfigSheet({
                   </Field>
                   <Field className="sm:col-span-2">
                     <FieldLabel htmlFor={`${formId}-fd-markers`} className="text-xs">
-                      expected_markers (쉼표/줄바꿈)
+                      응답에서 확인할 문구 (쉼표/줄바꿈)
                     </FieldLabel>
                     <Textarea
                       id={`${formId}-fd-markers`}
@@ -609,14 +646,14 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <label className="flex items-center gap-2 font-medium text-sm">
                 <Checkbox checked={useSqlmap} onCheckedChange={(checked) => setUseSqlmap(checked === true)} />
-                <span>비공개 도구 (`private_tools.sqlmap_sqli_scan`)</span>
+                <span>SQLMap 추가 점검 사용</span>
               </label>
               {useSqlmap && (
                 <div className="grid gap-2">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-url`} className="text-xs">
-                        approval_url
+                        승인할 대상 URL 범위
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-url`}
@@ -628,18 +665,18 @@ export function ExperimentConfigSheet({
                     <div className="flex items-end gap-4 pb-2 text-xs">
                       <label className="flex items-center gap-1.5">
                         <Checkbox checked={sqlmapGet} onCheckedChange={(c) => setSqlmapGet(c === true)} />
-                        <span>GET</span>
+                        <span>조회 요청 (GET)</span>
                       </label>
                       <label className="flex items-center gap-1.5">
                         <Checkbox checked={sqlmapPost} onCheckedChange={(c) => setSqlmapPost(c === true)} />
-                        <span>POST</span>
+                        <span>전송 요청 (POST)</span>
                       </label>
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-requests`} className="text-xs">
-                        max_requests
+                        최대 요청 수
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-requests`}
@@ -650,7 +687,7 @@ export function ExperimentConfigSheet({
                     </Field>
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-timeout`} className="text-xs">
-                        timeout_s
+                        실행 제한 시간 (초)
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-timeout`}
@@ -662,7 +699,7 @@ export function ExperimentConfigSheet({
                     </Field>
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-calls`} className="text-xs">
-                        max_calls
+                        최대 실행 횟수
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-calls`}
@@ -678,7 +715,7 @@ export function ExperimentConfigSheet({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field>
-                <FieldLabel htmlFor={`${formId}-reqwork`}>required_work (JSON, 선택)</FieldLabel>
+                <FieldLabel htmlFor={`${formId}-reqwork`}>필수 작업 조건 (JSON, 선택)</FieldLabel>
                 <Textarea
                   id={`${formId}-reqwork`}
                   name="required_work"
@@ -692,10 +729,10 @@ export function ExperimentConfigSheet({
                 />
               </Field>
               <Field>
-                <FieldLabel htmlFor={`${formId}-criteria`}>criteria (JSON, 선택)</FieldLabel>
+                <FieldLabel htmlFor={`${formId}-criteria`}>완료 판정 기준 (JSON, 선택)</FieldLabel>
                 <label className="flex items-center gap-2 text-xs mb-1">
                   <Checkbox checked={autoCriteria} onCheckedChange={(checked) => setAutoCriteria(checked === true)} />
-                  <span>기준 자동 생성 (auto_criteria)</span>
+                  <span>완료 판정 기준 자동 생성</span>
                 </label>
                 <Textarea
                   id={`${formId}-criteria`}
@@ -706,8 +743,7 @@ export function ExperimentConfigSheet({
                   placeholder='{"rules": [...]}'
                 />
                 <FieldDescription>
-                  `auto_criteria`를 켜면 실행 시 `evidence-inventory-v1` 기준을 자동 적용하며, 명시적 `criteria`는 함께
-                  설정할 수 없습니다.
+                  자동 생성을 켜면 실행 시 기본 완료 판정 기준을 적용합니다. 직접 입력한 기준과 함께 사용할 수 없습니다.
                 </FieldDescription>
               </Field>
             </div>

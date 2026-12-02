@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import urllib.error
@@ -1525,6 +1526,87 @@ def test_provider_edit_preserves_validated_environment_name(tmp_path: Path, monk
             assert path.read_bytes() == saved
     finally:
         service.close()
+
+
+def test_start_with_ephemeral_api_key_is_validated_and_not_persisted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    exp_dir = tmp_path / "experiments"
+    out_dir = tmp_path / "runs"
+    provider_file = tmp_path / "provider.json"
+    provider_file.write_text(
+        json.dumps({
+            "schema_version": "provider-1",
+            "base_url": "http://127.0.0.1:18080/v1",
+            "model": "ephemeral-test-model",
+            "api_key_env": "TEST_EPHEMERAL_UI_KEY",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TEST_EPHEMERAL_UI_KEY", raising=False)
+    job_file = _write_cli_job(exp_dir, name="ephemeral-key-job")
+    job = json.loads(job_file.read_text(encoding="utf-8"))
+    job["provider_file"] = str(provider_file)
+    job_file.write_text(json.dumps(job), encoding="utf-8")
+
+    captured_keys: list[str] = []
+    real_harness = ui_jobs.Harness
+
+    def scripted_harness(config, *, model=None, **kwargs):  # noqa: ANN001
+        captured_keys.append(config.model.api_key)
+        return real_harness(config, model=_ScriptedModel(), **kwargs)
+
+    monkeypatch.setattr(ui_jobs, "Harness", scripted_harness)
+    svc = UiJobService(experiments_dir=exp_dir, out_dir=out_dir)
+    secret = "transient-only-secret-value"
+    try:
+        with UiJobServer(svc, port=0) as srv:
+            start_url = f"{srv.url}/jobs/ephemeral-key-job/start"
+            invalid_values = (None, 5, "", "  ", "line\nbreak", "x" * 4097)
+            for index, value in enumerate(invalid_values):
+                request_id = f"invalid-key-{index:08d}"
+                status, result = _http_json(
+                    start_url,
+                    method="POST",
+                    body={"start_request_id": request_id, "api_key": value},
+                )
+                assert status == 400
+                assert result["error"]["code"] in {"invalid_api_key", "invalid_request"}
+                assert svc._store.get_start("local", request_id) is None
+            assert captured_keys == []
+
+            request_id = "valid-key-00000001"
+            status, started = _http_json(
+                start_url,
+                method="POST",
+                body={"start_request_id": request_id, "api_key": secret},
+            )
+            assert status == 201
+            assert started["idempotent_replay"] is False
+            assert captured_keys == [secret]
+            assert secret not in json.dumps(started)
+            assert "TEST_EPHEMERAL_UI_KEY" not in os.environ
+
+            status, replay = _http_json(
+                start_url,
+                method="POST",
+                body={"start_request_id": request_id, "api_key": "different-valid-key"},
+            )
+            assert status == 200
+            assert replay["idempotent_replay"] is True
+            assert replay["run_id"] == started["run_id"]
+            assert captured_keys == [secret]
+            assert secret not in json.dumps(replay)
+            assert secret not in json.dumps(_http_json(f"{srv.url}/starts/{request_id}"))
+            assert secret not in json.dumps(_http_json(f"{srv.url}/jobs"))
+
+    finally:
+        svc.close()
+    for path in (job_file, provider_file, *out_dir.rglob("*")):
+        if path.is_file():
+            data = path.read_bytes()
+            assert secret.encode() not in data, str(path)
+            assert b"different-valid-key" not in data, str(path)
 
 
 def test_provider_context_budget_round_trips_and_survives_legacy_put(tmp_path: Path) -> None:

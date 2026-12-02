@@ -447,6 +447,25 @@ def test_llm_api_key_is_an_ordinary_secret_usable_via_api_key_env(tmp_path):
     assert config.model.api_key_env == "LLM_API_KEY"
 
 
+def test_run_api_key_override_uses_selected_provider_without_environment_mutation(
+    tmp_path, monkeypatch
+):
+    path = _provider_file(tmp_path)
+    monkeypatch.delenv("PROVIDER_API_KEY", raising=False)
+    key = secrets.token_urlsafe()
+    config = HarnessConfig.from_env(
+        {"LLM_PROVIDER_FILE": str(path)}, api_key_override=key
+    )
+    assert config.model.api_key == key
+    assert config.model.api_key_env == PROVIDER["api_key_env"]
+    assert config.model.model == PROVIDER["model"]
+    assert config.model.base_url == PROVIDER["base_url"]
+    assert "PROVIDER_API_KEY" not in os.environ
+    assert key not in repr(config)
+    with pytest.raises(ConfigError):
+        HarnessConfig.from_env({"LLM_PROVIDER_FILE": str(path)})
+
+
 def test_explicit_env_mapping_is_isolated_from_os_environ_and_dotenv(tmp_path, monkeypatch):
     path = _provider_file(tmp_path)
     dotenv = tmp_path / ".env"

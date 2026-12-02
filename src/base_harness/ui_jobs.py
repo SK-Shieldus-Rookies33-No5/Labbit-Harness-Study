@@ -109,6 +109,7 @@ _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = 10_485_760
 _MAX_PERMISSION_EVENTS = 5_000
 _MAX_PROVIDER_APPROVAL_BYTES = 65_536
+_MAX_RUN_API_KEY_BYTES = 4_096
 _PRIVATE_PROVIDER_NETWORKS = tuple(
     ipaddress.ip_network(network)
     # Tailscale IPv4 uses shared address space; an exact URL/key approval still applies.
@@ -1693,10 +1694,28 @@ class UiJobService:
         return save_job(self._experiments_dir, self._providers_dir, job_id, body, create_only=False)
 
     def start_job(
-        self, owner: str, job_id: str, start_request_id: str, attachments: Attachments | None = None
+        self,
+        owner: str,
+        job_id: str,
+        start_request_id: str,
+        attachments: Attachments | None = None,
+        *,
+        api_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         safe_job = _validate_id(job_id, _ID_RE, "job_id")
         safe_req = _validate_id(start_request_id, _START_REQ_RE, "start_request_id")
+        if api_key is not None and (
+            not isinstance(api_key, str)
+            or not api_key.strip()
+            or not api_key.isascii()
+            or not api_key.isprintable()
+            or len(api_key.encode("utf-8")) > _MAX_RUN_API_KEY_BYTES
+        ):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_api_key",
+                "api_key must be a nonempty printable ASCII string",
+            )
         if attachments is not None and attachments.pins:
             if self._lock_fd is None:
                 row = self._store.get_start(owner, safe_req)
@@ -1705,11 +1724,16 @@ class UiJobService:
                 ):
                     return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
             with self._attachment_writer():
-                return self._start_job(owner, safe_job, safe_req, attachments)
-        return self._start_job(owner, safe_job, safe_req, None)
+                return self._start_job(owner, safe_job, safe_req, attachments, api_key)
+        return self._start_job(owner, safe_job, safe_req, None, api_key)
 
     def _start_job(
-        self, owner: str, safe_job: str, safe_req: str, attachments: Attachments | None
+        self,
+        owner: str,
+        safe_job: str,
+        safe_req: str,
+        attachments: Attachments | None,
+        api_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         prefix = safe_job[:55].rstrip("._-") or "run"
         provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
@@ -1774,7 +1798,9 @@ class UiJobService:
                 base_config = (
                     HarnessConfig()
                     if model is not None
-                    else HarnessConfig.from_env(provider_file=cfg.provider_file)
+                    else HarnessConfig.from_env(
+                        provider_file=cfg.provider_file, api_key_override=api_key
+                    )
                 )
             except ConfigError as exc:
                 raise UiJobApiError(
@@ -2925,13 +2951,15 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
                 return
             body = self._read_json_body(max_bytes=MAX_START_BYTES, unique_keys=True)
-            if set(body) - {"start_request_id", "attachments"} or not isinstance(
-                body.get("start_request_id"), str
+            if (
+                set(body) - {"start_request_id", "attachments", "api_key"}
+                or not isinstance(body.get("start_request_id"), str)
+                or ("api_key" in body and not isinstance(body["api_key"], str))
             ):
                 raise UiJobApiError(
                     HTTPStatus.BAD_REQUEST,
                     "invalid_request",
-                    "body must contain a string start_request_id and optional attachments",
+                    "string start_request_id is required; attachments and api_key are optional",
                 )
             try:
                 attachments = (
@@ -2942,7 +2970,8 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST, "invalid_attachments", "invalid attachments"
                 ) from exc
             status, payload = svc.start_job(
-                owner, m.group(1), body["start_request_id"], attachments
+                owner, m.group(1), body["start_request_id"], attachments,
+                api_key=body.get("api_key"),
             )
             self._send_json(status, payload)
         except PdfAnalysisError as exc:
