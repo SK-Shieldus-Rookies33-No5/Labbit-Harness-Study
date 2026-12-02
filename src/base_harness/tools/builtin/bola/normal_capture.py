@@ -8,6 +8,7 @@ never executable request sources.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -525,7 +526,24 @@ def _playwright_observe(
                 route.abort()
             else:
                 sent_counts[key] = sent_counts.get(key, 0) + 1
-                route.continue_()
+                if used_reference:
+                    try:
+                        resp = route.fetch(max_redirects=0)
+                    except Exception:
+                        route.abort()
+                        return
+                    if 300 <= resp.status < 400:
+                        with contextlib.suppress(Exception):
+                            resp.dispose()
+                        route.fulfill(status=502, content_type="text/plain", body=b"")
+                        return
+                    try:
+                        route.fulfill(response=resp)
+                    finally:
+                        with contextlib.suppress(Exception):
+                            resp.dispose()
+                else:
+                    route.continue_()
             return
         if url == args["expected_url"] and method == args["expected_method"]:
             counts["target"] += 1
@@ -587,11 +605,9 @@ def _playwright_observe(
                 if user_locator.count() != 1 or not user_locator.is_visible():
                     raise ValueError("login input selector is not unique and visible")
                 user_locator.fill(effective_user_id, timeout=remaining_ms())
-                submit = _validated_submit(page, args)
-                pw_handles = page.locator(args["password_selector"]).element_handles()
-                if len(pw_handles) != 1 or not pw_handles[0].is_visible():
+                submit, pw_handle = _validated_submit(page, args)
+                if not pw_handle.is_visible():
                     raise ValueError("login input selector is not unique and visible")
-                pw_handle = pw_handles[0]
                 if not is_password_input_handle(pw_handle):
                     raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
                 pw_handle.fill(effective_password, timeout=remaining_ms())
@@ -606,7 +622,7 @@ def _playwright_observe(
                     if locator.count() != 1 or not locator.is_visible():
                         raise ValueError("login input selector is not unique and visible")
                     locator.fill(value, timeout=remaining_ms())
-                submit = _validated_submit(page, args)
+                submit, _ = _validated_submit(page, args)
             before = page.evaluate(_STORAGE_SNAPSHOT)
             if not isinstance(before, dict):
                 raise ValueError("invalid session storage snapshot")

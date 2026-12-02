@@ -799,3 +799,120 @@ def test_known_gap_unattributed_char_array_remains_not_sent():
     )
     assert res.fields[1].verdict == VERDICT_NOT_SENT
     assert res.body_withheld is False
+
+
+def test_c3_decode_candidate_cap_exceeded_fails_closed():
+    pw = "Zq8!rT2#pLm"
+    b64_twice = base64.b64encode(base64.b64encode(pw.encode()).decode().encode()).decode()
+    junk = " ".join(f"junkword{i:03d}" for i in range(70))
+    fields = [
+        FieldInput("#username", "test1", sensitive=False),
+        FieldInput("#password", pw, sensitive=True),
+    ]
+
+    # 1) Single-leaf candidate cap exceeded on unattributed leaf -> UNKNOWN + withheld
+    res_unattr = evaluate_e2e_verdict(
+        url=URL,
+        fields=fields,
+        body_bytes=json.dumps({"userId": "test1", "data": f"{junk} {b64_twice}"}).encode(),
+        content_type="application/json",
+    )
+    assert res_unattr.fields[1].verdict == VERDICT_UNKNOWN
+    assert res_unattr.body_withheld is True
+
+    # 2) Total 1024 candidate cap exceeded across many leaves -> UNKNOWN + withheld
+    many_leaves = {
+        "userId": "test1",
+        **{f"k{i}": " ".join(f"w{i}x{j:04d}zz" for j in range(70)) for i in range(20)},
+        "data": b64_twice,
+    }
+    res_total = evaluate_e2e_verdict(
+        url=URL,
+        fields=fields,
+        body_bytes=json.dumps(many_leaves).encode(),
+        content_type="application/json",
+    )
+    assert res_total.fields[1].verdict == VERDICT_UNKNOWN
+    assert res_total.body_withheld is True
+
+    # 3) Attributed leaf exceeding candidate cap never yields TRANSFORMED
+    res_attr = evaluate_e2e_verdict(
+        url=URL,
+        fields=fields,
+        body_bytes=json.dumps({"userId": "test1", "password": f"{junk} {b64_twice}"}).encode(),
+        content_type="application/json",
+    )
+    assert res_attr.fields[1].verdict == VERDICT_UNKNOWN
+    assert res_attr.body_withheld is True
+
+    # 4) Control below cap still detects plaintext and withholds
+    res_ctrl = evaluate_e2e_verdict(
+        url=URL,
+        fields=fields,
+        body_bytes=json.dumps({"userId": "test1", "data": f"junkword001 {b64_twice}"}).encode(),
+        content_type="application/json",
+    )
+    assert res_ctrl.fields[1].verdict == VERDICT_UNKNOWN
+    assert res_ctrl.body_withheld is True
+
+
+def test_n8_recovers_outer_ascii_encoded_high_entropy_ciphertext_and_blocks_nested_plain():
+    import os
+    from urllib.parse import quote
+
+    pw = "Zq8!rT2#pLm"
+    fields = [
+        FieldInput("#username", "test1", sensitive=False),
+        FieldInput("#password", pw, sensitive=True),
+    ]
+    rsa_b64 = base64.b64encode(os.urandom(256)).decode()
+    jwe_hdr = (
+        base64.urlsafe_b64encode(b'{"alg":"RSA-OAEP-256","enc":"A256GCM"}')
+        .decode()
+        .rstrip("=")
+    )
+    jwe_tok = ".".join(
+        [jwe_hdr]
+        + [base64.urlsafe_b64encode(os.urandom(n)).decode().rstrip("=") for n in (256, 12, 32, 16)]
+    )
+
+    for payload in (
+        quote(rsa_b64, safe=""),
+        base64.b64encode(rsa_b64.encode()).decode(),
+        rsa_b64.encode().hex(),
+        jwe_tok,
+    ):
+        res = evaluate_e2e_verdict(
+            url=URL,
+            fields=fields,
+            body_bytes=json.dumps({"userId": "test1", "password": payload}).encode(),
+            content_type="application/json",
+        )
+        assert res.fields[1].verdict == VERDICT_TRANSFORMED
+        assert res.body_withheld is False
+
+    # Plaintext check must still run first and withhold nested plaintext encodings
+    b64_1 = base64.b64encode(pw.encode()).decode()
+    b64_2 = base64.b64encode(b64_1.encode()).decode()
+    b64_3 = base64.b64encode(b64_2.encode()).decode()
+    b64_4 = base64.b64encode(b64_3.encode()).decode()
+    b64_hex = base64.b64encode(pw.encode().hex().encode()).decode()
+    jwt_hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    jwt_pld = base64.urlsafe_b64encode(json.dumps({"p": pw}).encode()).decode().rstrip("=")
+    jwt_tok = f"{jwt_hdr}.{jwt_pld}.sig12345"
+
+    for leak_body in (
+        {"userId": "test1", "password": b64_2},
+        {"userId": "test1", "password": b64_3},
+        {"userId": "test1", "password": b64_4},
+        {"userId": "test1", "data": b64_hex},
+        {"userId": "test1", "data": jwt_tok},
+    ):
+        res_leak = evaluate_e2e_verdict(
+            url=URL,
+            fields=fields,
+            body_bytes=json.dumps(leak_body).encode(),
+            content_type="application/json",
+        )
+        assert res_leak.fields[1].verdict != VERDICT_TRANSFORMED
+        assert res_leak.body_withheld is True

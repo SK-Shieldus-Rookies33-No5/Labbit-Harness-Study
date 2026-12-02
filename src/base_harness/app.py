@@ -2415,6 +2415,7 @@ class Harness:
                 trusted_xss_verifiers=False,
                 trusted_file_download_verifiers=False,
                 provider_keys=capture.keys if capture is not None else (),
+                extra_secrets=self._literal_secrets,
             )
             return _ResourceScopedEngine(
                 planner=planner,

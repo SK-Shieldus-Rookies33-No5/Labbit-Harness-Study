@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-02 18:59 KST (UTC+09:00)
+수정 일시: 2026-12-02 20:32 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -168,24 +168,29 @@
 | 11월 24일 · `84e4d97` | 보고 예제가 저장된 인용 메타데이터 `quote_span`을 `EvidenceSnapshot` 생성자 인자처럼 읽어 복원에 실패했다. | 예제의 읽기 경로를 수정했다. 아래의 증거 연결 회귀와 별개다. [회귀 조사: 영향과 검증 범위](../evidence-management/verification/auth-context-evidence-link-regression.md#영향과-검증-범위) |
 | 12월 2일 · 정적 검토 | `e2e_encrypt_login_password`(`1ea6038`에서 추가)는 `.env`의 `HARNESS_CREDENTIAL_*`가 있을 때만 등록되고, 모델에는 `test1` 같은 참조 ID만 주고 하네스가 Labbit 로그인 봉투를 만든다. 세 가지를 확인했다. (1) 현재 `.env`에 해당 변수가 없어 도구가 등록되지 않으며 `runs/`에 호출 기록이 없다. (2) 도구가 키 요청 경로를 정확히 `/security/e2e-keys`, 로그인 주소 경로를 정확히 `/auth/login/password`로 검사한다(`tools/builtin/auth/e2e_login.py`). `experiments/bank-idor-bola.json`의 목표는 실제 전송 주소를 `/api/auth/login/password`로 적고 있어, 관찰한 주소를 그대로 넘기면 거부될 수 있다. (3) 플래너 프롬프트, 스킬, 실험 목표 어디에도 이 도구를 언제 쓰는지 안내가 없고 설명은 `README.md`에만 있다. 플래너 프롬프트의 "워커에게 사이트의 암호화를 다시 구현하게 하지 않는다"와의 관계도 적혀 있지 않다. | **대체 구현 반영(2026-12-02, 독립 검토 전).** `browser_login`과 `bola_observe_normal_request`가 `credential_id`(`HARNESS_CREDENTIAL_<ID>` + `_USER`, 선택 `_ORIGIN`)를 직접 지원해 사이트에 묶이지 않는 참조 경로를 제공하며, `e2e_encrypt_login_password`는 `HARNESS_ENABLE_LABBIT_E2E_LOGIN=1`과 `credentials`가 모두 있을 때만 등록되도록 분리했다. `prepare_e2e_body`의 `value_env`도 같은 원문 일치 가리개 목록에 동적 등록된다(장기 통합 여부는 후속 과제). [프롬프트 변경 기록](../../prompts/CHANGELOG.md) |
 
-### 12월 2일 — 로그인 도구 `credential_id` 참조·원문 가리개 및 E2E 재검토 반영 (`task_be528a8eff37`)
+### 12월 2일 — 로그인 도구 `credential_id` 참조·원문 가리개 및 E2E 재검토 반영 (`task_be528a8eff37`, 검토 지적 반영 `task_1373a265a2b5`)
 
-- **독립 검토 상태:** **검토 전**
+- **독립 검토 상태:** **수정 후 승인** (검토자: Claude Opus 5.5, 기준 커밋 `8a2f52a`, `credential_ref_impl_review.md` — 차단 3건 C-1·C-2·C-3 및 비차단 N-1~N-9 반영)
 - **구현 내용:**
-  - 설정(`config.py`): `HARNESS_CREDENTIAL_<ID>` 수집에서 `_USER`/`_ORIGIN` 예약 접미사 제외, `_USER` 누락·8자 미만 비밀번호 제외(ID만 경고 로그), 선택 `_ORIGIN` 검증·정규화, `HARNESS_ENABLE_LABBIT_E2E_LOGIN=1` 플래그 추가.
-  - 도구(`common/credential_refs.py`, `common/browser_login.py`, `bola/normal_capture.py`): `credential_id`/`password` 배타 검증, `args` 불변(B1), `begin_account_login` 이전 선검증(B5), `input[type=password]` 입력 전·후 동일 핸들 검사 및 `_validated_submit` 선행, 승인 로그인 POST 외 요청의 비밀 변형 차단(B3), 참조 경로 `session_verification` 실패 시 재시도 차단(N3).
-  - 가리개(`redaction.py`, `app.py`, `tools/executor.py`, `tools/transactions.py`, `traffic/store.py`, `model/exchanges.py`, `e2e_body.py`): 설정된 참조 비밀번호(원문·percent·JSON 이스케이프) 및 `prepare_e2e_body` `value_env` 해석 값을 도구 결과·`_WorkerSecrets`/이벤트·모델 교환 DB·트래픽 DB 투영·보고서 원문 일치 가리개에 연결(B2).
-  - E2E 판정 재검토 반영(`e2e_verdict.py`, `browser_login.py`, `e2e_body.py`, `types.py`, `tests/`): 최대 3겹 BFS 디코드(percent·base64 std/url ≥8자·hex·JWT/구분자 토큰·UTF-8/UTF-16LE·zlib ≤65,536B, 리프 64/전체 1024/텍스트 128KB 상한), 귀속 리프가 출력 가능 ASCII(≥90%)로 풀리면 `transformed` 대신 `unknown`(본문 보류), B-2 봉투 키(`ct`/`encryptedData`/`encrypted_data`/`encryptedValue`/`enc_value`/`cipherData` 및 `_TRANSFORM_AFFIXES` 직속 자식) 복구, 귀속 리프 밖 일치 시 거짓 `plain` 대신 `unknown`(본문 보류), 판정 예외 시 `e2e_verdict_error` 타입명 기록(N1), ruff 0건.
-  - 프롬프트·실험·문서: `prompts/planner/login_guidance.md`, `skills/bola_idor/SKILL.md`, 5개 `experiments/bank-*.json`(`{{ENV:BANK_*_PW}}` 제거, `{{ENV:}}` 기능 유지), `.env.example`, `README.md`, `prompts/CHANGELOG.md`, `prompts/README.md`.
+  - 설정(`config.py`): `HARNESS_CREDENTIAL_<ID>` 수집에서 `_USER`/`_ORIGIN` 예약 접미사 제외 및 짝 없는 `_USER`/`_ORIGIN` 경고(ID만), `_USER` 누락·8자 미만 비밀번호 제외(ID만 경고 로그), `<12자` 영문 소문자·숫자 비밀번호 과다 가림 경고(ID만, 제외 안 함), 선택 `_ORIGIN` 호스트 소문자화 및 기본 포트(`:80`/`:443`) 제거 정규화, `HarnessConfig.__post_init__` 에서 `login_credentials` `MappingProxyType` 고정, `HARNESS_ENABLE_LABBIT_E2E_LOGIN=1` 플래그 추가.
+  - 도구(`common/credential_refs.py`, `common/browser_login.py`, `bola/normal_capture.py`): `browser_login` 빈 비밀번호 우회 분기 제거(C-1, 항상 `resolve_login_credentials` 호출), 참조 경로 승인 로그인 POST 에서 `route.fetch(max_redirects=0)` 로 3xx 리다이렉트 재전송 차단 및 `session_verification` 실패 보고 / 200+`Set-Cookie` 시 `route.fulfill(response=...)` + 쿠키 전달(C-2), `PASSWORD_INPUT_ONLY_ERROR` 영문 통일(N-1), percent/hex 대소문자 무시 요청 차단(N-2, 원문·base64는 대소문자 구분 유지), `_validated_submit` 이 반환한 동일 password 핸들로 `input[type=password]` 검사·입력(N-6), `args` 불변(B1), `begin_account_login` 이전 선검증(B5), 참조 경로 `session_verification` 실패 시 재시도 차단(N3).
+  - 가리개(`redaction.py`, `app.py`, `tools/executor.py`, `tools/transactions.py`, `traffic/store.py`, `model/exchanges.py`, `e2e_body.py`): `expand_literal_secrets` 에 소문자 percent·`html.escape(quote=True/False)`·`&#39;`/`&#x27;`·base64/base64url(패딩 유무) 추가(N-3, 원문 동일·8자 미만 제외), `PrivateTextCatalog` 조기 반환 전 가리개 적용(N-5a), `app.py` custom tools 경로 `_LoopIntentWorker` 에 `extra_secrets` 전달(N-5b), 설정된 참조 비밀번호 및 `prepare_e2e_body` `value_env` 해석 값(8자 이상)을 도구 결과·`_WorkerSecrets`/이벤트·모델 교환 DB·트래픽 DB 투영·보고서에 연결(B2).
+  - E2E 판정 재검토 반영(`e2e_verdict.py`, `browser_login.py`, `e2e_body.py`, `types.py`, `tests/`): 최대 3겹 BFS 디코드 및 3상태(`found`/`not_found`/`incomplete`)로 상한 초과 시 안전하게 `unknown`·본문 보류(C-3), 출력 가능 ASCII 층을 한 번 더 풀어 고엔트로피 바이트(≥3.8, ≥16B)면 `transformed` 복구 및 JWE compact 복구(N-8, 평문 검사는 선행 유지), B-2 봉투 키 복구, 귀속 리프 밖 일치 시 `unknown`(본문 보류), 판정 예외 시 `e2e_verdict_error` 기록(N1).
+  - 프롬프트·실험·문서: `prompts/planner/login_guidance.md`, `skills/bola_idor/SKILL.md`, 5개 `experiments/bank-*.json`(`{{ENV:BANK_*_PW}}` 제거, `{{ENV:}}` 기능 유지), `.env.example`(SQLI `_USER` 주석·과다 가림 경고), `README.md`(과다 가림·8자 미만 `value_env` 미등록 안내), `prompts/CHANGELOG.md`, `prompts/README.md`.
 - **검증 명령 및 환경:** Linux, Python 3.12.14, pytest 9.2.0 (샌드박스, `NO_PROXY=127.0.0.1,localhost`).
-  - `ruff check` (수정한 소스·테스트 20개 파일): 오류 0건.
-  - 관련 테스트(`NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -m pytest -q -p no:cacheprovider -rf tests/test_config.py tests/test_browser_login.py tests/test_e2e_login_tool.py tests/test_e2e_verdict.py tests/test_e2e_body_tool.py tests/test_builtin_tools.py tests/test_capability_consistency.py tests/test_prompts.py tests/test_worker_profiles.py tests/test_bola_normal_capture.py tests/test_experiment.py tests/test_credential_ref_redaction.py`): 551건 전건 통과(재확인 실행 기준).
-  - 전체 스위트(`NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -m pytest -q -p no:cacheprovider -rf`): 변경 전 기준 17건(`test_approval_traffic_read` 2건 + `test_architecture` 6건 + `test_artex_published_report` 5건 + `test_examples` 1건 + `test_file_download_goal_settlement` 1건 + `test_traffic` 1건 + `test_ui_pdf_analysis` 1건) 외에 샌드박스 실행에서 `test_adapters` 2건(`test_mcp_adapter_timeout_and_oversize_kill_and_reap_process_group`, `test_shell_adapter_streams_bounded_output_and_kills_descendants_when_parent_exits`), `test_approval_traffic_read` 추가 2건(`test_scoped_capture_checks_empty_approval_schema` umask 검사), `test_ui_pdf_analysis` 추가 19건, `test_ui_provider_models` 4건이 실패로 관찰됨. `test_config.py::test_harness_config_has_no_worker_alias_and_planner_model_is_last_field` 1건 실패는 `HarnessConfig` 필드 순서(`planner_model` 마지막 유지) 수정으로 해소함.
-- **미검증 범위:** 실제 대상 사이트(`bank.ctype.cloud`) 로그인·E2E 동작, 실제 상용 LLM 제공사 호출, 사용자 `.env` 마이그레이션, `artex-web` UI 표시.
+  - `ruff check` (수정한 소스·테스트 파일): 오류 0건.
+  - 관련 테스트 12개 파일(`tests/test_config.py`, `test_browser_login.py`, `test_e2e_login_tool.py`, `test_e2e_verdict.py`, `test_e2e_body_tool.py`, `test_builtin_tools.py`, `test_capability_consistency.py`, `test_prompts.py`, `test_worker_profiles.py`, `test_bola_normal_capture.py`, `test_experiment.py`, `test_credential_ref_redaction.py`): 전건 통과(실제 Chromium 307 차단·200 `Set-Cookie`·`type=text` 거부·`Harness.run` 되비춤 종단 시험 포함).
+  - `tests/test_architecture.py`: 변경 전과 동일한 6건 실패만 유지(신규 위반 0건).
+  - `probe_fp.py`: E2E N-8 4종(`rsa_b64_pct_in_json`, `rsa_b64_twice`, `jwe_compact`, `hex_of_b64_rsa`) 각 300/300 `transformed` 복구, 누출 행 신규 열림 0건.
+- **미검증 범위:** 전체 스위트(조정자 실행), 실제 대상 사이트(`bank.ctype.cloud`) 로그인·E2E 동작, 실제 상용 LLM 제공사 호출, 사용자 `.env` 마이그레이션, `artex-web` UI 표시.
 - **남는 위험:**
   1. 평문 `password` 경로는 여전히 모델 입력·제공사로 전달된다.
   2. `http_send`로 직접 보내는 로그인은 이번 범위 밖이다.
   3. `auto_in_scope` 승인 모드에서는 모델이 고른 범위 내 POST로 값이 한 번 전송될 수 있다(`_ORIGIN` 묶음과 `input[type=password]` 제약으로 줄였을 뿐 완전히 없애지 못함).
+  4. 내용 기반 요청 차단은 적대적 페이지 스크립트의 임의 인코딩을 막지 못한다(우연한 유출만 줄임).
+  5. 가리개는 나열한 변형만 가린다(이중 인코딩·전체 `\uXXXX` 미처리).
+  6. 실행 중 가리개 목록이 커지면 같은 거래의 DB 투영과 내보내기 사본이 달라질 수 있다(미확인).
+  7. DNS prefetch·WebRTC 는 Playwright `route` 를 거치지 않는다(미확인).
 
 ## 3. 증거 연결: 같은 거래인지 누가 어떻게 확인하는가
 

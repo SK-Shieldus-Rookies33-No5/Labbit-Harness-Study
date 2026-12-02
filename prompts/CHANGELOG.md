@@ -1,7 +1,7 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-02 18:38 KST (UTC+09:00)
+수정 일시: 2026-12-02 20:30 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
@@ -18,6 +18,7 @@
 | `prompts/planner/login_guidance.md` | 운영자 제공 테스트 계정은 로그인 워커에 `credential_id`를 지시하고 `password`는 실행 중 생성/관찰 값에만 쓰며 둘을 함께 주지 말라는 문장 추가 | 플래너가 평문 대신 참조 ID를 지시하도록 안내 |
 | `skills/bola_idor/SKILL.md` | "browser_login takes user_id and password as tool arguments" 문장을 `browser_login`과 `bola_observe_normal_request`의 `credential_id`·`password` 규칙에 맞게 갱신 | 스킬 지침과 실제 도구 계약 일치 |
 | `experiments/bank-file-download*.json`, `bank-sqli.json`, `bank-idor-bola.json` | 목표의 `{{ENV:BANK_*_PW}}` 자리표시자를 제거하고 계정과 `credential_id`를 적는 문장으로 교체(`{{ENV:}}` 기능 자체는 유지) | 실행 시 목표 문자열에 비밀번호 평문이 주입돼 모델로 전달되는 경로 차단 |
+| `browser_login`, `bola_observe_normal_request` (`credential_refs.py` `PASSWORD_INPUT_ONLY_ERROR`) | 참조 경로 `input[type=password]` 거부 문구를 영어로 변경 (`"credential_id login accepts only an input[type=password] field; do not retry with a plaintext password"`) | 모델에 전달되는 도구 오류 문구의 언어 일관성 유지 및 평문 재시도 방지 |
 
 ## 2026-12-02 로그인·E2E 플래너 지침 분리 및 필드별 E2E 변환 감지
 

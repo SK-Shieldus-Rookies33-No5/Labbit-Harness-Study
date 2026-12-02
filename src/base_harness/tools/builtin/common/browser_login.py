@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from collections.abc import Callable, Mapping
@@ -300,7 +301,7 @@ def _form_stage(
         raise BrowserLoginError(stage, reason) from exc
 
 
-def _validated_submit(page: Any, args: dict[str, Any]) -> Any:
+def _validated_submit(page: Any, args: dict[str, Any]) -> tuple[Any, Any]:
     """Resolve one control and both fields with Playwright's full selector syntax."""
     submit_handles = _at_stage(
         "login_submit", lambda: page.locator(args["submit_selector"]).element_handles()
@@ -338,7 +339,7 @@ def _validated_submit(page: Any, args: dict[str, Any]) -> Any:
         raise BrowserLoginError("login_submit", "element present but not visible")
     if not _at_stage("login_submit", submit.is_enabled):
         raise BrowserLoginError("login_submit", "element is disabled")
-    return submit
+    return submit, fields[1]
 
 
 def _origin(url: str) -> str:
@@ -396,7 +397,13 @@ def _browser_login(
     deadline = time.monotonic() + max(1, timeout_s - 2)
     diagnostic = diagnostic if diagnostic is not None else {}
     durations = diagnostic.setdefault("stage_durations_ms", {})
-    counts = {"requests": 0, "writes": 0, "approved_posts": 0, "submit_started": False}
+    counts: dict[str, Any] = {
+        "requests": 0,
+        "writes": 0,
+        "approved_posts": 0,
+        "submit_started": False,
+        "login_redirect_blocked": False,
+    }
     diagnostic["approved_post_count"] = 0
     diagnostic["attempted_post_count"] = 0
     diagnostic["submit_started"] = False
@@ -573,6 +580,46 @@ def _browser_login(
                                 "url": verdict.url,
                                 "fields": [fv.to_dict() for fv in verdict.fields],
                             }
+                        if used_reference:
+                            try:
+                                resp = route.fetch(max_redirects=0)
+                            except Exception:
+                                route.abort()
+                                return
+                            if 300 <= resp.status < 400:
+                                counts["login_redirect_blocked"] = True
+                                diagnostic["login_post_response_status"] = resp.status
+                                append_bounded("blocked_requests", {
+                                    "method": request.method,
+                                    "path": _safe_route_path(request.url, origin),
+                                    "reason": "login_post_redirect",
+                                    "phase": (
+                                        "after_submit" if counts["submit_started"]
+                                        else "before_submit"
+                                    ),
+                                    "query_present": _query_present(request.url),
+                                })
+                                with contextlib.suppress(Exception):
+                                    resp.dispose()
+                                route.fulfill(status=502, content_type="text/plain", body=b"")
+                                return
+                            if on_set_cookie is not None:
+                                try:
+                                    for header in getattr(resp, "headers_array", ()) or ():
+                                        name = (
+                                            header.get("name", "")
+                                            if isinstance(header, dict) else ""
+                                        )
+                                        if name.lower() == "set-cookie":
+                                            on_set_cookie(header.get("value"))
+                                except Exception:
+                                    on_set_cookie(None)
+                            try:
+                                route.fulfill(response=resp)
+                            finally:
+                                with contextlib.suppress(Exception):
+                                    resp.dispose()
+                            return
                     route.continue_()
 
             _at_stage("request_routing", lambda: context.route("**/*", route_request))
@@ -692,33 +739,24 @@ def _browser_login(
                 lambda locator: locator.fill(effective_user_id, timeout=remaining_ms()),
             ))
             if used_reference:
-                submit = _validated_submit(page, args)
+                submit, password_handle = _validated_submit(page, args)
 
                 def fill_reference_password() -> None:
                     locator = page.locator(args["password_selector"])
-                    handles = _at_stage("login_password_input", locator.element_handles)
-                    if len(handles) != 1:
-                        state = _describe_element_state(locator)
-                        if state:
-                            reason = state
-                        elif not handles:
-                            reason = "element not found"
-                        else:
-                            reason = f"multiple matches ({len(handles)})"
-                        raise BrowserLoginError("login_password_input", reason)
-                    handle = handles[0]
                     if not _at_stage(
-                        "login_password_input", lambda: is_password_input_handle(handle)
+                        "login_password_input",
+                        lambda: is_password_input_handle(password_handle),
                     ):
                         raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
                     try:
-                        handle.fill(effective_password, timeout=remaining_ms())
+                        password_handle.fill(effective_password, timeout=remaining_ms())
                     except Exception as exc:
                         state = _describe_element_state(locator)
                         reason = f"{type(exc).__name__} ({state})" if state else type(exc).__name__
                         raise BrowserLoginError("login_password_input", reason) from exc
                     if not _at_stage(
-                        "login_password_input", lambda: is_password_input_handle(handle)
+                        "login_password_input",
+                        lambda: is_password_input_handle(password_handle),
                     ):
                         raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
 
@@ -730,7 +768,7 @@ def _browser_login(
                     args["password_selector"],
                     lambda locator: locator.fill(effective_password, timeout=remaining_ms()),
                 ))
-                submit = _validated_submit(page, args)
+                submit, _ = _validated_submit(page, args)
             storage_key = args["storage_key"]
             token_field = args["token_field"]
             before_storage = _at_stage(
@@ -761,9 +799,15 @@ def _browser_login(
                         ) from exc
                     raise
                 response = pending.value
-                diagnostic["login_post_response_status"] = response.status
+                if not counts["login_redirect_blocked"]:
+                    diagnostic["login_post_response_status"] = response.status
 
             timed("login_submit", lambda: _at_stage("login_submit", submit_and_capture))
+            if counts["login_redirect_blocked"]:
+                raise BrowserLoginError(
+                    "session_verification",
+                    "approved login POST returned a redirect",
+                )
             if counts["writes"] != 1 or counts["approved_posts"] != 1:
                 raise BrowserLoginError(
                     "session_verification",
@@ -879,31 +923,21 @@ def browser_login_tool(
         )
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
-        if not cred_map and "credential_id" not in args and "password" not in args:
-            from .credential_refs import ResolvedLoginCredentials
-
-            raw_uid = args.get("user_id", "")
-            resolved = ResolvedLoginCredentials(
-                user_id=raw_uid if isinstance(raw_uid, str) else "",
-                password="",
-                used_reference=False,
+        try:
+            login_arg = args.get("url", "")
+            page_arg = args.get("page_url", "")
+            resolved = resolve_login_credentials(
+                args,
+                cred_map,
+                login_url=login_arg if isinstance(login_arg, str) else "",
+                page_url=page_arg if isinstance(page_arg, str) else "",
             )
-        else:
-            try:
-                login_arg = args.get("url", "")
-                page_arg = args.get("page_url", "")
-                resolved = resolve_login_credentials(
-                    args,
-                    cred_map,
-                    login_url=login_arg if isinstance(login_arg, str) else "",
-                    page_url=page_arg if isinstance(page_arg, str) else "",
-                )
-            except CredentialResolutionError as exc:
-                return ToolOutput(
-                    f"Browser login failed at input_validation: {exc}; "
-                    "no authentication context was registered",
-                    is_error=True,
-                )
+        except CredentialResolutionError as exc:
+            return ToolOutput(
+                f"Browser login failed at input_validation: {exc}; "
+                "no authentication context was registered",
+                is_error=True,
+            )
         run_id = (
             transaction_store.cookie_run_id(context.run_id)
             if transaction_store is not None else context.run_id

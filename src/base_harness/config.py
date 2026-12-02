@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 _CREDENTIAL_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*")
 _CREDENTIAL_RESERVED_SUFFIXES = ("_USER", "_ORIGIN")
 _MIN_CREDENTIAL_PASSWORD_LEN = 8
+_WEAK_OVERMASK_PASSWORD_RE = re.compile(r"[a-z0-9]{1,11}\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,22 +43,35 @@ class CredentialReference:
     origin: str | None = None
 
 
-def _normalize_credential_origin(raw_origin: str) -> str | None:
+def normalize_origin_from_url(url: str, *, require_origin_only: bool = False) -> str | None:
+    """Normalize an HTTP(S) URL or origin to lowercase scheme://host[:port] without default port."""
     try:
-        parsed = urlsplit(raw_origin)
+        parsed = urlsplit(url)
     except ValueError:
         return None
+    scheme = parsed.scheme.lower()
     if (
-        parsed.scheme not in {"http", "https"}
+        scheme not in {"http", "https"}
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in {"", "/"}
     ):
         return None
-    return f"{parsed.scheme}://{parsed.netloc}"
+    if require_origin_only and (parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    host = parsed.hostname.lower()
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+
+
+def _normalize_credential_origin(raw_origin: str) -> str | None:
+    return normalize_origin_from_url(raw_origin, require_origin_only=True)
 
 
 def read_experiment_env(name: str) -> str | None:
@@ -275,6 +289,12 @@ class HarnessConfig:
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.login_credentials, MappingProxyType):
+            object.__setattr__(
+                self, "login_credentials", MappingProxyType(dict(self.login_credentials))
+            )
+
     @property
     def effective_planner_model(self) -> ModelConfig:
         """The model configuration the planner role uses (`planner_model` or `model`)."""
@@ -328,16 +348,28 @@ class HarnessConfig:
         if enable_labbit_e2e not in {"0", "1"}:
             raise ConfigError("HARNESS_ENABLE_LABBIT_E2E_LOGIN must be 0 or 1")
         raw_credentials: dict[str, tuple[str, str]] = {}
+        reserved_suffix_ids: list[str] = []
         for name, value in env.items():
             if not name.startswith("HARNESS_CREDENTIAL_") or not value:
                 continue
             raw_id = name.removeprefix("HARNESS_CREDENTIAL_")
-            if (
-                not _CREDENTIAL_ID_RE.fullmatch(raw_id)
-                or raw_id.endswith(_CREDENTIAL_RESERVED_SUFFIXES)
-            ):
+            if not _CREDENTIAL_ID_RE.fullmatch(raw_id):
+                continue
+            if raw_id.endswith(_CREDENTIAL_RESERVED_SUFFIXES):
+                reserved_suffix_ids.append(raw_id)
                 continue
             raw_credentials[raw_id.lower()] = (raw_id, value)
+        for raw_id in sorted(reserved_suffix_ids):
+            for suffix in _CREDENTIAL_RESERVED_SUFFIXES:
+                if raw_id.endswith(suffix):
+                    base_raw_id = raw_id[: -len(suffix)]
+                    if base_raw_id.lower() not in raw_credentials:
+                        logger.warning(
+                            "ignoring unpaired login credential variable %r: "
+                            "no matching base credential",
+                            raw_id.lower(),
+                        )
+                    break
         credentials = MappingProxyType(
             {cred_id: value for cred_id, (_, value) in raw_credentials.items()}
         )
@@ -363,6 +395,12 @@ class HarnessConfig:
                         "skipping login credential reference %r: invalid _ORIGIN", cred_id
                     )
                     continue
+            if _WEAK_OVERMASK_PASSWORD_RE.fullmatch(password):
+                logger.warning(
+                    "login credential reference %r uses a short lowercase/digit password "
+                    "that may cause over-masking in tool outputs",
+                    cred_id,
+                )
             login_credentials[cred_id] = CredentialReference(
                 credential_id=cred_id,
                 user_id=user_id,

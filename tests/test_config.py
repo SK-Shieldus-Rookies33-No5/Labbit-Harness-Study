@@ -837,3 +837,57 @@ def test_resolve_role_provider_files_reports_sources(tmp_path):
         Path("x.json"),
         "argument",
     )
+
+
+def test_credential_reference_normalization_freezing_and_warnings(tmp_path, caplog):
+    import logging
+    from types import MappingProxyType
+
+    from base_harness.config import CredentialReference
+    from base_harness.tools.builtin.common.credential_refs import resolve_login_credentials
+
+    # N-4 + N-7: weak lowercase-alphanumeric <12 char password warns (ID only, not excluded),
+    # unpaired _USER/_ORIGIN warns (ID part only), _ORIGIN normalizes host case & default ports.
+    env = _env(
+        tmp_path,
+        HARNESS_CREDENTIAL_WEAK="password123",
+        HARNESS_CREDENTIAL_WEAK_USER="u_weak",
+        HARNESS_CREDENTIAL_WEAK_ORIGIN="https://BANK.TEST:443",
+        HARNESS_CREDENTIAL_STRONG="StrongSecret1",
+        HARNESS_CREDENTIAL_STRONG_USER="u_strong",
+        HARNESS_CREDENTIAL_STRONG_ORIGIN="http://LOCAL.TEST:80",
+        HARNESS_CREDENTIAL_PORTED="PortedSecret1",
+        HARNESS_CREDENTIAL_PORTED_USER="u_ported",
+        HARNESS_CREDENTIAL_PORTED_ORIGIN="https://BANK.TEST:8443",
+        HARNESS_CREDENTIAL_FOO_USER="orphan",
+    )
+    with caplog.at_level(logging.WARNING, logger="base_harness.config"):
+        cfg = HarnessConfig.from_env(env)
+
+    assert "weak" in cfg.login_credentials
+    assert cfg.login_credentials["weak"].origin == "https://bank.test"
+    assert cfg.login_credentials["strong"].origin == "http://local.test"
+    assert cfg.login_credentials["ported"].origin == "https://bank.test:8443"
+
+    log_text = caplog.text
+    assert "password123" not in log_text
+    assert "11" not in log_text
+    assert "'weak'" in log_text
+    assert "'strong'" not in log_text
+    assert "foo_user" in log_text
+
+    # Origin normalization matches on resolve_login_credentials
+    resolved = resolve_login_credentials(
+        {"credential_id": "weak"},
+        cfg.login_credentials,
+        login_url="https://bank.test/api/login",
+        page_url="https://BANK.TEST:443/login",
+    )
+    assert resolved.user_id == "u_weak"
+
+    # HarnessConfig.__post_init__ freezes mutable login_credentials dict
+    mutable = {"x": CredentialReference("x", "ux", "SecretValue!99", "https://bank.test")}
+    direct_cfg = HarnessConfig(login_credentials=mutable)
+    mutable["y"] = CredentialReference("y", "uy", "OtherValue!99", None)
+    assert isinstance(direct_cfg.login_credentials, MappingProxyType)
+    assert list(direct_cfg.login_credentials) == ["x"]

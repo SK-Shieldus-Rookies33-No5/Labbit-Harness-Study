@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import html
 import json
 import re
 import secrets
@@ -360,21 +362,40 @@ def harvest_record_secrets(
 def expand_literal_secrets(
     values: Iterable[str], *, min_length: int = 8
 ) -> tuple[str, ...]:
-    """Return raw, percent-encoded, and JSON-escaped variants of configured secrets."""
+    """Return raw, percent, HTML, base64, and JSON-escaped variants of configured secrets."""
     found: set[str] = set()
     for raw in values:
         if not isinstance(raw, str) or len(raw) < min_length or raw == MASK:
             continue
+        found.add(raw)
+        raw_bytes = raw.encode("utf-8")
+        pct_q = quote(raw, safe="")
+        pct_qp = quote_plus(raw)
+        html_q = html.escape(raw, quote=True)
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        b64url = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
         variants = (
-            raw,
-            quote(raw, safe=""),
-            quote_plus(raw),
+            pct_q,
+            re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), pct_q),
+            pct_q.lower(),
+            pct_qp,
+            re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), pct_qp),
+            pct_qp.lower(),
+            html_q,
+            html.escape(raw, quote=False),
+            html_q.replace("&#x27;", "&#39;"),
+            raw.replace("'", "&#39;"),
+            raw.replace("'", "&#x27;"),
+            b64,
+            b64.rstrip("="),
+            b64url,
+            b64url.rstrip("="),
             json.dumps(raw, ensure_ascii=True)[1:-1],
             json.dumps(raw, ensure_ascii=False)[1:-1],
             raw.replace("/", r"\/"),
         )
         for item in variants:
-            if item and item != MASK:
+            if item and item != MASK and item != raw and len(item) >= min_length:
                 found.add(item)
     return tuple(sorted(found, key=len, reverse=True))
 

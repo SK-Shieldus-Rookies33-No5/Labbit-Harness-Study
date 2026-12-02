@@ -55,15 +55,15 @@ class DefaultToolExecutor:
             result = ToolResult(
                 call.id, call.name, ToolStatus.ERROR, f"{type(exc).__name__}: {exc}"
             )
-        if isinstance(self.catalog, PrivateTextCatalog) and result.ok:
-            result = self.catalog.limit_output(result, self.limits.max_output_chars)
-            return replace(result, duration_ms=int((monotonic() - started) * 1000))
         content = result.content
         if self._extra_secrets is not None:
             secrets = self._extra_secrets()
             if secrets:
                 content = mask_known_secrets(content, secrets)
                 result = replace(result, content=content)
+        if isinstance(self.catalog, PrivateTextCatalog) and result.ok:
+            result = self.catalog.limit_output(result, self.limits.max_output_chars)
+            return replace(result, duration_ms=int((monotonic() - started) * 1000))
         if call.name == "api_inventory" and result.ok and not result.synthetic:
             # Keep the complete handler document in process for worker aggregation.
             # The public result below is still capped for the model and audit log.
