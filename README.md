@@ -401,12 +401,21 @@ JavaScript가 표시된다. 이를 확인하려면 별도의 `http_request` GET 
 트래픽 DB와 도구 출력에는 쿠키 원문을 남기지 않는다. 로그인용 `http_send`는 기존
 메서드·URL 승인 기록이 필요하다.
 
-Labbit 비밀번호 로그인에는 `e2e_encrypt_login_password`를 선택적으로 등록한다.
-`.env`에 `HARNESS_CREDENTIAL_TEST1`, `HARNESS_CREDENTIAL_TEST2`처럼 계정별 비밀번호를
-설정하면 Worker 도구 목록에 나타난다. 모델에는 `test1`·`test2` 같은 참조 ID만 전달하고,
-실제 비밀번호는 `objective`나 도구 인자에 쓰지 않는다. 같은 Worker에서
-`GET /security/e2e-keys`를 `http_request`로 수집한 뒤 해당 호출 ID, 참조 ID,
-`https://<허용 호스트>/auth/login/password`를 암호화 도구에 준다. 결과의 암호화된
+운영자가 미리 제공하는 로그인 계정은 `.env`에 `HARNESS_CREDENTIAL_<ID>`(8자 이상 비밀번호),
+`HARNESS_CREDENTIAL_<ID>_USER`(필수 사용자 ID), 선택적 `HARNESS_CREDENTIAL_<ID>_ORIGIN`(`https://host[:port]`)으로
+설정한다. 설정이 유효하면 `browser_login`과 `bola_observe_normal_request`의 `credential_id` 열거형에
+소문자 참조 ID가 실행 시작 시 고정되며, 모델 입력·도구 인자·이벤트·실행 DB·보고서에는 비밀번호 대신 참조 ID만
+전달·기록된다(`user_id` 생략 시 묶인 사용자로 채우며 다른 값은 거부). 참조 경로에서는 `input[type=password]`
+요소에만 입력하고 승인된 로그인 POST 1건 외 요청에 값·인코딩 변형이 실리면 차단하며, 대상 응답이 값을 되비춰도
+원문 일치 가리개로 가린다. 실행 중 새로 만들거나 관찰한 값을 위해 평문 `password` 인자도 유지한다(둘 중 정확히 하나).
+남는 위험: 평문 `password` 경로는 여전히 모델로 가며, `http_send`로 직접 보내는 로그인은 범위 밖이고,
+`auto_in_scope` 승인 모드에서는 모델이 고른 범위 내 POST로 값이 한 번 전송될 수 있다(`_ORIGIN`과 `type=password`
+제약으로 줄였을 뿐 완전히 없애지 못함).
+
+Labbit 전용 암호화 도우미 `e2e_encrypt_login_password`는 자동 등록하지 않으며,
+`HARNESS_ENABLE_LABBIT_E2E_LOGIN=1`과 `HARNESS_CREDENTIAL_*`가 모두 설정된 경우에만 Worker 도구 목록에 등록한다.
+같은 Worker에서 `GET /security/e2e-keys`를 `http_request`로 수집한 뒤 해당 호출 ID, 참조 ID,
+`https://<허용 호스트>/auth/login/password`를 암호화 도구에 주고, 결과의 암호화된
 `password` 객체를 별도 승인된 `http_send` 로그인 요청에 넣는다. 이 도구는
 프런트엔드 `encryptLoginPassword`의 RSA-OAEP-SHA256/AES-256-GCM 봉투만 생성하며
 로그인 요청이나 인증 문맥 등록은 수행하지 않는다. 암호화된 봉투는 Worker 로그에

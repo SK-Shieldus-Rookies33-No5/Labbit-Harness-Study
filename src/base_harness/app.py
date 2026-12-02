@@ -69,6 +69,7 @@ from base_harness.protocols import (
     model_supports_tool_choice_none,
 )
 from base_harness.redaction import (
+    expand_literal_secrets,
     fence_untrusted,
     harvest_record_secrets,
     is_sensitive_name,
@@ -195,6 +196,7 @@ from base_harness.types import (
     BolaPostVerification,
     BolaReadVerification,
     CitedObservation,
+    E2EObservation,
     EngineEvent,
     EngineRunResult,
     EventType,
@@ -1090,6 +1092,14 @@ class Harness:
             )
         )
         self._config = config
+        self._literal_secret_lock = Lock()
+        self._literal_secret_raw: list[str] = [
+            ref.password for ref in config.login_credentials.values()
+        ]
+        self._literal_secret_cache: tuple[str, ...] = expand_literal_secrets(
+            self._literal_secret_raw
+        )
+        self._active_captures: list[ExchangeCapture] = []
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
         # An injected `model` serves both roles and `config.planner_model` is ignored.
@@ -1119,7 +1129,11 @@ class Harness:
         self._owned_clients: tuple[OpenAICompatClient, ...] = (
             tuple(dict.fromkeys((self._model, self._planner_model))) if model is None else ()
         )
-        self._store = store if store is not None else TransactionStore()
+        self._store = (
+            store
+            if store is not None
+            else TransactionStore(extra_secrets=self._literal_secrets)
+        )
         self._xss_observations = (
             xss_observations if xss_observations is not None else XssObservationStore()
         )
@@ -1132,6 +1146,9 @@ class Harness:
                 self._store,
                 config.tools,
                 credentials=config.credentials,
+                login_credentials=config.login_credentials,
+                enable_labbit_e2e_login=config.enable_labbit_e2e_login,
+                secret_registrar=self._register_literal_secret,
                 xss_observations=self._xss_observations,
                 file_download_profile=config.file_download_profile,
                 bola_post_gate=self._bola_post_gate,
@@ -1140,7 +1157,8 @@ class Harness:
             )
         )
         self._executor = DefaultToolExecutor(
-            self._registry, base_guard, config.tools
+            self._registry, base_guard, config.tools,
+            extra_secrets=self._literal_secrets,
         )
         self._output_guard = PatternOutputGuard()
         self._system_prompt_override = _normalize_override(system_prompt)
@@ -1159,7 +1177,45 @@ class Harness:
 
     def open_traffic_store(self, path: Path | str) -> TrafficStore:
         """Open a run-scoped or shared `TrafficStore` bounded by configured tool response caps."""
-        return TrafficStore(path, max_body_bytes=max(1, self._config.tools.max_response_bytes))
+        return TrafficStore(
+            path,
+            max_body_bytes=max(1, self._config.tools.max_response_bytes),
+            extra_secrets=self._literal_secrets,
+        )
+
+    def _literal_secrets(self) -> tuple[str, ...]:
+        with self._literal_secret_lock:
+            return self._literal_secret_cache
+
+    def _exchange_literal_secrets(self, values: Sequence[str] | None = None) -> tuple[str, ...]:
+        if values is None:
+            with self._literal_secret_lock:
+                raw_values = tuple(self._literal_secret_raw)
+        else:
+            raw_values = tuple(values)
+        return expand_literal_secrets(raw_values)
+
+    def _bind_literal_capture(self, capture: ExchangeCapture | None) -> None:
+        if capture is None:
+            return
+        keys = self._exchange_literal_secrets()
+        if keys:
+            capture.add_keys(keys)
+        with self._literal_secret_lock:
+            self._active_captures.append(capture)
+
+    def _register_literal_secret(self, value: str) -> None:
+        if not isinstance(value, str) or len(value) < 8:
+            return
+        with self._literal_secret_lock:
+            if value not in self._literal_secret_raw:
+                self._literal_secret_raw.append(value)
+                self._literal_secret_cache = expand_literal_secrets(self._literal_secret_raw)
+            captures = tuple(self._active_captures)
+        expanded = self._exchange_literal_secrets((value,))
+        if expanded:
+            for capture in captures:
+                capture.add_keys(expanded)
 
     def close(self) -> None:
         """Close SDK clients this harness created; injected models are never closed."""
@@ -1198,7 +1254,10 @@ class Harness:
                     config=self._proxy_config,
                     bola_post_gate=self._bola_post_gate,
                 ).start()
-                run_store = TransactionStore(durable_sink=traffic_store)
+                run_store = TransactionStore(
+                    durable_sink=traffic_store,
+                    extra_secrets=self._literal_secrets,
+                )
                 run_observations = self._xss_observations
                 run_registry = ToolRegistry()
                 run_registry.register_all(
@@ -1206,6 +1265,9 @@ class Harness:
                         run_store,
                         self._config.tools,
                         credentials=self._config.credentials,
+                        login_credentials=self._config.login_credentials,
+                        enable_labbit_e2e_login=self._config.enable_labbit_e2e_login,
+                        secret_registrar=self._register_literal_secret,
                         proxy=proxy,
                         xss_observations=run_observations,
                         file_download_profile=self._config.file_download_profile,
@@ -1213,7 +1275,10 @@ class Harness:
                     )
                 )
                 run_executor = DefaultToolExecutor(
-                    run_registry, DefaultPolicyGuard(self._config.policy), self._config.tools
+                    run_registry,
+                    DefaultPolicyGuard(self._config.policy),
+                    self._config.tools,
+                    extra_secrets=self._literal_secrets,
                 )
                 return self._run(
                     task,
@@ -1271,6 +1336,7 @@ class Harness:
             exchange_dir if exchange_dir is not None else out_dir / effective_run_id,
             model,
         )
+        self._bind_literal_capture(capture)
         model = ExchangeCapture.bind(model, capture)
         active_store = store if store is not None else self._store
         active_observations = observations if observations is not None else self._xss_observations
@@ -1279,9 +1345,12 @@ class Harness:
         browser_observations_path = out_dir / f"{effective_run_id}.browser-observations.jsonl"
         try:
             with JsonlEventLog(log_path, effective_run_id) as raw_sink:
+                def run_secrets() -> tuple[str, ...]:
+                    return (capture.keys if capture is not None else ()) + self._literal_secrets()
+
                 sink = (
-                    _ForwardingEventSink(raw_sink, effective_run_id, None, lambda: capture.keys)
-                    if capture is not None else raw_sink
+                    _ForwardingEventSink(raw_sink, effective_run_id, None, run_secrets)
+                    if capture is not None or self._literal_secrets() else raw_sink
                 )
                 loop = AgentLoop(
                     model,
@@ -1301,8 +1370,8 @@ class Harness:
                     scan_check=scan_check,
                     scan_target=scan_target,
                 )
-                if capture is not None:
-                    result = _mask_worker_result(result, capture.keys)
+                if capture is not None or self._literal_secrets():
+                    result = _mask_worker_result(result, run_secrets())
             active_store.export(effective_run_id, transactions_path)
             active_observations.export(effective_run_id, browser_observations_path)
         finally:
@@ -1332,6 +1401,7 @@ class Harness:
             run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
             model,
         )
+        self._bind_literal_capture(capture)
         return Planner(
             ExchangeCapture.bind(model, capture),
             self._registry,
@@ -1458,7 +1528,10 @@ class Harness:
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         scoped_policy = _scoped_policy(self._config.policy, objective_spec.scope)
         scoped_executor = DefaultToolExecutor(
-            self._registry, DefaultPolicyGuard(scoped_policy), self._config.tools
+            self._registry,
+            DefaultPolicyGuard(scoped_policy),
+            self._config.tools,
+            extra_secrets=self._literal_secrets,
         )
         model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
@@ -1466,6 +1539,7 @@ class Harness:
             run_dir if run_dir is not None else self._config.log_dir / uuid4().hex,
             model,
         )
+        self._bind_literal_capture(capture)
         return Planner(
             ExchangeCapture.bind(model, capture),
             self._registry,
@@ -1519,7 +1593,11 @@ class Harness:
             objective_spec,
             settlement_store=SettlementStore(events_path),
             publish_result=lambda r: reports.update(
-                _write_engine_reports(r, run_dir, provider_keys=self._provider_keys(planner_model))
+                _write_engine_reports(
+                    r,
+                    run_dir,
+                    provider_keys=self._provider_keys(planner_model) + self._literal_secrets(),
+                )
             ),
             run_id=run_id,
             cancel_token=cancel_token,
@@ -1583,7 +1661,7 @@ class Harness:
             events_path = str(run_dir / NAME)
             reports = _write_engine_reports(
                 result, run_dir, events_path=events_path,
-                provider_keys=self._provider_keys(planner_model),
+                provider_keys=self._provider_keys(planner_model) + self._literal_secrets(),
             )
             return reports, events_path
 
@@ -1737,7 +1815,10 @@ class Harness:
                         config=effective_proxy_cfg,
                         bola_post_gate=self._bola_post_gate,
                     ).start()
-                reval_store = TransactionStore(durable_sink=traffic_store)
+                reval_store = TransactionStore(
+                    durable_sink=traffic_store,
+                    extra_secrets=self._literal_secrets,
+                )
                 reval_registry = ToolRegistry()
                 reval_registry.register_all(
                     default_tools(
@@ -1746,11 +1827,15 @@ class Harness:
                         proxy=proxy_server if proxy_server is not None else None,
                         file_download_profile=self._config.file_download_profile,
                         bola_post_gate=self._bola_post_gate,
+                        secret_registrar=self._register_literal_secret,
                     )
                 )
                 reval_guard = DefaultPolicyGuard(scoped_policy)
                 reval_executor = DefaultToolExecutor(
-                    reval_registry, reval_guard, self._config.tools
+                    reval_registry,
+                    reval_guard,
+                    self._config.tools,
+                    extra_secrets=self._literal_secrets,
                 )
                 revalidator = SafeHttpVulnerabilityRevalidator(
                     reval_executor,
@@ -1793,6 +1878,7 @@ class Harness:
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges, run_dir, planning_model, self._model
         )
+        self._bind_literal_capture(capture)
         planning_model = ExchangeCapture.bind(planning_model, capture)
         worker_model = ExchangeCapture.bind(self._model, capture)
         effective_proxy = (
@@ -2300,7 +2386,12 @@ class Harness:
                     )) is not None else None
                 )
             )
-            run_executor = DefaultToolExecutor(run_registry, run_guard, self._config.tools)
+            run_executor = DefaultToolExecutor(
+                run_registry,
+                run_guard,
+                self._config.tools,
+                extra_secrets=self._literal_secrets,
+            )
             planner = Planner(
                 planning_model,
                 run_registry,
@@ -2345,7 +2436,7 @@ class Harness:
                 on_open_resources=lambda: close_custom_resources,
             )
 
-        run_store = TransactionStore()
+        run_store = TransactionStore(extra_secrets=self._literal_secrets)
         run_auth_store = AuthContextStore(
             secret_observer=lambda values: run_store.register_run_secrets(
                 run_dir.name, *values
@@ -2571,16 +2662,28 @@ class Harness:
                     approval_ledger=flow_ledger, run_id=run_dir.name,
                     worker_run_id="unbound", intent_id="unbound",
                     operator_review_provider=flow_reviewer, previews=previews,
+                    login_credentials=self._config.login_credentials,
                 )
 
                 def observe_normal_flow(
                     args: dict[str, Any], context: ToolContext,
                 ) -> ToolOutput:
                     binding = run_store.get_worker_binding(context.run_id)
+                    effective_user_id: str | None = None
+                    if isinstance(args.get("user_id"), str) and args.get("user_id"):
+                        effective_user_id = args["user_id"]
+                    elif (
+                        "user_id" not in args
+                        and isinstance(args.get("credential_id"), str)
+                        and args["credential_id"] in self._config.login_credentials
+                    ):
+                        effective_user_id = self._config.login_credentials[
+                            args["credential_id"]
+                        ].user_id
                     if (
                         binding is None or binding[0] != run_dir.name
-                        or not isinstance(args.get("user_id"), str)
-                        or args.get("user_id") != args.get("account_id")
+                        or not effective_user_id
+                        or effective_user_id != args.get("account_id")
                     ):
                         return ToolOutput(
                             "Trusted worker and account login binding required",
@@ -2591,6 +2694,7 @@ class Harness:
                         approval_ledger=flow_ledger, run_id=binding[0],
                         worker_run_id=context.run_id, intent_id=binding[1],
                         operator_review_provider=flow_reviewer, previews=previews,
+                        login_credentials=self._config.login_credentials,
                     )
                     return bound.handler(args, context)
 
@@ -2717,6 +2821,9 @@ class Harness:
                 observed_post_registry=run_post_registry,
                 observed_post_guard=run_guard,
                 credentials=self._config.credentials,
+                login_credentials=self._config.login_credentials,
+                enable_labbit_e2e_login=self._config.enable_labbit_e2e_login,
+                secret_registrar=self._register_literal_secret,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
                 xss_observations=run_xss_observations,
@@ -2734,7 +2841,11 @@ class Harness:
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
         run_executor = DefaultToolExecutor(
-            run_registry, run_guard, self._config.tools, bola_read_gate=run_read_gate,
+            run_registry,
+            run_guard,
+            self._config.tools,
+            bola_read_gate=run_read_gate,
+            extra_secrets=self._literal_secrets,
         )
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
@@ -2781,6 +2892,7 @@ class Harness:
             ) if self._private_sqlmap else None),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
+            extra_secrets=self._literal_secrets,
             observed_post_registry=run_post_registry,
             observed_post_gate=run_post_gate,
             bola_list_registry=run_list_registry,
@@ -3290,13 +3402,18 @@ class _WorkerSecrets:
     """
 
     def __init__(
-        self, store: TransactionStore, worker_run_id: str, provider_keys: Sequence[str] = ()
+        self,
+        store: TransactionStore,
+        worker_run_id: str,
+        provider_keys: Sequence[str] = (),
+        extra_secrets: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self._store = store
         self._worker_run_id = worker_run_id
         self._seen = -1
         self._secrets: tuple[str, ...] = ()
         self._provider_keys = tuple(provider_keys)
+        self._extra_secrets = extra_secrets
 
     def __call__(self) -> tuple[str, ...]:
         ids = self._store.ids(self._worker_run_id)
@@ -3304,7 +3421,8 @@ class _WorkerSecrets:
             records = (self._store.get(self._worker_run_id, tx_id) for tx_id in ids)
             self._secrets = harvest_record_secrets(r for r in records if r is not None)
             self._seen = len(ids)
-        return self._provider_keys + self._secrets
+        extra = tuple(self._extra_secrets()) if self._extra_secrets is not None else ()
+        return self._provider_keys + extra + self._secrets
 
 
 def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
@@ -3370,11 +3488,22 @@ class _ForwardingEventSink:
         self.api_inventory_attempts: list[tuple[str, int]] = []
         self.api_inventory_omitted_count = 0
         self._api_inventory_chars = 0
+        self.e2e_observations: list[E2EObservation] = []
 
     def capture_tool_result(
         self, result: ToolResult, context: ToolContext, call: ToolCall
     ) -> None:
-        """Retain bounded trusted inventory data before public display truncation."""
+        """Retain bounded trusted inventory and E2E verdict data before display truncation."""
+        if not result.synthetic and result.name in {"prepare_e2e_body", "browser_login"}:
+            from base_harness.tools.builtin.common.e2e_verdict import (
+                extract_e2e_observation_from_tool_output,
+            )
+
+            obs = extract_e2e_observation_from_tool_output(
+                result.name, result.ok, result.content
+            )
+            if obs is not None and len(self.e2e_observations) < 50:
+                self.e2e_observations.append(obs)
         if result.name != "api_inventory" or not result.ok or result.synthetic:
             return
         origin = call.arguments.get("origin", "") if isinstance(call.arguments, dict) else ""
@@ -3575,6 +3704,7 @@ class _LoopIntentWorker:
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
         provider_keys: Sequence[str] = (),
+        extra_secrets: Callable[[], Sequence[str]] | None = None,
         source_pin_callback: Callable[[str, str, str], None] | None = None,
         observed_post_registry: ObservedPostRegistry | None = None,
         observed_post_gate: BolaPostGate | None = None,
@@ -3611,6 +3741,7 @@ class _LoopIntentWorker:
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
         self._provider_keys = provider_keys
+        self._extra_secrets = extra_secrets
         self._source_pin_callback = source_pin_callback
         self._observed_post_registry = observed_post_registry
         self._observed_post_gate = observed_post_gate
@@ -3769,7 +3900,12 @@ class _LoopIntentWorker:
                     self._observed_post_registry.bind_selected_candidate(
                         worker_run_id, intent.bola_candidate_id
                     )
-                known_secrets = _WorkerSecrets(self._store, worker_run_id, self._provider_keys)
+                known_secrets = _WorkerSecrets(
+                    self._store,
+                    worker_run_id,
+                    self._provider_keys,
+                    extra_secrets=self._extra_secrets,
+                )
                 sink = _ForwardingEventSink(
                     raw_sink,
                     worker_run_id,
@@ -3849,6 +3985,7 @@ class _LoopIntentWorker:
             api_inventory_failures=sink.api_inventory_failures,
             api_inventory_attempts=sink.api_inventory_attempts,
             api_inventory_omitted_count=sink.api_inventory_omitted_count,
+            e2e_observations=sink.e2e_observations,
             candidate_policy=self._candidate_policy,
         )
         if self._observed_post_gate is not None:
@@ -4551,6 +4688,7 @@ def _summarize_worker(
     api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
     api_inventory_attempts: Sequence[tuple[str, int]] = (),
     api_inventory_omitted_count: int = 0,
+    e2e_observations: Sequence[E2EObservation] = (),
     candidate_policy: PolicyConfig | None = None,
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
@@ -4730,10 +4868,14 @@ def _summarize_worker(
     # A budget stop describes why the worker stopped, not whether the work it
     # completed before stopping produced evidence.  The engine performs the
     # authoritative, cross-round novelty check when it records this summary.
+    from base_harness.types import merge_e2e_observations
+
+    merged_e2e_observations = merge_e2e_observations((), e2e_observations, limit=50)
     progressed = (
         bool(result.findings)
         or bool(masked_transactions)
         or bool(discovered_assets)
+        or bool(merged_e2e_observations)
         or any(act.status is ToolStatus.OK for act in activities)
         or bool(result.final_text.strip())
     )
@@ -4763,6 +4905,7 @@ def _summarize_worker(
         bola_inventory_partial_count=bola_inventory_partial_count,
         bola_inventory_pending_fetches=pending_fetches,
         bola_completed_script_urls=completed_script_urls,
+        e2e_observations=merged_e2e_observations,
         error=result.error,
         progressed=progressed,
     )

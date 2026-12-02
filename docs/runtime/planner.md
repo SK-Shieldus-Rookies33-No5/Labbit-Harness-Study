@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-11-26 14:25 KST (UTC+09:00)
+수정 일시: 2026-12-02 18:40 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -175,12 +175,14 @@ provider output-token/time limits as well when bounding request cost.
 # Iterative exploration engine and UI-ready RunManager
 
 `Harness.run_iterative(spec)` and `Harness.create_manager()` extend the one-shot planner
-into a bounded iterative loop:
+into a bounded iterative loop while preserving existing `Harness.run`, `Harness.plan`,
+`Harness.run_plan`, `Harness.run_planned`, and `Harness.run_scan` compatibility:
 
 `Engine -> Planner -> Intent Workers -> ExplorationState / VulnerabilityRecords / EvidenceSnapshots -> Planner`
 
 In Harness iterative and manager runs, the planner can read the current run's capture graph
-by default through `capture_graph`. Workers write captured responses to the run archive;
+through `capture_graph` when the run opts in with `constraints.planner_tools` (for example
+`"planner_tools": ["capture_graph"]`); it is not enabled by default. Workers write captured responses to the run archive;
 the graph tool reads only that host-bound archive and returns observed response provenance,
 response kind, and bounded script-element structure. It omits response bodies, URLs, headers,
 and script attribute values. The planner may use these observations as leads for a later
@@ -191,8 +193,61 @@ return unavailable. Planner calls consume the
 existing per-round and total budgets. Any follow-up intent still passes through the normal
 scheduler, scope guard, permission review, cancellation, and deadline checks.
 
-while preserving existing `Harness.run`, `Harness.plan`, `Harness.run_plan`,
-`Harness.run_planned`, and `Harness.run_scan` compatibility.
+Within one planner round, `run_planner_conversation` withdraws `capture_graph` from the tool
+list it sends to the model once there is no reason to call it again: a successful empty page
+or `already_exhausted` (`empty_result`), a request whose cursor (`after`, default 0) falls
+inside a page already returned this round, that is inside that page's `[after, next_after)`
+range, regardless of `limit` (`already_read`), or a failed read (`tool_error`). The range
+rule applies call by call, also to several `capture_graph` calls in one response; a request
+for the returned `next_after` is the next page and is read. `already_read` withdraws the
+whole tool, not one position: after a single accidental re-read, the legitimate next page
+(`next_after`) cannot be read in that round either; the next round can read it. A withdrawn call is answered with a skipped result and never executed. The
+planner loop tells the model the reason once and records a `guard` event with
+`kind=planner_tool_withdrawn`, `scope=planner`, `name` and `reason`; these reason strings are
+log values. Other planner tools stay available, so withdrawal does not by itself demand a
+decision. When no planner tool remains, the step is decision-only: a model that supports
+`tool_choice="none"` keeps the round's original tool list (preserving the cached prefix) with
+`tool_choice="none"`, otherwise the list is empty. A partial withdrawal removes only that tool
+from the list because `tool_choice` cannot exclude a single tool. On a model that supports
+`tool_choice="none"`, a partial withdrawal therefore changes the tool list twice in one round
+(full list → reduced list → full list with `tool_choice="none"` on the reserved final step
+or another decision-only step), so the cached prompt prefix stops matching from the
+withdrawal to the end of the round. This is a cost, not a correctness issue, and arises only
+when two or more planner tools are enabled.
+
+Requests for withdrawn tools are bounded without failing the run on the first sign of a
+confused model:
+
+- A response that also calls an offered planner tool is productive and is not counted; only
+  its withdrawn calls are closed as skipped without execution.
+- Two responses that request only withdrawn tools while other planner tools remain move the
+  rest of the round to decision-only steps (the model is told "No planner tools remain for
+  this round…") and record a `guard` event with `kind=planner_decision_required`,
+  `scope=planner`, `reason=withdrawn_tool_requests`.
+- In a decision-only step (no tool offered because of withdrawal, the exhausted tool-call
+  budget, the zero budget, or the forced decision above), every response with a tool call is
+  counted, whatever the tool name, and closed as skipped, so a confused model cannot consume
+  the round's remaining steps. The stop depends on why the step is decision-only:
+  - Withdrawal (no planner tool left) or the forced decision: two such responses end the
+    round with the planner error "planner did not return a decision with no tools
+    available" (`FAILED`, `planner_error`). When `capture_graph` is the only planner tool,
+    this is the same limit as before withdrawal existed.
+  - The tool-call budget alone (`tool_calls_used >= max_planner_tool_calls_per_round`, or a
+    zero budget, with tools still offered and no forced decision): a decision after up to two
+    such responses is still accepted, as before this limit existed; a third raises
+    `PlannerRoundBudgetExhausted` ("planner kept requesting tools after the planner tool-call
+    budget was exhausted"). The engine keeps classifying it as `planner_round_budget` with a
+    `budget` incomplete item and `planner_failure`, the same settlement and handoff path as a
+    tool call on the reserved final step, not as a run failure. The exception's `steps` is the
+    number of model steps the attempt actually used.
+
+Withdrawal is round-local. `Planner.decide` creates one `PlannerContextRecovery` per round and
+passes it to every `run_planner_conversation` attempt, so withdrawn tools, the returned page
+ranges, and a forced decision survive a decision-validation retry within the same round; the
+two request counters above restart with each attempt. The next round offers the tool again,
+and the tool's own exhausted generation decides whether it reads the archive or answers
+`already_exhausted`. The final-step reservation and the planner tool-call budget still apply
+to every tool.
 
 ## Target architecture vs implemented boundaries
 

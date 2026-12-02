@@ -425,6 +425,151 @@ def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path
                and event["data"].get("call_id") == "duplicate-graph"]
     assert len(skipped) == 1
     assert "already exhausted: no new capture data" in skipped[0]["data"]["content"]
+    # The operator can see why capture_graph left the round's tool list.
+    withdrawn = [event["data"] for event in events if event["event"] == "guard"
+                 and event["data"].get("kind") == "planner_tool_withdrawn"]
+    assert [(item["name"], item["reason"], item["scope"]) for item in withdrawn] == [
+        ("capture_graph", "empty_result", "planner")
+    ]
+
+
+def test_capture_graph_is_read_again_after_new_capture_in_a_later_round(
+    tmp_path: Path, monkeypatch
+):
+    # Withdrawal is round-local and the tool's exhausted generation decides the next read:
+    # round 1 withdraws capture_graph on an empty graph, a worker records proxy traffic
+    # (record_capture bumps the generation), and round 2 reads the new page for real.
+    from base_harness.run_db import NAME, RunDB
+    from base_harness.traffic.store import TrafficStore
+
+    actual_reads: list[int] = []
+    original = RunDB.capture_graph
+
+    def counted_read(archive, *args, **kwargs):
+        actual_reads.append(kwargs.get("after", 0))
+        return original(archive, *args, **kwargs)
+
+    monkeypatch.setattr(RunDB, "capture_graph", counted_read)
+    graph_pages: dict[int, list[dict[str, Any]]] = {}
+
+    def capture(_args, context):
+        run_dir = next(path for path in tmp_path.iterdir() if path.is_dir())
+        with TrafficStore(run_dir / NAME) as traffic:
+            traffic.append(
+                run_id=run_dir.name,
+                worker_run_id=context.run_id,
+                source="proxy",
+                record={
+                    "transaction_id": "observed-page",
+                    "request": {"method": "GET", "url": "http://127.0.0.1/start"},
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "text/html"}],
+                        "body": {"state": "captured", "truncated": False, "text": "ok"},
+                    },
+                },
+            )
+        return "Captured initial page"
+
+    def model_fn(_idx, messages, schemas):
+        if "iterative exploration planner" in messages[0].content:
+            state = json.loads(next(m.content for m in messages if m.role == "user"))
+            round_index = state["round_index"]
+            tool_messages = [m for m in messages if m.role == "tool"]
+            if not tool_messages:
+                assert [s["function"]["name"] for s in schemas] == ["capture_graph"]
+                return _calls((f"graph-{round_index}", "capture_graph", {"after": 0}))
+            graph_pages.setdefault(round_index, []).append(
+                json.loads(tool_messages[-1].content.splitlines()[2])
+            )
+            if round_index == 1:
+                return _decision_json("continue", "Capture a baseline page", [
+                    _intent_dict("first", tools=["capture"], max_steps=2, max_tool_calls=1)
+                ])
+            return _decision_json("complete", "Done")
+        if messages[-1].role == "user":
+            return _calls(("capture-call", "capture", {}))
+        return _text("worker done")
+
+    harness = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            log_dir=tmp_path,
+            policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+        ),
+        model=_CallableClient(model_fn),
+        tools=[ToolSpec("capture", "Synthetic capture", {"type": "object"}, capture)],
+    )
+    result = harness.run_iterative(ObjectiveSpec(
+        "Explore current run", scope=ScopeSpec(allowed_hosts=("127.0.0.1",)),
+        constraints=RunConstraints(max_rounds=3, planner_tools=("capture_graph",)),
+    ))
+
+    assert result.status is RunLifecycleStatus.COMPLETED, result.error
+    assert actual_reads == [0, 0]
+    assert graph_pages[1][0]["edges"] == []
+    assert graph_pages[2][0]["edges"]
+    assert result.state.planner_tool_calls_used == 2
+    db = RunDB(Path(result.events_path))
+    withdrawn = {
+        round_index: [
+            event["data"]["reason"] for event in db.events(result.run_id, round_index=round_index)
+            if event["event"] == "guard"
+            and event["data"].get("kind") == "planner_tool_withdrawn"
+        ]
+        for round_index in (1, 2)
+    }
+    assert withdrawn == {1: ["empty_result"], 2: []}
+
+
+@pytest.mark.parametrize(
+    ("tool_calls", "status", "stop_reason"),
+    [
+        # A zero tool-call budget: decision-only because of the budget, so the round
+        # keeps the budget stop (incomplete "budget", settlement and handoff path).
+        (0, RunLifecycleStatus.COMPLETED, EngineStopReason.PLANNER_ROUND_BUDGET),
+        # An empty graph withdraws capture_graph: stray requests are a planner error.
+        (8, RunLifecycleStatus.FAILED, EngineStopReason.PLANNER_ERROR),
+    ],
+    ids=["budget", "withdrawal"],
+)
+def test_decision_only_tool_requests_keep_stop_classification(
+    tmp_path: Path, tool_calls, status, stop_reason
+):
+    planner_calls = []
+
+    def model_fn(_idx, messages, schemas):
+        if "iterative exploration planner" in messages[0].content:
+            planner_calls.append([s["function"]["name"] for s in schemas])
+            return _calls((f"graph-{len(planner_calls)}", "capture_graph", {"after": 0}))
+        return _text("worker done")
+
+    harness = Harness(
+        HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path),
+        model=_CallableClient(model_fn),
+        tools=[],
+    )
+    result = harness.run_iterative(ObjectiveSpec(
+        "Explore current run",
+        constraints=RunConstraints(
+            max_rounds=2, planner_tools=("capture_graph",),
+            max_planner_steps_per_round=8, max_planner_tool_calls_per_round=tool_calls,
+        ),
+    ))
+
+    assert result.stop_reason is stop_reason, result.error
+    assert result.status is status
+    if stop_reason is EngineStopReason.PLANNER_ROUND_BUDGET:
+        # Bounded: three stray requests, not the round's eight steps.
+        assert len(planner_calls) == 3
+        assert result.planner_failure is not None
+        assert result.planner_failure.attempt_limit == 8
+        assert result.state.planner_steps_used == 3
+    else:
+        # One empty read, then two stray requests with no tool offered.
+        assert planner_calls == [["capture_graph"], [], []]
+        assert result.planner_failure is None
+        assert "no tools available" in result.error
 
 
 def test_default_planner_cannot_authorize_denied_followup(tmp_path: Path):

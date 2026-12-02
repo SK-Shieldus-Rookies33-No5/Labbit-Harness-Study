@@ -101,8 +101,8 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
         description=(
             "Share an account's run-local auth context across workers without repeating a login. "
             "After browser_login, GET the observed exact /api/users/me endpoint using "
-            "the returned auth_context_id, then publish its transaction_id with "
-            "that same auth_context_id and identity_field=id "
+            "the returned auth_context_id, then publish its complete response transaction_id with "
+            "that same auth_context_id, identity_field=id, origin, "
             "and the submitted account_id. The top-level UUID id may differ from the login "
             "alias. Publication records the token's observed principal for reuse; it does "
             "not prove the alias-to-UUID mapping or trusted BOLA ownership. The UUID must "

@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -159,6 +159,7 @@ class TransactionStore:
         durable_sink: Any | None = None,
         *,
         traffic_store: Any | None = None,
+        extra_secrets: Callable[[], Sequence[str]] | Sequence[str] = (),
     ) -> None:
         if (
             durable_sink is not None
@@ -167,6 +168,7 @@ class TransactionStore:
         ):
             raise ValueError("pass only one of durable_sink or traffic_store")
         self._durable_sink: Any | None = durable_sink if durable_sink is not None else traffic_store
+        self._extra_secrets = extra_secrets
         self._runs: dict[str, dict[str, Record]] = {}
         # Raw request bodies stay private and die with the worker capture. They
         # must not be embedded in a record that can be projected or exported.
@@ -196,6 +198,14 @@ class TransactionStore:
     def durable_sink(self) -> Any | None:
         with self._lock:
             return self._durable_sink
+
+    def _current_extra_secrets(self) -> tuple[str, ...]:
+        own = self._extra_secrets() if callable(self._extra_secrets) else self._extra_secrets
+        sink_secrets = getattr(self._durable_sink, "extra_secrets", ())
+        if callable(sink_secrets):
+            sink_secrets = sink_secrets()
+        combined = tuple(dict.fromkeys([*own, *sink_secrets]))
+        return combined
 
     @property
     def traffic_store(self) -> Any | None:
@@ -384,6 +394,7 @@ class TransactionStore:
                     redact_traffic_record(
                         record,
                         max_body_bytes=getattr(sink, "_max_body_bytes", None),
+                        extra_secrets=self._current_extra_secrets(),
                     ).get("response")
                     if sink is not None else None
                 )
@@ -790,20 +801,22 @@ class TransactionStore:
 
     def records(self, run_id: str) -> dict[str, Record]:
         """실행의 마스킹된 트랜잭션 사본을 반환한다."""
+        extra_secrets = self._current_extra_secrets()
         with self._lock:
             return {
-                transaction_id: public_transaction(record, run_id)
+                transaction_id: public_transaction(record, run_id, extra_secrets=extra_secrets)
                 for transaction_id, record in self._runs.get(run_id, {}).items()
             }
 
     def export(self, run_id: str, path: Path) -> int:
         """마스킹한 레코드를 JSONL로 쓰고 개수를 반환한다. 기록이 없어도 빈 파일을 만든다."""
+        extra_secrets = self._current_extra_secrets()
         with self._lock:
             records = list(self._runs.get(run_id, {}).values())
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as file:
             for record in records:
-                safe = public_transaction(record, run_id)
+                safe = public_transaction(record, run_id, extra_secrets=extra_secrets)
                 file.write(json.dumps(safe, ensure_ascii=False) + "\n")
         return len(records)
 

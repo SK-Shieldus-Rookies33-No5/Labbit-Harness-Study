@@ -1024,3 +1024,118 @@ def test_playwright_denies_unapproved_page_get_before_login(monkeypatch):
     else:
         raise AssertionError("unapproved page GET must be denied")
     assert browser.closed
+
+
+def _bola_cred_refs():
+    from base_harness.config import CredentialReference
+
+    return {
+        "test_a": CredentialReference(
+            "test_a", "test-a", "RefSecret!1234", "https://bank.test"
+        ),
+    }
+
+
+def test_bola_normal_capture_credential_ref_schema_resolution_and_args_unmutated():
+    refs = _bola_cred_refs()
+    baseline = browser_observe_normal_request_tool(
+        TransactionStore(), AuthContextStore(), POLICY
+    )
+    assert "credential_id" not in baseline.parameters["properties"]
+    assert "password" in baseline.parameters["required"]
+
+    auth = AuthContextStore()
+    ledger = _approval_ledger()
+    called = []
+    def record_runner(r_args, policy, timeout_s, allowed, lease):
+        called.append(dict(r_args))
+        return _mock_success(_observed())(r_args, policy, timeout_s, allowed, lease)
+
+    tool = browser_observe_normal_request_tool(
+        TransactionStore(),
+        auth,
+        POLICY,
+        runner=record_runner,
+        approval_ledger=ledger,
+        operator_review_provider=_reviewed(ledger),
+        run_id="run-1",
+        worker_run_id="worker",
+        intent_id="bola-1",
+        login_credentials=refs,
+    )
+    assert tool.parameters["properties"]["credential_id"]["enum"] == ["test_a"]
+    assert "password" not in tool.parameters["required"]
+    assert "user_id" not in tool.parameters["required"]
+
+    # Reject mismatched user_id / origin / unknown credential_id before runner or account lock
+    ref_args = _args()
+    ref_args.pop("password")
+    ref_args.pop("user_id")
+    ref_args["credential_id"] = "test_a"
+
+    assert tool.handler({**ref_args, "user_id": "other"}, ToolContext("worker", "tx0")).is_error
+    assert tool.handler(
+        {**ref_args, "credential_id": "unknown"}, ToolContext("worker", "tx1")
+    ).is_error
+    assert called == []
+
+    snapshot = dict(ref_args)
+    out = tool.handler(ref_args, ToolContext("worker", "tx2"))
+    assert not out.is_error, out.content
+    assert ref_args == snapshot
+    assert "password" not in ref_args
+    assert called[0]["user_id"] == "test-a"
+    assert called[0]["password"] == "RefSecret!1234"
+    assert "RefSecret!1234" not in out.content
+
+
+def test_bola_normal_capture_credential_ref_enforces_password_type_and_b3(monkeypatch):
+    refs = _bola_cred_refs()
+    browser = _FakeBrowser()
+    playwright = SimpleNamespace(
+        chromium=SimpleNamespace(
+            launch=lambda **_: browser,
+            executable_path="/tmp/chromium",
+        )
+    )
+
+    class _Sync:
+        def __enter__(self) -> object:
+            return playwright
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: _Sync())
+    )
+    # 1) Non-password input rejected on reference path
+    orig_eval = _FakeElement.evaluate
+    monkeypatch.setattr(
+        _FakeElement,
+        "evaluate",
+        lambda self, script, *a: False if "el.type" in str(script) else orig_eval(self, script, *a),
+    )
+    manifest = {
+        ("POST", "https://bank.test/api/login"): 1,
+        ("GET", "https://bank.test/login"): 1,
+        ("GET", "https://bank.test/accounts"): 1,
+        ("GET", "https://bank.test/static/app.js"): 1,
+    }
+    lease = _playwright_lease(manifest)
+    try:
+        from base_harness.tools.builtin.common.browser_login import BrowserLoginError
+
+        with pytest.raises(BrowserLoginError, match="참조 경로는 input\\[type=password\\] 만 허용"):
+            _playwright_observe(
+                _args(),
+                POLICY,
+                30,
+                manifest,
+                lease,
+                user_id="test-a",
+                password=refs["test_a"].password,
+                used_reference=True,
+            )
+    finally:
+        lease.close()

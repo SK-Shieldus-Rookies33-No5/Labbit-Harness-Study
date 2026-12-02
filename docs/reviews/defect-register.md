@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-02 15:34 KST (UTC+09:00)
+수정 일시: 2026-12-02 18:59 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -100,6 +100,65 @@
 - **검증:** Linux, Python 3.12, `.venv/bin/python -m pytest -q -p no:cacheprovider`. 수정 전 작업 트리 사본에서는 5,129건 수집, 18건 실패였다. 수정 후에는 5,148건 수집, 17건 실패였으며 실패는 모두 수정 전 사본에서도 실패한 노드다. 추가 테스트는 `tests/test_planner.py`, `tests/test_experiment.py`, `tests/test_http_tools.py`, `tests/test_loop.py`, `tests/test_exports.py`, `tests/test_objective_settlement.py`(실제 SQLite 정산과 엔진·보고서 짝 사례)에 있다. 기본 하한 때문에 기존 가정이 바뀐 `tests/test_engine.py`(총예산 확대)와 `tests/test_planner.py`의 BOLA 목록 최소치 사례(하한 0 명시)를 고쳤다.
 - **미검증·미결정:** 실제 제공자·대상 실행은 하지 않았다. 계획기의 `complete`가 `proposed_outcome`을 생략하면 기존처럼 기계 기준만 따른다. 필수 필드로 바꾸면 스크립트 계획기를 쓰는 기존 테스트 약 100건이 깨져 보류했다. 판정 경로 변경에 대한 Claude 독립 설계·구현 검토는 아직 하지 않았다.
 
+### 12월 2일 — capture_graph를 인자만 바꿔 라운드 도구 예산 끝까지 다시 읽음
+
+근거는 읽기 전용 조사(task_f8e4e5379b23)의 스크립트 모델 재현이다. 사용자가 실제로 겪은 실행 기록은 찾지 못했다. `runs/`의 기록은 모두 이 도구가 생기기 전 것이다.
+
+- **원인:** `62e0ca5`(11-25 14:52)가 `capture_graph`를 모든 반복 실행의 기본 플래너 도구로 켰는데, 플래너 루프의 반복 방지는 `max_planner_tool_calls_per_round` 하나뿐이었다. 콜드 DB의 빈 그래프를 같은 인자로 예산 끝까지 다시 읽고 라운드가 `planner_error`로 실패했다. 이후 `fb131ab`(출력에 status), `0112b6e`·`6830089`(종료 규칙 프롬프트), `1d4b035`(도구의 `exhausted_generation`과 루프의 결정 강제), `90fc4d2`(opt-in 전환)가 콜드 스타트 경로를 막았다.
+- **남은 구멍(수정 전 HEAD `fff1665`, `Planner.decide`, 단계/호출 100/100):** 반복 판정이 직전 호출 하나의 인자만 비교했고, 소진 표시는 성공한 빈 페이지에만 걸렸다. H1 오류(unavailable)에서 limit 순환, H1c 오류에서 두 인자 번갈아, H2 기록 1건 페이지에서 `{after:0,limit:5}`/`{after:0,limit:4}` 번갈아, H2b `{}`/`{"after":0}` 번갈아는 각각 실제 실행 99회, H2c(30/20 설정)는 20회였다.
+- **수정(미커밋 작업 트리):** 사용자 설계 결정에 따라 플래너의 결정을 강제하지 않고 그 도구만 라운드의 남은 단계에서 회수한다(`src/base_harness/planner/iterative.py` `run_planner_conversation`, `_CaptureGraphWithdrawal`). 회수 조건은 성공한 빈 결과 또는 `already_exhausted`(`empty_result`), 이 라운드에서 이미 받은 위치(`after`, 기본 0, `limit` 무시)의 재요청(`already_read`), 실패한 읽기(`tool_error`)다. 회수된 호출은 실행하지 않고 건너뛴 결과로 닫으며, 사유를 한 번 알리고 `guard` 이벤트(`kind=planner_tool_withdrawn`, `name`, `reason`)로 남긴다. 다른 플래너 도구는 계속 제공한다. 남은 도구가 없으면 기존처럼 결정만 받는다. 회수된 도구를 두 번 요청하면 남은 단계를 쓰지 않고 `planner_error`로 끝낸다(독립 검토 뒤 아래 "검토 반영"으로 바뀜). 회수 상태는 라운드 지역이며 다음 라운드에는 도구를 다시 제공한다. 마지막 단계 예약과 도구 호출 예산 처리는 그대로다.
+- **`tool_choice=none` 분기:** 남은 도구가 없을 때는 원래 도구 목록과 `tool_choice=none`을 유지해 캐시 접두부를 보존한다. 일부만 회수할 때는 `tool_choice`로 도구 하나만 막을 수 없으므로 목록에서 뺀다. 이 경우 그 라운드의 남은 단계는 도구 목록이 달라져 캐시 접두부가 한 번 갈린다. 다음 라운드 첫 단계는 원래 목록으로 돌아온다.
+- **검증:** Linux, Python 3.12, `.venv/bin/python -m pytest -q -p no:cacheprovider -rf`, 5,228건 수집, 17건 실패다. 17건은 모두 수정 전 `iterative.py`와 `capture_graph.md`로 되돌린 상태에서도 같은 노드로 실패했다(구조 의존성·공개 보고서·UI PDF 경계 문자열 등, 이번 변경과 무관). `tests/test_planner.py`에 H1·H1c·H2·H2b·H2c 각각의 실제 실행 1회(도구가 있으면 부르는 모델과 계속 부르는 모델 둘 다), next_after 전진 읽기 유지, 다른 플래너 도구 유지, `tool_choice=none` 목록 처리, 오류 뒤 같은 라운드 미재실행과 다음 라운드 재시도를 추가했다. 새 사례는 수정 전 코드에서 16건 모두 실패했다. `tests/test_engine.py`는 실행 DB에 회수 이벤트가 남는지 확인한다. 결정 강제를 전제로 한 기존 3건(`test_repeated_capture_graph_requires_tool_free_decision_without_extra_budget` → `..._page_withdraws_tool_...`, `test_failed_capture_graph_repeat_is_skipped_and_followed_by_decision`, `test_capture_graph_empty_followup_stray_call_recovers_without_execution`)의 안내 문구·이벤트 기대값을 새 계약에 맞췄다.
+- **미해결·미검증:** (1) 결정을 내지 못한 라운드는 여전히 `planner_error`로 실행 전체가 실패한다. (2) `no_progress`는 플래너 도구만 쓴 라운드를 세지 않는다(조사 보고서 남은 구멍 5). (3) 플래너 도구 호출이 실행 전체 도구 예산에도 합산돼 라운드 한도가 큰 설정에서 실행 예산을 크게 쓴다. (4) 오류로 회수하므로 잘못된 `limit` 같은 인자 실수나 일시적 SQLite 잠금도 그 라운드에서는 다시 시도하지 못한다. (5) 실제 상용 모델의 동작과 `tool_choice=none` 실제 제공자 경로는 확인하지 않았다. 플래너 제어 흐름 변경이므로 AGENTS.md의 Claude 독립 설계·구현 검토 대상이다(아래).
+- **독립 구현 검토(task_33d195355a46, 2026-12-02 17:45, 읽기 전용):** 기준 스냅샷은 HEAD `fff1665` + 첫 수정 패치(`graph_fix.patch`)다. 판정은 **수정 후 승인**이다. H1·H1c·H2·H2b·H2c는 닫혔다(실제 실행 99회 → 1회). 지적과 반영 여부:
+  - 차단-1(회귀, 반영): 도구가 남지 않은 결정 전용 단계에서 `http_request`처럼 플래너 도구가 아닌 이름을 계속 부르면 상한에 걸리지 않았다. 단계 예산을 끝까지 썼다(probe B7: 모델 호출 22회, B7b: steps=8에서 `PlannerRoundBudgetExhausted`). 기준선은 3회 후 `planner_error`였다.
+  - 차단-2(사용자 결정, 반영): 다른 도구가 남아 있어도 회수된 도구를 두 번 부르면 실행 전체가 `planner_error`로 실패했다. 회수된 도구와 정상 도구를 함께 부른 생산적인 응답도 셌다(probe B8).
+  - 비차단-1(반영): 회수 상태가 라운드가 아니라 결정 시도 단위였다. 결정 검증 재시도 때 초기화돼 같은 페이지를 다시 읽었다(retry_probe).
+  - 비차단-2·3(반영): 받은 페이지 범위 안의 `after`를 지어내면 같은 페이지를 다시 읽었다(B1: seq 50 기록 1건에 50회). 한 응답에 서로 다른 `after`를 여러 개 넣어도 같았다(B3).
+  - 비차단-4·5·8(문서 반영): `already_read`가 도구 전체를 회수한다는 점과 `tool_choice=none` 모델에서 부분 회수 시 캐시 접두부가 어긋나는 비용이 문서에 없었다. `planner.md`에 홀로 남은 문장 조각도 있었다.
+  - 비차단-6(반영): CHANGELOG·결함 원장 기록이 첫 패치에 빠져 있었다.
+  - 비차단-7(테스트 반영): 느슨한 `len(model.calls) <= 4` 검사가 있었고, 빠진 사례가 있었다.
+- **검토 반영(미커밋 작업 트리, 2026-12-02 18:09):** `src/base_harness/planner/iterative.py`만 고쳤다.
+  - 결정 전용 단계에서는 도구 호출이 든 응답을 이름과 관계없이 센다. 2회면 `planner_error`("planner did not return a decision with no tools available")다. 예산 소진·예산 0·강제 결정으로 결정 전용이 된 경우에도 같은 상한이 걸린다. 이 경우들은 기준선에 상한이 없었다.
+  - 다른 도구가 남아 있을 때는 회수된 도구만 부르고 제공된 도구는 부르지 않은 응답만 센다. 2회가 되면 실행을 실패시키지 않는다. 대신 그 라운드를 결정 전용 단계로 넘기고("No planner tools remain…" 안내), `guard` 이벤트(`kind=planner_decision_required`, `reason=withdrawn_tool_requests`)를 남긴다. 혼합 응답은 회수된 호출만 건너뛴 결과로 닫고 세지 않는다.
+  - `already_read`는 이 라운드에서 받은 페이지의 `[after, next_after)` 범위로 판정한다. 비어 있지 않은데 전진하지 않는 페이지는 `after` 한 점을 기록한다. 한 응답의 여러 호출도 순서대로 같은 규칙을 적용한다. `next_after` 전진은 막지 않는다.
+  - 회수 상태(`withdrawn`, 읽은 범위, 강제 결정 여부)는 `PlannerContextRecovery`에 둔다. `Planner.decide`는 이미 이 객체를 라운드당 하나 만들어 모든 시도에 넘기므로 `planning.py`는 바꾸지 않았다. 두 요청 카운터는 시도마다 새로 시작한다.
+  - 문서·프롬프트: `docs/runtime/planner.md`에 새 상한, `already_read` 범위와 도구 전체 회수, 캐시 비용, 시도 간 유지를 적고 문장 조각을 원래 문단으로 옮겼다. 모델이 읽는 문장은 강제 결정 안내 한 줄만 늘었다(`prompts/CHANGELOG.md` 같은 항목). `capture_graph.md`는 바꾸지 않았다.
+- **검토 반영 검증:** Linux, Python 3.12.
+  - 전체 테스트: `.venv/bin/python -m pytest -q -p no:cacheprovider -rf`, 5,292건 수집. 변경 전후 모두 17건 실패이고 노드 목록이 같다. 이 트리에는 로그인·E2E 작업분이 섞여 있다. 실패 파일: test_approval_traffic_read 2, test_architecture 6, test_artex_published_report 5, test_examples 1, test_file_download_goal_settlement 1, test_traffic 1, test_ui_pdf_analysis 1.
+  - 검토 probe를 수정 후 트리에서 다시 돌렸다. B7·B7b는 모델 호출 3회 후 `planner_error`, B8은 결정(fake_reader 3회 실행), B1·B3 distinct는 실제 읽기 1회, retry_probe는 실제 읽기 1회다.
+  - `tests/test_planner.py` 새 사례 14건 중 12건이 검토 기준 스냅샷에서 실패하고 수정 후 통과한다. 나머지 2건은 수정 전에도 통과하는 보호 사례다(B3 같은 위치, 넓은 페이지의 `next_after` 전진).
+  - 기존 `len(model.calls) <= 4`는 `== (3 if error else 4)`로 고정했다.
+  - `tests/test_engine.py`에 실제 `TrafficStore`·`record_capture`로 세대가 오른 뒤 다음 라운드에서 실제로 다시 읽는 사례를 추가했다. 이는 기존 동작의 보호 사례다. 검토 스냅샷 사본에서는 환경 문제("unknown worker profile")로 돌지 않아 수정 전 결과는 확인하지 못했다.
+- **검토 반영 뒤 미해결·미검증:**
+  - 실제 공급자가 목록에서 빠진 도구의 호출 이력과 `tool_choice=none` 요청을 받는지는 확인하지 못했다.
+  - 실제 상용 모델이 B7·B8 패턴을 보이는지도 확인하지 못했다.
+  - 강제 결정은 회수를 두 번 무시한 모델의 그 라운드에서 다른 플래너 도구도 거둔다.
+  - 위 (1)~(4)는 그대로다.
+  - 이 반영분에 대한 독립 재검토는 아래와 같다.
+- **독립 재검토(task_242671919894, 2026-12-02 18:40, 읽기 전용, 동결 사본 `rereview_snapshot/tree`):** 판정은 **수정 후 승인**이다. 차단-1과 차단-2는 닫혔다(probe B7·B7b 3회, B8 결정, B1·B3·retry 읽기 1회). 지적과 반영 여부:
+  - A-1(반영): 결정 전용 상한이 예산 경로의 결과를 바꿨다. 예산이 소진되거나(calls 1) 0인 뒤 계속 도구를 부르면 `planner_error`(실행 FAILED)가 났다. 기준선 `fff1665`에서는 `PlannerRoundBudgetExhausted`, 곧 `planner_round_budget` 미완료였다. 기준선에서 성공하던 "예산 소진 뒤 헛호출 2회, 4번째에 결정"도 실패했다. 사용자 결정은 예산 소진 처리를 기존대로 유지하는 것이다.
+  - A-2: A-1 외에는 해당 없음. A-3: 라운드 경계 누수 없음. A-4: `read_range`가 정당한 전진을 막지 않음.
+  - A-5(반영): 다음 라운드 재제공 테스트가 새 `Planner` 인스턴스를 썼다. 강제 결정이 검증 재시도 뒤에도 유지되는 사례와 예산 경로의 엔진 수준 정지 분류 테스트가 없었다.
+  - A-6(반영): 정지 분류 변화가 문서에 없었다.
+- **재검토 반영(미커밋 작업 트리, 2026-12-02 18:40):**
+  - `src/base_harness/planner/iterative.py` `run_planner_conversation`: 결정 전용이 된 원인이 예산뿐이면(`max_calls == 0` 또는 `tool_calls_used >= max_calls`, 남은 도구 있음, 강제 결정 아님) 헛호출 3회째 뒤에 `PlannerRoundBudgetExhausted`를 낸다. 메시지는 "planner kept requesting tools after the planner tool-call budget was exhausted"이고, `steps`는 실제로 쓴 단계 수다. 회수·강제 결정에서 생긴 결정 전용은 그대로 2회 뒤 `planner_error`다.
+  - 기준선에서 성공하던 "헛호출 2회 후 결정"은 **성공을 유지**한다. 비용 상한은 예산 경로에서 헛호출 3회(모델 호출은 예산을 쓴 단계 + 3)다. probeA 결과: steps 100·calls 1과 steps 8·calls 1은 모델 4회 뒤 `PlannerRoundBudgetExhausted`, calls 0은 3회, 헛호출 1·2회 뒤 결정은 성공이다.
+  - `src/base_harness/errors.py` `PlannerRoundBudgetExhausted`: 선택 인자 `message`를 추가했다. 기본 메시지와 기존 호출은 그대로다.
+  - `docs/runtime/planner.md`: 결정 전용 상한을 원인별 정지 분류로 나눠 적었다.
+- **재검토 반영 검증:** Linux, Python 3.12.
+  - `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_planner.py tests/test_engine.py tests/test_capture_graph.py`: 모두 통과했다.
+  - 새 사례:
+    - `test_tool_free_step_after_budget_exhaustion_keeps_budget_stop` 3건(기존 `..._is_bounded` 대체)
+    - `test_stray_tool_requests_after_budget_exhaustion_can_still_decide` 2건
+    - `test_forced_decision_survives_validation_retry`(probeR)
+    - `tests/test_engine.py` `test_decision_only_tool_requests_keep_stop_classification`(budget → `planner_round_budget`·COMPLETED·`planner_failure`, withdrawal → `planner_error`·FAILED)
+  - `test_capture_graph_error_is_not_retried_in_round_but_is_retried_next_round`은 같은 `Planner` 인스턴스로 두 라운드를 돌리도록 고쳤다.
+  - 예산 분기를 끈 사본(`budget_decision = False`)에서는 예산 사례 5건(planner 4, engine budget 1)이 실패했다. 나머지 새 사례는 보호 사례라 그 사본에서도 통과했다.
+- **재검토 반영 뒤 미해결:**
+  - 예산 경로의 헛호출 상한(3)은 회수 경로(2)와 다르다. 기준선의 성공 흐름을 보존하려고 그렇게 정했다.
+  - 실제 공급자·상용 모델 확인은 여전히 하지 않았다.
+
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
 | 확인 시점 | 증상과 원인 | 수정 및 확인 범위 |
@@ -107,6 +166,26 @@
 | 11월 17일 | 공급자가 JSON을 Markdown 코드 블록으로 감싸 반환해 플래너 파서가 첫 문자에서 거부했다. 진단 실행에서 응답은 비어 있지 않았고 토큰 한도에서 잘리지도 않았다. | 도구 없는 플래너 요청에만 JSON 응답 형식을 지정했다. 이후 관찰한 실행은 3라운드를 완료했다. 파서 자체의 검증을 느슨하게 하지는 않았다. [실행 진단](backend-implementation-review.md#follow-up-diagnosis-live-evidence-and-offline-leak-fix) |
 | 11월 20일 · PLAN-005 | 플래너가 쿼리 문자열을 포함한 권한 URL을 생성했다. 결정 스키마는 받았지만 승인 게이트는 거부했고, 실행은 후속 작업 전에 중단됐다. | **원기록상 미해결.** 프롬프트에 URL 형식은 명시했지만, 잘못된 결정을 조기에 검출하고 수정할 기회를 주는지까지 검증한 기록은 없다. [PLAN-005](iterative-engine-report.md#plan-005--planner-emits-a-query-bearing-permission-url-that-the-gate-rejects) |
 | 11월 24일 · `84e4d97` | 보고 예제가 저장된 인용 메타데이터 `quote_span`을 `EvidenceSnapshot` 생성자 인자처럼 읽어 복원에 실패했다. | 예제의 읽기 경로를 수정했다. 아래의 증거 연결 회귀와 별개다. [회귀 조사: 영향과 검증 범위](../evidence-management/verification/auth-context-evidence-link-regression.md#영향과-검증-범위) |
+| 12월 2일 · 정적 검토 | `e2e_encrypt_login_password`(`1ea6038`에서 추가)는 `.env`의 `HARNESS_CREDENTIAL_*`가 있을 때만 등록되고, 모델에는 `test1` 같은 참조 ID만 주고 하네스가 Labbit 로그인 봉투를 만든다. 세 가지를 확인했다. (1) 현재 `.env`에 해당 변수가 없어 도구가 등록되지 않으며 `runs/`에 호출 기록이 없다. (2) 도구가 키 요청 경로를 정확히 `/security/e2e-keys`, 로그인 주소 경로를 정확히 `/auth/login/password`로 검사한다(`tools/builtin/auth/e2e_login.py`). `experiments/bank-idor-bola.json`의 목표는 실제 전송 주소를 `/api/auth/login/password`로 적고 있어, 관찰한 주소를 그대로 넘기면 거부될 수 있다. (3) 플래너 프롬프트, 스킬, 실험 목표 어디에도 이 도구를 언제 쓰는지 안내가 없고 설명은 `README.md`에만 있다. 플래너 프롬프트의 "워커에게 사이트의 암호화를 다시 구현하게 하지 않는다"와의 관계도 적혀 있지 않다. | **대체 구현 반영(2026-12-02, 독립 검토 전).** `browser_login`과 `bola_observe_normal_request`가 `credential_id`(`HARNESS_CREDENTIAL_<ID>` + `_USER`, 선택 `_ORIGIN`)를 직접 지원해 사이트에 묶이지 않는 참조 경로를 제공하며, `e2e_encrypt_login_password`는 `HARNESS_ENABLE_LABBIT_E2E_LOGIN=1`과 `credentials`가 모두 있을 때만 등록되도록 분리했다. `prepare_e2e_body`의 `value_env`도 같은 원문 일치 가리개 목록에 동적 등록된다(장기 통합 여부는 후속 과제). [프롬프트 변경 기록](../../prompts/CHANGELOG.md) |
+
+### 12월 2일 — 로그인 도구 `credential_id` 참조·원문 가리개 및 E2E 재검토 반영 (`task_be528a8eff37`)
+
+- **독립 검토 상태:** **검토 전**
+- **구현 내용:**
+  - 설정(`config.py`): `HARNESS_CREDENTIAL_<ID>` 수집에서 `_USER`/`_ORIGIN` 예약 접미사 제외, `_USER` 누락·8자 미만 비밀번호 제외(ID만 경고 로그), 선택 `_ORIGIN` 검증·정규화, `HARNESS_ENABLE_LABBIT_E2E_LOGIN=1` 플래그 추가.
+  - 도구(`common/credential_refs.py`, `common/browser_login.py`, `bola/normal_capture.py`): `credential_id`/`password` 배타 검증, `args` 불변(B1), `begin_account_login` 이전 선검증(B5), `input[type=password]` 입력 전·후 동일 핸들 검사 및 `_validated_submit` 선행, 승인 로그인 POST 외 요청의 비밀 변형 차단(B3), 참조 경로 `session_verification` 실패 시 재시도 차단(N3).
+  - 가리개(`redaction.py`, `app.py`, `tools/executor.py`, `tools/transactions.py`, `traffic/store.py`, `model/exchanges.py`, `e2e_body.py`): 설정된 참조 비밀번호(원문·percent·JSON 이스케이프) 및 `prepare_e2e_body` `value_env` 해석 값을 도구 결과·`_WorkerSecrets`/이벤트·모델 교환 DB·트래픽 DB 투영·보고서 원문 일치 가리개에 연결(B2).
+  - E2E 판정 재검토 반영(`e2e_verdict.py`, `browser_login.py`, `e2e_body.py`, `types.py`, `tests/`): 최대 3겹 BFS 디코드(percent·base64 std/url ≥8자·hex·JWT/구분자 토큰·UTF-8/UTF-16LE·zlib ≤65,536B, 리프 64/전체 1024/텍스트 128KB 상한), 귀속 리프가 출력 가능 ASCII(≥90%)로 풀리면 `transformed` 대신 `unknown`(본문 보류), B-2 봉투 키(`ct`/`encryptedData`/`encrypted_data`/`encryptedValue`/`enc_value`/`cipherData` 및 `_TRANSFORM_AFFIXES` 직속 자식) 복구, 귀속 리프 밖 일치 시 거짓 `plain` 대신 `unknown`(본문 보류), 판정 예외 시 `e2e_verdict_error` 타입명 기록(N1), ruff 0건.
+  - 프롬프트·실험·문서: `prompts/planner/login_guidance.md`, `skills/bola_idor/SKILL.md`, 5개 `experiments/bank-*.json`(`{{ENV:BANK_*_PW}}` 제거, `{{ENV:}}` 기능 유지), `.env.example`, `README.md`, `prompts/CHANGELOG.md`, `prompts/README.md`.
+- **검증 명령 및 환경:** Linux, Python 3.12.14, pytest 9.2.0 (샌드박스, `NO_PROXY=127.0.0.1,localhost`).
+  - `ruff check` (수정한 소스·테스트 20개 파일): 오류 0건.
+  - 관련 테스트(`NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -m pytest -q -p no:cacheprovider -rf tests/test_config.py tests/test_browser_login.py tests/test_e2e_login_tool.py tests/test_e2e_verdict.py tests/test_e2e_body_tool.py tests/test_builtin_tools.py tests/test_capability_consistency.py tests/test_prompts.py tests/test_worker_profiles.py tests/test_bola_normal_capture.py tests/test_experiment.py tests/test_credential_ref_redaction.py`): 551건 전건 통과(재확인 실행 기준).
+  - 전체 스위트(`NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost .venv/bin/python -m pytest -q -p no:cacheprovider -rf`): 변경 전 기준 17건(`test_approval_traffic_read` 2건 + `test_architecture` 6건 + `test_artex_published_report` 5건 + `test_examples` 1건 + `test_file_download_goal_settlement` 1건 + `test_traffic` 1건 + `test_ui_pdf_analysis` 1건) 외에 샌드박스 실행에서 `test_adapters` 2건(`test_mcp_adapter_timeout_and_oversize_kill_and_reap_process_group`, `test_shell_adapter_streams_bounded_output_and_kills_descendants_when_parent_exits`), `test_approval_traffic_read` 추가 2건(`test_scoped_capture_checks_empty_approval_schema` umask 검사), `test_ui_pdf_analysis` 추가 19건, `test_ui_provider_models` 4건이 실패로 관찰됨. `test_config.py::test_harness_config_has_no_worker_alias_and_planner_model_is_last_field` 1건 실패는 `HarnessConfig` 필드 순서(`planner_model` 마지막 유지) 수정으로 해소함.
+- **미검증 범위:** 실제 대상 사이트(`bank.ctype.cloud`) 로그인·E2E 동작, 실제 상용 LLM 제공사 호출, 사용자 `.env` 마이그레이션, `artex-web` UI 표시.
+- **남는 위험:**
+  1. 평문 `password` 경로는 여전히 모델 입력·제공사로 전달된다.
+  2. `http_send`로 직접 보내는 로그인은 이번 범위 밖이다.
+  3. `auto_in_scope` 승인 모드에서는 모델이 고른 범위 내 POST로 값이 한 번 전송될 수 있다(`_ORIGIN` 묶음과 `input[type=password]` 제약으로 줄였을 뿐 완전히 없애지 못함).
 
 ## 3. 증거 연결: 같은 거래인지 누가 어떻게 확인하는가
 
@@ -2071,3 +2150,21 @@ Linux, Python 3.12.14, pytest 9.2.0, SQLite 3.53.1에서 지정 5건과 집중 4
 - **독립 구현 검토 (Claude Code, 커밋 `4c5cb3f`, 승인):** 수정 파일 SHA-256(`server.mjs` `93fe8fe99abff7178fda379f891de8811b2187a63d88617a4c90f4efcace1ebe`, `hmr-upgrade.mjs` `28ae2dad90e28b52daf5d3945ecd13a131033c12deccb230f49786eb69d48a42`, `server.test.mjs` `33d5c4e848a40c8130a652b08acf544284a489d260cb7e0bf4bfc517f2fc7d37`) 기준으로 차단 지적 없이 승인했다. 비차단 참고로 `server.mjs`의 기존 Biome 서식/import 경고 유지, Next 자체가 거부하는 일부 음성 케이스 외 `/_next/hmr/`·`/_next/hmrx` 전용 게이트 케이스 추가 여지, `SIGKILL` 시 테스트 임시 디렉터리 잔류 가능성을 기록했다.
 - **검증 환경·명령·관찰:** macOS, Node `v26.13.1`, Next.js `16.4.6`. `node --test artex-web/server.test.mjs`는 수정 전 유효 HMR 핸드셰이크에서 실패했고 수정 후 9/9 통과했다(유효 `Origin` 포함·생략 2건 모두 101 및 200ms 유지, `localhost`·중복 `Host`·타 출처/중복 `Origin`·`/_next/webpack-hmr`·`/foo`·초기 요청 전 업그레이드 모두 즉시 종료, HTTP `localhost` 403 유지, 기존 `artex-web/.next` 변경 없음). `(cd artex-web && node_modules/.bin/biome check hmr-upgrade.mjs server.test.mjs)`와 `git diff --check`가 통과했다. 격리 포트(`ARTEX_UI_PORT=3123 HARNESS_JOBS_PORT=8766 node server.mjs --dev`)를 Orca 브라우저로 열어 `새로고침` 버튼의 `__reactFiber$*`/`__reactProps$*` 부착, 초기 4개 API 200 응답 및 로딩 해소(`일반 파일 8건`, `일반 작업 7건`, `유효한 구성 5건`, `빈 목록 · 활성 0건`), 클릭 시 4개 API 재요청 200, `/_next/hmr?id=...` 60초 연결 유지 및 재로딩·중복 `handleUpgrade` 오류 부재를 확인했다.
 - **미검증 범위:** 프로덕션 빌드(`.next/BUILD_ID`) 기반 실제 프로세스의 `upgrade` 거부는 단위 테스트로만 확인했으며, `artex-web/src/lib/*.test.mjs` 중 외부 키·별도 Go 소스가 필요한 기존 3건과 전체 Python 테스트 스위트는 실행하지 않았다.
+
+### 12월 2일 — E2E 사이트의 로그인 이후 본문 변조 점검은 인증된 본문 준비 도구가 없어 REVIEW 로 남음
+
+`prepare_e2e_body`와 `browser_login`이 필드별 클라이언트 측 변환 판정(`transformed` / `plain` / `not_sent` / `unknown`)을 `e2e_observations`로 보고하고 `transformed` 관찰 시 `e2e_guidance`가 활성화되더라도, `prepare_e2e_body`는 항상 비인증 브라우저 컨텍스트만 열어 인증 후 페이지에서 `page_gate`로 실패하며 `sqli_proof`·`xss_proof`·`file_download_proof` 프로필은 이 도구를 허용하지 않는다. 또한 `http_send`로 수동 본문을 작성해도 워커가 클라이언트 암호화/변환 값을 재현할 수 없다.
+
+- **상태:** **미해결.**
+- **현재 동작:** `e2e_guidance`는 `e2e_observations`에 기록된 `transformed` 필드에 대해 `http_send` 수동 본문 전송을 금지하고, 해당 필드의 값을 변경해야 하는 점검 후보는 `transformed` 필드를 사유로 명시해 `REVIEW`로 기록하도록 안내한다.
+- **범위 밖:** 인증된 상태에서 앱의 클라이언트 변환을 거쳐 본문을 준비하는 신규 도구나 `prepare_e2e_body`의 인증 컨텍스트 지원은 아직 구현되지 않았다.
+
+### 12월 2일 — 민감 필드가 `not_sent` 로 판정되면 `prepare_e2e_body` 가 본문을 그대로 반환함
+
+`prepare_e2e_body` 는 가로챈 요청 본문을 도구 결과의 `body` 로 돌려준다. 민감 필드의 판정이 `plain` 또는 `unknown` 이면 본문을 보류하지만, `not_sent`(본문에서 입력값을 찾지 못함)이면 `transformed` 와 같이 반환한다(`tools/builtin/common/e2e_verdict.py` 의 보류 조건, `tools/builtin/common/e2e_body.py` 의 반환부). `not_sent` 에는 값이 정말 본문에 없는 경우(헤더 전송, 비밀을 쓰지 않는 요청)와 도구가 모르는 인코딩으로 본문에 들어 있는데 찾지 못한 경우가 섞여 있다. 뒤의 경우에는 되돌릴 수 있는 형태의 비밀이 든 본문이 모델, 이벤트, 실행 DB, 보고서로 나간다.
+
+- **상태:** **미해결, 사용자 결정으로 현재 동작 유지(12월 2일).** 지금은 본문을 반환한다.
+- **근거:** Claude Opus 독립 구현 검토(`task_ab71462755b2`) C-1 의 4번 항목. 검토자는 민감 필드가 `not_sent` 이고 어느 필드에도 귀속되지 않은 비어 있지 않은 값이 본문에 있으면 보류하는 방안을 제안했다. 이 방안은 값이 정말 없는 경우에도 워커가 본문을 받지 못하게 한다.
+- **같은 검토에서 고치는 것:** 본문 전체 부분 문자열 검사, JSON 중복 키와 키 문자열, `=` 없는 form 조각, 각 값의 base64·hex·percent 디코드 뒤 평문 검사는 별도 수정으로 반영 중이다. 이 수정이 들어가면 `not_sent` 로 새는 경우는 도구가 디코드하지 못하는 인코딩으로 좁혀진다.
+- **관련된 한계:** 민감 여부는 모델이 붙인 `sensitive`, `value_env` 사용, 선택자 문자열의 키워드(`password|passwd|secret|token|pin`)로만 정한다. 입력 칸의 `type="password"` 는 보지 않으므로, 선택자가 키워드를 피하고 모델이 표시하지 않은 비밀번호 칸은 보류 대상에서 빠진다.
+- **미검증 범위:** 실제 대상에서 `not_sent` 가 나오는 빈도와 그때의 본문 내용은 확인하지 않았다. 판정 함수를 직접 호출한 탐침으로만 확인했다.

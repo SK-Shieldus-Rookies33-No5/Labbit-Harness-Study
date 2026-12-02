@@ -15,7 +15,7 @@ from base_harness.bola_coverage import (
 )
 from base_harness.config import HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
-from base_harness.errors import ModelError, PermissionRequestDenied
+from base_harness.errors import ModelError, PermissionRequestDenied, PlannerRoundBudgetExhausted
 from base_harness.model import ScriptedClient
 from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, PlannerLimits
 from base_harness.planner.iterative import build_decision_messages, compute_budgets
@@ -1709,7 +1709,7 @@ def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
     assert one_step_log.of_type(EventType.MODEL_ERROR)[0]["data"]["retrying"] is False
 
 
-def test_repeated_capture_graph_requires_tool_free_decision_without_extra_budget():
+def test_repeated_capture_graph_page_withdraws_tool_without_extra_budget():
     registry = ToolRegistry(allow_run_archive=True)
     registry.register_all(
         [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
@@ -1751,9 +1751,17 @@ def test_repeated_capture_graph_requires_tool_free_decision_without_extra_budget
     assert result.action is PlannerAction.COMPLETE
     assert (result.planner_steps, result.planner_tool_calls) == (3, 1)
     assert executed == [{"after": 0, "limit": 5}]
-    assert model.calls[2][1] == []
-    assert "same capture_graph page" in model.calls[2][0][-1].content
-    assert len(log.of_type(EventType.TOOL_CALL)) == 1
+    assert model.calls[2][1] == []  # capture_graph was the only planner tool.
+    notice = model.calls[2][0][-1].content
+    assert "page at after=0 was already returned" in notice
+    assert "capture_graph is withdrawn" in notice
+    # Two tool-call events: the executed read and the skipped re-read (not executed).
+    assert [e["data"]["status"] for e in log.of_type(EventType.TOOL_RESULT)] == ["ok", "skipped"]
+    assert [
+        (e["data"]["name"], e["data"]["reason"])
+        for e in log.of_type(EventType.GUARD)
+        if e["data"]["kind"] == "planner_tool_withdrawn"
+    ] == [("capture_graph", "already_read")]
 
     different = ScriptedClient([graph_call("g3"), graph_call("g4", after=1), decision])
     executed.clear()
@@ -1822,16 +1830,21 @@ def test_failed_capture_graph_repeat_is_skipped_and_followed_by_decision():
     assert result.action is PlannerAction.COMPLETE
     assert (result.planner_steps, result.planner_tool_calls) == (3, 1)
     assert executed == [{"after": 0, "limit": 5}]
-    assert model.calls[2][1] == []
-    assert "failed capture_graph request was skipped" in model.calls[2][0][-1].content
+    # The first failure withdraws capture_graph; the next step has no planner tools.
+    assert model.calls[1][1] == model.calls[2][1] == []
+    notice = model.calls[1][0][-1].content
+    assert "not retried in this planner round" in notice
+    assert "does not establish that the graph is empty" in notice
     assert any(
         message.role == "tool"
         and message.tool_call_id == "repeated"
         and "status=skipped" in message.content
-        and "without treating the failed graph as an empty graph" in message.content
+        and "does not establish that the graph is empty" in message.content
         for message in model.calls[2][0]
     )
-    assert len(log.of_type(EventType.TOOL_CALL)) == 1
+    assert [e["data"]["status"] for e in log.of_type(EventType.TOOL_RESULT)] == [
+        "error", "skipped"
+    ]
 
 
 def test_planner_tool_budget_exhaustion_forces_decision_before_step_limit():
@@ -2005,7 +2018,10 @@ def test_capture_graph_empty_followup_stray_call_recovers_without_execution():
         and "status=skipped" in message.content
         for message in recovery_messages
     )
-    assert len(events.of_type(EventType.TOOL_CALL)) == 2
+    # The stray call is recorded as skipped and never reaches the executor.
+    assert [e["data"]["status"] for e in events.of_type(EventType.TOOL_RESULT)] == [
+        "ok", "ok", "skipped"
+    ]
 
 
 def test_empty_capture_graph_recovery_respects_step_and_time_limits():
@@ -2125,3 +2141,557 @@ def test_planner_decision_only_step_uses_tool_choice_none_when_supported():
     assert len(legacy_model.calls[0][1]) == 1 and legacy_model.calls[0][2] is None
     assert legacy_model.calls[1][1] == []
     assert legacy_model.calls[1][2] is None
+
+
+# Withdrawal of capture_graph for the rest of a planner round. Holes H1-H2c are from the
+# capture_graph cold-start investigation (2026-12-02): before withdrawal, alternating
+# arguments re-ran the tool until the round's tool budget was spent (99 of 100 reads).
+
+_ONE_RECORD_PAGE = json.dumps({
+    "status": "ok", "is_error": False,
+    "edges": [{"relation": "observed_response", "seq": 1}],
+    "next_after": 1, "script_elements_omitted": 0,
+})
+_UNAVAILABLE = '{"status":"unavailable","is_error":true}'
+
+
+class _GraphExecutor:
+    """Records each executed planner tool call; pages map after -> (status, content)."""
+
+    def __init__(self, pages=None, *, error: bool = False) -> None:
+        self.pages = pages or {}
+        self.error = error
+        self.executed: list[tuple[str, object]] = []
+
+    def execute(self, call: ToolCall, _context):
+        self.executed.append((call.name, call.arguments))
+        if call.name != "capture_graph":
+            return ToolResult(call.id, call.name, ToolStatus.OK, "fake reader output")
+        if self.error:
+            return ToolResult(call.id, call.name, ToolStatus.ERROR, _UNAVAILABLE)
+        return ToolResult(
+            call.id, call.name, ToolStatus.OK, self.pages[call.arguments.get("after", 0)]
+        )
+
+    def graph_reads(self) -> list[object]:
+        return [args for name, args in self.executed if name == "capture_graph"]
+
+
+class _OfferedToolModel:
+    """Calls the next scripted tool while it is offered, otherwise returns a decision.
+
+    `stubborn=True` keeps requesting capture_graph even after it is withdrawn.
+    """
+
+    def __init__(self, graph_args, *, stubborn=False, other=None, tool_choice_none=None):
+        self._graph_args = list(graph_args)
+        self._other = other
+        self._stubborn = stubborn
+        if tool_choice_none is not None:
+            self.supports_tool_choice_none = tool_choice_none
+        self.calls: list[tuple[list[Message], list[str], str | None]] = []
+
+    def complete(self, messages, tools, *, tool_choice=None, prompt_cache_key=None):
+        names = [schema["function"]["name"] for schema in tools]
+        self.calls.append((list(messages), names, tool_choice))
+        index = len(self.calls)
+        if self._graph_args and tool_choice != "none" and (
+            "capture_graph" in names or self._stubborn
+        ):
+            args = self._graph_args.pop(0)
+            return ModelResponse(
+                Message("assistant", tool_calls=(ToolCall(f"g{index}", "capture_graph", args),)),
+                FinishReason.TOOL_CALLS,
+            )
+        if self._other and self._other in names and tool_choice != "none":
+            other, self._other = self._other, None
+            return ModelResponse(
+                Message("assistant", tool_calls=(ToolCall(f"o{index}", other, {}),)),
+                FinishReason.TOOL_CALLS,
+            )
+        return text('{"action":"complete","summary":"done","intents":[]}')
+
+
+def _graph_registry(*extra: str) -> ToolRegistry:
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec(name, name, {"type": "object"}, lambda _a, _c: "")
+         for name in ("capture_graph", *extra)]
+    )
+    return registry
+
+
+def _graph_spec(steps: int = 100, calls: int = 100, *extra: str) -> ObjectiveSpec:
+    return ObjectiveSpec(
+        "Inspect the scoped target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph", *extra),
+            max_planner_steps_per_round=steps,
+            max_planner_tool_calls_per_round=calls,
+        ),
+    )
+
+
+def _withdrawals(log: MemoryEventLog) -> list[tuple[str, str]]:
+    return [
+        (event["data"]["name"], event["data"]["reason"])
+        for event in log.of_type(EventType.GUARD)
+        if event["data"]["kind"] == "planner_tool_withdrawn"
+    ]
+
+
+_LIMIT_CYCLE = [{"after": 0, "limit": limit} for limit in (5, 4, 3, 2, 1) * 20]
+_TWO_ARGS = [{"after": 0, "limit": 5}, {"after": 0, "limit": 4}] * 50
+_DEFAULT_SPELLINGS = [{}, {"after": 0}] * 50
+
+
+@pytest.mark.parametrize(
+    ("hole", "error", "graph_args", "steps", "calls", "reason"),
+    [
+        ("H1 unavailable, limit cycle", True, _LIMIT_CYCLE, 100, 100, "tool_error"),
+        ("H1c unavailable, two arguments", True, _TWO_ARGS, 100, 100, "tool_error"),
+        ("H2 one-record page, limit 5/4", False, _TWO_ARGS, 100, 100, "already_read"),
+        ("H2b {} and after=0", False, _DEFAULT_SPELLINGS, 100, 100, "already_read"),
+        ("H2c bank-idor-bola budgets", False, _TWO_ARGS, 30, 20, "already_read"),
+    ],
+)
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_capture_graph_holes_execute_once_per_round(
+    hole, error, graph_args, steps, calls, reason, stubborn
+):
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE}, error=error)
+    model = _OfferedToolModel(graph_args, stubborn=stubborn)
+    log = MemoryEventLog("r1")
+    spec = _graph_spec(steps, calls)
+
+    if stubborn:
+        # The model keeps requesting the withdrawn tool. It is never executed again and
+        # the round ends after two stray requests instead of spending its step budget.
+        with pytest.raises(PlannerError, match="no tools available"):
+            Planner(model, _graph_registry()).decide(spec, executor=executor, event_sink=log)
+        # Read (or failed read), [re-read withdrawn,] then two stray requests.
+        assert len(model.calls) == (3 if error else 4), hole
+    else:
+        result = Planner(model, _graph_registry()).decide(
+            spec, executor=executor, event_sink=log
+        )
+        assert result.action is PlannerAction.COMPLETE, hole
+        # H1/H1c: the read fails once. H2*: one read; the alternate spelling is a re-read.
+        expected_steps = 2 if error else 3
+        assert (result.planner_steps, result.planner_tool_calls) == (expected_steps, 1), hole
+    assert executor.graph_reads() == [graph_args[0]], hole
+    assert _withdrawals(log) == [("capture_graph", reason)], hole
+    assert model.calls[-1][1] == []  # capture_graph was the only planner tool.
+
+
+def test_capture_graph_next_page_reads_are_not_withdrawn():
+    pages = {
+        0: json.dumps({"status": "ok", "is_error": False,
+                       "edges": [{"relation": "observed_response", "seq": 3}],
+                       "next_after": 3, "script_elements_omitted": 0}),
+        3: json.dumps({"status": "ok", "is_error": False,
+                       "edges": [{"relation": "observed_response", "seq": 7}],
+                       "next_after": 7, "script_elements_omitted": 0}),
+        7: json.dumps({"status": "ok", "is_error": False, "edges": [],
+                       "next_after": 7, "script_elements_omitted": 0}),
+    }
+    executor = _GraphExecutor(pages)
+    args = [{"after": 0, "limit": 1}, {"after": 3, "limit": 5}, {"after": 7}]
+    model = _OfferedToolModel(list(args))
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry()).decide(
+        _graph_spec(8, 8), executor=executor, event_sink=log
+    )
+
+    assert result.action is PlannerAction.COMPLETE
+    assert executor.graph_reads() == args
+    assert [names for _m, names, _c in model.calls] == [
+        ["capture_graph"], ["capture_graph"], ["capture_graph"], []
+    ]
+    # Only the final empty page withdraws the tool.
+    assert _withdrawals(log) == [("capture_graph", "empty_result")]
+    notice = model.calls[3][0][-1].content
+    assert notice.startswith("capture_graph returned a valid empty page")
+    assert "No planner tools remain" in notice
+
+
+@pytest.mark.parametrize(
+    ("error", "graph_args", "reason"),
+    [
+        (True, [{"after": 0}], "tool_error"),
+        (False, [{"after": 0}, {"after": 0, "limit": 2}], "already_read"),
+        (False, [{"after": 1}], "empty_result"),
+    ],
+)
+def test_withdrawn_capture_graph_leaves_other_planner_tools(error, graph_args, reason):
+    pages = {0: _ONE_RECORD_PAGE, 1: json.dumps({
+        "status": "ok", "is_error": False, "edges": [], "next_after": 1,
+        "script_elements_omitted": 0,
+    })}
+    executor = _GraphExecutor(pages, error=error)
+    model = _OfferedToolModel(graph_args, other="fake_reader")
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry("fake_reader")).decide(
+        _graph_spec(8, 8, "fake_reader"), executor=executor, event_sink=log
+    )
+
+    assert result.action is PlannerAction.COMPLETE
+    assert executor.graph_reads() == graph_args[:1]
+    assert ("fake_reader", {}) in executor.executed
+    assert _withdrawals(log) == [("capture_graph", reason)]
+    withdrawn_step = len(graph_args)
+    # After withdrawal only the other tool is offered, and the model is not told to decide.
+    assert model.calls[withdrawn_step][1] == ["fake_reader"]
+    notice = model.calls[withdrawn_step][0][-1].content
+    assert "capture_graph is withdrawn" in notice
+    assert "Return the final JSON decision" not in notice
+
+
+def test_withdrawal_with_tool_choice_none_keeps_full_list_only_when_no_tool_remains():
+    executor = _GraphExecutor(error=True)
+    model = _OfferedToolModel([{"after": 0}], other="fake_reader", tool_choice_none=True)
+    result = Planner(model, _graph_registry("fake_reader")).decide(
+        _graph_spec(8, 8, "fake_reader"), executor=executor
+    )
+
+    assert result.action is PlannerAction.COMPLETE
+    assert [(names, choice) for _m, names, choice in model.calls] == [
+        (["capture_graph", "fake_reader"], None),
+        # A partial withdrawal cannot be expressed with tool_choice: the tool is removed.
+        (["fake_reader"], None),
+        (["fake_reader"], None),
+    ]
+    assert executor.graph_reads() == [{"after": 0}]
+
+    only_graph = _OfferedToolModel([{"after": 0}], stubborn=True, tool_choice_none=True)
+    result = Planner(only_graph, _graph_registry()).decide(_graph_spec(8, 8), executor=executor)
+    assert result.action is PlannerAction.COMPLETE
+    # With no planner tool left, the round's original list is kept for the prompt cache
+    # and tool_choice=none blocks every call.
+    assert [(names, choice) for _m, names, choice in only_graph.calls] == [
+        (["capture_graph"], None), (["capture_graph"], "none"),
+    ]
+
+
+def test_capture_graph_error_is_not_retried_in_round_but_is_retried_next_round():
+    executor = _GraphExecutor(error=True)
+    model = _OfferedToolModel([{"after": 0}, {"after": 0, "limit": 2}])
+    planner = Planner(model, _graph_registry())
+    first = planner.decide(_graph_spec(8, 8), executor=executor)
+    assert first.planner_tool_calls == 1
+    assert executor.graph_reads() == [{"after": 0}]
+
+    # Withdrawal is round-local: the same Planner offers capture_graph again next round.
+    executor.error = False
+    executor.pages = {0: _ONE_RECORD_PAGE}
+    first_round_calls = len(model.calls)
+    second = planner.decide(_graph_spec(8, 8), executor=executor)
+    assert second.planner_tool_calls == 1
+    assert model.calls[first_round_calls][1] == ["capture_graph"]
+    assert executor.graph_reads() == [{"after": 0}, {"after": 0, "limit": 2}]
+
+
+# Independent review of the withdrawal fix (2026-12-02): B1-B8 and the retry case are the
+# review's probes. The baseline before withdrawal ended B7 after 3 model calls; the first
+# withdrawal patch let a tool-free step loop on unknown tool names until the step budget.
+
+_EMPTY_PAGE = json.dumps({
+    "status": "ok", "is_error": False, "edges": [], "next_after": 0,
+    "script_elements_omitted": 0,
+})
+
+
+def _cg(**args):
+    return ("capture_graph", args)
+
+
+class _ScriptedToolModel:
+    """Returns scripted tool-call responses in order, then a decision.
+
+    Each item is a list of (name, arguments) calls, or "BAD" for a decision that fails
+    validation. Records (offered tool names, tool_choice) for each request.
+    """
+
+    def __init__(self, script, *, tool_choice_none=None):
+        self._script = list(script)
+        if tool_choice_none is not None:
+            self.supports_tool_choice_none = tool_choice_none
+        self.calls: list[tuple[list[Message], list[str], str | None]] = []
+
+    def complete(self, messages, tools, *, tool_choice=None, prompt_cache_key=None):
+        self.calls.append(
+            (list(messages), [schema["function"]["name"] for schema in tools], tool_choice)
+        )
+        index = len(self.calls)
+        item = self._script.pop(0) if self._script else None
+        if item is None:
+            return text('{"action":"complete","summary":"done","intents":[]}')
+        if item == "BAD":
+            return text('{"action":"bogus"}')
+        return ModelResponse(
+            Message("assistant", tool_calls=tuple(
+                ToolCall(f"c{index}_{n}", name, args) for n, (name, args) in enumerate(item)
+            )),
+            FinishReason.TOOL_CALLS,
+        )
+
+
+@pytest.mark.parametrize("steps", [100, 8])
+def test_tool_free_step_bounds_requests_for_unknown_tool_names(steps):
+    # B7/B7b: after capture_graph is withdrawn no planner tool remains. A model that keeps
+    # requesting a non-planner tool must hit the decision-only limit, not the step budget.
+    executor = _GraphExecutor({0: _EMPTY_PAGE})
+    model = _ScriptedToolModel([[_cg()]] + [[("http_request", {"url": "x"})]] * 20)
+    log = MemoryEventLog("r1")
+    with pytest.raises(PlannerError, match="no tools available") as caught:
+        Planner(model, _graph_registry()).decide(
+            _graph_spec(steps, steps), executor=executor, event_sink=log
+        )
+
+    assert not isinstance(caught.value, PlannerRoundBudgetExhausted)
+    assert len(model.calls) == 3
+    assert executor.executed == [("capture_graph", {})]
+    assert _withdrawals(log) == [("capture_graph", "empty_result")]
+    assert [names for _m, names, _c in model.calls] == [["capture_graph"], [], []]
+
+
+@pytest.mark.parametrize(
+    ("steps", "calls", "model_calls", "executed"),
+    [
+        # Re-review probeA: before the decision-only limit these spent every step (8) or
+        # 32 calls; budget spent after one call, then three stray tool requests.
+        (100, 1, 4, [("fake_reader", {})]),
+        (8, 1, 4, [("fake_reader", {})]),
+        # A zero budget: three stray tool requests.
+        (8, 0, 3, []),
+    ],
+)
+def test_tool_free_step_after_budget_exhaustion_keeps_budget_stop(
+    steps, calls, model_calls, executed
+):
+    # When the tool-call budget, not withdrawal, removed the tools, the decision-only limit
+    # still bounds model calls but stops the round as a budget stop, not a planner error.
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([[("fake_reader", {})]] * 30)
+    with pytest.raises(PlannerRoundBudgetExhausted, match="tool-call budget") as caught:
+        Planner(model, _graph_registry("fake_reader")).decide(
+            _graph_spec(steps, calls, "fake_reader"), executor=executor
+        )
+    assert len(model.calls) == model_calls
+    assert executor.executed == executed
+    assert (caught.value.steps, caught.value.tool_calls) == (model_calls, calls)
+    assert caught.value.attempt_limit == steps
+
+
+@pytest.mark.parametrize("strays", [1, 2])
+def test_stray_tool_requests_after_budget_exhaustion_can_still_decide(strays):
+    # Re-review probeA: the baseline accepted a decision after stray requests; keep that.
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([[("fake_reader", {})]] * (1 + strays))
+    result = Planner(model, _graph_registry("fake_reader")).decide(
+        _graph_spec(8, 1, "fake_reader"), executor=executor
+    )
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (2 + strays, 1)
+    assert executor.executed == [("fake_reader", {})]
+
+
+def test_mixed_withdrawn_and_offered_requests_do_not_fail_the_round():
+    # B8: capture_graph is withdrawn while fake_reader remains. Responses that also call
+    # fake_reader are productive; only their withdrawn call is skipped, and none is counted.
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([
+        [_cg()], [_cg()],
+        [_cg(), ("fake_reader", {})], [_cg(), ("fake_reader", {})], [("fake_reader", {})],
+    ])
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry("fake_reader")).decide(
+        _graph_spec(100, 100, "fake_reader"), executor=executor, event_sink=log
+    )
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (6, 4)
+    assert executor.graph_reads() == [{}]
+    assert [name for name, _args in executor.executed].count("fake_reader") == 3
+    assert _withdrawals(log) == [("capture_graph", "already_read")]
+    assert [names for _m, names, _c in model.calls][2:] == [["fake_reader"]] * 4
+    skipped = [
+        event["data"]["call_id"] for event in log.of_type(EventType.TOOL_RESULT)
+        if event["data"]["status"] == ToolStatus.SKIPPED
+    ]
+    assert skipped == ["c2_0", "c3_0", "c4_0"]
+    assert not [
+        event for event in log.of_type(EventType.GUARD)
+        if event["data"]["kind"] == "planner_decision_required"
+    ]
+
+
+@pytest.mark.parametrize("tool_choice_none", [None, True])
+def test_withdrawn_only_requests_move_round_to_decision_steps(tool_choice_none):
+    # Two responses that request only the withdrawn tool while fake_reader remains move the
+    # round to tool-free decision steps instead of failing the run.
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([[_cg()]] * 4, tool_choice_none=tool_choice_none)
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry("fake_reader")).decide(
+        _graph_spec(100, 100, "fake_reader"), executor=executor, event_sink=log
+    )
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (5, 1)
+    assert executor.executed == [("capture_graph", {})]
+    decision_step = (
+        (["capture_graph", "fake_reader"], "none") if tool_choice_none else ([], None)
+    )
+    assert [(names, choice) for _m, names, choice in model.calls] == [
+        (["capture_graph", "fake_reader"], None),
+        (["capture_graph", "fake_reader"], None),
+        (["fake_reader"], None),
+        (["fake_reader"], None),
+        decision_step,
+    ]
+    notice = model.calls[4][0][-1].content
+    assert notice.startswith("Withdrawn planner tools were requested again")
+    assert "No planner tools remain for this round" in notice
+    assert [
+        (event["data"]["reason"], event["data"]["step"]) for event in log.of_type(EventType.GUARD)
+        if event["data"]["kind"] == "planner_decision_required"
+    ] == [("withdrawn_tool_requests", 4)]
+
+
+def test_tool_requests_after_forced_decision_end_with_planner_error():
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([[_cg()]] * 4 + [[("fake_reader", {})]] * 10)
+    with pytest.raises(PlannerError, match="no tools available") as caught:
+        Planner(model, _graph_registry("fake_reader")).decide(
+            _graph_spec(100, 100, "fake_reader"), executor=executor
+        )
+    assert not isinstance(caught.value, PlannerRoundBudgetExhausted)
+    # Two withdrawn-only responses, then two tool requests in decision-only steps.
+    assert len(model.calls) == 6
+    assert [names for _m, names, _c in model.calls][4:] == [[], []]
+    assert executor.executed == [("capture_graph", {})]
+
+
+_SEQ_50_PAGE = json.dumps({
+    "status": "ok", "is_error": False,
+    "edges": [{"relation": "observed_response", "seq": 50}],
+    "next_after": 50, "script_elements_omitted": 0,
+})
+_SEQ_50_END = json.dumps({
+    "status": "ok", "is_error": False, "edges": [], "next_after": 50,
+    "script_elements_omitted": 0,
+})
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_invented_after_inside_returned_page_is_already_read(stubborn):
+    # B1: one record at seq 50. after=1..49 returns the same page as after=0.
+    executor = _GraphExecutor({0: _SEQ_50_PAGE})
+    model = _OfferedToolModel([{"after": k} for k in range(99)], stubborn=stubborn)
+    log = MemoryEventLog("r1")
+    if stubborn:
+        with pytest.raises(PlannerError, match="no tools available"):
+            Planner(model, _graph_registry()).decide(
+                _graph_spec(), executor=executor, event_sink=log
+            )
+        assert len(model.calls) == 4
+    else:
+        result = Planner(model, _graph_registry()).decide(
+            _graph_spec(), executor=executor, event_sink=log
+        )
+        assert (result.planner_steps, result.planner_tool_calls) == (3, 1)
+    assert executor.graph_reads() == [{"after": 0}]
+    assert _withdrawals(log) == [("capture_graph", "already_read")]
+
+
+def test_next_after_of_a_wide_page_is_still_readable():
+    # The range rule must not block the legitimate advance to next_after.
+    executor = _GraphExecutor({0: _SEQ_50_PAGE, 50: _SEQ_50_END})
+    model = _OfferedToolModel([{"after": 0}, {"after": 50}])
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry()).decide(
+        _graph_spec(), executor=executor, event_sink=log
+    )
+    assert result.planner_tool_calls == 2
+    assert executor.graph_reads() == [{"after": 0}, {"after": 50}]
+    assert _withdrawals(log) == [("capture_graph", "empty_result")]
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        [_cg(after=0), _cg(after=0, limit=4), _cg()],
+        [_cg(after=k) for k in range(30)],
+    ],
+    ids=["same position", "distinct positions inside the page"],
+)
+def test_capture_graph_calls_in_one_response_follow_the_range_rule(calls):
+    # B3: several capture_graph calls in one response execute once.
+    executor = _GraphExecutor({0: _SEQ_50_PAGE})
+    model = _ScriptedToolModel([calls])
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry()).decide(
+        _graph_spec(), executor=executor, event_sink=log
+    )
+    assert (result.planner_steps, result.planner_tool_calls) == (2, 1)
+    assert executor.graph_reads() == [{"after": 0}]
+    assert _withdrawals(log) == [("capture_graph", "already_read")]
+    statuses = [event["data"]["status"] for event in log.of_type(EventType.TOOL_RESULT)]
+    assert statuses == [ToolStatus.OK] + [ToolStatus.SKIPPED] * (len(calls) - 1)
+
+
+def test_withdrawal_survives_decision_validation_retry():
+    # retry_probe: a rejected decision makes Planner.decide run another conversation for
+    # the same round. The page read before the retry must not be read again after it.
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([
+        [_cg(after=0)], "BAD", [_cg(after=0, limit=4)], [_cg(after=0, limit=3)],
+    ])
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry()).decide(
+        _graph_spec(10, 10), executor=executor, event_sink=log
+    )
+
+    assert result.action is PlannerAction.COMPLETE
+    assert (result.planner_steps, result.planner_tool_calls) == (5, 1)
+    assert executor.graph_reads() == [{"after": 0}]
+    assert _withdrawals(log) == [("capture_graph", "already_read")]
+    assert [names for _m, names, _c in model.calls] == [
+        ["capture_graph"], ["capture_graph"], ["capture_graph"], [], [],
+    ]
+
+
+def test_forced_decision_survives_validation_retry():
+    # Re-review probeR: two withdrawn-only requests force a decision; the rejected
+    # decision's retry must not offer fake_reader (or capture_graph) again.
+    executor = _GraphExecutor({0: _ONE_RECORD_PAGE})
+    model = _ScriptedToolModel([[_cg()]] * 4 + ["BAD"])
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry("fake_reader")).decide(
+        _graph_spec(20, 20, "fake_reader"), executor=executor, event_sink=log
+    )
+    assert result.action is PlannerAction.COMPLETE
+    assert result.planner_steps == 6
+    assert executor.executed == [("capture_graph", {})]
+    assert [names for _m, names, _c in model.calls] == [
+        ["capture_graph", "fake_reader"], ["capture_graph", "fake_reader"],
+        ["fake_reader"], ["fake_reader"], [], [],
+    ]
+    assert len([
+        event for event in log.of_type(EventType.GUARD)
+        if event["data"]["kind"] == "planner_decision_required"
+    ]) == 1
+
+
+def test_withdrawn_tool_stays_withdrawn_after_validation_retry():
+    executor = _GraphExecutor({0: _EMPTY_PAGE})
+    model = _ScriptedToolModel([[_cg()], "BAD"])
+    log = MemoryEventLog("r1")
+    result = Planner(model, _graph_registry()).decide(
+        _graph_spec(10, 10), executor=executor, event_sink=log
+    )
+    assert result.action is PlannerAction.COMPLETE
+    assert executor.graph_reads() == [{}]
+    # The retry attempt starts without capture_graph.
+    assert [names for _m, names, _c in model.calls] == [["capture_graph"], [], []]

@@ -4,19 +4,38 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from http.cookies import SimpleCookie
 from pathlib import Path
 from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
 
-from base_harness.config import PolicyConfig
+from base_harness.config import CredentialReference, PolicyConfig
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
+from .credential_refs import (
+    PASSWORD_INPUT_ONLY_ERROR,
+    CredentialResolutionError,
+    build_credential_schema,
+    is_password_input_handle,
+    request_contains_secret_variant,
+    resolve_login_credentials,
+    secret_request_variants,
+    snapshot_login_credentials,
+)
+from .e2e_verdict import (
+    VALID_VERDICTS,
+    FieldInput,
+    collect_page_ignored_values,
+    evaluate_e2e_verdict,
+    read_locator_dom_attrs,
+    read_request_body_bytes,
+    unknown_e2e_verdict,
+)
 from .login_activation import activation_selectors, unique_exact_password_tab
 
 
@@ -42,7 +61,7 @@ _DIAGNOSTIC_ROUTE_SEGMENTS = frozenset({
 })
 _DIAGNOSTIC_BLOCK_REASONS = frozenset({
     "request_limit", "write_limit", "outside_scope", "unexpected_post_target",
-    "write_before_submit",
+    "write_before_submit", "secret_in_request",
 })
 
 
@@ -110,7 +129,7 @@ def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError)
     """Project only bounded status, timing and presence signals into public tool output."""
     timings = diagnostic.get("stage_durations_ms", {})
     cause = type(error.__cause__).__name__ if error.__cause__ is not None else ""
-    return {
+    payload = {
         "approved_login_post_count": min(2, max(0, int(diagnostic.get("approved_post_count", 0)))),
         "attempted_post_count": min(2, max(0, int(diagnostic.get("attempted_post_count", 0)))),
         "submit_started": diagnostic.get("submit_started") is True,
@@ -134,6 +153,32 @@ def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError)
         },
         "timeout_type": cause if cause == "TimeoutError" else None,
     }
+    verdict_error = diagnostic.get("e2e_verdict_error")
+    if (
+        isinstance(verdict_error, str)
+        and verdict_error
+        and len(verdict_error) <= 64
+        and verdict_error.isidentifier()
+    ):
+        payload["e2e_verdict_error"] = verdict_error
+    obs = diagnostic.get("e2e_observation")
+    if (
+        payload["approved_login_post_count"] == 1
+        and isinstance(obs, dict)
+        and isinstance(obs.get("url"), str)
+        and obs["url"]
+        and isinstance(obs.get("fields"), list)
+    ):
+        safe_fields = [
+            {"selector": row["selector"], "verdict": row["verdict"]}
+            for row in obs["fields"][:20]
+            if isinstance(row, dict)
+            and isinstance(row.get("selector"), str)
+            and row.get("verdict") in VALID_VERDICTS
+        ]
+        if safe_fields:
+            payload["e2e_observation"] = {"url": obs["url"], "fields": safe_fields}
+    return payload
 
 
 def _at_stage(stage: str, action: Callable[[], Any]) -> Any:
@@ -320,12 +365,19 @@ def _browser_login(
     timeout_s: float,
     on_set_cookie: Callable[[str | None], None] | None = None,
     diagnostic: dict[str, Any] | None = None,
+    *,
+    user_id: str | None = None,
+    password: str | None = None,
+    used_reference: bool = False,
 ) -> str:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise BrowserLoginError("dependency", "Playwright is not installed") from exc
 
+    effective_user_id = args["user_id"] if user_id is None else user_id
+    effective_password = args["password"] if password is None else password
+    secret_variants = secret_request_variants(effective_password) if used_reference else ()
     login_url = args["url"]
     page_url = args["page_url"]
     try:
@@ -430,6 +482,14 @@ def _browser_login(
                 "browser_permissions",
                 lambda: grant_scoped_loopback_access(context, policy, origin),
             )
+            e2e_context: dict[str, Any] = {
+                "fields": [
+                    FieldInput(args["user_selector"], effective_user_id, sensitive=False),
+                    FieldInput(args["password_selector"], effective_password, sensitive=True),
+                ],
+                "ignored_values": (),
+            }
+
             def route_request(route: Any) -> None:
                 request = route.request
                 counts["requests"] += 1
@@ -459,6 +519,20 @@ def _browser_login(
                     )
                 elif request.method == "POST" and not counts["submit_started"]:
                     reason = "write_before_submit"
+                elif used_reference and secret_variants:
+                    is_approved_post = (
+                        request.method == "POST"
+                        and request.url == login_url
+                        and counts["submit_started"]
+                        and counts["writes"] == 1
+                    )
+                    if not is_approved_post:
+                        body_bytes, _ = read_request_body_bytes(request)
+                        headers = getattr(request, "headers", None) or {}
+                        if request_contains_secret_variant(
+                            request.url, headers, body_bytes, secret_variants
+                        ):
+                            reason = "secret_in_request"
                 if reason:
                     append_bounded("blocked_requests", {
                         "method": request.method,
@@ -475,6 +549,30 @@ def _browser_login(
                     if request.method == "POST":
                         counts["approved_posts"] += 1
                         diagnostic["approved_post_count"] = counts["approved_posts"]
+                        try:
+                            body_bytes, decode_ok = read_request_body_bytes(request)
+                            headers = getattr(request, "headers", None) or {}
+                            verdict = evaluate_e2e_verdict(
+                                url=request.url,
+                                fields=e2e_context["fields"],
+                                body_bytes=body_bytes,
+                                decode_ok=decode_ok,
+                                content_type=headers.get("content-type", ""),
+                                content_encoding=headers.get("content-encoding", ""),
+                                ignored_values=e2e_context["ignored_values"],
+                            )
+                        except Exception as exc:
+                            diagnostic["e2e_verdict_error"] = type(exc).__name__
+                            verdict = unknown_e2e_verdict(
+                                request.url,
+                                e2e_context["fields"],
+                                withhold_body=True,
+                            )
+                        if verdict.url:
+                            diagnostic["e2e_observation"] = {
+                                "url": verdict.url,
+                                "fields": [fv.to_dict() for fv in verdict.fields],
+                            }
                     route.continue_()
 
             _at_stage("request_routing", lambda: context.route("**/*", route_request))
@@ -568,19 +666,71 @@ def _browser_login(
                         raise BrowserLoginError("origin_check", "page left approved origin")
 
                 timed("login_form_activation", activate)
+            user_dom = read_locator_dom_attrs(page, args["user_selector"])
+            pass_dom = read_locator_dom_attrs(page, args["password_selector"])
+            e2e_context["fields"] = [
+                FieldInput(
+                    args["user_selector"],
+                    effective_user_id,
+                    sensitive=False,
+                    dom_name=user_dom[0],
+                    dom_id=user_dom[1],
+                ),
+                FieldInput(
+                    args["password_selector"],
+                    effective_password,
+                    sensitive=True,
+                    dom_name=pass_dom[0],
+                    dom_id=pass_dom[1],
+                ),
+            ]
+            e2e_context["ignored_values"] = collect_page_ignored_values(page)
             timed("login_user_input", lambda: _form_stage(
                 page,
                 "login_user_input",
                 args["user_selector"],
-                lambda locator: locator.fill(args["user_id"], timeout=remaining_ms()),
+                lambda locator: locator.fill(effective_user_id, timeout=remaining_ms()),
             ))
-            timed("login_password_input", lambda: _form_stage(
-                page,
-                "login_password_input",
-                args["password_selector"],
-                lambda locator: locator.fill(args["password"], timeout=remaining_ms()),
-            ))
-            submit = _validated_submit(page, args)
+            if used_reference:
+                submit = _validated_submit(page, args)
+
+                def fill_reference_password() -> None:
+                    locator = page.locator(args["password_selector"])
+                    handles = _at_stage("login_password_input", locator.element_handles)
+                    if len(handles) != 1:
+                        state = _describe_element_state(locator)
+                        if state:
+                            reason = state
+                        elif not handles:
+                            reason = "element not found"
+                        else:
+                            reason = f"multiple matches ({len(handles)})"
+                        raise BrowserLoginError("login_password_input", reason)
+                    handle = handles[0]
+                    if not _at_stage(
+                        "login_password_input", lambda: is_password_input_handle(handle)
+                    ):
+                        raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
+                    try:
+                        handle.fill(effective_password, timeout=remaining_ms())
+                    except Exception as exc:
+                        state = _describe_element_state(locator)
+                        reason = f"{type(exc).__name__} ({state})" if state else type(exc).__name__
+                        raise BrowserLoginError("login_password_input", reason) from exc
+                    if not _at_stage(
+                        "login_password_input", lambda: is_password_input_handle(handle)
+                    ):
+                        raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
+
+                timed("login_password_input", fill_reference_password)
+            else:
+                timed("login_password_input", lambda: _form_stage(
+                    page,
+                    "login_password_input",
+                    args["password_selector"],
+                    lambda locator: locator.fill(effective_password, timeout=remaining_ms()),
+                ))
+                submit = _validated_submit(page, args)
             storage_key = args["storage_key"]
             token_field = args["token_field"]
             before_storage = _at_stage(
@@ -704,30 +854,61 @@ def browser_login_tool(
     auth_store: AuthContextStore,
     policy: PolicyConfig,
     transaction_store: TransactionStore | None = None,
+    *,
+    login_credentials: Mapping[str, CredentialReference] | None = None,
 ) -> ToolSpec:
     """Register a browser UI login with one approved POST and run-local token handoff."""
 
+    cred_map, cred_ids = snapshot_login_credentials(login_credentials)
     failed_attempts: set[tuple[Any, ...]] = set()
     failed_lock = RLock()
 
-    def attempt_key(args: dict[str, Any], run_id: str) -> tuple[Any, ...]:
+    def attempt_key(
+        args: dict[str, Any], run_id: str, *, user_id: str | None = None
+    ) -> tuple[Any, ...]:
         selectors = args.get("form_activation_selectors")
         activations = (
             tuple(selectors) if isinstance(selectors, list)
             else (args.get("form_activation_selector") or args.get("pre_click_selector") or "",)
         )
+        effective_user_id = user_id if user_id is not None else args.get("user_id")
         return (
-            run_id, args.get("user_id"), args.get("page_url"), args.get("url"),
+            run_id, effective_user_id, args.get("page_url"), args.get("url"),
             activations, args.get("user_selector"), args.get("password_selector"),
             args.get("submit_selector"),
         )
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if not cred_map and "credential_id" not in args and "password" not in args:
+            from .credential_refs import ResolvedLoginCredentials
+
+            raw_uid = args.get("user_id", "")
+            resolved = ResolvedLoginCredentials(
+                user_id=raw_uid if isinstance(raw_uid, str) else "",
+                password="",
+                used_reference=False,
+            )
+        else:
+            try:
+                login_arg = args.get("url", "")
+                page_arg = args.get("page_url", "")
+                resolved = resolve_login_credentials(
+                    args,
+                    cred_map,
+                    login_url=login_arg if isinstance(login_arg, str) else "",
+                    page_url=page_arg if isinstance(page_arg, str) else "",
+                )
+            except CredentialResolutionError as exc:
+                return ToolOutput(
+                    f"Browser login failed at input_validation: {exc}; "
+                    "no authentication context was registered",
+                    is_error=True,
+                )
         run_id = (
             transaction_store.cookie_run_id(context.run_id)
             if transaction_store is not None else context.run_id
         )
-        key = attempt_key(args, run_id)
+        key = attempt_key(args, run_id, user_id=resolved.user_id)
         with failed_lock:
             if key in failed_attempts:
                 return ToolOutput(
@@ -744,15 +925,15 @@ def browser_login_tool(
         except (AuthContextError, ValueError):
             # Preserve the browser tool's staged input-validation diagnostic.
             origin = ""
-        account_id = args.get("user_id", "")
+        account_id = resolved.user_id
+        login_reserved = False
         if account_id and origin:
             try:
                 auth_store.begin_account_login(run_id, origin, account_id)
+                login_reserved = True
             except AuthContextError as exc:
                 return ToolOutput(str(exc), is_error=True)
         diagnostic: dict[str, Any] = {}
-        if transaction_store is not None:
-            transaction_store.register_run_secrets(context.run_id, args["password"])
 
         def observe_cookie_header(raw: str | None) -> None:
             if transaction_store is None:
@@ -774,10 +955,15 @@ def browser_login_tool(
             except (TypeError, ValueError, RecursionError, UnicodeError):
                 transaction_store.mark_run_secret_coverage_incomplete(context.run_id)
         try:
+            if transaction_store is not None:
+                transaction_store.register_run_secrets(context.run_id, resolved.password)
             token = _browser_login(
                 args, policy, context.timeout_s or 30,
                 on_set_cookie=observe_cookie_header if transaction_store is not None else None,
                 diagnostic=diagnostic,
+                user_id=resolved.user_id,
+                password=resolved.password,
+                used_reference=resolved.used_reference,
             )
             if transaction_store is not None:
                 transaction_store.register_run_secrets(context.run_id, token)
@@ -801,7 +987,10 @@ def browser_login_tool(
                 exc.stage == "login_form_activation"
                 and exc.retry_class == "ambiguous_activation"
             )
-            if blocked_wrong_target or ambiguous_activation:
+            ref_session_failed = (
+                resolved.used_reference and exc.stage == "session_verification"
+            )
+            if blocked_wrong_target or ambiguous_activation or ref_session_failed:
                 with failed_lock:
                     failed_attempts.add(key)
             return ToolOutput(
@@ -819,76 +1008,106 @@ def browser_login_tool(
                 is_error=True,
             )
         finally:
-            if account_id and origin:
+            if login_reserved:
                 auth_store.finish_account_login(
                     run_id, origin, account_id,
                     context_id if auth_store.exists(context_id) else None,
                 )
-        return ToolOutput(json.dumps({"authenticated": True, "auth_context_id": context_id}))
+        result_payload: dict[str, Any] = {
+            "authenticated": True,
+            "auth_context_id": context_id,
+        }
+        obs = diagnostic.get("e2e_observation")
+        if isinstance(obs, dict) and obs.get("url") and isinstance(obs.get("fields"), list):
+            result_payload["field_verdicts"] = obs["fields"]
+            result_payload["e2e_observation"] = obs
+        verdict_error = diagnostic.get("e2e_verdict_error")
+        if (
+            isinstance(verdict_error, str)
+            and verdict_error
+            and len(verdict_error) <= 64
+            and verdict_error.isidentifier()
+        ):
+            result_payload["e2e_verdict_error"] = verdict_error
+        return ToolOutput(json.dumps(result_payload))
+
+    base_description = (
+        "Log in through the site's own JavaScript UI using a scoped browser. One POST to the "
+        "approved login API URL is allowed; other writes, cross-origin requests, service "
+        "workers and WebSockets are blocked. If the observed login form is hidden behind "
+        "tabs or buttons, supply observed form_activation_selectors in order (up to three) "
+        "to click them in one browser context before filling. A single "
+        "form_activation_selector remains supported. "
+        "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
+        "the control must be visible, enabled, and submit the form containing both fields. "
+        "Derive storage_key and token_field from an observed JavaScript sessionStorage.setItem "
+        "write and the shape of the value written there; a token variable name, generic "
+        "token guess, HTTP 200, or login page appearance is insufficient evidence. A wrong key "
+        "can be recovered only when one new or changed "
+        "JSON object has the exact supplied nonempty string token field after a 2xx "
+        "approved POST. Missing or multiple candidates fail closed. HTTP 2xx and token "
+        "presence do not independently attest the account principal. "
+        "Stores the resulting sessionStorage bearer token "
+        "in a run-local auth context and returns only its ID for later http_request/http_send "
+        "calls. pre_click_selector is supported as an alias for form_activation_selector. "
+        "If the failure diagnostics show a redacted path, a blocked prerequisite GET, a "
+        "query-bearing or outside-origin POST target, or no attempted POST, report that the "
+        "login transport is still unobserved; do not infer a POST URL from them. "
+        "A path shown in failure diagnostics is not an approval; do not request approval for "
+        "that path or expose request secrets. "
+        "The result also reports a per-field transport verdict (transformed, plain, not_sent, "
+        "unknown) comparing the typed values with the approved POST body. "
+        "Requires an explicit browser_login POST permission."
+    )
+    base_properties: dict[str, Any] = {
+        "url": {"type": "string", "description": "Observed login POST endpoint"},
+        "page_url": {"type": "string", "description": "Observed login page URL"},
+        "form_activation_selector": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": (
+                "Observed tab or button selector that reveals the login form, if needed"
+            ),
+        },
+        "form_activation_selectors": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 200},
+            "minItems": 1,
+            "maxItems": 3,
+            "description": "Observed controls to reveal the form, clicked in order",
+        },
+        "user_id": {"type": "string", "minLength": 1},
+        "password": {"type": "string", "minLength": 1},
+        "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+        "pre_click_selector": {
+            "type": "string", "minLength": 1, "maxLength": 200,
+            "description": (
+                "Optional selector to click before filling, such as a password-login tab"
+            ),
+        },
+        "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+        "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+        "storage_key": {"type": "string", "minLength": 1, "maxLength": 100},
+        "token_field": {"type": "string", "minLength": 1, "maxLength": 100},
+        "context_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
+        "method": {"const": "POST"},
+    }
+    base_required = [
+        "url", "page_url", "user_id", "password", "user_selector", "password_selector",
+        "submit_selector", "storage_key", "token_field", "context_id", "method",
+    ]
+    properties, required, description = build_credential_schema(
+        cred_ids, base_properties, base_required, base_description
+    )
 
     return ToolSpec(
         name="browser_login",
-        description=(
-            "Log in through the site's own JavaScript UI using a scoped browser. One POST to the "
-            "approved login API URL is allowed; other writes, cross-origin requests, service "
-            "workers and WebSockets are blocked. If the observed login form is hidden behind "
-            "tabs or buttons, supply observed form_activation_selectors in order (up to three) "
-            "to click them in one browser context before filling. A single "
-            "form_activation_selector remains supported. "
-            "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
-            "the control must be visible, enabled, and submit the form containing both fields. "
-            "Derive storage_key and token_field from an observed sessionStorage write; "
-            "do not guess them. A wrong key can be recovered only when one new or changed "
-            "JSON object has the exact supplied nonempty string token field after a 2xx "
-            "approved POST. Missing or multiple candidates fail closed. HTTP 2xx and token "
-            "presence do not independently attest the account principal. "
-            "Stores the resulting sessionStorage bearer token "
-            "in a run-local auth context and returns only its ID for later http_request/http_send "
-            "calls. pre_click_selector is supported as an alias for form_activation_selector. "
-            "On failure, bounded diagnostics distinguish no POST from an observed blocked "
-            "same-origin POST path, but do not approve that path or expose request secrets. "
-            "Requires an explicit browser_login POST permission."
-        ),
+        description=description,
         parameters={
             "type": "object",
-            "properties": {
-                "url": {"type": "string", "description": "Observed login POST endpoint"},
-                "page_url": {"type": "string", "description": "Observed login page URL"},
-                "form_activation_selector": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 200,
-                    "description": (
-                        "Observed tab or button selector that reveals the login form, if needed"
-                    ),
-                },
-                "form_activation_selectors": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "minItems": 1,
-                    "maxItems": 3,
-                    "description": "Observed controls to reveal the form, clicked in order",
-                },
-                "user_id": {"type": "string", "minLength": 1},
-                "password": {"type": "string", "minLength": 1},
-                "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                "pre_click_selector": {
-                    "type": "string", "minLength": 1, "maxLength": 200,
-                    "description": (
-                        "Optional selector to click before filling, such as a password-login tab"
-                    ),
-                },
-                "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                "storage_key": {"type": "string", "minLength": 1, "maxLength": 100},
-                "token_field": {"type": "string", "minLength": 1, "maxLength": 100},
-                "context_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
-                "method": {"const": "POST"},
-            },
-            "required": [
-                "url", "page_url", "user_id", "password", "user_selector", "password_selector",
-                "submit_selector", "storage_key", "token_field", "context_id", "method",
-            ],
+            "properties": properties,
+            "required": required,
             "additionalProperties": False,
         },
         handler=handler,

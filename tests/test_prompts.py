@@ -328,12 +328,20 @@ def test_planner_guides_login_gate_reinspection_before_authentication():
         compute_budgets(spec, state, None, None, None),
     )
     prompt = messages[0].content
-    assert "If login form inspection returns no inputs" in prompt
-    assert "form_activation_selector grounded in that control" in prompt
-    assert "exact 로그인 button" in prompt
-    assert "Preserve an independently observed login POST URL" in prompt
-    assert "Do not dispatch browser_login until the activated inspection" in prompt
-    prior = json.loads(messages[1].content)["prior_summaries"][0]
+    assert "If login form inspection returns no inputs" not in prompt
+    assert (
+        "Separate login form discovery and authentication into different planner rounds"
+        in prompt
+    )
+    payload = json.loads(messages[1].content)
+    login_guidance = payload["login_guidance"]
+    assert "If login form inspection returns no inputs" in login_guidance
+    assert "`form_activation_selector` grounded in that control" in login_guidance
+    assert "exact `로그인` button" in login_guidance
+    assert "Preserve an independently observed login POST URL" in login_guidance
+    assert "Do not dispatch `browser_login` until the activated inspection" in login_guidance
+    assert "pass `credential_id` instead of a plaintext `password`" in login_guidance
+    prior = payload["prior_summaries"][0]
     preview = prior["tool_activities"][0]["preview"]
     assert '"text":"로그인"' in preview
     assert '"text":"로그인하고 시작하기"' in preview
@@ -622,3 +630,274 @@ def test_revise_permission_prompt_states_operation_choice_criteria():
     assert "If both flags are false, use reduce_calls" in system
     user = json.loads(model.calls[0][0][1].content)
     assert user["request"]["url"] == "[masked]" and user["request"]["has_query"] is True
+
+
+def test_conditional_login_and_e2e_guidance_signals_and_system_prompt_invariance():
+    from base_harness.types import (
+        E2EFieldVerdict,
+        E2EObservation,
+        IntentTask,
+        PlannerAction,
+        PlannerDecision,
+    )
+
+    spec = ObjectiveSpec("check auth")
+
+    def budgets_fn(st):
+        return compute_budgets(spec, st, None, None, None)
+
+    # 1) Signal-off: no login_guidance, no e2e_guidance, no e2e_observations; entry gate in system
+    base_state = ExplorationState(run_id="r1")
+    base_msgs = build_decision_messages(
+        spec, base_state, _registry(), LoopLimits(), 1, budgets_fn(base_state)
+    )
+    base_payload = json.loads(base_msgs[1].content)
+    assert "login_guidance" not in base_payload
+    assert "e2e_guidance" not in base_payload
+    assert "e2e_observations" not in base_payload
+    assert (
+        "Separate login form discovery and authentication into different planner rounds"
+        in base_msgs[0].content
+    )
+
+    # 2) Signal-on across OK, ERROR, BLOCKED, and abandoned intent in decisions
+    for status in (ToolStatus.OK, ToolStatus.ERROR, ToolStatus.BLOCKED):
+        st = ExplorationState(
+            run_id="r1",
+            summaries=(
+                IntentExecutionSummary(
+                    intent_id="i1", worker_run_id="w1", round_index=1,
+                    intent="login", target="https://bank.test/login",
+                    stop_reason=StopReason.COMPLETED, final_text="done",
+                    steps=1, tool_calls=1,
+                    tool_activities=(ToolActivitySummary(
+                        call_id="c1", tool_name="browser_login", status=status, preview="{}"
+                    ),),
+                ),
+            ),
+        )
+        msgs = build_decision_messages(spec, st, _registry(), LoopLimits(), 2, budgets_fn(st))
+        assert "login_guidance" in json.loads(msgs[1].content)
+        assert msgs[0].content == base_msgs[0].content
+
+    abandoned_st = ExplorationState(
+        run_id="r1",
+        decisions=(
+            PlannerDecision(
+                round_index=1,
+                action=PlannerAction.CONTINUE,
+                summary="try login",
+                intents=(
+                    IntentTask(
+                        id="i1",
+                        intent="login",
+                        task="login",
+                        instructions="inspect",
+                        max_steps=4,
+                        max_tool_calls=4,
+                        tools=("prepare_e2e_body",),
+                    ),
+                ),
+            ),
+        ),
+    )
+    abandoned_msgs = build_decision_messages(
+        spec, abandoned_st, _registry(), LoopLimits(), 2, budgets_fn(abandoned_st)
+    )
+    assert "login_guidance" in json.loads(abandoned_msgs[1].content)
+    assert abandoned_msgs[0].content == base_msgs[0].content
+
+    # 3) Plain-only e2e_observations -> e2e_observations present, e2e_guidance absent
+    plain_st = ExplorationState(
+        run_id="r1",
+        e2e_observations=(
+            E2EObservation(
+                url="https://bank.test/auth/login",
+                fields=(E2EFieldVerdict("#password", "plain"),),
+            ),
+        ),
+    )
+    plain_msgs = build_decision_messages(
+        spec, plain_st, _registry(), LoopLimits(), 2, budgets_fn(plain_st)
+    )
+    plain_payload = json.loads(plain_msgs[1].content)
+    assert "e2e_observations" in plain_payload
+    assert "e2e_guidance" not in plain_payload
+    assert plain_msgs[0].content == base_msgs[0].content
+
+    # 4) Transformed e2e_observations -> both e2e_observations and e2e_guidance present;
+    #    messages[0] stays byte-identical
+    trans_st = ExplorationState(
+        run_id="r1",
+        e2e_observations=(
+            E2EObservation(
+                url="https://bank.test/auth/login",
+                fields=(
+                    E2EFieldVerdict("#user", "plain"),
+                    E2EFieldVerdict("#password", "transformed"),
+                ),
+            ),
+        ),
+    )
+    trans_msgs = build_decision_messages(
+        spec, trans_st, _registry(), LoopLimits(), 2, budgets_fn(trans_st)
+    )
+    trans_payload = json.loads(trans_msgs[1].content)
+    assert trans_payload["e2e_observations"] == [
+        {
+            "url": "https://bank.test/auth/login",
+            "fields": [
+                {"selector": "#user", "verdict": "plain"},
+                {"selector": "#password", "verdict": "transformed"},
+            ],
+        }
+    ]
+    assert "Do not assign http_send with a hand-written body" in trans_payload["e2e_guidance"]
+    assert trans_msgs[0].content == base_msgs[0].content
+
+
+def test_e2e_encrypt_login_password_in_catalog_alone_does_not_enable_e2e_guidance():
+    cat = ToolRegistry()
+    cat.register(
+        ToolSpec("fetch", "fetch tool", {"type": "object", "properties": {}}, lambda a, c: "")
+    )
+    cat.register(
+        ToolSpec(
+            "e2e_encrypt_login_password",
+            "encrypt",
+            {"type": "object", "properties": {}},
+            lambda a, c: "",
+        )
+    )
+    spec = ObjectiveSpec("check")
+    st = ExplorationState(run_id="r1")
+    msgs = build_decision_messages(
+        spec, st, cat, LoopLimits(), 1, compute_budgets(spec, st, None, None, None)
+    )
+    payload = json.loads(msgs[1].content)
+    assert "e2e_guidance" not in payload
+    assert "e2e_observations" not in payload
+
+
+def test_compaction_preserves_guidance_keys_and_bounds_e2e_observations():
+    from base_harness.context_compaction import compact_planner_payload
+    from base_harness.types import E2EFieldVerdict, E2EObservation
+
+    spec = ObjectiveSpec("check")
+    obs = tuple(
+        E2EObservation(
+            url=f"https://bank.test/ep/{i}",
+            fields=(E2EFieldVerdict("#password", "transformed"),),
+        )
+        for i in range(30)
+    )
+    st = ExplorationState(run_id="r1", e2e_observations=obs)
+    raw_payload: dict = {}
+    build_decision_messages(
+        spec, st, _registry(), LoopLimits(), 2,
+        compute_budgets(spec, st, None, None, None),
+        payload_out=raw_payload,
+    )
+    projection = compact_planner_payload(
+        raw_payload,
+        target_tokens=3_000,
+        system_tokens=200,
+        tool_tokens=100,
+        aggressive=True,
+        mode="reactive",
+    )
+    compacted = json.loads(projection.serialized)
+    assert compacted["login_guidance"] == raw_payload["login_guidance"]
+    assert compacted["e2e_guidance"] == raw_payload["e2e_guidance"]
+    assert len(compacted["e2e_observations"]) < 30
+    assert compacted["e2e_observations_omitted_count"] > 0
+
+
+def test_e2e_observations_redaction_and_long_tool_output_extraction(tmp_path):
+    from base_harness.app import _ForwardingEventSink, _summarize_worker
+    from base_harness.audit import JsonlEventLog
+    from base_harness.engine.run_state import _RunAccumulator
+    from base_harness.types import (
+        IntentTask,
+        RunResult,
+        ToolCall,
+        ToolContext,
+        ToolResult,
+        redact_event_data,
+    )
+
+    obs_payload = [
+        {
+            "url": "https://bank.test/auth/login",
+            "fields": [{"selector": "#password", "verdict": "transformed"}],
+        }
+    ]
+    redacted = redact_event_data(obs_payload)
+    assert redacted[0]["fields"][0]["verdict"] == "transformed"
+
+    # >300-char tool output is truncated in ToolActivitySummary.preview, but preserved in
+    # ExplorationState.e2e_observations via _ForwardingEventSink.capture_tool_result.
+    sink = _ForwardingEventSink(JsonlEventLog(tmp_path / "events.jsonl", "w1"), "w1", None)
+    long_body = "x" * 400
+    raw_tool_json = json.dumps(
+        {
+            "method": "POST",
+            "url": "https://bank.test/auth/login?secret=query-leak",
+            "content_type": "application/json",
+            "post_sent": False,
+            "field_verdicts": [
+                {"selector": "#user", "verdict": "plain"},
+                {"selector": "#password", "verdict": "transformed"},
+            ],
+            "body_withheld": False,
+            "body": long_body,
+        }
+    )
+    assert len(raw_tool_json) > 300
+    call = ToolCall(id="c1", name="prepare_e2e_body", arguments={"mode": "prepare"})
+    result = ToolResult(
+        call_id="c1",
+        name="prepare_e2e_body",
+        status=ToolStatus.OK,
+        content=raw_tool_json,
+    )
+    ctx = ToolContext("w1", "c1")
+    sink.capture_tool_result(result, ctx, call)
+
+    intent = IntentTask(
+        id="i1",
+        intent="prepare",
+        task="prepare",
+        instructions="prepare",
+        tools=("prepare_e2e_body",),
+        max_steps=4,
+        max_tool_calls=4,
+    )
+    summary = _summarize_worker(
+        intent=intent,
+        worker_run_id="w1",
+        round_index=1,
+        result=RunResult(
+            run_id="w1",
+            task="prepare",
+            stop_reason=StopReason.COMPLETED,
+            final_text="ok",
+            findings=(),
+            steps=1,
+            tool_calls=1,
+            started_at="",
+            ended_at="",
+        ),
+        records=sink.records,
+        masked_transactions={},
+        e2e_observations=sink.e2e_observations,
+    )
+    acc = _RunAccumulator("r1", ObjectiveSpec("check"))
+    acc.record_summary(intent, summary, {})
+    state = acc.build_state()
+    assert len(state.e2e_observations) == 1
+    assert state.e2e_observations[0].url == "https://bank.test/auth/login"
+    assert [(f.selector, f.verdict) for f in state.e2e_observations[0].fields] == [
+        ("#user", "plain"),
+        ("#password", "transformed"),
+    ]

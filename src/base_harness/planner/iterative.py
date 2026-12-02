@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 from uuid import uuid4
@@ -288,6 +288,36 @@ def compute_budgets(
     )
     max_round_intents = min(constraints.max_intents_per_round, eff_intents)
     return eff_intents, eff_steps, eff_tools, max_round_intents
+
+
+_LOGIN_GUIDANCE_TOOLS = frozenset({"prepare_e2e_body", "browser_login", "auth_context_handoff"})
+
+
+def _login_guidance_active(state: ExplorationState) -> bool:
+    if state.e2e_observations:
+        return True
+    if any(
+        act.tool_name in _LOGIN_GUIDANCE_TOOLS
+        for summary in state.summaries
+        for act in summary.tool_activities
+    ):
+        return True
+    if any(record.action in _LOGIN_GUIDANCE_TOOLS for record in state.activity):
+        return True
+    return any(
+        tool_name in _LOGIN_GUIDANCE_TOOLS
+        for decision in state.decisions
+        for intent in decision.intents
+        for tool_name in intent.tools
+    )
+
+
+def _has_transformed_e2e(state: ExplorationState) -> bool:
+    return any(
+        field.verdict == "transformed"
+        for obs in state.e2e_observations
+        for field in obs.fields
+    )
 
 
 def build_decision_messages(
@@ -613,6 +643,21 @@ def build_decision_messages(
             "no_progress_rounds": state.no_progress_rounds,
         },
     }
+    if _login_guidance_active(state):
+        user_payload["login_guidance"] = load_prompt("planner/login_guidance.md")
+    if state.e2e_observations:
+        user_payload["e2e_observations"] = [
+            {
+                "url": obs.url,
+                "fields": [
+                    {"selector": field.selector, "verdict": field.verdict}
+                    for field in obs.fields
+                ],
+            }
+            for obs in state.e2e_observations
+        ]
+    if _has_transformed_e2e(state):
+        user_payload["e2e_guidance"] = load_prompt("planner/e2e_guidance.md")
     if payload_out is not None:
         payload_out.update(user_payload)
     if input_budget is None:
@@ -803,15 +848,25 @@ def run_finalize_call(
 
 @dataclass(slots=True)
 class PlannerContextRecovery:
-    """Round-scoped compaction state shared across validation attempts.
+    """Round-scoped planner state shared across validation attempts.
 
     The round's `messages` list stays the append-only original. Each request sends a
     projection under `plan` (monotonic) with the optional re-projected initial payload.
+
+    Planner tool withdrawal is round state too: `Planner.decide` passes this object to
+    every `run_planner_conversation` attempt of one round, so a decision-validation retry
+    does not offer a withdrawn tool again or re-read a page the round already received.
+    `withdrawn` maps a tool name to its withdrawal reason, `read_ranges` holds the
+    [after, next_after) cursor ranges each paged tool returned, and `decision_required`
+    records that the round was moved to tool-free decision steps.
     """
 
     compactions: int = 0
     plan: CompactionPlan = field(default_factory=CompactionPlan)
     initial_user: str | None = None
+    withdrawn: dict[str, str] = field(default_factory=dict)
+    read_ranges: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    decision_required: bool = False
 
 
 def run_planner_conversation(
@@ -964,12 +1019,18 @@ def run_planner_conversation(
     boundary = uuid4().hex[:16]
     evidence_ids: set[str] = set()
     tool_calls_used = 0
-    previous_graph_key: str | None = None
-    previous_graph_status: ToolStatus | None = None
-    graph_exhausted = False
-    tool_free_decision_attempts = 0
-    require_decision = max_calls == 0
-    if require_decision:
+    # Planner tools withdrawn for the rest of this round: name -> withdrawal reason.
+    # Withdrawal is round-local (kept in `recovery` across validation attempts); the next
+    # round offers every planner tool again, and a tool's own state (capture_graph's
+    # exhausted generation) decides what it reads then.
+    withdrawn = recovery.withdrawn
+    read_ranges = recovery.read_ranges
+    # Responses that requested only withdrawn tools while other planner tools remained.
+    withdrawn_only_requests = 0
+    # Responses with any tool call during a tool-free decision step, whatever the name.
+    decision_only_tool_requests = 0
+    require_decision = max_calls == 0 or recovery.decision_required
+    if max_calls == 0:
         messages.append(
             Message(
                 "user",
@@ -978,8 +1039,47 @@ def run_planner_conversation(
             )
         )
 
+    def withdraw(call: ToolCall, reason: str, step: int, notices: list[str]) -> None:
+        withdrawn[call.name] = reason
+        rule = _WITHDRAWAL_RULES[call.name]
+        notices.append(
+            rule.notice(reason, call)
+            + f" {call.name} is withdrawn from the planner tools for the rest of this round."
+        )
+        if event_sink is not None:
+            event_sink.emit(
+                EventType.GUARD,
+                kind="planner_tool_withdrawn",
+                scope="planner",
+                step=step,
+                call_id=call.id,
+                name=call.name,
+                reason=reason,
+            )
+
     for step in range(1, max_steps + 1):
-        if graph_exhausted and tool_free_decision_attempts >= 2:
+        offered = [s for s in tool_schemas if _schema_name(s) not in withdrawn]
+        # Decision-only because the tool-call budget is spent (or zero), not because of a
+        # withdrawal or a forced decision: keep the budget stop classification.
+        budget_decision = (
+            (max_calls == 0 or tool_calls_used >= max_calls)
+            and not recovery.decision_required
+            and bool(offered)
+        )
+        if decision_only_tool_requests >= (
+            _BUDGET_DECISION_TOOL_REQUESTS if budget_decision else _DECISION_TOOL_REQUESTS
+        ):
+            # A model that keeps requesting tools when none is offered (withdrawn, spent
+            # budget, or not a planner tool at all) must not burn the round's steps.
+            if budget_decision:
+                exhausted = PlannerRoundBudgetExhausted(
+                    max_steps,
+                    tool_calls=tool_calls_used,
+                    message="planner kept requesting tools after the planner tool-call "
+                    "budget was exhausted",
+                )
+                exhausted.steps = step - 1
+                raise exhausted
             raise error_cls("planner did not return a decision with no tools available")
         deadline = current_deadline()
         if deadline is not None and deadline.expired():
@@ -989,15 +1089,17 @@ def run_planner_conversation(
             # required JSON decision. Reserve this step even if the graph has
             # more pages or the model has not used its tool-call allowance.
             require_decision = True
-        decision_only = require_decision or graph_exhausted
+        decision_only = require_decision or not offered
         if decision_only and model_supports_tool_choice_none(model):
+            # Keep the round's original tool list so the cached prompt prefix still
+            # matches; tool_choice=none stops every call at the provider.
             response = complete(tool_schemas, step, tool_choice="none")
         else:
-            response = complete([] if decision_only else tool_schemas, step)
+            # A partial withdrawal cannot be expressed with tool_choice, so a withdrawn
+            # tool is removed from the list the model receives.
+            response = complete([] if decision_only else offered, step)
         if response is None:
             continue
-        if graph_exhausted:
-            tool_free_decision_attempts += 1
         if response.finish_reason is FinishReason.LENGTH:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision truncated: {response.finish_reason}")
@@ -1018,16 +1120,20 @@ def run_planner_conversation(
             decision_outcome(model, "not_checked", "rejected")
             raise PlannerRoundBudgetExhausted(max_steps, tool_calls=tool_calls_used)
         decision_outcome(model, "not_applicable", "tool_step")
-        if require_decision:
+        if decision_only:
+            decision_only_tool_requests += 1
             # Some model providers still return a tool call after tools=[] was sent.
             # Close each call with a synthetic result so the next stateless request
             # has a valid conversation, but never execute it or count it as evidence.
             messages.append(response.message)
             for call in response.message.tool_calls:
-                if call.name == "capture_graph" and graph_exhausted:
+                if call.name in withdrawn:
                     result = _execute_planner_tool(
                         restricted_executor, call, planner_run_id, evidence_ids, event_sink,
-                        step, skip_reason="already exhausted: no new capture data",
+                        step,
+                        skip_reason=_WITHDRAWAL_RULES[call.name].skip_reason(
+                            withdrawn[call.name]
+                        ),
                     )
                 else:
                     result = ToolResult(
@@ -1053,37 +1159,30 @@ def run_planner_conversation(
             )
             continue
         messages.append(response.message)
-        repeated_graph = False
-        repeated_failed_graph = False
-        empty_graph = False
+        notices: list[str] = []
+        offered_names = {_schema_name(s) for s in offered}
+        requested = [call.name for call in response.message.tool_calls]
+        if any(name in withdrawn for name in requested) and not any(
+            name in offered_names for name in requested
+        ):
+            # A response that also used an offered tool is productive and is not counted.
+            withdrawn_only_requests += 1
         for call in response.message.tool_calls:
-            graph_key = (
-                json.dumps(call.arguments, sort_keys=True, separators=(",", ":"))
-                if call.name == "capture_graph" and isinstance(call.arguments, dict)
-                else None
-            )
-            if call.name == "capture_graph" and graph_exhausted:
-                repeated_graph = True
+            rule = _WITHDRAWAL_RULES.get(call.name)
+            position = rule.position(call) if rule is not None else None
+            if call.name in withdrawn:
                 result = _execute_planner_tool(
-                    restricted_executor, call, planner_run_id, evidence_ids, event_sink,
-                    step, skip_reason="already exhausted: no new capture data",
+                    restricted_executor, call, planner_run_id, evidence_ids, event_sink, step,
+                    skip_reason=rule.skip_reason(withdrawn[call.name]),
                 )
-            elif graph_key is not None and graph_key == previous_graph_key:
-                repeated_failed_graph = previous_graph_status is not ToolStatus.OK
-                result = ToolResult(
-                    call.id,
-                    call.name,
-                    ToolStatus.SKIPPED,
-                    (
-                        "This capture_graph request already failed in this planner round. "
-                        "It was not retried. Return a JSON decision using available evidence "
-                        "without treating the failed graph as an empty graph."
-                        if repeated_failed_graph
-                        else "This capture_graph page was already returned in this planner round. "
-                        "Return a JSON decision using the evidence already available."
-                    ),
+            elif position is not None and rule.already_read(
+                position, read_ranges.get(call.name, ())
+            ):
+                withdraw(call, _ALREADY_READ, step, notices)
+                result = _execute_planner_tool(
+                    restricted_executor, call, planner_run_id, evidence_ids, event_sink, step,
+                    skip_reason=rule.skip_reason(_ALREADY_READ),
                 )
-                repeated_graph = True
             elif tool_calls_used >= max_calls:
                 result = ToolResult(
                     call.id, call.name, ToolStatus.SKIPPED, "planner tool call budget exhausted"
@@ -1093,55 +1192,47 @@ def run_planner_conversation(
                 result = _execute_planner_tool(
                     restricted_executor, call, planner_run_id, evidence_ids, event_sink, step
                 )
-            if graph_key is not None and result.status is not ToolStatus.SKIPPED:
-                previous_graph_key = graph_key
-                previous_graph_status = result.status
-                if result.status is ToolStatus.OK:
-                    try:
-                        graph_page = json.loads(result.content)
-                    except (TypeError, ValueError):
-                        graph_page = None
-                    if (
-                        isinstance(graph_page, dict)
-                        and graph_page.get("edges") == []
-                        and graph_page.get("next_after") == call.arguments.get("after", 0)
-                        and graph_page.get("script_elements_omitted") == 0
-                    ):
-                        empty_graph = True
-                        if _graph_page_exhausted(call, result):
-                            graph_exhausted = True
-            elif graph_key != previous_graph_key:
-                previous_graph_key = None
-                previous_graph_status = None
+                if rule is not None:
+                    reason = rule.withdrawal_after(call, result)
+                    if reason is not None:
+                        withdraw(call, reason, step, notices)
+                    else:
+                        read_range = rule.read_range(call, result)
+                        if read_range is not None:
+                            read_ranges.setdefault(call.name, []).append(read_range)
             messages.append(_format_tool_message(
                 call, result, boundary,
                 _guard_signals(output_guard, call, result, event_sink, step),
             ))
-        if repeated_graph or empty_graph or tool_calls_used >= max_calls:
+        if tool_calls_used >= max_calls:
             require_decision = True
-            if empty_graph:
-                decision_hint = (
-                    "capture_graph returned a valid empty page with no new observations. "
-                    "Use the objective and scoped target URLs to plan a worker that gathers "
-                    "baseline evidence for the objective. Do not query the empty graph again. "
-                )
-            elif repeated_failed_graph:
-                decision_hint = (
-                    "The same failed capture_graph request was skipped. Its failure does not "
-                    "establish that the graph is empty or the target is safe. "
-                )
-            elif tool_calls_used >= max_calls:
-                decision_hint = "The planner tool-call budget is exhausted. "
-            else:
-                decision_hint = "The same capture_graph page was already returned. "
-            messages.append(
-                Message(
-                    "user",
-                    decision_hint
-                    + "No planner tools remain for this round. Return the final JSON decision "
-                    "now; use available evidence or explain why the objective cannot continue.",
-                )
+            notices.append("The planner tool-call budget is exhausted.")
+        if withdrawn_only_requests >= 2 and not require_decision:
+            # The model ignored a withdrawal twice. Move the rest of this round to
+            # tool-free decision steps instead of failing the run here; a further tool
+            # request is then bounded by the decision-only limit above.
+            require_decision = True
+            recovery.decision_required = True
+            notices.append(
+                "Withdrawn planner tools were requested again; no planner tool is offered "
+                "for the rest of this round."
             )
+            if event_sink is not None:
+                event_sink.emit(
+                    EventType.GUARD,
+                    kind="planner_decision_required",
+                    scope="planner",
+                    step=step,
+                    reason="withdrawn_tool_requests",
+                )
+        remaining = [s for s in tool_schemas if _schema_name(s) not in withdrawn]
+        if notices:
+            if require_decision or not remaining:
+                notices.append(
+                    "No planner tools remain for this round. Return the final JSON decision "
+                    "now; use available evidence or explain why the objective cannot continue."
+                )
+            messages.append(Message("user", " ".join(notices)))
     raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
 
 
@@ -1198,25 +1289,118 @@ def _execute_planner_tool(
     return result
 
 
-def _graph_page_exhausted(call: ToolCall, result: ToolResult) -> bool:
-    if result.status is not ToolStatus.OK or not isinstance(call.arguments, dict):
-        return False
-    try:
-        page = json.loads(result.content)
-    except (TypeError, ValueError):
-        return False
-    return (
-        isinstance(page, dict)
-        and page.get("is_error") is False
-        and (
-            page.get("status") == "already_exhausted"
-            or (
-                page.get("status") == "ok"
-                and page.get("edges") == []
-                and page.get("next_after") == call.arguments.get("after", 0)
+# Tool-call responses tolerated in decision-only steps before the round stops. The
+# budget path allows one more so a model that strays twice after its tool-call budget
+# runs out can still decide, as it could before this limit existed.
+_DECISION_TOOL_REQUESTS = 2
+_BUDGET_DECISION_TOOL_REQUESTS = 3
+
+_EMPTY_RESULT = "empty_result"
+_ALREADY_READ = "already_read"
+_TOOL_ERROR = "tool_error"
+
+
+def _schema_name(schema: Mapping[str, Any]) -> str | None:
+    function = schema.get("function")
+    if isinstance(function, Mapping):
+        return function.get("name")
+    return schema.get("name")
+
+
+class _CaptureGraphWithdrawal:
+    """capture_graph knowledge the planner loop needs to withdraw the tool for a round.
+
+    Reasons (recorded in guard events, so the strings are a log contract):
+    `empty_result` a successful empty page or already_exhausted, `already_read` a
+    request for a page position already returned this round, `tool_error` a failed read.
+    """
+
+    @staticmethod
+    def position(call: ToolCall) -> int | None:
+        """The page a request reads. limit only sizes the page, and after defaults to 0."""
+        if not isinstance(call.arguments, dict):
+            return None
+        after = call.arguments.get("after", 0)
+        return after if type(after) is int else None
+
+    @staticmethod
+    def read_range(call: ToolCall, result: ToolResult) -> tuple[int, int] | None:
+        """The cursor range [after, next_after) a page covered; at least after itself.
+
+        A request whose after falls inside this range re-reads records this page already
+        returned, so it is treated as already_read. next_after itself is the next page.
+        """
+        after = _CaptureGraphWithdrawal.position(call)
+        if after is None:
+            return None
+        try:
+            page = json.loads(result.content)
+        except (TypeError, ValueError):
+            page = None
+        next_after = page.get("next_after") if isinstance(page, dict) else None
+        if type(next_after) is int and next_after > after:
+            return after, next_after
+        return after, after + 1
+
+    @staticmethod
+    def already_read(position: int, ranges: Iterable[tuple[int, int]]) -> bool:
+        return any(start <= position < end for start, end in ranges)
+
+    @staticmethod
+    def withdrawal_after(call: ToolCall, result: ToolResult) -> str | None:
+        if result.status is not ToolStatus.OK:
+            return _TOOL_ERROR
+        try:
+            page = json.loads(result.content)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(page, dict):
+            return None
+        if page.get("is_error") is True or page.get("status") == "unavailable":
+            return _TOOL_ERROR
+        if page.get("status") == "already_exhausted":
+            return _EMPTY_RESULT
+        if (
+            page.get("status", "ok") == "ok"
+            and page.get("edges") == []
+            and page.get("next_after") == _CaptureGraphWithdrawal.position(call)
+        ):
+            return _EMPTY_RESULT
+        return None
+
+    @staticmethod
+    def notice(reason: str, call: ToolCall) -> str:
+        if reason == _EMPTY_RESULT:
+            return (
+                "capture_graph returned a valid empty page with no new observations. "
+                "Use the objective and scoped target URLs to plan a worker that gathers "
+                "baseline evidence for the objective. Do not query the empty graph again."
             )
+        if reason == _TOOL_ERROR:
+            return (
+                "capture_graph failed and is not retried in this planner round. Its failure "
+                "does not establish that the graph is empty or the target is safe."
+            )
+        return (
+            f"The capture_graph page at after={_CaptureGraphWithdrawal.position(call)} was "
+            "already returned in this planner round; use that earlier result."
         )
-    )
+
+    @staticmethod
+    def skip_reason(reason: str) -> str:
+        if reason == _EMPTY_RESULT:
+            return "already exhausted: no new capture data"
+        if reason == _TOOL_ERROR:
+            return (
+                "capture_graph already failed in this planner round and was not retried. "
+                "The failure does not establish that the graph is empty or the target is safe."
+            )
+        return "This capture_graph page was already returned in this planner round."
+
+
+_WITHDRAWAL_RULES: dict[str, _CaptureGraphWithdrawal] = {
+    "capture_graph": _CaptureGraphWithdrawal(),
+}
 
 
 def _guard_signals(

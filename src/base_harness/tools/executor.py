@@ -15,10 +15,13 @@ from base_harness.config import ToolLimits
 from base_harness.deadline import DeadlineExceeded, effective_timeout
 from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import PolicyGuard, ToolCatalog
+from base_harness.redaction import mask_known_secrets
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolStatus
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from base_harness.bola_read_gate import BolaReadGate
 
 
@@ -27,16 +30,21 @@ class DefaultToolExecutor:
 
     def __init__(
         self, catalog: ToolCatalog, guard: PolicyGuard, limits: ToolLimits,
-        *, bola_read_gate: BolaReadGate | None = None,
+        *,
+        bola_read_gate: BolaReadGate | None = None,
+        extra_secrets: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.catalog = catalog
         self.guard = guard
         self.limits = limits
         self.bola_read_gate = bola_read_gate
+        self._extra_secrets = extra_secrets
 
     def with_catalog(self, catalog: ToolCatalog) -> DefaultToolExecutor:
         return DefaultToolExecutor(
-            catalog, self.guard, self.limits, bola_read_gate=self.bola_read_gate,
+            catalog, self.guard, self.limits,
+            bola_read_gate=self.bola_read_gate,
+            extra_secrets=self._extra_secrets,
         )
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
@@ -51,6 +59,11 @@ class DefaultToolExecutor:
             result = self.catalog.limit_output(result, self.limits.max_output_chars)
             return replace(result, duration_ms=int((monotonic() - started) * 1000))
         content = result.content
+        if self._extra_secrets is not None:
+            secrets = self._extra_secrets()
+            if secrets:
+                content = mask_known_secrets(content, secrets)
+                result = replace(result, content=content)
         if call.name == "api_inventory" and result.ok and not result.synthetic:
             # Keep the complete handler document in process for worker aggregation.
             # The public result below is still capped for the model and audit log.

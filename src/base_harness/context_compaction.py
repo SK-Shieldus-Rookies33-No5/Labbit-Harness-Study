@@ -1172,6 +1172,7 @@ _AUXILIARY_LISTS = {
     "input_candidates": ("input_candidate_omitted_count", "ranked"),
     "bola_candidates": ("bola_candidate_omitted_count", "chronological"),
     "bola_inventory_gaps": ("bola_inventory_gap_omitted_count", "chronological"),
+    "e2e_observations": ("e2e_observations_omitted_count", "chronological"),
 }
 _OMITTED_FROM = {"chronological": "oldest", "ranked": "lowest_rank"}
 _REFERENCE_KEYS = ("candidate_id", "source_intent_id", "intent_id", "id")

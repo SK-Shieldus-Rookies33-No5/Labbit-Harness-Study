@@ -75,17 +75,23 @@ def _install_fake_playwright(
     storage_entries: dict[str, dict] | None = None,
     storage_before: dict[str, dict] | None = None,
     late_storage_entries: dict[str, dict] | None = None,
+    post_body: bytes | None = None,
+    post_content_type: str = "application/json",
 ):
     candidate_reads = 0
     class FakeRequest:
         def __init__(self, method: str, url: str) -> None:
             self.method = method
             self.url = url
+            if method == "POST" and post_body is not None:
+                self.post_data_buffer = post_body
+                self.headers = {"content-type": post_content_type}
 
     class FakeRoute:
         def __init__(self, method: str, url: str) -> None:
             self.request = FakeRequest(method, url)
             self.aborted = False
+            self.continued = False
             if routes is not None:
                 routes.append(self)
 
@@ -93,7 +99,7 @@ def _install_fake_playwright(
             self.aborted = True
 
         def continue_(self) -> None:
-            pass
+            self.continued = True
 
     class FakeLocator:
         def __init__(self, selector, click_fn, fill_fn, count_fn, visible_fn) -> None:
@@ -1582,3 +1588,443 @@ def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3.0)
+
+
+def test_browser_login_records_e2e_observation_on_success_and_401_failure(monkeypatch) -> None:
+    import hashlib
+
+    cipher = hashlib.sha256(b"pass-secret").hexdigest()
+    body = json.dumps({"userId": "test1", "encryptedPassword": cipher}).encode("utf-8")
+
+    # 1) Success records field_verdicts + e2e_observation
+    _install_fake_playwright(monkeypatch, post_body=body)
+    ok_out = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(password="pass-secret"), ToolContext("run", "ok-call")
+    )
+    assert not ok_out.is_error
+    ok_data = json.loads(ok_out.content)
+    assert ok_data["e2e_observation"] == {
+        "url": LOGIN,
+        "fields": [
+            {"selector": "#username", "verdict": "plain"},
+            {"selector": "#password", "verdict": "transformed"},
+        ],
+    }
+
+    # 2) Approved POST returning 401 still records e2e_observation in diagnostic
+    _install_fake_playwright(monkeypatch, post_body=body, post_response_status=401)
+    fail_out = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(password="pass-secret"), ToolContext("run", "fail-call")
+    )
+    assert fail_out.is_error
+    diag = json.loads(fail_out.content.split("diagnostic: ", 1)[1])
+    assert diag["approved_login_post_count"] == 1
+    assert diag["e2e_observation"] == {
+        "url": LOGIN,
+        "fields": [
+            {"selector": "#username", "verdict": "plain"},
+            {"selector": "#password", "verdict": "transformed"},
+        ],
+    }
+
+    # 3) unexpected_post_target (unapproved POST) does NOT record e2e_observation
+    _install_fake_playwright(
+        monkeypatch, post_url=ORIGIN + "/api/other/login", post_body=body
+    )
+    blocked_out = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(password="pass-secret"), ToolContext("run", "blocked-call")
+    )
+    assert blocked_out.is_error
+    blocked_diag = json.loads(blocked_out.content.split("diagnostic: ", 1)[1])
+    assert blocked_diag["approved_login_post_count"] == 0
+    assert "e2e_observation" not in blocked_diag
+
+
+def test_browser_login_n1_verdict_exception_does_not_block_approved_post(monkeypatch) -> None:
+    routes: list = []
+    _install_fake_playwright(
+        monkeypatch,
+        routes=routes,
+        post_body=b'{"userId":"test1","password":"secret"}',
+    )
+    monkeypatch.setattr(
+        module,
+        "evaluate_e2e_verdict",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    out = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(password="secret"), ToolContext("run", "exc-call")
+    )
+    assert not out.is_error, out.content
+    data = json.loads(out.content)
+    assert data["authenticated"] is True
+    assert data["e2e_verdict_error"] == "RuntimeError"
+    assert data["e2e_observation"] == {
+        "url": LOGIN,
+        "fields": [
+            {"selector": "#username", "verdict": "unknown"},
+            {"selector": "#password", "verdict": "unknown"},
+        ],
+    }
+    post_routes = [r for r in routes if r.request.method == "POST"]
+    assert len(post_routes) == 1
+    assert post_routes[0].aborted is False
+    assert post_routes[0].continued is True
+
+
+def test_browser_login_n6_description_states_diagnostic_path_is_not_approval() -> None:
+    desc = module.browser_login_tool(AuthContextStore(), POLICY).description
+    assert "do not request approval for that path or expose request secrets" in desc
+
+
+def test_browser_login_n10_password_literal_preserves_observation_after_masking(
+    monkeypatch, tmp_path
+) -> None:
+    import hashlib
+
+    from base_harness.app import _ForwardingEventSink
+    from base_harness.audit.jsonl import JsonlEventLog
+    from base_harness.types import EventType, ToolCall, ToolResult, ToolStatus
+
+    cipher = hashlib.sha256(b"password").hexdigest()
+    _install_fake_playwright(
+        monkeypatch,
+        post_body=json.dumps({"userId": "test1", "encryptedPassword": cipher}).encode("utf-8"),
+    )
+    out = module.browser_login_tool(AuthContextStore(), POLICY).handler(
+        _base_args(password="password"), ToolContext("run", "n10-call")
+    )
+    assert not out.is_error, out.content
+
+    sink = _ForwardingEventSink(
+        JsonlEventLog(tmp_path / "events.jsonl", "run"),
+        "worker-1",
+        None,
+        known_secrets=lambda: ("password",),
+    )
+    call = ToolCall("n10-call", "browser_login", {})
+    res = ToolResult("n10-call", "browser_login", ToolStatus.OK, out.content)
+    sink.capture_tool_result(res, ToolContext("run", "n10-call"), call)
+    sink.emit(
+        EventType.TOOL_RESULT,
+        step=1,
+        call_id="n10-call",
+        name="browser_login",
+        status=ToolStatus.OK,
+        content=out.content,
+    )
+    assert len(sink.e2e_observations) == 1
+    assert [(f.selector, f.verdict) for f in sink.e2e_observations[0].fields] == [
+        ("#username", "plain"),
+        ("#password", "transformed"),
+    ]
+    assert "[masked]" in sink.records[-1]["data"]["preview"]
+
+
+def _cred_refs():
+    from base_harness.config import CredentialReference
+
+    return {
+        "test1": CredentialReference("test1", "test1", "RefSecret!1234", ORIGIN),
+        "test2": CredentialReference("test2", "user_two", "OtherSecret!5678", None),
+    }
+
+
+def _ref_args(**overrides):
+    args = _base_args(credential_id="test1")
+    args.pop("password", None)
+    args.pop("user_id", None)
+    args.update(overrides)
+    return args
+
+
+def test_credential_ref_inv8_schema_frozen_and_baseline_unchanged_without_refs() -> None:
+    baseline = module.browser_login_tool(AuthContextStore(), POLICY)
+    assert "credential_id" not in baseline.parameters["properties"]
+    assert "password" in baseline.parameters["required"]
+    assert "user_id" in baseline.parameters["required"]
+    assert "credential_id" not in baseline.description
+
+    mutable = _cred_refs()
+    with_refs = module.browser_login_tool(
+        AuthContextStore(), POLICY, login_credentials=mutable
+    )
+    mutable["extra"] = mutable["test1"]
+    assert with_refs.parameters["properties"]["credential_id"]["enum"] == ["test1", "test2"]
+    assert "password" not in with_refs.parameters["required"]
+    assert "user_id" not in with_refs.parameters["required"]
+    assert "Use credential_id for operator-provided accounts" in with_refs.description
+
+
+def test_credential_ref_inv1_args_unmodified_and_secret_absent_from_events(
+    monkeypatch, tmp_path
+) -> None:
+    from base_harness.audit.jsonl import JsonlEventLog
+    from base_harness.config import LoopLimits
+    from base_harness.loop import AgentLoop
+    from base_harness.model.scripted import ScriptedClient
+    from base_harness.tools import DefaultToolExecutor, ToolRegistry
+    from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
+
+    _install_fake_playwright(monkeypatch)
+    refs = _cred_refs()
+    secret = refs["test1"].password
+    tx_store = TransactionStore()
+    auth_store = AuthContextStore()
+    tool = module.browser_login_tool(
+        auth_store, POLICY, tx_store, login_credentials=refs
+    )
+    args = _ref_args()
+    snapshot = dict(args)
+    out = tool.handler(args, ToolContext("run-inv1", "call-1"))
+    assert not out.is_error, out.content
+    assert args == snapshot
+    assert "password" not in args
+
+    # Also verify through AgentLoop + DefaultPolicyGuard that TOOL_CALL, APPROVAL_USED,
+    # and TOOL_RESULT events contain neither the secret nor a mutated arguments dict.
+    registry = ToolRegistry()
+    registry.register(tool)
+    policy = PolicyConfig(
+        allowed_hosts=("bank.test",),
+        approvals=(Approval("app-1", "browser_login", "POST", LOGIN, max_calls=2),),
+    )
+    executor = DefaultToolExecutor(registry, DefaultPolicyGuard(policy), ToolLimits())
+    call_args = _ref_args(context_id="loopctx")
+    model = ScriptedClient(
+        [
+            ModelResponse(
+                Message(
+                    "assistant",
+                    "",
+                    tool_calls=(ToolCall("c1", "browser_login", call_args),),
+                ),
+                FinishReason.TOOL_CALLS,
+            ),
+            ModelResponse(Message("assistant", "done"), FinishReason.STOP),
+        ]
+    )
+    log_path = tmp_path / "events.jsonl"
+    with JsonlEventLog(log_path, "run-loop") as sink:
+        AgentLoop(
+            model, registry, executor, sink, LoopLimits(), system_prompt="sys"
+        ).run("login", run_id="run-loop")
+    assert call_args == _ref_args(context_id="loopctx")
+    raw_events = log_path.read_text(encoding="utf-8")
+    assert secret not in raw_events
+
+
+def test_credential_ref_inv2_inv3_prevalidation_before_account_lock_and_no_leak(
+    monkeypatch,
+) -> None:
+    refs = _cred_refs()
+    secret = refs["test1"].password
+    launched = []
+    monkeypatch.setattr(
+        module, "_browser_login", lambda *a, **kw: launched.append(True) or "tok"
+    )
+    auth_store = AuthContextStore()
+    tx_store = TransactionStore()
+    tool = module.browser_login_tool(
+        auth_store, POLICY, tx_store, login_credentials=refs
+    )
+
+    bad_cases = [
+        _base_args(credential_id="test1"),  # both password and credential_id
+        {k: v for k, v in _base_args().items() if k != "password"},  # neither
+        _ref_args(credential_id="missing_cred_id"),  # unknown ID
+        _ref_args(credential_id="test1", user_id="wrong_user"),  # user_id mismatch
+        _ref_args(
+            credential_id="test1",
+            url="https://other.test/auth/login/password",
+            page_url="https://other.test/login",
+        ),  # origin mismatch
+    ]
+    for idx, bad_args in enumerate(bad_cases):
+        out = tool.handler(bad_args, ToolContext("run-b5", f"bad-{idx}"))
+        assert out.is_error
+        assert secret not in out.content
+        assert "HARNESS_CREDENTIAL" not in out.content
+        assert "missing_cred_id" not in out.content
+        assert "wrong_user" not in out.content
+    assert launched == []
+
+    # Account was never left locked in begin_account_login; a valid login succeeds.
+    _install_fake_playwright(monkeypatch)
+    ok = tool.handler(_ref_args(context_id="okctx"), ToolContext("run-b5", "good-1"))
+    assert not ok.is_error, ok.content
+
+
+def test_credential_ref_inv4_requires_password_input_before_and_after_fill_and_submit_first(
+    monkeypatch,
+) -> None:
+    _install_fake_playwright(monkeypatch)
+    refs = _cred_refs()
+    tool = module.browser_login_tool(AuthContextStore(), POLICY, login_credentials=refs)
+
+    # 1) Non-password input rejected before fill
+    import sys
+
+    fake_pw = sys.modules["playwright.sync_api"]
+    orig_sync = fake_pw.sync_playwright
+
+    def wrap_playwright(mode: str, call_order: list[str] | None = None):
+        class _CtxMgr:
+            def __enter__(self):
+                pw = orig_sync().__enter__()
+                orig_launch = pw.chromium.launch
+
+                def patched_launch(**kw):
+                    browser = orig_launch(**kw)
+                    orig_new_ctx = browser.new_context
+
+                    def patched_new_ctx(**ckw):
+                        ctx = orig_new_ctx(**ckw)
+                        orig_new_page = ctx.new_page
+
+                        def patched_new_page():
+                            page = orig_new_page()
+                            orig_locator = page.locator
+
+                            def patched_locator(selector: str):
+                                loc = orig_locator(selector)
+                                orig_eval = loc.evaluate
+                                orig_fill = loc.fill
+                                filled_once = {"done": False}
+
+                                def patched_eval(script, arg=None):
+                                    if "el.type" in script:
+                                        if mode == "text_before":
+                                            return False
+                                        return not (
+                                            mode == "mutated_after" and filled_once["done"]
+                                        )
+                                    if call_order is not None and "control.form" in script:
+                                        call_order.append("validate_submit")
+                                    return orig_eval(script, arg)
+
+                                def patched_fill(value, **fkw):
+                                    if call_order is not None and selector == "#password":
+                                        call_order.append("fill_password")
+                                    filled_once["done"] = True
+                                    return orig_fill(value, **fkw)
+
+                                loc.evaluate = patched_eval
+                                loc.fill = patched_fill
+                                return loc
+
+                            page.locator = patched_locator
+                            return page
+
+                        ctx.new_page = patched_new_page
+                        return ctx
+
+                    browser.new_context = patched_new_ctx
+                    return browser
+
+                pw.chromium.launch = patched_launch
+                return pw
+
+            def __exit__(self, *args):
+                return None
+
+        return _CtxMgr()
+
+    monkeypatch.setattr(fake_pw, "sync_playwright", lambda: wrap_playwright("text_before"))
+    out_before = tool.handler(
+        _ref_args(context_id="txt1"), ToolContext("run-inv4a", "c1")
+    )
+    assert out_before.is_error
+    assert "참조 경로는 input[type=password] 만 허용" in out_before.content
+
+    monkeypatch.setattr(fake_pw, "sync_playwright", lambda: wrap_playwright("mutated_after"))
+    out_after = tool.handler(
+        _ref_args(context_id="txt2"), ToolContext("run-inv4b", "c2")
+    )
+    assert out_after.is_error
+    assert "참조 경로는 input[type=password] 만 허용" in out_after.content
+
+    order: list[str] = []
+    monkeypatch.setattr(fake_pw, "sync_playwright", lambda: wrap_playwright("ok", order))
+    out_ok = tool.handler(_ref_args(context_id="okctx"), ToolContext("run-inv4c", "c3"))
+    assert not out_ok.is_error, out_ok.content
+    assert order.index("validate_submit") < order.index("fill_password")
+
+
+def test_credential_ref_inv5_blocks_secret_variants_in_other_requests_and_allows_clean_get(
+    monkeypatch,
+) -> None:
+    import base64
+    from urllib.parse import quote
+
+    refs = _cred_refs()
+    secret = refs["test1"].password
+    routes: list = []
+
+    # 1) Allow pair: clean same-origin GET without secret passes
+    _install_fake_playwright(
+        monkeypatch,
+        routes=routes,
+        prerequisite_get_url=ORIGIN + "/static/app.js",
+    )
+    tool = module.browser_login_tool(AuthContextStore(), POLICY, login_credentials=refs)
+    ok = tool.handler(_ref_args(context_id="clean1"), ToolContext("run-inv5a", "c1"))
+    assert not ok.is_error, ok.content
+    assert any(r.request.url == ORIGIN + "/static/app.js" and not r.aborted for r in routes)
+
+    # 2) Deny pair: GET/header/body carrying raw, percent, base64, hex, or JSON-escaped secret
+    b64_secret = base64.b64encode(secret.encode()).decode()
+    for idx, leak_url in enumerate(
+        (
+            f"{ORIGIN}/search?q={quote(secret, safe='')}",
+            f"{ORIGIN}/search?q={b64_secret}",
+            f"{ORIGIN}/search?q={secret.encode().hex()}",
+        )
+    ):
+        routes_leak: list = []
+        _install_fake_playwright(
+            monkeypatch,
+            routes=routes_leak,
+            prerequisite_get_url=leak_url,
+        )
+        leak_tool = module.browser_login_tool(AuthContextStore(), POLICY, login_credentials=refs)
+        out = leak_tool.handler(
+            _ref_args(context_id=f"leak{idx}"), ToolContext(f"run-inv5b-{idx}", "c2")
+        )
+        assert not out.is_error, out.content  # login completes while leak GET is aborted
+        assert any(r.request.url == leak_url and r.aborted for r in routes_leak)
+
+
+def test_credential_ref_inv6_and_inv9_binding_attempt_key_and_n3_retry_block(
+    monkeypatch,
+) -> None:
+    refs = _cred_refs()
+    # Inv 6 allow pair: omitted user_id fills from ref; matching user_id & origin succeeds
+    _install_fake_playwright(monkeypatch)
+    tool = module.browser_login_tool(AuthContextStore(), POLICY, login_credentials=refs)
+    ok1 = tool.handler(_ref_args(context_id="ok1"), ToolContext("run-inv6a", "c1"))
+    assert not ok1.is_error, ok1.content
+    ok2 = tool.handler(
+        _ref_args(user_id="test1", context_id="ok2"), ToolContext("run-inv6b", "c2")
+    )
+    assert not ok2.is_error, ok2.content
+
+    # Inv 9 + N3: session_verification failure (401) on reference path blocks identical retry
+    _install_fake_playwright(monkeypatch, post_response_status=401)
+    first_fail = tool.handler(
+        _ref_args(context_id="f1"), ToolContext("run-inv9", "c1")
+    )
+    assert first_fail.is_error
+    assert "session_verification" in first_fail.content
+    second_fail = tool.handler(
+        _ref_args(context_id="f2"), ToolContext("run-inv9", "c2")
+    )
+    assert second_fail.is_error
+    assert "already rejected" in second_fail.content
+
+    # Inv 9: plaintext attempt with same resolved user_id shares the same attempt_key
+    third_fail = tool.handler(
+        _base_args(context_id="f3"), ToolContext("run-inv9", "c3")
+    )
+    assert third_fail.is_error
+    assert "already rejected" in third_fail.content

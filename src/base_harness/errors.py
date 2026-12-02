@@ -66,8 +66,12 @@ class PlannerError(PlanningError):
 class PlannerRoundBudgetExhausted(PlannerError):
     """A tool-enabled attempt returned tool calls on its last model step."""
 
-    def __init__(self, attempt_limit: int, *, tool_calls: int = 0) -> None:
-        super().__init__("planner exceeded max_planner_steps_per_round without a final decision")
+    def __init__(
+        self, attempt_limit: int, *, tool_calls: int = 0, message: str | None = None
+    ) -> None:
+        super().__init__(
+            message or "planner exceeded max_planner_steps_per_round without a final decision"
+        )
         self.attempt_limit = attempt_limit
         self.steps = attempt_limit
         self.tool_calls = tool_calls

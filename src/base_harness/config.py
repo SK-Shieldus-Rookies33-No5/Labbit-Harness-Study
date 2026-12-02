@@ -9,6 +9,7 @@ HARNESS_* 설정, provider 선택자(`LLM_PROVIDER_FILE`, 역할별 `LLM_PLANNER
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -16,12 +17,47 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
+
+logger = logging.getLogger(__name__)
+
+_CREDENTIAL_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_CREDENTIAL_RESERVED_SUFFIXES = ("_USER", "_ORIGIN")
+_MIN_CREDENTIAL_PASSWORD_LEN = 8
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialReference:
+    """Operator-configured login credential bound to a user_id and optional origin."""
+
+    credential_id: str
+    user_id: str
+    password: str = field(repr=False)
+    origin: str | None = None
+
+
+def _normalize_credential_origin(raw_origin: str) -> str | None:
+    try:
+        parsed = urlsplit(raw_origin)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def read_experiment_env(name: str) -> str | None:
@@ -231,6 +267,10 @@ class HarnessConfig:
     file_download_profile: object | None = None
     capture_model_exchanges: bool = True
     credentials: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    login_credentials: Mapping[str, CredentialReference] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
+    )
+    enable_labbit_e2e_login: bool = field(default=False, kw_only=True)
     # Planner-only override. `None` means the planner uses `model`, which is always the
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
@@ -284,6 +324,51 @@ class HarnessConfig:
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
             raise ConfigError("HARNESS_CAPTURE_MODEL_EXCHANGES must be 0 or 1")
+        enable_labbit_e2e = env.get("HARNESS_ENABLE_LABBIT_E2E_LOGIN", "0").strip()
+        if enable_labbit_e2e not in {"0", "1"}:
+            raise ConfigError("HARNESS_ENABLE_LABBIT_E2E_LOGIN must be 0 or 1")
+        raw_credentials: dict[str, tuple[str, str]] = {}
+        for name, value in env.items():
+            if not name.startswith("HARNESS_CREDENTIAL_") or not value:
+                continue
+            raw_id = name.removeprefix("HARNESS_CREDENTIAL_")
+            if (
+                not _CREDENTIAL_ID_RE.fullmatch(raw_id)
+                or raw_id.endswith(_CREDENTIAL_RESERVED_SUFFIXES)
+            ):
+                continue
+            raw_credentials[raw_id.lower()] = (raw_id, value)
+        credentials = MappingProxyType(
+            {cred_id: value for cred_id, (_, value) in raw_credentials.items()}
+        )
+        login_credentials: dict[str, CredentialReference] = {}
+        for cred_id in sorted(raw_credentials):
+            raw_id, password = raw_credentials[cred_id]
+            user_id = env.get(f"HARNESS_CREDENTIAL_{raw_id}_USER", "").strip()
+            if not user_id:
+                logger.warning("skipping login credential reference %r: missing _USER", cred_id)
+                continue
+            if len(password) < _MIN_CREDENTIAL_PASSWORD_LEN:
+                logger.warning(
+                    "skipping login credential reference %r: does not meet minimum length",
+                    cred_id,
+                )
+                continue
+            raw_origin = env.get(f"HARNESS_CREDENTIAL_{raw_id}_ORIGIN", "").strip()
+            normalized_origin: str | None = None
+            if raw_origin:
+                normalized_origin = _normalize_credential_origin(raw_origin)
+                if normalized_origin is None:
+                    logger.warning(
+                        "skipping login credential reference %r: invalid _ORIGIN", cred_id
+                    )
+                    continue
+            login_credentials[cred_id] = CredentialReference(
+                credential_id=cred_id,
+                user_id=user_id,
+                password=password,
+                origin=normalized_origin,
+            )
         d_loop, d_tools, d_policy = LoopLimits(), ToolLimits(), PolicyConfig()
         return cls(
             model=model,
@@ -320,14 +405,10 @@ class HarnessConfig:
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
             capture_model_exchanges=capture == "1",
-            credentials={
-                name.removeprefix("HARNESS_CREDENTIAL_").lower(): value
-                for name, value in env.items()
-                if name.startswith("HARNESS_CREDENTIAL_")
-                and re.fullmatch(r"[A-Z][A-Z0-9_]*", name.removeprefix("HARNESS_CREDENTIAL_"))
-                and value
-            },
+            credentials=credentials,
             planner_model=planner_model,
+            login_credentials=MappingProxyType(login_credentials),
+            enable_labbit_e2e_login=enable_labbit_e2e == "1",
         )
 
 

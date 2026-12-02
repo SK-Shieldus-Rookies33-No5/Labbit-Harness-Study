@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -103,7 +103,14 @@ class ExchangeCapture:
 
     @property
     def keys(self) -> tuple[str, ...]:
-        return tuple(sorted(self._keys, key=len, reverse=True))
+        with self._lock:
+            return tuple(sorted(self._keys, key=len, reverse=True))
+
+    def add_keys(self, keys: Iterable[str]) -> None:
+        with self._lock:
+            for key in keys:
+                if isinstance(key, str) and key:
+                    self._keys.add(key)
 
     @property
     def failed(self) -> bool:

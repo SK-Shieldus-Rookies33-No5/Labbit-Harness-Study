@@ -873,6 +873,62 @@ class BolaPostVerification:
 
 
 @dataclass(frozen=True, slots=True)
+class E2EFieldVerdict:
+    """Per-field client-side transport verdict for one form input."""
+
+    selector: str
+    verdict: str
+
+
+@dataclass(frozen=True, slots=True)
+class E2EObservation:
+    """Sanitized per-request E2E transport observation."""
+
+    url: str
+    fields: tuple[E2EFieldVerdict, ...] = ()
+
+
+_E2E_VALID_VERDICTS = frozenset({"transformed", "plain", "not_sent", "unknown"})
+_E2E_DEFINITIVE_VERDICTS = frozenset({"transformed", "plain"})
+
+
+def merge_e2e_observations(
+    existing: Sequence[E2EObservation],
+    incoming: Sequence[E2EObservation],
+    *,
+    limit: int = 50,
+) -> tuple[E2EObservation, ...]:
+    """Deduplicate observations by (url, selector), keeping latest definitive verdicts."""
+    by_url: dict[str, dict[str, str]] = {}
+    for obs in (*existing, *incoming):
+        if not obs.url or not obs.fields:
+            continue
+        url_fields = by_url.pop(obs.url, {})
+        for field in obs.fields:
+            if field.selector and field.verdict in _E2E_VALID_VERDICTS:
+                prev = url_fields.get(field.selector)
+                if (
+                    prev in _E2E_DEFINITIVE_VERDICTS
+                    and field.verdict not in _E2E_DEFINITIVE_VERDICTS
+                ):
+                    continue
+                url_fields[field.selector] = field.verdict
+        if url_fields:
+            by_url[obs.url] = url_fields
+    items = list(by_url.items())
+    if limit > 0 and len(items) > limit:
+        items = items[-limit:]
+    return tuple(
+        E2EObservation(
+            url=url,
+            fields=tuple(E2EFieldVerdict(selector=s, verdict=v) for s, v in fields.items()),
+        )
+        for url, fields in items
+        if fields
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class BolaJsCapture:
     """Saved JavaScript source identified within one worker's transaction store."""
 
@@ -914,6 +970,7 @@ class IntentExecutionSummary:
     bola_inventory_pending_fetches: tuple[tuple[str, ...], ...] = ()
     # Exact request URLs backed by a complete inventory of the captured JS body.
     bola_completed_script_urls: tuple[str, ...] = ()
+    e2e_observations: tuple[E2EObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1087,6 +1144,7 @@ class ExplorationState:
     input_candidates: tuple[XssInputCandidate, ...] = ()
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
     bola_candidates: tuple[BolaApiCandidate, ...] = ()
+    e2e_observations: tuple[E2EObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
