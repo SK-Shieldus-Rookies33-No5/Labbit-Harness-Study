@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant, SourcePostPreview
+from base_harness.bola_routes import identity_url
 from base_harness.redaction import mask_url, sanitize_output
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.bola.family_receipts import (
@@ -366,9 +367,9 @@ class OperatorReviewSession:
             response = record.get("response") or {}
             execution = record.get("execution") or {}
             body = response.get("body") or {}
-            identity_url = origin.rstrip("/") + "/api/users/me"
+            identity = identity_url(origin.rstrip("/"))
             if (
-                request.get("method") != "GET" or request.get("url") != identity_url
+                request.get("method") != "GET" or request.get("url") != identity
                 or request.get("auth_context_id") != context_id
                 or response.get("status") != 200
                 or body.get("state") != "captured" or body.get("truncated") is not False
@@ -377,7 +378,7 @@ class OperatorReviewSession:
                 return False
             try:
                 observed = json.loads(body["text"])["id"]
-                snapshot = auth.snapshot_id(context_id, identity_url)
+                snapshot = auth.snapshot_id(context_id, identity)
                 if (
                     not isinstance(observed, str)
                     or execution.get("auth_snapshot_id") != snapshot
@@ -389,7 +390,7 @@ class OperatorReviewSession:
                     "worker_run_id": worker_run_id, "account_id": account_id,
                     "context_id": context_id, "origin": origin,
                     "identity_transaction_id": identity_transaction_id,
-                    "identity_url": identity_url, "observed_principal_id": observed,
+                    "identity_url": identity, "observed_principal_id": observed,
                     "auth_snapshot_id": snapshot,
                     "request_sha256": execution["prepared_request_sha256"],
                     "response_sha256": hashlib.sha256(body["text"].encode()).hexdigest(),
@@ -1049,7 +1050,7 @@ class _InteractivePostBook(OperatorPostReviewBook):
             ) for record in records):
                 raise ValueError("normal account captures are untrusted")
             identity = _json_capture(
-                records[0], origin + "/api/users/me", context_id
+                records[0], identity_url(origin), context_id
             )
             listing = _json_capture(records[1], list_url, context_id)
             detail = _json_capture(

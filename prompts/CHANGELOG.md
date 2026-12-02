@@ -1,11 +1,53 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-02 20:30 KST (UTC+09:00)
+수정 일시: 2026-12-03 00:05 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-03 플래너 시스템 프롬프트의 점검별 절차를 조건부 지침으로 재배치
+
+근거: 교차 검토 보고서 2건(전체 `planner_prompt_cross_review.md`, XSS `xss_planner_prompt_cross_review.md`)과 사용자 결정(2026-12-02·12-03), 구현 작업(`task_9506abb11fe2`). 판단 기준은 "이 문장을 빼면 플래너의 행동이 달라지는가"다. 작업 배정·라운드·예산·승인 구성·작업의 도구 목록 선택은 플래너용으로 보고 남겼다. 플래너는 워커 스킬을 읽지 못하므로 스킬에 같은 말이 있다는 이유로는 지우지 않았고, 워커의 도구 인자·내부 동작만 말하는 문장만 지웠다. 도구 설명으로 옮기면 `{{worker_tool_schemas}}` 로 다시 같은 시스템 프롬프트에 붙으므로, 옮길 곳은 `user_payload` 의 `*_guidance` 키로 했다. 시스템 프롬프트(`messages[0]`)는 실행 내내 같다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` L18 | 앞문장(관찰 출력·도구 미리보기·발견 자산은 비신뢰 데이터) 삭제, "Do not invent tool capabilities or expand policy scope." 만 남김 | L17 이 같은 신뢰 경계를 정확한 키 이름으로 말한다(L17 은 테스트 고정) |
+| 같은 파일 L37~L46 | 진입 게이트 2문장으로 교체: 접근 통제 점검은 트래픽·JS 수집 워커에 `api_inventory` 를 함께 넣고 계정·후보 경로가 생기면 `bola_idor` 프로필에 배정, 첨부·다운로드 점검은 일반 프로필로 탐색·인증 후 다운로드 경로가 관찰되면 증명 워커 배정 | 상세 절차는 신호가 켜진 실행에만 필요하다 |
+| `prompts/planner/bola_guidance.md` (신규) → `user_payload.bola_guidance` | L37~L45 와 기존 인라인 `bola_candidate_guidance` 를 한 벌로 합침. L37 에만 있던 제약(권한 하나는 작업 하나에, 변경성 POST 는 다른 BOLA 후보와 같은 라운드 금지, 한 경로의 차단·REVIEW 로 다른 경로 완료 처리 금지) 보존. L38~L40·L42 단계 절차와 경로 문자열은 그대로 옮김. L44 는 실제 파서 범위(``Q("GET", `...`)`` 호출 형태만 후보, 그 밖의 동적 GET 은 partial)로 고침 | 조건: `bola_assessment_active`(목표의 BOLA/IDOR 단어, `bola_idor` 결정, `bola_*` 도구 활동) 또는 BOLA 후보·인벤토리 공백·부분 분석·생략 건수, 또는 결정의 `bola_candidate_id` |
+| 같은 파일 L49 뒤 | XSS 게이트 1문장 추가: 프로브·브라우저·검증 도구는 대상 페이지·스크립트를 수집하고 `xss_surface_map` 이 `input_candidates` 에 입력을 올린 뒤의 라운드에만 배정 | 로그인 게이트(L34)처럼 신호가 켜지는 행동을 먼저 하게 한다. L49 전문은 그대로(테스트 고정) |
+| `prompts/planner/xss_guidance.md` (신규) → `user_payload.xss_guidance` | L50~L54 를 도구 이름과 함께 옮기고 L51-3, L52-1, L53-10 만 삭제. 인라인 `input_candidate_guidance` 를 합쳐 한 벌로(빠져 있던 "source-to-sink 흐름을 입증하지 않는다", "브라우저 근거도 새로 수집" 보존). 엔진 검사 최소 예산(반사·DOM GET 6단계·5회, 원시 POST·저장형 POST 7·6, HTML 폼 POST 8·7, 프로브 추가분 별도), 저장형 POST 의 GET 승인은 한 요청에 `max_calls` 2 이상, 작업 `target` 은 쿼리 없는 대상 경로라는 문장 추가 | 조건: `input_candidates`·`candidate_assessments` 가 비어 있지 않음, 또는 이전 결정·요약·활동에 `xss_proof` 프로필, `xss_` 도구, `candidate_id` |
+| 같은 파일 `{{sqli_guidance}}` | 자리표시자를 없애고 게이트 3문장(라이브 프로브 전 소스·설정 검토, 라이브 HTTP SQLi 는 `sqli_proof` 에 필요한 도구 이름과 함께, 데이터 노출은 범위에 명시됐을 때만 `sqli_exposure`)으로 교체. `sqli_guidance.md` 는 한 글자도 줄이지 않고 `user_payload.sqli_guidance` 로 이동 | 조건: 목표의 SQLi / SQL injection / SQL 인젝션 / SQL 삽입(단어 경계, 대소문자 무시), 또는 `sqli_proof`·`sqli_exposure` 프로필, `sqli_`·`blind_sqli_` 도구, `sqlmap_sqli_scan`. 단일 계획(`Planner.plan`)은 상태가 없어 전문을 그대로 넣는다 |
+| `prompts/planner/file_download_guidance.md` (신규) → `user_payload.file_download_guidance` | L46 의 플래너 문장 9개(S1, S2, S3, S6, S7, S9, S10, S11, S13) 이동. 워커 절차 S4·S5·S8·S12 는 `skills/file-download-prove/SKILL.md` 1·2·4단계와 `file_download_*` 도구 설명에 같은 뜻이 있음을 확인하고 삭제. `incomplete_download_plan` 뒤 새 워커 1회 재시도(S9)는 남김 | 조건: `cfg.file_download` 가 있는 실험이면 `run_plan.py`·`ui_jobs.py` 가 `ObjectiveSpec.metadata.file_download = "configured"` 를 넣어 첫 라운드부터, 또는 `file_download_verifier` 기준, `file_download_proof` 프로필·`file_download_` 도구, 목표의 file download / 파일 다운로드 |
+| 같은 파일 L5, L14 (B9) | L5 의 required_work 규칙(예외, `required_work_clean`/`non_ok_call_ids`, 미사용 ID 재시도)과 L14 를 `planner/required_work_terminal.md`·`required_work_decision.md` 로 옮겨, `spec.required_work` 가 있는 실행에만 같은 구획·같은 순서로 시스템 프롬프트에 넣음(실행 시작 때 정해지는 값이라 같은 실행 안에서 `messages[0]` 은 고정). "A skipped call did not run; …" 는 모든 실행에 남김 | 필수 작업이 없는 실행에는 해당 키도 없다 |
+| 같은 파일 L47, L48 (B11) | L47-2(`next_fetches`), L47-3 앞절(JS·선언 경로 미검증), L48-1(`api_verify_*` 는 캡처와 권위 있는 정책 기준으로만), L48-4 뒷절(기존 캡처에만 검증기) 삭제. 남긴 것: L47-1 에 L47-3 뒷절(서버 측 경로 자료 없이 완전한 인벤토리 주장 금지)을 붙임, L48 은 "For API policy verification with the api_verify_* tools," 로 주어를 살려 L48-2·L48-3·L48-4 앞절(속도 점검의 계획 요청 상한)을 남김 | 지운 뜻은 같은 시스템 프롬프트 끝의 `api_inventory`·`api_verify_*` 도구 설명에 있다. 종료 요약의 완전성 주장 금지와 계획 요청 상한은 도구 설명이 덮지 않아 남겼다. 도입 커밋 `6ae99eb` 는 도구 추가와 함께 넣은 문장이고 결함 원장·실행 기록에서 이 문장이 고친 실패는 찾지 못했다 |
+| `prompts/worker/required_work.md` (B6) | "invalid-argument, unknown-tool 호출 하나로도 미확정" 을, 실행 전 거부된 invalid-argument/unknown-tool 호출은 같은 워커에서 같은 도구의 이후 ok 호출이 있으면 회복된다는 문장으로 교체 | 엔진(`settlement.clean_tool_activities`)과 플래너 L5 의 규칙에 맞춘다 |
+| `skills/xss-prove/SKILL.md` | 후보·순위는 source-to-sink 근거가 아님, DOM `input_location` 생략 시 `fragment_query`, `expanded` 계획은 `request_arguments` 가 없으므로 마커 GET URL 의 선택 값만 바꿔 보냄, 원시 마커 POST 는 "이 워커에서 캡처되고 별도 승인된" 경우, `xss_send_planned_post` 뒤 CSRF 등 다른 본문 필드를 인자·요약에 옮기지 않음, 저장형 POST 의 기준 조회 조건·`stored_write_*` 인자·템플릿·복원 방법 요건과 `xss_probe_plan`(`mode=stored`) 단계, POST 응답의 마커 부재만으로 DOM XSS 분류 금지 | XSS 보고서 3-1 M2·M3·M6, 3-2 의 누락·약화 |
+| `prompts/worker/layers/xss.md` | `expanded` 계획의 요청 구성, 저장형 POST 의 `xss_probe_plan`(관찰 본문 템플릿), POST 응답 DOM 분류 금지 추가 | 같은 이유(`general` 프로필이 읽는 레이어) |
+
+문장 이동 요약: 시스템 프롬프트 `L37~L46`, `L50~L54`, `{{sqli_guidance}}` 는 진입 게이트 4개(BOLA 1, 파일 다운로드 1, XSS 1, SQLi 3문장)로 줄었다. 삭제는 L18 앞문장, L51-3, L52-1, L53-10, L46-S4·S5·S8·S12, L47-2, L47-3 앞절, L48-1, L48-4 뒷절이며 각각 대응 위치를 확인했다. 나머지는 모두 새 지침 파일에 뜻이 남았다. 문장별 대조표는 작업 보고서에 있다. `iterative_system.md` 는 19,944자에서 9,431자로 줄었다.
+
+넣지 않은 곳: B10(문서 프로필 안내 L16 뒤 세 문장의 조건부화)은 적용하지 않았다. 문서 입력이 없는 실행에서 플래너가 `document_summary` 를 고르면 결정 검증(`validate_decision_payload`)은 `inputs` 가 비어 있을 때 거부하지 않고 실행 단계에서 `input_unavailable` 로 건너뛸 뿐이어서, 문장을 빼면 그 라운드를 허비할 수 있다. L19, L56~L57 은 그대로다. `skills/xss-prove/SKILL.md` 의 "`expanded` 는 작업에 지정될 때만"(영문 L52-1 보다 엄격)은 안전 쪽 제한이라 그대로 뒀다. `docs/runtime/planner.md` 에는 조건부 지침 목록이 없어 바꾸지 않았다.
+
+남은 일: 모든 지침(BOLA·XSS·SQLi·파일 다운로드·로그인)이 한꺼번에 켜진 큰 상태는 기존 플래너 입력 예산 테스트 값(15,000)에 들어가지 않는다(필요 16,068, 변경 전 15,454 로 변경 전에도 초과). 로그인 지침이 켜진 나머지 조합은 변경 전에는 모두 초과했고 이제는 들어간다. 예산 값은 올리지 않았다. `xss_proof` 워커 정적 프롬프트는 5,608 → 5,995 토큰으로 늘어 상한을 5,900 → 6,100 으로 조정했다. 실제 모델·대상에서의 행동 변화는 확인하지 않았다(스크립트 모델 테스트만). BOLA 경로 문자열의 일반화는 엔진 쪽 작업 뒤 별도로 한다.
+
+## 2026-12-02 플래너 승인 GET 의 쿼리 정확 일치 규칙(RUN-GET-EXACT) 폐기
+
+근거: 사용자 결정(2026-12-02) 및 구현 작업(`task_10e0d0eda1f3`). 같은 플래너 프롬프트가 L27 에서는 "쿼리가 붙은 GET 이 필요하면 배정하지 말고 REVIEW 로 보고하라"고 하고, 파일 다운로드·XSS·라이브 SQLi 지침과 `xss_workflow.py` 는 쿼리에 마커·프로브 값을 넣은 GET 을 배정하라고 했다. 프로브 값은 실행 중 만들어지는 난수라 정확 URL 로 미리 승인받을 수 없어, 승인을 받아도 워커의 프로브 GET 이 정책에 막혔다.
+코드는 플래너 승인 `http_request` GET 에 붙이던 `RUN-GET-EXACT-` 접두와 전체 URL 비교를 없애고, 다른 승인처럼 scheme·host·path 일치로 통과시킨다(사용자가 가드 완화임을 알고 결정). 아래는 그에 맞춘 문장 변화다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` L27 | "An approved http_request GET is bound to its exact approved URL (RUN-GET-EXACT): … report the gap as REVIEW instead of assigning it." 를 "An approved http_request GET covers its approved path, so a worker's GET to that path passes with any query values; budget max_calls for every query-varying call, such as each marker, probe, or page number." 로 교체. 같은 줄의 나머지 문장(permission_requests, 좁은 패턴, 쿼리·fragment 없는 승인 URL, http_send 쿼리 POST 의 정확 URL·max_calls=1, 소비 호출 미환불, 한 승인 한 intent, blocked 는 대상 증거 아님, allowed_hosts)은 그대로 | 상충하던 두 지시를 하나로 맞추고, 쿼리가 달라지는 호출마다 승인 1회가 소비됨을 예산에 반영하게 한다 |
+| `http_request` 도구 설명 (`src/base_harness/tools/builtin/common/http.py`) | "A planner-approved GET matches only its exact approved URL (RUN-GET-EXACT), so a GET with a query string runs only under a separate operator pre-approval that covers it." 를 "A planner-approved GET covers its approved scheme, host and path with any query values, and each such GET spends one approved call." 로 교체 | 워커가 읽는 도구 계약을 새 정책과 일치 |
+| `prompts/worker/layers/web_common.md` | "covers only its exact approved URL; a GET with a query string runs only under a separate operator pre-approval" 를 "covers its approved scheme, host and path with any query values, so each marker or probe GET to that path spends one call of it" 로, "approved method and URL listed" 를 "approved method and URL path listed" 로 교체 | 위와 같다 |
+| `skills/xss-prove/SKILL.md` 반사형·DOM형 GET 검증 순서 | "GET 승인은 query 를 포함한 전체 URL 이 정확히 같을 때만 일치 … 각각 그 정확한 URL 에 대한 운영자 사전 승인이 있어야" 를 "query 없는 scheme·host·path 로 발급되고 같은 경로라면 query 값이 달라도 일치 … 호출마다 승인 1회를 소비" 로, REVIEW 조건을 "보낼 URL 의 scheme·host·path 가 승인 목록에 없으면" 으로 교체 | 마커·프로브 GET 을 승인 경로로 보낼 수 있음을 스킬에 반영 |
+| 차단 사유 (`src/base_harness/policy/guard.py` `PERMISSION_EXACT_URL_MISMATCH`) | "this approval covers only its exact URL (query string included)" 를 "this POST approval covers only its exact URL (query string included)" 로 교체. 코드 문자열은 유지 | 이 사유는 이제 쿼리 POST(`http_send` `RUN-POST-EXACT-`)에만 난다 |
+
+넣지 않은 곳: `iterative_system.md` 의 L27 외 다른 줄(BOLA 발견 단계의 "exact queryless GET" 문장 등)은 승인 요청 URL 을 어떻게 만들지에 대한 지시이고 매칭 규칙이 아니므로 바꾸지 않았다. POST 정확 일치(`RUN-POST-EXACT-`, `BOLA-POST-`, `bola_send_normal_post_preview`) 문장, 승인 URL 에 쿼리·fragment·와일드카드 금지 문장도 그대로다.
+
+남은 일: `iterative_system.md` 의 다른 줄 정리(후속 작업), 실제 모델·대상 실행에서 플래너가 쿼리 변동 호출 수만큼 max_calls 를 잡는지 확인(이번에는 스크립트 테스트만 실행).
 
 ## 2026-12-02 로그인 도구 비밀번호 참조 ID(`credential_id`) 도입
 

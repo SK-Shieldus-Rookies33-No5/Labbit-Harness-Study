@@ -50,6 +50,10 @@ from base_harness.errors import (
     TrafficStoreBusy,
     _CancellationClosed,
 )
+from base_harness.planner.iterative import (
+    FILE_DOWNLOAD_METADATA_KEY,
+    FILE_DOWNLOAD_METADATA_VALUE,
+)
 from base_harness.prompts import LEGACY_FULL, PromptError, normalize_prompt_layers
 from base_harness.protocols import ModelClient
 from base_harness.read_runs import _read_traffic
@@ -1997,6 +2001,11 @@ class UiJobService:
                 metadata={
                     "experiment": cfg.name,
                     "ui_job_id": safe_job,
+                    **(
+                        {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
+                        if cfg.file_download is not None
+                        else {}
+                    ),
                     **(
                         {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
                         if auto_criteria

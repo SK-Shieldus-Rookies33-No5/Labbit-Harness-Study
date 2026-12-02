@@ -33,6 +33,13 @@ from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
+from base_harness.bola_routes import (
+    ACCOUNT_LIST_PATH,
+    IDENTITY_PATH,
+    INQUIRY_LIST_PATH,
+    identity_url,
+    inquiry_list_url,
+)
 from base_harness.config import Approval, HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -2137,9 +2144,6 @@ class Harness:
                             if request["tool"] == "bola_send_normal_post_preview"
                             else f"RUN-POST-EXACT-{uuid4().hex[:12]}"
                             if exact_query_post
-                            else f"RUN-GET-EXACT-{uuid4().hex[:12]}"
-                            if request["tool"] == "http_request"
-                            and request["method"] == "GET"
                             else f"RUN-{uuid4().hex[:12]}"
                         ),
                         tool=request["tool"],
@@ -2592,7 +2596,7 @@ class Harness:
                 return None
             origin = phase["origin"]
             refs = {}
-            for path in ("/api/users/me", "/api/accounts"):
+            for path in (IDENTITY_PATH, ACCOUNT_LIST_PATH):
                 matching = [ref for intent, method, url, ref in discovery_grants
                             if intent == binding[1] and method == "GET"
                             and url == origin + path]
@@ -2608,8 +2612,8 @@ class Harness:
                     js_transaction_id=args["js_transaction_id"],
                     identity_transaction_id=args["identity_transaction_id"],
                     list_transaction_id=args["list_transaction_id"],
-                    identity_approval_ref=refs["/api/users/me"],
-                    list_approval_ref=refs["/api/accounts"],
+                    identity_approval_ref=refs[IDENTITY_PATH],
+                    list_approval_ref=refs[ACCOUNT_LIST_PATH],
                     expires_at=datetime.now(UTC) + timedelta(minutes=5),
                 )
             except (KeyError, TypeError):
@@ -2683,7 +2687,7 @@ class Harness:
                 return None
             origin = phase["origin"]
             refs = {}
-            for path in ("/api/users/me", "/api/inquiries"):
+            for path in (IDENTITY_PATH, INQUIRY_LIST_PATH):
                 matching = [ref for intent, method, url, ref in discovery_grants
                             if intent == binding[1] and method == "GET"
                             and url == origin + path]
@@ -2699,8 +2703,8 @@ class Harness:
                     js_transaction_id=args["js_transaction_id"],
                     identity_transaction_id=args["identity_transaction_id"],
                     list_transaction_id=args["list_transaction_id"],
-                    identity_approval_ref=refs["/api/users/me"],
-                    list_approval_ref=refs["/api/inquiries"],
+                    identity_approval_ref=refs[IDENTITY_PATH],
+                    list_approval_ref=refs[INQUIRY_LIST_PATH],
                     expires_at=datetime.now(UTC) + timedelta(minutes=5),
                 )
             except (KeyError, TypeError):
@@ -2721,8 +2725,8 @@ class Harness:
                 return None
             refs = {}
             for url in (
-                receipt.origin + "/api/users/me",
-                receipt.origin + "/api/inquiries",
+                identity_url(receipt.origin),
+                inquiry_list_url(receipt.origin),
                 receipt.detail_url,
             ):
                 matching = [ref for intent, method, exact_url, ref in discovery_grants
@@ -2736,8 +2740,8 @@ class Harness:
                     identity_transaction_id=args["identity_transaction_id"],
                     list_transaction_id=args["list_transaction_id"],
                     detail_transaction_id=args["detail_transaction_id"],
-                    identity_approval_ref=refs[receipt.origin + "/api/users/me"],
-                    list_approval_ref=refs[receipt.origin + "/api/inquiries"],
+                    identity_approval_ref=refs[identity_url(receipt.origin)],
+                    list_approval_ref=refs[inquiry_list_url(receipt.origin)],
                     detail_approval_ref=refs[receipt.detail_url],
                     expires_at=datetime.now(UTC) + timedelta(minutes=5),
                 )

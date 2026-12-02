@@ -8,7 +8,7 @@ import io
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +30,16 @@ _XSS_VERIFIER_NAMES = frozenset({
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
 })
+# Reflected form POST proof, in the exact order `xss_verify_reflected` (form_body) writes
+# its evidence and `AgentLoop._verified_xss_execution` attests it: baseline POST, probe
+# POST, baseline browser POST, probe browser POST.
+_XSS_POST_BROWSER_NAME = "xss_browser_probe_post"
+_XSS_POST_REFLECTED_ROLES = (
+    frozenset({"http_send", "xss_send_marker_post"}),
+    frozenset({"http_send", "xss_send_planned_post"}),
+    frozenset({_XSS_POST_BROWSER_NAME}),
+    frozenset({_XSS_POST_BROWSER_NAME}),
+)
 
 
 # Rejected before policy/network dispatch: no side effect, so a later OK call of the
@@ -356,11 +366,11 @@ def verified_xss_rows(run, workers, snapshots):
             or summary.intent_id != artifact.intent_id
         ):
             continue
-        activities = {
-            item.call_id: item
-            for item in summary.tool_activities
-            if item.status.value == "ok"
-        }
+        ok_activities = [
+            item for item in summary.tool_activities if item.status.value == "ok"
+        ]
+        activities = {item.call_id: item for item in ok_activities}
+        positions = {item.call_id: index for index, item in enumerate(ok_activities)}
         evidence_ids = set(summary.evidence_ids)
         for proof in result.verified_xss_executions:
             index = proof.finding_index
@@ -387,21 +397,60 @@ def verified_xss_rows(run, workers, snapshots):
                 or not set(refs).issubset(evidence_ids)
             ):
                 continue
-            browser_ids = [
-                call_id for call_id in refs
-                if (activity := activities.get(call_id)) is not None
-                and activity.tool_name in _XSS_BROWSER_NAMES
-            ]
-            if len(browser_ids) != 1:
-                continue
-            http_ids = set(refs) - set(browser_ids)
+            post_reflected = any(
+                (activity := activities.get(call_id)) is not None
+                and activity.tool_name == _XSS_POST_BROWSER_NAME
+                for call_id in refs
+            )
+            if post_reflected:
+                # Exactly the verifier's four-call form POST shape, each call in its role
+                # and in execution order before the verifier; nothing looser.
+                if (
+                    proof.verifier_tool_name != "xss_verify_reflected"
+                    or len(refs) != len(_XSS_POST_REFLECTED_ROLES)
+                    or not all(
+                        (activity := activities.get(call_id)) is not None
+                        and activity.tool_name in allowed
+                        for call_id, allowed in zip(refs, _XSS_POST_REFLECTED_ROLES, strict=True)
+                    )
+                    or not all(
+                        positions[left] < positions[right]
+                        for left, right in zip(
+                            (*refs, proof.verifier_call_id)[:-1],
+                            (*refs, proof.verifier_call_id)[1:],
+                            strict=True,
+                        )
+                    )
+                ):
+                    continue
+                http_ids = {refs[0]: _XSS_POST_REFLECTED_ROLES[0],
+                            refs[1]: _XSS_POST_REFLECTED_ROLES[1]}
+                method = "POST"
+            else:
+                browser_ids = [
+                    call_id for call_id in refs
+                    if (activity := activities.get(call_id)) is not None
+                    and activity.tool_name in _XSS_BROWSER_NAMES
+                ]
+                if len(browser_ids) != 1:
+                    continue
+                http_ids = {
+                    call_id: frozenset({"http_request", "http_send"})
+                    for call_id in refs if call_id not in browser_ids
+                }
+                method = None
             if not all(
                 (activity := activities.get(call_id)) is not None
-                and activity.tool_name in {"http_request", "http_send"}
+                and activity.tool_name in allowed
                 and (record := artifact.masked_transactions.get(call_id)) is not None
                 and record.get("run_id") == artifact.worker_run_id
                 and record.get("transaction_id") == call_id
-                for call_id in http_ids
+                and (
+                    method is None
+                    or isinstance(request := record.get("request"), Mapping)
+                    and request.get("method") == method
+                )
+                for call_id, allowed in http_ids.items()
             ):
                 continue
             if not all(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -12,6 +13,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.bola_coverage import (
     approved_discovery_get_source_ready,
+    bola_assessment_active,
     candidate_attempts,
     candidate_route_mismatches,
     effective_inventory_partial_counts,
@@ -312,6 +314,98 @@ def _login_guidance_active(state: ExplorationState) -> bool:
     )
 
 
+def _prior_work_uses(
+    state: ExplorationState,
+    *,
+    profiles: frozenset[str],
+    tool: Callable[[str], bool],
+) -> bool:
+    """Whether an earlier decision, worker result, or activity used a domain's profile or tool.
+
+    Decisions count even without a summary: a denied, skipped, or timed-out worker leaves no
+    summary, and the next round still needs the same domain guidance.
+    """
+    for decision in state.decisions:
+        for intent in decision.intents:
+            if intent.profile_id in profiles or any(tool(name) for name in intent.tools):
+                return True
+    if any(
+        tool(act.tool_name) for summary in state.summaries for act in summary.tool_activities
+    ):
+        return True
+    return any(tool(record.action) for record in state.activity)
+
+
+def _bola_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
+    return bool(
+        bola_assessment_active(state, spec.objective)
+        or state.bola_candidates
+        or inventory_gaps(state, spec.objective)
+        or any(effective_inventory_partial_counts(state))
+        or any(summary.bola_candidate_omitted_count for summary in state.summaries)
+        or any(
+            intent.bola_candidate_id
+            for decision in state.decisions
+            for intent in decision.intents
+        )
+    )
+
+
+def _xss_guidance_active(state: ExplorationState) -> bool:
+    return bool(
+        state.input_candidates
+        or state.candidate_assessments
+        or any(
+            intent.candidate_id
+            for decision in state.decisions
+            for intent in decision.intents
+        )
+        or _prior_work_uses(
+            state,
+            profiles=frozenset({"xss_proof"}),
+            tool=lambda name: name.startswith("xss_"),
+        )
+    )
+
+
+# Same word-boundary approach as bola_assessment_active, plus the Korean spellings.
+_SQLI_OBJECTIVE = re.compile(
+    r"(?<![A-Za-z0-9])(?:SQLi|SQL[\s_-]*injections?)(?![A-Za-z0-9])|(?<![A-Za-z0-9])SQL\s*(?:인젝션|삽입)",
+    re.I,
+)
+
+
+def _sqli_tool(name: str) -> bool:
+    return name.startswith(("sqli_", "blind_sqli_")) or name == "sqlmap_sqli_scan"
+
+
+def _sqli_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
+    return bool(_SQLI_OBJECTIVE.search(spec.objective)) or _prior_work_uses(
+        state, profiles=frozenset({"sqli_proof", "sqli_exposure"}), tool=_sqli_tool,
+    )
+
+
+# Structured marker set by run_plan/ui_jobs when the experiment configures file_download.
+FILE_DOWNLOAD_METADATA_KEY = "file_download"
+FILE_DOWNLOAD_METADATA_VALUE = "configured"
+_FILE_DOWNLOAD_OBJECTIVE = re.compile(
+    r"(?<![A-Za-z0-9])file[\s_-]*downloads?(?![A-Za-z0-9])|파일\s*다운로드", re.I,
+)
+
+
+def _file_download_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
+    return bool(
+        spec.metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
+        or any(rule.producer == "file_download_verifier" for rule in spec.criteria.rules)
+        or _FILE_DOWNLOAD_OBJECTIVE.search(spec.objective)
+        or _prior_work_uses(
+            state,
+            profiles=frozenset({"file_download_proof"}),
+            tool=lambda name: name.startswith("file_download_"),
+        )
+    )
+
+
 def _has_transformed_e2e(state: ExplorationState) -> bool:
     return any(
         field.verdict == "transformed"
@@ -347,9 +441,15 @@ def build_decision_messages(
     )
     system_prompt = load_prompt(
         "planner/iterative_system.md",
-        sqli_guidance=load_prompt("planner/sqli_guidance.md"),
         permission_tools=permission_tools_text(),
         planner_instruction=planner_instruction,
+        # Fixed for the whole run: required_work comes from the run's configuration.
+        required_work_terminal=(
+            load_prompt("planner/required_work_terminal.md") + "\n" if spec.required_work else ""
+        ),
+        required_work_decision=(
+            load_prompt("planner/required_work_decision.md") + "\n" if spec.required_work else ""
+        ),
         schema=json.dumps(schema),
         worker_tool_schemas=json.dumps(catalog.schemas()),
     )
@@ -589,46 +689,6 @@ def build_decision_messages(
             for intent_id, worker_id, transaction_id, url in bola_js_gaps[:50]
         ],
         "bola_inventory_gap_omitted_count": max(0, len(bola_js_gaps) - 50),
-        "bola_candidate_guidance": (
-            "GET and POST routes from saved JavaScript are investigation leads only. A script "
-            "POST lead is not an executable candidate and supplies no body, selector, ownership, "
-            "restoration, or HTTP approval. Keep unready JavaScript leads unassessed/REVIEW; "
-            "do not assign a new worker with only api_inventory or http_extract because those "
-            "tools cannot read another worker's captures. Prioritize login, approved list/detail "
-            "discovery, and ready normal GET cases. An intercepted UI POST with "
-            "post_sent=false is not a "
-            "normal transmitted source. Never send a POST to resolve a script lead without the "
-            "separate exact case grants and restoration safeguards. Observed POST cases require "
-            "an actual saved normal POST request and exact source/selector hash. Assess distinct "
-            "in-scope routes while "
-            "budget permits; schedule up to three source-ready distinct functional routes "
-            "in separate "
-            "bola_idor workers using each route's bola_candidate_id. One failed case must "
-            "not be retried from the same source after planner_case_rejected_review; "
-            "a new observed request receives a new candidate ID. One failed case must "
-            "not end coverage of other leads. A new worker must collect fresh authentication "
-            "and HTTP evidence. For a selected GET route, a collection/list GET alone does "
-            "not assess the object route. Continue that exact route at most once with a "
-            "same-worker owner object baseline, requester own-object baseline, cross GET, "
-            "and bola_verify_case. Derive both object IDs only from normal observed lists "
-            "or other trustworthy captures; acquire verified owner/requester auth contexts. "
-            "If any prerequisite is absent, state the specific missing evidence as REVIEW. "
-            "A POST case requires operator-bound one-use grants, trusted "
-            "identity/access evidence, an observed owner restore request, and the private "
-            "bola_observed_post_case tool; otherwise leave it unassessed. If a lead cannot "
-            "be assessed, explain the specific blocker "
-            "in the terminal summary. An omitted candidate count means coverage is incomplete. "
-            "Never infer concrete IDs from route templates."
-        ),
-        "input_candidate_guidance": (
-            "These are ranked XSS investigation leads, not vulnerability findings or probe "
-            "authorization. Priority scores rank investigation value, not exploit likelihood. "
-            "Set an intent's candidate_id to a listed ID when assessing that specific input. "
-            "source_worker_run_id, source_call_id, and evidence_call_ids refer only to a past "
-            "worker run; a new worker must collect fresh HTTP evidence before verification. "
-            "GET side effects are unassessed, and state-changing requests require policy approval. "
-            "A PASS is limited to the tested candidate, not the whole service."
-        ),
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
         "failed_candidates": failed_candidates,
@@ -643,6 +703,17 @@ def build_decision_messages(
             "no_progress_rounds": state.no_progress_rounds,
         },
     }
+    # Domain guidance rides in the user payload so messages[0] stays fixed for the run.
+    if _bola_guidance_active(spec, state):
+        user_payload["bola_guidance"] = load_prompt("planner/bola_guidance.md")
+    if _xss_guidance_active(state):
+        user_payload["xss_guidance"] = load_prompt("planner/xss_guidance.md")
+    if _sqli_guidance_active(spec, state):
+        user_payload["sqli_guidance"] = load_prompt("planner/sqli_guidance.md")
+    if _file_download_guidance_active(spec, state):
+        user_payload["file_download_guidance"] = load_prompt(
+            "planner/file_download_guidance.md"
+        )
     if _login_guidance_active(state):
         user_payload["login_guidance"] = load_prompt("planner/login_guidance.md")
     if state.e2e_observations:

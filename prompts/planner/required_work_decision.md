@@ -1,0 +1,1 @@
+- When naming an intent that corresponds to a required_work entry, use an unused intent ID from that entry's list. These are alternative IDs for the same deliverable, not additional tasks or permissions.

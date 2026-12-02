@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-02 20:32 KST (UTC+09:00)
+수정 일시: 2026-12-03 00:05 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -159,6 +159,56 @@
   - 예산 경로의 헛호출 상한(3)은 회수 경로(2)와 다르다. 기준선의 성공 흐름을 보존하려고 그렇게 정했다.
   - 실제 공급자·상용 모델 확인은 여전히 하지 않았다.
 
+### 12월 2일 — BOLA 발견 단계가 특정 대상의 API 경로에 고정되어 있음
+
+범용 하네스의 BOLA 발견 단계(계정 목록, 계정 상세, 거래 내역, 문의 목록, 문의 상세)가 한 대상 사이트의 경로 `/api/users/me`, `/api/accounts`, `/api/accounts/{id}/transactions`, `/api/inquiries` 를 전제로 한다. 같은 경로가 네 층에 문자열로 들어 있다(기준 `7ad8559`).
+
+| 층 | 위치 | 들어 있는 형태 |
+|---|---|---|
+| 플래너 시스템 프롬프트 | `prompts/planner/iterative_system.md` L38, L39, L40, L42 (3,176자) | 단계 절차와 승인 횟수를 경로와 함께 상시 서술 |
+| 엔진 | `src/base_harness/planner/planning.py` (18곳: 경로 정규식, 승인 URL 구성, 단계별 플래너 메시지, 결정 검증), `src/base_harness/app.py` (10곳), `src/base_harness/bola_operator_cli.py` (2곳) | 단계 성립 판정과 정확 URL 생성 |
+| 도구 | `src/base_harness/tools/builtin/bola/{list_receipts,discovery_seed,inquiry_discovery,operator_proof,observed_post,family_receipts}.py`, `src/base_harness/tools/auth.py`, `tools/builtin/common/auth_handoff.py` | 영수증 고정과 신원 확인 URL |
+| 워커 스킬 | `skills/bola_idor/SKILL.md` "Worker scope and discovery stages" | 워커용 단계 절차 |
+
+- **상태:** **미해결.** 사용자 결정(12월 2일): 엔진 코드에서는 경로를 제거하고, 도구와 BOLA 스킬에는 당분간 둔다.
+- **영향:** 다른 대상에서는 이 발견 단계가 성립하지 않아, 객체 ID 를 고정할 수단 없이 BOLA 후보가 REVIEW 로 남는다. BOLA 와 무관한 실행도 시스템 프롬프트의 해당 3,176자를 매 라운드 읽는다.
+- **남은 일:** 엔진의 경로 문자열 제거(별도 작업 진행 중), 도구와 스킬의 일반화 여부 결정. 시스템 프롬프트의 네 항목(L38, L39, L40, L42)은 12월 3일 `task_9506abb11fe2` 에서 조건부 지침 `prompts/planner/bola_guidance.md` 로 옮겨, BOLA 와 무관한 실행은 더 이상 읽지 않는다. 사용자 결정에 따라 경로 문자열은 그 지침에 그대로 두었다. 엔진 경로 주입이 없어진 뒤 이 지침을 관찰된 목록·상세 경로 패턴 기반의 일반 규칙으로 다시 써야 한다.
+- **미검증 범위:** 위 개수는 문자열 검색 결과다. 경로를 간접적으로 전제하는 코드(예: 신원 응답의 `id` 필드, 단일 항목 목록 가정)는 세지 않았다.
+
+### 12월 2일 — 파일 다운로드 실험의 자동 판정 기준이 인벤토리 기준으로 덮어써짐
+
+- **증상:** `auto_criteria: true` 와 `file_download` 를 함께 둔 실험에서 `experiment.effective.json` 과 공개 보고서의 `criteria_approval` 은 `auto_proposed:file-download-verification-v1` 인데, 실제 실행·정산 기준은 `evidence_inventory` 였다. 파일 다운로드 검증기 정산(`file_download_verified_chain`)이 적용되지 않았다. 교차 검토 보고서 M4 를 기준 `b0148d8` 에서 재현했다. 기준선의 기존 실패 `tests/test_file_download_goal_settlement.py::test_file_download_profile_gets_auto_criteria_without_changing_objective` 가 바로 이 증상이다.
+- **원인:** `run_experiment` 가 `apply_auto_criteria` 로 파일 다운로드 기준을 고른 직후 `if auto_criteria: cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))`(기준 `src/base_harness/run_plan.py:962-963`)로 무조건 인벤토리 기준을 다시 넣었다. 이 두 줄은 `7a35200`/`8044edf`(11월 26일, 인벤토리 기준만 있던 시점)에 들어왔고, `525e7fb`(11월 28일)가 파일 다운로드 기준을 추가하면서 지웠다. 이후 PR #21 병합 `ae71a65`(11월 29일)에서 두 번째 부모(`feat/bola-post-observed`)에 남아 있던 줄이 다시 들어왔다(`ae71a65^1` 에는 없음). 의도된 동작이라는 근거는 찾지 못했다.
+- **수정:** 해당 두 줄을 지웠다. 이제 `apply_auto_criteria` 가 고른 기준이 그대로 적용되며, 파일 다운로드 실험은 `file_download_verifier`, 그 밖의 자동 기준은 `evidence_inventory` 다. 기록하는 `criteria_approval` 과 적용 기준이 같은 조건(`cfg.file_download`)에서 정해진다.
+- **검증:** `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_auto_criteria_alignment.py tests/test_file_download_goal_settlement.py tests/test_experiment.py tests/test_criteria_drafting.py` 통과. 신규 `test_auto_criteria_approval_matches_applied_and_settled_criterion[file_download|inventory]` 는 effective 설정의 규칙 `producer`·`artifact`, 보존된 `run.sqlite3` 정산의 `validations` 키, 보고서의 `criteria_approval` 을 대조한다. 두 줄을 일시로 되돌리면 `[file_download]` 가 실패하고 `[inventory]` 는 통과한다.
+- **미검증 범위:** 스크립트 모델(`ScriptedClient([])`)로만 실행했으며, 파일 다운로드 검증기가 실제로 FAIL/PASS 를 입증해 `achieved` 에 이르는 실험은 돌리지 않았다.
+
+### 12월 3일 — 워커 필수 작업 안내가 엔진의 인자 오류 회복 규칙과 달랐음
+
+- **증상:** `required_work` 작업의 워커 안내(`prompts/worker/required_work.md`)는 "invalid-argument 나 unknown-tool 호출 한 번으로도 산출물이 미확정"이라고 했다. 엔진의 정산(`settlement.clean_tool_activities`, `blocking_tool_activities`)과 플래너 프롬프트 L5 는 실행 전에 거부된 `invalid_args`/`unknown_tool` 호출 뒤 같은 도구의 `ok` 호출이 있으면 인정한다. 교차 검토 보고서 M3.
+- **영향(추정):** 인자 오타 한 번 뒤 워커가 고쳐 다시 부르면 인정되는 상황인데도, 워커가 안내대로 이미 실패했다고 보고 회복 호출을 포기할 수 있었다. 실제 실행에서 관찰한 사례는 없다.
+- **수정:** 워커 안내를 엔진 규칙에 맞췄다. blocked·skipped·timed-out·failed 호출은 예외가 없다는 점은 그대로 둔다.
+- **검증:** `tests/test_prompts.py::test_required_work_block_injected_only_for_required_intents` 가 새 문구를 확인한다. 실제 모델 행동은 확인하지 않았다.
+
+### 12월 3일 — 플래너 프롬프트가 BOLA 인벤토리 파서의 범위를 실제보다 넓게 설명함
+
+- **증상:** `iterative_system.md` L44 는 "BOLA 인벤토리 파서가 단순 리터럴과 GET 템플릿 경로를 다룬다"고 했다. 실제 `api_inventory`(`src/base_harness/tools/builtin/common/api_inventory.py`)는 ``Q("GET", `...`)`` 호출 형태의 템플릿만 후보로 올리고, 다른 요청 함수·fetch·axios 템플릿·문자열 연결은 후보로 만들지 않고 `analysis_status=partial`(미지원 동적 GET)로 남긴다. 도구의 `limitations` 문구도 같은 범위를 말한다. 교차 검토 보고서 M5.
+- **영향(추정):** 플래너가 다른 형태의 JavaScript GET 도 후보 장부에 잡힌다고 보고 커버리지를 과대평가할 수 있었다. 같은 줄의 "partial 이면 공백으로 보고" 규칙이 이를 일부 막았다.
+- **수정:** 문장을 실제 범위로 고쳐 조건부 지침 `prompts/planner/bola_guidance.md` 로 옮겼다.
+- **검증:** `tests/test_planner_conditional_guidance.py::test_bola_guidance_keeps_fixed_rules_and_engine_constraints` 가 새 문구와 옛 문구 부재를 확인한다. 파서 동작은 바꾸지 않았다.
+
+### 12월 3일 — SQLi·BOLA 실험은 판정 기준을 적을 수단이 없어 항상 기준 미지정으로 끝남
+
+실험 설정의 `criteria` 는 규칙마다 증거의 생산자를 지정하는데, 받는 생산자는 `receipt`, `worker_output`, `evidence_inventory`, `xss_verifier`, `file_download_verifier` 다섯 가지뿐이다(`src/base_harness/settlement.py` `Rule.__post_init__`). SQLi 검증기와 BOLA 검증기에 해당하는 생산자가 없다.
+
+- **상태:** **미해결.** 설정 파일만 고쳐서는 해결되지 않는다.
+- **원인:** XSS 와 파일 다운로드는 검증기 판정이 워커 루프에서 "검증된 실행" 기록으로 남고(`src/base_harness/loop/agent_loop.py` 의 `verified_xss_executions`, `verified_file_download_executions`), 정산이 그 기록을 워커의 호출 순서·거래 기록과 대조해 행으로 만든다(`settlement.py` `verified_xss_rows`, `verified_file_download_rows`). `sqli_verify`·`blind_sqli_verify`·`bola_verify_case` 에는 이 기록 형식과 대조 함수가 없다.
+- **현재 동작:** `experiments/bank-sqli.json`, `bank-idor-bola.json` 에는 `criteria` 도 `auto_criteria` 도 없어 정산 사유가 `criteria_unspecified` 가 되고 결과는 `incomplete` 다(11월 26일 `bank-sqli-6cc02b90` 항목의 "목표 정산 문제"와 같은 현상). `auto_criteria` 를 켜면 `file_download` 블록이 없는 실험에는 인벤토리 기준(`run_plan.py` `_inventory_criteria`)이 붙는데, 이 기준은 실행에 증거 스냅샷 ID 가 하나라도 있으면 충족되므로 점검 수행을 보증하지 않는다. `worker_output` 기준은 작업 ID 를 미리 적어야 해서 `required_work` 와 같은 한계를 가진다.
+- **일부를 대신하는 장치:** BOLA 는 후보 장부에 미평가 항목이 남으면 `coverage_unfinished` 로 미완료 처리된다(`src/base_harness/engine/runtime.py` 정산 호출부). 빠뜨린 후보를 막을 뿐 검증된 판정이 있음을 요구하지는 않는다.
+- **같은 조사에서 확인한 것:** 파일 다운로드 실험의 `-basalt`, `-spark` 판에는 `file_download` 블록과 `auto_criteria` 가 없어 본판과 달리 검증기 기준이 붙지 않는다(미수정). XSS 는 생산자가 있지만 실험 스키마에 `goal_kind` 가 없어 XSS 목표 처리(`xss_workflow.py` 검사, 검증 후 종료)를 실험 설정으로 켤 수 없다.
+- **남은 일:** SQLi·BOLA 용 생산자와 정산 대조, 그리고 "충족"의 정의(건수 하나가 아니라 후보별 판정 또는 미시험 사유)를 설계한다. `required_work` 대체 방향 연구(`task_7afd682cffd4`)와 같은 질문이므로 그 결과와 함께 정한다.
+- **미검증 범위:** `criteria` 에 `xss_verifier` 규칙을 직접 적었을 때 `goal_kind` 없이 정산이 도는지 확인하지 않았다. UI 작업 경로(`ui_jobs.py`)의 기준 처리도 보지 않았다.
+
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
 | 확인 시점 | 증상과 원인 | 수정 및 확인 범위 |
@@ -271,6 +321,22 @@
 - **표시 근거:** 수집 워커가 남긴 HTTP 응답은 Finding에 연결된 트랜잭션이나 증거 스냅샷을 통해 렌더러가 확인한다. 링크가 없거나 응답이 저장되지 않았으면 HTTP 여부를 미확인으로 표시한다. 미완료 작업의 SQLi 표시는 같은 라운드의 `sqli_proof` 작업과 `permission_denied` 기록이 확인되고 해당 작업에 SQLi Finding이 없는 경우에만 기존 행에 붙인다.
 - **독립 검토:** Antigravity의 초안에 대해 Claude는 공통 집계의 검증기 귀속, HTTP가 아닌 참조의 분류, 보조 도구 차단의 SQLi 오분류를 지적했다. Codex GPT-6 Astra가 중립적인 집계명과 구조화된 근거 확인으로 범위를 축소하고 로그 재파싱을 제거했다. Claude는 `6b6830d` 대비 수정본의 설계와 구현을 각각 승인했다. 정확히 일치하는 `sqli` 및 출처를 요구하므로 별칭이나 마스킹된 대상 차이의 경우 새 표시가 생략될 수 있다.
 - **검증:** Linux에서 `.venv/bin/python -m pytest -q -o addopts='' tests/test_auth_incomplete.py tests/test_report.py tests/test_scan.py tests/test_exports.py tests/test_reporter.py tests/test_reporter_workflow.py tests/test_revalidation.py tests/test_revision_exports.py tests/test_revision_export_limits.py tests/test_retrospective_review.py` 196건 통과. Claude의 별도 오프라인 검토 81건 통과. 합성 자료의 JSON 4종(`export-1`, `report-v2`, `rev-1`, `scan-v1`)은 기준본과 바이트 단위로 일치했다. 전체 아키텍처 검사에서 실패한 두 모듈 경계 검사는 격리한 기준본에서도 동일하게 실패했다. 전체 테스트와 실대상 실행은 미검증이다.
+
+### 12월 2일 — 반사형 HTML 폼 POST XSS 를 검증기가 입증해도 `xss_verifier` 정산에서 탈락함
+
+- **증상:** 플래너 절차와 `skills/xss-prove/SKILL.md` 대로 `xss_send_marker_post`(또는 원시 `http_send`) → `xss_probe_plan` → `xss_send_planned_post` → `xss_browser_probe_post` 2회(기준·프로브) → `xss_verify_reflected`(`input_location=form_body`)를 수행하고 `AgentLoop` 가 `VerifiedXssExecution` 을 붙여도, `goal_kind=xss_execution` 실행은 `incomplete`(`required_evidence_unverified`)로 정산됐다. 교차 검토 보고서 M2 의 주장을 기준 `b0148d8` 에서 재현했다.
+- **원인:** 검증기 `_verify_post_reflected`(`src/base_harness/tools/builtin/xss/reflected_dom.py:1223-1233`)는 증거를 `(기준 POST, 프로브 POST, 기준 브라우저 관찰, 프로브 브라우저 관찰)` 4개로 기록하고, `AgentLoop._verified_xss_execution`(`src/base_harness/loop/agent_loop.py:845-880`)도 그 형태를 증명한다. 그러나 정산 `verified_xss_rows` 는 `_XSS_BROWSER_NAMES`(`src/base_harness/settlement.py:30-32`)에 `xss_browser_probe_post` 가 없고, 브라우저 관찰을 정확히 1개만 받으며(`settlement.py:395`), HTTP 근거를 `http_request`/`http_send` 로만 인정했다(`settlement.py:400`).
+- **수정:** `verified_xss_rows` 가 증거에 `xss_browser_probe_post` 호출이 있으면 POST 경로로만 검사한다. 검증 도구가 `xss_verify_reflected` 이고, 증거가 정확히 4개이며 위치별 도구가 기준 `{http_send, xss_send_marker_post}`, 프로브 `{http_send, xss_send_planned_post}`, 관찰 2개 `xss_browser_probe_post` 이고, 같은 워커의 성공 호출 순서가 기준 → 프로브 → 기준 관찰 → 프로브 관찰 → 검증기일 때만 받는다. 두 전송 호출은 기존 경로와 같이 같은 워커 실행의 마스킹 거래 기록(`run_id`, `transaction_id`)과 연결되어야 하고 요청 메서드가 `POST` 여야 한다. 스냅샷 대조는 4개 모두에 그대로 적용한다. GET 반사형·DOM·저장형 경로는 관찰 1개와 `http_request`/`http_send` 요구를 그대로 둔다. 저장형 POST(`xss_verify_stored_generic`)는 증거가 `(GET, http_send 쓰기, GET, 관찰 1개)`(`stored_generic.py:443-448`)라 기존 규칙으로 이미 정산되므로 바꾸지 않았다.
+- **검증:** `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_xss_post_goal_settlement.py` (Linux, Python 3.12.14). 같은 사례를 기준 `settlement.py` 로 돌리면 `test_reflected_form_post_chain_settles[form-marker|raw-http-send|raw-both-http-send]` 와 실제 레지스트리·`AgentLoop`·거래 저장소로 만든 증거를 정산하는 `test_real_agent_loop_form_post_proof_settles` 4건이 실패하고, 수정 후 통과한다. 음성 사례 `test_malformed_post_proof_stays_incomplete`(관찰 1개, 역할·순서 뒤바뀜, 관찰이 프로브 전송보다 먼저, 검증기가 증거보다 먼저, 마커·계획 도구 역할 교환, GET 도구 대체, DOM·저장형 검증기 이름, 다른 워커의 거래·스냅샷, 거래 기록 누락 15건)는 수정 전후 모두 `incomplete` 이다. `test_get_reflected_chain_still_needs_exactly_one_get_observation`, `test_stored_generic_post_chain_settles_unchanged` 로 기존 경로가 느슨해지지 않았음을 확인했다. 관련 파일 `tests/test_xss_goal_settlement.py`, `tests/test_xss_post_harness_integration.py`, `tests/test_xss_post_reflected.py`, `tests/test_objective_settlement.py` 도 통과했다.
+- **미검증 범위:** 실제 대상·실제 브라우저·상용 모델로 끝까지 실행한 정산은 확인하지 않았다. JSON 본문 POST 는 검증기가 FAIL 을 내지 않으므로(브라우저 원문서 관찰 누락) 정산 경로도 없다. 플래너 프롬프트·스킬 문구는 바꾸지 않았다.
+
+### 12월 3일 — XSS 워커 스킬·레이어가 저장형 POST 계획 단계와 몇몇 도구 계약을 빠뜨림
+
+- **증상:** `skills/xss-prove/SKILL.md`(`xss_proof` 프로필)와 `prompts/worker/layers/xss.md`(`general` 프로필)의 저장형 POST 순서에 `xss_probe_plan` 단계가 없었고, 스킬은 관찰된 본문 템플릿(`stored_write_body`)·쿼리 없는 기준 조회 요건을 적지 않았다. `expanded` 계획은 `request_arguments` 를 주지 않는데 두 문서 모두 그것을 그대로 쓰라고만 했다. DOM 모드에서 `input_location` 을 생략하면 `fragment_query` 가 되는 점이 스킬에 없었다. "POST 응답에 마커가 없다는 이유만으로 DOM XSS 로 분류하지 않는다"는 두 문서 모두에 없었다. 스킬은 숨은 보조 필드를 모델이 보는 인자에 옮기지 말라는 금지문과, 원시 마커 POST 가 "별도로 승인된" 것이어야 한다는 조건을 약하게 옮겼다. XSS 교차 검토 보고서 3-1 M2·M3·M6, 3-2.
+- **원인:** 플래너 프롬프트 L50~L54 의 영문 절차를 스킬·레이어로 옮기는 과정에서 일부가 빠지거나 약해졌다. `xss_proof` 는 `xss.md` 레이어를 읽지 않아 두 문서가 따로 어긋났다.
+- **수정:** 두 문서에 빠진 단계와 금지문을 넣었다(CHANGELOG 12월 3일 절). 플래너 쪽 같은 내용은 `prompts/planner/xss_guidance.md` 에 있다.
+- **검증:** `tests/test_worker_prompt_layers.py` 의 레이어 해시·길이를 갱신했다. `xss_proof` 정적 프롬프트가 5,608 → 5,995 토큰이 되어 상한을 5,900 → 6,100 으로 올렸다. `general` 은 9,042 토큰으로 기존 상한 9,120 안이다. 실제 브라우저·대상 실행은 하지 않았다.
+- **남은 일:** 스킬의 "`expanded` 는 작업에 지정될 때만"은 플래너 원문보다 엄격하지만 안전 쪽이라 그대로 뒀다. 저장형 POST 의 원상 복구 호출 예산(엔진 최소 7단계·6회에 복구 호출이 없음, 보고서 M4)과 원시 POST 기준선의 호출 수 불일치(M5)는 고치지 않았다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 

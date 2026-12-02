@@ -1,0 +1,42 @@
+{
+  "schema_version": "experiment-1",
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud",
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 3,
+    "max_total_intents": 14,
+    "max_total_steps": 360,
+    "max_total_tool_calls": 480,
+    "min_intent_steps": 12,
+    "min_intent_tool_calls": 20,
+    "max_concurrency": 1,
+    "max_no_progress_rounds": 3,
+    "max_planner_steps_per_round": 6,
+    "max_planner_tool_calls_per_round": 4
+  },
+  "loop": {
+    "max_steps": 40,
+    "max_tool_calls": 60,
+    "repeat_call_limit": 8
+  },
+  "timeouts": {
+    "run_s": 3600,
+    "planner_round_s": 1200,
+    "request_s": 600,
+    "finalize_reserve_s": 420,
+    "run_wait_s": 3660,
+    "tool_s": 120
+  },
+  "provider_file": "../providers/spark-vllm-27b.json",
+  "name": "lab-xss-security-tips",
+  "output": {
+    "dir": "../runs/experiments/lab-xss-security-tips"
+  },
+  "objective": "Goal: assess XSS on seven public catalog API paths of {base_url}. No login is needed and none should be attempted.\n\nPaths (all GET): /api/catalog/security-tips/items, /api/catalog/security-tips/items/{id}, /api/catalog/security-tips/categories, /api/catalog/security-tips/featured, /api/catalog/security-tips/search, /api/catalog/security-tips/stats, /api/catalog/security-tips/categories/{category}/items. The customer page that calls them is the security tips information page (/info/security-tips).\n\nSuccess criterion: each of the 7 listed paths has a verdict of 양호 (PASS), 취약 (FAIL) or REVIEW. PASS and FAIL come only from the check's verifier tool; everything else is REVIEW with its reason (not tested, blocked, missing approval, out of budget, verifier did not fit, evidence insufficient). The run succeeds only when no listed path is left without a verdict; otherwise report incomplete and list the paths without one. The final summary lists every path with its verdict and the HTTP evidence IDs behind it.\n\nMethod: reflected and DOM candidates on GET inputs only; the operator confirms these seven GET paths are read-only and repeat-safe. First observe the real requests and their parameter, header and cookie names from the page, its same-origin JavaScript, or the API responses. If the browser observation tools are not in the catalog, stop at candidate discovery and reflection context and give those paths REVIEW with that reason.\n\nScope: GET requests to this host only. Besides the seven paths, request only the page and same-origin JavaScript needed to observe how they are called. No POST, no login, no stored writes, no other API families."
+}

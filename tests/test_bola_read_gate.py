@@ -156,6 +156,17 @@ def test_executor_read_preflight_preserves_approved_call_for_valid_request():
     executor = DefaultToolExecutor(
         registry, guard, ToolLimits(), bola_read_gate=gate,
     )
+    # The interactive GET policy matches the approved path with any query, so the
+    # claimed read gate, not the policy, is what keeps the owner URL exact.
+    policy_only = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("bank.example",)), require_http_permissions=True,
+    )
+    policy_only.grant_http_permission(Approval(
+        "approval", "http_request", "GET", OWNER, max_calls=1,
+    ))
+    assert policy_only.check(
+        registry.get("http_request"), {"url": OWNER + "?x=1", "method": "GET"},
+    ).allowed
     for url, auth_context in ((OWN, "b"), (OWNER, "b"), (OWNER + "?x=1", "a")):
         result = executor.execute(
             ToolCall("bad", "http_request", {"url": url, "auth_context_id": auth_context}),

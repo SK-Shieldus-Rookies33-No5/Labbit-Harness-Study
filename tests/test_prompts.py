@@ -104,7 +104,10 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     budgets = compute_budgets(spec, state, None, None, None)
     messages = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)
     prompt = messages[0].content
-    assert load_prompt("planner/sqli_guidance.md") in prompt
+    # SQLi detail moved to the conditional user-payload key; the system prompt keeps the gate.
+    assert load_prompt("planner/sqli_guidance.md") not in prompt
+    assert "sqli_guidance" not in json.loads(messages[1].content)
+    assert "When the objective concerns SQLi, assign source/config review" in prompt
     assert "assign a stable session_id" in prompt
     assert "Before assigning an HTTP tool, include permission_requests" in prompt
     assert "within the configured allowed_hosts" in prompt
@@ -270,10 +273,13 @@ def test_sqli_profile_contract_and_endpoint_sample_rules_present():
     assert "response contract" in guidance
     assert "reassigning the same profile with different sample values" in guidance
     assert verdict in DEFAULT_SYSTEM_PROMPT
-    assert guidance in build_decision_messages(
-        ObjectiveSpec("check"), ExplorationState(run_id="r1"), _registry(), LoopLimits(), 1,
-        compute_budgets(ObjectiveSpec("check"), ExplorationState(run_id="r1"), None, None, None),
-    )[0].content
+    spec = ObjectiveSpec("check SQLi")
+    messages = build_decision_messages(
+        spec, ExplorationState(run_id="r1"), _registry(), LoopLimits(), 1,
+        compute_budgets(spec, ExplorationState(run_id="r1"), None, None, None),
+    )
+    assert json.loads(messages[1].content)["sqli_guidance"] == guidance
+    assert guidance not in messages[0].content
 
 
 def test_sqli_dbms_fingerprint_wording_present():
@@ -302,11 +308,14 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     assert "List the tool names that task\nneeds in tools." in guidance
     assert "a general task loses them" in guidance
     assert "include blind_sqli_plan and\nblind_sqli_verify" in guidance
-    spec = ObjectiveSpec("check")
+    spec = ObjectiveSpec("check SQL injection")
     state = ExplorationState(run_id="r1")
     budgets = compute_budgets(spec, state, None, None, None)
-    prompt = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)[0].content
-    assert guidance in prompt
+    messages = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)
+    assert json.loads(messages[1].content)["sqli_guidance"] == guidance
+    # The always-on gate keeps the profile delegation for the first SQLi round.
+    assert "A live HTTP SQLi task needs the sqli_proof profile" in messages[0].content
+    assert "a general task loses the SQLi skill" in messages[0].content
 
 
 def test_planner_guides_login_gate_reinspection_before_authentication():
@@ -479,6 +488,13 @@ def test_required_work_block_injected_only_for_required_intents(tmp_path):
         "Required deliverable: this intent fulfils required_work work_a, work_b."
     )
     assert "every tool call returns\nstatus=ok" in block
+    # Same rule as settlement.clean_tool_activities: a pre-dispatch invalid_args/unknown_tool
+    # call recovered by a later ok call of the same tool does not spoil the deliverable.
+    assert (
+        "invalid-argument or unknown-tool call that the\nharness rejected before running it"
+        in block
+    )
+    assert "One blocked, skipped, timed-out or failed call" in block
     raw = (ROOT / "prompts" / "worker" / "required_work.md").read_text("utf-8")
     assert raw.endswith(".\n") and not raw.endswith("\n\n")
 
@@ -512,9 +528,12 @@ def test_finalize_prompt_mentions_coverage_unfinished_and_required_work_status()
     ):
         assert phrase in finalize, phrase
     iterative = (ROOT / "prompts" / "planner" / "iterative_system.md").read_text("utf-8")
-    assert "required_work_clean" in iterative and "non_ok_call_ids" in iterative
-    assert "regardless of query values" not in iterative
-    assert "RUN-GET-EXACT" in iterative
+    # required_work rules are rendered only for runs that configure required_work.
+    required = load_prompt("planner/required_work_terminal.md")
+    assert "required_work_clean" in required and "non_ok_call_ids" in required
+    assert "{{required_work_terminal}}" in iterative
+    assert "RUN-GET-EXACT" not in iterative
+    assert "passes with any query values" in iterative
 
 
 # TB-11
@@ -596,16 +615,28 @@ def test_iterative_system_prompt_is_sectioned_with_rules_before_schema():
     # Nothing but the two data lines follows the schema.
     assert raw[schema_at:].strip().count("\n") == 1
     terminal = raw[raw.index("## Terminal reporting"):raw.index("## Decision format")]
+    assert "{{required_work_terminal}}" in terminal
+    assert "{{required_work_decision}}" in decision
     assert (
-        "except an invalid_args or unknown_tool call rejected before running and followed "
-        "by a successful ok call of the same tool" in terminal
+        "- A skipped call did not run; its reason and call ID are not evidence of a target "
+        "response." in terminal
     )
-    assert "A blocked, timeout, skipped, or error call has no such exception." in terminal
     permissions = raw[raw.index("## Permissions"):raw.index("## Authentication and sessions")]
-    assert "(RUN-GET-EXACT): a worker's GET with any query string does not match it" in permissions
-    assert "report the gap as REVIEW instead of assigning it" in permissions
+    assert (
+        "An approved http_request GET covers its approved path, so a worker's GET to that "
+        "path passes with any query values; budget max_calls for every query-varying call"
+    ) in permissions
+    assert "RUN-GET-EXACT" not in permissions
+    assert "report the gap as REVIEW instead of assigning it" not in permissions
+    assert "is approved only as its own exact-URL request with max_calls=1" in permissions
     assert "Permission requests are only for {{permission_tools}}." in permissions
-    assert "{{sqli_guidance}}" in raw[raw.index("## Domain procedures"):schema_at]
+    # Domain detail is conditional user-payload guidance; no domain placeholder remains.
+    assert "{{sqli_guidance}}" not in raw
+    domain = raw[raw.index("## Domain procedures"):schema_at]
+    assert "Detailed SQLi rules arrive as sqli_guidance." in domain
+    assert "Detailed BOLA rules arrive as bola_guidance" in domain
+    assert "Detailed XSS rules arrive as xss_guidance" in domain
+    assert "Detailed rules arrive as file_download_guidance." in domain
 
 
 def test_revise_permission_prompt_states_operation_choice_criteria():
@@ -901,3 +932,60 @@ def test_e2e_observations_redaction_and_long_tool_output_extraction(tmp_path):
         ("#user", "plain"),
         ("#password", "transformed"),
     ]
+
+
+
+_REQUIRED_TERMINAL = (
+    "except an invalid_args or unknown_tool call rejected before running and followed "
+    "by a successful ok call of the same tool"
+)
+_REQUIRED_TERMINAL_PHRASES = (
+    _REQUIRED_TERMINAL,
+    "A blocked, timeout, skipped, or error call has no such exception.",
+    "prior_summaries[].required_work_clean shows whether that result met this rule and "
+    "non_ok_call_ids lists the calls that broke it",
+    "a retry must use an unused intent ID from the same entry",
+)
+_REQUIRED_DECISION = (
+    "When naming an intent that corresponds to a required_work entry, use an unused intent ID "
+    "from that entry's list. These are alternative IDs for the same deliverable, not "
+    "additional tasks or permissions."
+)
+_SKIPPED_RULE = (
+    "- A skipped call did not run; its reason and call ID are not evidence of a target response."
+)
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_required_work_rules_render_only_for_required_work_runs(required):
+    from base_harness.types import PlannerAction, PlannerDecision
+
+    spec = ObjectiveSpec("check", required_work={"doc": ("a", "b")} if required else {})
+    systems = []
+    for state in (
+        ExplorationState(run_id="r1"),
+        ExplorationState(run_id="r1", decisions=(PlannerDecision(
+            round_index=1, action=PlannerAction.CONTINUE, summary="s", intents=(),
+        ),)),
+    ):
+        messages = build_decision_messages(
+            spec, state, _registry(), LoopLimits(), 1,
+            compute_budgets(spec, state, None, None, None),
+        )
+        systems.append(messages[0].content)
+        assert ("required_work" in json.loads(messages[1].content)) is required
+    prompt = systems[0]
+    assert systems[1] == prompt  # fixed for the whole run
+    terminal = prompt[prompt.index("## Terminal reporting"):prompt.index("## Decision format")]
+    decision = prompt[prompt.index("## Decision format"):prompt.index("## Budgets and retries")]
+    assert terminal.count(_SKIPPED_RULE) == 1
+    for phrase in _REQUIRED_TERMINAL_PHRASES:
+        assert terminal.count(phrase) == (1 if required else 0), phrase
+        assert prompt.count(phrase) == (1 if required else 0), phrase
+    assert decision.count(_REQUIRED_DECISION) == (1 if required else 0)
+    assert prompt.count(_REQUIRED_DECISION) == (1 if required else 0)
+    if required:
+        # Same order as before the split: the required_work bullet precedes the skipped rule.
+        assert terminal.index(_REQUIRED_TERMINAL) < terminal.index(_SKIPPED_RULE)
+        assert decision.index(_REQUIRED_DECISION) < decision.index("Write the human-readable")
+    assert "{{" not in prompt[: prompt.index("\nSchema: ")]

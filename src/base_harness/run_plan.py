@@ -59,6 +59,10 @@ from base_harness.config import (
 )
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError, _CancellationClosed
+from base_harness.planner.iterative import (
+    FILE_DOWNLOAD_METADATA_KEY,
+    FILE_DOWNLOAD_METADATA_VALUE,
+)
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
@@ -959,8 +963,6 @@ def run_experiment(
             else "auto_proposed:evidence-inventory-v1"
         ) if auto_criteria else ""
     )
-    if auto_criteria:
-        cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))
     if (bola_use_http_proxy or bola_proxy_upstream_ca_file is not None) and (
         bola_operator_review_dir is None
     ):
@@ -1172,6 +1174,11 @@ def run_experiment(
         metadata={
             "experiment": cfg.name,
             **({"criteria_approval": criteria_approval} if criteria_approval else {}),
+            **(
+                {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
+                if cfg.file_download is not None
+                else {}
+            ),
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
         },

@@ -33,6 +33,7 @@ SHARED = {
     "xss_workflow",
     "xss_browser_evidence",
     "context_compaction",
+    "bola_routes",
 }
 MODULES = [
     "model",

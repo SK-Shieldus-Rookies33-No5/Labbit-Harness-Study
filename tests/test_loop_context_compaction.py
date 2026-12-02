@@ -650,7 +650,7 @@ def test_approval_remaining_header_coexists_with_compaction_and_injection_warnin
     )
     url = "http://localhost/data"
     guard.grant_http_permission(
-        Approval("RUN-GET-EXACT-HIDDEN", "http_request", "GET", url, max_calls=3)
+        Approval("RUN-HIDDEN", "http_request", "GET", url, max_calls=3)
     )
     executor = DefaultToolExecutor(catalog, guard, ToolLimits())
     monkeypatch.setattr(agent_loop, "uuid4", lambda: UUID(hex=BOUNDARY + "0" * 16))
@@ -685,7 +685,7 @@ def test_approval_remaining_header_coexists_with_compaction_and_injection_warnin
     assert lines_1[2] == f"<<<UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
     assert lines_1[-2] == f"<<<END_UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
     assert lines_1[-1].startswith("[harness: compacted call_id=c1 ")
-    assert "RUN-GET-EXACT-HIDDEN" not in first_compacted.content
+    assert "RUN-HIDDEN" not in first_compacted.content
 
     second_compacted = next(m for m in model.requests[2] if m.tool_call_id == "c2")
     assert _tool_output(second_compacted) is not None
@@ -697,7 +697,7 @@ def test_approval_remaining_header_coexists_with_compaction_and_injection_warnin
     assert lines_2[2] == f"<<<UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
     assert lines_2[-2] == f"<<<END_UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
     assert lines_2[-1].startswith("[harness: compacted call_id=c2 ")
-    assert "RUN-GET-EXACT-HIDDEN" not in second_compacted.content
+    assert "RUN-HIDDEN" not in second_compacted.content
 
 
 def test_budget_warning_tail_is_accounted_for_in_context_budget(tools_and_resource, monkeypatch):

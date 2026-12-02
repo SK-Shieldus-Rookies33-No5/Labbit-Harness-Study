@@ -210,8 +210,8 @@ class DefaultPolicyGuard:
                 if same_path:
                     return (
                         "PERMISSION_EXACT_URL_MISMATCH",
-                        "this approval covers only its exact URL (query string included); "
-                        "use that exact URL or report the gap — do not retry",
+                        "this POST approval covers only its exact URL (query string "
+                        "included); use that exact URL or report the gap — do not retry",
                     )
         return (
             "PERMISSION_NOT_GRANTED",
