@@ -57,7 +57,7 @@ Run the planner example against your own authorized target (see
 [examples/README.md](../../examples/README.md); the former `examples/run_planner.py` was removed
 in the examples cleanup). It needs a real provider; there is no offline or scripted-model mode.
 Select a provider-1 JSON file (`--provider-file` > `LLM_PROVIDER_FILE`; model settings live only in
-that JSON) and export the key named by its `api_key_env`:
+that JSON; the experiment runner can select planner and worker providers separately, see below) and export the key named by its `api_key_env`:
 
 For a `run-plan run` that uses pinned document profiles, pass each input as
 `--document ID=PATH` (at most 20 UTF-8 files, 1 MiB each). The runner pins the
@@ -117,7 +117,9 @@ for task_id, run_output in output.outputs.items():
 ```
 
 - `Harness.plan` optionally accepts a separate `planner_model: ModelClient`. Otherwise
-  planning and execution use the harness model. It makes one tool-free model request.
+  planning uses `HarnessConfig.planner_model` when set, else the harness (worker) model.
+  If a `Harness` is constructed with an injected `model`, `config.planner_model` is ignored.
+  It makes one tool-free model request.
 - `Planner(model, catalog, limits=..., loop_limits=...)` is independently usable with any
   injected `ToolCatalog`. `plan(objective)` returns an immutable `Plan`; `parse(objective,
   json_text)` validates saved/model JSON, and `validate(plan)` revalidates constructed plans.
@@ -453,6 +455,20 @@ cooperative semantics. The caller owns Manager lifecycle unless explicitly trans
 comes from structured immutable snapshots, never arbitrary raw log files. Subprocess/MCP
 adapters own their resources through context managers; the caller retains ownership of adapters
 injected as ToolSpecs. Their cwd/environment restrictions are not an operating-system sandbox.
+
+### Planner/worker model split
+
+`HarnessConfig.planner_model` (optional) configures the planner client; `config.model` is the worker
+model, and the runtime `WorkerProfile.model` uses it. `profiles/workers/*.json` carry no model settings
+(capability contract). Per role R, `run-plan` selects the provider file with: CLI `--R-provider-file` >
+CLI `--provider-file` > experiment JSON `R_provider_file` > JSON `provider_file` > env
+`LLM_R_PROVIDER_FILE` > env `LLM_PROVIDER_FILE` (see [experiments/README.md](../../experiments/README.md)).
+API keys come only from each provider JSON's `api_key_env`, so the roles may use different key variables.
+`timeouts.request_s` is one cap shared by both roles; the effective timeout is
+`min(provider timeout_s, request_s, remaining deadline)`. Model-exchange key masking covers both roles'
+keys only while capture is enabled (`HARNESS_CAPTURE_MODEL_EXCHANGES=1`, the default).
+When the planner endpoint is `https://api.openai.com/v1`, the planner client gets a JSON
+`response_format` hint (evaluated on the planner config).
 
 ### Live provider compatibility and observed-credential masking
 

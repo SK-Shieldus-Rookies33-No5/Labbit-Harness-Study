@@ -132,6 +132,12 @@ export interface HarnessProviderSummary {
   max_retries?: number | null;
 }
 
+export interface HarnessJobProviderSummary {
+  source: string;
+  file_name: string | null;
+  exists: boolean | null;
+}
+
 export interface HarnessJobSummary {
   job_id: string;
   name: string;
@@ -150,11 +156,11 @@ export interface HarnessJobSummary {
   auto_criteria?: boolean;
   output_subdir?: string | null;
   provider_id?: string | null;
-  provider: {
-    source: string;
-    file_name: string | null;
-    exists: boolean | null;
-  };
+  planner_provider_id?: string | null;
+  worker_provider_id?: string | null;
+  provider: HarnessJobProviderSummary;
+  planner_provider?: HarnessJobProviderSummary;
+  worker_provider?: HarnessJobProviderSummary;
   auth_header: { name: string; value_env: string } | null;
   file_download: Record<string, unknown> | null;
   private_tools: Record<string, unknown> | null;

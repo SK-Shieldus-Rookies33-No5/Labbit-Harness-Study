@@ -1092,22 +1092,30 @@ class Harness:
         self._config = config
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
+        # An injected `model` serves both roles and `config.planner_model` is ignored.
+        # Otherwise the worker uses `config.model` and the planner uses
+        # `config.effective_planner_model` (a separate client when it differs).
         self._model = model if model is not None else OpenAICompatClient(
             config.model, capture_transport=config.capture_model_exchanges
         )
-        # Planner decisions are JSON documents, while worker replies may be ordinary
-        # text or tool calls. Keep the format hint on a separate client so it cannot
-        # constrain worker output. Unknown OpenAI-compatible endpoints retain the
-        # prompt-only path and the same strict local decision validation.
-        self._planner_model = (
-            OpenAICompatClient(
-                config.model,
-                response_format={"type": "json_object"},
-                capture_transport=config.capture_model_exchanges,
+        if model is not None:
+            self._planner_model = self._model
+        else:
+            planner_cfg = config.effective_planner_model
+            # Planner decisions are JSON documents, while worker replies may be ordinary
+            # text or tool calls. Keep the format hint on a separate client so it cannot
+            # constrain worker output. Unknown OpenAI-compatible endpoints retain the
+            # prompt-only path and the same strict local decision validation.
+            needs_json = planner_cfg.base_url.rstrip("/") == "https://api.openai.com/v1"
+            self._planner_model = (
+                self._model
+                if planner_cfg == config.model and not needs_json
+                else OpenAICompatClient(
+                    planner_cfg,
+                    capture_transport=config.capture_model_exchanges,
+                    **({"response_format": {"type": "json_object"}} if needs_json else {}),
+                )
             )
-            if model is None and config.model.base_url.rstrip("/") == "https://api.openai.com/v1"
-            else self._model
-        )
         self._owned_clients: tuple[OpenAICompatClient, ...] = (
             tuple(dict.fromkeys((self._model, self._planner_model))) if model is None else ()
         )

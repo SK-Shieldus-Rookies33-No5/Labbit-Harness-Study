@@ -243,7 +243,11 @@ def main(argv=None):
             continue
         command.add_argument("database", type=Path, help="standalone public run database")
         if name == "capture-graph-review":
-            command.add_argument("--provider-file", type=Path, required=True)
+            command.add_argument(
+                "--provider-file",
+                type=Path,
+                help="provider-1 JSON (default: LLM_PLANNER_PROVIDER_FILE, then LLM_PROVIDER_FILE)",
+            )
             command.add_argument("--run-dir", type=Path, help="original run directory for capture")
         if name in {"events", "capture-graph"}:
             command.add_argument("--after", type=_integer(0, 2**63 - 1), default=0)
@@ -305,7 +309,9 @@ def main(argv=None):
             from base_harness.model import OpenAICompatClient
 
             try:
-                config = HarnessConfig.from_env(provider_file=args.provider_file)
+                # The review is planner work; its free-text report stage must not get the
+                # planner JSON response_format hint.
+                config = HarnessConfig.from_env(provider_file=args.provider_file, role="planner")
                 client = OpenAICompatClient(
                     config.model, capture_transport=config.capture_model_exchanges
                 )

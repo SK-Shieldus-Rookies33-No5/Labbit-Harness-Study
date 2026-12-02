@@ -814,3 +814,129 @@ def test_harness_close_never_touches_injected_model(tmp_path):
     with harness:
         pass
     assert fake.closed == 0
+
+
+# --- planner/worker model split wiring ---------------------------------------------------
+
+OPENAI_URL = "https://api.openai.com/v1"
+OTHER_URL = "https://other.example.test/v1"
+
+
+def _sdk_harness(monkeypatch, tmp_path, planner_url, worker_url, *, same_model=False):
+    """Build a Harness over real OpenAICompatClients whose SDK client is a recording fake."""
+    import openai
+
+    from base_harness.config import ModelConfig
+
+    created = []
+
+    class FakeSDK(_CloseRecorder):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.kwargs = kwargs
+            created.append(self)
+
+    monkeypatch.setattr(openai, "OpenAI", FakeSDK)
+    worker = ModelConfig(model="worker-m", api_key="kw", base_url=worker_url)
+    planner = ModelConfig(
+        model="worker-m" if same_model else "planner-m",
+        api_key="kw" if same_model else "kp",
+        base_url=planner_url,
+    )
+    config = HarnessConfig(
+        model=worker,
+        planner_model=None if planner == worker else planner,
+        log_dir=tmp_path,
+        capture_model_exchanges=False,
+    )
+    return Harness(config), created
+
+
+def _text_format(client) -> object:
+    payload = client._responses.payload([Message("user", "hello")], [])
+    return payload.get("text", {}).get("format")
+
+
+def test_split_openai_planner_gets_json_format_but_worker_does_not(monkeypatch, tmp_path):
+    harness, created = _sdk_harness(monkeypatch, tmp_path, OPENAI_URL, OTHER_URL)
+    assert len(created) == 2 and harness._planner_model is not harness._model
+    assert harness._planner_model.model_config.model == "planner-m"
+    assert harness._model.model_config.model == "worker-m"
+    assert _text_format(harness._planner_model) == {"type": "json_object"}
+    assert _text_format(harness._model) is None
+    harness.close()
+    assert [sdk.closed for sdk in created] == [1, 1]
+
+
+def test_split_openai_worker_gets_no_json_format(monkeypatch, tmp_path):
+    harness, created = _sdk_harness(monkeypatch, tmp_path, OTHER_URL, OPENAI_URL)
+    assert len(created) == 2 and harness._planner_model is not harness._model
+    assert _text_format(harness._planner_model) is None
+    assert _text_format(harness._model) is None
+
+
+def test_identical_openai_config_still_uses_two_clients(monkeypatch, tmp_path):
+    harness, created = _sdk_harness(
+        monkeypatch, tmp_path, OPENAI_URL, OPENAI_URL, same_model=True
+    )
+    assert harness._config.planner_model is None
+    assert len(created) == 2 and harness._planner_model is not harness._model
+    assert _text_format(harness._planner_model) == {"type": "json_object"}
+    assert _text_format(harness._model) is None
+
+
+def test_identical_non_openai_config_shares_one_client(monkeypatch, tmp_path):
+    harness, created = _sdk_harness(monkeypatch, tmp_path, OTHER_URL, OTHER_URL, same_model=True)
+    assert len(created) == 1 and harness._planner_model is harness._model
+    assert _text_format(harness._model) is None
+    harness.close()
+    assert [sdk.closed for sdk in created] == [1]
+
+
+def test_injected_model_with_split_config_builds_no_clients(monkeypatch, tmp_path):
+    import base_harness.app as app
+    from base_harness.config import ModelConfig
+
+    def boom(*_a, **_k):
+        raise AssertionError("OpenAICompatClient must not be constructed")
+
+    monkeypatch.setattr(app, "OpenAICompatClient", boom)
+    config = HarnessConfig(
+        model=ModelConfig(model="w", api_key="kw"),
+        planner_model=ModelConfig(model="p", api_key="kp", base_url=OPENAI_URL),
+        log_dir=tmp_path,
+    )
+    fake = ScriptedClient([])
+    harness = Harness(config, model=fake)
+    assert harness._model is fake and harness._planner_model is fake
+    assert harness._owned_clients == ()
+    harness.close()
+
+
+def test_split_harness_routes_planner_and_worker_to_their_own_clients(monkeypatch, tmp_path):
+    import base_harness.app as app
+    from base_harness.config import ModelConfig
+
+    built = []
+
+    class FakeClient(_CloseRecorder):
+        def __init__(self, config, **kwargs):
+            super().__init__()
+            self.config = config
+            self.kwargs = kwargs
+            built.append(self)
+
+    monkeypatch.setattr(app, "OpenAICompatClient", FakeClient)
+    config = HarnessConfig(
+        model=ModelConfig(model="worker-m", api_key="kw", base_url=OTHER_URL),
+        planner_model=ModelConfig(model="planner-m", api_key="kp", base_url=OPENAI_URL),
+        log_dir=tmp_path,
+    )
+    harness = Harness(config)
+    worker, planner = built
+    assert worker.config.model == "worker-m" and "response_format" not in worker.kwargs
+    assert planner.config.model == "planner-m"
+    assert planner.kwargs["response_format"] == {"type": "json_object"}
+    assert harness._model is worker and harness._planner_model is planner
+    harness.close()
+    assert [client.closed for client in built] == [1, 1]

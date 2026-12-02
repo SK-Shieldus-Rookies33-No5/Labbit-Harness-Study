@@ -1,7 +1,8 @@
 """하네스 설정.
 
 모델 설정은 strict provider-1 JSON에서만 읽는다. 환경 변수(`.env` 지원)는 비밀값,
-HARNESS_* 설정, `LLM_PROVIDER_FILE` 선택자만 제공한다. 기본값은 이 파일에만 둔다.
+HARNESS_* 설정, provider 선택자(`LLM_PROVIDER_FILE`, 역할별 `LLM_PLANNER_PROVIDER_FILE` /
+`LLM_WORKER_PROVIDER_FILE`)만 제공한다. 기본값은 이 파일에만 둔다.
 다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정 객체를 주입받는다.
 """
 
@@ -15,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -229,6 +231,14 @@ class HarnessConfig:
     file_download_profile: object | None = None
     capture_model_exchanges: bool = True
     credentials: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    # Planner-only override. `None` means the planner uses `model`, which is always the
+    # worker model (and the shared default). Kept last for positional compatibility.
+    planner_model: ModelConfig | None = None
+
+    @property
+    def effective_planner_model(self) -> ModelConfig:
+        """The model configuration the planner role uses (`planner_model` or `model`)."""
+        return self.planner_model if self.planner_model is not None else self.model
 
     @classmethod
     def from_env(
@@ -237,12 +247,22 @@ class HarnessConfig:
         *,
         dotenv_path: Path | None = None,
         provider_file: str | os.PathLike[str] | None = None,
+        planner_provider_file: str | os.PathLike[str] | None = None,
+        worker_provider_file: str | os.PathLike[str] | None = None,
+        role: ProviderRole = "both",
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
         `env=None`이면 `.env`를 덮어쓰지 않고 읽은 뒤(프로세스 환경이 우선) `os.environ`을
         읽는다. `env`를 주면 그 매핑만 읽는다(`.env`와 `os.environ` 모두 무시). 모델 설정은
         provider JSON에서만 오며, 비어 있지 않은 레거시 LLM_* 모델 변수는 오류다.
+
+        Provider files are chosen per role by `resolve_role_provider_files` (arguments are
+        one layer above the environment: `arg_R > arg_shared > LLM_<R>_PROVIDER_FILE >
+        LLM_PROVIDER_FILE`). `role="both"` loads both roles; `model` is the worker and
+        `planner_model` is set only when the planner configuration differs by value.
+        `role="planner"`/`"worker"` resolves and loads only that role and returns it as
+        `model` with `planner_model=None`.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -254,7 +274,13 @@ class HarnessConfig:
                 "model settings are read only from the provider-1 JSON file; move them into the "
                 "JSON and remove them from the environment/.env"
             )
-        model = load_model_config(resolve_provider_file(env, provider_file), env)
+        model, planner_model = _load_role_models(
+            env,
+            provider_file=provider_file,
+            planner_provider_file=planner_provider_file,
+            worker_provider_file=worker_provider_file,
+            role=role,
+        )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
             raise ConfigError("HARNESS_CAPTURE_MODEL_EXCHANGES must be 0 or 1")
@@ -301,6 +327,7 @@ class HarnessConfig:
                 and re.fullmatch(r"[A-Z][A-Z0-9_]*", name.removeprefix("HARNESS_CREDENTIAL_"))
                 and value
             },
+            planner_model=planner_model,
         )
 
 
@@ -328,6 +355,133 @@ def resolve_provider_file(
         "no model provider file selected: pass provider_file/--provider-file "
         "or set LLM_PROVIDER_FILE to a provider-1 JSON file"
     )
+
+
+ProviderRole = Literal["both", "planner", "worker"]
+_ROLE_ENV = {"planner": "LLM_PLANNER_PROVIDER_FILE", "worker": "LLM_WORKER_PROVIDER_FILE"}
+
+
+class RoleProviderConfigError(ConfigError):
+    """A provider selection/load failure attributed to a role.
+
+    `role` is `"planner"`, `"worker"` or `"both"` (both roles failed on the same
+    selection, reported once). The message names the role and the provider path.
+    """
+
+    def __init__(self, role: str, message: str) -> None:
+        super().__init__(message)
+        self.role = role
+
+
+def _selected(value: str | os.PathLike[str] | None) -> str | None:
+    if value is None:
+        return None
+    text = os.fspath(value)
+    return text if text.strip() else None
+
+
+def resolve_role_provider_files(
+    env: Mapping[str, str],
+    *,
+    provider_file: str | os.PathLike[str] | None = None,
+    planner_provider_file: str | os.PathLike[str] | None = None,
+    worker_provider_file: str | os.PathLike[str] | None = None,
+    role: ProviderRole = "both",
+) -> dict[str, tuple[Path, str]]:
+    """Resolve the provider-1 file for each requested role as `{role: (path, source)}`.
+
+    Order for role R: `<R>_provider_file` argument > `provider_file` argument >
+    `env[LLM_<R>_PROVIDER_FILE]` > `env[LLM_PROVIDER_FILE]`. Empty or whitespace-only values
+    count as unset. `source` is `"argument"` or the name of the environment variable used.
+    Relative paths are opened relative to the CWD. Pure: no file I/O.
+    """
+    arguments = {"planner": planner_provider_file, "worker": worker_provider_file}
+    roles = ("planner", "worker") if role == "both" else (role,)
+    selections: dict[str, tuple[Path, str]] = {}
+    missing: list[str] = []
+    for name in roles:
+        chosen = _selected(arguments[name]) or _selected(provider_file)
+        if chosen is not None:
+            selections[name] = (Path(chosen), "argument")
+            continue
+        for env_name in (_ROLE_ENV[name], "LLM_PROVIDER_FILE"):
+            value = env.get(env_name, "").strip()
+            if value:
+                selections[name] = (Path(value), env_name)
+                break
+        else:
+            missing.append(name)
+    if missing:
+        label = missing[0] if len(missing) == 1 else "both"
+        prefix = "" if label == "both" or role != "both" else f"{label} provider: "
+        flags = (
+            "provider_file/--provider-file"
+            if label == "both" or role != "both"
+            else f"{label}_provider_file/--{label}-provider-file or provider_file/--provider-file"
+        )
+        env_names = " or ".join(
+            [_ROLE_ENV[name] for name in missing] + ["LLM_PROVIDER_FILE"]
+        )
+        raise RoleProviderConfigError(
+            label if role == "both" else role,
+            f"{prefix}no model provider file selected: pass {flags} "
+            f"or set {env_names} to a provider-1 JSON file",
+        )
+    return selections
+
+
+def selected_role_provider_file(
+    role: Literal["planner", "worker"],
+    env: Mapping[str, str] | None = None,
+    *,
+    provider_file: str | os.PathLike[str] | None = None,
+) -> tuple[Path, str]:
+    """`(path, source)` that `HarnessConfig.from_env(provider_file=..., role=role)` selects.
+
+    `env=None` reads `os.environ` (call after `from_env` has loaded `.env`).
+    """
+    selection = resolve_role_provider_files(
+        os.environ if env is None else env, provider_file=provider_file, role=role
+    )
+    return selection[role]
+
+
+def _load_role(path: Path, env: Mapping[str, str], role: str) -> ModelConfig:
+    try:
+        return load_model_config(path, env)
+    except RoleProviderConfigError:
+        raise
+    except ConfigError as exc:
+        message = str(exc) if role == "both" else f"{role} provider: {exc}"
+        raise RoleProviderConfigError(role, message) from exc
+
+
+def _load_role_models(
+    env: Mapping[str, str],
+    *,
+    provider_file: str | os.PathLike[str] | None,
+    planner_provider_file: str | os.PathLike[str] | None,
+    worker_provider_file: str | os.PathLike[str] | None,
+    role: ProviderRole,
+) -> tuple[ModelConfig, ModelConfig | None]:
+    """Return `(model, planner_model)` for `HarnessConfig` (see `from_env`)."""
+    selections = resolve_role_provider_files(
+        env,
+        provider_file=provider_file,
+        planner_provider_file=planner_provider_file,
+        worker_provider_file=worker_provider_file,
+        role=role,
+    )
+    if role != "both":
+        return _load_role(selections[role][0], env, role), None
+    planner_path, worker_path = selections["planner"][0], selections["worker"][0]
+    if planner_path == worker_path:
+        # Same selection: load once and report a failure once, without a role prefix.
+        return _load_role(worker_path, env, "both"), None
+    planner_cfg = _load_role(planner_path, env, "planner")
+    worker_cfg = _load_role(worker_path, env, "worker")
+    # Value equality (wire-relevant fields only) decides whether the roles really differ.
+    return worker_cfg, (None if planner_cfg == worker_cfg else planner_cfg)
 
 
 _PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})

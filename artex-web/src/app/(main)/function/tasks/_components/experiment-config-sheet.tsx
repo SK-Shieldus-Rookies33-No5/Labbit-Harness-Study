@@ -163,6 +163,10 @@ export function ExperimentConfigSheet({
     if (!isEdit) payload.job_id = jobId;
     const providerId = str("provider_id");
     if (providerId) payload.provider_id = providerId;
+    const plannerProviderId = str("planner_provider_id");
+    if (plannerProviderId) payload.planner_provider_id = plannerProviderId;
+    const workerProviderId = str("worker_provider_id");
+    if (workerProviderId) payload.worker_provider_id = workerProviderId;
     const outputSubdir = str("output_subdir");
     if (outputSubdir) payload.output_subdir = outputSubdir;
     if (requiredWork && Object.keys(requiredWork).length > 0) payload.required_work = requiredWork;
@@ -286,6 +290,24 @@ export function ExperimentConfigSheet({
                   ))}
                 </NativeSelect>
               </Field>
+              {(
+                [
+                  ["planner", "플래너 제공자 (`planner_provider_file`)", job?.planner_provider_id],
+                  ["worker", "워커 제공자 (`worker_provider_file`)", job?.worker_provider_id],
+                ] as const
+              ).map(([role, label, current]) => (
+                <Field key={role}>
+                  <FieldLabel htmlFor={`${formId}-${role}-pid`}>{label}</FieldLabel>
+                  <NativeSelect id={`${formId}-${role}-pid`} name={`${role}_provider_id`} defaultValue={current ?? ""}>
+                    <NativeSelectOption value="">기본 제공자 사용</NativeSelectOption>
+                    {providers.map((p) => (
+                      <NativeSelectOption key={p.provider_id} value={p.provider_id}>
+                        {p.provider_id} ({p.model})
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                </Field>
+              ))}
               <Field>
                 <FieldLabel htmlFor={`${formId}-out`}>출력 하위 폴더 (`output.dir`)</FieldLabel>
                 <Input

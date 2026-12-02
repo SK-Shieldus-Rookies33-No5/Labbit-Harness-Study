@@ -35,13 +35,13 @@ DECISION = '{"action":"complete","summary":"synthetic decision","intents":[]}'
 FAILURE = "model_exchange_capture_failed"
 
 
-def model(handler, *, sdk_retries=0, harness_retries=0, observable=True):
+def model(handler, *, sdk_retries=0, harness_retries=0, observable=True, key=KEY):
     config = ModelConfig(
-        base_url="https://provider.invalid/v1", api_key=KEY, max_retries=harness_retries
+        base_url="https://provider.invalid/v1", api_key=key, max_retries=harness_retries
     )
     cls = ExchangeHTTPClient if observable else openai.DefaultHttpxClient
     client = openai.OpenAI(
-        api_key=KEY,
+        api_key=key,
         base_url=config.base_url,
         max_retries=sdk_retries,
         http_client=cls(transport=httpx2.MockTransport(handler)),
@@ -49,7 +49,7 @@ def model(handler, *, sdk_retries=0, harness_retries=0, observable=True):
     return OpenAICompatClient(config, client=client, sleep=lambda _: None)
 
 
-def body(text=DECISION, *, raw_reason="stop", tool=False):
+def body(text=DECISION, *, raw_reason="stop", tool=False, key=KEY):
     output = [
         {
             "type": "message",
@@ -72,7 +72,7 @@ def body(text=DECISION, *, raw_reason="stop", tool=False):
             "output": output,
             "finish_reason": raw_reason,
             "private_only": PRIVATE,
-            "raw_key": KEY,
+            "raw_key": key,
         },
         ensure_ascii=False,
     ).encode()
@@ -621,3 +621,68 @@ def test_capture_graph_review_requires_original_run_directory(tmp_path):
     assert review["reports"]["summary"]["summary"] == "synthetic summary"
     phases = [row["phase"] for row in read_exchanges(run_dir)]
     assert phases == ["planner_decision", *(["capture_graph_review"] * 4)]
+
+
+KEY_P = "synthetic-planner-key-501"
+KEY_W = "synthetic-worker-key-502"
+
+
+def _split_models(planner_calls, worker_calls, *, observable=True):
+    """A planner and a worker client with different keys; the planner answers a decision."""
+    summary = f"{KEY_P} {KEY_W} {PRIVATE}"
+    decision = json.dumps({"action": "complete", "summary": summary, "intents": []})
+
+    def planner_transport(request):
+        planner_calls.append(request.content)
+        return response(body(decision, key=KEY_P))
+
+    def worker_transport(request):
+        worker_calls.append(request.content)
+        return response(body(key=KEY_W))
+
+    return (
+        model(planner_transport, key=KEY_P, observable=observable),
+        model(worker_transport, key=KEY_W, observable=observable),
+    )
+
+
+def _all_bytes(run_dir):
+    return b"".join(p.read_bytes() for p in sorted(run_dir.rglob("*")) if p.is_file())
+
+
+def test_split_planner_and_worker_keys_are_both_masked_while_capture_is_enabled(tmp_path):
+    planner_calls, worker_calls = [], []
+    planner, worker = _split_models(planner_calls, worker_calls)
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[])
+    assert set(harness._provider_keys(planner)) == {KEY_P, KEY_W}
+    result = harness.run_iterative("synthetic", planner_model=planner)
+    assert len(planner_calls) == 1 and worker_calls == []
+    run_dir = Path(result.events_path).parent
+    stored = _all_bytes(run_dir)
+    assert KEY_P.encode() not in stored and KEY_W.encode() not in stored
+    assert PRIVATE.encode() in audit_path(run_dir).read_bytes()
+    (row,) = read_exchanges(run_dir)
+    assert row["phase"].startswith("planner") and row["disposition"] == "accepted"
+    events = json.dumps(RunDB(Path(result.events_path)).events(result.run_id, after=0, limit=100))
+    assert f"[masked] [masked] {PRIVATE}" in events
+    assert KEY_P not in events and KEY_W not in events
+    for fmt in ("json", "markdown"):
+        report = RunDB(Path(result.events_path)).report(result.run_id, fmt, 0)
+        assert KEY_P.encode() not in report and KEY_W.encode() not in report
+
+
+def test_split_keys_are_not_in_the_redaction_set_when_capture_is_disabled(tmp_path):
+    """Masking only while capture is enabled: with capture off the set is empty (pinned)."""
+    planner_calls, worker_calls = [], []
+    planner, worker = _split_models(planner_calls, worker_calls, observable=False)
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False), model=worker, tools=[]
+    )
+    assert harness._provider_keys(planner) == ()
+    result = harness.run_iterative("synthetic", planner_model=planner)
+    events = json.dumps(RunDB(Path(result.events_path)).events(result.run_id, after=0, limit=100))
+    assert f"{KEY_P} {KEY_W} {PRIVATE}" in events  # not masked: nothing is captured or redacted
+    assert not (Path(result.events_path).parent / "private").exists()
+    # Clients without the capture transport are never part of the set, even with capture on.
+    on = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[])
+    assert on._provider_keys(planner) == ()

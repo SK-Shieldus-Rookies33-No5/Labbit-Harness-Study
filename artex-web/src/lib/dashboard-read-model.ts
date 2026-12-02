@@ -51,8 +51,15 @@ function summarizeFiles(rows: unknown[]) {
   for (const value of rows) {
     const row = record(value);
     const provider = record(row?.provider);
+    const validModel = (value: unknown) => {
+      const item = record(value);
+      return typeof item?.file === "string" && typeof item.model === "string";
+    };
+    const optionalModel = (value: unknown) => value === undefined || value === null || validModel(value);
     const validProvider =
-      row?.provider === null || (typeof provider?.file === "string" && typeof provider.model === "string");
+      (row?.provider === null || validModel(provider)) &&
+      optionalModel(row?.planner_provider) &&
+      optionalModel(row?.worker_provider);
     if (
       typeof row?.file !== "string" ||
       !row.file.endsWith(".json") ||
@@ -67,7 +74,8 @@ function summarizeFiles(rows: unknown[]) {
       summary.examples++;
     } else {
       summary.regular++;
-      if (row.provider === null) summary.unknownProvider++;
+      // Legacy provider is the resolved worker provider; split-only experiments still resolve it.
+      if (row.provider === null && !validModel(row.worker_provider)) summary.unknownProvider++;
     }
   }
   return { summary, rowErrors };

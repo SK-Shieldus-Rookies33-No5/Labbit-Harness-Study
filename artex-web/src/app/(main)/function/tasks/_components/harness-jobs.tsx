@@ -473,7 +473,11 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
                     <div>
                       <dt className="font-medium inline">프로바이더: </dt>
                       <dd className="inline font-mono">
-                        {selectedJob.provider.file_name ?? selectedJob.provider.source}
+                        {selectedJob.planner_provider &&
+                        selectedJob.worker_provider &&
+                        selectedJob.planner_provider.file_name !== selectedJob.worker_provider.file_name
+                          ? `플래너: ${selectedJob.planner_provider.file_name ?? selectedJob.planner_provider.source} / 워커: ${selectedJob.worker_provider.file_name ?? selectedJob.worker_provider.source}`
+                          : (selectedJob.provider.file_name ?? selectedJob.provider.source)}
                       </dd>
                     </div>
                     {selectedJob.auth_header && (

@@ -28,7 +28,9 @@
 | `budgets` | | `max_rounds`(1–100, `0`이면 `run_s` 시간 제한을 따르는 자동 모드) `max_intents_per_round`(1–50) `max_total_intents` `max_total_steps` `max_total_tool_calls` `min_intent_steps`(0–200) `min_intent_tool_calls`(0–1000) `max_concurrency`(1–16) `max_no_progress_rounds` `stop_on_worker_failure`(bool) `max_planner_steps_per_round`(1–100) `max_planner_tool_calls_per_round`(0–100). 두 `min_intent_*` 값은 각각 `loop.max_steps`·`loop.max_tool_calls` 이하. 생략하면 `RunConstraints` 기본값. 각 한도의 의미·기본값·상호작용은 **[docs/runtime/execution-limits.md](../docs/runtime/execution-limits.md) §1·§4·§5**가 정본이다 |
 | `loop` | | intent별 워커 한도 `max_steps` `max_tool_calls` `repeat_call_limit` `max_truncated_retries` `stop_after_findings` (`LoopLimits`, 정본: [execution-limits §1](../docs/runtime/execution-limits.md)) |
 | `timeouts` | | 시간 예산(초, 단조 시계). `run_s` 실행 전체 · `planner_round_s` 플래너 라운드 1회 · `request_s` 모델 호출 1회 상한 · `finalize_reserve_s` 최종 합성용으로 `run_s`에서 떼어 두는 시간 · `tool_s` 도구 1회 타임아웃 · `run_wait_s` 매니저 대기 한도(초과 시 취소). `run_s`·`planner_round_s`·`request_s`는 `null` 허용. 키별 기본값과 시간 자르기 규칙은 [execution-limits §1·§3](../docs/runtime/execution-limits.md). 관계 검증: `finalize_reserve_s < run_s`, `planner_round_s ≤ run_s`, `request_s ≤ run_s`, `run_wait_s ≥ run_s+1` |
-| `provider_file` | | provider JSON 경로(아래 경로 규칙) |
+| `provider_file` | | 플래너·워커가 함께 쓰는 기본 provider JSON 경로(아래 경로 규칙) |
+| `planner_provider_file` | | 플래너 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
+| `worker_provider_file` | | 워커 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
 | `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 
@@ -48,7 +50,7 @@
 | 설정 | 설정 주체 | 적용 객체와 범위 | 실행·집행 주체 |
 |---|---|---|---|
 | `schema_version`, `name`, `output.dir` | 실험 작성자. 실행자가 CLI의 `--out-dir`로 출력 위치를 지정할 수 있음 | 입력 파일 형식, 실험 이름, 실행별 산출물 디렉터리 | 로더가 형식과 이름을 검증한다. 러너는 실행 ID와 디렉터리를 만들고 유효 설정을 기록한다. |
-| `provider_file` | 실험 작성자가 파일을 고르고 제공자 설정 작성자가 모델·요청 기본값을 정함. 실행자는 `--provider-file`로 파일 선택 가능 | 플래너와 워커의 모델 클라이언트. 기준 파일은 `providers/basalt.json` | 러너가 선택된 제공자 설정을 하네스에 전달하고 모델 클라이언트가 요청을 보낸다. |
+| `provider_file`, `planner_provider_file`, `worker_provider_file` | 실험 작성자가 파일을 고르고 제공자 설정 작성자가 모델·요청 기본값을 정함. 실행자는 `--provider-file`(공통)·`--planner-provider-file`·`--worker-provider-file`로 선택 가능 | 플래너와 워커의 모델 클라이언트(역할별 분리 가능). 기준 파일은 `providers/basalt.json` | 러너가 선택된 제공자 설정을 하네스에 전달하고 모델 클라이언트가 요청을 보낸다. |
 | `objective`, `target` | 실험 작성자 | `ObjectiveSpec`의 점검 목표와 대상 범위 | 러너가 목표에 대상 주소를 채운다. 플래너는 이 목표로 작업을 제안하고, 도구 실행 시 정책 검사가 허용 호스트를 확인한다. |
 | `budgets.max_total_steps`, `max_total_tool_calls` | 실험 작성자 | `RunConstraints`가 적용되는 실행 1건. 모델 25단계, 도구 30회 | `ExplorationEngine`이 최종 판정 1단계를 예약하고 나머지 24단계를 플래너와 워커에 배분한다. 도구 사용량도 실행 전체에서 합산한다. |
 | `budgets.min_intent_steps`, `min_intent_tool_calls` | 실험 작성자 | 도구를 선택한 각 intent의 계획 단계·호출 예산 하한. 기본 8단계·16호출(생략 시 `loop.max_*`를 넘지 않게 낮춤) | 플래너가 더 작은 값을 제안해도 검증 단계에서 하한까지 올린다. 전체 잔여 예산이 부족하면 엔진이 배정량을 줄이거나 작업을 미룬다. |
@@ -56,15 +58,20 @@
 | `max_planner_steps_per_round`, `max_planner_tool_calls_per_round` | 실험 작성자 | 플래너의 `decide()` 한 번에 모델 1회·도구 0회 | 엔진이 남은 예산을 전달하고 `Planner`가 해당 범위에서 모델을 호출한다. |
 | `loop.max_steps`, `loop.max_tool_calls`, `loop.repeat_call_limit` | 실험 작성자가 워커 상한을 설정하고, 플래너가 각 `IntentTask`의 단계·도구 예산을 요청 | 워커 1개가 실행하는 intent 1개. 최대 6단계·10호출, 같은 도구·인자는 세 번째 요청부터 건너뜀 | 플래너가 요청값을 설정 상한 안에서 검증한다. 엔진이 전체 잔여량에 맞춰 배정하고, 워커의 `AgentLoop`가 배정량과 반복 제한을 집행한다. |
 | `timeouts.run_s`, `planner_round_s`, `finalize_reserve_s` | 실험 작성자 | 실행 전체 600초 중 일반 작업 510초, 최종 판정 90초. 계획 결정 1회는 최대 120초 | 엔진이 단계별 마감을 관리한다. 한도로 멈추면 엔진이 `Planner.finalize()`를 호출하고 플래너가 기존 결과로 도구 없이 판정한다. |
-| `timeouts.request_s`, `tool_s` | 실험 작성자. 모델 제공자 설정과 개별 도구 스펙도 적용 | 모델 HTTP 요청 1회에 최대 90초, 도구 호출 1회의 기본값 15초 | `OpenAICompatClient`가 제공자 타임아웃과 남은 시간을 함께 적용한다. `DefaultToolExecutor`는 도구별 타임아웃이 있으면 그 값을 사용하고 남은 시간으로 제한한다. |
+| `timeouts.request_s`, `tool_s` | 실험 작성자. 모델 제공자 설정과 개별 도구 스펙도 적용 | 모델 HTTP 요청 1회에 최대 90초(플래너·워커 공통 상한 하나), 도구 호출 1회의 기본값 15초 | `OpenAICompatClient`가 제공자 타임아웃과 남은 시간을 함께 적용한다. `DefaultToolExecutor`는 도구별 타임아웃이 있으면 그 값을 사용하고 남은 시간으로 제한한다. |
 
 예를 들어 마지막 도구 호출로 점검을 마치면 종료 사유는 `max_total_tool_calls`다. 최종 판정에서 기존 기록으로 목표 달성을 확인하면 `objective_outcome=achieved`(종료 코드 0), 근거가 부족하면 `incomplete`(2)다. 라이브러리 기본값과 다른 종료 사유는 [실행 한도 문서](../docs/runtime/execution-limits.md)에 있다.
 
 ## 경로·우선순위
 
-- JSON 안의 상대 경로(`provider_file`, `output.dir`)는 **JSON 파일이 있는 디렉터리** 기준. CLI `--out-dir`/`--provider-file`은 **CWD** 기준.
+- JSON 안의 상대 경로(`provider_file`, `planner_provider_file`, `worker_provider_file`, `output.dir`)는 **JSON 파일이 있는 디렉터리** 기준. CLI `--out-dir`/`--provider-file`/`--planner-provider-file`/`--worker-provider-file`은 **CWD** 기준.
 - `--out-dir`이 `output.dir`을 덮어쓴다.
-- provider 선택: `--provider-file` > JSON `provider_file` > 환경 `LLM_PROVIDER_FILE`. 아무것도 없으면 `no model provider file selected` 오류(대체 없음).
+- provider 선택은 **역할(플래너 `planner`/워커 `worker`)별**로 한다. 역할 R의 우선순위(레이어 먼저, 레이어 안에서 역할 우선):
+  CLI `--R-provider-file` > CLI `--provider-file` > JSON `R_provider_file` > JSON `provider_file` > 환경 `LLM_R_PROVIDER_FILE` > 환경 `LLM_PROVIDER_FILE`.
+  한 역할만 지정하면 다른 역할은 아래 레이어로 내려간다. CLI `--provider-file`은 JSON의 역할별 필드를 덮어쓴다(`run`은 stderr에 한 줄 알림을 출력). 역할 하나라도 아무것도 없으면 `no model provider file selected` 오류(대체 없음).
+- 플래너와 워커가 서로 다른 provider를 쓰면 API 키도 각 provider JSON의 `api_key_env`로 따로 둘 수 있다(키는 JSON·유효 설정에 쓰지 않는다).
+- `timeouts.request_s`는 두 역할이 공유하는 상한 하나다. 역할별 차이는 provider의 `timeout_s`로 둔다(실제 타임아웃 = min(provider `timeout_s`, `request_s`, 남은 마감)).
+- `profiles/workers/*.json`은 모델 설정을 담지 않는다(능력 계약). 런타임 `WorkerProfile.model`은 워커 모델을 쓴다.
 - `check`는 모델·네트워크·API 키·`.env`를 읽지 않는다.
 
 ## 실행
@@ -99,7 +106,10 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 ## 산출물
 
 `runs/experiments/<name>/<run_id>/` 아래에 `experiment.effective.json`(비밀 없는 유효 설정: provider는 경로·모델 ID만),
-`engine.events.jsonl`, 보고서가 생긴다.
+`engine.events.jsonl`, 보고서가 생긴다. 유효 설정에는 항상 `planner_provider_file`, `worker_provider_file`,
+`provider_selections`(`{planner: {source, file, exists, note, model(run만)}, worker: {...}}`)가 기록된다.
+기존 `provider_file`/`provider_selection`은 worker 항목과 같다. `base_url`·`api_key_env`는 기록하지 않으며,
+`check`는 오프라인이라 `.env`나 provider 파일을 읽지 않는다.
 
 ## 새 실험 추가·재현
 

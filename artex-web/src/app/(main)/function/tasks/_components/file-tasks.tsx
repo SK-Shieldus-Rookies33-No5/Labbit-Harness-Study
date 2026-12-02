@@ -8,7 +8,17 @@ import { harnessJobIdFromFile } from "@/lib/file-task-import";
 type Task = { file: string; error: true } | {
   file: string; name: string; objective: string; target: string;
   provider: { file: string; model: string } | null;
+  planner_provider?: { file: string; model: string } | null;
+  worker_provider?: { file: string; model: string } | null;
 };
+
+function providerLabels(task: Extract<Task, { name: string }>) {
+  const { planner_provider: p, worker_provider: w } = task;
+  if (p && w && p.file !== w.file) {
+    return { model: `플래너 ${p.model} / 워커 ${w.model}`, file: `플래너 ${p.file} / 워커 ${w.file}` };
+  }
+  return { model: task.provider?.model ?? "제공자 미확인", file: task.provider?.file ?? "연결된 providers 파일 없음" };
+}
 
 export function FileTasks({ onImport }: { onImport: (jobId: string) => void }) {
   const [tasks, setTasks] = useState<Task[] | null>(null);
@@ -65,12 +75,12 @@ export function FileTasks({ onImport }: { onImport: (jobId: string) => void }) {
       {tasks?.map((task) => "error" in task
         ? <p key={task.file}>{task.file} · 실험 설정을 읽을 수 없습니다.</p>
         : <details key={task.file} className="rounded-md border p-3">
-            <summary className="cursor-pointer">{task.name} · {task.provider?.model ?? "제공자 미확인"}</summary>
+            <summary className="cursor-pointer">{task.name} · {providerLabels(task).model}</summary>
             <dl className="mt-3 grid gap-1 text-sm">
               <dt>작업 파일</dt><dd>{task.file}</dd>
               <dt>목표</dt><dd>{task.objective}</dd>
               <dt>대상 서버</dt><dd>{task.target}</dd>
-              <dt>모델 제공자 파일</dt><dd>{task.provider?.file ?? "연결된 providers 파일 없음"}</dd>
+              <dt>모델 제공자 파일</dt><dd>{providerLabels(task).file}</dd>
             </dl>
             <Button
               type="button"

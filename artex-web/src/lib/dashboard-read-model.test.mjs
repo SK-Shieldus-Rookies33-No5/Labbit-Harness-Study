@@ -42,6 +42,27 @@ test("file catalog separates examples, unresolved providers on regular files, an
   });
 });
 
+test("split-provider experiments with a resolved worker provider are not unknown", () => {
+  const model = { file: "fixture.json", model: "fixture" };
+  const result = summarizeDashboardSource("files", [
+    {
+      ...file,
+      file: "a.json",
+      provider: model,
+      planner_provider: { ...model, model: "planner" },
+      worker_provider: model,
+    },
+    { ...file, file: "b.json", provider: null, planner_provider: model, worker_provider: model },
+    { ...file, file: "c.json", provider: null, planner_provider: null, worker_provider: null },
+  ]);
+  assert.deepEqual(result, {
+    state: "ready",
+    summary: { source: "files", regular: 3, examples: 0, unknownProvider: 1 },
+    rowErrors: 0,
+    totalMismatch: false,
+  });
+});
+
 test("example suffix matches case and removes exactly one file extension", () => {
   const result = summarizeDashboardSource("files", [
     { ...file, file: "fixture.example.json.json" },

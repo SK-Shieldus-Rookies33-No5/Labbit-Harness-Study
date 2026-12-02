@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from base_harness.app import Harness, RunOutput
-from base_harness.config import HarnessConfig
+from base_harness.config import HarnessConfig, selected_role_provider_file
 from base_harness.errors import HarnessError
 from base_harness.types import ScanRequest, StopReason
 
@@ -29,7 +29,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--provider-file",
         type=Path,
-        help="provider-1 JSON 모델 설정 (LLM_PROVIDER_FILE보다 우선)",
+        help=(
+            "provider-1 JSON 워커 모델 설정 "
+            "(LLM_WORKER_PROVIDER_FILE, LLM_PROVIDER_FILE보다 우선)"
+        ),
     )
     parser.add_argument(
         "--provider-preflight",
@@ -40,9 +43,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if sum((bool(args.task), bool(args.plan), args.provider_preflight)) != 1:
         parser.error("provide exactly one of task, --plan, or --provider-preflight")
     try:
-        config = HarnessConfig.from_env(provider_file=args.provider_file)
+        config = HarnessConfig.from_env(provider_file=args.provider_file, role="worker")
         if args.provider_preflight:
-            _print_provider_preflight(config, args.provider_file)
+            _, selected_by = selected_role_provider_file(
+                "worker", provider_file=args.provider_file
+            )
+            _print_provider_preflight(config, selected_by)
             return EXIT_OK
         if args.plan:
             document = json.loads(args.plan.read_text(encoding="utf-8"))
@@ -59,7 +65,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ):
                     raise ValueError("each request needs nonempty id/check/target/task strings")
                 requests.append(ScanRequest(**item))
-            paths, report = Harness(config).run_scan(requests, out_dir=args.out_dir)
+            with Harness(config) as harness:
+                paths, report = harness.run_scan(requests, out_dir=args.out_dir)
             print(
                 json.dumps(
                     {
@@ -70,7 +77,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             )
             return EXIT_INCOMPLETE if report["summary"]["incomplete"] else EXIT_OK
-        output = Harness(config).run(args.task, out_dir=args.out_dir)
+        with Harness(config) as harness:
+            output = harness.run(args.task, out_dir=args.out_dir)
     except (HarnessError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -78,7 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     return EXIT_OK if output.result.stop_reason is StopReason.COMPLETED else EXIT_INCOMPLETE
 
 
-def _print_provider_preflight(config: HarnessConfig, provider_file: Path | None) -> None:
+def _print_provider_preflight(config: HarnessConfig, selected_by: str) -> None:
     """비밀값을 출력하거나 provider에 연결하지 않고 로컬 계약만 출력한다."""
     model = config.model
     print(
@@ -89,7 +97,7 @@ def _print_provider_preflight(config: HarnessConfig, provider_file: Path | None)
                 "provider": {
                     "source": "provider_json",
                     "provider_file": model.provider_file,
-                    "selected_by": "argument" if provider_file else "LLM_PROVIDER_FILE",
+                    "selected_by": selected_by,
                     "base_url": model.base_url,
                     "model": model.model,
                     "api_key_env": model.api_key_env,

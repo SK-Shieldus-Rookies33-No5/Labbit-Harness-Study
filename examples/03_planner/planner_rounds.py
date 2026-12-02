@@ -7,6 +7,9 @@
   * provider JSON(예: providers/basalt.json) 과 그 `api_key_env` 가 가리키는 환경 변수의 API 키
   * **점검 권한이 있는** 대상 URL (`--target`) 과 허용 호스트
   * provider 선택: `--provider-file` > 환경 변수 `LLM_PROVIDER_FILE` (없으면 ConfigError, 대체 없음)
+    `--provider-file` 을 주면 플래너·워커가 같은 모델을 쓴다. 생략하면 역할별로
+    `LLM_PLANNER_PROVIDER_FILE`/`LLM_WORKER_PROVIDER_FILE` > `LLM_PROVIDER_FILE` 순으로 고른다.
+    실험 JSON 의 `planner_provider_file`/`worker_provider_file` 분리는 `run-plan` 에서 지원한다.
 실행:  uv run python examples/03_planner/planner_rounds.py --target http://127.0.0.1:8000/ \
            --provider-file providers/<name>.json [--max-rounds 4] [--out-dir runs/examples/planner]
 종료 코드: objective achieved 0 · failed 1 · incomplete 2 · cancelled 130

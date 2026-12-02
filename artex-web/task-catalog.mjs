@@ -37,10 +37,21 @@ export async function loadTaskCatalog(base = root) {
         throw new Error("Missing task description");
       }
       // Only match providers already indexed; never open a path supplied by an experiment.
-      const provider = typeof config.provider_file === "string"
-        ? models.get(resolve(experiments, config.provider_file)) : null;
-      tasks.push({ file, name: config.name, objective: config.objective,
-        target: new URL(config.target.base_url).origin, provider: provider ?? null });
+      const pick = (role) => {
+        const ref = typeof role === "string" ? role : config.provider_file;
+        return (typeof ref === "string" ? models.get(resolve(experiments, ref)) : null) ?? null;
+      };
+      const planner = pick(config.planner_provider_file);
+      const worker = pick(config.worker_provider_file);
+      tasks.push({
+        file,
+        name: config.name,
+        objective: config.objective,
+        target: new URL(config.target.base_url).origin,
+        provider: worker,
+        planner_provider: planner,
+        worker_provider: worker,
+      });
     } catch {
       tasks.push({ file, error: true });
     }

@@ -218,3 +218,90 @@ def test_capture_graph_review_closes_its_client(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="review failed"):
         main(["capture-graph-review", str(path), "--provider-file", str(tmp_path / "p.json")])
     assert closed == [True]
+
+
+def _review_with_recorded_client(monkeypatch, tmp_path):
+    """Run capture-graph-review with a recording client class; returns (built, closed, seen)."""
+    import base_harness.capture_graph_review as review_module
+    import base_harness.model as model_module
+
+    built, closed, seen = [], [], []
+
+    class FakeClient:
+        def __init__(self, config, **kwargs):
+            built.append((config, kwargs))
+
+        def close(self):
+            closed.append(True)
+
+    def fake_review(_archive, client, **kwargs):
+        seen.append((client, kwargs))
+        return {"reports": {}}
+
+    monkeypatch.setattr(model_module, "OpenAICompatClient", FakeClient)
+    monkeypatch.setattr(review_module, "review_capture_graph", fake_review)
+    monkeypatch.setattr("base_harness.config.load_dotenv", lambda *a, **k: False)
+    for name in ("LLM_PROVIDER_FILE", "LLM_PLANNER_PROVIDER_FILE", "LLM_WORKER_PROVIDER_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / "run.db"
+    RunDB(path).initialize("sample")
+    return path, built, closed, seen
+
+
+def _provider(tmp_path, name, model, key_env):
+    path = tmp_path / name
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "provider-1",
+                "base_url": "https://api.openai.com/v1",
+                "model": model,
+                "api_key_env": key_env,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_capture_graph_review_uses_planner_provider_without_provider_file_flag(
+    tmp_path, monkeypatch, capsys
+):
+    from base_harness.run_db_cli import main
+
+    path, built, closed, seen = _review_with_recorded_client(monkeypatch, tmp_path)
+    planner = _provider(tmp_path, "planner.json", "planner-model", "KEY_P")
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(planner))
+    monkeypatch.setenv("KEY_P", "planner-key")
+    # The worker selection is irrelevant (and may be broken) for this planner-side review.
+    monkeypatch.setenv("LLM_WORKER_PROVIDER_FILE", str(tmp_path / "missing-worker.json"))
+    assert main(["capture-graph-review", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"reports": {}}
+    ((config, kwargs),) = built
+    assert config.model == "planner-model" and config.api_key == "planner-key"
+    assert "response_format" not in kwargs  # free-text report stage: no JSON format hint
+    assert seen[0][1]["capture_model_exchanges"] is True
+    assert closed == [True]
+
+
+def test_capture_graph_review_provider_file_flag_beats_planner_env(tmp_path, monkeypatch):
+    from base_harness.run_db_cli import main
+
+    path, built, closed, _ = _review_with_recorded_client(monkeypatch, tmp_path)
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("KEY_F", "flag-key")
+    flag = _provider(tmp_path, "flag.json", "flag-model", "KEY_F")
+    assert main(["capture-graph-review", str(path), "--provider-file", str(flag)]) == 0
+    assert built[0][0].model == "flag-model" and closed == [True]
+
+
+def test_capture_graph_review_without_any_provider_selection_is_unavailable(
+    tmp_path, monkeypatch
+):
+    import base_harness.run_db_cli as cli_module
+
+    path, built, closed, _ = _review_with_recorded_client(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        cli_module.main(["capture-graph-review", str(path)])
+    assert raised.value.code == 1
+    assert built == [] and closed == []

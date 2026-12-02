@@ -37,6 +37,7 @@ from base_harness.config import (
     Approval,
     HarnessConfig,
     PolicyConfig,
+    RoleProviderConfigError,
     load_model_config,
     read_experiment_env,
 )
@@ -70,8 +71,11 @@ from base_harness.run_plan import (
     EFFECTIVE_CONFIG_NAME,
     ExperimentConfig,
     apply_auto_criteria,
+    backfill_provider_models,
     effective_config,
+    harness_config_for_selections,
     load_experiment,
+    resolve_provider_selections,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
@@ -666,6 +670,26 @@ def save_provider(
     return _provider_summary(safe_id, doc, validated.api_key_env, validated.max_output_tokens)
 
 
+def _resolve_ui_provider_relpath(
+    providers_dir: Path, exp_root: Path, raw_id: Any, field_name: str
+) -> str | None:
+    """Validate a UI provider id and return its path relative to the experiments root."""
+    if not (isinstance(raw_id, str) and raw_id.strip()):
+        return None
+    safe_pid = _validate_id(raw_id.strip(), _ID_RE, field_name)
+    prov_root = providers_dir.resolve()
+    prov_path = prov_root / f"{safe_pid}.json"
+    if (
+        prov_path.is_symlink()
+        or not prov_path.is_file()
+        or prov_path.parent.resolve() != prov_root
+    ):
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown {field_name}: {safe_pid}"
+        )
+    return os.path.relpath(prov_path, exp_root)
+
+
 def delete_provider(providers_dir: Path, provider_id: str) -> None:
     safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
     root = providers_dir.resolve()
@@ -682,14 +706,24 @@ def public_job_summary(
 ) -> dict[str, Any]:
     """Project an `ExperimentConfig` into a secret-free, host-path-free UI summary."""
     eff = effective_config(cfg)
-    provider_sel = eff.get("provider_selection") or {}
-    provider_file = provider_sel.get("file")
-    provider_id: str | None = None
-    if provider_file and providers_dir is not None:
-        resolved_p = Path(provider_file).resolve()
-        resolved_dir = providers_dir.resolve()
-        if resolved_p.parent == resolved_dir and resolved_p.suffix == ".json":
-            provider_id = resolved_p.stem
+
+    def _declared_id(declared: Path | None) -> str | None:
+        if declared is None or providers_dir is None:
+            return None
+        resolved_p = Path(declared).resolve()
+        if resolved_p.parent == providers_dir.resolve() and resolved_p.suffix == ".json":
+            return resolved_p.stem
+        return None
+
+    def _resolved_summary(role: str) -> dict[str, Any]:
+        source, path = resolved_selections[role]
+        return {
+            "source": source,
+            "file_name": path.name if path else None,
+            "exists": path.is_file() if path else None,
+        }
+
+    resolved_selections = resolve_provider_selections(cfg)
     output_subdir = cfg.output_dir.name if cfg.output_dir else cfg.name
     summary: dict[str, Any] = {
         "job_id": job_id,
@@ -705,12 +739,12 @@ def public_job_summary(
         "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
         "auto_criteria": cfg.auto_criteria,
         "output_subdir": output_subdir,
-        "provider_id": provider_id,
-        "provider": {
-            "source": provider_sel.get("source", "env"),
-            "file_name": Path(provider_file).name if provider_file else None,
-            "exists": provider_sel.get("exists"),
-        },
+        "provider_id": _declared_id(cfg.provider_file),
+        "planner_provider_id": _declared_id(cfg.planner_provider_file),
+        "worker_provider_id": _declared_id(cfg.worker_provider_file),
+        "provider": _resolved_summary("worker"),
+        "planner_provider": _resolved_summary("planner"),
+        "worker_provider": _resolved_summary("worker"),
         "auth_header": (
             {"name": cfg.auth_header.name, "value_env": cfg.auth_header.value_env}
             if cfg.auth_header is not None
@@ -770,6 +804,8 @@ def save_job(
         "loop",
         "timeouts",
         "provider_id",
+        "planner_provider_id",
+        "worker_provider_id",
         "output_subdir",
         "file_download",
         "auth_header",
@@ -808,20 +844,12 @@ def save_job(
         if val is not None:
             doc[key] = val
 
-    raw_provider_id = payload.get("provider_id")
-    if isinstance(raw_provider_id, str) and raw_provider_id.strip():
-        safe_pid = _validate_id(raw_provider_id.strip(), _ID_RE, "provider_id")
-        prov_root = providers_dir.resolve()
-        prov_path = prov_root / f"{safe_pid}.json"
-        if (
-            prov_path.is_symlink()
-            or not prov_path.is_file()
-            or prov_path.parent.resolve() != prov_root
-        ):
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown provider_id: {safe_pid}"
-            )
-        doc["provider_file"] = os.path.relpath(prov_path, exp_root)
+    for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
+        relpath = _resolve_ui_provider_relpath(
+            providers_dir, exp_root, payload.get(field), field
+        )
+        if relpath is not None:
+            doc[field.replace("_id", "_file")] = relpath
 
     raw_out = payload.get("output_subdir")
     if isinstance(raw_out, str) and raw_out.strip():
@@ -1822,13 +1850,18 @@ class UiJobService:
                 base_config = (
                     HarnessConfig()
                     if model is not None
-                    else HarnessConfig.from_env(provider_file=cfg.provider_file)
+                    else harness_config_for_selections(resolve_provider_selections(cfg))
                 )
             except ConfigError as exc:
+                failed_role = (
+                    exc.role if isinstance(exc, RoleProviderConfigError) else None
+                )
                 raise UiJobApiError(
                     HTTPStatus.BAD_REQUEST,
                     "provider_config_error",
-                    "provider configuration is invalid or unavailable",
+                    f"{failed_role} provider configuration is invalid or unavailable"
+                    if failed_role in ("planner", "worker")
+                    else "provider configuration is invalid or unavailable",
                 ) from exc
 
             worker_auth = _prepare_worker_auth(cfg)
@@ -1884,7 +1917,7 @@ class UiJobService:
 
             run_dir = self._out_dir / run_id
             run_dir.mkdir(parents=True, exist_ok=False)
-            record = effective_config(cfg, out_dir=self._out_dir, provider_file=cfg.provider_file)
+            record = effective_config(cfg, out_dir=self._out_dir)
             if auto_criteria:
                 record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
             record["permission_approval"] = (
@@ -1895,7 +1928,7 @@ class UiJobService:
                 else "none"
             )
             if model is None:
-                record["provider_selection"]["model"] = base_config.model.model
+                backfill_provider_models(record, base_config)
             (run_dir / EFFECTIVE_CONFIG_NAME).write_text(
                 json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",

@@ -17,7 +17,7 @@
 | `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
 | [artex-web/](docs/artex-ui.md#전체-artex-ui-시작하기) | 로컬 Artex 대시보드, 작업 추적, 모델 프로필 설정 |
 | [web/](docs/artex-ui.md#실제-하네스-보관본-연결하기) | 실행 목록·보고서·활동·마스킹 트래픽·인텐트 그래프를 보는 조회 전용 UI |
-| `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
+| `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE`/`LLM_PLANNER_PROVIDER_FILE`/`LLM_WORKER_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/runtime/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/runtime/planner.md), [traffic](docs/api/traffic.md), [reporter](docs/api/reporter.md), [server](docs/api/server.md), [adapters](docs/runtime/adapters.md), [backend-example](docs/api/backend-example.md), [day4-integration-contract](docs/engineering/day4-integration-contract.md) |
 
@@ -140,7 +140,7 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 
 모델 설정은 오직 strict `provider-1` JSON 파일에서만 읽는다. `.env`/환경 변수에는
 비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, 그리고 JSON 경로 선택자
-`LLM_PROVIDER_FILE`만 둔다.
+`LLM_PROVIDER_FILE`(공통 기본), `LLM_PLANNER_PROVIDER_FILE`, `LLM_WORKER_PROVIDER_FILE`만 둔다.
 
 | 필드 | 필수 | 기본값/동작 |
 | --- | --- | --- |
@@ -174,6 +174,19 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 2. 환경 변수 `LLM_PROVIDER_FILE`
 3. 둘 다 없으면 오류로 종료한다. 암묵적 기본 provider는 없다.
 
+**플래너/워커 모델 분리**: 역할 R(`planner`/`worker`)마다 선택한다. 우선순위(레이어 먼저, 레이어 안에서 역할 우선):
+CLI `--R-provider-file` > CLI `--provider-file` > 실험 JSON `R_provider_file` > JSON `provider_file` > 환경 `LLM_R_PROVIDER_FILE` > 환경 `LLM_PROVIDER_FILE`.
+한 역할만 지정하면 다른 역할은 아래 레이어로 내려간다.
+
+- `run-plan check/run`: `--provider-file`(공통), `--planner-provider-file`, `--worker-provider-file`. CLI `--provider-file`은 JSON의 역할별 필드를 덮어쓴다(`run`은 stderr 한 줄 알림).
+- `run-worker`: `--provider-file`만 받으며 없으면 `LLM_WORKER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`.
+- `run-db capture-graph-review`: `--provider-file`이 없으면 플래너 역할(`LLM_PLANNER_PROVIDER_FILE` > `LLM_PROVIDER_FILE`).
+- UI 작업: `provider_id` 외에 선택적 `planner_provider_id`/`worker_provider_id`.
+- API 키는 각 provider JSON의 `api_key_env`에서만 읽으므로 플래너와 워커가 서로 다른 키 환경 변수를 쓸 수 있다.
+- `Harness`에 모델을 주입하면 `config.planner_model`은 무시된다. 플래너 엔드포인트가 `https://api.openai.com/v1`이면 플래너 클라이언트에 JSON `response_format` 힌트를 보낸다(플래너 설정 기준).
+- `timeouts.request_s`는 두 역할 공통 상한이고 역할별 차이는 provider `timeout_s`로 둔다.
+- `profiles/workers/*.json`에는 모델 설정이 없다(능력 계약). 런타임 `WorkerProfile.model`은 워커 모델이다.
+
 **상대 경로**는 `.env` 위치가 아니라 프로세스의 현재 작업 디렉터리(CWD) 기준으로 해석한다.
 
 **비밀값 해석**: API 키는 `env[api_key_env]`에서만 읽으며 비었거나 없으면 실행하지
@@ -185,6 +198,9 @@ CWD 기준이 아님), `dotenv_path=`로 파일을 직접 지정할 수 있다. 
 
 ```dotenv
 LLM_PROVIDER_FILE=providers/basalt.json
+# 선택: 역할별 분리
+# LLM_PLANNER_PROVIDER_FILE=providers/openai-gpt-6-luna.json
+# LLM_WORKER_PROVIDER_FILE=providers/basalt.json
 BASALT_API_KEY=<set-locally>
 ```
 
@@ -195,8 +211,8 @@ uv run run-worker --provider-preflight --provider-file providers/basalt.json
 ```
 
 `--provider-preflight`는 네트워크 없는 설정 점검이다. 출력의 `provider.source`는 항상
-`"provider_json"`이고 `provider.provider_file`, `provider.selected_by`(`"argument"` 또는
-`"LLM_PROVIDER_FILE"`)를 포함하며 키는 출력하지 않는다. 설정 오류는 stderr의
+`"provider_json"`이고 `provider.provider_file`, `provider.selected_by`(`"argument"`, `"LLM_WORKER_PROVIDER_FILE"`,
+`"LLM_PROVIDER_FILE"` 중 하나)를 포함하며 키는 출력하지 않는다. 설정 오류는 stderr의
 `error: ...`와 종료 코드 2다. 또한 Tool Calling 요청/응답 wire, JSON object 도구
 인자와 하네스 JSON 보고서, Responses reasoning summary/content의
 `ModelResponse.reasoning` 정규화, `reasoning` 요청 필드의 포함/생략 여부를
@@ -208,7 +224,7 @@ uv run run-worker --provider-preflight --provider-file providers/basalt.json
 명시 선택한다. 예:
 `--provider-file /Users/ctype/workspace/LLMStudy/base-harness/providers/basalt.json`.
 디렉터리 스캔이나 자동 선택은 없으며, 파일은 `--provider-file`/`provider_file`/
-`LLM_PROVIDER_FILE`로 지정했을 때만 쓰인다.
+`LLM_PROVIDER_FILE`(및 역할별 `LLM_PLANNER_PROVIDER_FILE`/`LLM_WORKER_PROVIDER_FILE`)로 지정했을 때만 쓰인다.
 
 **프로젝트 provider 파일** (`providers/`):
 
@@ -219,7 +235,7 @@ uv run run-worker --provider-preflight --provider-file providers/basalt.json
 
 **예시 스크립트·실험**: 모델을 쓰는 `examples/03_planner/planner_rounds.py`와
 `experiment run`은 `--provider-file PATH`를 받는다(플래그 > 설정 JSON `provider_file`(실험만) >
-`LLM_PROVIDER_FILE` > 오류). 프로그램에서 `HarnessConfig()`/`ModelConfig(...)`를 직접 생성하는 방식(테스트,
+`LLM_PROVIDER_FILE` > 오류; 실험은 위 역할별 우선순위). 프로그램에서 `HarnessConfig()`/`ModelConfig(...)`를 직접 생성하는 방식(테스트,
 ScriptedClient)도 그대로 지원한다.
 
 #### 기존 `LLM_*` `.env` 마이그레이션
@@ -614,7 +630,7 @@ SHA-256(UTF-8, Python `surrogatepass`), 원래의 `ToolStatus`, 원인 분류가
 
 기본값은 켜짐이다. 실행 전에 `HARNESS_CAPTURE_MODEL_EXCHANGES=0`을 지정하면 기존 기록을
 보존하고 새 모델 요청과 응답을 기록하지 않는다. Python에서는
-`HarnessConfig(capture_model_exchanges=False)`로 설정한다. 캡처에 실패한 실행은
+`HarnessConfig(capture_model_exchanges=False)`로 설정한다. 키 마스킹은 캡처가 켜져 있는 동안에만 플래너·워커 두 역할의 API 키를 모두 가린다. 캡처에 실패한 실행은
 `model_exchange_capture_failed`로 종료한다.
 캡처가 켜져 있으면 `Harness(model=...)`에 주입한 클라이언트의 전송을 관측할 수 있어야
 한다. 관측할 수 없는 클라이언트는 첫 전송 전에 거부된다. HTTP를 보내지 않는 내장

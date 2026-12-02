@@ -2035,3 +2035,207 @@ def test_start_run_failure_closes_harness_immediately(tmp_path, monkeypatch):
         assert service._harnesses == {}
     finally:
         service.close()
+
+
+_SPLIT_TARGET = {
+    "base_url": "http://127.0.0.1:18080/",
+    "allowed_hosts": ["127.0.0.1:18080"],
+}
+
+
+def _write_provider(providers: Path, name: str, key_env: str, model: str = "m") -> None:
+    providers.mkdir(parents=True, exist_ok=True)
+    (providers / f"{name}.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "provider-1",
+                "base_url": "https://api.example.com/v1",
+                "model": model,
+                "api_key_env": key_env,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _save(service: UiJobService, job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return service.create_job({"job_id": job_id, **payload})
+
+
+def _split_service(tmp_path: Path, *, model_factory=None) -> UiJobService:
+    return UiJobService(
+        experiments_dir=tmp_path / "experiments",
+        providers_dir=tmp_path / "providers",
+        out_dir=tmp_path / "runs",
+        model_factory=model_factory,
+    )
+
+
+def test_t15_split_job_summary_roundtrip_does_not_create_provider_file(tmp_path: Path) -> None:
+    _write_provider(tmp_path / "providers", "planner-p", "UI_T15_KEY")
+    _write_provider(tmp_path / "providers", "worker-p", "UI_T15_KEY")
+    service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
+    try:
+        with UiJobServer(service, port=0) as srv:
+            status, created = _http_json(
+                f"{srv.url}/jobs",
+                method="POST",
+                body={
+                    "job_id": "split-job",
+                    "name": "split-job",
+                    "objective": "Audit {base_url}/",
+                    "target": _SPLIT_TARGET,
+                    "planner_provider_id": "planner-p",
+                    "worker_provider_id": "worker-p",
+                },
+            )
+            assert status == 201
+            assert created["provider_id"] is None
+            assert created["planner_provider_id"] == "planner-p"
+            assert created["worker_provider_id"] == "worker-p"
+            assert created["provider"]["file_name"] == "worker-p.json"
+            assert created["worker_provider"] == created["provider"]
+            assert created["planner_provider"]["file_name"] == "planner-p.json"
+            assert created["planner_provider"]["source"] == "config"
+            path = tmp_path / "experiments" / "split-job.json"
+            before = json.loads(path.read_text(encoding="utf-8"))
+            assert "provider_file" not in before
+            assert before["planner_provider_file"].endswith("planner-p.json")
+            keys = (
+                "name", "objective", "target", "budgets", "loop", "timeouts", "provider_id",
+                "planner_provider_id", "worker_provider_id", "output_subdir", "auto_criteria",
+            )
+            status, _ = _http_json(
+                f"{srv.url}/jobs/split-job",
+                method="PUT",
+                body={key: created[key] for key in keys},
+            )
+            assert status == 200
+            after = json.loads(path.read_text(encoding="utf-8"))
+            assert "provider_file" not in after
+            assert after["planner_provider_file"] == before["planner_provider_file"]
+            assert after["worker_provider_file"] == before["worker_provider_file"]
+    finally:
+        service.close()
+
+
+def test_t16_split_job_uses_job_providers_not_server_role_env(tmp_path, monkeypatch) -> None:
+    _write_provider(tmp_path / "providers", "planner-p", "UI_T16_KEY")
+    _write_provider(tmp_path / "providers", "worker-p", "UI_T16_KEY")
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(tmp_path / "server-env.json"))
+    monkeypatch.setenv("LLM_PROVIDER_FILE", str(tmp_path / "server-shared.json"))
+    service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
+    try:
+        _save(service, 
+            "split-job",
+            {
+                "name": "split-job",
+                "objective": "Audit {base_url}/",
+                "target": _SPLIT_TARGET,
+                "planner_provider_id": "planner-p",
+                "worker_provider_id": "worker-p",
+            },
+        )
+        status, body = service.start_job("alice", "split-job", "req-t16-split-0001")
+        assert status == 201
+        service.wait_run(body["run_id"], timeout_s=5.0)
+        record = json.loads(
+            (tmp_path / "runs" / body["run_id"] / "experiment.effective.json").read_text()
+        )
+        planner = record["provider_selections"]["planner"]
+        assert planner["source"] == "config"
+        assert planner["file"] == str((tmp_path / "providers" / "planner-p.json").resolve())
+        assert record["provider_selection"] == record["provider_selections"]["worker"]
+        assert "server-env" not in json.dumps(record)
+    finally:
+        service.close()
+
+    calls: list[dict] = []
+
+    def fake_from_env(cls, *a, **k):  # noqa: ANN001
+        calls.append(k)
+        raise ui_jobs.ConfigError("stop")
+
+    monkeypatch.setattr(ui_jobs.HarnessConfig, "from_env", classmethod(fake_from_env))
+    real = _split_service(tmp_path)
+    try:
+        with pytest.raises(ui_jobs.UiJobApiError):
+            real.start_job("alice", "split-job", "req-t16-split-0002")
+    finally:
+        real.close()
+    root = (tmp_path / "providers").resolve()
+    assert calls == [
+        {
+            "planner_provider_file": root / "planner-p.json",
+            "worker_provider_file": root / "worker-p.json",
+        }
+    ]
+
+
+def test_t17_planner_provider_failure_message_names_role_only(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("UI_T17_WORKER_KEY", "worker-secret")
+    monkeypatch.delenv("UI_T17_MISSING_PLANNER_KEY", raising=False)
+    _write_provider(tmp_path / "providers", "planner-p", "UI_T17_MISSING_PLANNER_KEY")
+    _write_provider(tmp_path / "providers", "worker-p", "UI_T17_WORKER_KEY")
+    service = _split_service(tmp_path)
+    try:
+        _save(service, 
+            "split-job",
+            {
+                "name": "split-job",
+                "objective": "Audit {base_url}/",
+                "target": _SPLIT_TARGET,
+                "planner_provider_id": "planner-p",
+                "worker_provider_id": "worker-p",
+            },
+        )
+        with pytest.raises(ui_jobs.UiJobApiError) as info:
+            service.start_job("alice", "split-job", "req-t17-split-0001")
+    finally:
+        service.close()
+    assert info.value.code == "provider_config_error"
+    assert info.value.status == 400
+    message = info.value.message
+    assert "planner" in message
+    for hidden in (str(tmp_path), "UI_T17_MISSING_PLANNER_KEY", "LLM_", "planner-p", ".json"):
+        assert hidden not in message
+
+
+@pytest.mark.parametrize("field", ("provider_id", "planner_provider_id", "worker_provider_id"))
+def test_t18_provider_id_fields_share_validation(tmp_path: Path, field: str) -> None:
+    providers = tmp_path / "providers"
+    _write_provider(providers, "good", "UI_T18_KEY")
+    outside = tmp_path / "outside.json"
+    outside.write_text((providers / "good.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (providers / "link.json").symlink_to(outside)
+    service = _split_service(tmp_path)
+    try:
+        for bad in ("../x", "link", "missing"):
+            with pytest.raises(ui_jobs.UiJobApiError) as info:
+                _save(service, 
+                    "job-x",
+                    {
+                        "name": "job-x",
+                        "objective": "Audit {base_url}/",
+                        "target": _SPLIT_TARGET,
+                        field: bad,
+                    },
+                )
+            assert info.value.status == 400
+            assert not (tmp_path / "experiments" / "job-x.json").exists()
+        _save(service, 
+            "job-x",
+            {
+                "name": "job-x",
+                "objective": "Audit {base_url}/",
+                "target": _SPLIT_TARGET,
+                field: "good",
+                "worker_provider_id" if field != "worker_provider_id" else "provider_id": "",
+            },
+        )
+        saved = json.loads((tmp_path / "experiments" / "job-x.json").read_text())
+        assert list(k for k in saved if k.endswith("provider_file")) == [
+            field.replace("_id", "_file")
+        ]
+    finally:
+        service.close()
