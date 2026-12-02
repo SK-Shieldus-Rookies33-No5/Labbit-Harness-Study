@@ -37,6 +37,9 @@ _VERIFIER_EVIDENCE_FIELDS = {
     "xss_verify_stored_generic": (
         "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id",
     ),
+    "xss_verify_stored": (
+        "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id",
+    ),
 }
 _INPUT_LOCATIONS = {"query", "fragment_query", "form_body", "json_body"}
 
@@ -166,6 +169,11 @@ def _verified_input_identity(
     name, arguments = matches[0]
     if name == "xss_verify_stored_generic":
         source = _stored_input_identity(events, arguments)
+    elif name == "xss_verify_stored":
+        # This verifier accepts only the account nickname JSON POST chain.
+        # Use the existing stored input fingerprint family for the same sink.
+        source = ("POST", "json_body", "nickname")
+        name = "xss_verify_stored_generic"
     else:
         location, parameter = arguments.get("input_location"), arguments.get("parameter")
         if location is None and name == "xss_verify_reflected":

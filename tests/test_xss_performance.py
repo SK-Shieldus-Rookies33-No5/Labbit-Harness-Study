@@ -357,6 +357,58 @@ def test_stored_identity_requires_a_matching_probe_plan():
     assert xss_performance._verified_input_identity(finding, events) is None
 
 
+def test_nickname_stored_identity_requires_exact_successful_verifier_evidence():
+    finding = Finding(
+        check="stored_xss", verdict=Verdict.FAIL, title="XSS",
+        target="https://site.test/display", rationale="observed",
+        evidence=tuple(
+            EvidenceRef(call_id) for call_id in ("baseline", "write", "read", "browser")
+        ),
+    )
+    arguments = {
+        "baseline_call_id": "baseline", "write_call_id": "write",
+        "read_call_id": "read", "observation_call_id": "browser",
+    }
+    events = [
+        {"event": "tool_call", "data": {
+            "call_id": "verify", "name": "xss_verify_stored", "arguments": arguments,
+        }},
+        {"event": "tool_result", "data": {
+            "call_id": "verify", "name": "xss_verify_stored", "status": "ok",
+        }},
+    ]
+    assert xss_performance._verified_input_identity(finding, events) == (
+        "xss_verify_stored_generic", "POST", "json_body", "nickname",
+    )
+    generic_arguments = {**arguments, "probe_id": "__xss_probe_123456789012"}
+    generic_events = [
+        {"event": "tool_call", "data": {
+            "call_id": "generic-verify", "name": "xss_verify_stored_generic",
+            "arguments": generic_arguments,
+        }},
+        {"event": "tool_result", "data": {
+            "call_id": "generic-verify", "name": "xss_verify_stored_generic", "status": "ok",
+        }},
+        {"event": "tool_result", "data": {
+            "call_id": "plan", "name": "xss_probe_plan", "status": "ok",
+            "content": json.dumps({
+                "mode": "stored", "source_call_id": "baseline",
+                "input": {"method": "POST", "location": "json_body", "parameter": "nickname"},
+                "probes": [{"probe_id": "__xss_probe_123456789012"}],
+            }),
+        }},
+    ]
+    assert xss_performance._verified_input_identity(finding, generic_events) == (
+        xss_performance._verified_input_identity(finding, events)
+    )
+
+    events[0]["data"]["arguments"] = {**arguments, "read_call_id": "other-read"}
+    assert xss_performance._verified_input_identity(finding, events) is None
+    events[0]["data"]["arguments"] = arguments
+    events[1]["data"]["status"] = "error"
+    assert xss_performance._verified_input_identity(finding, events) is None
+
+
 def test_unlinked_definite_is_counted_as_review_not_validated(tmp_path, monkeypatch):
     result = _result(
         tmp_path, [_finding(Verdict.FAIL), _finding(Verdict.PASS, "XSS_BROWSER_SAFE_RENDER")]

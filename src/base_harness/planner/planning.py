@@ -1647,7 +1647,7 @@ class Planner:
             error_cls=PlannerError,
             snapshot=self.snapshot,
         )
-        issue = xss_workflow_issue(normalized_spec, decision)
+        issue = xss_workflow_issue(normalized_spec, decision, state=normalized_state)
         if issue is not None:
             _, reason, detail = issue
             raise XssWorkflowPlanError(f"{reason}: {detail}")

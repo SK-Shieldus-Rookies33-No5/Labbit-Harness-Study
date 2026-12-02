@@ -1,4 +1,4 @@
-"""Preflight the minimum same-worker reflected/DOM XSS verification chain.
+"""Preflight the minimum same-worker XSS verification chain.
 
 This checks plans and aggregate fitting; it never enlarges a permission or a budget.
 Discovery-only workers remain valid with a single approved GET.
@@ -7,17 +7,21 @@ Discovery-only workers remain valid with a single approved GET.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from base_harness.types import ExplorationState, IntentTask, ObjectiveSpec, PlannerDecision
 
 _VERIFICATION_TOOLS = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_verify_reflected",
     "xss_verify_dom", "xss_browser_observe_stored_generic",
-    "xss_verify_stored_generic",
+    "xss_verify_stored_generic", "xss_browser_observe", "xss_verify_stored",
 })
 _REQUIRED_TOOLS = frozenset({"http_request", "xss_probe_plan", "xss_browser_probe"})
 _VERIFIERS = frozenset({"xss_verify_reflected", "xss_verify_dom"})
+_REFLECTED_DOM_PROOF_TOOLS = frozenset({
+    "xss_browser_probe", "xss_browser_probe_post", "xss_verify_reflected",
+    "xss_verify_dom", "xss_send_marker_post", "xss_send_planned_post",
+})
 MIN_XSS_STEPS = 6  # marker, plan, probe, browser, verifier, final response
 MIN_XSS_TOOL_CALLS = 5
 MIN_POST_XSS_STEPS = 7
@@ -25,17 +29,76 @@ MIN_POST_XSS_TOOL_CALLS = 6
 
 
 def _same_get_path(request_url: str, target: str) -> bool:
-    request = urlsplit(request_url)
-    selected = urlsplit(target)
+    if not _same_origin_queryless(request_url, target):
+        return False
+    return urlsplit(request_url).path == urlsplit(target).path
+
+
+def _http_origin(value: str) -> tuple[str, str, int] | None:
+    try:
+        url = urlsplit(value)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or "*" in url.netloc
+            or url.username is not None
+            or url.password is not None
+            or url.port == 0
+        ):
+            return None
+        return url.scheme, url.hostname.lower(), url.port or (
+            443 if url.scheme == "https" else 80
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _same_origin(left: str, right: str) -> bool:
+    origin = _http_origin(left)
+    return origin is not None and origin == _http_origin(right)
+
+
+def _same_origin_queryless(request_url: str, target: str) -> bool:
+    try:
+        request = urlsplit(request_url)
+    except (TypeError, ValueError):
+        return False
     return bool(
-        request.scheme in {"http", "https"}
-        and request.netloc
+        _same_origin(request_url, target)
         and not request.query
         and not request.fragment
-        and request.scheme == selected.scheme
-        and request.netloc == selected.netloc
-        and request.path == selected.path
+        and "*" not in request.path
     )
+
+
+def _post_approval_matches(request_url: str, candidate_url: str) -> bool:
+    try:
+        candidate = urlsplit(candidate_url)
+    except (TypeError, ValueError):
+        return False
+    if candidate.query:
+        return (
+            _same_origin(request_url, candidate_url)
+            and request_url == candidate_url
+            and "*" not in request_url
+            and not candidate.fragment
+        )
+    return _same_get_path(request_url, candidate_url)
+
+
+def _nickname_read_url(write_url: str) -> str | None:
+    write = urlsplit(write_url)
+    route = write.path.rstrip("/").rsplit("/", 2)
+    if (
+        write.scheme not in {"http", "https"}
+        or not write.netloc
+        or write.fragment
+        or len(route) != 3
+        or not route[1]
+        or route[2] != "nickname"
+    ):
+        return None
+    return urlunsplit((write.scheme, write.netloc, route[0] or "/", "", ""))
 
 
 def xss_workflow_issue(
@@ -63,13 +126,35 @@ def xss_workflow_issue(
                 if value.candidate_id == original.candidate_id
             ), None,
         ) if state is not None and original.candidate_id else None
+        nickname_stored = bool(selected.intersection({
+            "xss_browser_observe", "xss_verify_stored",
+        }))
+        generic_stored = bool(selected.intersection({
+            "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
+        }))
+        if nickname_stored and generic_stored:
+            return original.id, "xss_workflow_plan", (
+                "Use one stored XSS observer and verifier chain per worker."
+            )
+        if (nickname_stored or generic_stored) and selected.intersection(
+            _REFLECTED_DOM_PROOF_TOOLS
+        ):
+            return original.id, "xss_workflow_plan", (
+                "Use separate workers for stored and reflected/DOM XSS proof chains."
+            )
         post_intent = (
             candidate is not None and candidate.method == "POST"
             or bool(selected.intersection({
                 "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
             }))
+            or nickname_stored
+            or (generic_stored and "http_send" in selected)
         )
         if post_intent:
+            if candidate is not None and candidate.method != "POST":
+                return original.id, "xss_post_surface_unsupported", (
+                    "POST XSS verification requires an observed POST input."
+                )
             if candidate is not None and candidate.location not in {"form_body", "json_body"}:
                 return original.id, "xss_post_surface_unsupported", (
                     "POST XSS verification requires an observed form or JSON body input."
@@ -78,9 +163,29 @@ def xss_workflow_issue(
                 return original.id, "xss_post_dom_unlinked", (
                     "A POST response alone does not prove a DOM source-to-sink path."
                 )
-            stored = "xss_verify_stored_generic" in selected
+            if nickname_stored and candidate is not None and (
+                candidate.location != "json_body" or candidate.parameter != "nickname"
+            ):
+                return original.id, "xss_post_surface_unsupported", (
+                    "Stored nickname verification requires the observed nickname JSON field."
+                )
+            stored = nickname_stored or generic_stored
+            if stored and candidate is not None and original.target and not _same_origin(
+                candidate.url, original.target
+            ):
+                return original.id, "xss_workflow_plan", (
+                    "Stored XSS write and display paths must share an origin."
+                )
+            if not stored and candidate is not None and "?" in candidate.url:
+                return original.id, "xss_post_surface_unsupported", (
+                    "Reflected POST proof tools require a queryless submit URL."
+                )
             form_marker = "xss_send_marker_post" in selected
-            if stored:
+            if nickname_stored:
+                required = {
+                    "http_request", "http_send", "xss_browser_observe", "xss_verify_stored",
+                }
+            elif generic_stored:
                 required = {
                     "http_request", "http_send", "xss_probe_plan",
                     "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
@@ -104,19 +209,33 @@ def xss_workflow_issue(
                     "and verifier chain."
                 )
             item = original if fitted is None else fitted.get(original.id)
-            min_steps = MIN_POST_XSS_STEPS + int(form_marker and not stored)
-            min_calls = MIN_POST_XSS_TOOL_CALLS + int(form_marker and not stored)
+            min_steps = (MIN_XSS_STEPS if nickname_stored else MIN_POST_XSS_STEPS)
+            min_calls = (MIN_XSS_TOOL_CALLS if nickname_stored else MIN_POST_XSS_TOOL_CALLS)
+            min_steps += int(form_marker and not stored)
+            min_calls += int(form_marker and not stored)
             if item is None or item.max_steps < min_steps or item.max_tool_calls < min_calls:
                 return original.id, "xss_workflow_budget", (
                     f"POST XSS verification needs {min_steps} steps and {min_calls} "
                     "tool calls in one worker."
                 )
-            permissions = [
-                request for index, request in enumerate(decision.permission_requests)
-                if original.id in decision.permission_intents.get(index, ())
+            write_target = candidate.url if candidate is not None else original.target
+            post_indexes = [
+                index for index, request in enumerate(decision.permission_requests)
+                if decision.permission_intents.get(index, ()) == (original.id,)
                 and request.get("method") == "POST"
-                and request.get("max_calls") == 1
-                and _same_get_path(request.get("url", ""), original.target)
+                and type(request.get("max_calls")) is int
+                and request["max_calls"] == 1
+                and (
+                    _post_approval_matches(request.get("url", ""), write_target)
+                    if candidate is not None or not stored
+                    else _same_origin_queryless(
+                        request.get("url", ""), original.target or request.get("url", "")
+                    )
+                )
+            ]
+            permissions = [decision.permission_requests[index] for index in post_indexes]
+            write_permissions = [
+                request for request in permissions if request.get("tool") == "http_send"
             ]
             required_post = (
                 {"http_send": 1} if stored
@@ -134,34 +253,59 @@ def xss_workflow_issue(
                     "Each POST send and browser navigation needs its own mapped one-call "
                     "approval for the exact path."
                 )
-            if form_marker and not stored and not any(
-                request.get("tool") == "http_request"
-                and request.get("method") == "GET"
-                and type(request.get("max_calls")) is int
-                and request["max_calls"] >= 1
-                and original.id in decision.permission_intents.get(index, ())
-                for index, request in enumerate(decision.permission_requests)
-            ):
-                return original.id, "xss_post_form_source_missing", (
-                    "An observed HTML form needs one approved source GET in the same worker."
+            if stored and candidate is None and len(write_permissions) != 1:
+                return original.id, "xss_workflow_plan", (
+                    "Stored verification without a selected input candidate needs "
+                    "exactly one mapped POST write path."
                 )
-            if stored and not any(
-                request.get("tool") == "http_request"
-                and request.get("method") == "GET"
-                and type(request.get("max_calls")) is int
-                and request["max_calls"] >= 2
-                and original.id in decision.permission_intents.get(index, ())
-                for index, request in enumerate(decision.permission_requests)
-            ):
-                return original.id, "xss_stored_read_unapproved", (
-                    "Stored POST verification needs approved baseline and follow-up "
-                    "GET reads of the display path."
+            stored_origin = original.target or (
+                candidate.url if candidate is not None else write_permissions[0].get("url", "")
+            ) if stored else ""
+            if form_marker and not stored:
+                source_indexes = tuple(
+                    index for index, request in enumerate(decision.permission_requests)
+                    if request.get("tool") == "http_request"
+                    and request.get("method") == "GET"
+                    and type(request.get("max_calls")) is int
+                    and request["max_calls"] >= 1
+                    and decision.permission_intents.get(index, ()) == (original.id,)
+                    and _same_origin_queryless(
+                        request.get("url", ""),
+                        candidate.url if candidate is not None else original.target,
+                    )
                 )
+                if not source_indexes:
+                    return original.id, "xss_post_form_source_missing", (
+                        "An observed HTML form needs one approved source GET in the same worker."
+                    )
+            if stored:
+                read_urls = {
+                    read_url for write in permissions if write.get("tool") == "http_send"
+                    if (read_url := _nickname_read_url(write.get("url", ""))) is not None
+                } if nickname_stored else set()
+                read_indexes = tuple(
+                    index for index, request in enumerate(decision.permission_requests)
+                    if request.get("tool") == "http_request"
+                    and request.get("method") == "GET"
+                    and type(request.get("max_calls")) is int
+                    and request["max_calls"] >= 2
+                    and decision.permission_intents.get(index, ()) == (original.id,)
+                    and _same_origin_queryless(request.get("url", ""), stored_origin)
+                    and (
+                        not nickname_stored or any(
+                            _same_get_path(request.get("url", ""), read_url)
+                            for read_url in read_urls
+                        )
+                    )
+                )
+                if not read_indexes:
+                    return original.id, "xss_stored_read_unapproved", (
+                        "Stored POST verification needs approved baseline and follow-up "
+                        "GET reads of the same source path."
+                    )
             continue
-        if selected.intersection({
-            "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
-        }):
-            # The existing stored GET path has its own exact write/read guard.
+        if generic_stored:
+            # Existing stored GET writes use a separate exact write/read guard.
             continue
         if not _REQUIRED_TOOLS.issubset(selected) or not selected.intersection(_VERIFIERS):
             return (
@@ -185,16 +329,16 @@ def xss_workflow_issue(
                 f"{MIN_XSS_TOOL_CALLS} tool calls; fitted {item.max_steps} steps and "
                 f"{item.max_tool_calls} calls",
             )
-        approved = any(
-            request.get("tool") == "http_request"
+        approved_indexes = tuple(
+            index for index, request in enumerate(decision.permission_requests)
+            if request.get("tool") == "http_request"
             and request.get("method") == "GET"
             and type(request.get("max_calls")) is int
             and request["max_calls"] >= 2
-            and original.id in decision.permission_intents.get(index, ())
+            and decision.permission_intents.get(index, ()) == (original.id,)
             and _same_get_path(request.get("url", ""), original.target)
-            for index, request in enumerate(decision.permission_requests)
         )
-        if not approved:
+        if not approved_indexes:
             return (
                 original.id,
                 "xss_workflow_plan",

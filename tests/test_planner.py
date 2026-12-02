@@ -1446,6 +1446,46 @@ def test_xss_proof_intent_selects_specialist_profile():
     assert discovery.intents[0].profile_id == "general"
 
 
+def test_xss_stored_post_parser_checks_observed_candidate_write_path():
+    names = (
+        "http_request", "http_send", "xss_probe_plan",
+        "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
+    )
+    registry = ToolRegistry()
+    registry.register_all(
+        ToolSpec(name, name, {"type": "object"}, lambda _a, _c: "ok")
+        for name in names
+    )
+    plan = Planner(ScriptedClient([]), registry)
+    candidate = XssInputCandidate(
+        candidate_id="post-q", method="POST", url="https://site.test/profile/save",
+        location="form_body", parameter="q", requires_approval=True,
+    )
+    state = ExplorationState(run_id="run", input_candidates=(candidate,))
+    spec = ObjectiveSpec("Check stored XSS", metadata={"goal_kind": "xss_execution"})
+    payload = {
+        "action": "continue", "summary": "check one stored input",
+        "intents": [task(
+            id="stored", tools=list(names), profile_id="xss_proof",
+            candidate_id=candidate.candidate_id, target="https://site.test/ui/profile",
+            max_steps=7, max_tool_calls=6,
+        )],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://site.test/profile", "max_calls": 2},
+            {"tool": "http_send", "method": "POST",
+             "url": candidate.url, "max_calls": 1},
+        ],
+        "permission_intents": {"0": ["stored"], "1": ["stored"]},
+    }
+    assert plan.parse_decision(spec, json.dumps(payload), state).intents[0].candidate_id == (
+        candidate.candidate_id
+    )
+    payload["permission_requests"][1]["url"] = "https://site.test/other/save"
+    with pytest.raises(PlannerError, match="xss_post_approval_missing"):
+        plan.parse_decision(spec, json.dumps(payload), state)
+
+
 def test_xss_proof_task_selects_specialist_profile():
     registry = ToolRegistry()
     registry.register(ToolSpec(
