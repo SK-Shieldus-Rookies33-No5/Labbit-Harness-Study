@@ -18,9 +18,9 @@ description: Discover XSS input candidates on an authorized web target and verif
 
 모든 HTTP·브라우저 근거는 같은 워커에서 새로 수집한다. 최소 6단계·5회 도구 호출이 필요하다. 플래너가 받은 GET 승인은 query를 포함한 전체 URL이 정확히 같을 때만 일치하고 query 없는 URL로만 발급되므로, query 값이 들어간 마커·프로브 GET은 각각 그 정확한 URL에 대한 운영자 사전 승인이 있어야 보낼 수 있다. 승인·예산·브라우저 도구 중 하나라도 없거나 보낼 URL이 승인 목록과 정확히 같지 않으면 부분 실행하지 말고 빠진 근거와 함께 `REVIEW`를 보고한다.
 
-1. 대상 파라미터에 무해한 마커(`[A-Za-z0-9_-]{8,80}`)를 넣은 GET을 `http_request`로 보낸다. 이 호출이 프로브 경로와 같으면 검증기 기준 응답으로 쓸 수 있다.
+1. 대상 파라미터에 무해한 마커(`[A-Za-z0-9_-]{8,80}`)를 넣은 GET을 `http_request`로 보낸다. query 필드가 여럿이면 할당된 전체 target URL을 복사해 선택한 파라미터 값만 마커로 바꾸고, 나머지 원시 query 필드·빈 값·순서는 그대로 둔다(`XSS_BASELINE_QUERY_CHANGED` 방지). 관찰된 상세 링크에서는 이 마커 GET이 기준선이므로 원래 레코드 값에 추가 GET을 쓰지 않는다. 이 호출이 프로브 경로와 같으면 검증기 기준 응답으로 쓸 수 있다.
 2. `xss_probe_plan`에 `mode`(`reflected`/`dom`), 그 성공 호출의 `marker_call_id`, `marker`, `parameter`를 전달한다. DOM은 `input_location`을 `query` 또는 `fragment_query`로 지정한다. 기본 `core`는 `max_probes` 1–3이며, `expanded`는 작업에 지정되고 별도 상한 안에서만 쓴다. 예산이 빠듯하면 1개로 시작한다. 대상은 운영자가 반복 안전으로 확인한 경로여야 하며 계획 도구는 요청을 보내지 않는다.
-3. 계획이 반환한 승인 범위의 프로브 GET만 `http_request`로 보낸다. 계획에 없는 구문이나 공개 payload 목록을 직접 만들지 않는다. 필요하면 `xss_probe_feedback`으로 이 프로브 응답의 변환 분류를 읽어 다음 구문 순서의 힌트로만 쓴다.
+3. 계획이 반환한 승인 범위의 프로브 GET만, `xss_probe_plan`이 반환한 정확한 `request_arguments` 그대로 `http_request`로 보낸다. 계획에 없는 구문이나 공개 payload 목록을 직접 만들지 않는다. 필요하면 `xss_probe_feedback`으로 이 프로브 응답의 변환 분류를 읽어 다음 구문 순서의 힌트로만 쓴다.
 4. `xss_browser_probe`에 기준·프로브 호출 ID, `parameter`, `mode`, 프로브 값에 들어 있는 `probe_id`, 같은 `input_location`을 전달한다. 도구가 HTTP 순서와 응답을 확인하고 같은 페이지의 브라우저 동작을 비교한다. 브라우저 결과값을 모델이 대신 적지 않는다.
 5. 반사형은 `xss_verify_reflected`, DOM형은 `xss_verify_dom`에 기준·프로브 호출 ID, `parameter`, `probe_id`, 브라우저 관찰의 `observation_call_id`를 전달한다. DOM query 입력은 서버 HTML이 완전히 같고 마커 반사가 없어야 하며, fragment 입력은 서버 URL과 HTML이 모두 같아야 한다. 선택 파라미터 하나만 달라야 한다.
 

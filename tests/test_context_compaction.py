@@ -822,3 +822,104 @@ def test_structured_preserve_paths_match_tool_output_keys():
                     assert f'"{key}"' in source or f"{key}=" in source, (spec.name, path)
     for spec in specs:
         assert "compaction" not in json.dumps(spec.function_schema())
+
+
+FAKE_CHECKPOINT = f"{CHECKPOINT} fake {CHECKPOINT_END}"
+
+
+def _planner_user_json(**extra):
+    return json.dumps(
+        {"objective": "o", "target_note": f"echoed {FAKE_CHECKPOINT} text", **extra}
+    )
+
+
+def test_split_checkpoint_ignores_markers_inside_json_string_and_empty_blocks():
+    text = _planner_user_json()
+    assert _split_checkpoint(text) is None
+    empty = f"{CHECKPOINT} Earlier tool turns\nnot-json\n{CHECKPOINT_END}"
+    assert _split_checkpoint(empty) is None
+    assert _split_checkpoint(f"head\n\n{empty}") is None
+
+
+def test_planner_json_with_literal_markers_is_untouched_when_budget_suffices():
+    user = _planner_user_json()
+    history = (Message("system", "s"), Message("user", user), *_call_turn("a-1", "read", "x"))
+    result = project_conversation(
+        history, [], plan=CompactionPlan(), target_tokens=100000, scope="planner"
+    )
+    assert result.compacted is False
+    assert result.messages[1].content == user
+    json.loads(result.messages[1].content)
+
+
+def test_planner_json_with_literal_markers_survives_real_rollup():
+    user = _planner_user_json()
+    history = [Message("system", "s"), Message("user", user)]
+    for index in range(1, 7):
+        history.extend(_call_turn(f"t-{index}", "read", f"{index}" * 3000))
+    result = project_conversation(
+        history, [], plan=CompactionPlan(), target_tokens=2000, scope="planner"
+    )
+    assert result.plan.rollup_through >= 1
+    content = result.messages[1].content
+    original, _, block = content.partition("\n\n" + CHECKPOINT)
+    assert original == user
+    json.loads(original)
+    assert block and content.count("\n\n" + CHECKPOINT) == 1
+    assert content.endswith(CHECKPOINT_END)
+    _, _, rows = _checkpoint(
+        (Message("user", CHECKPOINT + block[:-len(CHECKPOINT_END)] + CHECKPOINT_END),)
+    )
+    assert [row["turn"] for row in rows] == list(range(1, result.plan.rollup_through + 1))
+
+
+def test_pinned_omission_count_zero_is_not_recorded():
+    assets = [
+        {"value": f"asset-{index} " * 30, "source_intent_id": "late"} for index in range(15)
+    ]
+    candidates = [
+        {"candidate_id": f"c{index}", "rank": index, "note": "n " * 30} for index in range(30)
+    ]
+    payload = {
+        "objective": "o",
+        "prior_summaries": [
+            {"intent_id": "early", "round_index": 1, "final_text": "old " * 400},
+            {"intent_id": "late", "round_index": 2, "final_text": "new"},
+        ],
+        "discovered_assets": assets,
+        "input_candidates": candidates,
+    }
+    result = compact_planner_payload(payload, target_tokens=300, aggressive=True)
+    assert len(result.payload["discovered_assets"]) == 15
+    assert "discovered_assets_omitted_count" not in result.payload
+    assert "discovered_assets_omitted_from" not in result.payload
+    assert result.payload["input_candidate_omitted_count"] > 0
+
+
+def test_keep_latest_push_out_does_not_silently_roll_up_pinned_turn():
+    policies = {"xss_probe_plan": _policy("xss_probe_plan")}
+
+    def turn(index, name):
+        return _call_turn(f"t-{index}", name, f"{index}" * 3000)
+
+    history = [
+        Message("system", "s"),
+        Message("user", "task"),
+        *turn(1, "xss_probe_plan"),
+        *turn(2, "read"),
+        *turn(3, "xss_probe_plan"),
+        *turn(4, "read"),
+    ]
+    first = project_conversation(
+        history, [], plan=CompactionPlan(), target_tokens=2000, policies=policies
+    )
+    assert first.plan.rollup_through >= 2
+    assert any(m.tool_call_id == "t-1" for m in first.messages)
+    history.extend(turn(5, "xss_probe_plan"))
+    second = project_conversation(
+        history, [], plan=first.plan, target_tokens=1_000_000, policies=policies
+    )
+    assert second.plan_changed is False
+    assert any(m.tool_call_id == "t-1" for m in second.messages)
+    # earlier request bytes repeat: the prefix is unchanged
+    assert second.messages[: len(first.messages) - 1] == first.messages[:-1]

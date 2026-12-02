@@ -176,6 +176,9 @@ class CompactionPlan:
     condense_through: int = 0
     trim_through: int = 0
     release_through: int = 0  # protected (pinned/structured) turns <= this may roll up
+    # Protected ordinals frozen when the plan first rolled up: a later turn pushing them out
+    # of `keep_latest` must not silently roll them up (prefix bytes stay stable).
+    pinned_ordinals: tuple[int, ...] = ()
 
     def tighten(self, **changes: Any) -> CompactionPlan:
         merged = replace(self, **changes)
@@ -187,6 +190,9 @@ class CompactionPlan:
             condense_through=max(self.condense_through, merged.condense_through),
             trim_through=max(self.trim_through, merged.trim_through),
             release_through=max(self.release_through, merged.release_through),
+            pinned_ordinals=tuple(
+                sorted(set(self.pinned_ordinals) | set(merged.pinned_ordinals))
+            ),
         )
 
 
@@ -551,15 +557,23 @@ def _split_checkpoint(text: str) -> tuple[str, list[dict[str, Any]], str] | None
     if text.startswith(_LEGACY_SUMMARY_HEADER):
         lines, before, after = text.splitlines()[1:], "", ""
     else:
-        start = text.find(_CHECKPOINT_HEADER)
-        if start < 0:
+        # Paragraph-anchored: literal markers inside quoted JSON strings (target-derived
+        # text) are never a checkpoint. The trailing block is preferred.
+        paragraphs = text.split("\n\n")
+        index = next(
+            (
+                i
+                for i in range(len(paragraphs) - 1, -1, -1)
+                if paragraphs[i].startswith(_CHECKPOINT_HEADER + " Earlier tool turns")
+                and paragraphs[i].endswith(_CHECKPOINT_END)
+            ),
+            -1,
+        )
+        if index < 0:
             return None
-        end = text.find(_CHECKPOINT_END, start)
-        if end < 0:
-            return None
-        lines = text[start:end].splitlines()[1:]
-        before = text[:start].removesuffix("\n\n")
-        after = text[end + len(_CHECKPOINT_END) :].removeprefix("\n\n")
+        lines = paragraphs[index].splitlines()[1:-1]
+        before = "\n\n".join(paragraphs[:index])
+        after = "\n\n".join(paragraphs[index + 1 :])
     rows = []
     for line in lines:
         try:
@@ -568,6 +582,8 @@ def _split_checkpoint(text: str) -> tuple[str, list[dict[str, Any]], str] | None
             continue
         if _valid_checkpoint_row(row):
             rows.append(row)
+    if not rows:
+        return None
     return before, rows, after
 
 
@@ -708,7 +724,10 @@ def _protected_indices(conversation: _Conversation, plan: CompactionPlan) -> fro
         indices.update(conversation.pairs[-1].span)
     for turn in conversation.turns:
         if (
-            turn.ordinal in conversation.policy_protected
+            (
+                turn.ordinal in conversation.policy_protected
+                or turn.ordinal in plan.pinned_ordinals
+            )
             and turn.ordinal > plan.release_through
         ):
             indices.update(turn.span)
@@ -865,6 +884,9 @@ def _escalate(
     """
 
     def build(plan: CompactionPlan, strategy: str) -> _Candidate:
+        if plan != base and plan.rollup_through:
+            # Freeze today's protected turns so later appends cannot silently unprotect them.
+            plan = plan.tighten(pinned_ordinals=tuple(sorted(conversation.policy_protected)))
         projection = _project(conversation, plan)
         return _Candidate(
             plan,
@@ -909,7 +931,9 @@ def _escalate(
         rollable = [
             ordinal
             for ordinal in historical
-            if ordinal > best.plan.rollup_through and ordinal not in conversation.policy_protected
+            if ordinal > best.plan.rollup_through
+            and ordinal not in conversation.policy_protected
+            and ordinal not in best.plan.pinned_ordinals
         ]
         if needs() and rollable:
             # Roll up the oldest turns first: find the smallest prefix that meets the
@@ -939,7 +963,9 @@ def _escalate(
     for ordinal in historical:
         if not needs():
             break
-        if ordinal in conversation.policy_protected and ordinal > best.plan.release_through:
+        if (
+            ordinal in conversation.policy_protected or ordinal in best.plan.pinned_ordinals
+        ) and ordinal > best.plan.release_through:
             consider(
                 best.plan.tighten(release_through=ordinal, rollup_through=ordinal, level=4),
                 "protected_rollup",
@@ -1248,9 +1274,10 @@ def _project_history(payload: dict[str, Any], list_cap: int) -> int:
             )
             count = len(entries) - len(kept)
             payload[key] = kept
-            _add_omissions(payload, count_key, count)
-            payload[count_key.removesuffix("_count") + "_from"] = _OMITTED_FROM[order]
-            omitted += count
+            if count > 0:
+                _add_omissions(payload, count_key, count)
+                payload[count_key.removesuffix("_count") + "_from"] = _OMITTED_FROM[order]
+                omitted += count
     return omitted
 
 
