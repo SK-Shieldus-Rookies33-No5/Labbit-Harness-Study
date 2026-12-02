@@ -70,3 +70,45 @@ def test_profile_crud_and_invalid_changes_preserve_files(tmp_path: Path, monkeyp
             assert request(url + "/custom", "DELETE")[0] == 404
     finally:
         svc.close()
+
+
+def test_profile_prompt_layers_are_listed_validated_and_preserved(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "capabilities"
+    profiles = root / "profiles" / "workers"
+    (root / "skills").mkdir(parents=True)
+    profiles.mkdir(parents=True)
+    (profiles / "general.json").write_text(json.dumps({
+        "schema_version": 1, "id": "general", "allowed_tools": None, "skill_paths": []
+    }), encoding="utf-8")
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    svc = UiJobService(experiments_dir=tmp_path / "experiments", out_dir=tmp_path / "runs")
+    try:
+        with UiJobServer(svc, port=0) as server:
+            url = server.url + "/worker-profiles"
+            draft = {"id": "scoped", "allowed_tools": ["read_file"], "skill_paths": [],
+                     "prompt_layers": ["web_common", "base"]}
+            for bad in (["xss"], ["base", "nope"], ["base", "base"], "full"):
+                assert request(url, "POST", {**draft, "prompt_layers": bad})[0] == 400
+            assert not (profiles / "scoped.json").exists()
+            assert request(url, "POST", draft) == (201, {"id": "scoped"})
+            path = profiles / "scoped.json"
+            assert json.loads(path.read_text())["prompt_layers"] == ["base", "web_common"]
+            listed = {p["id"]: p for p in request(url)[1]["profiles"]}
+            assert listed["scoped"]["prompt_layers"] == ["base", "web_common"]
+            assert listed["general"]["prompt_layers"] == "legacy_full"
+            edit = {k: v for k, v in draft.items() if k != "prompt_layers"}
+            narrowed = {**edit, "allowed_tools": []}
+            assert request(url + "/scoped", "PUT", narrowed) == (200, {"id": "scoped"})
+            assert json.loads(path.read_text())["prompt_layers"] == ["base", "web_common"]
+            assert worker_profiles.select_profile("scoped").prompt_layers == ("base", "web_common")
+            legacy = {**edit, "prompt_layers": "legacy_full"}
+            assert request(url + "/scoped", "PUT", legacy)[0] == 200
+            assert "prompt_layers" not in json.loads(path.read_text())
+            assert request(url + "/general", "PUT", {
+                "id": "general", "allowed_tools": None, "skill_paths": [],
+                "prompt_layers": ["base"],
+            })[0] in (400, 409)
+    finally:
+        svc.close()

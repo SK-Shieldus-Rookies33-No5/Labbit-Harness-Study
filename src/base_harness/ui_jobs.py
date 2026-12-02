@@ -49,6 +49,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
     _CancellationClosed,
 )
+from base_harness.prompts import LEGACY_FULL, PromptError, normalize_prompt_layers
 from base_harness.protocols import ModelClient
 from base_harness.read_runs import _read_traffic
 from base_harness.redaction import sanitize_output, sanitize_output_text
@@ -128,6 +129,9 @@ _RUNTIME_PROFILE_IDS = frozenset({
     "general", "bola_idor", "sqli_proof", "sqli_exposure", "capture_graph_review",
     "document_summary", "document_comparison", "file_download_proof",
 })
+_PROFILE_PAYLOAD_KEYS = frozenset(
+    {"id", "allowed_tools", "private_tools", "skill_paths", "selection", "prompt_layers"}
+)
 _IMMUTABLE_PROFILE_IDS = frozenset({
     "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
 })
@@ -1562,6 +1566,9 @@ class UiJobService:
                     "allowed_tools": profile.allowed_tools,
                     "private_tools": profile.private_tools,
                     "skill_paths": profile.skill_paths,
+                    "prompt_layers": (
+                        LEGACY_FULL if profile.prompt_layers is None else profile.prompt_layers
+                    ),
                     "selection": dataclasses.asdict(profile.selection) if profile.selection else None,
                     "deletable": self._worker_profile_deletable(profile.id, snapshot),
                     "editable": profile.id not in _IMMUTABLE_PROFILE_IDS,
@@ -1579,7 +1586,7 @@ class UiJobService:
         """Validate the complete profile before replacing its repository JSON file."""
         if worker_profiles._ID.fullmatch(profile_id) is None or profile_id == REVIEW_PROFILE_ID:
             raise UiJobApiError(400, "invalid_profile", "Invalid worker profile id.")
-        if (set(payload) - {"id", "allowed_tools", "private_tools", "skill_paths", "selection"}
+        if (set(payload) - _PROFILE_PAYLOAD_KEYS
                 or not {"id", "allowed_tools", "skill_paths"}.issubset(payload)
                 or payload.get("id") != profile_id):
             raise UiJobApiError(400, "invalid_profile", "Profile id must match the requested id.")
@@ -1597,6 +1604,18 @@ class UiJobService:
             resolved = (skill_root / item).resolve()
             if not resolved.is_relative_to(skill_root) or not resolved.is_file():
                 raise UiJobApiError(400, "invalid_profile", f"Skill does not exist: {item}")
+        layers_given = "prompt_layers" in payload
+        try:
+            layers = normalize_prompt_layers(payload.get("prompt_layers"))
+        except PromptError as exc:
+            raise UiJobApiError(
+                400, "invalid_profile",
+                "Prompt layers must be 'legacy_full' or known layer ids including base.",
+            ) from exc
+        if layers is not None and profile_id == "general":
+            raise UiJobApiError(
+                400, "invalid_profile", "The general profile always uses the full worker prompt."
+            )
         selection = payload.get("selection")
         if selection is not None and (tools != [] or not isinstance(selection, dict) or set(selection) != {"purpose", "deliverable", "prerequisites", "not_for"} or any(not isinstance(x, str) or not x.strip() or len(x) > 320 for x in selection.values())):
             raise UiJobApiError(400, "invalid_profile", "Selection requires a tool-free profile and four short texts.")
@@ -1620,7 +1639,11 @@ class UiJobService:
             target = existing.source if existing else root / f"{profile_id}.json"
             if target.parent.resolve() != root or target.is_symlink() or (create and target.exists()):
                 raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
+            if not layers_given and existing is not None:
+                layers = existing.prompt_layers  # Editing without the key keeps the stored layers.
             document = {"schema_version": 1, "id": profile_id, "allowed_tools": tools, "skill_paths": paths}
+            if layers is not None:
+                document["prompt_layers"] = list(layers)
             if private:
                 document["private_tools"] = private
             if selection is not None:

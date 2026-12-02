@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "sqli_proof",
+  "prompt_layers": ["base", "web_common", "sqli_core", "sqli_source_review", "sqli_live"],
   "allowed_tools": [
     "read_file",
     "sqli_review_captures",

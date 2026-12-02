@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "capture_graph_review",
+  "prompt_layers": ["base"],
   "allowed_tools": [],
   "skill_paths": ["documents/capture-graph.md"],
   "selection": {

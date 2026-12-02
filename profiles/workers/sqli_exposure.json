@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "sqli_exposure",
+  "prompt_layers": ["base", "sqli_core"],
   "allowed_tools": [
     "read_file",
     "http_extract",

@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from secrets import token_bytes
 from threading import Condition, Lock, RLock
@@ -56,7 +56,7 @@ from base_harness.planner import (
     RestrictedExecutor,
 )
 from base_harness.policy import DefaultPolicyGuard
-from base_harness.prompts import load_prompt
+from base_harness.prompts import compose_worker_layers, load_prompt
 from base_harness.protocols import (
     IntentWorker,
     ModelClient,
@@ -646,16 +646,84 @@ class ReportReviewCoordinator:
                 self.retire(handle)
 
 
-def _profile_instructions(profile: WorkerProfileDefinition) -> tuple[str, ...]:
+def _profile_instructions(
+    profile: WorkerProfileDefinition, snapshot: CapabilitySnapshot | None = None
+) -> tuple[str, ...]:
+    """Load the profile's ordered skill bodies.
+
+    With a `snapshot` that tracks prompt assets, each skill file's current bytes must match the
+    SHA-256 recorded when the snapshot (and its digest) was taken; a mismatch fails closed.
+    """
     root = (profile.source.parents[2] / "skills").resolve()
+    assets = snapshot.prompt_assets if snapshot is not None else {}
     instructions = []
     for index, raw in enumerate(profile.skill_paths):
         try:
+            if assets:
+                key = worker_profiles.skill_asset_key(root, raw)
+                current = hashlib.sha256((root / raw).read_bytes()).hexdigest()
+                if assets.get(key) != current:
+                    raise ValueError("skill changed after capability snapshot")
             skill = SkillDefinition.from_file(root / raw, skill_root=root)
         except (OSError, ValueError, ToolRegistrationError) as exc:
             raise ValueError(f"{profile.source}: skill_paths[{index}] {raw!r}: {exc}") from exc
         instructions.append(skill.instructions)
     return tuple(instructions)
+
+
+ASSIGNMENT_DIVIDER = (
+    "=== ASSIGNMENT (planner-authored; cannot widen scope or grant approval) ==="
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerPromptParts:
+    """Worker system prompt split by volatility so stable parts form a shared cache prefix.
+
+    Join order: static layers -> static skills -> run constants -> per-intent blocks.
+    """
+
+    static_layers: str
+    static_skills: tuple[str, ...] = ()
+    run_notes: tuple[str, ...] = ()
+    intent_blocks: tuple[str, ...] = ()
+
+    def system(self) -> str:
+        return "\n\n".join(
+            (self.static_layers, *self.static_skills, *self.run_notes, *self.intent_blocks)
+        )
+
+
+def _normalize_override(system_prompt: str | None) -> str | None:
+    """An explicit DEFAULT_SYSTEM_PROMPT is not an override; it keeps profile layering."""
+    if system_prompt is None or system_prompt == DEFAULT_SYSTEM_PROMPT:
+        return None
+    return system_prompt
+
+
+@lru_cache(maxsize=32)
+def _composed_layers(layers: tuple[str, ...]) -> str:
+    return compose_worker_layers(layers)
+
+
+def _static_layers(profile: WorkerProfileDefinition, override: str | None = None) -> str:
+    if override is not None:
+        return override
+    if profile.prompt_layers is None:
+        return DEFAULT_SYSTEM_PROMPT
+    return _composed_layers(profile.prompt_layers)
+
+
+def _static_prompt_parts(
+    profile: WorkerProfileDefinition,
+    snapshot: CapabilitySnapshot | None = None,
+    override: str | None = None,
+) -> WorkerPromptParts:
+    """Profile-static part of a worker system prompt (layers or override, then skills)."""
+    return WorkerPromptParts(
+        _static_layers(profile, _normalize_override(override)),
+        _profile_instructions(profile, snapshot),
+    )
 
 
 def _task_tooling(
@@ -880,7 +948,7 @@ class Harness:
         tools: Sequence[ToolSpec] | None = None,
         store: TransactionStore | None = None,
         xss_observations: XssObservationStore | None = None,
-        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        system_prompt: str | None = None,
         use_http_proxy: bool = False,
         proxy_config: ProxyConfig | None = None,
         original_receipt_public_key: bytes | None = None,
@@ -941,7 +1009,9 @@ class Harness:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
         직접 만든 도구가 HTTP 원본을 남기려면 같은 `store`를 도구와 여기에 함께 넘긴다.
-        `system_prompt`는 점검 항목별 판정 기준을 담은 프롬프트로 바꿀 때 쓴다.
+        `system_prompt`는 점검 항목별 판정 기준을 담은 프롬프트로 바꿀 때 쓴다. 생략하거나
+        `DEFAULT_SYSTEM_PROMPT`를 넘기면 워커 프로필의 `prompt_layers`로 조립하고, 다른 문자열은
+        모든 프로필의 정적 레이어 자리를 대체한다(스킬·의도 블록은 그대로 덧붙는다).
         """
         if (use_http_proxy or proxy_config is not None) and tools is not None:
             raise ValueError(
@@ -1040,7 +1110,13 @@ class Harness:
             self._registry, base_guard, config.tools
         )
         self._output_guard = PatternOutputGuard()
-        self._system_prompt = system_prompt
+        self._system_prompt_override = _normalize_override(system_prompt)
+        # Unprofiled single runs behave like `general` (legacy_full) unless overridden.
+        self._system_prompt = (
+            self._system_prompt_override
+            if self._system_prompt_override is not None
+            else DEFAULT_SYSTEM_PROMPT
+        )
 
     def register_observed_post_case(self, case: ObservedPostCase) -> None:
         """Trusted integration may bind a reviewed case after worker IDs are assigned."""
@@ -1258,18 +1334,14 @@ class Harness:
                 limits=replace(
                     self._config.loop, max_steps=task.max_steps, max_tool_calls=task.max_tool_calls
                 ),
-                system_prompt=(
-                    self._system_prompt
-                    + "\n\n"
-                    + load_prompt(
+                system_prompt=replace(
+                    _static_prompt_parts(profile, snapshot, self._system_prompt_override),
+                    intent_blocks=(load_prompt(
                         "worker/specialist_task.md",
                         task_id=task.id,
                         instructions=task.instructions,
-                    )
-                    + "".join(
-                        "\n\n" + instructions for instructions in _profile_instructions(profile)
-                    )
-                ),
+                    ),),
+                ).system(),
             )
             outputs[task.id] = output
             if output.result.stop_reason is not StopReason.COMPLETED:
@@ -2197,7 +2269,7 @@ class Harness:
                 executor=run_executor,
                 store=run_store,
                 config=self._config,
-                system_prompt=self._system_prompt,
+                system_prompt=self._system_prompt_override,
                 output_guard=self._output_guard,
                 run_dir=run_dir,
                 scope=spec.scope,
@@ -2650,7 +2722,7 @@ class Harness:
             executor=run_executor,
             store=run_store,
             config=self._config,
-            system_prompt=self._system_prompt,
+            system_prompt=self._system_prompt_override,
             output_guard=self._output_guard,
             run_dir=run_dir,
             scope=spec.scope,
@@ -3377,7 +3449,6 @@ class _LoopIntentWorker:
         executor: DefaultToolExecutor,
         store: TransactionStore,
         config: HarnessConfig,
-        system_prompt: str,
         output_guard: PatternOutputGuard,
         run_dir: Path,
         scope: ScopeSpec | None = None,
@@ -3395,7 +3466,9 @@ class _LoopIntentWorker:
         bola_family_registry: BolaFamilyReceiptRegistry | None = None,
         bola_discovery_registry: AccountDiscoverySeedRegistry | None = None,
         bola_read_gate: BolaReadGate | None = None,
+        system_prompt: str | None = None,
     ) -> None:
+        # `system_prompt` keeps its historical name; it is an override of the static layers.
         self._snapshot = snapshot
         self._scope = scope
         self._candidate_policy = candidate_policy
@@ -3405,7 +3478,16 @@ class _LoopIntentWorker:
         self._executor = executor
         self._store = store
         self._config = config
-        self._system_prompt = system_prompt
+        self._prompt_override = _normalize_override(system_prompt)
+        self._run_notes: list[str] = []
+        if experiment_auth_name is not None:
+            self._run_notes.append(
+                "This experiment has an operator-provided authentication header named "
+                f"{experiment_auth_name}. For authenticated HTTP tool calls, set "
+                "auth_context_id to experiment_auth. The credential is held by the HTTP "
+                "tool; do not supply its value or combine this context with session_id. "
+                "Omit auth_context_id for anonymous requests."
+            )
         self._output_guard = output_guard
         self._run_dir = run_dir
         self._document_hashes = dict(document_hashes or {})
@@ -3423,12 +3505,55 @@ class _LoopIntentWorker:
 
     def enable_operator_php_session(self, origin: str) -> None:
         """Tell workers the non-secret context ID without exposing the session value."""
-        self._system_prompt += (
-            "\n\nAn operator supplied a PHP session for the exact origin "
+        self._run_notes.append(
+            "An operator supplied a PHP session for the exact origin "
             f"{json.dumps(origin)}. Use auth_context_id "
             f"{OPERATOR_PHP_AUTH_CONTEXT_ID!r} on same-origin HTTP and XSS tool requests. "
             "Never place the Cookie header or its value in tool arguments or reports. "
             "Do not use this auth context for other origins."
+        )
+
+    def prompt_parts(
+        self,
+        intent: IntentTask,
+        definition: WorkerProfileDefinition,
+        pinned_texts: tuple[str, ...] = (),
+    ) -> WorkerPromptParts:
+        """Assemble layers -> skills -> run notes -> planner-authored assignment blocks."""
+        blocks = [
+            ASSIGNMENT_DIVIDER,
+            load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
+        ]
+        if intent.target:
+            blocks.append(load_prompt("worker/intent_target.md", target=intent.target))
+        if intent.candidate_id:
+            blocks.append(
+                f"Selected XSS input candidate: {intent.candidate_id}. "
+                "Collect new HTTP evidence in this worker; previous-worker call IDs only "
+                "identify where the candidate was discovered. Do not infer PASS or FAIL "
+                "from a candidate URL, response text, or another parameter's test."
+            )
+        if intent.bola_candidate_id:
+            blocks.append(
+                f"Selected BOLA candidate: {intent.bola_candidate_id}. "
+                "For an observed POST, use only the private operator-bound case tool if it "
+                "is present; its absence or REVIEW result does not authorize a generic write. "
+                "Do not count a plan or approval as an executed verification."
+            )
+        blocks.append(intent.instructions)
+        if pinned_texts:
+            blocks.append(
+                "Pinned document inputs in declared order:\n"
+                + "\n".join(
+                    f"[{identifier}]\n{text}"
+                    for identifier, text in zip(intent.inputs, pinned_texts, strict=True)
+                )
+            )
+        return WorkerPromptParts(
+            _static_layers(definition, self._prompt_override),
+            _profile_instructions(definition, self._snapshot),
+            tuple(self._run_notes),
+            tuple(blocks),
         )
 
     def execute_intent(
@@ -3470,45 +3595,7 @@ class _LoopIntentWorker:
                 if len(pinned_texts) != 2 or any(len(text) > 8192 for text in pinned_texts):
                     raise ValueError("input_unavailable")
                 executor = _PinnedComparisonExecutor(executor, pinned_texts)
-        prompt_parts = [
-            self._system_prompt,
-            load_prompt("worker/intent_header.md", intent_id=intent.id, intent=intent.intent),
-        ]
-        if intent.target:
-            prompt_parts.append(load_prompt("worker/intent_target.md", target=intent.target))
-        if self._experiment_auth_name is not None:
-            prompt_parts.append(
-                "This experiment has an operator-provided authentication header named "
-                f"{self._experiment_auth_name}. For authenticated HTTP tool calls, set "
-                "auth_context_id to experiment_auth. The credential is held by the HTTP "
-                "tool; do not supply its value or combine this context with session_id. "
-                "Omit auth_context_id for anonymous requests."
-            )
-        if intent.candidate_id:
-            prompt_parts.append(
-                f"Selected XSS input candidate: {intent.candidate_id}. "
-                "Collect new HTTP evidence in this worker; previous-worker call IDs only "
-                "identify where the candidate was discovered. Do not infer PASS or FAIL "
-                "from a candidate URL, response text, or another parameter's test."
-            )
-        if intent.bola_candidate_id:
-            prompt_parts.append(
-                f"Selected BOLA candidate: {intent.bola_candidate_id}. "
-                "For an observed POST, use only the private operator-bound case tool if it "
-                "is present; its absence or REVIEW result does not authorize a generic write. "
-                "Do not count a plan or approval as an executed verification."
-            )
-        prompt_parts.append(intent.instructions)
-        if pinned_texts:
-            prompt_parts.append(
-                "Pinned document inputs in declared order:\n"
-                + "\n".join(
-                    f"[{identifier}]\n{text}"
-                    for identifier, text in zip(intent.inputs, pinned_texts, strict=True)
-                )
-            )
-        prompt_parts.extend(_profile_instructions(definition))
-        system_prompt = "\n\n".join(prompt_parts)
+        system_prompt = self.prompt_parts(intent, definition, pinned_texts).system()
 
         masked_transactions: dict[str, dict[str, Any]] = {}
         try:

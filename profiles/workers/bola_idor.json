@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "bola_idor",
+  "prompt_layers": ["base", "web_common"],
   "allowed_tools": [
     "http_request",
     "http_send",

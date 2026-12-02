@@ -100,6 +100,12 @@ def test_ordered_skills_are_cwd_independent(
         ({"skill_paths": ["missing.md"]}, "skill_paths\\[0\\].*missing.md"),
         ({"extra": 1}, "unknown.*extra"),
         ({"selection": {}}, "selection"),
+        ({"prompt_layers": ["xss"]}, "prompt_layers.*base"),
+        ({"prompt_layers": ["base", "nope"]}, "prompt_layers.*nope"),
+        ({"prompt_layers": ["base", "base"]}, "prompt_layers.*duplicate"),
+        ({"prompt_layers": "full"}, "prompt_layers.*legacy_full"),
+        ({"prompt_layers": None}, "prompt_layers"),
+        ({"prompt_layers": []}, "prompt_layers"),
         (
             {
                 "allowed_tools": ["read"],
@@ -139,3 +145,40 @@ def test_symlink_escape_rejected(roots: tuple[Path, Path], tmp_path: Path) -> No
     write_profile(profiles, "escape", skill_paths=["escape.md"])
     with pytest.raises(ValueError, match="skill_paths\\[0\\].*escape.md"):
         worker_profiles.load_profiles()
+
+
+def test_prompt_layers_parse_canonically_and_default_to_legacy(roots: tuple[Path, Path]) -> None:
+    profiles, _ = roots
+    write_profile(profiles, "plain")
+    write_profile(profiles, "legacy", prompt_layers="legacy_full")
+    write_profile(profiles, "scoped", prompt_layers=["web_common", "base"])
+    loaded = worker_profiles.load_profiles()
+    assert loaded["plain"].prompt_layers is None
+    assert loaded["legacy"].prompt_layers is None
+    assert loaded["scoped"].prompt_layers == ("base", "web_common")
+
+
+@pytest.mark.parametrize("profile_id", ["general", "reporting_audit"])
+def test_reserved_profiles_reject_prompt_layer_lists(
+    roots: tuple[Path, Path], profile_id: str
+) -> None:
+    profiles, _ = roots
+    write_profile(profiles, profile_id, prompt_layers=["base"])
+    with pytest.raises(ValueError, match="prompt_layers|reserved"):
+        worker_profiles.load_profiles()
+
+
+def test_general_may_state_legacy_full_explicitly(roots: tuple[Path, Path]) -> None:
+    profiles, _ = roots
+    write_profile(profiles, "general", prompt_layers="legacy_full")
+    assert worker_profiles.load_profiles()["general"].prompt_layers is None
+
+
+def test_snapshot_records_referenced_skill_hashes(roots: tuple[Path, Path]) -> None:
+    profiles, skills = roots
+    (skills / "one.md").write_text("first instruction", encoding="utf-8")
+    write_profile(profiles, "ordered", skill_paths=["./one.md"])
+    snapshot = worker_profiles.load_snapshot()
+    assert "skills/one.md" in snapshot.prompt_assets
+    assert "prompts/worker/system.md" in snapshot.prompt_assets
+    assert _profile_instructions(snapshot.profiles["ordered"], snapshot) == ("first instruction",)

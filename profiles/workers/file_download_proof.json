@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "file_download_proof",
+  "prompt_layers": ["base", "web_common", "file_download"],
   "allowed_tools": [
     "http_request",
     "http_extract",
