@@ -136,6 +136,7 @@ export interface HarnessJobSummary {
   job_id: string;
   name: string;
   schema_version: "experiment-1";
+  scan_profiles?: string[];
   objective: string;
   target: {
     base_url: string;

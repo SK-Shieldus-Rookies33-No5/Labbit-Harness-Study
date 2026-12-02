@@ -199,7 +199,9 @@ def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
             "are supplied to the worker; explain the choice in the task instructions. "
             "Request no public tools (tools=[]) for document profiles; selected workers may "
             "use internal tools within their assigned budget. If required material is missing, "
-            "report that limitation. Choose general explicitly for general work."
+            "report that limitation. "
+            + ("Choose general explicitly for general work."
+               if "general" in profiles else "Choose only a listed specialist profile.")
         ),
         "x-available_profiles": [
             {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection

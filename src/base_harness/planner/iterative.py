@@ -113,7 +113,15 @@ def decision_schema(
     snapshot: CapabilitySnapshot | None = None,
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision."""
+    profile_snapshot = snapshot or load_snapshot()
     tool_names = catalog.names()
+    if "general" not in profile_snapshot.profiles:
+        allowed_tools = {
+            name
+            for profile in profile_snapshot.profiles.values()
+            for name in (profile.allowed_tools or ())
+        }
+        tool_names = [name for name in tool_names if name in allowed_tools]
     permission_tool_names = [
         name for name in tool_names if name in {
             "http_request", "http_send", "xss_send_marker_post",
@@ -168,6 +176,7 @@ def decision_schema(
                     "additionalProperties": False,
                     "required": [
                         "id",
+                        *([] if "general" in profile_snapshot.profiles else ["profile_id"]),
                         "intent",
                         "task",
                         "instructions",
@@ -177,7 +186,7 @@ def decision_schema(
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
-                        "profile_id": planner_profile_field(snapshot or load_snapshot()),
+                        "profile_id": planner_profile_field(profile_snapshot),
                         "intent": _NONBLANK_TEXT,
                         "task": _NONBLANK_TEXT,
                         "instructions": _NONBLANK_TEXT,
@@ -265,6 +274,12 @@ def build_decision_messages(
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
     schema = decision_schema(catalog, loop_limits, max_round_intents, snapshot)
+    tool_items = schema["properties"]["intents"]["items"]["properties"]["tools"]["items"]
+    worker_tool_names = set(tool_items.get("enum", ())) if isinstance(tool_items, dict) else set()
+    worker_schemas = [
+        item for item in catalog.schemas()
+        if item["function"]["name"] in worker_tool_names
+    ]
     planner_tool_names = spec.constraints.planner_tools
     advertised_catalog = (
         RestrictedCatalog(catalog, planner_tool_names) if planner_tool_names else catalog
@@ -276,11 +291,24 @@ def build_decision_messages(
     )
     system_prompt = load_prompt(
         "planner/iterative_system.md",
-        sqli_guidance=load_prompt("planner/sqli_guidance.md"),
+        sqli_guidance=(
+            load_prompt("planner/sqli_guidance.md")
+            if snapshot is None or "sqli_proof" in snapshot.profiles else ""
+        ),
         planner_instruction=planner_instruction,
         schema=json.dumps(schema),
-        worker_tool_schemas=json.dumps(catalog.schemas()),
+        worker_tool_schemas=json.dumps(worker_schemas),
     )
+    if snapshot is not None and "general" not in snapshot.profiles:
+        selected = ", ".join(sorted(snapshot.profiles))
+        system_prompt = (
+            f"This run permits only these specialist worker profiles: {selected}. "
+            "For each listed scan profile, run at least one category-specific scan tool successfully. "
+            "If a category cannot be assessed, abort with an incomplete outcome and name its blocker. "
+            "Do not complete before every selected category has a scan tool result. "
+            "Ignore category-specific guidance below for profiles absent from this list.\n"
+            + system_prompt
+        )
     planner_schemas = advertised_catalog.schemas() if planner_tool_names else []
     if planner_tool_names:
         system_prompt += "\n" + load_prompt(

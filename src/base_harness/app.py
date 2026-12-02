@@ -28,6 +28,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
 
 from base_harness import worker_profiles
+from base_harness.scan_selection import decode_scan_profiles, scoped_snapshot
 from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
@@ -1668,6 +1669,12 @@ class Harness:
         snapshot: CapabilitySnapshot | None = None,
     ) -> ExplorationEngine:
         snapshot = snapshot or worker_profiles.load_snapshot()
+        if "scan_profiles" in spec.metadata:
+            if spec.constraints.planner_tools:
+                raise ValueError("selected scan runs cannot use unrestricted planner tools")
+            snapshot = scoped_snapshot(
+                snapshot, decode_scan_profiles(spec.metadata["scan_profiles"])
+            )
         planning_model = planner_model if planner_model is not None else self._planner_model
         capture = ExchangeCapture.for_models(
             self._config.capture_model_exchanges, run_dir, planning_model, self._model

@@ -68,6 +68,7 @@ from base_harness.errors import (
     PlannerRoundBudgetExhausted,
     XssWorkflowPlanError,
 )
+from base_harness.scan_selection import decode_scan_profiles
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -700,8 +701,8 @@ class ExplorationEngine:
                 break
 
             if decision.action is PlannerAction.COMPLETE:
-                bola_active = bola_assessment_active(
-                    acc.build_state(), objective_spec.objective
+                bola_active = _selected_bola_assessment_active(
+                    objective_spec, acc.build_state()
                 )
                 pending = _pending_bola_candidates(acc) if bola_active else ()
                 inventory_pending = (
@@ -1118,7 +1119,7 @@ class ExplorationEngine:
                 if summary.round_index in {round_index - 1, round_index}
             ]
             if (
-                bola_assessment_active(acc.build_state(), objective_spec.objective)
+                _selected_bola_assessment_active(objective_spec, acc.build_state())
                 and not round_outcome.progressed
                 and not _pending_bola_candidates(acc)
                 and {summary.round_index for summary in recent_inventory_summaries}
@@ -1244,7 +1245,7 @@ class ExplorationEngine:
                 coverage_unfinished=[
                     w.intent_id
                     for w in final_state.incomplete_work
-                    if bola_assessment_active(final_state, objective_spec.objective)
+                    if _selected_bola_assessment_active(objective_spec, final_state)
                     and w.reason in {
                         "bola_candidate_unassessed",
                         "bola_post_lead_review",
@@ -2274,6 +2275,13 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
     )
 
 
+def _selected_bola_assessment_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
+    selected = spec.metadata.get("scan_profiles")
+    if selected is not None and "bola_idor" not in decode_scan_profiles(selected):
+        return False
+    return bola_assessment_active(state, spec.objective)
+
+
 def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
     """Keep script POST leads open until a trustworthy normal source exists."""
     state = acc.build_state()
@@ -2292,7 +2300,7 @@ def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
 def _record_bola_omissions(
     acc: Any, spec: ObjectiveSpec, round_index: int, blocker: str
 ) -> None:
-    if not bola_assessment_active(acc.build_state(), spec.objective):
+    if not _selected_bola_assessment_active(spec, acc.build_state()):
         return
     existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
     attempted = candidate_attempts(acc.build_state())

@@ -72,6 +72,7 @@ from base_harness.run_plan import (
     effective_config,
     load_experiment,
 )
+from base_harness.scan_selection import encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
@@ -692,6 +693,7 @@ def public_job_summary(
         "has_criteria": bool(cfg.criteria.rules),
         "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
         "auto_criteria": cfg.auto_criteria,
+        **({"scan_profiles": list(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
         "output_subdir": output_subdir,
         "provider_id": provider_id,
         "provider": {
@@ -765,6 +767,7 @@ def save_job(
         "criteria",
         "auto_criteria",
         "private_tools",
+        "scan_profiles",
     }
     unknown = sorted(set(payload) - allowed_top)
     if unknown:
@@ -791,9 +794,10 @@ def save_job(
         "required_work",
         "criteria",
         "auto_criteria",
+        "scan_profiles",
     ):
         val = payload.get(key)
-        if val is not None:
+        if val is not None or (key == "scan_profiles" and key in payload):
             doc[key] = val
 
     raw_provider_id = payload.get("provider_id")
@@ -1280,7 +1284,10 @@ def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
             )
         return val
 
-    return _RUNTIME_ENV_PLACEHOLDER.sub(replace_env, cfg.objective.replace("{base_url}", base_url))
+    objective = _RUNTIME_ENV_PLACEHOLDER.sub(
+        replace_env, cfg.objective.replace("{base_url}", base_url)
+    )
+    return selected_objective(objective, cfg.scan_profiles)
 
 
 def _prepare_worker_auth(cfg: ExperimentConfig) -> tuple[str, str, str] | None:
@@ -1740,7 +1747,7 @@ class UiJobService:
                     )
                     for method in cfg.private_sqlmap.methods
                 )
-                if cfg.private_sqlmap is not None
+                if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof")
                 else ()
             )
             if (
@@ -1786,7 +1793,9 @@ class UiJobService:
                 tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
                 policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
                 log_dir=self._out_dir,
-                file_download_profile=cfg.file_download,
+                file_download_profile=(
+                    cfg.file_download if cfg.scan_enabled("file_download_proof") else None
+                ),
             )
             harness = Harness(
                 harness_config,
@@ -1797,7 +1806,7 @@ class UiJobService:
                         cfg.private_sqlmap.max_requests,
                         cfg.private_sqlmap.timeout_s,
                     )
-                    if cfg.private_sqlmap is not None
+                    if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof")
                     else None
                 ),
                 worker_auth_header=worker_auth,
@@ -1809,8 +1818,13 @@ class UiJobService:
                 metadata={
                     "experiment": cfg.name,
                     "ui_job_id": safe_job,
+                    **({"scan_profiles": encode_scan_profiles(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
                     **(
-                        {"criteria_approval": "auto_proposed:evidence-inventory-v1"}
+                        {"criteria_approval": (
+                            "auto_proposed:file-download-verification-v1"
+                            if cfg.uses_file_download_criterion()
+                            else "auto_proposed:evidence-inventory-v1"
+                        )}
                         if auto_criteria
                         else {}
                     ),
@@ -1831,7 +1845,11 @@ class UiJobService:
             run_dir.mkdir(parents=True, exist_ok=False)
             record = effective_config(cfg, out_dir=self._out_dir, provider_file=cfg.provider_file)
             if auto_criteria:
-                record["criteria_approval"] = "auto_proposed:evidence-inventory-v1"
+                record["criteria_approval"] = (
+                    "auto_proposed:file-download-verification-v1"
+                    if cfg.uses_file_download_criterion()
+                    else "auto_proposed:evidence-inventory-v1"
+                )
             record["permission_approval"] = (
                 "auto_in_scope"
                 if self._auto_approve_in_scope

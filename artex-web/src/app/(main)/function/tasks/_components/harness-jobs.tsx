@@ -43,6 +43,7 @@ import {
   resetForExplicitNewRun,
   type StartFlowState,
 } from "@/lib/harness-jobs";
+import { SCAN_PROFILES, selectedScanProfiles } from "@/lib/scan-profiles";
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
@@ -97,7 +98,13 @@ function writePendingStart(pending: { jobId: string; startRequestId: string } | 
   }
 }
 
-export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string | null }) {
+export function HarnessJobsPanel({
+  requestedJobId,
+  requestedCreate = false,
+}: {
+  requestedJobId?: string | null;
+  requestedCreate?: boolean;
+}) {
   const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
@@ -347,17 +354,14 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
       <Card>
         <CardHeader className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <CardTitle>기존 CLI 작업 실행 (Labbit Loop)</CardTitle>
+            <CardTitle>취약점 점검 시작</CardTitle>
             <CardDescription>
-              기존 CLI 작업 정의(`experiment-1`)를 공유해 실행합니다. 비밀값은 화면에 표시하거나 복사하지 않습니다.
+              점검 설정을 만들거나 기존 설정을 고른 뒤, 아래 점검 시작 버튼을 누르세요.
             </CardDescription>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => void loadCatalogAndRuns()} disabled={loading}>
-              <RefreshCwIcon />
-              새로 고침
-            </Button>
             <ExperimentConfigSheet
+              startOpen={requestedCreate}
               providers={providers}
               onSaved={(savedId) => {
                 setSelectedJobId(savedId);
@@ -374,9 +378,17 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
                 }}
               />
             )}
+            <Button variant="outline" size="sm" onClick={() => void loadCatalogAndRuns()} disabled={loading}>
+              <RefreshCwIcon />
+              새로 고침
+            </Button>
           </div>
         </CardHeader>
         <CardContent className="grid gap-4">
+          <div className="grid gap-2 rounded-lg border bg-primary/5 p-4 text-sm sm:grid-cols-2">
+            <p><span className="font-semibold text-primary">1. 설정 선택</span><br />대상과 점검 유형을 새로 입력하거나 기존 설정을 선택하세요.</p>
+            <p><span className="font-semibold text-primary">2. 점검 시작</span><br />선택한 설정을 확인한 후 아래 버튼으로 실행하세요.</p>
+          </div>
           {loadError && (
             <Alert variant="destructive">
               <AlertTitle>조회 오류</AlertTitle>
@@ -390,9 +402,16 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
             </p>
           )}
 
+          {jobs.length === 0 && !loading && !loadError && (
+            <p className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+              아직 점검 설정이 없습니다. 위의 새 점검 시작 버튼으로 첫 설정을 만들어 주세요.
+            </p>
+          )}
           {jobs.length > 0 && (
             <div className="grid gap-3">
-              <ul aria-label="실험 설정 목록" className="divide-y rounded-md border">
+              <details className="rounded-md border">
+              <summary className="cursor-pointer px-3 py-2 text-sm font-medium">기존 점검 설정 목록 ({jobs.length}개)</summary>
+              <ul aria-label="실험 설정 목록" className="divide-y border-t">
                 {jobs.map((job) => {
                   const active = runs.find((run) => run.job_id === job.job_id && !run.is_terminal && !run.read_error);
                   const remaining = remainingRunSeconds(job, active, now);
@@ -412,11 +431,6 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
                           {active ? `남은 시간(설정 기준 추정): ${remaining === null ? "확인 불가" :
                             `${Math.floor(remaining / 60)}분 ${String(remaining % 60).padStart(2, "0")}초`}` : "실행 중 아님"}
                         </span>
-                        <Button type="button" size="sm" variant="outline"
-                          disabled={!canSubmitNewStart(flow) || readingAttachments || analysis.busy || Boolean(stoppingRunId)}
-                          onClick={() => void handleStartNewRun(undefined, job, [])}>
-                          <PlayIcon /> 실행
-                        </Button>
                         <Button type="button" size="sm" variant="destructive"
                           disabled={!active || Boolean(stoppingRunId) || active.status === "cancel_requested"}
                           onClick={() => { if (active) void handleStopRun(active.run_id); }}>
@@ -427,9 +441,10 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
                   );
                 })}
               </ul>
+              </details>
               <div className="flex flex-wrap items-center gap-3">
                 <label htmlFor="harness-job-select" className="text-sm font-medium">
-                  작업 정의 선택
+                  실행할 점검 설정
                 </label>
                 <NativeSelect
                   id="harness-job-select"
@@ -448,11 +463,24 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
               {selectedJob && (
                 <div className="rounded-md border bg-muted/30 p-3 text-sm grid gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline">{selectedJob.schema_version}</Badge>
                     <span className="font-medium">{selectedJob.name}</span>
                     {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
                     {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
                   </div>
+                  {selectedJob.scan_profiles == null ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <Badge variant="secondary">기존 설정 · 유형 제한 없음</Badge>
+                      <span className="text-muted-foreground">기존 작업은 4개 도구 외의 워커도 실행될 수 있습니다.</span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5" aria-label="선택한 취약점 점검 유형">
+                      {selectedScanProfiles(selectedJob.scan_profiles).map((id) => (
+                        <Badge key={id} variant="outline">
+                          {SCAN_PROFILES.find((profile) => profile.id === id)?.label}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                   <p className="text-muted-foreground whitespace-pre-wrap break-words">{selectedJob.objective}</p>
                   <dl className="grid grid-cols-1 gap-1 text-xs sm:grid-cols-2">
                     <div>
@@ -488,14 +516,14 @@ export function HarnessJobsPanel({ requestedJobId }: { requestedJobId?: string |
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 p-3">
                 <Button
                   type="button"
                   onClick={() => void handleStartNewRun()}
                   disabled={!canEditAttachments}
                 >
                   <PlayIcon />
-                  {flow.phase === "submitting" ? "시작 요청 전송 중…" : "새 실행 시작"}
+                  {flow.phase === "submitting" ? "시작 요청 전송 중…" : "선택한 설정으로 점검 시작"}
                 </Button>
                 <input ref={attachmentInput} type="file" multiple hidden onChange={handleAttachFiles} />
                 <Button

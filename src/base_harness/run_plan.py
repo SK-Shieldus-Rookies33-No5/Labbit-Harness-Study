@@ -54,6 +54,11 @@ from base_harness.errors import ConfigError, _CancellationClosed
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
+from base_harness.scan_selection import (
+    encode_scan_profiles,
+    selected_objective,
+    validate_scan_profiles,
+)
 from base_harness.settlement import (
     FILE_DOWNLOAD_VERIFICATION_ARTIFACT,
     FILE_DOWNLOAD_VERIFICATION_COLUMNS,
@@ -126,6 +131,15 @@ class ExperimentConfig:
     criteria_declared: bool = False
     auto_criteria: bool = False
     auth_header: AuthHeaderDeclaration | None = None
+    scan_profiles: tuple[str, ...] | None = None
+
+    def scan_enabled(self, profile_id: str) -> bool:
+        return self.scan_profiles is None or profile_id in self.scan_profiles
+
+    def uses_file_download_criterion(self) -> bool:
+        return self.file_download is not None and (
+            self.scan_profiles is None or self.scan_profiles == ("file_download_proof",)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -147,6 +161,7 @@ class ExperimentConfig:
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
+            **({"scan_profiles": list(self.scan_profiles)} if self.scan_profiles is not None else {}),
             **({"required_work": dict(self.required_work)} if self.required_work else {}),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
             **({"auto_criteria": True} if self.auto_criteria else {}),
@@ -352,6 +367,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "criteria",
             "auto_criteria",
             "private_tools",
+            "scan_profiles",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -360,6 +376,12 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         )
     name = r.string(top["name"], "$.name", max_len=64, pattern=_NAME_RE)
     objective = r.string(top["objective"], "$.objective")
+    scan_profiles = None
+    if "scan_profiles" in top:
+        try:
+            scan_profiles = validate_scan_profiles(top["scan_profiles"])
+        except ValueError as exc:
+            raise r.fail("$.scan_profiles", str(exc)) from None
 
     target = _load_target(r, top["target"])
     private_sqlmap = None
@@ -553,6 +575,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         file_download=file_download,
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
+        scan_profiles=scan_profiles,
     )
 
 
@@ -570,7 +593,8 @@ def _runtime_objective(cfg: ExperimentConfig, base_url: str) -> str:
             raise ExperimentError(f"{cfg.source}: objective environment variable {name} is missing")
         return value
 
-    return _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
+    objective = _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
+    return selected_objective(objective, cfg.scan_profiles)
 
 
 def _load_target(r: _Reader, raw: Any) -> TargetConfig:
@@ -698,7 +722,8 @@ def apply_auto_criteria(cfg: ExperimentConfig) -> tuple[ExperimentConfig, bool]:
     """Choose the fixed criterion for the declared experiment capability."""
     if cfg.auto_criteria and not cfg.criteria_declared and not cfg.criteria.rules:
         template = (
-            _file_download_criteria() if cfg.file_download is not None else _inventory_criteria()
+            _file_download_criteria()
+            if cfg.uses_file_download_criterion() else _inventory_criteria()
         )
         return dataclasses.replace(cfg, criteria=Criteria.parse(template)), True
     return cfg, False
@@ -728,11 +753,12 @@ def run_experiment(
     criteria_approval = (
         (
             "auto_proposed:file-download-verification-v1"
-            if cfg.file_download is not None
+            if cfg.uses_file_download_criterion()
             else "auto_proposed:evidence-inventory-v1"
         ) if auto_criteria else ""
     )
-    if auto_criteria:
+    if auto_criteria and cfg.scan_profiles is None:
+        # Preserve the historical CLI criterion for existing experiment files.
         cfg = dataclasses.replace(cfg, criteria=Criteria.parse(_inventory_criteria()))
     if (bola_use_http_proxy or bola_proxy_upstream_ca_file is not None) and (
         bola_operator_review_dir is None
@@ -800,7 +826,7 @@ def run_experiment(
             method=method, url=cfg.private_sqlmap.approval_url,
             max_calls=cfg.private_sqlmap.max_calls,
         ) for method in cfg.private_sqlmap.methods
-    ) if cfg.private_sqlmap is not None else ()
+    ) if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof") else ()
     if (sqlmap_approvals and not auto_approve_in_scope
             and (permission_reviewer is None or not permission_reviewer(sqlmap_approvals))):
         raise ExperimentError("private sqlmap approval was not granted")
@@ -852,7 +878,7 @@ def run_experiment(
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
         policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
         log_dir=base_dir,
-        file_download_profile=cfg.file_download,
+        file_download_profile=(cfg.file_download if cfg.scan_enabled("file_download_proof") else None),
     )
     harness = Harness(
         harness_config, model=model,
@@ -861,7 +887,7 @@ def run_experiment(
         private_sqlmap=(
             (cfg.private_sqlmap.executable, cfg.private_sqlmap.max_requests,
              cfg.private_sqlmap.timeout_s)
-            if cfg.private_sqlmap is not None else None
+            if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof") else None
         ),
         worker_auth_header=worker_auth,
         operator_read_proof_provider=(
@@ -901,6 +927,7 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={
             "experiment": cfg.name,
+            **({"scan_profiles": encode_scan_profiles(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
             **({"criteria_approval": criteria_approval} if criteria_approval else {}),
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
