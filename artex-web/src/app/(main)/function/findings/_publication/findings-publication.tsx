@@ -1,4 +1,3 @@
-import { getLocale } from "next-intl/server";
 
 import { HarnessArchiveLink } from "@/components/harness-archive-link";
 import { Button } from "@/components/ui/button";
@@ -13,20 +12,10 @@ const copy = {
     archiveDescription: "마운트된 게시 보고서는 하네스 실행 기록에서 확인할 수 있습니다.",
     back: "취약점 목록으로 돌아가기",
   },
-  zh: {
-    summaryTitle: "发现摘要暂不提供",
-    detailTitle: "旧发现条目与报告的对应关系不可用",
-    detailDescription: "无法将旧发现条目对应到具体的已发布报告。",
-    serverDescription: "在任务列表中选择已登记的运行，即可查看当前服务器上的已发布报告。",
-    tasks: "打开任务列表",
-    archiveDescription: "可在 Harness 运行记录中查看已挂载的已发布报告。",
-    back: "返回发现列表",
-  },
 } as const;
 
 export async function FindingsPublication({ legacyDetail = false }: { legacyDetail?: boolean }) {
-  const locale = await getLocale();
-  const messages = copy[locale === "zh" ? "zh" : "ko"];
+  const messages = copy.ko;
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-5">

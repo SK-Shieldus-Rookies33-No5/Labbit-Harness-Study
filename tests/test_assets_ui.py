@@ -6,6 +6,7 @@ import re
 import select
 import socket
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -41,8 +42,12 @@ def gateway(archive_service):  # noqa: F811
             text=True,
         ) as process:
             try:
-                assert select.select([process.stdout], [], [], 20)[0]
-                assert "Artex local UI:" in process.stdout.readline()
+                deadline = time.monotonic() + 20
+                while True:  # Next.js may print notices before the ready line
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0]
+                    if "Artex local UI:" in process.stdout.readline():
+                        break
                 yield f"http://127.0.0.1:{port}"
             finally:
                 process.terminate()

@@ -237,7 +237,6 @@ function mergeCurated(fresh: Tree, existing: Tree): Tree {
   return out;
 }
 
-write("zh.json", sortTree(mergeCurated(zhTree, readTree("zh.json"))));
 write("ko.json", sortTree(mergeCurated(koTree, readTree("ko.json"))));
 write("zh.sources.json", sortedSources);
 
@@ -288,5 +287,5 @@ console.log("");
 console.log("메시지 많은 네임스페이스 상위 15:");
 for (const [ns, n] of topNs) console.log(`  ${String(n).padStart(4)}  ${ns}`);
 console.log("");
-console.log(`출력: web/messages/{zh.json, ko.json, zh.sources.json}`);
+console.log(`출력: web/messages/{ko.json, zh.sources.json}`);
 console.log("─".repeat(64));
