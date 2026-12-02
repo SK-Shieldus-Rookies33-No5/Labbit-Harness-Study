@@ -27,6 +27,16 @@ from base_harness.settlement import (
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
 REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read", "capture_graph")
+# Tools a planner may request operator HTTP permission for (single source of truth).
+PERMISSION_REQUEST_TOOLS: frozenset[str] = frozenset({
+    "http_request", "http_send", "bola_send_normal_post_preview",
+    "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
+    "browser_login",
+})
+# Tools whose calls the policy guard matches against interactive HTTP permissions.
+INTERACTIVE_HTTP_GUARD_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {"browser_login"}
+# Permission tools granted through the approval ledger (state-changing) instead of read grants.
+MUTATING_PERMISSION_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {"http_request"}
 
 
 @dataclass(frozen=True, slots=True)

@@ -1403,8 +1403,13 @@ def test_plan_profile_narrows_tools_and_appends_skill(tmp_path, monkeypatch):
     executed = []
     model = ScriptedClient([text("done")])
     harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    # G-2: a tool outside the profile is rejected for reassignment, not silently dropped.
+    with pytest.raises(PlannerError, match="tools not allowed by profile reader: other"):
+        planner().parse(
+            "check", json.dumps({"tasks": [task(tools=["read", "other"], profile_id="reader")]})
+        )
     plan = planner().parse(
-        "check", json.dumps({"tasks": [task(tools=["read", "other"], profile_id="reader")]})
+        "check", json.dumps({"tasks": [task(tools=["read"], profile_id="reader")]})
     )
     assert harness.run_plan(plan).completed
     messages, schemas = model.calls[0]

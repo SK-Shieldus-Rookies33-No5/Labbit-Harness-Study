@@ -183,14 +183,9 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     guidance = load_prompt("planner/sqli_guidance.md") + "\n"
     prompt = model.calls[0][0][0].content
     assert prompt.count(guidance) == 1
-    bola_guidance = (
-        'For an assigned BOLA/IDOR object-level authorization check, select '
-        'profile_id="bola_idor" when it appears in the schema. Keep the selected '
-        "task's tools within the catalog and the needed request scope; the profile "
-        "does not grant HTTP approval.\n"
-    )
-    assert prompt.count(bola_guidance) == 1
-    prefix, schema = prompt.replace(guidance, "").replace(bola_guidance, "").split("\nSchema: ")
+    # Profile choice comes from the schema's selection cards, not planner prose.
+    assert 'profile_id="' not in prompt
+    prefix, schema = prompt.replace(guidance, "").split("\nSchema: ")
     baseline_prefix, baseline_schema = BASELINE["plan"].split("\nSchema: ")
     assert prefix.startswith(baseline_prefix + "\nFor standards reporting,")
     assert "If no baseline was supplied, standards coverage is not assessed." in prefix
@@ -293,7 +288,7 @@ def test_sqli_dbms_fingerprint_wording_present():
 
 def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     guidance = load_prompt("planner/sqli_guidance.md")
-    assert 'profile_id to "sqli_proof"' in guidance
+    assert "A live HTTP SQLi task needs the sqli_proof profile" in guidance
     assert '"sqli_exposure" for data-exposure checks' in guidance
     assert "not new HTTP requests or DB reads" in guidance
     assert "source intent_id, worker_run_id and original" in guidance
@@ -303,9 +298,8 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
         assert all(f"`{field}`" in skill_text for field in (
             "intent_id", "worker_run_id", "transaction_id",
         ))
-    assert "list the tool names that task needs" in guidance
-    assert "in tools." in guidance
-    assert "omitting profile_id runs the task as general" in guidance
+    assert "List the tool names that task\nneeds in tools." in guidance
+    assert "a general task loses them" in guidance
     assert "include blind_sqli_plan and\nblind_sqli_verify" in guidance
     spec = ObjectiveSpec("check")
     state = ExplorationState(run_id="r1")

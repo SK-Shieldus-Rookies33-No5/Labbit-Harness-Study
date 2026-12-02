@@ -151,15 +151,15 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
         if "selection" in data:
             item = data["selection"]
             if (
-                tools != []
-                or not isinstance(item, dict)
+                not isinstance(item, dict)
                 or set(item) != {"purpose", "deliverable", "prerequisites", "not_for"}
                 or any(
                     not isinstance(v, str) or not v.strip() or len(v) > 320 for v in item.values()
                 )
             ):
                 raise ValueError(
-                    f"{path}: selection requires a tool-free profile and four short texts"
+                    f"{path}: selection requires four short texts "
+                    "(purpose, deliverable, prerequisites, not_for)"
                 )
             card = SelectionCard(**item)
         private = data.get("private_tools", [])
@@ -237,6 +237,28 @@ def _prompt_assets(root, profiles, digest) -> dict[str, str]:
     return assets
 
 
+def profile_disallowed_tools(
+    profile: WorkerProfileDefinition, tools: tuple[str, ...] | list[str]
+) -> tuple[str, ...]:
+    """Assigned tools the profile would silently drop in `tools_for`."""
+    if profile.allowed_tools is None:
+        return ()
+    return tuple(name for name in tools if name not in profile.allowed_tools)
+
+
+def disallowed_tools_message(
+    subject: str, profile: WorkerProfileDefinition, disallowed: tuple[str, ...]
+) -> str:
+    """Planner-facing rejection that names the dropped tools and how to reassign them."""
+    allowed = ", ".join(profile.allowed_tools or ()) or "none (tools=[])"
+    return (
+        f"{subject}: tools not allowed by profile {profile.id}: {', '.join(disallowed)}. "
+        f"Profile {profile.id} allows only: {allowed}. Remove those tools, move that work to "
+        "a profile that allows them, or use profile general for work no specialist "
+        "profile covers."
+    )
+
+
 def load_profiles() -> dict[str, WorkerProfileDefinition]:
     return dict(load_snapshot().profiles)
 
@@ -247,12 +269,14 @@ def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
         "x-capability-digest": snapshot.digest,
         "enum": sorted(profiles),
         "description": (
-            "For work on supplied material, compare available_profiles by the requested "
-            "deliverable. Choose a matching profile explicitly only if its prerequisites "
-            "are supplied to the worker; explain the choice in the task instructions. "
-            "Request no public tools (tools=[]) for document profiles; selected workers may "
-            "use internal tools within their assigned budget. If required material is missing, "
-            "report that limitation. Choose general explicitly for general work."
+            "Choose the profile whose x-available_profiles card matches the intent's "
+            "deliverable; use not_for to rule out neighbours. Select a specialist profile "
+            "only when its prerequisites are met for this worker, and state the choice in "
+            "the instructions. The profile limits the worker to its tools and adds its "
+            "skill: list only tools the profile allows, and request tools=[] for tool-free "
+            "document profiles. A profile never grants HTTP approval. If prerequisites are "
+            "missing, assign the work that supplies them or report the gap. Use general when "
+            "no card matches."
         ),
         "x-available_profiles": [
             {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection

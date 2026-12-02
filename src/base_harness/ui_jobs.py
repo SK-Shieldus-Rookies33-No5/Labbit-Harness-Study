@@ -127,13 +127,14 @@ _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
 _RUNTIME_PROFILE_IDS = frozenset({
     "general", "bola_idor", "sqli_proof", "sqli_exposure", "capture_graph_review",
-    "document_summary", "document_comparison", "file_download_proof",
+    "document_summary", "document_comparison", "file_download_proof", "xss_proof",
 })
 _PROFILE_PAYLOAD_KEYS = frozenset(
     {"id", "allowed_tools", "private_tools", "skill_paths", "selection", "prompt_layers"}
 )
 _IMMUTABLE_PROFILE_IDS = frozenset({
     "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
+    "xss_proof",
 })
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
@@ -1617,8 +1618,19 @@ class UiJobService:
                 400, "invalid_profile", "The general profile always uses the full worker prompt."
             )
         selection = payload.get("selection")
-        if selection is not None and (tools != [] or not isinstance(selection, dict) or set(selection) != {"purpose", "deliverable", "prerequisites", "not_for"} or any(not isinstance(x, str) or not x.strip() or len(x) > 320 for x in selection.values())):
-            raise UiJobApiError(400, "invalid_profile", "Selection requires a tool-free profile and four short texts.")
+        if selection is not None and (
+            not isinstance(selection, dict)
+            or set(selection) != {"purpose", "deliverable", "prerequisites", "not_for"}
+            or any(
+                not isinstance(x, str) or not x.strip() or len(x) > 320
+                for x in selection.values()
+            )
+        ):
+            raise UiJobApiError(
+                400, "invalid_profile",
+                "Selection requires four short texts: purpose, deliverable, prerequisites "
+                "and not_for.",
+            )
         with self._lock:
             try:
                 snapshot = worker_profiles.load_snapshot()

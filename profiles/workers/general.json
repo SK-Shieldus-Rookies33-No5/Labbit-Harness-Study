@@ -2,5 +2,11 @@
   "schema_version": 1,
   "id": "general",
   "allowed_tools": null,
-  "skill_paths": []
+  "skill_paths": [],
+  "selection": {
+    "purpose": "Discovery, authentication, crawling and any work no specialist profile covers.",
+    "deliverable": "Observed pages, routes, inputs, auth contexts and blockers for later specialist workers.",
+    "prerequisites": "None beyond the assigned tools and approved HTTP permissions.",
+    "not_for": "Final BOLA, XSS, SQLi or file-download verdicts when the matching proof profile exists; summarizing supplied documents."
+  }
 }

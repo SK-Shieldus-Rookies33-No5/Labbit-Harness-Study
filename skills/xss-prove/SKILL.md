@@ -16,7 +16,7 @@ description: Discover XSS input candidates on an authorized web target and verif
 
 ## 반사형·DOM형 GET 검증 순서
 
-모든 HTTP·브라우저 근거는 같은 워커에서 새로 수집한다. 최소 6단계·5회 도구 호출, 그리고 대상 경로에 대한 query 없는 GET 승인(`max_calls` ≥ 2, 마커와 프로브)이 필요하다. 승인·예산·브라우저 도구 중 하나라도 없으면 부분 실행하지 말고 빠진 근거와 함께 `REVIEW`를 보고한다.
+모든 HTTP·브라우저 근거는 같은 워커에서 새로 수집한다. 최소 6단계·5회 도구 호출이 필요하다. 플래너가 받은 GET 승인은 query를 포함한 전체 URL이 정확히 같을 때만 일치하고 query 없는 URL로만 발급되므로, query 값이 들어간 마커·프로브 GET은 각각 그 정확한 URL에 대한 운영자 사전 승인이 있어야 보낼 수 있다. 승인·예산·브라우저 도구 중 하나라도 없거나 보낼 URL이 승인 목록과 정확히 같지 않으면 부분 실행하지 말고 빠진 근거와 함께 `REVIEW`를 보고한다.
 
 1. 대상 파라미터에 무해한 마커(`[A-Za-z0-9_-]{8,80}`)를 넣은 GET을 `http_request`로 보낸다. 이 호출이 프로브 경로와 같으면 검증기 기준 응답으로 쓸 수 있다.
 2. `xss_probe_plan`에 `mode`(`reflected`/`dom`), 그 성공 호출의 `marker_call_id`, `marker`, `parameter`를 전달한다. DOM은 `input_location`을 `query` 또는 `fragment_query`로 지정한다. 기본 `core`는 `max_probes` 1–3이며, `expanded`는 작업에 지정되고 별도 상한 안에서만 쓴다. 예산이 빠듯하면 1개로 시작한다. 대상은 운영자가 반복 안전으로 확인한 경로여야 하며 계획 도구는 요청을 보내지 않는다.
@@ -26,10 +26,25 @@ description: Discover XSS input candidates on an authorized web target and verif
 
 여러 구문을 시도할 때는 구문마다 프로브 GET → 브라우저 관찰 → 검증을 반복하고, 연결된 첫 `FAIL`에서 그 입력의 추가 구문 시험을 멈춘다. 브라우저 자체가 오류를 반환하면 다음 구문을 이어서 보내지 않는다.
 
+## 반사형 POST(폼 본문) 검증 순서
+
+관찰된 정확한 form action과 본문 템플릿만 쓴다. 필드·CSRF 값·표시 경로를 지어내지 않는다.
+POST 전송과 브라우저 POST 탐색은 각각 **intent에 매핑된 정확 경로 POST 승인(max_calls=1)**을 하나씩 소비한다. 시간 초과된 쓰기는 반복하지 않는다.
+
+1. 폼이 있는 페이지를 승인된 `http_request` GET으로 같은 워커에서 수집한다.
+2. `xss_send_marker_post`(`url`=관찰된 action, `source_call_id`=1의 호출 ID, `parameter`, `marker`)로 마커를 보낸다. 숨은 보조 필드는 도구 내부에만 남는다. 이미 승인된 원시 `http_send` 마커 POST가 같은 워커에 있으면 그것을 기준선으로 쓴다.
+3. `xss_probe_plan`에 기준선 호출 ID와 `input_location=form_body`를 전달한다. 계획은 원본 본문을 노출하지 않는다.
+4. `xss_send_planned_post`에 계획이 반환한 `source_call_id`·`replacement_marker`·`marker_prefix`·`probe_id`·`value`를 그대로 전달한다.
+5. `xss_browser_probe_post`를 `observation_role=baseline`(기준선 호출)과 `observation_role=probe`(프로브 호출)로 **각각 한 번** 호출한다. 재전송·새로고침은 없다.
+6. `xss_verify_reflected`에 `input_location=form_body`, 기준·프로브 호출 ID, `parameter`, `probe_id`, `baseline_observation_call_id`, `observation_call_id`를 전달한다.
+
+JSON 본문 POST(`json_body`)는 원래 출처의 브라우저 문서로 재현할 수 없으므로 `REVIEW`로 남긴다. 별도로 관찰된 반복 안전 GET 표시 경로가 있을 때만 저장형 절차로 넘어간다.
+
 ## 저장형 검증 순서
 
 - 저장형 쓰기는 운영자가 선언한 쓰기 대상과 정확한 URL·호출 횟수 승인이 있을 때만 진행한다. 상태를 바꾸는 GET 쓰기는 `xss_stored_get_write`로 정확히 한 번 보낸다. `xss_probe_plan`의 `stored` 모드는 `max_probes` 1, `core`만 허용하며 `stored_write_url`과 기준 조회가 필요하다.
 - HTTP 순서는 **변경 전 조회 → 승인된 쓰기 → 변경 후 조회**다. 닉네임 사례는 `xss_browser_observe`(같은 출처 표시 페이지, 쓰기·조회 ID, `probe_id`, 조회에 쓴 `auth_context_id`) → `xss_verify_stored`(`baseline_call_id`, `write_call_id`, `read_call_id`, `observation_call_id`)를 쓴다. 그 밖의 같은 출처 표시 경로는 `xss_browser_observe_stored_generic` → `xss_verify_stored_generic`에 `baseline_call_id`, `write_call_id`, `read_call_id`, `probe_id`, `display_url`을 전달한다.
+- POST 쓰기는 반복 안전 기준 GET → 승인된 `http_send` POST 1회 → 후속 GET → `xss_browser_observe_stored_generic` → `xss_verify_stored_generic` 순서다. 쓰기 전에 원상 복구 방법을 명시한다. POST 응답에서의 실행과 저장 후 GET 표시에서의 실행은 별개 Finding이다.
 - 표시 경로가 반복 안전으로 선언되지 않았으면 브라우저 재방문을 하지 않는다. HTTP 체인만으로는 `REVIEW`다.
 
 ## FAIL 이후 선택 시험

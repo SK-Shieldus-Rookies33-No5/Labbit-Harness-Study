@@ -47,6 +47,7 @@ from base_harness.protocols import (
     decision_outcome,
 )
 from base_harness.types import (
+    PERMISSION_REQUEST_TOOLS,
     EventType,
     ExplorationState,
     FinishReason,
@@ -63,7 +64,13 @@ from base_harness.types import (
     ToolStatus,
     to_jsonable,
 )
-from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
+from base_harness.worker_profiles import (
+    CapabilitySnapshot,
+    disallowed_tools_message,
+    load_snapshot,
+    planner_profile_field,
+    profile_disallowed_tools,
+)
 
 from .bola_queue import (
     distinct_bola_candidates,
@@ -106,6 +113,12 @@ def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError])
         raise error_cls(f"malformed plan JSON: {exc}") from exc
 
 
+def permission_tools_text() -> str:
+    """Planner prose list of PERMISSION_REQUEST_TOOLS, sorted, for {{permission_tools}}."""
+    *head, last = sorted(PERMISSION_REQUEST_TOOLS)
+    return f"{', '.join(head)}, and {last}"
+
+
 def decision_schema(
     catalog: ToolCatalog,
     loop_limits: LoopLimits,
@@ -114,13 +127,7 @@ def decision_schema(
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision."""
     tool_names = catalog.names()
-    permission_tool_names = [
-        name for name in tool_names if name in {
-            "http_request", "http_send", "xss_send_marker_post",
-            "xss_send_planned_post", "xss_browser_probe_post", "browser_login",
-            "bola_send_normal_post_preview",
-        }
-    ]
+    permission_tool_names = [name for name in tool_names if name in PERMISSION_REQUEST_TOOLS]
     return {
         "type": "object",
         "additionalProperties": False,
@@ -277,6 +284,7 @@ def build_decision_messages(
     system_prompt = load_prompt(
         "planner/iterative_system.md",
         sqli_guidance=load_prompt("planner/sqli_guidance.md"),
+        permission_tools=permission_tools_text(),
         planner_instruction=planner_instruction,
         schema=json.dumps(schema),
         worker_tool_schemas=json.dumps(catalog.schemas()),
@@ -1236,6 +1244,12 @@ def validate_decision_payload(
             raise error_cls("unknown worker profile")
         if item.tools and snapshot.profiles[item.profile_id].allowed_tools == ():
             raise error_cls("profile requires tools=[]")
+        if disallowed := profile_disallowed_tools(
+            snapshot.profiles[item.profile_id], item.tools
+        ):
+            raise error_cls(disallowed_tools_message(
+                f"intent {item.id}", snapshot.profiles[item.profile_id], disallowed
+            ))
         if any(type(v) is not int for v in (item.max_steps, item.max_tool_calls)):
             raise error_cls("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):

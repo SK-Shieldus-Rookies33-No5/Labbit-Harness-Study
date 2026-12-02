@@ -73,7 +73,7 @@ TOKEN_CEILINGS = {
     "document_comparison": 1_370,
     "capture_graph_review": 2_190,
     "bola_idor": 8_350,
-    "xss_proof": 5_270,
+    "xss_proof": 6_050,  # Track C: xss-prove POST sections (measured 5,763)
     "file_download_proof": 3_000,
     "sqli_proof": 9_100,
     "sqli_exposure": 3_680,

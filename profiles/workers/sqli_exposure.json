@@ -7,5 +7,11 @@
     "http_extract",
     "http_compare"
   ],
-  "skill_paths": ["sqli-exposure/SKILL.md"]
+  "skill_paths": ["sqli-exposure/SKILL.md"],
+  "selection": {
+    "purpose": "Assess data exposure of an already evidenced SQLi path from approved existing evidence only.",
+    "deliverable": "An exposure assessment (입증/미입증/미확인) distinguishing confirmed and potential impact, citing prior transaction IDs.",
+    "prerequisites": "A prior SQLi defect finding with its source intent_id, worker_run_id and transaction_id passed in instructions; exposure explicitly in scope.",
+    "not_for": "Sending new HTTP requests or DB reads, proving the SQLi defect itself (use sqli_proof)."
+  }
 }

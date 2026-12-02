@@ -183,6 +183,7 @@ from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.traffic.search import search_traffic_page
 from base_harness.traffic.store import TrafficSchemaError
 from base_harness.types import (
+    MUTATING_PERMISSION_TOOLS,
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
     BolaApiCandidate,
@@ -2189,11 +2190,7 @@ class Harness:
                         if permission_intents is not None else ()
                     )
                     bound_intent = mapped_intents[0] if len(mapped_intents) == 1 else ""
-                    if approval.tool in {
-                        "http_send", "xss_send_marker_post", "xss_send_planned_post",
-                        "xss_browser_probe_post", "browser_login",
-                        "bola_send_normal_post_preview",
-                    }:
+                    if approval.tool in MUTATING_PERMISSION_TOOLS:
                         guard.grant_approval(approval, intent_id=bound_intent)
                     else:
                         guard.grant_http_permission(

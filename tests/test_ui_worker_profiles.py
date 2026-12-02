@@ -112,3 +112,37 @@ def test_profile_prompt_layers_are_listed_validated_and_preserved(
             })[0] in (400, 409)
     finally:
         svc.close()
+
+
+def test_tool_using_profile_selection_crud_and_xss_proof_is_runtime_immutable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "capabilities"
+    profiles = root / "profiles" / "workers"
+    (root / "skills").mkdir(parents=True)
+    profiles.mkdir(parents=True)
+    for name, tools in (("general", None), ("xss_proof", ["http_request"])):
+        (profiles / f"{name}.json").write_text(json.dumps({
+            "schema_version": 1, "id": name, "allowed_tools": tools, "skill_paths": []
+        }), encoding="utf-8")
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    card = {"purpose": "p", "deliverable": "d", "prerequisites": "r", "not_for": "n"}
+    svc = UiJobService(experiments_dir=tmp_path / "experiments", out_dir=tmp_path / "runs")
+    try:
+        with UiJobServer(svc, port=0) as server:
+            url = server.url + "/worker-profiles"
+            draft = {"id": "tooled", "allowed_tools": ["read_file"], "skill_paths": [],
+                     "selection": card}
+            assert request(url, "POST", draft) == (201, {"id": "tooled"})
+            assert json.loads((profiles / "tooled.json").read_text())["selection"] == card
+            assert worker_profiles.select_profile("tooled").selection is not None
+            too_long = {**card, "purpose": "x" * 321}
+            assert request(url + "/tooled", "PUT", {**draft, "selection": too_long})[0] == 400
+            listed = {p["id"]: p for p in request(url)[1]["profiles"]}
+            assert listed["xss_proof"]["editable"] is False
+            assert listed["xss_proof"]["deletable"] is False
+            assert request(url + "/xss_proof", "PUT", {**draft, "id": "xss_proof"})[0] == 409
+            assert request(url + "/xss_proof", "DELETE")[0] == 409
+            assert (profiles / "xss_proof.json").exists()
+    finally:
+        svc.close()

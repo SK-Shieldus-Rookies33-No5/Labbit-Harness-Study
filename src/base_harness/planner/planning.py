@@ -52,7 +52,13 @@ from base_harness.types import (
     PlannerDecision,
     PlannerFinalization,
 )
-from base_harness.worker_profiles import CapabilitySnapshot, load_snapshot, planner_profile_field
+from base_harness.worker_profiles import (
+    CapabilitySnapshot,
+    disallowed_tools_message,
+    load_snapshot,
+    planner_profile_field,
+    profile_disallowed_tools,
+)
 from base_harness.xss_workflow import xss_workflow_issue
 
 from .bola_queue import (
@@ -611,6 +617,12 @@ class Planner:
                 raise PlannerError("unknown worker profile")
             if task.tools and self.snapshot.profiles[task.profile_id].allowed_tools == ():
                 raise PlannerError("profile requires tools=[]")
+            if disallowed := profile_disallowed_tools(
+                self.snapshot.profiles[task.profile_id], task.tools
+            ):
+                raise PlannerError(disallowed_tools_message(
+                    f"task {task.id}", self.snapshot.profiles[task.profile_id], disallowed
+                ))
             if any(type(v) is not int for v in (task.max_steps, task.max_tool_calls)):
                 raise PlannerError("task budgets must be integers")
             if any(self._catalog.get(name) is None for name in task.tools):

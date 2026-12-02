@@ -14,5 +14,11 @@
     "http_extract",
     "http_compare"
   ],
-  "skill_paths": ["sqli-prove/SKILL.md"]
+  "skill_paths": ["sqli-prove/SKILL.md"],
+  "selection": {
+    "purpose": "Review and prove or bound one SQL execution path using source, captures and the deterministic SQLi verifiers.",
+    "deliverable": "Per-path 양호/결함/미확인 source judgment with file:line, and verifier-recorded live HTTP verdicts when live testing is assigned.",
+    "prerequisites": "Source or a same-worker normal HTTP capture; explicit live-test permission and approvals for any HTTP probe.",
+    "not_for": "Assessing data exposure or table contents (use sqli_exposure), time-based tests not explicitly requested, or other vulnerability classes."
+  }
 }

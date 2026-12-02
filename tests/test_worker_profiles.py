@@ -42,7 +42,7 @@ def test_profiles_rescan_and_narrow_tools(roots: tuple[Path, Path]) -> None:
         worker_profiles.select_profile("limited")
 
 
-def test_planners_share_tool_free_selection_cards():
+def test_planners_share_selection_cards():
     registry = ToolRegistry()
     task = Planner(ScriptedClient([]), registry)._schema()["properties"]["tasks"]["items"]
     intent = decision_schema(registry, LoopLimits(), 1)["properties"]["intents"]["items"]
@@ -50,10 +50,46 @@ def test_planners_share_tool_free_selection_cards():
     assert field == intent["properties"]["profile_id"]
     cards = {c["id"]: c for c in field["x-available_profiles"]}
     assert "reporting_audit" not in field["enum"]
-    assert {"document_summary", "document_comparison"} <= cards.keys()
+    assert cards.keys() == set(field["enum"])
     assert cards["document_summary"]["deliverable"] != cards["document_comparison"]["deliverable"]
-    for name in cards:
+    for name in ("document_summary", "document_comparison", "capture_graph_review"):
         assert worker_profiles.select_profile(name).tools_for(("read_file",)) == ()
+    assert "list only tools the profile allows" in field["description"]
+    assert "A profile never grants HTTP approval." in field["description"]
+
+
+def test_tool_using_profile_may_have_selection_card(roots: tuple[Path, Path]) -> None:
+    profiles, _ = roots
+    card = dict.fromkeys(("purpose", "deliverable", "prerequisites", "not_for"), "text")
+    write_profile(profiles, "tooled", allowed_tools=["read"], selection=card)
+    profile = worker_profiles.select_profile("tooled")
+    assert profile.selection == worker_profiles.SelectionCard(**card)
+    assert profile.allowed_tools == ("read",)
+    # A card alone never makes a tool-using profile eligible for a text tool.
+    tools = profiles.parent.parent / "text_tools"
+    tools.mkdir()
+    (tools / "t.json").write_text(json.dumps({
+        "schema_version": 1, "id": "text_compare_documents",
+        "description": "Compare two documents.", "operation": "line_diff",
+        "options": {"context_lines": 3}, "input_max_chars": 8192,
+        "eligible_profiles": ["tooled"],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="eligible profile"):
+        worker_profiles.load_profiles()
+
+
+def test_xss_proof_keeps_post_chain():
+    from base_harness.xss_workflow import (
+        _POST_FORM_REQUIRED,
+        _POST_RAW_REQUIRED,
+        _POST_STORED_REQUIRED,
+    )
+
+    profile = worker_profiles.select_profile("xss_proof")
+    chain = _POST_FORM_REQUIRED | _POST_RAW_REQUIRED | _POST_STORED_REQUIRED
+    assert profile.tools_for(tuple(sorted(chain))) == tuple(sorted(chain))
+    assert {"http_extract", "report_finding"} <= set(profile.allowed_tools or ())
+    assert profile.selection is not None
 
 
 def test_file_download_profile_loads_skill_and_limits_tools():
@@ -110,8 +146,15 @@ def test_ordered_skills_are_cwd_independent(
             {
                 "allowed_tools": ["read"],
                 "selection": dict.fromkeys(
-                    ("purpose", "deliverable", "prerequisites", "not_for"), "text"
+                    ("purpose", "deliverable", "prerequisites", "not_for"), "x" * 321
                 ),
+            },
+            "selection",
+        ),
+        (
+            {
+                "allowed_tools": ["read"],
+                "selection": dict.fromkeys(("purpose", "deliverable", "prerequisites"), "t"),
             },
             "selection",
         ),
@@ -182,3 +225,42 @@ def test_snapshot_records_referenced_skill_hashes(roots: tuple[Path, Path]) -> N
     assert "skills/one.md" in snapshot.prompt_assets
     assert "prompts/worker/system.md" in snapshot.prompt_assets
     assert _profile_instructions(snapshot.profiles["ordered"], snapshot) == ("first instruction",)
+
+
+def test_profile_disallowed_tool_is_rejected_not_dropped():
+    from base_harness.planner import PlannerError
+    from base_harness.types import ObjectiveSpec, ToolResult, ToolSpec
+
+    registry = ToolRegistry()
+    registry.register_all(
+        ToolSpec(name, name, {"type": "object", "properties": {}},
+                 lambda args, ctx: ToolResult("", "", "ok", ""))
+        for name in ("http_request", "browser_login", "file_download_verify")
+    )
+    planner = Planner(ScriptedClient([]), registry)
+    item = {
+        "id": "dl", "profile_id": "file_download_proof", "intent": "verify download",
+        "task": "verify download", "instructions": "verify one surface",
+        "tools": ["http_request", "browser_login", "file_download_verify"],
+        "max_steps": 5, "max_tool_calls": 5,
+    }
+    decision = {"action": "continue", "summary": "verify", "intents": [item]}
+    with pytest.raises(PlannerError) as caught:
+        planner.parse_decision(ObjectiveSpec("download"), json.dumps(decision))
+    message = str(caught.value)
+    assert "intent dl: tools not allowed by profile file_download_proof: browser_login." in message
+    assert "allows only: http_request, http_extract" in message
+    assert "use profile general" in message
+    task = {k: v for k, v in item.items() if k != "intent"}
+    with pytest.raises(PlannerError, match="task dl: tools not allowed by profile"):
+        planner.parse("download", json.dumps({"tasks": [task]}))
+    # Within the profile, or under general (allowed_tools=null), nothing is rejected.
+    ok = {**item, "tools": ["http_request", "file_download_verify"]}
+    parsed = planner.parse_decision(
+        ObjectiveSpec("download"), json.dumps({**decision, "intents": [ok]})
+    )
+    assert parsed.intents[0].tools == ("http_request", "file_download_verify")
+    general = {**item, "profile_id": "general"}
+    assert planner.parse_decision(
+        ObjectiveSpec("download"), json.dumps({**decision, "intents": [general]})
+    ).intents[0].tools == tuple(item["tools"])

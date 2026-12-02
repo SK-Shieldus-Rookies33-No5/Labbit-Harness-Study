@@ -7,7 +7,7 @@ from threading import Lock
 from typing import Any
 
 from base_harness.config import Approval, PolicyConfig
-from base_harness.types import PolicyDecision, ToolSpec
+from base_harness.types import INTERACTIVE_HTTP_GUARD_TOOLS, PolicyDecision, ToolSpec
 
 from .approvals import (
     ApprovalLedger,
@@ -103,11 +103,7 @@ class DefaultPolicyGuard:
         approval_ref = ""
         for name, rule in self._rules:
             allowed_refs: frozenset[str] | None = None
-            interactive_tool = spec.name in {
-                "http_request", "http_send", "bola_send_normal_post_preview",
-                "xss_send_marker_post", "xss_send_planned_post",
-                "xss_browser_probe_post",
-            }
+            interactive_tool = spec.name in INTERACTIVE_HTTP_GUARD_TOOLS
             if name == "approval" and (interactive_tool or spec.name == "http_proxy"):
                 try:
                     method = str(arguments.get("method", "GET")).upper()

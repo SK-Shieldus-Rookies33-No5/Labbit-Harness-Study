@@ -11,5 +11,11 @@
     "file_download_plan",
     "file_download_verify"
   ],
-  "skill_paths": ["file-download-prove/SKILL.md"]
+  "skill_paths": ["file-download-prove/SKILL.md"],
+  "selection": {
+    "purpose": "Verify one file-download path-traversal surface from an observed attachment URL.",
+    "deliverable": "A file_download_verify result for one representative surface, with other attachments listed as untested examples.",
+    "prerequisites": "An observed same-origin attachment GET in this worker and narrow GET approvals for the attachment and planned probe paths.",
+    "not_for": "Discovering attachments or logging in (use general), or parallel probes of equivalent surfaces."
+  }
 }
