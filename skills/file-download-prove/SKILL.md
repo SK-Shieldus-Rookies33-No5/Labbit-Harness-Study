@@ -9,6 +9,8 @@ description: Verify an authorized file-download path traversal candidate from an
 
 ## 실행 순서
 
+큰 JavaScript 번들이나 긴 HTML에서 URL 구성이나 경로를 찾을 때는 `http_extract`의 `part=body`로 처음부터 순서대로 읽지 말고 `part=search`(부분 문자열, 필요하면 `regex=true`)로 검색해 일치 위치와 앞뒤 문맥을 확인한 뒤 필요한 구간만 읽는다.
+
 1. 앞선 작업의 페이지·API 증거를 이 워커에서 다시 수집하고 `file_download_discover_urls`에 그 HTTP ID와 출처를 전달해 완전한 URL 후보를 찾는다. 이 도구는 URL을 추측하거나 요청하지 않으며, 후보가 없는 경우 관찰한 JavaScript의 실제 URL 구성 또는 브라우저 네트워크 요청을 확인하고 발견 실패를 기록한다. 인증이 필요하면 앞선 인증 작업이 반환한 `auth_context_id`를 전달받는다. 관찰한 URL을 정상 `http_request` GET으로 요청해 다운로드 응답과 같은 워커의 HTTP 트랜잭션 ID를 확보한다. GET의 반복 안전성과 요청 승인을 먼저 확인한다.
 2. `file_download_find_candidates`에 그 ID를 전달한다. 도구가 반환한 실제 URL의 입력 위치 중 파일명 형태의 값을 우선 검토한다. `equivalent_surface_already_verified`가 반환되면 같은 다운로드 형태의 전체 시험을 반복하지 않고, 이 첨부파일은 별도 판정 없이 추가 관찰 사례로만 기록한다. 후보가 없거나 다운로드가 확인되지 않으면 추측한 경로나 파라미터로 진행하지 않고 미확인 이유를 남긴다.
 3. 선택한 `baseline_transaction_id`와 `mutation_location`, `parameter` 또는 `path_segment_index`를 `file_download_plan`에 전달한다. 실험에 `file_download` 대상이 설정되었다면 도구가 제한된 시험값을 생성하므로 `probe_values`를 지정하지 않는다. 설정이 없다면 관찰한 파일 값에서 파생된 허용 범위의 변형만 사용한다. 계획 도구 자체는 HTTP 요청을 보내지 않는다.

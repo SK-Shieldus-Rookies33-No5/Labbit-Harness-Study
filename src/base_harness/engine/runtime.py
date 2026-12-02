@@ -475,6 +475,7 @@ class ExplorationEngine:
         )
         final_status = RunLifecycleStatus.COMPLETED
         final_reason = EngineStopReason.MAX_ROUNDS
+        planner_terminal_outcome: str | None = None  # proposed_outcome of an accepted COMPLETE
         final_error = ""
         rounds_started = 0
         planner_failure: PlannerRoundFailure | None = None
@@ -773,6 +774,7 @@ class ExplorationEngine:
                 acc.record_decision(decision)
                 final_status = RunLifecycleStatus.COMPLETED
                 final_reason = EngineStopReason.PLANNER_COMPLETED
+                planner_terminal_outcome = decision.proposed_outcome
                 break
             if decision.action is PlannerAction.ABORT:
                 acc.record_decision(decision)
@@ -1273,6 +1275,11 @@ class ExplorationEngine:
                 effective_run_id,
                 final_status.value,
                 final_reason.value,
+                planner_outcome=(
+                    planner_terminal_outcome
+                    if final_reason is EngineStopReason.PLANNER_COMPLETED
+                    else None
+                ),
                 unfinished=[
                     w.intent_id
                     for w in final_state.incomplete_work

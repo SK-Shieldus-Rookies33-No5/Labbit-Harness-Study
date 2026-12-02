@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-01 11:41 KST (UTC+09:00)
+수정 일시: 2026-12-02 15:34 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -89,6 +89,16 @@
 **11월 26일 후속 — JavaScript 경로와 실행 경로 불일치:** 중단된 재검증 `bank-idor-bola-ed46a2f0`에서 로그인 두 건은 인증 문맥을 만들었지만 JavaScript 후보 `/accounts/{object}`와 검증기 원본 요청 `/api/accounts/{id}`가 일치하지 않아 후보 완료가 0건으로 남았다. 반복된 `REVIEW`는 진전으로 집계되어 같은 후보를 다시 선택할 수 있었다. 저장된 JavaScript에서 `Q → To → Yy → T0` 호출 연결과 `T0`의 `/api` 접두 처리를 확인했다. 인벤토리 작성기는 이 연결이 있는 **Q GET 템플릿만** 실제 경로 형태로 변환하고 기존 JavaScript 거래 ID를 출처로 유지한다. 검증기 거래 URL과 후보는 여전히 정확히 비교한다. 서로 다른 URL로 성공한 검증이 두 작업에서 반복되면 후보를 미완료 차단 상태로 남기며, 엔진은 같은 후보의 후속 작업을 건너뛴다. 중단 실행 DB와 워커 이벤트를 읽기 전용으로 다시 해석한 결과 9개 템플릿과 15개 성공 검증 중 5개 경로 계열이 정확한 URL·원본 거래 ID로 결합됐다. 이는 새 대상 요청이나 취약점 판정이 아니다. `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run --offline pytest -q tests/test_api_inventory.py tests/test_planner_defects.py`는 루프백 서버를 열 수 있는 환경에서 103건 통과했고, 변경 Python 파일 Ruff도 통과했다. 실제 대상 재실행과 전체 테스트 통과, BOLA 취약점 판정은 확인하지 않았다.
 
 **11월 26일 후속 — 완성된 JSON 뒤 후행 문자로 플래너 중단:** `bank-idor-bola-961bcb84`의 21라운드에서 제공자는 세 차례 모두 HTTP 200과 정상 종료를 반환했지만 각 응답은 완성된 플래너 JSON 객체 뒤에 `]}`가 붙어 있었다. `parse_strict_json`은 `Extra data`로 세 응답을 거부했고, 기존 재시도 안내만으로는 회복되지 않았다. 원본 응답을 잘라서 수용하면 감사를 우회하므로 JSON 파싱·스키마·권한 검증은 그대로 둔다. 기본 OpenAI 공식 Responses 엔드포인트의 플래너에만 별도 클라이언트의 `text.format={"type":"json_object"}`를 요청한다. 워커 클라이언트와 알 수 없는 호환 제공자 및 주입 모델은 기존 방식이다. 플래너 도구를 제공하는 호출에는 어댑터의 기존 정책대로 형식 힌트를 넣지 않으며, 그 경우에도 로컬 엄격 검증이 후행 문자를 거부한다. 거부 재시도 지시에는 단일 JSON 객체와 닫는 중괄호 뒤 문자 금지를 명시한다. 미지정 `max_output_tokens`는 플래너와 워커 모두 요청에서 생략하고, 명시값과 단계 예산은 변경하지 않는다. 이 형식은 [OpenAI Responses 구조화 출력 문서](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses)의 JSON 모드이며, 업무 스키마 충족은 기존 로컬 검증기가 책임진다. 합성 모델·요청 생성 회귀에서 기본 CLI의 매니저 조립 경로, 제공자 범위, 캡처 가능성, 워커 비적용, 후행 `]}` 거부와 재시도를 확인했다. `UV_CACHE_DIR=/private/tmp/uv-bola-fix uv run --offline pytest -q tests/test_model_responses.py tests/test_planner_round_diagnostics.py` 55건과 변경 Python 파일 Ruff가 통과했다. 확장 `tests/test_backend_e2e.py`의 루프백 서버 사례는 샌드박스 소켓 바인딩 금지로 실패했다. 실제 제공자 재실행, 도구를 포함한 호출의 출력 형식 보장, 전체 스위트는 확인하지 않았다.
+
+
+### 12월 2일 — 소유자 사이트 점검이 진척 없이 끝나고 포기한 종료가 `achieved`로 기록됨
+
+근거 기록은 `runs/experiments/bank-file-download/bank-file-download-ef2a2bd5/`(2026-11-24 16:24, 읽기 전용 대조)다. 계획기가 작업마다 `max_tool_calls` 1~10, `max_steps` 2~12를 정해 작업 15개 중 11개가 예산으로 끊겼고, 워커는 8,000자 창의 `http_extract part=body`를 55번 불러 JS 번들을 순서대로 읽었다. 끊긴 워커의 요약이 비어 계획기는 같은 번들 조사를 11라운드 반복한 뒤 "진입점을 찾지 못했다"는 사유로 `complete`했고 보고서는 `planner_completed`/`achieved`였다.
+
+- **원인:** (1) `RunConstraints.min_intent_*` 하한은 결정 검증(`planner/iterative.py`의 intent 재구성)에서 이미 적용되지만 기본값이 0이었다. (2) `http_extract`에는 문맥 없는 `regex`만 있었고 백트래킹 방어가 없었다. (3) 예산 중단 후 도구 없는 마무리 호출은 기준 `e8218bf`에서 엔진 워커에 켜졌지만, 기록 당시에는 꺼져 있었다. 또 `82a198e`가 `run-report.md` 작업별 요약에서 워커 요약 문장을 제거했다. (4) 기록된 실행은 정산 원장 도입(`82a198e`) 전 코드로 만들어져 `settlement`가 없다. 현재 코드에서는 기준이 없으면 `criteria_unspecified`/`incomplete`로 정산한다. 다만 기계 기준이 충족된 뒤 계획기가 `proposed_outcome=incomplete`로 포기해도 정산은 이 값을 읽지 않아 `achieved`가 될 수 있었다.
+- **수정(미커밋 작업 트리):** (1) 기본 하한을 8단계·16호출로 올렸다. 실험 설정에서 생략하면 `loop.max_*`로 낮추고, 명시한 값이 루프 한도를 넘을 때만 거부한다. 배정량은 계속 전체 잔여 예산으로 제한한다. (2) `http_extract part=search`를 추가했다. 기본은 부분 문자열이고 `regex=true`로 정규식을 쓴다. 일치 최대 20개, 문맥 최대 400자, 전체 출력 8,000자 이하로 제한하며, 역참조와 중첩 무한 반복은 거부한다. 정규식은 2초 제한의 별도 인터프리터에서 실행하고, 기존 `part=regex`도 같은 경로를 쓴다. (3) 마무리 요청에 남은 일과 다음 단계를 추가하고, `run-report.md` 작업별 요약에 워커 마지막 문장 400자를 다시 표시한다. (4) `SettlementStore.settle(planner_outcome=…)`가 계획기의 명시적 `incomplete`를 받아 완료 판정만 `incomplete`(사유 `planner_reported_incomplete`)로 낮춘다. `achieved`는 판정을 올리지 않는다. `run-report.json`의 `planner_terminal`과 `run-report.md`의 계획기 종료 결정·사유·요약에 계획기 종료 결정을 기록한다.
+- **검증:** Linux, Python 3.12, `.venv/bin/python -m pytest -q -p no:cacheprovider`. 수정 전 작업 트리 사본에서는 5,129건 수집, 18건 실패였다. 수정 후에는 5,148건 수집, 17건 실패였으며 실패는 모두 수정 전 사본에서도 실패한 노드다. 추가 테스트는 `tests/test_planner.py`, `tests/test_experiment.py`, `tests/test_http_tools.py`, `tests/test_loop.py`, `tests/test_exports.py`, `tests/test_objective_settlement.py`(실제 SQLite 정산과 엔진·보고서 짝 사례)에 있다. 기본 하한 때문에 기존 가정이 바뀐 `tests/test_engine.py`(총예산 확대)와 `tests/test_planner.py`의 BOLA 목록 최소치 사례(하한 0 명시)를 고쳤다.
+- **미검증·미결정:** 실제 제공자·대상 실행은 하지 않았다. 계획기의 `complete`가 `proposed_outcome`을 생략하면 기존처럼 기계 기준만 따른다. 필수 필드로 바꾸면 스크립트 계획기를 쓰는 기존 테스트 약 100건이 깨져 보류했다. 판정 경로 변경에 대한 Claude 독립 설계·구현 검토는 아직 하지 않았다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

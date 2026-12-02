@@ -641,6 +641,8 @@ def test_wrapup_on_budget_limits_sends_toolless_summary_and_preserves_stop_reaso
     assert model.tools[0] == Catalog().schemas()
     assert model.tools[1] == []
     assert "tools are disabled" in model.requests[1][-1].content
+    # The hand-off asks for what remains so the planner can continue instead of repeating.
+    assert "(4) the remaining work and the next concrete step" in model.requests[1][-1].content
     assert sink.data(EventType.RUN_END)[0]["wrapup_completed"] is True
     assert any(
         g.get("kind") == "wrapup" and g.get("wrapup_completed") is True

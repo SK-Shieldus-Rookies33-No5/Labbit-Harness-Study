@@ -1,6 +1,6 @@
 # experiments/ — 실험 설정(입력 전용)
 
-수정 일시: 2026-11-25 17:21 KST (UTC+09:00)
+수정 일시: 2026-12-02 15:34 KST (UTC+09:00)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
@@ -51,7 +51,7 @@
 | `provider_file` | 실험 작성자가 파일을 고르고 제공자 설정 작성자가 모델·요청 기본값을 정함. 실행자는 `--provider-file`로 파일 선택 가능 | 플래너와 워커의 모델 클라이언트. 기준 파일은 `providers/basalt.json` | 러너가 선택된 제공자 설정을 하네스에 전달하고 모델 클라이언트가 요청을 보낸다. |
 | `objective`, `target` | 실험 작성자 | `ObjectiveSpec`의 점검 목표와 대상 범위 | 러너가 목표에 대상 주소를 채운다. 플래너는 이 목표로 작업을 제안하고, 도구 실행 시 정책 검사가 허용 호스트를 확인한다. |
 | `budgets.max_total_steps`, `max_total_tool_calls` | 실험 작성자 | `RunConstraints`가 적용되는 실행 1건. 모델 25단계, 도구 30회 | `ExplorationEngine`이 최종 판정 1단계를 예약하고 나머지 24단계를 플래너와 워커에 배분한다. 도구 사용량도 실행 전체에서 합산한다. |
-| `budgets.min_intent_steps`, `min_intent_tool_calls` | 실험 작성자 | 도구를 선택한 각 intent의 계획 단계·호출 예산 하한. 기본 0 | 플래너가 더 작은 값을 제안해도 검증 단계에서 하한까지 올린다. 전체 잔여 예산이 부족하면 엔진이 배정량을 줄이거나 작업을 미룬다. |
+| `budgets.min_intent_steps`, `min_intent_tool_calls` | 실험 작성자 | 도구를 선택한 각 intent의 계획 단계·호출 예산 하한. 기본 8단계·16호출(생략 시 `loop.max_*`를 넘지 않게 낮춤) | 플래너가 더 작은 값을 제안해도 검증 단계에서 하한까지 올린다. 전체 잔여 예산이 부족하면 엔진이 배정량을 줄이거나 작업을 미룬다. |
 | `max_rounds`, `max_intents_per_round`, `max_total_intents`, `max_concurrency`, `max_no_progress_rounds` | 실험 작성자 | 실행당 4라운드·5개 intent, 라운드당 최대 2개 intent, 동시 워커 1개, 같은 후보 구성의 연속 무진전 2라운드 | 플래너가 다음 intent를 제안한다. 엔진이 잔여 예산에 맞춰 배정하고 워커를 시작하며 다음 라운드 진행 여부를 결정한다. |
 | `max_planner_steps_per_round`, `max_planner_tool_calls_per_round` | 실험 작성자 | 플래너의 `decide()` 한 번에 모델 1회·도구 0회 | 엔진이 남은 예산을 전달하고 `Planner`가 해당 범위에서 모델을 호출한다. |
 | `loop.max_steps`, `loop.max_tool_calls`, `loop.repeat_call_limit` | 실험 작성자가 워커 상한을 설정하고, 플래너가 각 `IntentTask`의 단계·도구 예산을 요청 | 워커 1개가 실행하는 intent 1개. 최대 6단계·10호출, 같은 도구·인자는 세 번째 요청부터 건너뜀 | 플래너가 요청값을 설정 상한 안에서 검증한다. 엔진이 전체 잔여량에 맞춰 배정하고, 워커의 `AgentLoop`가 배정량과 반복 제한을 집행한다. |

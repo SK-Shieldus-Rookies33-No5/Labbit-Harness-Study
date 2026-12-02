@@ -1525,5 +1525,10 @@ def decision_to_json(decision: PlannerDecision) -> str:
             "intents": [asdict(item) for item in decision.intents],
             "permission_requests": list(decision.permission_requests),
             "permission_intents": {str(k): list(v) for k, v in decision.permission_intents.items()},
+            **(
+                {"proposed_outcome": decision.proposed_outcome}
+                if decision.proposed_outcome is not None
+                else {}
+            ),
         }
     )

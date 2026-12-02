@@ -892,3 +892,23 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
     )
     assert bad.returncode == exp.CONFIG_ERROR_EXIT
     assert "Traceback" not in bad.stderr and "not found" in bad.stderr
+
+
+def test_omitted_intent_floors_default_within_loop_and_explicit_overflow_fails(tmp_path):
+    # Omitted floors use the RunConstraints defaults (8 steps / 16 calls)...
+    cfg = load_experiment(write(tmp_path, BASE))
+    assert (cfg.constraints.min_intent_steps, cfg.constraints.min_intent_tool_calls) == (8, 16)
+    # ...lowered to a smaller per-worker loop instead of rejecting the config.
+    small = copy.deepcopy(BASE) | {"loop": {"max_steps": 4, "max_tool_calls": 6}}
+    cfg = load_experiment(write(tmp_path, small, "small.json"))
+    assert (cfg.constraints.min_intent_steps, cfg.constraints.min_intent_tool_calls) == (4, 6)
+    # Explicit values are kept, including an explicit 0 that disables the floor.
+    off = copy.deepcopy(BASE)
+    off["budgets"] |= {"min_intent_steps": 0, "min_intent_tool_calls": 0}
+    cfg = load_experiment(write(tmp_path, off, "off.json"))
+    assert (cfg.constraints.min_intent_steps, cfg.constraints.min_intent_tool_calls) == (0, 0)
+    # An explicit floor above the loop limit is still a configuration error.
+    bad = copy.deepcopy(small)
+    bad["budgets"] |= {"min_intent_steps": 5}
+    with pytest.raises(ExperimentError, match="min_intent_steps must not exceed loop.max_steps"):
+        load_experiment(write(tmp_path, bad, "bad.json"))

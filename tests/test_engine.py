@@ -660,7 +660,14 @@ def test_bounded_concurrency_cap_and_order_preservation(tmp_path: Path):
     result = harness.run_iterative(
         ObjectiveSpec(
             "Concurrency check",
-            constraints=RunConstraints(max_rounds=2, max_intents_per_round=4, max_concurrency=2),
+            # Aggregate budgets sized for four tool intents at the default per-intent floors.
+            constraints=RunConstraints(
+                max_rounds=2,
+                max_intents_per_round=4,
+                max_concurrency=2,
+                max_total_steps=64,
+                max_total_tool_calls=128,
+            ),
         )
     )
     assert result.status is RunLifecycleStatus.COMPLETED and not result.completed

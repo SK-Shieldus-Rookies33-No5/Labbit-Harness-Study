@@ -554,8 +554,9 @@ class RunConstraints:
     기본 max_run_seconds=1800은 이전에 시간 제한이 없던 라이브러리 호출자에게 동작 변경이다
     (30분을 넘는 실행은 deadline_exceeded로 끝난다; 무제한이 필요하면 None).
     호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다.
-    min_intent_*는 도구를 선택한 워커 intent의 계획 예산 하한이다. 전체 잔여 예산이
-    부족하면 엔진의 배정 단계에서 낮아질 수 있다.
+    min_intent_*는 도구를 선택한 워커 intent의 계획 예산 하한이다(기본 8단계·16호출).
+    플래너가 더 작은 값을 정해도 결정 검증에서 이 값까지 올리되 loop.max_*를 넘지 않고,
+    전체 잔여 예산이 부족하면 엔진의 배정 단계에서 낮아질 수 있다.
     max_total_steps가 2 이상이면 마지막 1단계를 선택적 종료 평가용으로 예약한다.
     max_total_steps=1이면 플래너 결정 1회만 허용하고 종료 평가는 생략한다.
     플래너 라운드당 상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의
@@ -573,8 +574,8 @@ class RunConstraints:
     max_total_intents: int = 8
     max_total_steps: int = 24
     max_total_tool_calls: int = 60
-    min_intent_steps: int = 0
-    min_intent_tool_calls: int = 0
+    min_intent_steps: int = 8
+    min_intent_tool_calls: int = 16
     max_concurrency: int = 2
     max_no_progress_rounds: int = 2
     stop_on_worker_failure: bool = False

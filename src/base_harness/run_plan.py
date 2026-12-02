@@ -529,6 +529,18 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             finalize_reserve_s=reserve_s,
         )
         loop = LoopLimits(**loop_kwargs)
+        # An omitted floor takes the RunConstraints default, bounded by this loop's per-worker
+        # limits; only an explicitly configured floor above them is a configuration error.
+        implicit_floors = {
+            key: min(getattr(constraints, key), getattr(loop, limit))
+            for key, limit in (
+                ("min_intent_steps", "max_steps"),
+                ("min_intent_tool_calls", "max_tool_calls"),
+            )
+            if key not in budget
+        }
+        if implicit_floors:
+            constraints = dataclasses.replace(constraints, **implicit_floors)
         if constraints.min_intent_steps > loop.max_steps:
             raise ValueError("min_intent_steps must not exceed loop.max_steps")
         if constraints.min_intent_tool_calls > loop.max_tool_calls:

@@ -385,7 +385,10 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         ],
         "permission_intents": {"0": ["seed-list"], "1": ["seed-list"]},
     }
-    spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_planner_steps_per_round=3))
+    # Global per-intent floors off: this checks the BOLA list-discovery minimum on its own.
+    spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(
+        max_planner_steps_per_round=3, min_intent_steps=0, min_intent_tool_calls=0,
+    ))
     first_planner = Planner(ScriptedClient([text(json.dumps(list_plan))]), registry,
         bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
     first = first_planner.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
@@ -1201,6 +1204,43 @@ def test_worker_budget_floor_prevents_underallocated_tool_intent():
     )
     assert decision.intents[0].max_steps == 40
     assert decision.intents[0].max_tool_calls == 60
+
+
+@pytest.mark.parametrize(
+    "loop, expected",
+    [
+        # Default floors (8 steps / 16 calls) lift the 2-step / 3-call budgets seen in the
+        # bank-file-download record, which stopped 11 of 15 workers before any result.
+        (LoopLimits(max_steps=200, max_tool_calls=300), (8, 16)),
+        # ...but never above the per-worker loop limits.
+        (LoopLimits(max_steps=5, max_tool_calls=10), (5, 10)),
+    ],
+)
+def test_default_intent_floor_lifts_tiny_planner_budgets_within_loop_limits(loop, expected):
+    defaults = RunConstraints()
+    assert (defaults.min_intent_steps, defaults.min_intent_tool_calls) == (8, 16)
+    decision = planner(loop_limits=loop).parse_decision(
+        ObjectiveSpec("Find board routes"),
+        json.dumps(
+            {
+                "action": "continue",
+                "summary": "read bundle",
+                "intents": [
+                    task(id="tiny", intent="read bundle", max_steps=2, max_tool_calls=3),
+                    task(id="big", intent="read more", max_steps=4,
+                         max_tool_calls=min(40, loop.max_tool_calls)),
+                    task(id="free", intent="summarize", tools=[], max_steps=1,
+                         max_tool_calls=0),
+                ],
+            }
+        ),
+    )
+    tiny, big, free = decision.intents
+    assert (tiny.max_steps, tiny.max_tool_calls) == expected
+    # A larger planner value is kept (up to the loop limit); a tool-free intent is untouched.
+    assert big.max_tool_calls == min(40, loop.max_tool_calls)
+    assert big.max_steps == expected[0]
+    assert (free.max_steps, free.max_tool_calls) == (1, 0)
 
 
 def test_bola_candidate_selection_must_name_observed_ledger_entry():

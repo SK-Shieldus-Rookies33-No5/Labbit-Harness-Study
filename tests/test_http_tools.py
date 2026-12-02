@@ -1,6 +1,7 @@
 """HTTP 수집·추출·비교 도구와 트랜잭션 저장소를 네트워크 없이 검증한다."""
 
 import json
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 from base_harness.config import ToolLimits
 from base_harness.redaction import harvest_record_secrets, mask_known_secrets
 from base_harness.tools.builtin import http_tools
+from base_harness.tools.builtin.common import http as http_common
 from base_harness.tools.transactions import (
     MASK,
     PointerError,
@@ -411,3 +413,125 @@ def test_resolve_pointer() -> None:
     for bad in ("a", "/x", "/a~1b/~0/5", "/a~1b/~0/-1"):
         with pytest.raises(PointerError):
             resolve_pointer(document, bad)
+
+
+# --------------------------------------------------------------------------- part=search
+# Contract: a large stored body is searchable without paging; output and match counts are
+# bounded; invalid or super-linear patterns fail as tool errors without hanging the worker.
+
+BUNDLE = (
+    "x" * 30_000
+    + 'path:"/board/list",component:BoardList'
+    + "y" * 20_000
+    + 'PATH:"/board/view/:id"'
+    + "z" * 9_000
+)
+
+
+def _bundle_kit() -> Kit:
+    kit = Kit(lambda r: httpx.Response(200, text=BUNDLE))
+    kit.call("http_request", url="http://localhost/main.js")
+    return kit
+
+
+def test_search_returns_offsets_and_context_beyond_the_read_window() -> None:
+    kit = _bundle_kit()
+    out = kit.call(
+        "http_extract", "c2", transaction_id="c1", part="search", pattern="/board/",
+        context=12,
+    )
+    assert not out.is_error
+    first = BUNDLE.index("/board/list")
+    second = BUNDLE.index("/board/view")
+    assert first > 8000  # unreachable with one part=body read at offset 0
+    assert out.content.splitlines()[0].startswith("[search chars 0-")
+    assert "2 match(es), showing 2" in out.content
+    assert f"@{first}-{first + 7}: …{BUNDLE[first - 12:first]}[[/board/]]list\",compon…" in (
+        out.content
+    )
+    assert f"@{second}-{second + 7}:" in out.content
+
+
+def test_search_regex_ignore_case_offset_and_match_limit() -> None:
+    kit = _bundle_kit()
+    out = kit.call(
+        "http_extract", "c2", transaction_id="c1", part="search",
+        pattern=r'path:"(/[a-z/:]+)"', regex=True, ignore_case=True, max_matches=1, context=0,
+    )
+    first = BUNDLE.index('path:"')
+    end = first + len('path:"/board/list"')
+    assert "2 match(es), showing 1" in out.content
+    assert f"@{first}-{end}: …[[path:\"/board/list\"]]…" in out.content
+    assert f"repeat with offset={end}" in out.content
+    rest = kit.call(
+        "http_extract", "c3", transaction_id="c1", part="search",
+        pattern=r'path:"(/[a-z/:]+)"', regex=True, ignore_case=True, offset=end, context=0,
+    )
+    assert "1 match(es), showing 1" in rest.content and "/board/view/:id" in rest.content
+    exact = kit.call(
+        "http_extract", "c4", transaction_id="c1", part="search", pattern="PATH:", context=0
+    )
+    assert "1 match(es)" in exact.content  # substring search is case-sensitive by default
+
+
+def test_search_output_is_bounded_and_no_match_is_reported() -> None:
+    kit = Kit(lambda r: httpx.Response(200, text=("route " + "q" * 900) * 40))
+    kit.call("http_request", url="http://localhost/big")
+    out = kit.call(
+        "http_extract", "c2", transaction_id="c1", part="search", pattern="route",
+        context=400, max_matches=20,
+    )
+    assert not out.is_error
+    assert len(out.content) <= http_common.MAX_SLICE_CHARS
+    shown = out.content.count("[[route]]")
+    assert 0 < shown < 20
+    assert f"40 match(es), showing {shown};" in out.content
+    assert f"[output limit 8000 chars reached after {shown} match(es)]" in out.content
+    none = kit.call("http_extract", "c3", transaction_id="c1", part="search", pattern="zzz")
+    assert "no match" in none.content
+
+
+@pytest.mark.parametrize(
+    "pattern, message",
+    [
+        ("(", "invalid regular expression"),
+        ("(a+)+$", "nested unbounded repetition"),
+        (r"(\w+)\s\1", "backreferences are not allowed"),
+    ],
+)
+def test_search_rejects_invalid_or_dangerous_regex(pattern: str, message: str) -> None:
+    kit = _bundle_kit()
+    out = kit.call(
+        "http_extract", "c2", transaction_id="c1", part="search", pattern=pattern, regex=True
+    )
+    assert out.is_error and "extract failed" in out.content and message in out.content
+    # The same pattern is harmless as a literal substring search.
+    literal = kit.call("http_extract", "c3", transaction_id="c1", part="search", pattern=pattern)
+    assert not literal.is_error
+
+
+def test_search_regex_backtracking_is_stopped_by_time_limit(monkeypatch) -> None:
+    monkeypatch.setattr(http_common, "REGEX_TIMEOUT_S", 0.5)
+    kit = Kit(lambda r: httpx.Response(200, text="a" * 64))
+    kit.call("http_request", url="http://localhost/slow")
+    started = time.monotonic()
+    out = kit.call(  # alternation under a star: exponential backtracking, no nested quantifier
+        "http_extract", "c2", transaction_id="c1", part="search", pattern="(a|aa)*c",
+        regex=True,
+    )
+    assert out.is_error and "exceeded 0.5s" in out.content
+    assert time.monotonic() - started < 5
+    legacy = kit.call(
+        "http_extract", "c3", transaction_id="c1", part="regex", pattern="(a|aa)*c"
+    )
+    assert legacy.is_error and "exceeded 0.5s" in legacy.content
+
+
+def test_search_guidance_is_in_tool_description_and_truncated_summary() -> None:
+    kit = Kit(lambda r: httpx.Response(200, text="b" * (http_common.PREVIEW_CHARS + 10)))
+    summary = kit.call("http_request", url="http://localhost/long")
+    assert "part=search" in summary.content
+    spec = kit.tools["http_extract"]
+    assert "search" in spec.parameters["properties"]["part"]["enum"]
+    assert "do not read it sequentially" in spec.description
+    assert spec.parameters["properties"]["max_matches"]["maximum"] == http_common.MAX_MATCHES

@@ -6,6 +6,21 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-02 본문 검색 안내와 예산 중단 요약
+
+같은 실행 기록(`bank-file-download-ef2a2bd5`)에서 나온 코드 수정에 딸린 문장 변경이다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `http_extract` 도구 설명 (`src/base_harness/tools/builtin/common/http.py`) | `part=search` 설명 추가. 큰 본문은 `part=body` 로 순서대로 읽지 말고 검색하라는 안내 | 저장된 본문에서 패턴을 찾는 기능이 생겼다 |
+| `http_request` 결과의 미리보기 잘림 안내 (같은 파일) | 잘린 본문은 `http_extract` 의 `part=search` 로 찾으라는 문구 | 워커가 잘린 본문을 처음부터 다시 읽었다 |
+| `skills/file-download-prove/SKILL.md` | 큰 번들이나 긴 HTML 에서 경로를 찾을 때 `part=search` 를 쓰라는 문단 | 위와 같다 |
+| 워커 마무리 요청 (`src/base_harness/loop/agent_loop.py`) | 요약 항목에 "(4) 남은 일과 이어서 할 구체적인 다음 단계" 추가, 요약의 독자가 플래너임을 명시 | 한도로 끊긴 워커의 요약에 남은 일이 없어 플래너가 같은 조사를 다시 시켰다 |
+
+넣지 않은 곳: 워커 공통 레이어(`prompts/worker/layers/base_http.md`)와 플래너 프롬프트(`prompts/planner/iterative_system.md`)에는
+검색 안내를 넣지 않았다. 프로필별 토큰 예산을 고정한 테스트(`tests/test_worker_prompt_layers.py`,
+`tests/test_planner_context_compaction.py`)를 넘기 때문이다. 넣으려면 그 고정값을 함께 조정해야 한다.
+
 ## 2026-12-02 실험 목표 문장 정리
 
 ### 배경

@@ -682,8 +682,16 @@ class SettlementStore:
                     completed=True, data=data,
                 )
 
-    def settle(self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=()):
+    def settle(
+        self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=(),
+        planner_outcome=None,
+    ):
+        """Settle once. `planner_outcome` is the terminal planner's own proposed outcome; an
+        explicit "incomplete" can only lower a complete assessment, never raise one."""
         from base_harness.types import EngineStopReason
+
+        if planner_outcome not in (None, "achieved", "incomplete"):
+            raise ValueError("planner_outcome must be achieved, incomplete or None")
 
         if status not in ("completed", "cancelled", "failed"):
             raise ValueError("terminal status required")
@@ -714,6 +722,14 @@ class SettlementStore:
                     ),
                     unfinished=sorted(set(unfinished) | set(coverage_unfinished)),
                 )
+            if (
+                status == "completed"
+                and planner_outcome == "incomplete"
+                and body["assessment"] == "complete"
+            ):
+                # The planner gave up or reported a missing deliverable: its COMPLETE ends the
+                # run but does not establish the objective (no mechanical evidence says so).
+                body.update(assessment="incomplete", reason="planner_reported_incomplete")
             outcome = status
             if status == "completed":
                 outcome = (

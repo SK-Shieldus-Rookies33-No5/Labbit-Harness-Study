@@ -482,10 +482,12 @@ class AgentLoop:
         else:
             wrapup_text = (
                 f"[harness notice] Run limit reached ({reason.value}); tools are disabled. "
-                "Write a concise plain-text summary in Korean (no tool calls) covering: "
-                "(1) executed call_ids and what was observed, "
-                "(2) recorded findings/verdicts, and "
-                "(3) unverified or blocked items."
+                "Write a concise plain-text summary in Korean (no tool calls) for the planner "
+                "covering: (1) executed call_ids and what was observed, "
+                "(2) recorded findings/verdicts, "
+                "(3) unverified or blocked items, and "
+                "(4) the remaining work and the next concrete step to continue it "
+                "(for example a search pattern or offset to resume from)."
             )
         wrapup_msg = Message(role="user", content=wrapup_text)
         budget = input_token_budget(getattr(self._model, "model_config", None))
