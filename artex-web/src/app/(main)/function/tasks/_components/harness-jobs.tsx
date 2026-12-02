@@ -10,7 +10,6 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -122,7 +121,6 @@ export function HarnessJobsPanel({
   const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
   const [readingAttachments, setReadingAttachments] = React.useState(false);
   const attachmentInput = React.useRef<HTMLInputElement>(null);
-  const apiKeyInput = React.useRef<HTMLInputElement>(null);
   const attachmentRead = React.useRef<symbol | null>(null);
   const startContext = React.useRef<symbol | null>(null);
   const analysis = usePdfAnalysis();
@@ -133,13 +131,11 @@ export function HarnessJobsPanel({
     startContext.current = Symbol();
     const onPageHide = () => {
       startContext.current = null;
-      if (apiKeyInput.current) apiKeyInput.current.value = "";
     };
     const onPageShow = () => { startContext.current = Symbol(); };
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pageshow", onPageShow);
     clearAnalysis();
-    if (apiKeyInput.current) apiKeyInput.current.value = "";
     setAttachments([]);
     setAttachmentError(null);
     setReadingAttachments(false);
@@ -254,12 +250,11 @@ export function HarnessJobsPanel({
     if (selection && (!selectedPdf || !("media_type" in selectedPdf))) return;
     let body: string;
     try {
-      body = buildStartBody(reqId, files, apiKeyInput.current?.value || undefined);
+      body = buildStartBody(reqId, files);
     } catch (error) {
       setAttachmentError(error instanceof RangeError ? error.message : "시작 요청을 만들 수 없습니다.");
       return;
     }
-    if (apiKeyInput.current) apiKeyInput.current.value = "";
     submittingRef.current = true;
     clearAnalysis();
     setAttachmentError(null);
@@ -395,7 +390,7 @@ export function HarnessJobsPanel({
         <CardContent className="grid gap-4">
           <div className="grid gap-2 rounded-lg border bg-primary/5 p-4 text-sm sm:grid-cols-2">
             <p><span className="font-semibold text-primary">1. 설정 선택</span><br />대상과 점검 유형을 새로 입력하거나 기존 설정을 선택하세요.</p>
-            <p><span className="font-semibold text-primary">2. 점검 시작</span><br />필요하면 LLM API 키를 입력하고 아래 버튼으로 실행하세요.</p>
+            <p><span className="font-semibold text-primary">2. 점검 시작</span><br />API 키는 <Link href="/system/llm/" className="underline">시스템 → LLM</Link>에서 제공자별로 설정한 뒤 아래 버튼으로 실행하세요.</p>
           </div>
           {loadError && (
             <Alert variant="destructive">
@@ -525,22 +520,6 @@ export function HarnessJobsPanel({
               )}
 
               <div className="grid gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
-                <div className="grid gap-1 sm:max-w-lg">
-                  <label htmlFor="harness-run-api-key" className="text-sm font-medium">LLM API 키 (선택)</label>
-                  <Input
-                    id="harness-run-api-key"
-                    ref={apiKeyInput}
-                    type="password"
-                    autoComplete="off"
-                    spellCheck={false}
-                    maxLength={4096}
-                    disabled={!canEditAttachments}
-                    placeholder="서버에 키가 설정되어 있으면 비워두세요"
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    선택한 LLM 제공자의 이번 실행에만 사용합니다. 입력값은 점검 설정과 실행 기록에 저장되지 않습니다.
-                  </p>
-                </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"

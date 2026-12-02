@@ -131,6 +131,7 @@ export interface HarnessProviderSummary {
   model: string;
   api_key_env: string;
   env_configured: boolean;
+  runtime_key_configured?: boolean;
   timeout_s?: number | null;
   temperature?: number | null;
   max_output_tokens?: number | null;

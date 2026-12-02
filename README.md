@@ -183,6 +183,13 @@ CWD 기준이 아님), `dotenv_path=`로 파일을 직접 지정할 수 있다. 
 환경이 `.env`보다 우선한다. `from_env(env_mapping)`처럼 명시 매핑을 넘기면 그
 매핑만 읽고 `.env`와 `os.environ`은 읽지 않는다(격리).
 
+UI 작업 서버에서는 `시스템 → LLM → 해당 제공자 → API 키 입력`으로 키를 적용할 수도 있다.
+이 키는 제공자 ID별로 작업 서버 메모리에만 보관하며 서버 재시작 시 사라진다. 해당
+제공자의 UI 점검 실행과 모델 목록 조회에는 화면에서 적용한 키가 환경변수 키보다
+우선한다. 제공자 주소나 키 환경변수 이름을 바꾸거나 제공자를 삭제하면 메모리 키도
+해제한다. `providers/*.json`, 실행 기록, 제공자 조회 응답에는 키 값이 기록되지 않는다.
+CLI 실행은 기존대로 환경변수 또는 `.env`의 키를 사용한다.
+
 ```dotenv
 LLM_PROVIDER_FILE=providers/basalt.json
 BASALT_API_KEY=<set-locally>

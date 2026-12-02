@@ -349,7 +349,7 @@ export function ExperimentConfigSheet({
                   ))}
                 </NativeSelect>
                 <FieldDescription>
-                  제공자 설정에서 모델과 주소를 선택합니다. API 키는 설정 저장 후 점검을 시작할 때 입력할 수 있습니다.
+                  제공자 설정에서 모델과 주소를 선택합니다. API 키는 시스템 → LLM에서 제공자별로 입력합니다.
                 </FieldDescription>
               </Field>
             </div>

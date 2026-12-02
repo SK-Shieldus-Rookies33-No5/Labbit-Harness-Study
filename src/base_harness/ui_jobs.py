@@ -124,6 +124,7 @@ _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 _PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
+_PROVIDER_KEY_RE = re.compile(r"^/providers/([^/]+)/key$")
 _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
 _RUNTIME_PROFILE_IDS = frozenset({
@@ -494,7 +495,9 @@ def _approve_provider_probe(payload: Mapping[str, Any], path: Path) -> dict[str,
         ) from exc
 
 
-def _provider_models(payload: Mapping[str, Any], approvals_file: Path) -> dict[str, list[str]]:
+def _provider_models(
+    payload: Mapping[str, Any], approvals_file: Path, *, key_override: str | None = None,
+) -> dict[str, list[str]]:
     base_url, api_key_env = _provider_probe_pair(payload)
     if (
         _DEFAULT_PROVIDER_PROBES.get(base_url) != api_key_env
@@ -503,7 +506,7 @@ def _provider_models(payload: Mapping[str, Any], approvals_file: Path) -> dict[s
         raise UiJobApiError(
             HTTPStatus.FORBIDDEN, "provider_probe_not_allowed", "Base URL and key name are not enabled for probing."
         )
-    key = read_experiment_env(api_key_env) or dotenv_values(
+    key = key_override or read_experiment_env(api_key_env) or dotenv_values(
         approvals_file.parent / ".env", interpolate=False,
     ).get(api_key_env)
     if not key:
@@ -1405,6 +1408,7 @@ class UiJobService:
         self._attachment_writers = threading.Condition(self._lock)
         self._active_attachment_writes = 0
         self._managers: dict[str, RunManager] = {}
+        self._provider_keys: dict[str, str] = {}
         self._closed = False
 
     def close(self) -> None:
@@ -1415,6 +1419,7 @@ class UiJobService:
             self._attachment_writers.wait_for(lambda: self._active_attachment_writes == 0)
             managers = list(self._managers.values())
             self._managers.clear()
+            self._provider_keys.clear()
             lock_fd = self._lock_fd
             self._lock_fd = None
         for manager in managers:
@@ -1490,14 +1495,59 @@ class UiJobService:
                 )
 
     def list_providers(self) -> dict[str, Any]:
-        providers = list_providers(self._providers_dir)
+        with self._lock:
+            providers = [self._key_status(provider) for provider in list_providers(self._providers_dir)]
         return {"providers": providers, "total": len(providers)}
 
     def get_provider(self, provider_id: str) -> dict[str, Any]:
-        return get_provider(self._providers_dir, provider_id)
+        with self._lock:
+            return self._key_status(get_provider(self._providers_dir, provider_id))
+
+    def _key_status(self, provider: dict[str, Any]) -> dict[str, Any]:
+        return {**provider, "runtime_key_configured": provider["provider_id"] in self._provider_keys}
+
+    def set_provider_key(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if set(payload) != {"api_key"}:
+            raise UiJobApiError(400, "invalid_api_key", "only api_key is allowed")
+        key = payload["api_key"]
+        if (
+            not isinstance(key, str) or not key.strip() or not key.isascii()
+            or not key.isprintable() or len(key.encode("utf-8")) > _MAX_RUN_API_KEY_BYTES
+        ):
+            raise UiJobApiError(400, "invalid_api_key", "api_key must be printable ASCII")
+        with self._lock:
+            provider = get_provider(self._providers_dir, provider_id)
+            self._provider_keys[provider["provider_id"]] = key
+            return self._key_status(provider)
+
+    def clear_provider_key(self, provider_id: str) -> dict[str, Any]:
+        with self._lock:
+            provider = get_provider(self._providers_dir, provider_id)
+            self._provider_keys.pop(provider["provider_id"], None)
+            return self._key_status(provider)
+
+    def _runtime_key_for(self, provider_file: Path | str | None) -> str | None:
+        if provider_file is None:
+            return None
+        path = Path(provider_file).resolve()
+        if path.parent != self._providers_dir:
+            return None
+        with self._lock:
+            return self._provider_keys.get(path.stem)
 
     def probe_provider_models(self, payload: Mapping[str, Any]) -> dict[str, list[str]]:
-        return _provider_models(payload, self._providers_dir.parent / ".provider-probes.json")
+        base_url, api_key_env = _provider_probe_pair(payload)
+        with self._lock:
+            key = next((
+                self._provider_keys.get(provider["provider_id"])
+                for provider in list_providers(self._providers_dir)
+                if provider["base_url"].rstrip("/") == base_url
+                and provider["api_key_env"] == api_key_env
+                and provider["provider_id"] in self._provider_keys
+            ), None)
+        return _provider_models(
+            payload, self._providers_dir.parent / ".provider-probes.json", key_override=key,
+        )
 
     def approve_provider_probe(self, payload: Mapping[str, Any]) -> dict[str, bool]:
         return _approve_provider_probe(payload, self._providers_dir.parent / ".provider-probes.json")
@@ -1510,16 +1560,21 @@ class UiJobService:
             )
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            return save_provider(self._providers_dir, pid, body, create_only=True)
+            return self._key_status(save_provider(self._providers_dir, pid, body, create_only=True))
 
     def update_provider(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            return save_provider(self._providers_dir, provider_id, body, create_only=False)
+            before = get_provider(self._providers_dir, provider_id)
+            updated = save_provider(self._providers_dir, provider_id, body, create_only=False)
+            if (before["base_url"], before["api_key_env"]) != (updated["base_url"], updated["api_key_env"]):
+                self._provider_keys.pop(updated["provider_id"], None)
+            return self._key_status(updated)
 
     def delete_provider(self, provider_id: str) -> dict[str, Any]:
         with self._lock:
             delete_provider(self._providers_dir, provider_id)
+            self._provider_keys.pop(provider_id, None)
         return {"deleted": provider_id}
 
     def list_jobs(self) -> dict[str, Any]:
@@ -1751,6 +1806,8 @@ class UiJobService:
         try:
             cfg = load_job(self._experiments_dir, safe_job)
             cfg, auto_criteria = apply_auto_criteria(cfg)
+            if api_key is None:
+                api_key = self._runtime_key_for(cfg.provider_file)
             if self._start_authorizer is not None:
                 allowed, reason_code = self._start_authorizer(owner, safe_job, cfg)
                 if not allowed:
@@ -2997,6 +3054,11 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     raise UiJobApiError(400, "invalid_query_param", "unexpected query")
                 body = self._read_json_body(unique_keys=True)
                 return self._send_json(HTTPStatus.OK, svc.save_worker_profile(m.group(1), body, create=False))
+            if m := _PROVIDER_KEY_RE.fullmatch(path):
+                if "?" in self.path:
+                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
+                body = self._read_json_body(max_bytes=8192, unique_keys=True)
+                return self._send_json(HTTPStatus.OK, svc.set_provider_key(m.group(1), body))
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 body = self._read_json_body()
                 return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
@@ -3024,6 +3086,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
                     raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
                 return self._send_json(HTTPStatus.OK, svc.delete_worker_profile(m.group(1)))
+            if m := _PROVIDER_KEY_RE.fullmatch(path):
+                if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
+                return self._send_json(HTTPStatus.OK, svc.clear_provider_key(m.group(1)))
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
