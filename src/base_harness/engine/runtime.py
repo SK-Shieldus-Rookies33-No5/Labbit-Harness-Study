@@ -77,7 +77,7 @@ from base_harness.protocols import (
     ToolExecutor,
     VulnerabilityRevalidator,
 )
-from base_harness.redaction import mask_known_secrets
+from base_harness.redaction import mask_known_secrets, sanitize_output_text
 from base_harness.run_db import publication
 from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.types import (
@@ -133,6 +133,41 @@ def _expired_at(deadline: Deadline, returned_at: float) -> bool:
 
 
 _POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
+_MAX_PREREQUISITE_OUTPUT_CHARS = 4096
+_PREREQUISITE_TRUNCATED_SUFFIX = "\n...[truncated]"
+
+
+def _bound_prerequisite_text(
+    text: str, *, known_secrets: tuple[str, ...] = ()
+) -> str:
+    """Redact credentials and cap upstream worker prose before passing to a dependent worker."""
+    masked = sanitize_output_text(text)
+    if known_secrets:
+        masked = mask_known_secrets(masked, known_secrets)
+    if len(masked) > _MAX_PREREQUISITE_OUTPUT_CHARS:
+        keep = _MAX_PREREQUISITE_OUTPUT_CHARS - len(_PREREQUISITE_TRUNCATED_SUFFIX)
+        return masked[:keep] + _PREREQUISITE_TRUNCATED_SUFFIX
+    return masked
+
+
+def _prerequisite_outputs_for(
+    item: IntentTask,
+    acc: _RunAccumulator,
+    *,
+    known_secrets: tuple[str, ...] = (),
+) -> tuple[tuple[str, str], ...]:
+    if not item.depends_on:
+        return ()
+    return tuple(
+        (
+            dep,
+            _bound_prerequisite_text(
+                acc.worker_artifacts[dep].result.final_text,
+                known_secrets=known_secrets,
+            ),
+        )
+        for dep in item.depends_on
+    )
 
 
 class _PlannerEventAdapter:
@@ -1410,6 +1445,7 @@ class ExplorationEngine:
                 sum(i.max_tool_calls for i in fit.kept),
             )
             scheduled.update(item.id for item in fit.kept)
+            known_secrets = self._model_capture.keys if self._model_capture is not None else ()
             return self._execute_round_intents(
                 acc=acc,
                 intents=fit.kept,
@@ -1423,12 +1459,9 @@ class ExplorationEngine:
                 notify_state=notify_state,
                 deadline=work_deadline,
                 required_work=spec.required_work,
-                instruction_overrides={
-                    item.id: item.instructions
-                    + "\n\nVerified prerequisite outputs:\n"
-                    + "\n".join(
-                        f"[{dep}] {acc.worker_artifacts[dep].result.final_text}"
-                        for dep in item.depends_on
+                prerequisite_outputs={
+                    item.id: _prerequisite_outputs_for(
+                        item, acc, known_secrets=known_secrets
                     )
                     for item in fit.kept
                     if item.depends_on
@@ -1892,7 +1925,8 @@ class ExplorationEngine:
             for item in ready:
                 pending.remove(item)
             runnable: list[IntentTask] = []
-            overrides: dict[str, str] = {}
+            prerequisite_outputs: dict[str, tuple[tuple[str, str], ...]] = {}
+            known_secrets = self._model_capture.keys if self._model_capture is not None else ()
             for item in ready:
                 if any(
                     by_id.get(dep) is None or by_id[dep].inputs or not clean(dep)
@@ -1927,13 +1961,8 @@ class ExplorationEngine:
                         skip(item, "input_unavailable")
                         continue
                 if item.depends_on:
-                    overrides[item.id] = (
-                        item.instructions
-                        + "\n\nVerified prerequisite outputs:\n"
-                        + "\n".join(
-                            f"[{dep}] {acc.worker_artifacts[dep].result.final_text}"
-                            for dep in item.depends_on
-                        )
+                    prerequisite_outputs[item.id] = _prerequisite_outputs_for(
+                        item, acc, known_secrets=known_secrets
                     )
                 runnable.append(item)
             if not runnable:
@@ -1950,7 +1979,7 @@ class ExplorationEngine:
                 state_lock=state_lock,
                 notify_state=notify_state,
                 deadline=deadline,
-                instruction_overrides=overrides,
+                prerequisite_outputs=prerequisite_outputs,
                 required_work=spec.required_work,
             )
             progressed |= phase.progressed
@@ -1979,7 +2008,7 @@ class ExplorationEngine:
         state_lock: Lock,
         notify_state: Callable[[], None],
         deadline: Deadline | None = None,
-        instruction_overrides: Mapping[str, str] | None = None,
+        prerequisite_outputs: Mapping[str, tuple[tuple[str, str], ...]] | None = None,
         required_work: Mapping[str, tuple[str, ...]] | None = None,
     ) -> _RoundOutcome:
         work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
@@ -2051,20 +2080,25 @@ class ExplorationEngine:
                     worker_event=payload,
                 )
 
-            # Engine-owned membership: the planner cannot alter which deliverables an
-            # intent counts toward. Omit the keyword when empty for older worker doubles.
+            # Engine-owned membership and untrusted upstream outputs: omit empty keywords
+            # so older worker test doubles stay compatible.
             required_for = tuple(
                 work for work, ids in (required_work or {}).items() if item.id in ids
             )
-            extra: dict[str, Any] = (
-                {"required_work_ids": required_for} if required_for else {}
+            prereqs = (
+                prerequisite_outputs.get(item.id, ())
+                if prerequisite_outputs
+                else ()
             )
+            extra: dict[str, Any] = {}
+            if required_for:
+                extra["required_work_ids"] = required_for
+            if prereqs:
+                extra["prerequisite_outputs"] = prereqs
             try:
                 with deadline_scope(work_deadline):
                     artifact = self._worker.execute_intent(
-                        replace(item, instructions=instruction_overrides[item.id])
-                        if instruction_overrides and item.id in instruction_overrides
-                        else item,
+                        item,
                         run_id=run_id,
                         round_index=round_index,
                         event_callback=on_worker_event,

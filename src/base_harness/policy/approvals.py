@@ -180,8 +180,12 @@ class ApprovalLedger:
                     reasons.append(f"{approval.approval_ref} call budget exhausted")
                     exhausted = True
                 else:
-                    self._used[approval.approval_ref] = self._used.get(approval.approval_ref, 0) + 1
-                    return PolicyDecision.allow(approval_ref=approval.approval_ref)
+                    used = self._used.get(approval.approval_ref, 0) + 1
+                    self._used[approval.approval_ref] = used
+                    return PolicyDecision.allow(
+                        approval_ref=approval.approval_ref,
+                        approval_remaining=max(0, approval.max_calls - used),
+                    )
             return PolicyDecision.deny(
                 RULE,
                 "; ".join(reasons) + "; do not retry",

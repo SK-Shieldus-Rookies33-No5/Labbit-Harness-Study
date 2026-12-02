@@ -321,6 +321,8 @@ def _provider_summary(
         "max_output_tokens": max_output_tokens,
         "context_window_tokens": raw.get("context_window_tokens"),
         "context_output_reserve_tokens": raw.get("context_output_reserve_tokens"),
+        "prompt_cache_key": raw.get("prompt_cache_key"),
+        "supports_tool_choice_none": bool(raw.get("supports_tool_choice_none", False)),
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
     }
@@ -573,7 +575,12 @@ def save_provider(
             "invalid_provider_config",
             "field 'api_key' is forbidden; use 'api_key_env' instead",
         )
-    context_keys = ("context_window_tokens", "context_output_reserve_tokens")
+    preserved_keys = (
+        "context_window_tokens",
+        "context_output_reserve_tokens",
+        "prompt_cache_key",
+        "supports_tool_choice_none",
+    )
     allowed_keys = {
         "schema_version",
         "base_url",
@@ -582,7 +589,7 @@ def save_provider(
         "timeout_s",
         "temperature",
         "max_output_tokens",
-        *context_keys,
+        *preserved_keys,
         "reasoning",
         "max_retries",
     }
@@ -615,8 +622,8 @@ def save_provider(
         doc["max_output_tokens"] = max_output_tokens
 
     # Older clients omit these keys. Explicit null or an empty string clears a field.
-    omitted_context_keys = [key for key in context_keys if key not in payload]
-    if not create_only and omitted_context_keys:
+    omitted_preserved_keys = [key for key in preserved_keys if key not in payload]
+    if not create_only and omitted_preserved_keys:
         try:
             existing = json.loads(target.read_text(encoding="utf-8"))
             if not isinstance(existing, dict):
@@ -627,8 +634,8 @@ def save_provider(
                 "invalid_provider_config",
                 "existing provider could not be read",
             ) from exc
-        doc.update({key: existing[key] for key in omitted_context_keys if key in existing})
-    for key in context_keys:
+        doc.update({key: existing[key] for key in omitted_preserved_keys if key in existing})
+    for key in preserved_keys:
         value = payload.get(key)
         if value is not None and value != "":
             doc[key] = value

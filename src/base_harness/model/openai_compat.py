@@ -188,6 +188,10 @@ class OpenAICompatClient:
     def model_config(self) -> ModelConfig:
         return self._config
 
+    @property
+    def supports_tool_choice_none(self) -> bool:
+        return self._config.supports_tool_choice_none
+
     def estimate_payload_bytes(
         self,
         messages: Sequence[Message],

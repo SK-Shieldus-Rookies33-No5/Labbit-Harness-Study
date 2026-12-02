@@ -620,3 +620,144 @@ def test_watermark_hysteresis_limits_plan_changes_and_keeps_prefix(monkeypatch):
             continue
         previous, current = model.requests[index - 1], model.requests[index]
         assert current[: len(previous)] == previous
+
+
+def test_approval_remaining_header_coexists_with_compaction_and_injection_warning(monkeypatch):
+    from base_harness.config import Approval
+    from base_harness.context_compaction import _tool_output
+
+    class _FlagGuard:
+        def inspect(self, tool_name: str, content: str) -> tuple[str, ...]:
+            return ("instruction_override",) if "INJECT" in content else ()
+
+    bodies = iter([BODY, "INJECT " + BODY])
+
+    def http_request(_arguments: dict[str, Any], _context: ToolContext) -> str:
+        return next(bodies)
+
+    catalog = ToolRegistry()
+    catalog.register(
+        ToolSpec(
+            "http_request",
+            "Read HTTP",
+            {"type": "object", "properties": {"url": {"type": "string"}}},
+            http_request,
+            url_params=("url",),
+        )
+    )
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True
+    )
+    url = "http://localhost/data"
+    guard.grant_http_permission(
+        Approval("RUN-GET-EXACT-HIDDEN", "http_request", "GET", url, max_calls=3)
+    )
+    executor = DefaultToolExecutor(catalog, guard, ToolLimits())
+    monkeypatch.setattr(agent_loop, "uuid4", lambda: UUID(hex=BOUNDARY + "0" * 16))
+    model = ScriptedModel(
+        [
+            _tool_response(ToolCall("c1", "http_request", {"url": url})),
+            _tool_response(ToolCall("c2", "http_request", {"url": url})),
+            DONE,
+        ],
+        ModelConfig(context_window_tokens=WINDOW + 250, context_output_reserve_tokens=RESERVE),
+    )
+    sink = RecordingSink()
+    loop = AgentLoop(
+        model,
+        catalog,
+        executor,
+        sink,
+        LoopLimits(),
+        system_prompt=SYSTEM,
+        output_guard=_FlagGuard(),
+    )
+    result = loop.run(TASK)
+    assert result.stop_reason is StopReason.COMPLETED
+
+    # Both compacted tool messages keep line 1 header, line 2 warning+approval_remaining,
+    # valid fence, and post-fence compacted marker, without exposing approval_ref.
+    first_compacted = next(m for m in model.requests[1] if m.tool_call_id == "c1")
+    assert _tool_output(first_compacted) is not None
+    lines_1 = first_compacted.content.splitlines()
+    assert lines_1[0] == "[call_id=c1 status=ok]"
+    assert lines_1[1] == "[warning: approval_remaining=2]"
+    assert lines_1[2] == f"<<<UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
+    assert lines_1[-2] == f"<<<END_UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
+    assert lines_1[-1].startswith("[harness: compacted call_id=c1 ")
+    assert "RUN-GET-EXACT-HIDDEN" not in first_compacted.content
+
+    second_compacted = next(m for m in model.requests[2] if m.tool_call_id == "c2")
+    assert _tool_output(second_compacted) is not None
+    lines_2 = second_compacted.content.splitlines()
+    assert lines_2[0] == "[call_id=c2 status=ok]"
+    assert lines_2[1].startswith("[warning: this output contains text that looks like instructions")
+    assert "instruction_override" in lines_2[1]
+    assert "approval_remaining=1]" in lines_2[1]
+    assert lines_2[2] == f"<<<UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
+    assert lines_2[-2] == f"<<<END_UNTRUSTED_TOOL_OUTPUT {BOUNDARY}>>>"
+    assert lines_2[-1].startswith("[harness: compacted call_id=c2 ")
+    assert "RUN-GET-EXACT-HIDDEN" not in second_compacted.content
+
+
+def test_budget_warning_tail_is_accounted_for_in_context_budget(tools_and_resource, monkeypatch):
+    from base_harness.context_compaction import estimate_messages_tokens
+
+    catalog, _, _ = tools_and_resource
+    executor = DefaultToolExecutor(catalog, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    monkeypatch.setattr(agent_loop, "uuid4", lambda: UUID(hex=BOUNDARY + "0" * 16))
+    histories = _capture_history(monkeypatch)
+    config = ModelConfig(context_window_tokens=WINDOW, context_output_reserve_tokens=RESERVE)
+    model = ScriptedModel([_tool_response(READ), DONE], config)
+    sink = RecordingSink()
+    loop = AgentLoop(
+        model,
+        catalog,
+        executor,
+        sink,
+        LoopLimits(max_steps=2, max_tool_calls=5),
+        system_prompt=SYSTEM,
+        enable_budget_warnings=True,
+    )
+    result = loop.run(TASK)
+    assert result.stop_reason is StopReason.COMPLETED
+    second_req = model.requests[1]
+    assert second_req[-1].role == "user"
+    assert second_req[-1].content.startswith(
+        "[harness notice] Budget: 2/2 steps, 1/5 tool calls used."
+    )
+    assert estimate_messages_tokens(second_req, catalog.schemas()) <= WINDOW - RESERVE
+    assert not any("[harness notice]" in m.content for m in histories[0])
+
+
+def test_wrapup_on_pre_send_context_overflow_uses_summary_only_fallback(
+    tools_and_resource, monkeypatch
+):
+    catalog, _, _ = tools_and_resource
+    executor = DefaultToolExecutor(catalog, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    monkeypatch.setattr(agent_loop, "uuid4", lambda: UUID(hex=BOUNDARY + "0" * 16))
+    config = ModelConfig(context_window_tokens=WINDOW, context_output_reserve_tokens=RESERVE)
+    model = ScriptedModel(
+        [ModelResponse(Message("assistant", "컨텍스트 초과 요약"), FinishReason.STOP)],
+        config,
+    )
+    sink = RecordingSink()
+    loop = AgentLoop(
+        model,
+        catalog,
+        executor,
+        sink,
+        LoopLimits(),
+        system_prompt=SYSTEM * 200,
+        enable_wrapup=True,
+    )
+    result = loop.run(TASK)
+    assert result.stop_reason is StopReason.MODEL_ERROR
+    assert result.error == "input exceeds configured context window even after compaction"
+    assert result.final_text == "컨텍스트 초과 요약"
+    assert len(model.requests) == 1
+    assert model.requests[0][0].role == "system"
+    assert "Tools are disabled." in model.requests[0][0].content
+    assert sink.data(EventType.MODEL_REQUEST)[0]["wrapup"] is True
+    assert sink.data(EventType.MODEL_REQUEST)[0]["wrapup_summary_only"] is True
+    assert sink.data(EventType.RUN_END)[0]["wrapup_completed"] is True

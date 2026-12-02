@@ -151,6 +151,7 @@ class DefaultToolExecutor:
         finally:
             policy_finished.set()
 
+        remaining = decision.approval_remaining
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:
@@ -163,8 +164,14 @@ class DefaultToolExecutor:
                 and decision.approval_ref
             ):
                 self.guard.refund_read_permission(decision.approval_ref)
+                if remaining is not None:
+                    remaining += 1
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
-        return replace(outcome, approval_ref=decision.approval_ref)
+        return replace(
+            outcome,
+            approval_ref=decision.approval_ref,
+            approval_remaining=remaining,
+        )
 
     @staticmethod
     def _normalise(call: ToolCall, output: object) -> ToolResult:

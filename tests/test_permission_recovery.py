@@ -101,11 +101,14 @@ class Worker:
     def __init__(self):
         self.calls = []
         self.instructions = {}
+        self.prerequisites = {}
         self.b_done = Event()
 
-    def execute_intent(self, intent, *, run_id, round_index, **_kwargs):
+    def execute_intent(self, intent, *, run_id, round_index, **kwargs):
         self.calls.append(intent.id)
         self.instructions[intent.id] = intent.instructions
+        if "prerequisite_outputs" in kwargs:
+            self.prerequisites[intent.id] = kwargs["prerequisite_outputs"]
         if intent.id == "B":
             self.b_done.set()
         text = f"text\n{intent.id}\n"
@@ -227,7 +230,10 @@ def test_revised_approval_resumes_original_A_and_C_after_B(tmp_path):
         result = manager.wait("run", timeout_s=3)
         assert result.stop_reason.value == "permission_recovery_completed"
         assert worker.calls == ["B", "A", "C"]
-        assert "text\nA\n" in worker.instructions["C"]
+        assert worker.instructions["C"] == "C instructions"
+        assert "Verified prerequisite outputs" not in worker.instructions["C"]
+        assert worker.prerequisites["C"] == (("A", "text\nA\n"),)
+        assert "A" not in worker.prerequisites and "B" not in worker.prerequisites
         assert planner.revision_calls == 1
         receipts, events, decision = public_evidence(tmp_path, "run")
         assert [(row[0], row[1], row[2]) for row in receipts] == [
@@ -1046,7 +1052,10 @@ def test_approved_round_waits_for_declared_dependency_before_C(tmp_path):
         result = manager.wait("run", timeout_s=3)
         assert result.status.value == "completed"
         assert worker.calls.count("C") == 1
-        assert "text\nA\n" in worker.instructions["C"]
+        assert worker.instructions["C"] == "C instructions"
+        assert "Verified prerequisite outputs" not in worker.instructions["C"]
+        assert worker.prerequisites["C"] == (("A", "text\nA\n"),)
+        assert "A" not in worker.prerequisites and "B" not in worker.prerequisites
     finally:
         release.set()
         manager.shutdown()

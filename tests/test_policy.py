@@ -447,11 +447,13 @@ def test_interactive_read_expiry_boundary_preserves_other_budget(seconds: int) -
 
     result = guard.check(read, arguments)
     if seconds < 0:
-        assert result == PolicyDecision.allow(approval_ref="LIMITED")
+        assert result == PolicyDecision.allow(approval_ref="LIMITED", approval_remaining=0)
     else:
         assert (result.allowed, result.rule, result.approval_ref) == (False, "permission", "")
     assert guard.check(read, arguments).rule == "permission"
-    assert guard.check(read, other) == PolicyDecision.allow(approval_ref="OTHER")
+    assert guard.check(read, other) == PolicyDecision.allow(
+        approval_ref="OTHER", approval_remaining=0
+    )
     assert guard.check(read, other).rule == "permission"
 
 
@@ -464,7 +466,9 @@ def test_interactive_write_still_uses_static_approval_first() -> None:
     arguments = {"url": LOGIN.url, "method": LOGIN.method}
     assert guard.check(SEND, arguments).rule == "permission"
     guard.grant_approval(replace(LOGIN, approval_ref="RUN", expires_at=NOW.isoformat()))
-    assert guard.check(SEND, arguments) == PolicyDecision.allow(approval_ref="A-1")
+    assert guard.check(SEND, arguments) == PolicyDecision.allow(
+        approval_ref="A-1", approval_remaining=1
+    )
 
 
 @pytest.mark.parametrize("mutating", [False, True])
@@ -530,7 +534,9 @@ def test_invalid_interactive_approval_url_blocks_without_using_other_budget(inva
 
     result = guard.check(read, {"url": url, "method": "GET"})
     assert (result.allowed, result.rule, result.approval_ref) == (False, "permission", "")
-    assert guard.check(read, {"url": url, "method": "HEAD"}) == PolicyDecision.allow("VALID")
+    assert guard.check(read, {"url": url, "method": "HEAD"}) == PolicyDecision.allow(
+        "VALID", approval_remaining=0
+    )
     assert guard.check(read, {"url": url, "method": "HEAD"}).rule == "permission"
 
 
@@ -692,3 +698,91 @@ def test_blocked_result_renders_rule_and_code_outside_fence() -> None:
     assert "UNTRUSTED_TOOL_OUTPUT" not in content
     match = _REASON_CODE.match(body)
     assert match and match[1] == "permission:PERMISSION_NOT_GRANTED"
+
+
+def test_approval_remaining_decrements_for_read_and_mutating_without_exposing_ref() -> None:
+    from base_harness.loop.agent_loop import AgentLoop
+
+    read_tool = replace(_read_spec(), handler=lambda args, ctx: "read-body")
+    write_tool = replace(
+        SEND,
+        parameters={
+            "type": "object",
+            "properties": {"url": {"type": "string"}, "method": {"type": "string"}},
+        },
+        handler=lambda args, ctx: "write-body",
+    )
+    registry = ToolRegistry()
+    registry.register(read_tool)
+    registry.register(write_tool)
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)),
+        require_http_permissions=True,
+    )
+    read_url = "http://localhost/items"
+    write_url = "http://localhost/submit"
+    guard.grant_http_permission(
+        Approval("RUN-GET-EXACT-SECRET-R", "http_request", "GET", read_url, max_calls=3)
+    )
+    guard.grant_approval(
+        Approval("WRITE-SECRET-REF", "http_send", "POST", write_url, max_calls=2)
+    )
+    executor = DefaultToolExecutor(registry, guard, ToolLimits())
+
+    # G-1 Option B stays strict: query mismatch on RUN-GET-EXACT- is still rejected.
+    mismatch = executor.execute(
+        ToolCall("r0", "http_request", {"url": read_url + "?q=1", "method": "GET"}),
+        ToolContext("run", "r0"),
+    )
+    assert mismatch.status is ToolStatus.BLOCKED
+    assert mismatch.approval_remaining is None
+
+    class _State:
+        def __init__(self) -> None:
+            self.messages: list = []
+            self.flagged: dict = {}
+            self.boundary = "B0UNDARY"
+
+    state = _State()
+    read_remaining = []
+    for index in range(3):
+        call = ToolCall(f"r{index + 1}", "http_request", {"url": read_url, "method": "GET"})
+        res = executor.execute(call, ToolContext("run", call.id))
+        assert res.status is ToolStatus.OK
+        assert res.approval_ref == "RUN-GET-EXACT-SECRET-R"
+        read_remaining.append(res.approval_remaining)
+        AgentLoop._append_result(state, call, res)
+        rendered = state.messages[-1].content
+        lines = rendered.splitlines()
+        assert lines[0] == f"[call_id={call.id} status=ok]"
+        assert lines[1] == f"[warning: approval_remaining={res.approval_remaining}]"
+        assert lines[2] == "<<<UNTRUSTED_TOOL_OUTPUT B0UNDARY>>>"
+        assert "RUN-GET-EXACT-SECRET-R" not in rendered
+    assert read_remaining == [2, 1, 0]
+    exhausted_read = executor.execute(
+        ToolCall("r4", "http_request", {"url": read_url, "method": "GET"}),
+        ToolContext("run", "r4"),
+    )
+    assert exhausted_read.status is ToolStatus.BLOCKED
+    assert exhausted_read.approval_remaining is None
+
+    write_remaining = []
+    for index in range(2):
+        call = ToolCall(f"w{index + 1}", "http_send", {"url": write_url, "method": "POST"})
+        res = executor.execute(call, ToolContext("run", call.id))
+        assert res.status is ToolStatus.OK
+        assert res.approval_ref == "WRITE-SECRET-REF"
+        write_remaining.append(res.approval_remaining)
+        AgentLoop._append_result(state, call, res)
+        rendered = state.messages[-1].content
+        lines = rendered.splitlines()
+        assert lines[0] == f"[call_id={call.id} status=ok]"
+        assert lines[1] == f"[warning: approval_remaining={res.approval_remaining}]"
+        assert "WRITE-SECRET-REF" not in rendered
+    assert write_remaining == [1, 0]
+    exhausted_write = executor.execute(
+        ToolCall("w3", "http_send", {"url": write_url, "method": "POST"}),
+        ToolContext("run", "w3"),
+    )
+    assert exhausted_write.status is ToolStatus.BLOCKED
+    assert exhausted_write.approval_remaining is None

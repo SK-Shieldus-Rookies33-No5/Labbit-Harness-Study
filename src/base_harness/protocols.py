@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import inspect
 import ssl
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.types import (
@@ -43,7 +44,12 @@ class ModelClient(Protocol):
     """
 
     def complete(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> ModelResponse: ...
 
 
@@ -52,7 +58,13 @@ class AuditedModelClient(ModelClient, Protocol):
     """Optional model instrumentation supplied by the assembly layer."""
 
     def complete_phase(
-        self, phase: str, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        phase: str,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> ModelResponse: ...
 
     def decision_outcome(
@@ -60,12 +72,78 @@ class AuditedModelClient(ModelClient, Protocol):
     ) -> None: ...
 
 
+def accepted_model_kwargs(
+    fn: Callable[..., Any],
+    *,
+    tool_choice: str | None = None,
+    prompt_cache_key: str | None = None,
+) -> dict[str, Any]:
+    """Return only non-None optional model kwargs accepted by `fn`."""
+    present: dict[str, Any] = {}
+    if tool_choice is not None:
+        present["tool_choice"] = tool_choice
+    if prompt_cache_key is not None:
+        present["prompt_cache_key"] = prompt_cache_key
+    if not present:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return present
+    return {
+        name: value
+        for name, value in present.items()
+        if (param := params.get(name)) is not None
+        and param.kind in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    }
+
+
+def model_supports_tool_choice_none(model: Any) -> bool:
+    """Whether `model` explicitly opts in to keeping `tools` with `tool_choice="none"`."""
+    direct = getattr(model, "supports_tool_choice_none", None)
+    if isinstance(direct, bool):
+        return direct
+    config = getattr(model, "model_config", None)
+    return bool(getattr(config, "supports_tool_choice_none", False))
+
+
+def complete_model(
+    model: ModelClient,
+    messages: Sequence[Message],
+    tools: Sequence[dict[str, Any]],
+    *,
+    tool_choice: str | None = None,
+    prompt_cache_key: str | None = None,
+) -> ModelResponse:
+    kwargs = accepted_model_kwargs(
+        model.complete, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+    )
+    return model.complete(messages, tools, **kwargs)
+
+
 def complete_phase(
-    model: ModelClient, phase: str, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+    model: ModelClient,
+    phase: str,
+    messages: Sequence[Message],
+    tools: Sequence[dict[str, Any]],
+    *,
+    tool_choice: str | None = None,
+    prompt_cache_key: str | None = None,
 ) -> ModelResponse:
     if isinstance(model, AuditedModelClient):
-        return model.complete_phase(phase, messages, tools)
-    return model.complete(messages, tools)
+        kwargs = accepted_model_kwargs(
+            model.complete_phase, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+        )
+        return model.complete_phase(phase, messages, tools, **kwargs)
+    return complete_model(
+        model,
+        messages,
+        tools,
+        tool_choice=tool_choice,
+        prompt_cache_key=prompt_cache_key,
+    )
 
 
 def decision_outcome(

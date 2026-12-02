@@ -260,6 +260,7 @@ class ToolResult:
     internal_content_overflow: bool = dc_field(
         default=False, repr=False, compare=False, metadata={"serialize": False}
     )
+    approval_remaining: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -275,10 +276,17 @@ class PolicyDecision:
     # Structured block code (e.g. PERMISSION_OTHER_INTENT). Never carries another intent's
     # approval URL or ref; empty for rules without a code.
     code: str = ""
+    approval_remaining: int | None = None
 
     @classmethod
-    def allow(cls, approval_ref: str = "") -> PolicyDecision:
-        return cls(allowed=True, approval_ref=approval_ref)
+    def allow(
+        cls, approval_ref: str = "", *, approval_remaining: int | None = None
+    ) -> PolicyDecision:
+        return cls(
+            allowed=True,
+            approval_ref=approval_ref,
+            approval_remaining=approval_remaining,
+        )
 
     @classmethod
     def deny(cls, rule: str, reason: str, code: str = "") -> PolicyDecision:

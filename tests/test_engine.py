@@ -403,11 +403,17 @@ def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path
             return _calls(("source-read", "read", {"target": "sql-construction"}))
         return _text("Reviewed SQL query construction")
 
-    harness = Harness(HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False), model=_CallableClient(model_fn),
-                      tools=_basic_tools(executed))
-    result = harness.run_iterative(ObjectiveSpec(
-        "Investigate SQLi paths", constraints=RunConstraints(max_rounds=2, planner_tools=("capture_graph",))
-    ))
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False),
+        model=_CallableClient(model_fn),
+        tools=_basic_tools(executed),
+    )
+    result = harness.run_iterative(
+        ObjectiveSpec(
+            "Investigate SQLi paths",
+            constraints=RunConstraints(max_rounds=2, planner_tools=("capture_graph",)),
+        )
+    )
 
     assert result.status is RunLifecycleStatus.COMPLETED, result.error
     assert result.state.intents_executed == 1
@@ -1640,3 +1646,82 @@ def test_engine_passes_required_work_ids_to_worker():
     ExplorationEngine(planner, _RecordingWorker()).run(spec)
     # Intents outside required_work get no keyword (compatible with older worker doubles).
     assert seen == {"a1": ("work_a",), "b1": ("work_b",), "free": None}
+
+
+def test_engine_passes_masked_bounded_prerequisite_outputs_without_mutating_instructions():
+    from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
+
+    secret_and_long = (
+        "Authorization: Bearer super-secret-jwt-value\n"
+        "token=inline_leak_999\n"
+        + ("X" * 5000)
+    )
+    seen_instructions: dict[str, str] = {}
+    seen_prereqs: dict[str, Any] = {}
+    strict_called: list[str] = []
+
+    class _DependencyWorker(FakeWorker):
+        def execute_intent(self, intent, *, run_id, round_index, **kwargs):
+            seen_instructions[intent.id] = intent.instructions
+            if "prerequisite_outputs" in kwargs:
+                seen_prereqs[intent.id] = kwargs["prerequisite_outputs"]
+            else:
+                strict_called.append(intent.id)
+            artifact = super().execute_intent(
+                intent, run_id=run_id, round_index=round_index, **kwargs
+            )
+            if intent.id == "A":
+                result = RunResult(
+                    artifact.worker_run_id,
+                    intent.task,
+                    StopReason.COMPLETED,
+                    secret_and_long,
+                    (),
+                    1,
+                    0,
+                    "",
+                    "",
+                )
+                summary = IntentExecutionSummary(
+                    intent.id,
+                    artifact.worker_run_id,
+                    round_index,
+                    intent.intent,
+                    "",
+                    StopReason.COMPLETED,
+                    secret_and_long,
+                    1,
+                    0,
+                    progressed=True,
+                )
+                return WorkerExecutionArtifact(
+                    intent.id, artifact.worker_run_id, result, "", "", summary=summary
+                )
+            return artifact
+
+    upstream = IntentTask("A", "collect", "collect task", "A instr", (), 2, 0)
+    downstream = IntentTask(
+        "C", "analyze", "analyze task", "C instr", (), 2, 0, depends_on=("A",)
+    )
+    independent = _task("D")
+    planner = FakePlanner([
+        _continue(upstream, downstream, independent),
+        PlannerDecision(0, PlannerAction.COMPLETE, "done"),
+    ])
+    spec = ObjectiveSpec(
+        "obj",
+        constraints=RunConstraints(max_intents_per_round=3, max_total_intents=4),
+    )
+    result = ExplorationEngine(planner, _DependencyWorker()).run(spec)
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert seen_instructions["C"] == "C instr"
+    assert "Verified prerequisite outputs" not in seen_instructions["C"]
+    assert set(strict_called) == {"A", "D"}
+    assert "A" not in seen_prereqs and "D" not in seen_prereqs
+    ((dep_id, dep_text),) = seen_prereqs["C"]
+    assert dep_id == "A"
+    assert len(dep_text) <= 4096
+    assert "super-secret-jwt-value" not in dep_text
+    assert "inline_leak_999" not in dep_text
+    assert MASK in dep_text
+    assert dep_text.endswith("\n...[truncated]")

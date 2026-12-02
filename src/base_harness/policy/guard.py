@@ -102,6 +102,7 @@ class DefaultPolicyGuard:
     ) -> PolicyDecision:
         matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""
+        approval_remaining: int | None = None
         for name, rule in self._rules:
             allowed_refs: frozenset[str] | None = None
             interactive_tool = spec.name in INTERACTIVE_HTTP_GUARD_TOOLS
@@ -162,12 +163,17 @@ class DefaultPolicyGuard:
             if not decision.allowed:
                 return decision
             approval_ref = decision.approval_ref or approval_ref
+            if decision.approval_remaining is not None:
+                approval_remaining = decision.approval_remaining
         if matching_permissions and not spec.mutating:
             try:
                 return self._consume_read_permission(matching_permissions)
             except Exception as exc:
                 return PolicyDecision.deny("permission", f"{type(exc).__name__}: {exc}")
-        return PolicyDecision.allow(approval_ref=approval_ref)
+        return PolicyDecision.allow(
+            approval_ref=approval_ref,
+            approval_remaining=approval_remaining,
+        )
 
     def _missing_permission(
         self,
@@ -231,8 +237,12 @@ class DefaultPolicyGuard:
             for item in matching:
                 used = self._permission_used.get(item.approval_ref, 0)
                 if used < item.max_calls:
-                    self._permission_used[item.approval_ref] = used + 1
-                    return PolicyDecision.allow(approval_ref=item.approval_ref)
+                    used += 1
+                    self._permission_used[item.approval_ref] = used
+                    return PolicyDecision.allow(
+                        approval_ref=item.approval_ref,
+                        approval_remaining=max(0, item.max_calls - used),
+                    )
             return PolicyDecision.deny(
                 "permission",
                 "approved call budget exhausted; approved calls are used up, do not retry",

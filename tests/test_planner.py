@@ -2026,3 +2026,62 @@ def test_empty_capture_graph_recovery_respects_step_and_time_limits():
         Planner(expired, registry).decide(spec, executor=Executor())
     assert len(expired.calls) == 2
     assert executed == ["empty", "empty2"]
+
+
+def test_planner_decision_only_step_uses_tool_choice_none_when_supported():
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register_all(
+        [ToolSpec("capture_graph", "Read graph", {"type": "object"}, lambda _a, _c: "")]
+    )
+
+    class Executor:
+        def execute(self, call: ToolCall, _context):
+            return ToolResult(
+                call.id,
+                call.name,
+                ToolStatus.OK,
+                '{"edges":[],"next_after":0,"script_elements_omitted":0}',
+            )
+
+    class ToolChoiceRecordingModel:
+        def __init__(self, responses, *, supports_tool_choice_none: bool) -> None:
+            self._responses = iter(responses)
+            self.supports_tool_choice_none = supports_tool_choice_none
+            self.calls: list[tuple[list[Message], list[dict], str | None]] = []
+
+        def complete(self, messages, tools, *, tool_choice=None, prompt_cache_key=None):
+            self.calls.append((list(messages), list(tools), tool_choice))
+            return next(self._responses)
+
+    graph_call = ModelResponse(
+        Message(
+            "assistant",
+            tool_calls=(ToolCall("g1", "capture_graph", {"after": 0, "limit": 5}),),
+        ),
+        FinishReason.TOOL_CALLS,
+    )
+    done = text('{"action":"complete","summary":"done","intents":[]}')
+    spec = ObjectiveSpec(
+        "Inspect one target",
+        constraints=RunConstraints(
+            planner_tools=("capture_graph",),
+            max_planner_steps_per_round=3,
+            max_planner_tool_calls_per_round=1,
+        ),
+    )
+
+    supported_model = ToolChoiceRecordingModel([graph_call, done], supports_tool_choice_none=True)
+    res_supported = Planner(supported_model, registry).decide(spec, executor=Executor())
+    assert res_supported.action is PlannerAction.COMPLETE
+    assert len(supported_model.calls) == 2
+    assert len(supported_model.calls[0][1]) == 1 and supported_model.calls[0][2] is None
+    assert supported_model.calls[1][1] == supported_model.calls[0][1]
+    assert supported_model.calls[1][2] == "none"
+
+    legacy_model = ToolChoiceRecordingModel([graph_call, done], supports_tool_choice_none=False)
+    res_legacy = Planner(legacy_model, registry).decide(spec, executor=Executor())
+    assert res_legacy.action is PlannerAction.COMPLETE
+    assert len(legacy_model.calls) == 2
+    assert len(legacy_model.calls[0][1]) == 1 and legacy_model.calls[0][2] is None
+    assert legacy_model.calls[1][1] == []
+    assert legacy_model.calls[1][2] is None
