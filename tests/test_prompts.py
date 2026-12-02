@@ -6,6 +6,7 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -458,3 +459,51 @@ def test_loading_works_from_a_different_cwd(tmp_path):
         [sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, check=True
     )
     assert result.stdout.splitlines() == ["Assigned target: T", str(len(DEFAULT_SYSTEM_PROMPT))]
+
+
+def test_required_work_block_injected_only_for_required_intents(tmp_path):
+    from test_worker_prompt_layers import _intent, _worker
+
+    from base_harness import worker_profiles
+
+    block = load_prompt("worker/required_work.md", work_ids="work_a, work_b")
+    assert block.startswith(
+        "Required deliverable: this intent fulfils required_work work_a, work_b."
+    )
+    assert "every tool call returns\nstatus=ok" in block
+    raw = (ROOT / "prompts" / "worker" / "required_work.md").read_text("utf-8")
+    assert raw.endswith(".\n") and not raw.endswith("\n\n")
+
+    worker = _worker(tmp_path)
+    general = worker_profiles.load_snapshot().profiles["general"]
+    intent = replace(
+        _intent("i1", "general", instructions="PLANNER-INSTRUCTIONS"),
+        target="http://t/x",
+    )
+    plain = worker.prompt_parts(intent, general)
+    assert not any("Required deliverable" in item for item in plain.intent_blocks)
+    required = worker.prompt_parts(intent, general, (), ("work_a", "work_b"))
+    blocks = list(required.intent_blocks)
+    header = load_prompt("worker/intent_header.md", intent_id="i1", intent=intent.intent)
+    target = load_prompt("worker/intent_target.md", target=intent.target)
+    assert blocks[blocks.index(target) + 1] == block
+    assert blocks.index(block) < blocks.index("PLANNER-INSTRUCTIONS")
+    assert header in blocks
+    assert required.static_layers == plain.static_layers
+    assert [b for b in blocks if b != block] == list(plain.intent_blocks)
+
+
+def test_finalize_prompt_mentions_coverage_unfinished_and_required_work_status():
+    finalize = load_prompt("planner/finalize_system.md")
+    for phrase in (
+        "required_work_status",
+        "coverage_unfinished",
+        "`required_work_unfinished`",
+        "bola_candidate_unassessed",
+        "A harness-policy block is not a finding about the target.",
+    ):
+        assert phrase in finalize, phrase
+    iterative = (ROOT / "prompts" / "planner" / "iterative_system.md").read_text("utf-8")
+    assert "required_work_clean" in iterative and "non_ok_call_ids" in iterative
+    assert "regardless of query values" not in iterative
+    assert "RUN-GET-EXACT" in iterative

@@ -141,8 +141,11 @@ class DefaultToolExecutor:
             if not decision.allowed:
                 if read_reserved:
                     self.bola_read_gate.cancel(context.run_id, context.call_id)
+                label = (
+                    f"{decision.rule}:{decision.code}" if decision.code else decision.rule
+                )
                 return result(
-                    ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
+                    ToolStatus.BLOCKED, f"blocked by policy [{label}]: {decision.reason}"
                 )
             allowed = True
         finally:

@@ -1077,6 +1077,8 @@ class ExplorationEngine:
             )
             if ordered:
                 round_kwargs["spec"] = objective_spec
+            else:
+                round_kwargs["required_work"] = objective_spec.required_work
             round_outcome = execute_round(**round_kwargs)
 
             if capture_failed():
@@ -1420,6 +1422,7 @@ class ExplorationEngine:
                 state_lock=state_lock,
                 notify_state=notify_state,
                 deadline=work_deadline,
+                required_work=spec.required_work,
                 instruction_overrides={
                     item.id: item.instructions
                     + "\n\nVerified prerequisite outputs:\n"
@@ -1948,6 +1951,7 @@ class ExplorationEngine:
                 notify_state=notify_state,
                 deadline=deadline,
                 instruction_overrides=overrides,
+                required_work=spec.required_work,
             )
             progressed |= phase.progressed
             timed_out |= phase.timed_out
@@ -1976,6 +1980,7 @@ class ExplorationEngine:
         notify_state: Callable[[], None],
         deadline: Deadline | None = None,
         instruction_overrides: Mapping[str, str] | None = None,
+        required_work: Mapping[str, tuple[str, ...]] | None = None,
     ) -> _RoundOutcome:
         work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
         for item in intents:
@@ -2046,6 +2051,14 @@ class ExplorationEngine:
                     worker_event=payload,
                 )
 
+            # Engine-owned membership: the planner cannot alter which deliverables an
+            # intent counts toward. Omit the keyword when empty for older worker doubles.
+            required_for = tuple(
+                work for work, ids in (required_work or {}).items() if item.id in ids
+            )
+            extra: dict[str, Any] = (
+                {"required_work_ids": required_for} if required_for else {}
+            )
             try:
                 with deadline_scope(work_deadline):
                     artifact = self._worker.execute_intent(
@@ -2056,6 +2069,7 @@ class ExplorationEngine:
                         round_index=round_index,
                         event_callback=on_worker_event,
                         cancel_check=token.is_cancelled,
+                        **extra,
                     )
                 with round_lock:
                     late = closed.is_set()

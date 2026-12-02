@@ -212,6 +212,7 @@ class IntentWorker(Protocol):
         round_index: int,
         event_callback: Any = None,
         cancel_check: Any = None,
+        required_work_ids: tuple[str, ...] = (),
     ) -> WorkerExecutionArtifact: ...
 
 

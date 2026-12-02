@@ -170,7 +170,7 @@ def test_state_change_needs_matching_approval(tmp_path):
     blocked, _ = _harness(tmp_path / "a", list(script))
     output = blocked.run("주문 생성")
     assert [b["reason"].split("]")[0] for b in _events(output, "policy_block")] == [
-        "blocked by policy [approval"
+        "blocked by policy [approval:APPROVAL_RECORD_MISSING"
     ] * 2
     assert _events(output, "approval_used") == []
 

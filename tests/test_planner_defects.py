@@ -1691,3 +1691,82 @@ def test_planner_finalize_rejects_malformed_assessment(content):
         Planner(malformed, ToolRegistry()).finalize(
             ObjectiveSpec("Goal"), ExplorationState(run_id="r")
         )
+
+
+def _rw_summary(intent_id: str, *statuses: ToolStatus, stop=StopReason.COMPLETED):
+    from base_harness.types import IntentExecutionSummary
+
+    return IntentExecutionSummary(
+        intent_id, f"w-{intent_id}", 1, "inspect", "target", stop, "done", 1, len(statuses),
+        tool_activities=tuple(
+            ToolActivitySummary(f"{intent_id}-c{n}", "http_request", status)
+            for n, status in enumerate(statuses)
+        ),
+        progressed=True,
+    )
+
+
+def test_planner_summary_marks_required_work_clean():
+    from base_harness.planner.iterative import _planner_summary
+
+    clean = _planner_summary(_rw_summary("a1", ToolStatus.OK, ToolStatus.OK))
+    assert clean["required_work_clean"] is True and clean["non_ok_call_ids"] == []
+    statuses = (ToolStatus.OK, ToolStatus.BLOCKED) + (ToolStatus.TIMEOUT,) * 11
+    dirty = _planner_summary(_rw_summary("a2", *statuses))
+    assert dirty["required_work_clean"] is False
+    assert dirty["non_ok_call_ids"] == [f"a2-c{n}" for n in range(1, 11)]
+    assert _planner_summary(_rw_summary("a3"), frozenset({"a3"}))["required_work_clean"] is False
+    stopped = _planner_summary(_rw_summary("a4", stop=StopReason.MAX_STEPS))
+    assert stopped["required_work_clean"] is False
+
+
+def test_finalize_payload_includes_required_work_status():
+    from base_harness.planner.iterative import build_finalize_messages
+    from base_harness.types import IncompleteWork
+
+    spec = ObjectiveSpec(
+        "Goal",
+        required_work={"delivery": ("a1", "a2"), "report": ("r1",), "extra": ("x1",)},
+    )
+    state = ExplorationState(
+        run_id="r",
+        summaries=(
+            _rw_summary("a1", ToolStatus.OK, ToolStatus.BLOCKED),
+            _rw_summary("r1", ToolStatus.OK),
+        ),
+        incomplete_work=(
+            IncompleteWork("x1", 1, "timeout"),
+            IncompleteWork("delivery", 1, "required_work_unfinished", "No clean completion"),
+        ),
+    )
+    payload = json.loads(build_finalize_messages(spec, state, remaining_steps=0)[1].content)
+    assert payload["required_work"] == {
+        "delivery": ["a1", "a2"], "report": ["r1"], "extra": ["x1"],
+    }
+    status = payload["required_work_status"]
+    assert status["report"] == {"confirmed": True, "intent_ids_attempted": ["r1"], "blocking": []}
+    assert status["delivery"] == {
+        "confirmed": False,
+        "intent_ids_attempted": ["a1"],
+        "blocking": [{
+            "intent_id": "a1",
+            "reason": "non_ok_tool_status",
+            "non_ok_tools": [{"tool": "http_request", "status": "blocked"}],
+        }],
+    }
+    assert status["extra"]["confirmed"] is False
+    assert status["extra"]["blocking"] == [
+        {"intent_id": "x1", "reason": "timeout", "non_ok_tools": []}
+    ]
+    summaries = {item["intent_id"]: item for item in payload["prior_summaries"]}
+    assert summaries["a1"]["required_work_clean"] is False
+    assert summaries["a1"]["non_ok_call_ids"] == ["a1-c1"]
+    assert summaries["r1"]["required_work_clean"] is True
+    # Without declared required work the payload stays unchanged.
+    plain = json.loads(build_finalize_messages(
+        ObjectiveSpec("Goal"), state, remaining_steps=0,
+    )[1].content)
+    assert "required_work" not in plain and "required_work_status" not in plain
+    from base_harness.context_compaction import _HISTORY_METADATA
+
+    assert {"required_work_status", "required_work_clean", "non_ok_call_ids"} <= _HISTORY_METADATA

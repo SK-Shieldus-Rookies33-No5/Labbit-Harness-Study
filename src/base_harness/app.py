@@ -3515,6 +3515,7 @@ class _LoopIntentWorker:
         intent: IntentTask,
         definition: WorkerProfileDefinition,
         pinned_texts: tuple[str, ...] = (),
+        required_work_ids: tuple[str, ...] = (),
     ) -> WorkerPromptParts:
         """Assemble layers -> skills -> run notes -> planner-authored assignment blocks."""
         blocks = [
@@ -3523,6 +3524,11 @@ class _LoopIntentWorker:
         ]
         if intent.target:
             blocks.append(load_prompt("worker/intent_target.md", target=intent.target))
+        if required_work_ids:
+            # Engine-computed IDs (validated by normalize_required_work), never planner text.
+            blocks.append(
+                load_prompt("worker/required_work.md", work_ids=", ".join(required_work_ids))
+            )
         if intent.candidate_id:
             blocks.append(
                 f"Selected XSS input candidate: {intent.candidate_id}. "
@@ -3561,6 +3567,7 @@ class _LoopIntentWorker:
         round_index: int,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        required_work_ids: tuple[str, ...] = (),
     ) -> WorkerExecutionArtifact:
         worker_run_id = uuid4().hex
         worker_dir = self._run_dir / "workers" / intent.id
@@ -3592,7 +3599,9 @@ class _LoopIntentWorker:
                 if len(pinned_texts) != 2 or any(len(text) > 8192 for text in pinned_texts):
                     raise ValueError("input_unavailable")
                 executor = _PinnedComparisonExecutor(executor, pinned_texts)
-        system_prompt = self.prompt_parts(intent, definition, pinned_texts).system()
+        system_prompt = self.prompt_parts(
+            intent, definition, pinned_texts, required_work_ids
+        ).system()
 
         masked_transactions: dict[str, dict[str, Any]] = {}
         try:

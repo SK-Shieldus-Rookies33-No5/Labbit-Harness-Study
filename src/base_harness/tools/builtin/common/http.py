@@ -198,7 +198,13 @@ def _request_tool(
             "store the full exchange as a transaction. Redirects are not followed. Returns a "
             "summary; use http_extract to read stored details. Credential header values "
             "(e.g. Set-Cookie, Authorization) are shown as [masked]. Set session_id to "
-            "reuse cookies within this planner run; omit it for an anonymous request."
+            "reuse cookies within this planner run; omit it for an anonymous request. When "
+            "interactive approval is active, each read needs an operator approval mapped to "
+            "this worker and spends one approved call when it passes policy, including calls "
+            "that time out; spent calls are not returned. A planner-approved GET matches only "
+            "its exact approved URL (RUN-GET-EXACT), so a GET with a query string runs only "
+            "under a separate operator pre-approval that covers it. Check your approved list "
+            "before sending and do not repeat a request to re-read it; use http_extract."
         ),
         parameters={
             "type": "object",
@@ -246,7 +252,10 @@ def _send_tool(
         name="http_send",
         description=(
             "Send a state-changing HTTP request (POST, PUT, PATCH or DELETE). Blocked unless "
-            "an approval record exists for this exact method and URL. Set session_id to "
+            "an approval mapped to this worker covers this method and URL; a URL with a "
+            "query string needs an exact one-call approval for that full URL. Each allowed "
+            "call spends one approved call even if it fails or times out; spent calls are "
+            "not returned and a timed-out write must never be repeated. Set session_id to "
             "reuse cookies within this planner run; omit it for an anonymous request."
         ),
         parameters={

@@ -173,7 +173,7 @@ def _assert_read_projection(content: str, cap: int, original_body: str = BODY) -
 def _assert_policy_receipt(sink: RecordingSink) -> str:
     (blocked,) = sink.data(EventType.POLICY_BLOCK)
     assert blocked["call_id"] == WRITE.id
-    assert "blocked by policy [approval]" in blocked["reason"]
+    assert "blocked by policy [approval:APPROVAL_RECORD_MISSING]" in blocked["reason"]
     assert "no approval record" in blocked["reason"]
     assert [(r["call_id"], r["status"]) for r in sink.data(EventType.TOOL_RESULT)] == [
         (READ.id, ToolStatus.OK),

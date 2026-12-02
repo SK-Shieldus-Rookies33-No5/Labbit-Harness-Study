@@ -1615,3 +1615,28 @@ def test_model_clients_thread_safety_under_concurrency():
     with ThreadPoolExecutor(max_workers=4) as pool:
         call_ids = list(pool.map(norm, range(20)))
     assert len(set(call_ids)) == 20
+
+
+def test_engine_passes_required_work_ids_to_worker():
+    from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
+
+    seen: dict[str, Any] = {}
+
+    class _RecordingWorker(FakeWorker):
+        def execute_intent(self, intent, *, run_id, round_index, **kwargs):
+            seen[intent.id] = kwargs.get("required_work_ids")
+            return super().execute_intent(
+                intent, run_id=run_id, round_index=round_index, **kwargs
+            )
+
+    # The planner names intents; only the engine-owned spec decides membership.
+    planner = FakePlanner([
+        _continue(_task("a1"), _task("b1"), _task("free")),
+        PlannerDecision(0, PlannerAction.COMPLETE, "done"),
+    ])
+    spec = ObjectiveSpec(
+        "obj", required_work={"work_a": ("a1", "a2"), "work_b": ("b1",)},
+    )
+    ExplorationEngine(planner, _RecordingWorker()).run(spec)
+    # Intents outside required_work get no keyword (compatible with older worker doubles).
+    assert seen == {"a1": ("work_a",), "b1": ("work_b",), "free": None}

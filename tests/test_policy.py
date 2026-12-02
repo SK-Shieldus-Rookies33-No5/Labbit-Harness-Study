@@ -503,7 +503,7 @@ def test_approval_url_ports_and_denials_preserve_budget(
     ]:
         result = run(url)
         assert (result.status, result.approval_ref) == (ToolStatus.BLOCKED, "")
-        assert f"[{rule}]" in result.content
+        assert result.content.startswith(f"blocked by policy [{rule}")
     assert calls == []
 
     target = f"http://{host}{request_port}/a"
@@ -532,3 +532,163 @@ def test_invalid_interactive_approval_url_blocks_without_using_other_budget(inva
     assert (result.allowed, result.rule, result.approval_ref) == (False, "permission", "")
     assert guard.check(read, {"url": url, "method": "HEAD"}) == PolicyDecision.allow("VALID")
     assert guard.check(read, {"url": url, "method": "HEAD"}).rule == "permission"
+
+
+def _read_spec(**kwargs: Any) -> ToolSpec:
+    parameters = {
+        "type": "object",
+        "properties": {"url": {"type": "string"}, "method": {"type": "string"}},
+    }
+    return ToolSpec(
+        "http_request", "read", parameters, lambda args, ctx: "",
+        url_params=("url",), **kwargs,
+    )
+
+
+def test_block_codes_distinguish_other_intent_exact_mismatch_budget() -> None:
+    now = [NOW]
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)),
+        clock=lambda: now[0],
+        require_http_permissions=True,
+    )
+    guard.set_worker_intent_resolver({"worker-a": "intent-a", "worker-b": "intent-b"}.get)
+    read = _read_spec()
+    exact = "http://localhost/search"
+    other = "http://localhost/private/b-only"
+    guard.grant_http_permission(
+        Approval("RUN-GET-EXACT-a", "http_request", "GET", exact, max_calls=1),
+        intent_id="intent-a",
+    )
+    guard.grant_http_permission(
+        Approval("RUN-GET-EXACT-b", "http_request", "GET", other, max_calls=1),
+        intent_id="intent-b",
+    )
+
+    def check(url: str, worker: str = "worker-a") -> PolicyDecision:
+        return guard.check(read, {"url": url, "method": "GET"}, worker_run_id=worker)
+
+    scope = check("http://other.test/search")
+    assert (scope.rule, scope.code) == ("url_scope", "SCOPE_URL_DENIED")
+    missing = check("http://localhost/unlisted")
+    assert (missing.rule, missing.code) == ("permission", "PERMISSION_NOT_GRANTED")
+    foreign = check(other)
+    assert (foreign.rule, foreign.code) == ("permission", "PERMISSION_OTHER_INTENT")
+    # The denial never echoes the other intent's grant.
+    assert "RUN-GET-EXACT-b" not in foreign.reason and other not in foreign.reason
+    query = check(exact + "?q=m1")
+    assert (query.rule, query.code) == ("permission", "PERMISSION_EXACT_URL_MISMATCH")
+    # Another intent's same-path exact grant is not disclosed as an exact-URL mismatch.
+    assert check(other + "?q=1").code == "PERMISSION_NOT_GRANTED"
+    assert check(exact).allowed
+    spent = check(exact)
+    assert (spent.rule, spent.code) == ("permission", "PERMISSION_BUDGET_EXHAUSTED")
+    assert "budget exhausted" in spent.reason
+
+    guard.grant_http_permission(
+        Approval(
+            "RUN-GET-EXACT-c", "http_request", "GET", "http://localhost/old",
+            expires_at=(NOW + timedelta(seconds=1)).isoformat(),
+        ),
+        intent_id="intent-a",
+    )
+    now[0] = NOW + timedelta(seconds=2)
+    expired = check("http://localhost/old")
+    assert (expired.rule, expired.code) == ("permission", "PERMISSION_EXPIRED")
+
+    ledger = approval_guard(LOGIN)
+    record = ledger.check(SEND, {"url": "http://localhost/other", "method": "POST"})
+    assert (record.rule, record.code) == ("approval", "APPROVAL_RECORD_MISSING")
+    login = {"url": "http://localhost/login", "method": "POST"}
+    assert ledger.check(SEND, login).allowed and ledger.check(SEND, login).allowed
+    exhausted = ledger.check(SEND, login)
+    assert (exhausted.rule, exhausted.code) == ("approval", "PERMISSION_BUDGET_EXHAUSTED")
+    stale = approval_guard(replace(LOGIN, expires_at=NOW.isoformat())).check(SEND, login)
+    assert (stale.rule, stale.code) == ("approval", "PERMISSION_EXPIRED")
+    # Backward compatible defaults for existing constructors.
+    assert PolicyDecision.deny("x", "y").code == ""
+    assert PolicyDecision(False, "x", "y").code == ""
+
+
+def test_timeout_after_policy_does_not_refund_read_permission() -> None:
+    from threading import Event
+
+    release = Event()
+    calls: list[str] = []
+
+    def slow(arguments, context):
+        calls.append(arguments["url"])
+        release.wait(5)
+        return "late"
+
+    tool = replace(_read_spec(timeout_s=0.05), handler=slow)
+    registry = ToolRegistry()
+    registry.register(tool)
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
+    )
+    url = "http://localhost/slow"
+    guard.grant_http_permission(
+        Approval("RUN-GET-EXACT-slow", "http_request", "GET", url, max_calls=1),
+    )
+    executor = DefaultToolExecutor(registry, guard, ToolLimits())
+    try:
+        first = executor.execute(
+            ToolCall("c1", "http_request", {"url": url, "method": "GET"}),
+            ToolContext("run", "c1"),
+        )
+        assert first.status is ToolStatus.TIMEOUT
+        assert first.approval_ref == "RUN-GET-EXACT-slow"
+        retry = executor.execute(
+            ToolCall("c2", "http_request", {"url": url, "method": "GET"}),
+            ToolContext("run", "c2"),
+        )
+    finally:
+        release.set()
+    assert retry.status is ToolStatus.BLOCKED
+    assert retry.content.startswith(
+        "blocked by policy [permission:PERMISSION_BUDGET_EXHAUSTED]: "
+    )
+    assert calls == [url]
+
+
+def test_blocked_result_renders_rule_and_code_outside_fence() -> None:
+    from base_harness.context_compaction import _REASON_CODE
+    from base_harness.loop.agent_loop import AgentLoop
+
+    registry = ToolRegistry()
+    registry.register(_read_spec())
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
+    )
+    executor = DefaultToolExecutor(registry, guard, ToolLimits())
+    blocked = executor.execute(
+        ToolCall("c1", "http_request", {"url": "http://localhost/x"}),
+        ToolContext("run", "c1"),
+    )
+    assert blocked.status is ToolStatus.BLOCKED
+    assert blocked.content.startswith(
+        "blocked by policy [permission:PERMISSION_NOT_GRANTED]: "
+    )
+    # An uncoded rule keeps the legacy rendering.
+    path_blocked = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("other.test",))), ToolLimits(),
+    ).execute(
+        ToolCall("c2", "http_request", {"url": "http://localhost/x"}), ToolContext("run", "c2")
+    )
+    assert path_blocked.content.startswith("blocked by policy [url_scope:SCOPE_URL_DENIED]: ")
+
+    class _State:
+        messages: list = []
+        flagged: dict = {}
+        boundary = "B0UNDARY"
+
+    state = _State()
+    AgentLoop._append_result(state, ToolCall("c1", "http_request", {}), blocked)
+    content = state.messages[-1].content
+    header, body = content.split("\n", 1)
+    assert header == "[call_id=c1 status=blocked]"
+    assert body.startswith("blocked by policy [permission:PERMISSION_NOT_GRANTED]")
+    assert "UNTRUSTED_TOOL_OUTPUT" not in content
+    match = _REASON_CODE.match(body)
+    assert match and match[1] == "permission:PERMISSION_NOT_GRANTED"

@@ -255,14 +255,17 @@ class PolicyDecision:
     rule: str = ""  # 결정을 내린 규칙 이름. 로그에 남는다.
     reason: str = ""  # 차단 시 모델과 로그에 전달할 사유
     approval_ref: str = ""  # 허용 근거가 된 승인 기록
+    # Structured block code (e.g. PERMISSION_OTHER_INTENT). Never carries another intent's
+    # approval URL or ref; empty for rules without a code.
+    code: str = ""
 
     @classmethod
     def allow(cls, approval_ref: str = "") -> PolicyDecision:
         return cls(allowed=True, approval_ref=approval_ref)
 
     @classmethod
-    def deny(cls, rule: str, reason: str) -> PolicyDecision:
-        return cls(allowed=False, rule=rule, reason=reason)
+    def deny(cls, rule: str, reason: str, code: str = "") -> PolicyDecision:
+        return cls(allowed=False, rule=rule, reason=reason, code=code)
 
 
 # --------------------------------------------------------------------------- 실행 결과

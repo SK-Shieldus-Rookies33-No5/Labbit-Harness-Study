@@ -431,10 +431,11 @@ def build_decision_messages(
           )))[:3]
     bola_js_gaps = inventory_gaps(state, spec.objective)
     prior_summaries = []
+    incomplete_ids = frozenset(_blocking_incomplete(state))
     for summary, partial_count in zip(
         state.summaries, effective_inventory_partial_counts(state), strict=True
     ):
-        summary_data = _planner_summary(summary)
+        summary_data = _planner_summary(summary, incomplete_ids)
         summary_data["bola_inventory_partial_count"] = partial_count
         summary_data.pop("discovered_input_candidates", None)
         prior_summaries.append(summary_data)
@@ -597,12 +598,94 @@ def build_decision_messages(
     return [Message("system", system_prompt), Message("user", serialized)]
 
 
-def _planner_summary(summary):
+_NON_OK_CALL_ID_LIMIT = 10
+_NON_OK_TOOL_LIMIT = 10
+
+
+def _blocking_incomplete(state: ExplorationState) -> dict[str, list[str]]:
+    """Per-intent incomplete-work reasons, excluding the settlement-time work review."""
+    reasons: dict[str, list[str]] = {}
+    for work in state.incomplete_work:
+        if work.reason != "required_work_unfinished":
+            reasons.setdefault(work.intent_id, []).append(work.reason)
+    return reasons
+
+
+def _summary_clean(summary, incomplete_ids) -> bool:
+    """Summary-side view of the engine's strict all-ok required_work rule."""
+    return (
+        summary.stop_reason is StopReason.COMPLETED
+        and not summary.error
+        and not summary.tool_error_count
+        and summary.intent_id not in incomplete_ids
+        and all(a.status is ToolStatus.OK for a in summary.tool_activities)
+    )
+
+
+def _planner_summary(summary, incomplete_ids=frozenset()):
     data = to_jsonable(summary)
     data["tool_activities"] = [
         a for a in data["tool_activities"] if not a["tool_name"].startswith("text_")
     ]
+    data["required_work_clean"] = _summary_clean(summary, incomplete_ids)
+    data["non_ok_call_ids"] = [
+        a.call_id for a in summary.tool_activities if a.status is not ToolStatus.OK
+    ][:_NON_OK_CALL_ID_LIMIT]
     return data
+
+
+def _required_work_status(spec: ObjectiveSpec, state: ExplorationState) -> dict[str, Any]:
+    """Which required deliverables have a clean completion and what blocked the others."""
+    incomplete = _blocking_incomplete(state)
+    unfinished = {
+        work.intent_id for work in state.incomplete_work
+        if work.reason == "required_work_unfinished"
+    }
+    by_intent: dict[str, list[Any]] = {}
+    for summary in state.summaries:
+        by_intent.setdefault(summary.intent_id, []).append(summary)
+    status: dict[str, Any] = {}
+    for work, ids in spec.required_work.items():
+        attempted = [i for i in ids if i in by_intent or i in incomplete]
+        confirmed = work not in unfinished and any(
+            _summary_clean(summary, incomplete)
+            for intent_id in ids for summary in by_intent.get(intent_id, ())
+        )
+        blocking = []
+        if not confirmed:
+            for intent_id in attempted:
+                summaries = by_intent.get(intent_id, ())
+                non_ok = list(dict.fromkeys(
+                    (a.tool_name, a.status.value)
+                    for summary in summaries for a in summary.tool_activities
+                    if a.status is not ToolStatus.OK
+                ))[:_NON_OK_TOOL_LIMIT]
+                if intent_id in incomplete:
+                    reason = ",".join(dict.fromkeys(incomplete[intent_id]))
+                elif any(summary.error for summary in summaries):
+                    reason = "worker_error"
+                elif any(s.stop_reason is not StopReason.COMPLETED for s in summaries):
+                    reason = next(
+                        s.stop_reason.value for s in summaries
+                        if s.stop_reason is not StopReason.COMPLETED
+                    )
+                elif non_ok or any(summary.tool_error_count for summary in summaries):
+                    reason = "non_ok_tool_status"
+                else:
+                    reason = "unconfirmed"
+                blocking.append({
+                    "intent_id": intent_id,
+                    "reason": reason,
+                    "non_ok_tools": [
+                        {"tool": tool, "status": value} for tool, value in non_ok
+                    ],
+                })
+        status[work] = {
+            "confirmed": confirmed,
+            "intent_ids_attempted": attempted,
+            "blocking": blocking,
+        }
+    return status
 
 
 def build_finalize_messages(
@@ -614,14 +697,18 @@ def build_finalize_messages(
 ) -> list[Message]:
     """Messages for the single tool-free final synthesis call."""
     system_prompt = load_prompt("planner/finalize_system.md")
-    payload = {
+    incomplete_ids = frozenset(_blocking_incomplete(state))
+    payload: dict[str, Any] = {
         "objective": spec.objective,
         "scope": to_jsonable(spec.scope),
         "metadata": to_jsonable(spec.metadata),
         "mode": "finalize",
         "remaining_steps": None if remaining_steps is None else max(0, remaining_steps),
         "prior_summaries": [
-            {**_planner_summary(summary), "bola_inventory_partial_count": partial_count}
+            {
+                **_planner_summary(summary, incomplete_ids),
+                "bola_inventory_partial_count": partial_count,
+            }
             for summary, partial_count in zip(
                 state.summaries, effective_inventory_partial_counts(state), strict=True
             )
@@ -630,6 +717,9 @@ def build_finalize_messages(
         "findings": to_jsonable(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
     }
+    if spec.required_work:
+        payload["required_work"] = {work: list(ids) for work, ids in spec.required_work.items()}
+        payload["required_work_status"] = _required_work_status(spec, state)
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
     else:

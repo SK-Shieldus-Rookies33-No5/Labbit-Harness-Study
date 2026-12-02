@@ -11,6 +11,7 @@ from base_harness.types import INTERACTIVE_HTTP_GUARD_TOOLS, PolicyDecision, Too
 
 from .approvals import (
     ApprovalLedger,
+    approval_url_matches,
     interactive_permission_url_matches,
 )
 from .rules import path_scope, url_scope
@@ -109,6 +110,7 @@ class DefaultPolicyGuard:
                     method = str(arguments.get("method", "GET")).upper()
                     url = arguments.get("url", "")
                     bound = False
+                    matching: tuple[Approval, ...] = ()
                     if isinstance(url, str):
                         with self._permission_lock:
                             matching = tuple(
@@ -143,9 +145,10 @@ class DefaultPolicyGuard:
                 if (
                     (self._require_http_permissions and interactive_tool) or bound
                 ) and not matching_permissions:
-                    return PolicyDecision.deny(
-                        "permission", "HTTP target and method need interactive approval"
+                    code, reason = self._missing_permission(
+                        spec.name, method, url, matching, worker_run_id
                     )
+                    return PolicyDecision.deny("permission", reason, code)
             try:
                 decision = (
                     self._ledger.check(spec, arguments, allowed_refs=allowed_refs)
@@ -166,6 +169,50 @@ class DefaultPolicyGuard:
                 return PolicyDecision.deny("permission", f"{type(exc).__name__}: {exc}")
         return PolicyDecision.allow(approval_ref=approval_ref)
 
+    def _missing_permission(
+        self,
+        tool: str,
+        method: str,
+        url: Any,
+        matching: tuple[Approval, ...],
+        worker_run_id: str,
+    ) -> tuple[str, str]:
+        """Classify a missing interactive grant without exposing other intents' grants."""
+        if matching:
+            # Only grants bound to other intents matched; never echo their URL or ref.
+            return (
+                "PERMISSION_OTHER_INTENT",
+                "the matching approval belongs to another worker; do not retry — "
+                "report the missing approval",
+            )
+        if isinstance(url, str) and url:
+            intent_id = (
+                self._worker_intent_resolver(worker_run_id)
+                if worker_run_id and self._worker_intent_resolver else None
+            )
+            with self._permission_lock:
+                candidates = tuple(
+                    item for item in self._http_permissions
+                    if item.tool == tool and item.method == method
+                    and self._permission_intents.get(item.approval_ref, intent_id) == intent_id
+                )
+            for item in candidates:
+                try:
+                    same_path = approval_url_matches(item.url, url)
+                except ValueError:
+                    continue
+                if same_path:
+                    return (
+                        "PERMISSION_EXACT_URL_MISMATCH",
+                        "this approval covers only its exact URL (query string included); "
+                        "use that exact URL or report the gap — do not retry",
+                    )
+        return (
+            "PERMISSION_NOT_GRANTED",
+            "HTTP target and method need interactive approval; no approval covers this "
+            "method and URL — do not retry, report the missing approval",
+        )
+
     def _consume_read_permission(self, matching: tuple[Approval, ...]) -> PolicyDecision:
         with self._permission_lock:
             if any(item.expires_at for item in matching):
@@ -176,10 +223,18 @@ class DefaultPolicyGuard:
                     if not item.expires_at or datetime.fromisoformat(item.expires_at) > now
                 )
                 if not matching:
-                    return PolicyDecision.deny("permission", "interactive approval expired")
+                    return PolicyDecision.deny(
+                        "permission",
+                        "interactive approval expired; do not retry — report the expired approval",
+                        "PERMISSION_EXPIRED",
+                    )
             for item in matching:
                 used = self._permission_used.get(item.approval_ref, 0)
                 if used < item.max_calls:
                     self._permission_used[item.approval_ref] = used + 1
                     return PolicyDecision.allow(approval_ref=item.approval_ref)
-            return PolicyDecision.deny("permission", "approved call budget exhausted")
+            return PolicyDecision.deny(
+                "permission",
+                "approved call budget exhausted; approved calls are used up, do not retry",
+                "PERMISSION_BUDGET_EXHAUSTED",
+            )

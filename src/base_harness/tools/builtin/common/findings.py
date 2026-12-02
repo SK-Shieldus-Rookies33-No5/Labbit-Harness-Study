@@ -157,7 +157,10 @@ def report_finding_tool(
             "Evidence may also cite the transaction_id of an earlier worker's transaction "
             "that you already read with http_extract/http_compare in this worker; it is "
             "recorded as a read-only "
-            "reference to that earlier capture, not as a new request."
+            "reference to that earlier capture, not as a new request. A blocked or skipped "
+            "call is harness policy, not target evidence: mention it only in "
+            "missing_evidence or limitations, never as evidence for PASS or FAIL, and never "
+            "describe it as a target security control."
             + (" For BOLA/IDOR, this tool accepts REVIEW only." if require_bola_verifier else "")
             + (" For XSS, this tool accepts REVIEW only." if require_xss_verifier else "")
             + (

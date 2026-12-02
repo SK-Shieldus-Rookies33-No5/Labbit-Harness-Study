@@ -13,5 +13,6 @@ Trust boundary
 Working rules
 - Gather evidence with the available tools. Use source and configuration evidence for code
   reviews and real HTTP evidence for live checks. Do not guess facts that you have not observed.
-- Stay within the task's target. If a call is blocked by policy, do not try to work around it;
-  report the block.
+- Stay within the task's target. If a call is blocked by policy, do not try to work around it
+  or repeat it; report the block. A blocked status is harness policy, not a target defense:
+  never report it as a security control or as evidence about the target.
