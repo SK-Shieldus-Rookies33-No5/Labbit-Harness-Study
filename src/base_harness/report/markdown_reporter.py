@@ -51,7 +51,10 @@ def _stage_summary(collection: object) -> dict[str, Any] | None:
     planned = collection.get("planned")
     if not isinstance(planned, str) or not _PLANNED_RE.fullmatch(planned):
         return None
-    numerator, denominator = (int(part) for part in planned.split("/"))
+    try:
+        numerator, denominator = (int(part) for part in planned.split("/"))
+    except ValueError:  # e.g. beyond sys.get_int_max_str_digits(): malformed, keep rendering
+        return None
     if numerator > denominator:
         return None
     if not all(_is_count(collection.get(key)) for key in _COUNT_KEYS):

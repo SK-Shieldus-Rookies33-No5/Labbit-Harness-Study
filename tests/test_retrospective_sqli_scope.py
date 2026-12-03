@@ -538,3 +538,69 @@ def test_conflict_with_prior_probe_is_not_hidden():
     rows, _, _ = rows_of(doc)
     check(rows["v-wb"], "candidate_conflict_linked", OK)
     assert group_of(doc)["assessment_comparison"]["status"] == "disputed"
+
+
+# Re-review (Astra, da32bb1) counterexamples
+
+
+def test_scope_exceeded_empty_preview_for_nonzero_count_is_inconsistent():
+    lab, f = exceeded()
+    doc = build(lab, [("w", f)])
+    recorded = vuln(doc)["finding"]["collection"]["accounting"]["recorded_after_plan"]
+    assert recorded["count"] == 10
+    recorded["transaction_ids"] = []
+    recorded["preview"] = True  # claims a capped preview with nothing shown
+    row = one(doc)
+    check(row, BAD, BAD)
+
+
+def test_scope_exceeded_repeated_citation_is_not_verified():
+    lab, f = exceeded()
+    doc = build(lab, [("w", f)])
+    v = vuln(doc)
+    first = v["finding"]["evidence"][0]
+    v["finding"]["evidence"][-1] = dict(first)
+    v["snapshot_ids"][-1] = v["snapshot_ids"][0]
+    v["finding"]["collection"]["accounting"]["recorded_after_plan"]["transaction_ids"][-1] = (
+        first["call_id"])
+    row = one(doc)
+    assert row["snapshot_consistency"] != OK
+
+
+def test_repeated_header_value_order_is_not_comparable():
+    lab, items = conflict_lab(AB)
+    doc = build(lab, items)
+    for worker, values in (("wa", ("first", "second")), ("wb", ("second", "first"))):
+        for index in range(9):
+            headers = tx_of(doc, worker, index)["request"]["headers"]
+            headers.extend({"name": "X-Context", "value": v} for v in values)
+    rows, view, _ = rows_of(doc)
+    assert rows["v-wb"]["evidence_shape_diagnosis"] != "candidate_conflict_linked"
+    assert group_of(doc)["assessment_comparison"]["status"] != "disputed"
+
+
+def test_peer_generic_500_does_not_support_fail():
+    lab, items = conflict_lab(AB)
+    doc = build(lab, items)
+    for index in (1, 4, 7):
+        response = tx_of(doc, "wa", index)["response"]
+        response["status"] = 500
+        response["body"]["text"] = "{}"
+    rows, _, _ = rows_of(doc)
+    assert rows["v-wb"]["evidence_shape_diagnosis"] != "candidate_conflict_linked"
+    assert rows["v-wb"]["snapshot_consistency"] != OK
+    cmp = group_of(doc)["assessment_comparison"]
+    assert cmp["status"] != "disputed" and cmp["published_fail_records_disputed"] == []
+
+
+@pytest.mark.parametrize("value", ("not-a-list", {"x": 1}, [[9, "other"]]))
+def test_pass_requires_rows_list_matching_producer_convention(value):
+    # Order BA: the PASS worker verifies first, so the FAIL worker's conflict links to it.
+    lab, items = conflict_lab([AB[1], AB[0]])
+    doc = build(lab, items)
+    for index in (1, 4, 7):
+        tx_of(doc, "wb", index)["response"].update(status=200)
+        tx_of(doc, "wb", index)["response"]["body"]["text"] = json.dumps({"rows": value})
+    rows, _, _ = rows_of(doc)
+    assert rows["v-wa"]["evidence_shape_diagnosis"] != "candidate_conflict_linked"
+    assert group_of(doc)["assessment_comparison"]["status"] != "disputed"

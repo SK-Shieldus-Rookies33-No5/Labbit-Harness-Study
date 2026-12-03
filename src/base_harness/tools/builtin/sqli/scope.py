@@ -99,7 +99,7 @@ _REDACTION_MARKERS = ("[redacted]", "[masked]")
 
 
 def canonical_headers(headers: Any, mask: str) -> list[tuple[str, str]] | None:
-    """헤더 비교의 공통 정규형: (소문자 이름, 값)을 정렬한 목록. 입증 불가면 None.
+    """헤더 비교의 공통 정규형: 소문자 이름으로 안정 정렬한 (이름, 값) 목록. 입증 불가면 None.
 
     report/retrospective_findings.py의 `_canonical_headers`와 같은 규칙이어야 한다.
     """
@@ -116,7 +116,8 @@ def canonical_headers(headers: Any, mask: str) -> list[tuple[str, str]] | None:
         if mask in value or any(marker in lowered for marker in _REDACTION_MARKERS):
             return None
         pairs.append((name.lower(), value))
-    return sorted(pairs)
+    # 이름으로만 안정 정렬: 같은 이름의 반복 값은 원래 순서를 유지한다.
+    return sorted(pairs, key=lambda pair: pair[0])
 
 
 def conditions_digest(

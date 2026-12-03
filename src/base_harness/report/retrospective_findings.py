@@ -53,6 +53,8 @@ _SUMMARY_KEYS = frozenset({
     "success", "total",
 })
 _REDACTION_MARKERS = ("[redacted]", "[masked]")
+_PREVIEW_CAP = 30  # tools/builtin/sqli/scope.PREVIEW_LIMIT
+_SQLITE_ERROR = re.compile(r'(unrecognized token: .+|near ".+": syntax error)')
 _UNSTABLE_CONTRACT = "inconsistent_baseline_response_contract"
 _PRIOR_PROBE_LINKED = "prior_probe_outside_plan_linked"
 _PRIOR_PLAN_LINKED = "candidate_conflict_linked"
@@ -587,9 +589,12 @@ def _id_list(value, worker):
 
 
 def _preview_consistent(value):
-    """The verifier lists the first entries and flags a capped list as a preview."""
-    shown = len(value["transaction_ids"])
-    return shown <= value["count"] and (value.get("preview") is True) == (shown < value["count"])
+    """The verifier's convention: the first min(count, cap) distinct IDs, flagged when capped."""
+    shown = value["transaction_ids"]
+    count = value["count"]
+    return (count >= 0 and len(shown) == min(count, _PREVIEW_CAP)
+            and len(set(shown)) == len(shown)
+            and (value.get("preview") is True) == (count > _PREVIEW_CAP))
 
 
 def _baseline_keys(obj):
@@ -647,6 +652,8 @@ def _plan_window(collection, worker, window):
     ids = [_tx_id(tx) for tx in window]
     if None in ids:
         return _UNKNOWN
+    if len(set(ids)) != len(ids):
+        return _INCONSISTENT  # a repeated citation is not a second transaction
     shown = recorded["transaction_ids"]
     if (not _preview_consistent(recorded) or recorded["count"] != len(ids)
             or ids[:len(shown)] != shown):
@@ -668,7 +675,8 @@ def _canonical_headers(headers):
         if MASK in value or any(marker in value.lower() for marker in _REDACTION_MARKERS):
             return None
         pairs.append((name.lower(), value))
-    return sorted(pairs)
+    # Stable sort by name only: repeated values of one field keep their order.
+    return sorted(pairs, key=lambda pair: pair[0])
 
 
 def _comparable_headers(txs, other):
@@ -705,10 +713,22 @@ def _supports(assessed, window, objs):
         return False
     status, doc = statuses[1], objs[1]
     if assessed == "FAIL":
-        return status in (400, 500)
+        error = doc.get("error")
+        if (status == 500 and doc.get("engine") == "sqlite3" and isinstance(error, str)
+                and _SQLITE_ERROR.fullmatch(error)):
+            return True
+        # A DBMS fingerprint FAIL is decided by the verifier's signature table, which the
+        # report layer does not import; it cannot be confirmed here. Anything else is generic.
+        if status in (400, 500) and any(
+                isinstance(doc.get(k), str) and doc[k] for k in ("error", "message")):
+            return None
+        return False
     if assessed == "PASS":
-        return ((status == 400 and doc.get("layer") == "application_validation")
-                or (status == 200 and set(doc) == {"rows"}))
+        if status == 400 and doc.get("layer") == "application_validation":
+            return True
+        mutated = doc.get("rows")
+        return (status == 200 and set(doc) == {"rows"} and isinstance(mutated, list)
+                and mutated in (rows, []))
     return None
 
 

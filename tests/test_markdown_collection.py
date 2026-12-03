@@ -203,3 +203,11 @@ def test_reconciled_excess_within_outside_plan_renders():
     summary = _summary()
     summary["stages"]["mutation"]["excess"] = 1
     assert "mutation: 3/3 (누락 0, 초과 1)" in render(plain("x", Verdict.REVIEW, summary))
+
+
+def test_unparseable_planned_count_is_malformed_and_rendering_continues():
+    huge = "9" * 5000  # beyond Python's default int_max_str_digits
+    bad = _summary(planned=f"{huge}/9")
+    text = render(plain("x", Verdict.REVIEW, bad), plain("y", Verdict.PASS))
+    assert "- 계획 수집: 형식 불일치" in text
+    assert "### y" in text
