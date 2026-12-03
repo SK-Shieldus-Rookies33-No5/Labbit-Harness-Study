@@ -55,6 +55,7 @@ from base_harness.protocols import (
 from base_harness.redaction import fence_untrusted
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
+    DISCOVERY_ID_PATTERN,
     PERMISSION_REQUEST_TOOLS,
     EventType,
     ExplorationState,
@@ -70,6 +71,8 @@ from base_harness.types import (
     ToolContext,
     ToolResult,
     ToolStatus,
+    discovery_followers,
+    discovery_records,
     to_jsonable,
 )
 from base_harness.worker_profiles import (
@@ -330,6 +333,12 @@ def decision_schema(
                             "type": "array",
                             "uniqueItems": True,
                             "items": {"type": "string", "pattern": _ID_PATTERN},
+                        },
+                        "discovery_ids": {
+                            "type": "array",
+                            "maxItems": _MAX_INTENT_DISCOVERIES,
+                            "uniqueItems": True,
+                            "items": {"type": "string", "pattern": DISCOVERY_ID_PATTERN},
                         },
                     },
                 },
@@ -846,6 +855,7 @@ def build_decision_messages(
             "remaining scope or discovered assets; complete or abort only when alternatives are "
             "exhausted or continuation is impossible."
         ),
+        **_planner_discoveries(state),
         "exploration_graph": {
             "nodes": len(state.nodes),
             "edges": len(state.edges),
@@ -952,8 +962,45 @@ def _planner_findings(findings: Any) -> Any:
     return data
 
 
+_MAX_PLANNER_DISCOVERIES = 100
+_MAX_INTENT_DISCOVERIES = 10
+
+
+def _planner_discoveries(state: ExplorationState) -> dict[str, Any]:
+    """Recorded discoveries as structured fields only; worker notes stay out of planner input."""
+    records = discovery_records(state)
+    if not records:
+        return {}
+    followers = discovery_followers(state)
+    unfollowed = [
+        item for item in records
+        if item.in_scope is not False and item.discovery_id not in followers
+    ]
+    shown = records[-_MAX_PLANNER_DISCOVERIES:]
+    return {
+        "discoveries": [
+            {
+                "discovery_id": item.discovery_id,
+                "kind": item.kind,
+                "value": item.value,
+                "in_scope": item.in_scope,
+                "source_intent_id": item.source_intent_id,
+                "source_call_id": item.source_call_id,
+                "followed_by_intent_ids": list(followers.get(item.discovery_id, ())),
+            }
+            for item in shown
+        ],
+        "discovery_omitted_count": len(records) - len(shown),
+        "unfollowed_discovery_ids": [
+            item.discovery_id for item in unfollowed[-_MAX_PLANNER_DISCOVERIES:]
+        ],
+        "unfollowed_discovery_count": len(unfollowed),
+    }
+
+
 def _planner_summary(summary, incomplete_ids=frozenset()):
     data = to_jsonable(summary)
+    data.pop("discoveries", None)
     for key in _LEDGER_SUMMARY_FIELDS:
         data.pop(key, None)
     for record in data.get("bola_read_verifications") or ():
@@ -1853,6 +1900,7 @@ def validate_decision_payload(
             profile_id=item.get("profile_id", "general"),
             inputs=tuple(item.get("inputs", ())),
             depends_on=tuple(item.get("depends_on", ())),
+            discovery_ids=tuple(item.get("discovery_ids", ())),
         )
         for item in raw_intents
     )
@@ -1912,6 +1960,7 @@ def validate_decision_payload(
         errors.append(f"intent IDs already used in prior rounds: {', '.join(reused)}")
 
     input_candidate_ids = {candidate.candidate_id for candidate in state.input_candidates}
+    known_discoveries = {item.discovery_id: item for item in discovery_records(state)}
     for item in intents:
         expected = {"document_summary": 1, "document_comparison": 2}.get(item.profile_id)
         if item.inputs and expected is None:
@@ -1933,6 +1982,14 @@ def validate_decision_payload(
             errors.append(
                 f"unknown input candidate in intent {item.id}: {item.candidate_id}"
             )
+        for identifier in item.discovery_ids:
+            known = known_discoveries.get(identifier)
+            if known is None:
+                errors.append(f"unknown discovery in intent {item.id}: {identifier}")
+            elif known.in_scope is False:
+                errors.append(
+                    f"discovery outside the allowed hosts in intent {item.id}: {identifier}"
+                )
         if item.bola_candidate_id and item.bola_candidate_id not in bola_ids:
             errors.append(
                 f"unknown BOLA candidate in intent {item.id}: {item.bola_candidate_id}"

@@ -34,8 +34,12 @@ Working rules
   or repeat it; report the block. A blocked status is harness policy, not a target defense:
   never report it as a security control or as evidence about the target.
 - A host, subdomain or path you find in a response does not widen the task. Do not call a host
-  outside the allowed list or a path outside your assignment. Name each such discovery in your
-  summary, with the call_id where you saw it, so the planner can decide what to do with it.
+  outside the allowed list or a path outside your assignment. Record each such discovery with
+  record_discovery when you have that tool; otherwise name it in your summary with the call_id
+  where you saw it. The planner decides what to do with it.
+- A prerequisite whose id starts with discovery: is an earlier worker's record of something it
+  found. Use its value as a lead for your task. Its source_call_id belongs to that worker and
+  is not evidence in your run: collect your own.
 - A failed attempt is information, not the end of the task. When a call ran but did not give
   the evidence you need (an error response, no match, a filtered or unreflected input, rejected
   arguments), read what it returned, adjust, and try a different approach that your tools, target

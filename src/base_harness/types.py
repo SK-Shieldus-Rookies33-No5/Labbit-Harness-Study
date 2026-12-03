@@ -8,6 +8,7 @@ README의 "계약 변경 절차"를 따른다.
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -757,6 +758,7 @@ class IntentTask:
     inputs: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
     bola_candidate_id: str = ""  # 선택한 관찰 API 후보; 실행 승인이나 검증 판정이 아니다.
+    discovery_ids: tuple[str, ...] = ()  # 이 intent가 이어받는 워커 발견 기록.
 
 
 class PlannerAction(StrEnum):
@@ -980,6 +982,33 @@ class BolaJsCapture:
     url: str
 
 
+DISCOVERY_KINDS = ("host", "url", "path", "parameter", "file", "other")
+DISCOVERY_ID_PATTERN = r"^disc_[a-f0-9]{12}$"
+
+
+def discovery_id(kind: str, value: str) -> str:
+    """Stable ID for one discovered thing; the same kind and value give the same ID."""
+    digest = hashlib.sha256(f"{kind}\0{value}".encode()).hexdigest()
+    return f"disc_{digest[:12]}"
+
+
+@dataclass(frozen=True, slots=True)
+class Discovery:
+    """워커가 record_discovery로 남긴 발견 1건. 값과 메모는 대상에서 온 비신뢰 데이터다.
+
+    `in_scope`는 host/url 종류에서만 정책으로 계산한다. None은 판단하지 않았음을 뜻한다.
+    """
+
+    discovery_id: str
+    kind: str
+    value: str
+    source_intent_id: str
+    source_worker_run_id: str
+    source_call_id: str
+    note: str = ""
+    in_scope: bool | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
@@ -1024,6 +1053,7 @@ class IntentExecutionSummary:
     inventoried_html_documents: tuple[BolaHtmlDocument, ...] = ()
     inventoried_html_omitted_count: int = 0
     login_results: tuple[LoginResult, ...] = ()
+    discoveries: tuple[Discovery, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1198,6 +1228,25 @@ class ExplorationState:
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
     bola_candidates: tuple[BolaApiCandidate, ...] = ()
     e2e_observations: tuple[E2EObservation, ...] = ()
+
+
+def discovery_records(state: ExplorationState) -> tuple[Discovery, ...]:
+    """Every recorded discovery of the run, first record of each ID, in recording order."""
+    seen: dict[str, Discovery] = {}
+    for summary in state.summaries:
+        for item in summary.discoveries:
+            seen.setdefault(item.discovery_id, item)
+    return tuple(seen.values())
+
+
+def discovery_followers(state: ExplorationState) -> dict[str, tuple[str, ...]]:
+    """Discovery ID -> IDs of the intents a planner decision assigned to follow it."""
+    followers: dict[str, list[str]] = {}
+    for decision in state.decisions:
+        for intent in decision.intents:
+            for identifier in intent.discovery_ids:
+                followers.setdefault(identifier, []).append(intent.id)
+    return {key: tuple(value) for key, value in followers.items()}
 
 
 @dataclass(frozen=True, slots=True)

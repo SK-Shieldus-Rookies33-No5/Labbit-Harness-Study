@@ -259,6 +259,7 @@ class _RunAccumulator:
         self._seen_assets: set[tuple[str, str]] = set()
         self.input_candidates: list[XssInputCandidate] = []
         self._seen_input_candidate_ids: set[str] = set()
+        self._seen_discovery_ids: set[str] = set()
         self.candidate_assessments: list[XssCandidateAssessment] = []
         self.bola_candidates: list[BolaApiCandidate] = []
         self._seen_bola_candidate_ids: set[str] = set()
@@ -378,6 +379,9 @@ class _RunAccumulator:
                     parent_node=intent_node,
                     relation="targeted",
                 )
+            for identifier in item.discovery_ids:
+                if identifier in self._seen_discovery_ids:
+                    self._add_edge(f"discovery:{identifier}", intent_node, "followed_by")
 
     def record_summary(
         self,
@@ -400,6 +404,22 @@ class _RunAccumulator:
                 relation="observed",
             ):
                 new_assets = True
+
+        new_discoveries = False
+        for discovery in summary.discoveries:
+            discovery_node = f"discovery:{discovery.discovery_id}"
+            self._add_node(
+                ExplorationNode(
+                    node_id=discovery_node,
+                    kind="discovery",
+                    label=f"{discovery.kind} {discovery.value}"[:200],
+                    metadata={"in_scope": discovery.in_scope},
+                )
+            )
+            self._add_edge(intent_node, discovery_node, "recorded")
+            if discovery.discovery_id not in self._seen_discovery_ids:
+                self._seen_discovery_ids.add(discovery.discovery_id)
+                new_discoveries = True
 
         new_input_candidates = False
         for candidate in summary.discovered_input_candidates:
@@ -561,6 +581,7 @@ class _RunAccumulator:
             new_findings
             or new_transactions
             or new_assets
+            or new_discoveries
             or new_input_candidates
             or new_observations
             or novel_text

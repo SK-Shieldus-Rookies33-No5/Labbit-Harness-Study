@@ -38,6 +38,7 @@ from .common.api_inventory import api_inventory_tool
 from .common.api_lifecycle import api_verify_lifecycle_tool
 from .common.auth_handoff import auth_context_handoff_tool
 from .common.browser_login import browser_login_tool
+from .common.discoveries import record_discovery_tool
 from .common.e2e_body import prepare_e2e_body_tool
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
@@ -106,6 +107,7 @@ __all__ = [
     "file_download_discover_urls_tool",
     "http_tools",
     "read_file_tool",
+    "record_discovery_tool",
     "report_finding_tool",
     "sqlmap_scan_tool",
     "xss_reflection_context_tool",
@@ -353,6 +355,7 @@ def default_tools(
             if xss_live_browser
             else []
         ),
+        record_discovery_tool(),
         report_finding_tool(
             store,
             require_sqli_verifier=True,

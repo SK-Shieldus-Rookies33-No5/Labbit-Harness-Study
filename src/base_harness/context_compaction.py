@@ -1169,6 +1169,7 @@ _ACTIVITY_METADATA = {"call_id", "tool_name", "status", "reason_code", "denial_c
 _AUXILIARY_LISTS = {
     "assets": ("assets_omitted_count", "chronological"),
     "discovered_assets": ("discovered_assets_omitted_count", "chronological"),
+    "discoveries": ("discovery_omitted_count", "chronological"),
     "input_candidates": ("input_candidate_omitted_count", "ranked"),
     "bola_candidates": ("bola_candidate_omitted_count", "chronological"),
     "bola_inventory_gaps": ("bola_inventory_gap_omitted_count", "chronological"),

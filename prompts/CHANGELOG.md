@@ -18,6 +18,18 @@
 
 실제 모델·제공자 호출에서 과잉 거부가 얼마나 줄어드는지는 live 실행으로 확인하지 않았다. 런타임 거부 분류(`FinishReason.REFUSAL`, `StopReason.MODEL_REFUSED`)와 함께 적용했다.
 
+## 2026-12-03 워커가 발견을 저장소에 기록하고 플래너가 ID 로 잇는 경로
+
+근거: 사용자 지시(워커가 저장소에 쓰고 플래너는 그 ID 를 받는다). 응답에서 발견한 것을 넘기는 통로가 요약 텍스트뿐이었고, `discovered_assets` 는 워커가 요청한 대상의 목록이라 응답 속 발견이 들어가지 않았다. finding 과 XSS·BOLA 후보에 이미 쓰는 "저장소에 쓰고 ID 로 배정" 방식을 일반 발견에 적용했다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/tools/record_discovery/description.md` (신규 도구) | 종류(host, url, path, parameter, file, other)·값·출처 call_id·메모를 기록하고 발견 ID 를 돌려준다. 출처는 이 워커의 성공한 호출이어야 한다. 기록은 허가가 아니다. 자격 증명·토큰·개인정보는 값과 메모에 넣지 않는다 | 워커가 쓰는 구조화된 발견 기록이 없었다 |
+| `prompts/worker/layers/base_head.md` Working rules | 범위 밖·배정 밖 발견은 `record_discovery` 가 있으면 그것으로 기록하고, 없으면 요약에 call_id 와 함께 적는다. id 가 `discovery:` 로 시작하는 선행 자료는 앞선 워커의 발견 기록이며, 단서로만 쓰고 그 출처 call_id 는 이 실행의 증거가 아니다 | 기록 경로와 이어받은 기록의 지위를 알린다 |
+| `prompts/planner/iterative_system.md` Decision format | `discoveries`(ID, 종류, 값, in_scope, 출처 intent, 이어받은 intent)와 `unfollowed_discovery_ids` 의 뜻. 이어받으려면 새 intent 의 `discovery_ids` 에 ID 를 넣고 값은 지시문에 베끼지 않는다. 목표에 해당하는 미추적 발견은 승인 요청과 함께 잇거나 최종 요약에 남긴 이유를 적는다. in_scope=false 는 `discovery_ids` 에서 거절되며 범위 밖 발견으로 적는다. 발견 작업을 하는 워커에게 `record_discovery` 를 고른다 | 앞 항목(발견한 자산의 범위 처리)의 문장을 이 구조에 맞게 바꿨다 |
+
+플래너에게는 구조화된 필드만 간다. 워커의 메모는 플래너 입력에 넣지 않고, 이어받는 워커에게만 비신뢰 구획(`UNTRUSTED_PREREQUISITE`) 안에 넣어 준다. 발견 기록이 하나도 없는 실행에서는 플래너 입력에 이 항목들이 생기지 않는다. `record_discovery` 는 도구 제한이 없는 `general` 프로필에서만 쓸 수 있다. 다른 프로필의 허용 도구 목록은 바꾸지 않았다. `tests/test_planner_worker_tool_catalog.py` 의 플래너 시스템 프롬프트 상한을 40,000자에서 41,000자로 올렸다(도구 38개, 40,055자). 실제 모델로 실행해 확인하지 않았다.
+
 ## 2026-12-03 발견한 자산의 범위 처리
 
 근거: 사용자 지시(공개 하네스 프롬프트와의 구성 요소 비교 중 범위 항목). 허용 호스트 밖 호출은 코드가 거절하지만, 점검 중 발견한 새 호스트·경로를 어떻게 다룰지는 프롬프트에 없었다. ARTEX 의 "새로 발견한 대상은 범위가 아니다, 기록하고 넘어간다"와 Strix 의 "발견하면 후속 점검으로 잇는다"를 허용 목록 안으로 한정해 합쳤다.

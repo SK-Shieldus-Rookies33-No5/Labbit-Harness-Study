@@ -183,6 +183,7 @@ from base_harness.tools.builtin.bola.preview_sender import (
     bola_send_normal_post_preview_tool,
     bola_send_normal_preview_tool,
 )
+from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
@@ -207,6 +208,7 @@ from base_harness.types import (
     BolaPostVerification,
     BolaReadVerification,
     CitedObservation,
+    Discovery,
     E2EObservation,
     EngineEvent,
     EngineRunResult,
@@ -233,6 +235,7 @@ from base_harness.types import (
     Verdict,
     WorkerExecutionArtifact,
     XssInputCandidate,
+    discovery_id,
     redact_event_data,
     to_jsonable,
 )
@@ -4986,6 +4989,57 @@ def _bola_post_verifications(
     return tuple(verified)
 
 
+_MAX_WORKER_DISCOVERIES = 50
+
+
+def _discovery_in_scope(kind: str, value: str, policy: PolicyConfig | None) -> bool | None:
+    """Scope of a host or URL discovery under the run policy; None when it is not judged."""
+    if policy is None or kind not in {"host", "url"}:
+        return None
+    urls = (value,) if kind == "url" else (f"https://{value}/", f"http://{value}/")
+    return any(policy.url_scope_error("discovery", url) is None for url in urls)
+
+
+def _worker_discoveries(
+    *,
+    intent_id: str,
+    worker_run_id: str,
+    activities: Sequence[ToolActivitySummary],
+    discovery_calls: Mapping[str, Mapping[str, Any]],
+    policy: PolicyConfig | None,
+) -> tuple[Discovery, ...]:
+    """Discoveries this worker recorded with an accepted record_discovery call.
+
+    The handler already checked the arguments; they are checked again here because this
+    summary, not the tool reply, is what the run keeps.
+    """
+    ok_before: set[str] = set()
+    found: dict[str, Discovery] = {}
+    for activity in activities:
+        if activity.status is not ToolStatus.OK:
+            continue
+        args = discovery_calls.get(activity.call_id)
+        if activity.tool_name != "record_discovery" or args is None:
+            ok_before.add(activity.call_id)
+            continue
+        if discovery_arguments_problem(dict(args), frozenset(ok_before)):
+            continue
+        identifier = discovery_id(args["kind"], args["value"])
+        if identifier in found or len(found) >= _MAX_WORKER_DISCOVERIES:
+            continue
+        found[identifier] = Discovery(
+            discovery_id=identifier,
+            kind=args["kind"],
+            value=args["value"],
+            source_intent_id=intent_id,
+            source_worker_run_id=worker_run_id,
+            source_call_id=args["source_call_id"],
+            note=str(redact_event_data(args.get("note", ""), max_str_chars=300)),
+            in_scope=_discovery_in_scope(args["kind"], args["value"], policy),
+        )
+    return tuple(found.values())
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -5007,11 +5061,14 @@ def _summarize_worker(
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
     finding_calls: set[str] = set()
+    discovery_calls: dict[str, dict[str, Any]] = {}
     for rec in records:
         if rec["event"] == EventType.TOOL_CALL.value:
             data = rec["data"]
             args = data.get("arguments") or {}
             target = ""
+            if data.get("name") == "record_discovery" and isinstance(args, dict):
+                discovery_calls[str(data.get("call_id", ""))] = args
             if isinstance(args, dict):
                 for key in ("url", "path", "target"):
                     val = args.get(key)
@@ -5062,6 +5119,14 @@ def _summarize_worker(
     for finding in result.findings:
         if finding.target.strip():
             add_asset(finding.target.strip())
+
+    discoveries = _worker_discoveries(
+        intent_id=intent.id,
+        worker_run_id=worker_run_id,
+        activities=activities,
+        discovery_calls=discovery_calls,
+        policy=candidate_policy,
+    )
 
     candidates = _extract_xss_input_candidates(surface_maps, masked_transactions, candidate_policy)
     bola_candidates, bola_candidate_omitted_count = _extract_bola_api_candidates(
@@ -5208,6 +5273,7 @@ def _summarize_worker(
         bool(result.findings)
         or bool(masked_transactions)
         or bool(discovered_assets)
+        or bool(discoveries)
         or bool(merged_e2e_observations)
         or any(act.status is ToolStatus.OK for act in activities)
         or bool(result.final_text.strip())
@@ -5245,6 +5311,7 @@ def _summarize_worker(
         inventoried_html_documents=inventoried_html,
         inventoried_html_omitted_count=inventoried_html_omitted,
         login_results=tuple(login_results)[:50],
+        discoveries=discoveries,
         error=result.error,
         progressed=progressed,
     )

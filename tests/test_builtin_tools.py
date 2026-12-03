@@ -53,6 +53,7 @@ def test_default_tools_register() -> None:
         "xss_verify_stored_generic",
         "xss_verify_reflected",
         "xss_verify_dom",
+        "record_discovery",
         "report_finding",
         "sqli_plan",
         "sqli_verify",

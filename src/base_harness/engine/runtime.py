@@ -29,6 +29,7 @@ finalize gets a fresh finalize_reserve_s after work stops (see RunConstraints).
 from __future__ import annotations
 
 import inspect
+import json
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -158,9 +159,7 @@ def _prerequisite_outputs_for(
     *,
     known_secrets: tuple[str, ...] = (),
 ) -> tuple[tuple[str, str], ...]:
-    if not item.depends_on:
-        return ()
-    return tuple(
+    outputs = [
         (
             dep,
             _bound_prerequisite_text(
@@ -169,7 +168,37 @@ def _prerequisite_outputs_for(
             ),
         )
         for dep in item.depends_on
-    )
+    ]
+    if item.discovery_ids:
+        recorded = {
+            discovery.discovery_id: discovery
+            for summary in acc.summaries
+            for discovery in reversed(summary.discoveries)
+        }
+        for identifier in item.discovery_ids:
+            discovery = recorded.get(identifier)
+            if discovery is None:
+                continue
+            outputs.append(
+                (
+                    f"discovery:{identifier}",
+                    _bound_prerequisite_text(
+                        json.dumps(
+                            {
+                                "kind": discovery.kind,
+                                "value": discovery.value,
+                                "note": discovery.note,
+                                "source_intent_id": discovery.source_intent_id,
+                                "source_worker_run_id": discovery.source_worker_run_id,
+                                "source_call_id": discovery.source_call_id,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        known_secrets=known_secrets,
+                    ),
+                )
+            )
+    return tuple(outputs)
 
 
 class _PlannerEventAdapter:
@@ -1133,6 +1162,14 @@ class ExplorationEngine:
                 round_kwargs["spec"] = objective_spec
             else:
                 round_kwargs["required_work"] = objective_spec.required_work
+                known_secrets = (
+                    self._model_capture.keys if self._model_capture is not None else ()
+                )
+                round_kwargs["prerequisite_outputs"] = {
+                    item.id: _prerequisite_outputs_for(item, acc, known_secrets=known_secrets)
+                    for item in worker_intents
+                    if item.discovery_ids
+                }
             round_outcome = execute_round(**round_kwargs)
 
             if capture_failed():
@@ -1514,7 +1551,7 @@ class ExplorationEngine:
                         item, acc, known_secrets=known_secrets
                     )
                     for item in fit.kept
-                    if item.depends_on
+                    if item.depends_on or item.discovery_ids
                 },
             )
 
@@ -2010,7 +2047,7 @@ class ExplorationEngine:
                     except (KeyError, OSError, ValueError):
                         skip(item, "input_unavailable")
                         continue
-                if item.depends_on:
+                if item.depends_on or item.discovery_ids:
                     prerequisite_outputs[item.id] = _prerequisite_outputs_for(
                         item, acc, known_secrets=known_secrets
                     )
