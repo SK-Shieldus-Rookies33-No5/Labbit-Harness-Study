@@ -1463,6 +1463,14 @@ def run_planner_conversation(
         result = project(schemas, budget, "proactive")
         if result.plan_changed:
             recovery.plan = result.plan
+        if not result.fits_budget and compact_for_retry(schemas, budget):
+            # The initial payload was sized on its raw text, this request on its estimated
+            # wire form. An input that fits the first and not the second is reduced here,
+            # before anything is sent: no model step is charged and no reactive compaction
+            # is counted. compact_for_retry runs at most once per request.
+            result = project(schemas, budget, "proactive")
+            if result.plan_changed:
+                recovery.plan = result.plan
         if not result.fits_budget:
             raise error_cls(_PLANNER_INPUT_TOO_LARGE)
         try:
