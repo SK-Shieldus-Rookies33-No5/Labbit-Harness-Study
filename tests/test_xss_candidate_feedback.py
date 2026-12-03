@@ -294,8 +294,7 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
                 previous = state["prior_summaries"][1]
                 assert previous["intent_id"] == "keyword"
                 assert previous["tool_activities"][0]["tool_name"] == "inspect_candidate"
-                previous_result = json.loads(previous["tool_activities"][0]["preview"])
-                assert previous_result == {"verdict": "PASS", "parameter": "keyword"}
+                assert "preview" not in previous["tool_activities"][0]
                 assessment = state["candidate_assessments"][0]
                 assert assessment["candidate_id"] == candidates[0]["candidate_id"]
                 assert assessment["verdict"] == "REVIEW"
@@ -308,10 +307,7 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
                     target=DETAIL_URL,
                 )
             previous = state["prior_summaries"][2]
-            assert json.loads(previous["tool_activities"][0]["preview"]) == {
-                "verdict": "REVIEW",
-                "parameter": "board_id",
-            }
+            assert "preview" not in previous["tool_activities"][0]
             assert [item["verdict"] for item in state["candidate_assessments"]] == [
                 "REVIEW", "REVIEW"
             ]

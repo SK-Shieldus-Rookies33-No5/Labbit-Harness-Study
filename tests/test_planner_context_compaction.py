@@ -445,7 +445,8 @@ def test_decide_reprojects_initial_json_on_next_real_step():
     ]
     original, retried = [messages for messages, _ in model.requests]
     assert original[0] == retried[0]
-    assert _PRIVATE_MARKER in original[1].content
+    assert _PRIVATE_MARKER not in original[1].content
+    assert "[harness: final_text truncated;" in original[1].content
     assert _PRIVATE_MARKER not in retried[1].content
     assert len(retried[1].content) < len(original[1].content)
     _assert_round_projection(json.loads(retried[1].content), spec, state)

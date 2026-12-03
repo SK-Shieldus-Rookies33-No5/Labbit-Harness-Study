@@ -1,11 +1,23 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-03 11:23 KST (UTC+09:00)
+수정 일시: 2026-12-03 21:00 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-03 플래너 `prior_summaries` 화이트리스트 투영
+
+근거: `reports/planner-summary-projection-design-mythos.md`, Codex Astra 검토 `reports/planner-summary-projection-review-astra.md`(D-1~D-9). 워커 요약 전체(`ok` 호출의 원시 응답 미리보기, 길이 제한 없는 `final_text`)가 플래너 입력을 키웠다. 저장되는 `IntentExecutionSummary` 와 보고서·DB·선행 워커 출력은 바뀌지 않고, 플래너가 읽는 사본만 줄인다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| 사용자 페이로드(코드) `prior_summaries[]` | 29개 필드 화이트리스트(기존과 같은 키·순서). `tool_activities[]` 는 `call_id`, `tool_name`, `status`, `target`(300자) 만 싣고, `preview` 는 `ok` 가 아닌 호출에서 비어 있지 않을 때만 200자 이하로 싣는다. `final_text` 는 1,200자, `error` 는 300자에서 앞부분만 남기고 `[harness: <field> truncated; N of M chars omitted]` 표지를 붙인다. 결정 입력과 최종 종합 입력이 같은 투영을 쓴다 | 플래너 입력 크기 제한, 대상 원시 출력 제외 |
+| `prompts/planner/prior_summaries_guidance.md` (새 파일) | 투영이 실제로 글자를 자르거나 비어 있지 않은 `ok` 미리보기를 뺀 경우에만 결정·최종 종합 페이로드에 `prior_summaries_guidance` 로 실린다. 생략이 작업 성공 여부를 말해 주지 않는다는 것, 생략된 내용을 추측하지 말라는 것만 적는다. 완전성을 약속하거나 작업 반복을 지시하지 않는다 | 검토 D-2 |
+| `prompts/planner/iterative_system.md`, `prompts/worker/layers/base_output.md` | 바꾸지 않았다. 결과 우선 워커 문구와 고정 픽스처 재고정은 미룬다 | 검토 D-9 |
+
+1,200자 상한은 일반 요약용 잠정값이다. 실제 모델로 실행해 확인하지 않았다.
 
 ## 2026-12-03 SQLi 커버리지 선언 실행의 플래너 입력 추가
 

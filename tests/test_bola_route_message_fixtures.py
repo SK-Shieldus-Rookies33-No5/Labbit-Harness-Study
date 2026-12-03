@@ -11,6 +11,15 @@ The one exception is the planner's `x-capability-digest`: a SHA-256 over every s
 prompt file (worker_profiles.py), so any unrelated prompt or skill edit changes it. The
 comparison replaces only that 64-hex value with a placeholder, in both actual and expected,
 and still requires a well-formed digest at the same position. Every other byte must match.
+
+The second exception is path-specific (review D-6). In exactly three scenarios (see
+_EMPTY_PREVIEW_EXCEPTIONS) the baseline sent an ok tool activity with an always-empty
+`"preview": ""`; since the planner summary projection, ok activities carry no preview at all.
+For each bound path (scenario -> message content -> prior_summaries[i].tool_activities[j]) the
+EXPECTED side only is rewritten on a deep copy: the activity is verified by parsing to be
+status "ok" with preview "", and exactly one `, "preview": ""` span is deleted at its located
+offset. Every other byte, the digest comparator included, still has to match. The fixture file
+is never modified, and scenarios outside the table get no exception.
 """
 
 from __future__ import annotations
@@ -79,6 +88,58 @@ def _assert_matches_baseline(actual: object, expected: object) -> None:
     assert actual == expected
 
 
+# scenario -> (path to the message content string inside the scenario value,
+#              prior_summaries index, tool_activities index)
+_EMPTY_PREVIEW_EXCEPTIONS: dict[str, list[tuple[tuple[object, ...], int, int]]] = {
+    name: [(("model_calls", 0, "messages", 1, "content"), 0, 0)]
+    for name in (
+        "list_collection_later_round",
+        "pending_get_receipt_pair",
+        "pending_get_collection_already_attempted",
+    )
+}
+_EMPTY_PREVIEW_SPAN = ', "preview": ""'
+
+
+def _delete_ok_empty_preview(content: str, summary_index: int, activity_index: int) -> str:
+    """Delete exactly one `, "preview": ""` from one verified ok activity of an embedded payload."""
+    payload = json.loads(content)
+    activity = payload["prior_summaries"][summary_index]["tool_activities"][activity_index]
+    assert activity["status"] == "ok"
+    assert activity["preview"] == ""
+    assert list(activity)[-1] == "preview"
+    activity_text = json.dumps(activity)
+    assert activity_text.endswith(_EMPTY_PREVIEW_SPAN + "}")
+    assert content.count(activity_text) == 1
+    start = content.index(activity_text)
+    span_start = start + len(activity_text) - len(_EMPTY_PREVIEW_SPAN) - 1
+    assert content[span_start : span_start + len(_EMPTY_PREVIEW_SPAN)] == _EMPTY_PREVIEW_SPAN
+    result = content[:span_start] + content[span_start + len(_EMPTY_PREVIEW_SPAN) :]
+    assert len(result) == len(content) - len(_EMPTY_PREVIEW_SPAN)
+    # The rewritten payload differs from the original only by that one key.
+    expected_payload = json.loads(content)
+    del expected_payload["prior_summaries"][summary_index]["tool_activities"][activity_index][
+        "preview"
+    ]
+    assert json.loads(result) == expected_payload
+    return result
+
+
+def _expected_for(name: str, table: dict | None = None) -> object:
+    """Deep copy of the frozen expected value with the path-specific preview exception applied."""
+    expected = json.loads(json.dumps(_EXPECTED[name]))
+    for path, summary_index, activity_index in (
+        _EMPTY_PREVIEW_EXCEPTIONS if table is None else table
+    ).get(name, []):
+        parent = expected
+        for key in path[:-1]:
+            parent = parent[key]
+        parent[path[-1]] = _delete_ok_empty_preview(
+            parent[path[-1]], summary_index, activity_index
+        )
+    return expected
+
+
 def test_fixture_covers_every_required_scenario():
     assert set(REQUIRED_SCENARIOS) <= set(_EXPECTED)
     assert set(_EXPECTED) == set(REQUIRED_SCENARIOS) == set(SCENARIOS)
@@ -87,7 +148,78 @@ def test_fixture_covers_every_required_scenario():
 @pytest.mark.parametrize("name", REQUIRED_SCENARIOS)
 def test_scenario_messages_match_baseline_exactly(name):
     actual = json.loads(json.dumps(SCENARIOS[name](), sort_keys=True))
-    _assert_matches_baseline(actual, _EXPECTED[name])
+    _assert_matches_baseline(actual, _expected_for(name))
+
+
+def _content_at(value: object, path: tuple[object, ...]) -> str:
+    for key in path:
+        value = value[key]  # type: ignore[index]
+    assert isinstance(value, str)
+    return value
+
+
+def test_empty_preview_exception_is_exactly_the_three_bound_scenarios():
+    assert set(_EMPTY_PREVIEW_EXCEPTIONS) == {
+        "list_collection_later_round",
+        "pending_get_receipt_pair",
+        "pending_get_collection_already_attempted",
+    }
+    frozen = json.dumps(_EXPECTED, sort_keys=True)
+    for name, bindings in _EMPTY_PREVIEW_EXCEPTIONS.items():
+        for path, summary_index, activity_index in bindings:
+            original = _content_at(_EXPECTED[name], path)
+            assert original.count(_EMPTY_PREVIEW_SPAN) == 1
+            rewritten = _delete_ok_empty_preview(original, summary_index, activity_index)
+            assert rewritten.count(_EMPTY_PREVIEW_SPAN) == 0
+            assert len(original) - len(rewritten) == len(_EMPTY_PREVIEW_SPAN)
+    # The shared frozen value was not mutated by building the expected copies.
+    for name in _EXPECTED:
+        _expected_for(name)
+    assert json.dumps(_EXPECTED, sort_keys=True) == frozen
+
+
+def test_empty_preview_exception_negative_controls():
+    name = "list_collection_later_round"
+    path = _EMPTY_PREVIEW_EXCEPTIONS[name][0][0]
+    actual = json.loads(json.dumps(SCENARIOS[name](), sort_keys=True))
+
+    # (a) the exception is path-specific: an unbound scenario keeps its empty preview and
+    # therefore does not match the projected output, and a table without the binding fails.
+    unbound = _EXPECTED[name]
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(actual, _expected_for(name, {}))
+    assert unbound is _EXPECTED[name]
+    other = next(n for n in _EXPECTED if n not in _EMPTY_PREVIEW_EXCEPTIONS)
+    assert other not in _EMPTY_PREVIEW_EXCEPTIONS
+    assert _expected_for(other) == _EXPECTED[other]
+
+    # (a2) deleting some other key at an unbound position still fails comparison.
+    wrong = _expected_for(name)
+    parent = wrong
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = parent[path[-1]].replace(', "findings": []', "", 1)
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(actual, wrong)
+
+    # (b) a bound activity whose status is not ok is refused.
+    content = _content_at(_EXPECTED[name], path)
+    not_ok = content.replace('"status": "ok", "target"', '"status": "error", "target"', 1)
+    assert not_ok != content
+    with pytest.raises(AssertionError):
+        _delete_ok_empty_preview(not_ok, 0, 0)
+
+    # (c) an altered byte adjacent to the deleted span makes comparison fail.
+    good = _expected_for(name)
+    parent = good
+    for key in path[:-1]:
+        parent = parent[key]
+    text = parent[path[-1]]
+    marker = "accounts"
+    assert text.count(marker + '"}') == 1
+    parent[path[-1]] = text.replace(marker + '"}', marker + 'x"}', 1)
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(actual, good)
 
 
 def test_digest_comparator_rejects_placeholder_and_suffix_key_changes():

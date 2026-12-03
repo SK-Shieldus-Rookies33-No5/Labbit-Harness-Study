@@ -1,0 +1,1 @@
+Some worker text or activity details in prior_summaries may be omitted. A shortened field ends with "[harness: <field> truncated; N of M chars omitted]", and a successful tool call may be listed without its output preview. An omission does not establish whether the work succeeded. Do not guess the omitted content.

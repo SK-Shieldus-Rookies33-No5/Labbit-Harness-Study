@@ -955,11 +955,13 @@ def build_decision_messages(
         ),
     )
     prior_summaries = []
+    summaries_omitted = False
     incomplete_ids = frozenset(_blocking_incomplete(state))
     for summary, partial_count in zip(
         state.summaries, effective_inventory_partial_counts(state), strict=True
     ):
-        summary_data = _planner_summary(summary, incomplete_ids)
+        summary_data, omitted = _project_summary(summary, incomplete_ids)
+        summaries_omitted = summaries_omitted or omitted
         summary_data["bola_inventory_partial_count"] = partial_count
         summary_data.pop("discovered_input_candidates", None)
         prior_summaries.append(summary_data)
@@ -1106,6 +1108,8 @@ def build_decision_messages(
         ]
     if _has_transformed_e2e(state):
         user_payload["e2e_guidance"] = load_prompt("planner/e2e_guidance.md")
+    if summaries_omitted:
+        user_payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE)
     if payload_out is not None:
         payload_out.update(user_payload)
     if input_budget is None:
@@ -1126,6 +1130,7 @@ def build_decision_messages(
 
 
 _NON_OK_CALL_ID_LIMIT = 10
+_PRIOR_SUMMARIES_GUIDANCE = "planner/prior_summaries_guidance.md"
 _NON_OK_TOOL_LIMIT = 10
 
 
@@ -1210,27 +1215,109 @@ def _planner_discoveries(state: ExplorationState) -> dict[str, Any]:
     }
 
 
-def _planner_summary(summary, incomplete_ids=frozenset()):
-    data = to_jsonable(summary)
-    data.pop("discoveries", None)
-    # The SQLi ledger reads these records itself; the planner sees only sqli_coverage_status.
-    data.pop("sqli_chain_records", None)
-    data.pop("sqli_review_records", None)
-    for key in _LEDGER_SUMMARY_FIELDS:
-        data.pop(key, None)
-    for record in data.get("bola_read_verifications") or ():
+# What one worker summary contributes to the planner's prior_summaries, in payload order
+# (the IntentExecutionSummary field order). The stored summary is never changed; the planner
+# receives a read-only projection of it. Every summary field is either listed here or withheld.
+_PLANNER_SUMMARY_FIELDS = (
+    "intent_id", "worker_run_id", "round_index", "intent", "target", "stop_reason",
+    "final_text", "steps", "tool_calls", "tool_activities", "findings", "evidence_ids",
+    "transaction_ids", "discovered_assets", "error", "progressed", "tool_error_count",
+    "discovered_input_candidates", "discovered_bola_candidates", "observed_js_captures",
+    "completed_js_inventories", "bola_read_verifications", "bola_post_verifications",
+    "bola_candidate_omitted_count", "bola_inventory_secret_blocked",
+    "bola_inventory_partial_count", "bola_inventory_pending_fetches",
+    "bola_completed_script_urls", "e2e_observations",
+)
+# Fields the planner reads through another payload key (discoveries, coverage ledgers).
+_PLANNER_SUMMARY_WITHHELD = frozenset({
+    "discoveries", "sqli_chain_records", "sqli_review_records", *_LEDGER_SUMMARY_FIELDS,
+})
+_PLANNER_FINAL_TEXT_CHARS = 1200
+_PLANNER_ERROR_CHARS = 300
+_PLANNER_ACTIVITY_TARGET_CHARS = 300
+_PLANNER_ACTIVITY_NOTE_CHARS = 200
+
+
+def _bounded_text(text: str, cap: int, label: str) -> tuple[str, bool]:
+    """Head of `text` within `cap` chars, harness marker included, and whether it was cut.
+
+    Text that already fits is returned unchanged. The flag comes from this operation, never
+    from scanning the text, so worker prose that imitates the marker does not count as a cut.
+    """
+    if len(text) <= cap:
+        return text, False
+
+    def marker(omitted: int) -> str:
+        return f"\n[harness: {label} truncated; {omitted} of {len(text)} chars omitted]"
+
+    # Reserve room for the longest marker; the actual omitted count has at most as many digits.
+    kept = max(0, cap - len(marker(len(text))))
+    return (text[:kept] + marker(len(text) - kept))[:cap], True
+
+
+def _planner_activity(activity) -> tuple[dict[str, Any], bool]:
+    """Call metadata, plus the reason text of a call that did not succeed, and whether
+    anything was left out. An ok call's output preview stays in the run record."""
+    target, omitted = _bounded_text(activity.target, _PLANNER_ACTIVITY_TARGET_CHARS, "target")
+    data: dict[str, Any] = {
+        "call_id": activity.call_id,
+        "tool_name": activity.tool_name,
+        "status": to_jsonable(activity.status),
+        "target": target,
+    }
+    if data["status"] == ToolStatus.OK.value:
+        omitted = omitted or bool(activity.preview)
+    elif activity.preview:
+        data["preview"], cut = _bounded_text(
+            activity.preview, _PLANNER_ACTIVITY_NOTE_CHARS, "preview"
+        )
+        omitted = omitted or cut
+    return data, omitted
+
+
+def _project_summary(summary, incomplete_ids=frozenset()) -> tuple[dict[str, Any], bool]:
+    """The planner's view of one worker summary and whether the projection omitted text.
+
+    The flag is True when final_text, error, an activity target or a non-ok preview was cut,
+    or an ok activity's non-empty output preview was left out.
+    """
+    omitted = False
+    data: dict[str, Any] = {}
+    for name in _PLANNER_SUMMARY_FIELDS:
+        if name == "final_text":
+            data[name], cut = _bounded_text(
+                summary.final_text, _PLANNER_FINAL_TEXT_CHARS, "final_text"
+            )
+        elif name == "error":
+            data[name], cut = _bounded_text(summary.error, _PLANNER_ERROR_CHARS, "error")
+        elif name == "tool_activities":
+            activities = []
+            cut = False
+            for activity in summary.tool_activities:
+                if activity.tool_name.startswith("text_"):
+                    continue
+                item, item_cut = _planner_activity(activity)
+                activities.append(item)
+                cut = cut or item_cut
+            data[name] = activities
+        elif name == "findings":
+            data[name], cut = _planner_findings(summary.findings), False
+        else:
+            data[name], cut = to_jsonable(getattr(summary, name)), False
+        omitted = omitted or cut
+    for record in data["bola_read_verifications"]:
         for key in _LEDGER_VERIFICATION_FIELDS:
             record.pop(key, None)
-    if "findings" in data:
-        data["findings"] = _planner_findings(summary.findings)
-    data["tool_activities"] = [
-        a for a in data["tool_activities"] if not a["tool_name"].startswith("text_")
-    ]
+    # Cleanliness and blocking calls are judged on the full activity list.
     data["required_work_clean"] = _summary_clean(summary, incomplete_ids)
     data["non_ok_call_ids"] = [
         a.call_id for a in blocking_tool_activities(summary.tool_activities)
     ][:_NON_OK_CALL_ID_LIMIT]
-    return data
+    return data, omitted
+
+
+def _planner_summary(summary, incomplete_ids=frozenset()) -> dict[str, Any]:
+    return _project_summary(summary, incomplete_ids)[0]
 
 
 def _required_work_status(spec: ObjectiveSpec, state: ExplorationState) -> dict[str, Any]:
@@ -1297,21 +1384,22 @@ def build_finalize_messages(
     """Messages for the single tool-free final synthesis call."""
     system_prompt = load_prompt("planner/finalize_system.md")
     incomplete_ids = frozenset(_blocking_incomplete(state))
+    prior_summaries = []
+    summaries_omitted = False
+    for summary, partial_count in zip(
+        state.summaries, effective_inventory_partial_counts(state), strict=True
+    ):
+        summary_data, omitted = _project_summary(summary, incomplete_ids)
+        summaries_omitted = summaries_omitted or omitted
+        summary_data["bola_inventory_partial_count"] = partial_count
+        prior_summaries.append(summary_data)
     payload: dict[str, Any] = {
         "objective": spec.objective,
         "scope": to_jsonable(spec.scope),
         "metadata": to_jsonable(spec.metadata),
         "mode": "finalize",
         "remaining_steps": None if remaining_steps is None else max(0, remaining_steps),
-        "prior_summaries": [
-            {
-                **_planner_summary(summary, incomplete_ids),
-                "bola_inventory_partial_count": partial_count,
-            }
-            for summary, partial_count in zip(
-                state.summaries, effective_inventory_partial_counts(state), strict=True
-            )
-        ],
+        "prior_summaries": prior_summaries,
         "discovered_assets": to_jsonable(state.assets),
         "findings": _planner_findings(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
@@ -1319,6 +1407,8 @@ def build_finalize_messages(
     if spec.required_work:
         payload["required_work"] = {work: list(ids) for work, ids in spec.required_work.items()}
         payload["required_work_status"] = _required_work_status(spec, state)
+    if summaries_omitted:
+        payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE)
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
     else:

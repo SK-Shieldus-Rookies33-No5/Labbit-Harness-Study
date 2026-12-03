@@ -207,6 +207,18 @@ def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path
 def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     executed: list[tuple[str, str, dict[str, Any]]] = []
     seen_planner_states: list[dict[str, Any]] = []
+    # The scripted tool reports an observation that is NOT derivable from its arguments, so a
+    # planner that merely echoes its own input cannot reproduce it. Only the worker's report
+    # (final_text) carries `observed`; `preview_only` appears solely in the ok tool output.
+    arguments = {"target": "alpha-secret"}
+    observed = "ledger-row-42"
+    preview_only = "preview-only-marker-9f3"
+    assert observed not in json.dumps(arguments) and preview_only not in json.dumps(arguments)
+    assert observed != arguments["target"] and observed not in "http://127.0.0.1/root"
+
+    def read_tool(args, ctx):
+        executed.append(("read", ctx.run_id, dict(args)))
+        return f"observed:{observed} extra:{preview_only}"
 
     def model_fn(idx: int, messages: Sequence[Message], tools: Sequence[dict[str, Any]]):
         if "iterative exploration planner" in messages[0].content:
@@ -220,19 +232,22 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
                     [_intent_dict("r1_probe", target="http://127.0.0.1/root")],
                 )
             if state["round_index"] == 2:
-                prev_preview = state["prior_summaries"][0]["tool_activities"][0]["preview"]
-                assert "observed:alpha-secret" in prev_preview
+                prior = state["prior_summaries"][0]
+                assert "preview" not in prior["tool_activities"][0]
+                assert observed in prior["final_text"]
                 return _decision_json(
                     "continue",
-                    "Follow up on observed alpha-secret",
-                    [_intent_dict("r2_follow", task=f"Verify {prev_preview}")],
+                    "Follow up on the reported observation",
+                    [_intent_dict("r2_follow", task=f"Verify {prior['final_text']}")],
                 )
             return _decision_json("complete", "All rounds finished")
 
         if messages[-1].role == "user":
-            if "observed:alpha-secret" in messages[-1].content:
+            if observed in messages[-1].content:
                 return _calls(("c2", "other", {"url": "http://127.0.0.1/alpha"}))
-            return _calls(("c1", "read", {"target": "alpha-secret"}))
+            return _calls(("c1", "read", dict(arguments)))
+        if f"observed:{observed}" in messages[-1].content:
+            return _text(f"worker report: observed {observed}")
         return _text(f"worker done after {messages[-1].name}")
 
     harness = Harness(
@@ -242,7 +257,15 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
             policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
         ),
         model=_CallableClient(model_fn),
-        tools=_basic_tools(executed),
+        tools=[
+            ToolSpec(
+                "read",
+                "Read a safe resource",
+                {"type": "object", "properties": {"target": {"type": "string"}}},
+                read_tool,
+            ),
+            *[tool for tool in _basic_tools(executed) if tool.name != "read"],
+        ],
     )
     spec = ObjectiveSpec(
         objective="Discover and verify target",
@@ -264,6 +287,11 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
     assert executed[0][1] != executed[1][1]
     assert len(seen_planner_states) == 3
     assert seen_planner_states[1]["prior_summaries"][0]["intent_id"] == "r1_probe"
+    # The observation reached the planner only through the worker's report; the ok preview
+    # (which also holds preview_only) never did.
+    round2_payload = json.dumps(seen_planner_states[1])
+    assert observed in round2_payload
+    assert preview_only not in round2_payload
     assert any(a.value == "http://127.0.0.1/alpha" for a in result.state.assets)
     assert any(n.kind == "intent" for n in result.state.nodes)
     assert any(e.relation == "observed" for e in result.state.edges)

@@ -834,7 +834,11 @@ class PlannerDecision:
 
 @dataclass(frozen=True, slots=True)
 class ToolActivitySummary:
-    """워커가 수행한 도구 호출의 요약. 다음 라운드 플래너 입력으로 전달된다."""
+    """워커가 수행한 도구 호출의 요약. 저장되는 요약은 전체를 유지한다.
+
+    플래너 입력에는 호출 메타데이터(call_id, tool_name, status, target)만 가고,
+    preview 는 ok 가 아닌 호출의 사유 문구일 때만 잘린 형태로 전달된다.
+    """
 
     call_id: str
     tool_name: str

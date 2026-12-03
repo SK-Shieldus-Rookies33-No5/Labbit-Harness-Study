@@ -361,9 +361,9 @@ def test_planner_guides_login_gate_reinspection_before_authentication():
         in login_guidance
     )
     prior = payload["prior_summaries"][0]
-    preview = prior["tool_activities"][0]["preview"]
-    assert '"text":"로그인"' in preview
-    assert '"text":"로그인하고 시작하기"' in preview
+    # An ok activity carries no preview; the worker's report is what carries the observation.
+    assert "preview" not in prior["tool_activities"][0]
+    assert prior["final_text"] == "No inputs until login activation"
 
 
 def test_repeat_call_limit_wording_separates_run_plan_owner_from_worker():
