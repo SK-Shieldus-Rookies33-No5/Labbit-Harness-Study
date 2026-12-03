@@ -26,24 +26,57 @@ from tests.support.bola_route_message_scenarios import REQUIRED_SCENARIOS, SCENA
 FIXTURE = Path(__file__).parent / "fixtures" / "bola_route_messages_3dcd473.json"
 _EXPECTED = json.loads(FIXTURE.read_text(encoding="utf-8"))
 # The digest appears inside message text that embeds JSON, so its quotes may be escaped.
-_DIGEST = re.compile(r'(x-capability-digest\\?"\s*:\s*\\?")([0-9a-f]{64})(\\?")')
-_PLACEHOLDER = "<capability-digest:sha256>"
+# Require the opening quote so unrelated suffix keys like "other-x-capability-digest" never match.
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_DIGEST = re.compile(r'(\\?"x-capability-digest\\?"\s*:\s*\\?")([0-9a-f]{64})(\\?")')
 
 
-def _without_capability_digest(value):
-    """Mask only well-formed capability digests; a malformed one stays and fails the match."""
-    if isinstance(value, str):
-        return _DIGEST.sub(lambda m: m.group(1) + _PLACEHOLDER + m.group(3), value)
-    if isinstance(value, list):
-        return [_without_capability_digest(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: (_PLACEHOLDER if key == "x-capability-digest" and isinstance(item, str)
-                  and re.fullmatch(r"[0-9a-f]{64}", item)
-                  else _without_capability_digest(item))
-            for key, item in value.items()
-        }
-    return value
+def _split_digest_text(text: str) -> tuple[list[str], list[str]]:
+    """Split text around exact `x-capability-digest` 64-hex values; return (segments, digests)."""
+    segments: list[str] = []
+    digests: list[str] = []
+    pos = 0
+    for match in _DIGEST.finditer(text):
+        segments.append(text[pos : match.start(2)])
+        digests.append(match.group(2))
+        pos = match.end(2)
+    segments.append(text[pos:])
+    return segments, digests
+
+
+def _assert_matches_baseline(actual: object, expected: object) -> None:
+    """Assert exact structural and byte equality, allowing only valid 64-hex capability digests."""
+    assert type(actual) is type(expected)
+    if isinstance(expected, str):
+        assert isinstance(actual, str)
+        exp_segments, exp_digests = _split_digest_text(expected)
+        act_segments, act_digests = _split_digest_text(actual)
+        assert act_segments == exp_segments
+        assert len(act_digests) == len(exp_digests)
+        for digest in act_digests:
+            assert _HEX64.fullmatch(digest) is not None
+        return
+    if isinstance(expected, list):
+        assert isinstance(actual, list)
+        assert len(actual) == len(expected)
+        for act_item, exp_item in zip(actual, expected, strict=True):
+            _assert_matches_baseline(act_item, exp_item)
+        return
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict)
+        assert list(actual) == list(expected)
+        for key, exp_item in expected.items():
+            act_item = actual[key]
+            if (
+                key == "x-capability-digest"
+                and isinstance(exp_item, str)
+                and _HEX64.fullmatch(exp_item) is not None
+            ):
+                assert isinstance(act_item, str) and _HEX64.fullmatch(act_item) is not None
+            else:
+                _assert_matches_baseline(act_item, exp_item)
+        return
+    assert actual == expected
 
 
 def test_fixture_covers_every_required_scenario():
@@ -54,16 +87,26 @@ def test_fixture_covers_every_required_scenario():
 @pytest.mark.parametrize("name", REQUIRED_SCENARIOS)
 def test_scenario_messages_match_baseline_exactly(name):
     actual = json.loads(json.dumps(SCENARIOS[name](), sort_keys=True))
-    assert _without_capability_digest(actual) == _without_capability_digest(_EXPECTED[name])
+    _assert_matches_baseline(actual, _EXPECTED[name])
 
 
-def test_only_the_capability_digest_is_masked():
-    # The fixture still carries real digests, and masking leaves every other byte in place.
+def test_digest_comparator_rejects_placeholder_and_suffix_key_changes():
+    # The frozen fixture still carries real digests.
     text = json.dumps(_EXPECTED, sort_keys=True)
     assert len(_DIGEST.findall(text)) > 0
-    masked = json.dumps(_without_capability_digest(_EXPECTED), sort_keys=True)
-    assert re.sub(re.escape(_PLACEHOLDER), "", masked) == _DIGEST.sub(
-        lambda m: m.group(1) + m.group(3), text
+
+    # Negative 1: replacing a real digest in discovery_blocker with a literal placeholder fails.
+    blocker = _EXPECTED["discovery_blocker"]
+    blocker_text = json.dumps(blocker, sort_keys=True)
+    replaced_placeholder = _DIGEST.sub(
+        r"\g<1><capability-digest:sha256>\g<3>", blocker_text, count=1
     )
-    bad = _without_capability_digest('"x-capability-digest": "not-a-digest"')
-    assert _PLACEHOLDER not in bad
+    assert replaced_placeholder != blocker_text
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(json.loads(replaced_placeholder), blocker)
+
+    # Negative 2: changing an unrelated suffix key's 64-hex value fails.
+    other_a = '{"other-x-capability-digest": "' + ("a" * 64) + '"}'
+    other_b = '{"other-x-capability-digest": "' + ("b" * 64) + '"}'
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(other_b, other_a)
