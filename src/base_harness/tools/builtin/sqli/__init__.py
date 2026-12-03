@@ -6,7 +6,7 @@ DBMS 종류는 서버 보고가 아니라 sqlmap 오류 사전 계열의 특징�
 
 import json
 import re
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from threading import Lock
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -63,6 +63,22 @@ _DUPLICATE = (
     "A finding was already recorded for this plan; "
     "do not call sqli_verify or report_finding again for it."
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SqliVerifierBinding:
+    """The sqli tools built for one store. `verify` is the trust anchor for that store."""
+
+    store: TransactionStore
+    specs: tuple[ToolSpec, ...]
+    verify: ToolSpec
+
+
+def bind_sqli_verifier(store: TransactionStore) -> SqliVerifierBinding:
+    """Build the sqli tools once for `store` and expose the exact `sqli_verify` spec."""
+    specs = tuple(sqli_tools(store))
+    verify = next(spec for spec in specs if spec.name == "sqli_verify")
+    return SqliVerifierBinding(store, specs, verify)
 
 
 def sqli_tools(store: TransactionStore) -> list[ToolSpec]:

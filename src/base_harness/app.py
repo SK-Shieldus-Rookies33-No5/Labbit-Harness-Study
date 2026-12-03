@@ -187,6 +187,7 @@ from base_harness.tools.builtin.bola.target_routes import (
 )
 from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
 from base_harness.tools.builtin.run_archive import run_archive_tools
+from base_harness.tools.builtin.sqli import SqliVerifierBinding, bind_sqli_verifier, probe_urls
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
     BrowserObservationRequest,
@@ -226,6 +227,8 @@ from base_harness.types import (
     RunResult,
     ScanRequest,
     ScopeSpec,
+    SqliChainRecord,
+    SqliReviewRecord,
     StopReason,
     ToolActivitySummary,
     ToolCall,
@@ -1204,12 +1207,15 @@ class Harness:
         )
         self._registry = ToolRegistry()
         base_guard = DefaultPolicyGuard(config.policy)
+        # The exact sqli_verify spec bound to this harness's store is the trust anchor (D-6).
+        self._sqli_binding = bind_sqli_verifier(self._store) if tools is None else None
         self._registry.register_all(
             tools
             if tools is not None
             else default_tools(
                 self._store,
                 config.tools,
+                sqli_binding=self._sqli_binding,
                 credentials=config.credentials,
                 login_credentials=config.login_credentials,
                 enable_labbit_e2e_login=config.enable_labbit_e2e_login,
@@ -1327,10 +1333,12 @@ class Harness:
                 )
                 run_observations = self._xss_observations
                 run_registry = ToolRegistry()
+                run_sqli_binding = bind_sqli_verifier(run_store)
                 run_registry.register_all(
                     default_tools(
                         run_store,
                         self._config.tools,
+                        sqli_binding=run_sqli_binding,
                         credentials=self._config.credentials,
                         login_credentials=self._config.login_credentials,
                         enable_labbit_e2e_login=self._config.enable_labbit_e2e_login,
@@ -1361,6 +1369,7 @@ class Harness:
                     run_id=run_id,
                     scan_check=scan_check,
                     scan_target=scan_target,
+                    sqli_binding=run_sqli_binding,
                 )
             finally:
                 try:
@@ -1378,6 +1387,7 @@ class Harness:
             system_prompt=self._system_prompt,
             scan_check=scan_check,
             scan_target=scan_target,
+            sqli_binding=self._sqli_binding,
         )
 
     def _run(
@@ -1398,6 +1408,7 @@ class Harness:
         exchange_dir: Path | None = None,
         model: ModelClient | None = None,
         extra_key_models: Sequence[ModelClient] = (),
+        sqli_binding: SqliVerifierBinding | None = None,
     ) -> RunOutput:
         out_dir = out_dir if out_dir is not None else self._config.log_dir
         effective_run_id = run_id if run_id is not None else uuid4().hex
@@ -1414,6 +1425,13 @@ class Harness:
             ExchangeCapture.bind(extra, capture)
         model = ExchangeCapture.bind(model, capture)
         active_store = store if store is not None else self._store
+        sqli_anchor = (
+            _sqli_trust_anchor(catalog, sqli_binding)
+            if self._custom_tools is None
+            and sqli_binding is not None
+            and sqli_binding.store is active_store
+            else None
+        )
         active_observations = observations if observations is not None else self._xss_observations
         log_path = out_dir / f"{effective_run_id}.events.jsonl"
         transactions_path = out_dir / f"{effective_run_id}.transactions.jsonl"
@@ -1437,6 +1455,7 @@ class Harness:
                     output_guard=self._output_guard,
                     trusted_xss_verifiers=self._custom_tools is None,
                     trusted_file_download_verifiers=self._custom_tools is None,
+                    trusted_sqli_verifier=sqli_anchor,
                 )
                 result = loop.run(
                     task,
@@ -1589,6 +1608,7 @@ class Harness:
                 capability_digest=snapshot.digest,
                 model=profile_models.get(task.profile_id, self._model),
                 extra_key_models=extra_key_models,
+                sqli_binding=self._sqli_binding,
                 limits=replace(
                     self._config.loop, max_steps=task.max_steps, max_tool_calls=task.max_tool_calls
                 ),
@@ -2088,6 +2108,8 @@ class Harness:
             )
         if spec.metadata.get("goal_kind") == "xss_execution" and self._custom_tools is not None:
             raise ValueError("xss_execution goal requires the built-in verifier tools")
+        if self._custom_tools is not None and _declares_sqli_coverage(spec):
+            raise ValueError("coverage_sqli requires the built-in verifier tools")
 
         scoped_policy = _scoped_policy(self._config.policy, spec.scope)
         xss_browser = (
@@ -2632,6 +2654,7 @@ class Harness:
             )
 
         run_store = TransactionStore(extra_secrets=self._literal_secrets)
+        run_sqli_binding = bind_sqli_verifier(run_store)
         run_auth_store = AuthContextStore(
             secret_observer=lambda values: run_store.register_run_secrets(
                 run_dir.name, *values
@@ -3003,6 +3026,7 @@ class Harness:
             default_tools(
                 run_store,
                 self._config.tools,
+                sqli_binding=run_sqli_binding,
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,
@@ -3037,6 +3061,10 @@ class Harness:
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
+        worker_sqli_binding = (
+            run_sqli_binding
+            if _sqli_trust_anchor(run_registry, run_sqli_binding) is not None else None
+        )
         run_executor = DefaultToolExecutor(
             run_registry,
             run_guard,
@@ -3108,6 +3136,7 @@ class Harness:
             ),
             trusted_xss_verifiers=True,
             trusted_file_download_verifiers=True,
+            sqli_binding=worker_sqli_binding,
         )
 
         def open_resources() -> Callable[[], None]:
@@ -3936,7 +3965,10 @@ class _LoopIntentWorker:
         bola_read_gate: BolaReadGate | None = None,
         system_prompt: str | None = None,
         worker_profile_models: Mapping[str, ModelClient] | None = None,
+        sqli_binding: SqliVerifierBinding | None = None,
     ) -> None:
+        if sqli_binding is not None and sqli_binding.store is not store:
+            raise ValueError("sqli_binding was built for a different transaction store")
         # `system_prompt` keeps its historical name; it is an override of the static layers.
         self._snapshot = snapshot
         self._scope = scope
@@ -3964,6 +3996,7 @@ class _LoopIntentWorker:
         self._experiment_auth_name = experiment_auth_name
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
+        self._sqli_binding = sqli_binding
         self._provider_keys = provider_keys
         self._extra_secrets = extra_secrets
         self._source_pin_callback = source_pin_callback
@@ -4178,6 +4211,9 @@ class _LoopIntentWorker:
                     output_guard=self._output_guard,
                     trusted_xss_verifiers=self._trusted_xss_verifiers,
                     trusted_file_download_verifiers=self._trusted_file_download_verifiers,
+                    trusted_sqli_verifier=(
+                        self._sqli_binding.verify if self._sqli_binding is not None else None
+                    ),
                     enable_budget_warnings=True,
                     enable_wrapup=True,
                 )
@@ -4195,6 +4231,13 @@ class _LoopIntentWorker:
                 if self._source_pin_callback is not None:
                     self._source_pin_callback(worker_run_id, run_id, intent.id)
             masked_transactions = self._store.records(worker_run_id)
+            sqli_chain_records: tuple[SqliChainRecord, ...] = ()
+            sqli_review_records: tuple[SqliReviewRecord, ...] = ()
+            if self._sqli_binding is not None:
+                # Facts come from the unmasked captures the verifier itself read.
+                sqli_chain_records, sqli_review_records = _sqli_attestation_records(
+                    self._store, worker_run_id, result
+                )
             eligible_normal_get_ids = frozenset(
                 tx_id for tx_id in masked_transactions
                 if self._store.normal_preview_source_status(worker_run_id, tx_id) is True
@@ -4222,9 +4265,13 @@ class _LoopIntentWorker:
                 findings=(),
                 verified_xss_executions=(),
                 verified_file_download_executions=(),
+                verified_sqli_executions=(),
+                attested_sqli_reviews=(),
                 error="document_worker_failed" if result.error else "",
             )
             sink.records.clear()
+            sqli_chain_records = ()
+            sqli_review_records = ()
         result = replace(result, log_path=str(log_path))
         summary = _summarize_worker(
             intent=intent,
@@ -4243,6 +4290,8 @@ class _LoopIntentWorker:
             e2e_observations=sink.e2e_observations,
             candidate_policy=self._candidate_policy,
             login_results=sink.login_results,
+            sqli_chain_records=sqli_chain_records,
+            sqli_review_records=sqli_review_records,
         )
         if self._observed_post_gate is not None:
             for candidate in summary.discovered_bola_candidates:
@@ -5118,6 +5167,98 @@ def _worker_discoveries(
     return tuple(found.values())
 
 
+def _sqli_trust_anchor(
+    catalog: ToolCatalog, binding: SqliVerifierBinding | None
+) -> ToolSpec | None:
+    """The binding's exact `sqli_verify` spec, only while the catalog still serves that object."""
+    if binding is None or catalog.get("sqli_verify") is not binding.verify:
+        return None
+    return binding.verify
+
+
+def _declares_sqli_coverage(spec: ObjectiveSpec) -> bool:
+    return any(
+        rule.producer == "coverage_ledger" and rule.artifact == "coverage_sqli"
+        for rule in spec.criteria.rules
+    )
+
+
+def _sqli_attestation_records(
+    store: TransactionStore, worker_run_id: str, result: RunResult
+) -> tuple[tuple[SqliChainRecord, ...], tuple[SqliReviewRecord, ...]]:
+    """Chain and review records, one per loop attestation, from the unmasked captures."""
+    from base_harness.coverage import transaction_status
+
+    chains: list[SqliChainRecord] = []
+    for execution in result.verified_sqli_executions:
+        if not 0 <= execution.finding_index < len(result.findings):
+            continue
+        finding = result.findings[execution.finding_index]
+        raw = [store.get(worker_run_id, tx_id) for tx_id in execution.evidence_call_ids]
+        if not raw or any(record is None for record in raw):
+            continue
+        first_url = str((raw[0].get("request") or {}).get("url", ""))
+        try:
+            parts = urlsplit(first_url)
+        except ValueError:
+            continue
+        requests = [record.get("request") or {} for record in raw]
+        try:
+            expected: list[str] | None = probe_urls(first_url, execution.parameter)
+        except ValueError:
+            expected = None
+        chain_exact = (
+            expected is not None
+            and [str(r.get("url", "")) for r in requests] == expected
+            and all(r.get("method") == "GET" for r in requests)
+            and all(not (r.get("body") or {}).get("text") for r in requests)
+            and all(r.get("headers") == requests[0].get("headers") for r in requests)
+        )
+        bodies_complete = all(
+            isinstance(record.get("response"), dict)
+            and (record["response"].get("body") or {}).get("truncated") is False
+            for record in raw
+        )
+        chains.append(SqliChainRecord(
+            verifier_call_id=execution.verifier_call_id,
+            parameter=execution.parameter,
+            origin=f"{parts.scheme}://{parts.netloc}",
+            path=parts.path,
+            transaction_ids=tuple(execution.evidence_call_ids),
+            request_sha256=tuple(
+                str((record.get("execution") or {}).get("prepared_request_sha256") or "")
+                for record in raw
+            ),
+            response_statuses=tuple(transaction_status(record) for record in raw),
+            chain_exact=chain_exact,
+            bodies_complete=bodies_complete,
+            verdict=str(finding.verdict.value),
+            reason_code=finding.reason_code,
+        ))
+    reviews: list[SqliReviewRecord] = []
+    for attestation in result.attested_sqli_reviews:
+        if not attestation.evidence_call_ids:
+            continue
+        first = store.get(worker_run_id, attestation.evidence_call_ids[0])
+        if first is None:
+            continue
+        try:
+            parts = urlsplit(str((first.get("request") or {}).get("url", "")))
+        except ValueError:
+            continue
+        if not parts.scheme or not parts.netloc:
+            continue
+        reviews.append(SqliReviewRecord(
+            verifier_call_id=attestation.verifier_call_id,
+            parameter=attestation.parameter,
+            origin=f"{parts.scheme}://{parts.netloc}",
+            path=parts.path,
+            reason_code=attestation.reason_code,
+            transaction_ids=tuple(attestation.evidence_call_ids),
+        ))
+    return tuple(chains), tuple(reviews)
+
+
 def _summarize_worker(
     *,
     intent: IntentTask,
@@ -5136,6 +5277,8 @@ def _summarize_worker(
     e2e_observations: Sequence[E2EObservation] = (),
     candidate_policy: PolicyConfig | None = None,
     login_results: Sequence[LoginResult] = (),
+    sqli_chain_records: tuple[SqliChainRecord, ...] = (),
+    sqli_review_records: tuple[SqliReviewRecord, ...] = (),
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
     finding_calls: set[str] = set()
@@ -5392,6 +5535,8 @@ def _summarize_worker(
         discoveries=discoveries,
         error=result.error,
         progressed=progressed,
+        sqli_chain_records=sqli_chain_records,
+        sqli_review_records=sqli_review_records,
     )
 
 

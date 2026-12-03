@@ -20,6 +20,8 @@ class JsonReporter:
         # report-v2 RunResult schema.
         run.pop("verified_xss_executions", None)
         run.pop("verified_file_download_executions", None)
+        run.pop("verified_sqli_executions", None)
+        run.pop("attested_sqli_reviews", None)
         findings = run.pop("findings")
         for finding in findings:
             for key in ("confirmed_impact", "potential_impact"):

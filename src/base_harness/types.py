@@ -266,6 +266,12 @@ class ToolResult:
         default=False, repr=False, compare=False, metadata={"serialize": False}
     )
     approval_remaining: int | None = None
+    # The exact ToolSpec object whose handler the executor actually called to produce this
+    # result. Set only by DefaultToolExecutor on a real handler execution; never serialized.
+    # The loop compares it by identity (`is`) with its trust anchor (coverage_sqli, D-6).
+    dispatched_spec: ToolSpec | None = dc_field(
+        default=None, repr=False, compare=False, metadata={"serialize": False}
+    )
 
     @property
     def ok(self) -> bool:
@@ -332,6 +338,29 @@ class VerifiedFileDownloadExecution:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedSqliExecution:
+    """Code-owned sqli_verify PASS/FAIL tied to its nine same-worker HTTP calls."""
+
+    verifier_call_id: str
+    finding_index: int
+    parameter: str
+    evidence_call_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AttestedSqliReview:
+    """Loop-attested sqli_verify REVIEW (CONFLICTING / SUSPECTED_UNCONFIRMED).
+
+    Used only to reopen a unit of the same parameter; never closes one."""
+
+    verifier_call_id: str
+    finding_index: int
+    parameter: str
+    reason_code: str
+    evidence_call_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """Agent Loop 1회 실행의 결과. Reporter의 입력이다."""
 
@@ -352,6 +381,9 @@ class RunResult:
     # model-authored finding or a public report field.
     verified_xss_executions: tuple[VerifiedXssExecution, ...] = ()
     verified_file_download_executions: tuple[VerifiedFileDownloadExecution, ...] = ()
+    # Internal provenance of the trusted sqli_verify spec (coverage_sqli); never public.
+    verified_sqli_executions: tuple[VerifiedSqliExecution, ...] = ()
+    attested_sqli_reviews: tuple[AttestedSqliReview, ...] = ()
 
 
 # --------------------------------------------------------------------------- 이벤트
@@ -1027,6 +1059,35 @@ class Discovery:
 
 
 @dataclass(frozen=True, slots=True)
+class SqliChainRecord:
+    """Facts of one attested sqli_verify chain, computed from the unmasked captures."""
+
+    verifier_call_id: str
+    parameter: str
+    origin: str  # scheme://netloc of the baseline request
+    path: str  # actual path of the baseline request
+    transaction_ids: tuple[str, ...]
+    request_sha256: tuple[str, ...]  # execution.prepared_request_sha256 of each transaction
+    response_statuses: tuple[int, ...]  # coverage.transaction_status(); 0 without a response
+    chain_exact: bool
+    bodies_complete: bool
+    verdict: str
+    reason_code: str
+
+
+@dataclass(frozen=True, slots=True)
+class SqliReviewRecord:
+    """Unit attribution of one attested sqli_verify REVIEW, from its first cited capture."""
+
+    verifier_call_id: str
+    parameter: str
+    origin: str
+    path: str
+    reason_code: str
+    transaction_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class IntentExecutionSummary:
     """워커 실행 1건의 구조화 요약."""
 
@@ -1071,6 +1132,9 @@ class IntentExecutionSummary:
     inventoried_html_omitted_count: int = 0
     login_results: tuple[LoginResult, ...] = ()
     discoveries: tuple[Discovery, ...] = ()
+    # coverage_sqli inputs: built only from loop attestations of the trusted verifier spec.
+    sqli_chain_records: tuple[SqliChainRecord, ...] = ()
+    sqli_review_records: tuple[SqliReviewRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

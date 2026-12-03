@@ -171,6 +171,9 @@ class DefaultToolExecutor:
             outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
         else:
             outcome = self._normalise(call, output)
+            if isinstance(output, (str, ToolOutput)):
+                # Only a handler that actually ran and returned output is attributable to this spec.
+                outcome = replace(outcome, dispatched_spec=spec)
             if (
                 read_reserved and isinstance(self.guard, DefaultPolicyGuard)
                 and not self.bola_read_gate.was_dispatched(context.run_id, context.call_id)

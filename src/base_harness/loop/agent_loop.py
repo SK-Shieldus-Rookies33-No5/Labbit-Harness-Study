@@ -31,6 +31,7 @@ from base_harness.protocols import (
 )
 from base_harness.redaction import fence_untrusted
 from base_harness.types import (
+    AttestedSqliReview,
     EventType,
     Finding,
     FinishReason,
@@ -41,15 +42,22 @@ from base_harness.types import (
     ToolCall,
     ToolContext,
     ToolResult,
+    ToolSpec,
     ToolStatus,
     Verdict,
     VerifiedFileDownloadExecution,
+    VerifiedSqliExecution,
     VerifiedXssExecution,
 )
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
 _MAX_REACTIVE_COMPACTIONS_PER_RUN = 3
+_SQLI_CLOSING_OUTCOMES = frozenset({
+    (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE"),
+    (Verdict.FAIL, "SQLI_REPRODUCED_ERROR_CONTROL"),
+})
+_SQLI_REOPENING_REVIEW_CODES = frozenset({"CONFLICTING", "SUSPECTED_UNCONFIRMED"})
 _XSS_VERIFIER_EVIDENCE_KEYS = {
     "xss_verify_reflected": ("baseline_call_id", "probe_call_id", "observation_call_id"),
     "xss_verify_dom": ("baseline_call_id", "probe_call_id", "observation_call_id"),
@@ -137,7 +145,10 @@ class _RunState:
     findings: list[Finding] = field(default_factory=list)
     evidence_ids: set[str] = field(default_factory=set)
     successful_tool_names: dict[str, str] = field(default_factory=dict)
+    evidence_tool_names: dict[str, str] = field(default_factory=dict)
     verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
+    verified_sqli_executions: list[VerifiedSqliExecution] = field(default_factory=list)
+    attested_sqli_reviews: list[AttestedSqliReview] = field(default_factory=list)
     verified_file_download_executions: list[VerifiedFileDownloadExecution] = field(
         default_factory=list
     )
@@ -177,6 +188,7 @@ class AgentLoop:
         clock: Callable[[], datetime] = _utc_now,
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
+        trusted_sqli_verifier: ToolSpec | None = None,
         enable_budget_warnings: bool = False,
         enable_wrapup: bool = False,
     ) -> None:
@@ -191,6 +203,8 @@ class AgentLoop:
         # Only the code-owned default tool registry may attest verifier findings.
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
+        # The exact spec object the composition root built for this run's store (identity).
+        self._trusted_sqli_verifier = trusted_sqli_verifier
         self._enable_budget_warnings = enable_budget_warnings
         self._enable_wrapup = enable_wrapup
 
@@ -746,6 +760,8 @@ class AgentLoop:
         # 판정 기록 호출 자체는 증거가 아니다. 판정이 다른 판정을 근거로 삼지 못하게 한다.
         if result.ok and not result.findings and not result.synthetic:
             state.evidence_ids.add(call.id)
+            if result.call_id == call.id and result.name == call.name:
+                state.evidence_tool_names[call.id] = call.name
             if not result.truncated and result.call_id == call.id and result.name == call.name:
                 state.successful_tool_names[call.id] = call.name
         if result.status is ToolStatus.BLOCKED:
@@ -787,9 +803,78 @@ class AgentLoop:
                         evidence_call_ids=tuple(call.arguments["transaction_ids"]),
                     )
                 )
+            if self._trusted_sqli_verifier is not None:
+                self._attest_sqli(state, call, result, finding)
             state.findings.append(finding)
             self._sink.emit(EventType.FINDING, call_id=call.id, finding=finding)
         return result
+
+    def _attest_sqli(
+        self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> None:
+        """Record a code-owned sqli_verify execution (L0..L6) or an attested REVIEW."""
+        args = call.arguments
+        if (
+            result.dispatched_spec is not self._trusted_sqli_verifier  # L0
+            or call.name != "sqli_verify"  # L1
+            or not isinstance(args, dict)
+            or set(args) != {"parameter", "transaction_ids"}
+            or not isinstance(args["parameter"], str)
+            or not args["parameter"]
+            or result.call_id != call.id  # L2
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or result.truncated
+            or len(result.findings) != 1
+            or finding.check != "sqli"
+        ):
+            return
+        ids = args["transaction_ids"]
+        if (
+            not isinstance(ids, list)
+            or any(not isinstance(value, str) for value in ids)
+            or any(
+                state.evidence_tool_names.get(value) not in {"http_request", "http_send"}  # L5
+                for value in ids
+            )
+            or [ref.call_id for ref in finding.evidence] != ids  # L4 (REVIEW: same order)
+        ):
+            return
+        try:
+            if json.loads(result.content) != json.loads(json.dumps(asdict(finding))):  # L6
+                return
+        except (TypeError, ValueError):
+            return
+        index = len(state.findings)
+        if (
+            not finding.missing_evidence  # L3
+            and len(ids) == 9
+            and len(set(ids)) == 9
+            and (finding.verdict, finding.reason_code) in _SQLI_CLOSING_OUTCOMES
+        ):
+            state.verified_sqli_executions.append(
+                VerifiedSqliExecution(
+                    verifier_call_id=call.id,
+                    finding_index=index,
+                    parameter=args["parameter"],
+                    evidence_call_ids=tuple(ids),
+                )
+            )
+        elif (
+            ids
+            and finding.verdict is Verdict.REVIEW
+            and finding.reason_code in _SQLI_REOPENING_REVIEW_CODES
+        ):
+            state.attested_sqli_reviews.append(
+                AttestedSqliReview(
+                    verifier_call_id=call.id,
+                    finding_index=index,
+                    parameter=args["parameter"],
+                    reason_code=finding.reason_code,
+                    evidence_call_ids=tuple(ids),
+                )
+            )
 
     @staticmethod
     def _verified_file_download_execution(
@@ -962,6 +1047,8 @@ class AgentLoop:
             error=state.error,
             verified_xss_executions=tuple(state.verified_xss_executions),
             verified_file_download_executions=tuple(state.verified_file_download_executions),
+            verified_sqli_executions=tuple(state.verified_sqli_executions),
+            attested_sqli_reviews=tuple(state.attested_sqli_reviews),
         )
         self._sink.emit(
             EventType.RUN_END,

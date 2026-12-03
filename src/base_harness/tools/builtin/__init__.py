@@ -54,7 +54,7 @@ from .file_download.observed import TraversalProfile
 from .file_download.plan import DownloadPlans, file_download_plan_tool
 from .file_download.surface import file_download_find_candidates_tool
 from .file_download.verify import file_download_verify_tool
-from .sqli import sqli_tools
+from .sqli import SqliVerifierBinding, sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.capture_review import sqli_review_captures_tool
 from .sqli.sqlmap import sqlmap_scan_tool
@@ -177,8 +177,11 @@ def default_tools(
     preview_sender_tool: ToolSpec | None = None,
     post_preview_sender_tool: ToolSpec | None = None,
     discovery_seed_tools: tuple[ToolSpec, ...] = (),
+    sqli_binding: SqliVerifierBinding | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
+    if sqli_binding is not None and sqli_binding.store is not store:
+        raise ValueError("sqli_binding was built for a different transaction store")
     observations = xss_observations if xss_observations is not None else XssObservationStore()
     if xss_live_browser and xss_browser_policy is None:
         raise ValueError("xss_live_browser requires an explicit browser policy")
@@ -371,7 +374,7 @@ def default_tools(
             require_xss_verifier=True,
             require_file_download_verifier=True,
         ),
-        *sqli_tools(store),
+        *(sqli_binding.specs if sqli_binding is not None else sqli_tools(store)),
         *blind_sqli_tools(store),
         sqli_review_captures_tool(store),
     ]
