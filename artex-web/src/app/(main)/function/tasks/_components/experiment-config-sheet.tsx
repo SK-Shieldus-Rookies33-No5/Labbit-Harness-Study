@@ -22,7 +22,9 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  buildJobScopeFields,
   buildWorkerProfileProviderIds,
+  hasUndisplayedCoverage,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   profileOverrideRows,
@@ -104,6 +106,10 @@ export function ExperimentConfigSheet({
   const [stopOnWorkerFailure, setStopOnWorkerFailure] = React.useState(Boolean(job?.budgets?.stop_on_worker_failure));
   const [autoCriteria, setAutoCriteria] = React.useState(Boolean(job?.auto_criteria));
   const [coverageBola, setCoverageBola] = React.useState(Boolean(job?.coverage_checks?.bola));
+  // 시트를 연 시점의 저장본 revision. 폴링으로 job 이 바뀌어도 이 값은 열 때만 갱신한다.
+  const [loadedRevision, setLoadedRevision] = React.useState<string | undefined>(job?.revision);
+  const hiddenCoverage = hasUndisplayedCoverage(job);
+  const hasSqliCoverage = Boolean(job?.coverage_checks?.sqli);
   const [sqlmapGet, setSqlmapGet] = React.useState(true);
   const [sqlmapPost, setSqlmapPost] = React.useState(false);
 
@@ -129,6 +135,7 @@ export function ExperimentConfigSheet({
     setScanProfiles(selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
     setScanProfilesTouched(false);
     setCoverageBola(Boolean(job?.coverage_checks?.bola));
+    setLoadedRevision(job?.revision);
   }, [open, job?.job_id]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -272,6 +279,10 @@ export function ExperimentConfigSheet({
     if (outputSubdir) payload.output_subdir = outputSubdir;
     payload.auto_criteria = autoCriteria;
     if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
+    if (isEdit && hiddenCoverage && (autoCriteria || useSqlmap)) {
+      setError("이 작업에는 이 화면에 표시되지 않는 커버리지 선언(SQLi)이 있어, auto_criteria 또는 sqlmap_sqli_scan을 켜면 저장이 거부됩니다.");
+      return;
+    }
     if (coverageBola) {
       if ((!legacyUnrestricted || scanProfilesTouched) && !scanProfiles.includes("bola_idor")) {
         setError("BOLA 읽기 커버리지를 사용하려면 취약점 점검 유형에서 BOLA/IDOR를 선택해 주세요.");
@@ -281,9 +292,9 @@ export function ExperimentConfigSheet({
         setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
         return;
       }
-      // 1b 단계가 받는 값은 이것 하나다(BOLA 읽기, GET 전용).
-      payload.coverage_checks = { bola: { methods: ["GET"] } };
     }
+    // 편집은 표시하는 점검(bola)만 보내고 연 시점의 revision 을 함께 보낸다. 다른 점검은 서버가 유지한다.
+    Object.assign(payload, buildJobScopeFields({ isEdit, coverageBola, revision: loadedRevision }));
 
     if (useAuthHeader) {
       payload.auth_header = {
@@ -324,8 +335,12 @@ export function ExperimentConfigSheet({
         credentials: "omit",
         body: JSON.stringify(payload),
       });
-      const json = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+      const json = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
       if (!res.ok) {
+        if (json?.error?.code === "job_conflict") {
+          setError("다른 곳에서 이 설정이 변경되었습니다. 시트를 닫고 다시 열어 최신 설정을 불러온 뒤 저장해 주세요.");
+          return;
+        }
         setError(json?.error?.message ?? `저장 실패 (${res.status})`);
         return;
       }
@@ -854,6 +869,11 @@ export function ExperimentConfigSheet({
                   켜면 관찰된 GET 객체 경로마다 두 계정의 교차 조회와 검증기 기록이 있어야 달성으로 정산합니다.
                   BOLA/IDOR 점검 유형을 선택해야 하며, `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
                 </FieldDescription>
+                {hasSqliCoverage && (
+                  <FieldDescription>
+                    SQLi 커버리지 선언 있음, 이 화면에서 편집 불가. 저장해도 선언은 그대로 유지됩니다.
+                  </FieldDescription>
+                )}
               </Field>
             </div>
               </div>

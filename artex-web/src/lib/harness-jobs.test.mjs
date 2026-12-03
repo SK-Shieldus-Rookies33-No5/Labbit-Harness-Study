@@ -1,11 +1,13 @@
 import {
   beginStart,
+  buildJobScopeFields,
   buildStartBody,
   buildWorkerProfileProviderIds,
   canSubmitNewStart,
   classifyPublication,
   classifyRunOutcome,
   formatPermissionStatus,
+  hasUndisplayedCoverage,
   onLookupResponse,
   onStartHttpResponse,
   onStartTransportError,
@@ -361,4 +363,37 @@ test("buildWorkerProfileProviderIds drops blanks and returns undefined when empt
   });
   assert.equal(buildWorkerProfileProviderIds([["a", ""]]), undefined);
   assert.equal(buildWorkerProfileProviderIds([]), undefined);
+});
+
+test("edit payload sends only the displayed coverage check plus the loaded revision", () => {
+  const revision = "a".repeat(64);
+  // A job that also declares sqli: the GET value is never echoed back.
+  const job = {
+    revision,
+    coverage_checks: { bola: { methods: ["GET"] }, sqli: { targets: [{ path: "[path]" }] } },
+  };
+  const on = buildJobScopeFields({ isEdit: true, coverageBola: true, revision: job.revision });
+  assert.deepEqual(on, { coverage_checks: { bola: { methods: ["GET"] } }, expected_revision: revision });
+  assert.equal(Object.hasOwn(on.coverage_checks, "sqli"), false);
+  const off = buildJobScopeFields({ isEdit: true, coverageBola: false, revision: job.revision });
+  assert.deepEqual(off, { coverage_checks: { bola: null }, expected_revision: revision });
+  assert.equal(JSON.stringify(off).includes("sqli"), false);
+  assert.equal(JSON.stringify(off).includes("[path]"), false);
+});
+
+test("create payload is unchanged and carries no revision", () => {
+  assert.deepEqual(buildJobScopeFields({ isEdit: false, coverageBola: true, revision: "b".repeat(64) }), {
+    coverage_checks: { bola: { methods: ["GET"] } },
+  });
+  assert.deepEqual(buildJobScopeFields({ isEdit: false, coverageBola: false }), {});
+  // An edit without a known revision (older server) sends no token rather than a wrong one.
+  assert.deepEqual(buildJobScopeFields({ isEdit: true, coverageBola: false }), { coverage_checks: { bola: null } });
+});
+
+test("undisplayed coverage declarations are detected for the pre-save warning", () => {
+  assert.equal(hasUndisplayedCoverage(undefined), false);
+  assert.equal(hasUndisplayedCoverage({ coverage_checks: null }), false);
+  assert.equal(hasUndisplayedCoverage({ coverage_checks: { bola: { methods: ["GET"] } } }), false);
+  assert.equal(hasUndisplayedCoverage({ coverage_checks: { sqli: {} } }), true);
+  assert.equal(hasUndisplayedCoverage({ coverage_checks: { bola: { methods: ["GET"] }, sqli: {} } }), true);
 });

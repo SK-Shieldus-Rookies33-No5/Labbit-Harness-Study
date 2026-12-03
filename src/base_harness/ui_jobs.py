@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -86,6 +87,7 @@ from base_harness.run_plan import (
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
+from base_harness.run_plan import _parse_experiment_json, _validate_experiment  # noqa: PLC2701
 from base_harness.scan_selection import encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
@@ -879,6 +881,148 @@ def public_job_summary(
     return sanitized
 
 
+# Longest wait for another writer of the same job before the save is refused with 409 job_busy.
+_JOB_LOCK_WAIT_S = 5.0
+_JOB_LOCK_POLL_S = 0.005
+_MASKED_MARKER_RE = re.compile(r"\[(?:path|masked|redacted)\]", re.IGNORECASE)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@contextmanager
+def _job_lock(experiments_dir: Path, job_id: str):
+    """Exclusive per-job write lock shared by threads and processes (flock, bounded wait).
+
+    The lock file lives in `<experiments>/.locks/<job_id>.lock` (mode 0600), which is neither a
+    `*.json` file nor a regular entry of the listing. Guarantee: it serializes every writer that
+    goes through `save_job`. A person editing the JSON by hand is outside the lock; the
+    `expected_revision` check inside the lock still rejects a hand edit made before it.
+    """
+    lock_dir = experiments_dir / ".locks"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(lock_dir / f"{job_id}.lock", flags, 0o600)
+    except OSError as exc:
+        raise UiJobApiError(
+            HTTPStatus.FORBIDDEN, "unsafe_path", "job lock file is not usable"
+        ) from exc
+    try:
+        deadline = time.monotonic() + _JOB_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise UiJobApiError(
+                        HTTPStatus.CONFLICT, "job_busy", "job definition is being edited"
+                    ) from None
+                time.sleep(_JOB_LOCK_POLL_S)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _job_revision(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentConfig, str]:
+    """Return `(config, revision)` derived from ONE read of the stored file's bytes.
+
+    The revision is the SHA-256 of exactly the bytes the configuration was parsed from, so a
+    concurrent replace can never pair old content with a new token (or the reverse).
+    """
+    safe_id = _validate_id(job_id, _ID_RE, "job_id")
+    root = experiments_dir.resolve()
+    path = root / f"{safe_id}.json"
+    if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
+        raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
+    try:
+        return _snapshot_of(path)
+    except (ConfigError, OSError, ValueError) as exc:
+        raise UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_job_config", "job definition is invalid"
+        ) from exc
+
+
+def _snapshot_of(path: Path) -> tuple[ExperimentConfig, str]:
+    """Read `path` once; the config and the revision both come from those bytes."""
+    raw = path.read_bytes()
+    cfg = _validate_experiment(path.resolve(), _parse_experiment_json(path, raw.decode("utf-8")))
+    return cfg, _job_revision(raw)
+
+
+def _invalid_job(message: str) -> UiJobApiError:
+    return UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_job_config", message)
+
+
+def _reject_masked_strings(value: Any) -> None:
+    if isinstance(value, str):
+        if _MASKED_MARKER_RE.search(value):
+            raise _invalid_job(
+                "coverage_checks contains a masked value; send the real declaration, "
+                "not a value copied from a job summary"
+            )
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _reject_masked_strings(key)
+            _reject_masked_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_masked_strings(item)
+
+
+def _merge_coverage_checks(
+    payload: Mapping[str, Any], raw_doc: Mapping[str, Any] | None, *, create_only: bool
+) -> tuple[bool, Any]:
+    """Return `(present, value)` of the merged `coverage_checks` for the document to write.
+
+    Update semantics (`create_only=False`): key absent keeps the stored RAW value; `null` deletes
+    the declaration; an object replaces/deletes(null)/keeps(unmentioned) check by check on top
+    of the stored RAW value. `create_only=True` takes the payload value as is.
+    """
+    if create_only:
+        value = payload.get("coverage_checks")
+        merged = value
+        present = value is not None
+    elif "coverage_checks" not in payload:
+        if raw_doc is None:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "invalid_job_config",
+                "stored job definition is unreadable",
+            )
+        present = "coverage_checks" in raw_doc
+        merged = raw_doc.get("coverage_checks")
+    elif payload["coverage_checks"] is None:
+        present, merged = False, None
+    else:
+        patch = payload["coverage_checks"]
+        if not isinstance(patch, Mapping):
+            raise _invalid_job("coverage_checks must be an object or null")
+        if raw_doc is None:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "invalid_job_config",
+                "stored job definition is unreadable",
+            )
+        stored = raw_doc.get("coverage_checks")
+        checks: dict[str, Any] = dict(stored) if isinstance(stored, Mapping) else {}
+        for check, value in patch.items():
+            if value is None:
+                checks.pop(check, None)
+            else:
+                checks[check] = value
+        present, merged = bool(checks), checks
+    if present:
+        _reject_masked_strings(merged)
+    return present, merged
+
+
 def save_job(
     experiments_dir: Path,
     providers_dir: Path,
@@ -887,11 +1031,34 @@ def save_job(
     *,
     create_only: bool,
 ) -> dict[str, Any]:
-    """Validate and atomically write an `experiment-1` CLI JSON file via `load_experiment`."""
+    """Validate and atomically write an `experiment-1` CLI JSON file via `load_experiment`.
+
+    The whole read -> merge -> temp write -> `load_experiment` -> replace sequence runs under the
+    job's exclusive lock (409 `job_busy` after a bounded wait). An update may carry
+    `expected_revision`: it is compared inside the lock to the hash of the bytes just read and a
+    mismatch is 409 `job_conflict` with the file untouched.
+    """
     safe_id = _validate_id(job_id, _ID_RE, "job_id")
     exp_root = experiments_dir.resolve()
     exp_root.mkdir(parents=True, exist_ok=True)
     target = exp_root / f"{safe_id}.json"
+    if target.is_symlink():
+        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
+    with _job_lock(exp_root, safe_id):
+        return _save_job_locked(
+            exp_root, providers_dir, safe_id, target, payload, create_only=create_only
+        )
+
+
+def _save_job_locked(
+    exp_root: Path,
+    providers_dir: Path,
+    safe_id: str,
+    target: Path,
+    payload: Mapping[str, Any],
+    *,
+    create_only: bool,
+) -> dict[str, Any]:
     if target.is_symlink():
         raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
     exists = target.is_file()
@@ -922,6 +1089,7 @@ def save_job(
         "scan_profiles",  # legacy name of worker_profiles
         "planner_guidance",
         "worker_profile_provider_ids",
+        "expected_revision",
     }
     if "required_work" in payload:
         raise UiJobApiError(
@@ -936,6 +1104,38 @@ def save_job(
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_job_config", "schema_version must be 'experiment-1'"
         )
+
+    expected_revision = payload.get("expected_revision")
+    if expected_revision is not None:
+        if create_only:
+            raise _invalid_job("expected_revision is not valid when creating a job")
+        if (
+            not isinstance(expected_revision, str)
+            or _SHA256_HEX_RE.fullmatch(expected_revision) is None
+        ):
+            raise _invalid_job("expected_revision must be a SHA-256 hex digest")
+    raw_doc: dict[str, Any] | None = None
+    if not create_only:
+        try:
+            raw_bytes = target.read_bytes()
+        except OSError as exc:
+            raise UiJobApiError(
+                HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found"
+            ) from exc
+        if expected_revision is not None and _job_revision(raw_bytes) != expected_revision:
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT,
+                "job_conflict",
+                "job definition changed since it was loaded; reload and retry",
+            )
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+            raw_doc = parsed if isinstance(parsed, dict) else None
+        except (ValueError, RecursionError):
+            raw_doc = None
+    has_coverage, coverage_value = _merge_coverage_checks(
+        payload, raw_doc, create_only=create_only
+    )
 
     doc: dict[str, Any] = {
         "schema_version": "experiment-1",
@@ -954,11 +1154,12 @@ def save_job(
         "worker_profiles",
         "scan_profiles",
         "planner_guidance",
-        "coverage_checks",
     ):
         val = payload.get(key)
         if val is not None or (key in {"worker_profiles", "scan_profiles"} and key in payload):
             doc[key] = val
+    if has_coverage:
+        doc["coverage_checks"] = coverage_value
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
         relpath = _resolve_ui_provider_relpath(
@@ -1001,11 +1202,12 @@ def save_job(
         scan_doc["executable"] = os.path.relpath(sqlmap_path, exp_root)
         doc["private_tools"] = {"sqlmap_sqli_scan": scan_doc}
 
+    content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(exp_root))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
             stream.flush()
         cfg = load_experiment(tmp_path)
         os.chmod(tmp_path, 0o600)
@@ -1020,7 +1222,9 @@ def save_job(
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
-    return public_job_summary(safe_id, cfg, providers_dir=providers_dir)
+    summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir)
+    summary["revision"] = _job_revision(content)
+    return summary
 
 
 class _StartStore:
@@ -1755,10 +1959,12 @@ class UiJobService:
             if ".." in job_id or _ID_RE.fullmatch(job_id) is None:
                 continue
             try:
-                cfg = load_experiment(path)
+                cfg, revision = _snapshot_of(path)
             except (ConfigError, OSError, ValueError):
                 continue
-            jobs.append(public_job_summary(job_id, cfg, providers_dir=self._providers_dir))
+            summary = public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
+            summary["revision"] = revision
+            jobs.append(summary)
         return {"jobs": jobs, "total": len(jobs)}
 
     def list_skills(self) -> dict[str, Any]:
@@ -1928,8 +2134,11 @@ class UiJobService:
         return {"deleted": profile_id}
 
     def get_job(self, job_id: str) -> dict[str, Any]:
-        cfg = load_job(self._experiments_dir, job_id)
-        return public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
+        # One file snapshot feeds both the configuration and the revision token.
+        cfg, revision = read_job_snapshot(self._experiments_dir, job_id)
+        summary = public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
+        summary["revision"] = revision
+        return summary
 
     def create_job(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         jid = payload.get("job_id")

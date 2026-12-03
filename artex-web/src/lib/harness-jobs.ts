@@ -147,6 +147,34 @@ export interface HarnessJobProviderSummary {
   exists: boolean | null;
 }
 
+export interface HarnessCoverageChecks {
+  bola?: { methods: string[] };
+  sqli?: Record<string, unknown>;
+}
+
+/** 커버리지 선언 중 편집 시트가 표시하는 점검(`bola`)을 뺀 나머지가 있는지. */
+export function hasUndisplayedCoverage(job: { coverage_checks?: HarnessCoverageChecks | null } | undefined): boolean {
+  const checks = job?.coverage_checks;
+  return Boolean(checks) && Object.keys(checks as object).some((key) => key !== "bola");
+}
+
+/**
+ * 저장 payload 의 범위 관련 필드. 편집은 자기가 표시하는 점검만 보낸다(체크: `{bola:{methods:["GET"]}}`,
+ * 해제: `{bola:null}`). 다른 점검은 서버가 저장된 원본에서 유지한다. 편집은 연 시점의 revision 을
+ * `expected_revision` 으로 항상 보낸다. 생성은 체크했을 때만 `coverage_checks` 를 보낸다.
+ */
+export function buildJobScopeFields(args: {
+  isEdit: boolean;
+  coverageBola: boolean;
+  revision?: string | null;
+}): { coverage_checks?: { bola: { methods: string[] } | null }; expected_revision?: string } {
+  const fields: { coverage_checks?: { bola: { methods: string[] } | null }; expected_revision?: string } = {};
+  if (args.coverageBola) fields.coverage_checks = { bola: { methods: ["GET"] } };
+  else if (args.isEdit) fields.coverage_checks = { bola: null };
+  if (args.isEdit && args.revision) fields.expected_revision = args.revision;
+  return fields;
+}
+
 export interface HarnessJobSummary {
   job_id: string;
   name: string;
@@ -164,8 +192,13 @@ export interface HarnessJobSummary {
   has_criteria: boolean;
   criteria?: Record<string, unknown> | null;
   auto_criteria?: boolean;
-  /** 선언한 커버리지 점검. 1b 단계가 받는 값은 `{ bola: { methods: ["GET"] } }` 하나다. */
-  coverage_checks?: { bola?: { methods: string[] } } | null;
+  /**
+   * 선언한 커버리지 점검. 응답 값은 경로 등이 가려진 표시용이다. 편집 저장 때 이 값을 되돌려 보내지
+   * 않는다(`buildJobScopeFields`). `sqli` 는 이 화면에서 편집하지 않는다.
+   */
+  coverage_checks?: HarnessCoverageChecks | null;
+  /** 저장된 원본 파일 바이트의 SHA-256. 편집 저장 때 `expected_revision` 으로 보낸다. */
+  revision?: string;
   output_subdir?: string | null;
   provider_id?: string | null;
   planner_provider_id?: string | null;
