@@ -6,11 +6,17 @@ tree before target-site BOLA routes moved out of engine code). It must NEVER be 
 from a refactored tree: its only purpose is to prove the refactor leaves every message the
 planner sends to the model, every stamped intent, and every worker initial message
 byte-identical. If a scenario fails here, fix the code, not the fixture.
+
+The one exception is the planner's `x-capability-digest`: a SHA-256 over every skill and
+prompt file (worker_profiles.py), so any unrelated prompt or skill edit changes it. The
+comparison replaces only that 64-hex value with a placeholder, in both actual and expected,
+and still requires a well-formed digest at the same position. Every other byte must match.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -19,6 +25,25 @@ from tests.support.bola_route_message_scenarios import REQUIRED_SCENARIOS, SCENA
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bola_route_messages_3dcd473.json"
 _EXPECTED = json.loads(FIXTURE.read_text(encoding="utf-8"))
+# The digest appears inside message text that embeds JSON, so its quotes may be escaped.
+_DIGEST = re.compile(r'(x-capability-digest\\?"\s*:\s*\\?")([0-9a-f]{64})(\\?")')
+_PLACEHOLDER = "<capability-digest:sha256>"
+
+
+def _without_capability_digest(value):
+    """Mask only well-formed capability digests; a malformed one stays and fails the match."""
+    if isinstance(value, str):
+        return _DIGEST.sub(lambda m: m.group(1) + _PLACEHOLDER + m.group(3), value)
+    if isinstance(value, list):
+        return [_without_capability_digest(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (_PLACEHOLDER if key == "x-capability-digest" and isinstance(item, str)
+                  and re.fullmatch(r"[0-9a-f]{64}", item)
+                  else _without_capability_digest(item))
+            for key, item in value.items()
+        }
+    return value
 
 
 def test_fixture_covers_every_required_scenario():
@@ -29,4 +54,16 @@ def test_fixture_covers_every_required_scenario():
 @pytest.mark.parametrize("name", REQUIRED_SCENARIOS)
 def test_scenario_messages_match_baseline_exactly(name):
     actual = json.loads(json.dumps(SCENARIOS[name](), sort_keys=True))
-    assert actual == _EXPECTED[name]
+    assert _without_capability_digest(actual) == _without_capability_digest(_EXPECTED[name])
+
+
+def test_only_the_capability_digest_is_masked():
+    # The fixture still carries real digests, and masking leaves every other byte in place.
+    text = json.dumps(_EXPECTED, sort_keys=True)
+    assert len(_DIGEST.findall(text)) > 0
+    masked = json.dumps(_without_capability_digest(_EXPECTED), sort_keys=True)
+    assert re.sub(re.escape(_PLACEHOLDER), "", masked) == _DIGEST.sub(
+        lambda m: m.group(1) + m.group(3), text
+    )
+    bad = _without_capability_digest('"x-capability-digest": "not-a-digest"')
+    assert _PLACEHOLDER not in bad
