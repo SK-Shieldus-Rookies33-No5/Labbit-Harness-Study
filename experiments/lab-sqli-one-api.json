@@ -34,6 +34,7 @@
     "tool_s": 120
   },
   "provider_file": "../providers/openai-gpt-6.2-sol.json",
+  "planner_provider_file": "../providers/spark-vllm-27b.json",
   "worker_profile_provider_files": {
     "sqli_proof": "../providers/spark-vllm-27b.json"
   },
