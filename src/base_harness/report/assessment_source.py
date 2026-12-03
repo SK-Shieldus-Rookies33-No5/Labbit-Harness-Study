@@ -1,6 +1,9 @@
 """Read and validate a fixed public source archive for an offline assessment."""
 
+import csv
 import hashlib
+import io
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -8,8 +11,17 @@ from pathlib import Path
 
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, VERSION, RunDB
+from base_harness.settlement import (
+    COVERAGE_OPEN_STATES,
+    COVERAGE_PRODUCER,
+    Criteria,
+    canonical,
+    coverage_check,
+    coverage_ledger_status,
+    digest,
+    unverified_guarded_rules,
+)
 from base_harness.settlement import VERSION as V2_RULESET
-from base_harness.settlement import canonical, digest
 from base_harness.types import EngineStopReason, ToolStatus, normalize_required_work
 
 from .approval_revision_read import _selected_traffic_rows, read_verified_approval_revision
@@ -22,6 +34,22 @@ _KINDS = ("traffic", "snapshot", "worker_summary")
 _TERMINAL = ("completed", "cancelled", "failed")
 _STOPS = frozenset(reason.value for reason in EngineStopReason)
 _ACTIVITY = frozenset(status.value for status in ToolStatus)
+# The six reasons under which the engine reports a legacy BOLA item (engine/runtime.py).
+_LEGACY_BOLA_REASONS = frozenset({
+    "bola_candidate_unassessed", "bola_post_lead_review", "bola_inventory_unfinished",
+    "bola_inventory_partial", "bola_candidate_limit", "bola_inventory_secret_blocked",
+})
+_VERIFIED = ("valid", "valid_empty")
+_MAX_CHAIN = 10000
+_MAX_REASON = 4096
+_MAX_RECEIPT = 1 << 20
+# A correction copies its parent's body and changes only id, parent, reason, assessment and
+# (for a completed run) objective_outcome; every other field must stay equal at every link.
+_CORRECTION_KEPT = (
+    "unfinished", "coverage_unfinished", "file_download_unfinished", "coverage", "validations",
+    "selected", "status", "stop_reason", "criteria_hash", "cutoff", "version", "run", "receipts",
+)
+_MISSING = object()
 
 
 class AssessmentSourceError(ValueError):
@@ -56,6 +84,14 @@ class AssessmentSource:
     unfinished: tuple[str, ...]
     evidence: tuple[AssessmentSourceEvidence, ...]
     omitted_kinds: tuple[str, ...]
+    # Coverage runs only: unfinished coverage items (unit or gap IDs of a verifiable ledger,
+    # the generic `coverage:coverage_<check>:unverified` marker, legacy BOLA intent IDs) and
+    # file-download work, kept apart from `unfinished`, which stays the required_work keys.
+    coverage_unfinished: tuple[str, ...] = ()
+    file_download_unfinished: tuple[str, ...] = ()
+    # Checks whose individual item IDs were replaced by the generic marker because the receipt
+    # data cannot prove which ledger supplied them.
+    coverage_identities_unverified: tuple[str, ...] = ()
 
 
 def _require(condition):
@@ -119,7 +155,7 @@ def _approval(db, run, revision):
                 _evidence(kind, item["id"], item["worker_run_id"], item["data"]) for item in items
             )
     declarations = document["objective"]["required_work"]
-    return decision, declarations, decision["unfinished"], evidence, omitted
+    return decision, declarations, decision["unfinished"], evidence, omitted, ((), (), ())
 
 
 def _v2_summary_receipt(report, run, revision):
@@ -179,19 +215,23 @@ def _confirmed_complete(summary):
     )
 
 
-def _v2_unfinished(document, decision, declarations, summaries, abbreviated):
+def _incomplete_records(document):
+    records = []
+    for block in (document, document["state"]):
+        rows = block.get("incomplete_work", [])
+        _require(isinstance(rows, list))
+        for record in rows:
+            _require(isinstance(record, dict) and _text(record.get("intent_id")))
+            records.append(record)
+    return records
+
+
+def _v2_unfinished(records, decision, declarations, summaries, abbreviated, supplied):
     explicitly_listed = "unfinished" in decision
-    supplied = decision.get("unfinished", [])
     _require(
         isinstance(supplied, list) and all(_text(key) and key in declarations for key in supplied)
     )
-    incomplete_intents = set()
-    for block in (document, document["state"]):
-        records = block.get("incomplete_work", [])
-        _require(isinstance(records, list))
-        for record in records:
-            _require(isinstance(record, dict) and _text(record.get("intent_id")))
-            incomplete_intents.add(record["intent_id"])
+    incomplete_intents = {record["intent_id"] for record in records}
     declared_intents = {intent for alternatives in declarations.values() for intent in alternatives}
     completed = {
         intent for intent, summary in summaries.items()
@@ -205,6 +245,232 @@ def _v2_unfinished(document, decision, declarations, summaries, abbreviated):
         _require(not (abbreviated and declarations))
         _require(set(supplied) == unconfirmed if explicitly_listed else not unconfirmed)
     return tuple(sorted(unconfirmed.union(supplied)))
+
+
+def _criteria(db, run, decision):
+    """The pinned criteria of this run, bound to the stored hash and to the decision."""
+    rows = db.execute(
+        "SELECT criteria,criteria_hash FROM main.runs WHERE run=? COLLATE BINARY LIMIT 2", (run,)
+    ).fetchall()
+    _require(len(rows) == 1 and all(isinstance(value, str) for value in rows[0]))
+    text, claimed = rows[0]
+    _require(digest(text.encode()) == claimed)
+    _require("criteria_hash" not in decision or decision["criteria_hash"] == claimed)
+    return text, Criteria.parse(json.loads(text)), claimed
+
+
+def _sorted_unique(value):
+    _require(isinstance(value, list) and all(_text(item) for item in value))
+    _require(value == sorted(set(value)))
+    return value
+
+
+def _receipt_entries(decision):
+    cutoff, entries = decision.get("cutoff"), decision.get("receipts")
+    _require(type(cutoff) is int and cutoff >= 0 and isinstance(entries, list))
+    seen = set()
+    for entry in entries:
+        _require(isinstance(entry, dict) and type(entry.get("seq")) is int)
+        _require(0 < entry["seq"] <= cutoff and entry["seq"] not in seen)
+        seen.add(entry["seq"])
+        _require(
+            all(
+                isinstance(entry.get(key), str)
+                for key in ("artifact", "attempt", "origin", "sha256")
+            )
+            and type(entry.get("performed")) is bool and isinstance(entry.get("validation"), str)
+        )
+    return entries
+
+
+def _ledger_receipt(db, run, entry, rule):
+    """(state, open items) of a stored ledger receipt, or None when it cannot be proven.
+
+    The row is trusted only when its stored seq, artifact, origin, attempt and claimed digest
+    equal the decision's own entry and the bytes hash to that digest."""
+    rows = db.execute(
+        "SELECT artifact,origin,attempt,claimed,completed,"
+        "CASE WHEN typeof(data)='blob' AND length(data)<=? THEN data END "
+        "FROM main.receipts WHERE run=? COLLATE BINARY AND seq=? LIMIT 2",
+        (_MAX_RECEIPT, run, entry["seq"]),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    artifact, origin, attempt, claimed, completed, data = rows[0]
+    if (
+        (artifact, origin, attempt, claimed, bool(completed))
+        != (
+            entry["artifact"], entry["origin"], entry["attempt"], entry["sha256"],
+            entry["performed"],
+        )
+        or not isinstance(data, bytes) or digest(data) != claimed
+    ):
+        return None
+    try:
+        reader = csv.reader(io.StringIO(data.decode(), newline=""), strict=True)
+        if tuple(next(reader, ())) != rule.columns:
+            return None
+        ledger = [row for row in reader if row]
+    except (ValueError, csv.Error):
+        return None
+    state = coverage_ledger_status(rule, ledger)
+    if state == "malformed":
+        return None
+    check = coverage_check(rule.artifact)
+    return state, frozenset(f"{check}:{row[0]}" for row in ledger if row[1] in COVERAGE_OPEN_STATES)
+
+
+def _ledger_items(db, run, decision, rule, entries, cu):
+    """Items to report for one declared check, and whether its identities were withheld."""
+    artifact = rule.artifact
+    check = coverage_check(artifact)
+    validations, selected = decision.get("validations"), decision.get("selected")
+    _require(isinstance(validations, dict) and isinstance(selected, dict))
+    marker = f"coverage:{artifact}:unverified"
+    items = {item for item in cu if item.startswith(check + ":")}
+    flagged = marker in cu
+    mine = [entry for entry in entries if entry["artifact"] == artifact]
+    chosen = selected.get(artifact)
+    if chosen is not None:
+        # The settlement verified a ledger: its selected receipt is closed and nothing is open.
+        _require(validations.get(artifact) in _VERIFIED and isinstance(chosen, str))
+        _require(not items and not flagged)
+        picked = [e for e in mine if e["sha256"] == chosen and e["validation"] in _VERIFIED]
+        _require(picked)
+        for entry in picked:
+            read = _ledger_receipt(db, run, entry, rule)
+            _require(read is None or read[0] == "closed")
+        return (), False
+    _require(not (items and flagged) and (items or flagged))
+    eligible = [
+        e for e in mine
+        if e["origin"] == run and e["attempt"].strip() and e["attempt"] in rule.attempts
+        and e["performed"]
+    ]
+    reads = [(entry, _ledger_receipt(db, run, entry, rule)) for entry in eligible]
+    for entry, read in reads:
+        if read is not None:
+            _require(
+                entry["validation"] in _VERIFIED if read[0] == "closed"
+                else entry["validation"] == "invalid"
+            )
+    _require(
+        validations.get(artifact) not in _VERIFIED
+        or any(entry["validation"] in _VERIFIED for entry in eligible)
+    )
+    unprovable = any(read is None for _, read in reads)
+    open_sets = {read[1] for _, read in reads if read is not None and read[0] == "open"}
+    closed = any(read is not None and read[0] == "closed" for _, read in reads)
+    if flagged:
+        # A marker stands where no item was supplied; one provable open ledger would have
+        # supplied its rows.
+        _require(unprovable or closed or len(open_sets) != 1)
+        return (marker,), False
+    if unprovable or len(open_sets) > 1 or not reads:
+        return (marker,), True
+    _require(len(open_sets) == 1 and next(iter(open_sets)) == items)
+    return tuple(sorted(items)), False
+
+
+def _coverage(db, run, decision, criteria, ledger, records):
+    """Split a coverage run's unfinished list into its sources and bind each to evidence."""
+    unfinished = decision.get("unfinished", [])
+    _require(isinstance(unfinished, list) and all(_text(item) for item in unfinished))
+    cu = _sorted_unique(decision.get("coverage_unfinished", []))
+    fu = _sorted_unique(decision.get("file_download_unfinished", []))
+    _require(set(cu) | set(fu) <= set(unfinished))
+    required = [item for item in unfinished if item not in cu and item not in fu]
+    reasons = {}
+    for record in records:
+        reasons.setdefault(record["intent_id"], []).append(record.get("reason"))
+
+    def backed(item, accepted):
+        return any(isinstance(reason, str) and accepted(reason) for reason in reasons.get(item, ()))
+
+    has_download = any(rule.producer == "file_download_verifier" for rule in criteria.rules)
+    for item in fu:
+        _require(has_download and backed(item, lambda reason: reason != "required_work_unfinished"))
+    markers = {f"coverage:{rule.artifact}:unverified" for rule in ledger.values()}
+    effective = set()
+    for item in cu:
+        if item in markers or any(item.startswith(check + ":") for check in ledger):
+            continue
+        # Legacy BOLA item of a run that did not declare the bola ledger.
+        _require("bola" not in ledger and backed(item, _LEGACY_BOLA_REASONS.__contains__))
+        effective.add(item)
+    entries = _receipt_entries(decision)
+    withheld = []
+    for check, rule in sorted(ledger.items()):
+        items, hidden = _ledger_items(db, run, decision, rule, entries, cu)
+        effective.update(items)
+        if hidden:
+            withheld.append(check)
+    return required, tuple(sorted(effective)), tuple(fu), tuple(withheld)
+
+
+def _decision_shape(decision, status):
+    outcome = decision.get("objective_outcome")
+    _require(decision.get("assessment") in ("complete", "incomplete"))
+    _require(outcome in ("achieved", "incomplete") if status == "completed" else outcome == status)
+
+
+def _lineage(db, run, decision):
+    """Bodies from this decision to the first settlement, following parents."""
+    bodies = [decision]
+    seen = {decision["id"]}
+    while bodies[-1].get("parent", "") != "":
+        parent_id = bodies[-1]["parent"]
+        _require(_text(parent_id) and parent_id not in seen and len(seen) <= _MAX_CHAIN)
+        seen.add(parent_id)
+        parent, body = _read_decision(db, run, parent_id)
+        _require(
+            isinstance(body, dict) and body.get("id") == parent_id and body.get("run") == run
+            and body.get("parent", "") == parent
+        )
+        bodies.append(body)
+    return bodies
+
+
+def _settlement_chain(db, run, decision, criteria_text):
+    """Reason and correction rules of design 8.3 for a coverage run's decision."""
+    bodies = _lineage(db, run, decision)
+    root = bodies[-1]
+    unfinished = root.get("unfinished", [])
+    covered = (
+        set(root.get("coverage_unfinished", [])) | set(root.get("file_download_unfinished", []))
+    )
+    if unfinished:
+        required = [item for item in unfinished if item not in covered]
+        expected = (
+            "required_work_unfinished" if required
+            else "file_download_unfinished" if root.get("file_download_unfinished")
+            else "coverage_unfinished"
+        )
+        _require(root.get("reason") == expected)
+    for child, parent in zip(bodies, bodies[1:], strict=False):
+        for key in _CORRECTION_KEPT:
+            _require(
+                (key in child) == (key in parent)
+                and canonical(child.get(key)) == canonical(parent.get(key))
+            )
+    for body in bodies:
+        status = body.get("status")
+        _decision_shape(body, status)
+        if body is root:
+            continue
+        reason = body.get("reason")
+        _require(_text(reason) and len(reason.encode()) <= _MAX_REASON)
+        if status == "completed":
+            _require(body["objective_outcome"] == (
+                "achieved" if body["assessment"] == "complete" else "incomplete"
+            ))
+        if body["assessment"] == "complete":
+            _require(not any(
+                body.get(key) for key in ("unfinished", "coverage_unfinished",
+                                          "file_download_unfinished")
+            ))
+            _require(not unverified_guarded_rules(criteria_text, body))
+            _require(body.get("stop_reason") != "planner_round_budget")
 
 
 def _v2_supply(db, run, document, summaries, historical):
@@ -287,16 +553,38 @@ def _v2(db, run, revision, head, current):
     declared = normalize_required_work(objective.get("required_work", {}))
     abbreviated = _v2_summary_receipt(report, run, revision)
     summaries = {} if abbreviated else _v2_summaries(doc, run)
-    unfinished = _v2_unfinished(doc, decision, declared, summaries, abbreviated)
+    criteria_text, criteria, _ = _criteria(db, run, decision)
+    records = _incomplete_records(doc)
+    ledger = {
+        coverage_check(rule.artifact): rule for rule in criteria.rules
+        if rule.producer == COVERAGE_PRODUCER
+    }
+    coverage, download, withheld = (), (), ()
+    if ledger:
+        _require("criteria_hash" in decision)
+        supplied, coverage, download, withheld = _coverage(
+            db, run, decision, criteria, ledger, records,
+        )
+        _settlement_chain(db, run, decision, criteria_text)
+    else:
+        # No ledger rule: the coverage keys are never written, and the path is unchanged.
+        _require(
+            "coverage_unfinished" not in decision and "file_download_unfinished" not in decision
+        )
+        supplied = decision.get("unfinished", [])
+    unfinished = _v2_unfinished(records, decision, declared, summaries, abbreviated, supplied)
     outcome = decision.get("objective_outcome")
-    _require(decision.get("assessment") in ("complete", "incomplete"))
-    _require(outcome in ("achieved", "incomplete") if status == "completed" else outcome == status)
+    _decision_shape(decision, status)
     if outcome == "achieved":
-        _require(not unfinished and decision["assessment"] == "complete")
+        _require(
+            not unfinished and not coverage and not download
+            and decision["assessment"] == "complete"
+        )
+    extras = (coverage, download, withheld)
     if abbreviated:
-        return decision, declared, unfinished, (), _KINDS
+        return decision, declared, unfinished, (), _KINDS, extras
     evidence, omitted = _v2_supply(db, run, doc, summaries, revision != head)
-    return decision, declared, unfinished, evidence, omitted
+    return decision, declared, unfinished, evidence, omitted, extras
 
 
 def _read_source(db, run, revision, expected_hash):
@@ -308,11 +596,13 @@ def _read_source(db, run, revision, expected_hash):
     _require(len(rows) == 1 and rows[0][0] == run)
     _, version, current = rows[0]
     if version == APPROVAL_WORKFLOW_VERSION:
-        decision, declared, unfinished, evidence, omitted = _approval(db, run, revision)
+        decision, declared, unfinished, evidence, omitted, extras = _approval(db, run, revision)
     else:
         _require(version == V2_RULESET)
         RunDB._check_tables(db)
-        decision, declared, unfinished, evidence, omitted = _v2(db, run, revision, head, current)
+        decision, declared, unfinished, evidence, omitted, extras = _v2(
+            db, run, revision, head, current,
+        )
     ordered = sorted(
         evidence, key=lambda copy: (_KINDS.index(copy.kind), copy.id, copy.worker_run_id or ""),
     )
@@ -320,7 +610,7 @@ def _read_source(db, run, revision, expected_hash):
         run, revision, expected_hash, version, decision["id"], decision["status"],
         decision["stop_reason"], decision["objective_outcome"],
         tuple(sorted(declared)), tuple(unfinished), tuple(ordered),
-        tuple(omitted),
+        tuple(omitted), *extras,
     )
 
 

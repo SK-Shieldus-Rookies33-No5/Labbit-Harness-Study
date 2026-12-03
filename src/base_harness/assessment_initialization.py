@@ -309,6 +309,11 @@ def _prepare(private, path, request, verify, *, require_reserved=False):
                     stop_reason=source.stop_reason,
                     required_work=list(source.unfinished),
                 )
+                # Only coverage runs carry these keys: legacy terminal bytes stay unchanged.
+                if source.coverage_unfinished:
+                    terminal["coverage_unfinished"] = list(source.coverage_unfinished)
+                if source.file_download_unfinished:
+                    terminal["file_download_unfinished"] = list(source.file_download_unfinished)
                 terminal_bytes = canonical(terminal).encode()
                 if prior:
                     _check(
