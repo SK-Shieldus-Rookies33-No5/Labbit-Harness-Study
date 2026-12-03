@@ -9,14 +9,22 @@ for example an Oracle ORA-01756 quote error; the verifier names the DBMS it
 determined), an application-validation rejection (HTTP 400, layer
 application_validation), or an unchanged rows response. If the normal response uses
 a different field, such as `items`, or the error shape is unsupported, the profile
-cannot evaluate it. Explain the mismatch in the final summary, and
+cannot evaluate it. A normal response without a rows array yields REVIEW with
+PROFILE_CONTRACT_MISMATCH. Explain the mismatch in the final summary. When the verifier
+reports the mismatch as stable across every baseline and restoration response,
 do not rerun the same profile with different sample values.
 
 **Collection and verification**
 
-- sqli_verify evaluates every sample your run collected for the target endpoint. Keep the 9
-  planned requests the only traffic you send to that endpoint; extra requests there, even
-  ordinary ones, join the evaluated set and force REVIEW.
+- sqli_verify evaluates every attempt sent to that endpoint after sqli_plan, in collection
+  order. Requests sent there before sqli_plan are listed in the finding but not judged; an
+  earlier manual single-quote probe of the same parameter makes the plan REVIEW-only
+  (PRIOR_PROBE_OUTSIDE_PLAN). After the plan, keep the 9 planned requests the
+  only traffic you send to that endpoint. Extra, retried or failed attempts there, even
+  ordinary ones, are judged with the plan and force REVIEW (PLAN_SCOPE_EXCEEDED).
+- Each plan records at most one finding: call sqli_verify once; a repeat call is rejected.
+  A REVIEW with CONFLICTING_PRIOR_PLAN means an earlier plan for the same candidate under
+  comparable conditions reached a different verdict; that earlier finding is unchanged.
 - Use sqli_plan, execute its 9 requests in order, then sqli_verify.
   sqli_verify records the finding itself; do not duplicate it with report_finding.
   A reproduced DBMS parser error in this profile is not evidence that queried data was

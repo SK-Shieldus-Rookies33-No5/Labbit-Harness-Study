@@ -18,7 +18,16 @@ _BLIND = (
     "destructive, or out-of-band probes"
 )
 _BLIND_CODE = "BOOLEAN_BLIND_SQLI_INSUFFICIENT_OR_CONFLICTING_EVIDENCE"
-_CODES = {"INCOMPLETE_TEST", "NOT_OBSERVABLE", "CONFLICTING", "SUSPECTED_UNCONFIRMED", _BLIND_CODE}
+# Codes written by the plan-scoped general verifier. Each is validated individually below.
+_SCOPE_EXCEEDED = "PLAN_SCOPE_EXCEEDED"
+_CONTRACT = "PROFILE_CONTRACT_MISMATCH"
+_PRIOR_PROBE = "PRIOR_PROBE_OUTSIDE_PLAN"
+_PRIOR_PLAN = "CONFLICTING_PRIOR_PLAN"
+_SCOPED_CODES = {_SCOPE_EXCEEDED, _CONTRACT, _PRIOR_PROBE, _PRIOR_PLAN}
+_CODES = {
+    "INCOMPLETE_TEST", "NOT_OBSERVABLE", "CONFLICTING", "SUSPECTED_UNCONFIRMED", _BLIND_CODE,
+    *_SCOPED_CODES,
+}
 _UNKNOWN = "not_derivable_from_public_record"
 _INCONSISTENT = "record_evidence_inconsistent"
 _MISSING = "missing_error_or_truncated_http_response"
@@ -30,6 +39,17 @@ _COUNT_RATIONALE = "baseline→mutation→restoration 3세트(9건) 필요"
 _ROWS_RATIONALE = "정상 업무 기준에 비어 있지 않은 rows 필요"
 _BASELINE_RATIONALE = "baseline URL needs exactly one nonempty parameter and no fragment"
 _INVALID_URL = "baseline_url_or_parameter_invalid"
+# Rationale prefixes duplicated from tools/builtin/sqli (report must not import tools).
+_MISMATCH_STABLE = "정상 기준·복원 응답 6건이 모두 이 프로필의 JSON rows 계약과 다름"
+_MISMATCH_UNSTABLE = (
+    "첫 정상 기준 응답만 이 프로필의 JSON rows 계약과 다르고 다른 기준·복원 응답과 형태가 다름"
+)
+_UNSTABLE_CONTRACT = "inconsistent_baseline_response_contract"
+_PRIOR_PROBE_LINKED = "prior_probe_outside_plan_linked"
+_PRIOR_PLAN_LINKED = "candidate_conflict_linked"
+_UNRECOGNIZED = "unrecognized_reason_code_shape"
+_BASELINES = (0, 2, 3, 5, 6, 8)
+_PLAN_ID = re.compile(r"sqli-plan:[A-Za-z0-9_.-]{1,95}")
 
 
 def _text(value):
@@ -521,10 +541,195 @@ def _blind_conflict(txs, rationale):
     return _UNKNOWN
 
 
-def _diagnose(finding, txs, details):
+def _samples(txs, target, reason):
+    """Walk nine archived samples. Returns (diagnosis, None) on the first gap, else (None, objs)."""
+    parameters = _baseline_parameters(target)
+    objs, baseline_headers = [], None
+    for index, tx in enumerate(txs):
+        request = tx.get("request")
+        shape = _request_shape(
+            request, target, baseline_headers, mutation=index % 3 == 1, parameters=parameters,
+        )
+        if shape == _UNKNOWN:
+            return _UNKNOWN, None
+        if shape == _CONFLICT:
+            return (shape if reason == "CONFLICTING" else _INCONSISTENT), None
+        response, payload = _response(tx)
+        if response == "truncated":
+            return (_MISSING if reason == "NOT_OBSERVABLE" else _UNKNOWN), None
+        if response == _UNKNOWN:
+            return _UNKNOWN, None
+        if response != "object":
+            return (response if reason == "NOT_OBSERVABLE" else _INCONSISTENT), None
+        if index == 0:
+            baseline_headers = request["headers"]
+        objs.append(payload)
+    return None, objs
+
+
+def _id_list(value, worker):
+    """A run-qualified ID list written by the verifier, or None when it cannot be linked."""
+    if (not isinstance(value, dict) or value.get("worker_run_id") != worker or not _text(worker)
+            or type(value.get("count")) is not int
+            or not isinstance(value.get("transaction_ids"), list)
+            or not all(_text(i) for i in value["transaction_ids"])):
+        return None
+    return value
+
+
+def _assessment(collection):
+    value = collection.get("assessment") if isinstance(collection, dict) else None
+    verdict = value.get("verdict") if isinstance(value, dict) else None
+    return verdict if verdict in ("PASS", "FAIL", "REVIEW") else None
+
+
+def _plan_ref(collection, worker):
+    """(worker_run_id, plan_id) only when the collection is qualified by this record's worker."""
+    if not isinstance(collection, dict) or not _text(worker):
+        return None
+    plan_id = collection.get("plan_id")
+    if collection.get("worker_run_id") != worker or not isinstance(plan_id, str):
+        return None
+    return (worker, plan_id) if _PLAN_ID.fullmatch(plan_id) else None
+
+
+def _comparable_headers(txs, other):
+    """Archived first-request headers establish a shared session context only when unmasked."""
+    try:
+        mine, theirs = txs[0]["request"]["headers"], other[0]["request"]["headers"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(mine, list) or not isinstance(theirs, list):
+        return None
+    if MASK in json.dumps(mine) or MASK in json.dumps(theirs):
+        return None
+    return mine == theirs
+
+
+def _scoped(reason, finding, txs, details, worker, peers):
+    """Validate one plan-scoped reason code against its own archived evidence."""
+    target = _location(finding.get("target"))
+    if target is None:
+        return _UNKNOWN
+    collection = finding.get("collection")
+    count = len(txs)
+    if reason == _SCOPE_EXCEEDED:
+        if count <= 9:
+            return _INCONSISTENT
+        accounting = collection.get("accounting") if isinstance(collection, dict) else None
+        recorded = _id_list(accounting.get("recorded_after_plan"), worker) if isinstance(
+            accounting, dict) else None
+        if recorded is not None and recorded["count"] != count:
+            return _INCONSISTENT
+        locations = []
+        for tx in txs:
+            request = tx.get("request")
+            locations.append(_location(request.get("url")) if isinstance(request, dict) else None)
+        if any(loc is None for loc in locations):
+            return _UNKNOWN
+        if any(loc.endpoint != target.endpoint for loc in locations):
+            return _INCONSISTENT
+        states = [_response(tx)[0] for tx in txs]
+        details["incomplete_responses_within_contaminated_set"] = (
+            None if _UNKNOWN in states else sum(s in (_MISSING, "truncated") for s in states)
+        )
+        return "sample_scope_contamination"
+
+    if target.fragment or not _baseline_parameters(target):
+        return _INCONSISTENT
+    plan_count = 9
+    if reason == _PRIOR_PROBE:
+        probes = _id_list(collection.get("prior_probe_transactions"), worker) if isinstance(
+            collection, dict) else None
+        cited = probes.get("cited_in_evidence") if probes else None
+        if probes is None or type(cited) is not int or cited <= 0 or probes["count"] <= 0:
+            return _UNKNOWN
+        if count != plan_count + cited or cited > probes["count"]:
+            return _INCONSISTENT
+    elif count != plan_count:
+        return _INCONSISTENT
+    diagnosis, objs = _samples(txs[:plan_count], target, reason)
+    if diagnosis:
+        return diagnosis
+    details["observed_baseline_json_keys"] = {
+        "status": "observed", "value": sorted(k for k in objs[0] if _label(k))
+    }
+    statuses = [tx["response"]["status"] for tx in txs[:plan_count]]
+    rows = objs[0].get("rows")
+
+    if reason == _CONTRACT:
+        if isinstance(rows, list) or statuses[0] != 200:
+            return _INCONSISTENT
+        stable = all(statuses[i] == 200 and not isinstance(objs[i].get("rows"), list)
+                     and set(objs[i]) == set(objs[0]) for i in _BASELINES)
+        rationale = finding.get("rationale", "")
+        if rationale.startswith(_MISMATCH_STABLE):
+            return _ROWS if stable else _INCONSISTENT
+        if rationale.startswith(_MISMATCH_UNSTABLE):
+            return _INCONSISTENT if stable else _UNSTABLE_CONTRACT
+        return _UNKNOWN
+
+    # Both remaining codes downgrade a decisive assessment of a well-formed nine-sample set.
+    if not isinstance(rows, list) or not rows:
+        return _INCONSISTENT
+    assessed = _assessment(collection)
+    if assessed is None:
+        return _UNKNOWN
+    if assessed == "REVIEW":
+        return _INCONSISTENT
+
+    if reason == _PRIOR_PROBE:
+        listed = set(probes["transaction_ids"])
+        parameters = _baseline_parameters(target)
+        for tx in txs[plan_count:]:
+            request = tx.get("request")
+            loc = _location(request.get("url")) if isinstance(request, dict) else None
+            tid = tx.get("transaction_id")
+            if loc is None or not _text(tid):
+                return _UNKNOWN
+            if tid not in listed:
+                return _UNKNOWN if len(listed) < probes["count"] else _INCONSISTENT
+            if (request.get("method") != "GET" or loc.endpoint != target.endpoint
+                    or not any(k in parameters and "'" in v for k, v in loc.pairs)):
+                return _INCONSISTENT
+        return _PRIOR_PROBE_LINKED
+
+    candidate = collection.get("candidate") if isinstance(collection, dict) else None
+    prior = candidate.get("prior_plans") if isinstance(candidate, dict) else None
+    if not isinstance(prior, list):
+        return _UNKNOWN
+    claimed = []
+    for entry in prior:
+        ref = entry.get("plan_ref") if isinstance(entry, dict) else None
+        verdict = entry.get("assessment", {}).get("verdict") if isinstance(
+            entry.get("assessment") if isinstance(entry, dict) else None, dict) else None
+        if (isinstance(ref, dict) and entry.get("comparable_conditions") is True
+                and verdict in ("PASS", "FAIL") and verdict != assessed):
+            claimed.append(((ref.get("worker_run_id"), ref.get("plan_id")), verdict))
+    if not claimed:
+        return _INCONSISTENT
+    outcome = _UNKNOWN
+    for key, verdict in claimed:
+        peer = peers.get(key)
+        if peer is None:
+            continue
+        peer_finding, peer_txs = peer
+        if _assessment(peer_finding.get("collection")) != verdict:
+            return _INCONSISTENT
+        if peer_finding.get("target") != finding.get("target"):
+            return _INCONSISTENT
+        same_context = _comparable_headers(txs, peer_txs) if peer_txs else None
+        if same_context is False:
+            return _INCONSISTENT
+        if same_context:
+            outcome = _PRIOR_PLAN_LINKED
+    return outcome
+
+
+def _diagnose(finding, txs, details, worker=None, peers=None):
     reason = finding.get("reason_code")
     if _text(reason) and reason not in _CODES:
-        return "unrecognized_reason_code_shape"
+        return _UNRECOGNIZED
     verdict = finding.get("verdict")
     profile = finding.get("limitations")
     rationale = finding.get("rationale")
@@ -546,6 +751,11 @@ def _diagnose(finding, txs, details):
         return _UNKNOWN
 
     blind = _BLIND in profile
+    if reason in _SCOPED_CODES:
+        if blind:
+            return _INCONSISTENT
+        details["expected_profile_sample_count"] = 9
+        return _scoped(reason, finding, txs, details, worker, peers or {})
     expected = 12 if blind else 9
     count = len(txs)
     details["expected_profile_sample_count"] = expected
@@ -579,25 +789,10 @@ def _diagnose(finding, txs, details):
         # matching sample sequence does not prove it selected a valid key.
         return _UNKNOWN
 
-    obj, baseline_headers = None, None
-    for index, tx in enumerate(txs):
-        request = tx.get("request")
-        shape = _request_shape(
-            request, target, baseline_headers, mutation=index % 3 == 1, parameters=parameters,
-        )
-        if shape == _UNKNOWN:
-            return _UNKNOWN
-        if shape == _CONFLICT:
-            return shape if reason == "CONFLICTING" else _INCONSISTENT
-        response, payload = _response(tx)
-        if response == "truncated":
-            return _MISSING if reason == "NOT_OBSERVABLE" else _UNKNOWN
-        if response == _UNKNOWN:
-            return _UNKNOWN
-        if response != "object":
-            return response if reason == "NOT_OBSERVABLE" else _INCONSISTENT
-        if index == 0:
-            obj, baseline_headers = payload, request["headers"]
+    diagnosis, objs = _samples(txs, target, reason)
+    if diagnosis:
+        return diagnosis
+    obj = objs[0]
     details["observed_baseline_json_keys"] = {
         "status": "observed", "value": sorted(k for k in obj if _label(k))
     }
@@ -607,11 +802,35 @@ def _diagnose(finding, txs, details):
     return _CONFLICT if reason in ("CONFLICTING", "SUSPECTED_UNCONFIRMED") else _INCONSISTENT
 
 
+def _assessment_status(group_rows):
+    """Candidate-level disagreement from every record, independent of completion order.
+
+    Uses each verifier's original assessment when archived, else the published verdict.
+    Disagreement is called disputed only when an archived record linked comparable conditions.
+    """
+    decisive = {}
+    for row in group_rows:
+        value = row["original_assessment"] or row["verdict"]
+        if value in ("PASS", "FAIL"):
+            decisive.setdefault(value, []).append(row["vulnerability_id"])
+    if len(decisive) < 2:
+        return {"status": "no_disagreement_observed"}
+    comparable = any(row["evidence_shape_diagnosis"] == _PRIOR_PLAN_LINKED for row in group_rows)
+    published_fail = [row["vulnerability_id"] for row in group_rows if row["verdict"] == "FAIL"]
+    return {
+        "status": "disputed" if comparable else "differing_results_comparability_not_established",
+        "decisive_assessments": {k: decisive[k] for k in ("PASS", "FAIL")},
+        "published_fail_records_disputed": published_fail,
+    }
+
+
 def _groups(rows, archived):
     groups = {}
+    members = defaultdict(list)
     unknown = 0
     for row in rows:
         key = row["candidate_key"]
+        members[key].append(row)
         group = groups.setdefault(key, {
             k: row[k] for k in ("candidate_key", "check", "method", "endpoint", "parameter", "parameter_status")
             if k in row
@@ -625,6 +844,16 @@ def _groups(rows, archived):
         if row["evidence_shape_diagnosis"] not in diagnoses:
             diagnoses.append(row["evidence_shape_diagnosis"])
         unknown += row["parameter_status"] == "not_derivable"
+    for key, group in groups.items():
+        group_rows = members[key]
+        refs = {(r["plan_ref"]["worker_run_id"], r["plan_ref"]["plan_id"])
+                for r in group_rows if r["plan_ref"]}
+        unqualified = sum(r["plan_ref"] is None for r in group_rows)
+        # Worker runs, plans and finding records are different units; report each.
+        group["worker_runs_count"] = len({w for w, _ in refs}) if not unqualified else None
+        group["plans_count"] = len(refs) if not unqualified else None
+        group["records_without_run_qualified_plan_ref"] = unqualified
+        group["assessment_comparison"] = _assessment_status(group_rows)
     return {
         "finding_records_total": len(rows) if archived else None,
         "unique_known_parameter_candidates": len(groups) - unknown if archived else None,
@@ -661,6 +890,8 @@ def derive_findings(baseline: dict | None, evaluated: dict, *, findings_archived
         citations.resolutions_known = False
         if findings_archived:
             reasons.add("original_finding_records_not_derivable")
+    pending = []
+    peers = {}
     for index, row in enumerate(current_rows):
         if not isinstance(row, dict) or not isinstance(row.get("finding"), dict):
             continue
@@ -681,25 +912,38 @@ def derive_findings(baseline: dict | None, evaluated: dict, *, findings_archived
         later = _Links(row, current_snaps, outcomes.get(vid, []) if _text(vid) else [])
         refs = _refs(original)
         txs, unbound = citations.collect(refs, _refs(current), links, later, row.get("worker_run_id"))
+        worker = row.get("worker_run_id")
+        plan_ref = _plan_ref(original.get("collection"), worker) if source else None
+        if plan_ref is not None:
+            # A plan reference shared by two archived records cannot identify either.
+            peers[plan_ref] = None if plan_ref in peers else (original, txs)
+        pending.append((source, original, safe_vid, current, txs, unbound, worker, plan_ref))
+
+    for source, original, safe_vid, current, txs, unbound, worker, plan_ref in pending:
         requests = [tx["request"] for tx in txs] if txs and all(
             isinstance(tx.get("request"), dict) for tx in txs
         ) else []
         candidate = _candidate(original, requests, safe_vid)
         details = {}
-        diagnosis = _diagnose(original, txs, details)
+        linked = {key: peer for key, peer in peers.items() if peer is not None and key != plan_ref}
+        diagnosis = _diagnose(original, txs, details, worker, linked)
+        # An unrecognized shape was never checked against its evidence: it is not consistent.
         consistency = diagnosis if diagnosis in (_INCONSISTENT, _UNKNOWN) else (
-            _UNKNOWN if txs is None else "verified_consistent"
+            _UNKNOWN if txs is None or diagnosis == _UNRECOGNIZED else "verified_consistent"
         )
-        if findings_archived and consistency in (_INCONSISTENT, _UNKNOWN) and not unbound:
+        if (findings_archived and consistency in (_INCONSISTENT, _UNKNOWN) and not unbound
+                and diagnosis != _UNRECOGNIZED):
             reasons.add(consistency)
         verdict = current.get("verdict")
         profile_match = diagnosis in {
             "sample_count_shortfall", "sample_scope_contamination", _INVALID_URL,
             _ROWS, _MISSING, _UNSTABLE, _NON_OBJECT, _CONFLICT,
+            _UNSTABLE_CONTRACT, _PRIOR_PROBE_LINKED, _PRIOR_PLAN_LINKED,
         }
         profile_name = (
             "blind_sqli_12sample" if _BLIND in original.get("limitations", []) else "sqli_error_3set"
         ) if profile_match else None
+        assessed = _assessment(original.get("collection")) if plan_ref else None
         rows.append({
             "vulnerability_id": safe_vid, "verdict": verdict if verdict in ("FAIL", "PASS", "REVIEW") else None,
             **candidate, "producer_attribution": {
@@ -708,6 +952,11 @@ def derive_findings(baseline: dict | None, evaluated: dict, *, findings_archived
             },
             "diagnosis_evidence_source": "rev0_original_finding_and_bound_snapshots" if source else None,
             "evidence_shape_diagnosis": diagnosis, "snapshot_consistency": consistency, **details,
+            # Run-qualified plan identity and the verifier's assessment before any downgrade.
+            "plan_ref": (
+                {"worker_run_id": plan_ref[0], "plan_id": plan_ref[1]} if plan_ref else None
+            ),
+            "original_assessment": assessed,
             **({
                 "display_summary": f"프로필 {profile_name}의 분기 조건과 공개 증거 형태가 일치 "
                                    "(생산자 미확인: producer=unknown)"

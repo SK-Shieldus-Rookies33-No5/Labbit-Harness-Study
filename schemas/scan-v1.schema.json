@@ -335,6 +335,13 @@
         "unclassified": {"type": "integer", "minimum": 0},
         "unclassified_ids": {"type": "array", "items": {"type": "string"}},
         "matching_method": {"type": "string"},
+        "worker_run_id": {"type": "string"},
+        "plan_id": {"type": "string"},
+        "assessment": {"type": "object", "properties": {"verdict": {"enum": ["PASS", "FAIL", "REVIEW"]}, "reason_code": {"type": "string"}}, "required": ["verdict", "reason_code"], "additionalProperties": false},
+        "accounting": {"type": "object"},
+        "pre_plan_transactions": {"type": "object", "properties": {"worker_run_id": {"type": "string"}, "count": {"type": "integer", "minimum": 0}, "transaction_ids": {"type": "array", "items": {"type": "string"}}, "preview": {"type": "boolean"}, "cited_in_evidence": {"type": "integer", "minimum": 0}}, "required": ["worker_run_id", "count", "transaction_ids", "preview"], "additionalProperties": false},
+        "prior_probe_transactions": {"type": "object", "properties": {"worker_run_id": {"type": "string"}, "count": {"type": "integer", "minimum": 0}, "transaction_ids": {"type": "array", "items": {"type": "string"}}, "preview": {"type": "boolean"}, "cited_in_evidence": {"type": "integer", "minimum": 0}}, "required": ["worker_run_id", "count", "transaction_ids", "preview"], "additionalProperties": false},
+        "candidate": {"type": "object"},
         "stages": {
           "type": "object",
           "minProperties": 1,

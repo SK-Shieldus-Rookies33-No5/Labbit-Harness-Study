@@ -1,5 +1,6 @@
 """실행 결과와 판정 근거를 한국어 Markdown으로 출력한다."""
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,6 +20,117 @@ def _cell(value: object, *, redact_paths: bool = True) -> str:
         .replace("\r", "<br>")
         .replace("\n", "<br>")
     )
+
+
+_STAGE_KEYS = ("status", "planned", "outside_plan", "unclassified", "total", "stages")
+_COUNT_KEYS = ("outside_plan", "unclassified", "total")
+_STAGE_FIELDS = ("collected", "expected", "missing", "excess")
+_STATUSES = ("complete", "incomplete", "pending")
+_PLANNED_RE = re.compile(r"[0-9]+/[0-9]+")
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _stage_summary(collection: object) -> dict[str, Any] | None:
+    """단계 요약 형식(planned는 "m/n" 문자열)과 합계 정합성을 모두 만족할 때만 반환한다."""
+    if not isinstance(collection, dict):
+        return None
+    if collection.get("status") not in _STATUSES:
+        return None
+    planned = collection.get("planned")
+    if not isinstance(planned, str) or not _PLANNED_RE.fullmatch(planned):
+        return None
+    numerator, denominator = (int(part) for part in planned.split("/"))
+    if numerator > denominator:
+        return None
+    if not all(_is_count(collection.get(key)) for key in _COUNT_KEYS):
+        return None
+    stages = collection.get("stages")
+    if not isinstance(stages, dict) or not stages:
+        return None
+    collected_sum = expected_sum = 0
+    for stage in stages.values():
+        if not isinstance(stage, dict) or not all(_is_count(stage.get(k)) for k in _STAGE_FIELDS):
+            return None
+        if stage["missing"] != max(0, stage["expected"] - stage["collected"]):
+            return None
+        collected_sum += stage["collected"]
+        expected_sum += stage["expected"]
+    if numerator + collection["outside_plan"] + collection["unclassified"] != collection["total"]:
+        return None
+    if collected_sum > numerator or expected_sum > denominator:
+        return None
+    return collection
+
+
+def _id_list_line(label: str, value: object) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    count, ids = value.get("count"), value.get("transaction_ids")
+    if not _is_count(count) or not isinstance(ids, list) or count == 0:
+        return None
+    shown = ", ".join(_cell(item) for item in ids)
+    run_id = _cell(value.get("worker_run_id", ""))
+    if value.get("preview") is True or len(ids) < count:
+        head = f"전체 {count}건 중 미리보기 {len(ids)}건"
+    else:
+        head = f"전체 {count}건"
+    return f"  - {label}: {head} (worker run {run_id}): {shown}"
+
+
+def _collection_lines(collection: object) -> list[str]:
+    if not collection or not isinstance(collection, dict):
+        return []
+    if not any(key in collection for key in _STAGE_KEYS):
+        return []
+    summary = _stage_summary(collection)
+    if summary is None:
+        return ["- 계획 수집: 형식 불일치로 표시하지 않음"]
+    lines = [
+        "- 계획 수집: "
+        f"{_cell(summary['status'])} · "
+        f"계획 {_cell(summary['planned'])} · "
+        f"계획 밖 {_cell(summary['outside_plan'])} · "
+        f"미분류 {_cell(summary['unclassified'])} · "
+        f"전체 {_cell(summary['total'])}"
+    ]
+    for name, stage in summary["stages"].items():
+        lines.append(
+            f"  - {_cell(name)}: {stage['collected']}/{stage['expected']} "
+            f"(누락 {stage['missing']}, 초과 {stage['excess']})"
+        )
+    accounting = summary.get("accounting")
+    accounting = accounting if isinstance(accounting, dict) else {}
+    for label, value in (
+        ("계획 이전 시도", summary.get("pre_plan_transactions")),
+        ("계획 이전 수동 변조 의심 시도", summary.get("prior_probe_transactions")),
+        ("계획 이후 기록 거래", accounting.get("recorded_after_plan")),
+        ("실패 거래(증거 /execution/error)", accounting.get("failed_transactions")),
+    ):
+        line = _id_list_line(label, value)
+        if line:
+            lines.append(line)
+    unmatched = accounting.get("planned_requests_without_matching_transaction")
+    if _is_count(unmatched) and unmatched > 0:
+        lines.append(
+            f"  - 거래 기록 없는 계획 요청: {_cell(unmatched)}건 "
+            "(반복 호출 가드 등으로 도구에 도달하지 않은 호출 포함 가능, 실패 거래와 별개)"
+        )
+    candidate = summary.get("candidate")
+    if isinstance(candidate, dict) and isinstance(candidate.get("comparison"), str):
+        counts = candidate.get("counts")
+        if isinstance(counts, dict) and all(
+            _is_count(counts.get(k)) for k in ("worker_runs", "plans", "finding_records")
+        ):
+            lines.append(
+                f"  - 후보 비교: {_cell(candidate['comparison'])} · "
+                f"워커 실행 {_cell(counts['worker_runs'])} · "
+                f"계획 {_cell(counts['plans'])} · "
+                f"finding 기록 {_cell(counts['finding_records'])}"
+            )
+    return lines
 
 
 class MarkdownReporter:
@@ -111,21 +223,7 @@ class MarkdownReporter:
                 lines.append(f"- 확인된 영향 범위: {_cell(finding.confirmed_impact)}")
             if finding.potential_impact:
                 lines.append(f"- 그 외 가능성 (미확인): {_cell(finding.potential_impact)}")
-            if finding.collection:
-                collection = finding.collection
-                lines.append(
-                    "- 계획 수집: "
-                    f"{_cell(collection['status'])} · "
-                    f"계획 {_cell(collection['planned'])} · "
-                    f"계획 밖 {_cell(collection['outside_plan'])} · "
-                    f"미분류 {_cell(collection['unclassified'])} · "
-                    f"전체 {_cell(collection['total'])}"
-                )
-                for name, stage in collection["stages"].items():
-                    lines.append(
-                        f"  - {_cell(name)}: {stage['collected']}/{stage['expected']} "
-                        f"(누락 {stage['missing']}, 초과 {stage['excess']})"
-                    )
+            lines.extend(_collection_lines(finding.collection))
             lines.append("- 증거:")
             for ref in finding.evidence:
                 lines.append(f"  - {_cell(ref.call_id)} — {_cell(mask_export_text(ref.note))}")

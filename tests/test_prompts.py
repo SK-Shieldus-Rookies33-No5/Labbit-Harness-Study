@@ -277,6 +277,7 @@ def test_sqli_profile_contract_and_endpoint_sample_rules_present():
     assert "non-empty rows array" in verdict
     assert "do not rerun the same profile with different sample values" in verdict
     assert "only traffic you send to that endpoint" in verdict
+    assert "after sqli_plan" in verdict
     assert "response contract" in guidance
     assert "reassigning the same profile with different sample values" in guidance
     assert verdict in DEFAULT_SYSTEM_PROMPT

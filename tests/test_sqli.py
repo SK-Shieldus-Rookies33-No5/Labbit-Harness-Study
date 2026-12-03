@@ -63,6 +63,8 @@ def collect(mode="error"):
     baseline_id = "ORA-01756x" if mode == "value_echo" else "alpha"
     ids = [f"h{i}" for i in range(9)]
     base = f"http://localhost/items?id={baseline_id}"
+    planned = specs["sqli_plan"].handler({"url": base, "parameter": "id"}, ToolContext("run", "p"))
+    assert not planned.is_error
     for cid, url in zip(ids, probe_urls(base, "id"), strict=True):
         output = specs["http_request"].handler({"url": url}, ToolContext("run", cid))
         assert not output.is_error

@@ -6,7 +6,8 @@ DBMS 종류는 서버 보고가 아니라 sqlmap 오류 사전 계열의 특징�
 
 import json
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from threading import Lock
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -22,6 +23,20 @@ from base_harness.types import (
 )
 
 from .dbms import DBMS_LABELS, fingerprint_dbms
+from .scope import (
+    MAX_VERIFY_IDS,
+    PLANNED,
+    Plan,
+    conditions_digest,
+    endpoint_of,
+    failed,
+    id_preview,
+    is_prior_probe,
+    record_endpoint,
+    scoped_ids,
+    stage_summary,
+    summary_keys,
+)
 
 PROFILE = "GET query / SQLite JSON rows / single-quote error + input validation / 3 sets"
 _ECHOED = ("echoed",)
@@ -39,58 +54,163 @@ def probe_urls(url: str, parameter: str) -> list[str]:
     return [url, mutation, url] * 3
 
 
+def _error(message: str) -> ToolOutput:
+    return ToolOutput(message, is_error=True)
+
+
+_DUPLICATE = (
+    "A finding was already recorded for this plan; "
+    "do not call sqli_verify or report_finding again for it."
+)
+
+
 def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
+    plans: dict[str, Plan] = {}
+    finalized: dict[str, dict[str, Any]] = {}
+    # 후보 → 기록된 계획 결과. 원 판정과 공개 판정을 모두 남긴다(D-1).
+    candidates: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    lock = Lock()
+
+    def get(run_id: str):
+        return lambda cid: store.get(run_id, cid)
+
+    def new_plan(url: str, parameter: str, urls: list[str], context: ToolContext) -> Plan:
+        run = context.run_id
+        ids = store.ids(run)
+        endpoint = endpoint_of(url)
+        pre = tuple(cid for cid in ids if record_endpoint(store.get(run, cid)) == endpoint)
+        probes = tuple(cid for cid in pre if is_prior_probe(store.get(run, cid), parameter))
+        binding = store.get_worker_binding(run)
+        parent = binding[0] if binding else run
+        parts = urlsplit(url)
+        return Plan(
+            plan_id=f"sqli-plan:{context.call_id}",
+            run_id=run,
+            url=url,
+            parameter=parameter,
+            expected=tuple(urls),
+            endpoint=endpoint,
+            cursor=len(ids),
+            anchor=ids[-1] if ids else "",
+            pre_plan_ids=pre,
+            prior_probe_ids=probes,
+            candidate=(parent, urlunsplit(parts._replace(query="", fragment="")), parameter),
+        )
+
     def plan(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         try:
             urls = probe_urls(args["url"], args["parameter"])
         except ValueError as exc:
-            return ToolOutput(str(exc), is_error=True)
+            return _error(str(exc))
+        with lock:
+            current = plans.get(context.run_id)
+            if current is not None and (current.url, current.parameter) != (
+                args["url"], args["parameter"]
+            ):
+                return _error("This run already has a different immutable SQLi plan.")
+            if current is not None and context.run_id in finalized:
+                return _error("This run's SQLi plan already recorded its finding.")
+            if current is None:
+                current = new_plan(args["url"], args["parameter"], urls, context)
+                plans[context.run_id] = current
+        decidable = not current.prior_probe_ids
+        instructions = (
+            "Send all 9 requests in order with http_request, then call sqli_verify once. "
+            "Requests sent to this endpoint before this plan are listed in the finding but "
+            "not judged. Every attempt to this endpoint after this plan, including failures "
+            "and retries, is judged; any extra attempt forces REVIEW. "
+            "Use identical authentication headers. Do not discard contradictory samples. "
+            "Requires repeat_call_limit >= 7. "
+            "Other techniques require separate verification."
+        )
+        if not decidable:
+            instructions += (
+                " Earlier manual quote probes to this parameter exist in this run, so this "
+                "plan can only record REVIEW; hand a decisive check to a fresh worker."
+            )
         return ToolOutput(
             json.dumps(
                 {
                     "profile": PROFILE,
+                    "plan_id": current.plan_id,
+                    "worker_run_id": current.run_id,
+                    "scope": {
+                        "pre_plan_endpoint_attempts": len(current.pre_plan_ids),
+                        "prior_probe_attempts": len(current.prior_probe_ids),
+                        "decidable": decidable,
+                    },
                     "requests": [
-                        {"url": url, "headers": {"Cache-Control": "no-cache"}} for url in urls
+                        {"url": url, "headers": {"Cache-Control": "no-cache"}}
+                        for url in current.expected
                     ],
-                    "instructions": "Send all 9 requests in order with http_request, "
-                    "then sqli_verify. "
-                    "Use identical authentication headers. Do not discard contradictory samples. "
-                    "Requires repeat_call_limit >= 7. "
-                    "Other techniques require separate verification.",
+                    "instructions": instructions,
                 }
             )
         )
 
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
-        ids = args["transaction_ids"]
-        records = [store.get(context.run_id, cid) for cid in ids]
+        run = context.run_id
+        with lock:
+            current = plans.get(run)
+            done = run in finalized
+        if current is None:
+            return _error("Call sqli_plan in this run before sqli_verify.")
+        if done:
+            return _error(_DUPLICATE)
+        if args["parameter"] != current.parameter:
+            return _error("parameter must match this run's SQLi plan.")
+        all_ids = store.ids(run)
+        window = scoped_ids(all_ids, current, get(run))
+        if window is None:
+            return _error(
+                "Transaction history changed since sqli_plan; this plan cannot be scoped."
+            )
+        if not window:
+            return _error(
+                "No HTTP attempts to the planned endpoint after sqli_plan; "
+                "send the planned requests first."
+            )
+        records = [store.get(run, cid) for cid in window]
         if any(
             r is None or (r.get("response") is not None and cid not in context.evidence_ids)
-            for cid, r in zip(ids, records, strict=True)
+            for cid, r in zip(window, records, strict=True)
         ):
-            return ToolOutput(
-                "Use HTTP attempts from this run; completed responses need evidence",
-                is_error=True,
+            return _error("Use HTTP attempts from this run; completed responses need evidence")
+        ids = args["transaction_ids"]
+        if ids != window[:MAX_VERIFY_IDS]:
+            return _error(
+                "Include ALL endpoint samples in collection order; do not cherry-pick. "
+                + json.dumps(
+                    {
+                        "worker_run_id": run,
+                        "plan_id": current.plan_id,
+                        "expected_transaction_ids": window[:MAX_VERIFY_IDS],
+                        "expected_transaction_ids_total": len(window),
+                        "pre_plan_excluded": len(current.pre_plan_ids),
+                    }
+                )
             )
-        endpoint = urlsplit(records[0]["request"]["url"])._replace(query="")
-        collected = [
-            cid
-            for cid in store.ids(context.run_id)
-            if urlsplit(store.get(context.run_id, cid)["request"]["url"])._replace(query="")
-            == endpoint
-        ]
-        if ids != collected:
-            return ToolOutput(
-                "Include ALL endpoint samples in collection order; do not cherry-pick",
-                is_error=True,
-            )
-        finding = evaluate(records, args["parameter"], store.ids(context.run_id))
+        probes = []
+        for cid in current.prior_probe_ids:
+            record = store.get(run, cid)
+            if record is None:
+                continue
+            if record.get("response") is None or cid in context.evidence_ids:
+                probes.append(record)
+        with lock:
+            if run in finalized:
+                return _error(_DUPLICATE)
+            history = candidates.setdefault(current.candidate, [])
+            finding, entry = _evaluate_scope(current, records, all_ids, probes, list(history))
+            history.append(entry)
+            finalized[run] = entry
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
     return [
         ToolSpec(
             "sqli_plan",
-            "Plan 9 GET requests for the SQLite JSON error/validation profile.",
+            "Plan 9 GET requests for the SQLite JSON error/validation profile. One immutable "
+            "plan per worker run; the plan's cursor scopes which attempts sqli_verify judges.",
             {
                 "type": "object",
                 "properties": {
@@ -106,14 +226,17 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
                 mode="structured",
                 preserve_paths=(
                     "/profile",
+                    "/plan_id",
+                    "/scope",
                     "/requests",
                 ),
             ),
         ),
         ToolSpec(
             "sqli_verify",
-            "Verify and RECORD a SQLi finding from all ordered HTTP samples. "
-            "No model-supplied verdict. Unsupported or incomplete evidence yields REVIEW.",
+            "Verify and RECORD a SQLi finding from every HTTP attempt sent to the planned "
+            "endpoint after sqli_plan, in collection order. Records at most one finding per "
+            "plan. No model-supplied verdict. Unsupported or incomplete evidence yields REVIEW.",
             {
                 "type": "object",
                 "properties": {
@@ -121,7 +244,7 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
                     "transaction_ids": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 30,
+                        "maxItems": MAX_VERIFY_IDS,
                         "uniqueItems": True,
                         "items": {"type": "string"},
                     },
@@ -132,6 +255,152 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             verify,
         ),
     ]
+
+
+_LIMIT_PRIOR_HEURISTIC = (
+    "계획 이전 수동 변조 판별은 GET 쿼리의 후보 파라미터 값에 든 작은따옴표만 본다. "
+    "다른 모양의 이전 활동이 없었음을 입증하지 않는다."
+)
+_LIMIT_ACCOUNTING = (
+    "거래 집계는 저장소에 기록된 HTTP 시도만 센다. 반복 호출 가드 등으로 도구에 도달하지 "
+    "않은 호출은 거래 기록이 없어 '거래 기록 없는 계획 요청'에만 반영되며, 실패 거래"
+    "(증거 참조 /execution/error)와 구분된다."
+)
+
+
+def _evaluate_scope(
+    plan: Plan,
+    records: list[dict],
+    all_ids: list[str],
+    probes: list[dict],
+    history: list[dict[str, Any]],
+) -> tuple[Finding, dict[str, Any]]:
+    """계획 창을 판정하고, 이전 활동과 같은 후보의 이전 계획으로 공개 판정을 정한다."""
+    n = len(records)
+    if n > PLANNED:
+        base = evaluate(records, plan.parameter, all_ids, target=plan.url, force=(
+            "PLAN_SCOPE_EXCEEDED",
+            f"계획 발급 이후 대상 엔드포인트 시도 {n}건(계획 9건 초과): "
+            "추가·재시도·실패 시도를 제외하지 않고 판정 보류",
+        ))
+    else:
+        base = evaluate(records, plan.parameter, all_ids, target=plan.url)
+    assessment = {"verdict": base.verdict.value, "reason_code": base.reason_code}
+    digest = conditions_digest(plan, records) if base.verdict != Verdict.REVIEW else None
+    prior = []
+    conflicts = []
+    for entry in history:
+        same = digest is not None and entry["conditions_digest"] == digest
+        decisive = entry["assessment"]["verdict"] in ("PASS", "FAIL")
+        row = {
+            **{k: entry[k] for k in ("plan_ref", "assessment", "published")},
+            "comparable_conditions": same,
+        }
+        prior.append(row)
+        if same and decisive and entry["assessment"]["verdict"] != base.verdict.value:
+            conflicts.append(row)
+    decisive_prior = [
+        e for e in history if e["assessment"]["verdict"] in ("PASS", "FAIL")
+    ]
+    verdicts = {e["assessment"]["verdict"] for e in decisive_prior}
+    if base.verdict != Verdict.REVIEW:
+        verdicts.add(base.verdict.value)
+    if conflicts:
+        comparison = "disputed"
+    elif len(verdicts) > 1:
+        comparison = "differing_results_conditions_not_established_comparable"
+    elif history:
+        comparison = "no_conflict_observed"
+    else:
+        comparison = "first_plan_for_candidate"
+
+    final = base
+    extra_limits: list[str] = [_LIMIT_ACCOUNTING]
+    if plan.pre_plan_ids or plan.prior_probe_ids:
+        extra_limits.append(_LIMIT_PRIOR_HEURISTIC)
+    if base.verdict != Verdict.REVIEW and plan.prior_probe_ids:
+        reason = (
+            f"계획 이전에 같은 파라미터의 수동 변조 요청 {len(plan.prior_probe_ids)}건이 있어 "
+            "계획 표본만으로 확정하지 않음 (계획 표본의 원 판정: "
+            f"{base.verdict.value}/{base.reason_code})"
+        )
+        final = replace(
+            base, verdict=Verdict.REVIEW, reason_code="PRIOR_PROBE_OUTSIDE_PLAN",
+            rationale=reason, missing_evidence=(reason,),
+        )
+    elif conflicts:
+        cited = ", ".join(
+            f"{c['plan_ref']['worker_run_id']}/{c['plan_ref']['plan_id']}="
+            f"{c['assessment']['verdict']}" for c in conflicts
+        )
+        reason = (
+            "같은 후보·비교 가능한 조건(같은 기준 URL·같은 요청 헤더)의 이전 계획과 원 판정이 "
+            f"다름: 이전 {cited}, 이번 {base.verdict.value}/{base.reason_code}. "
+            "확정하지 않으며 이전에 공개된 판정은 바꾸지 않음"
+        )
+        final = replace(
+            base, verdict=Verdict.REVIEW, reason_code="CONFLICTING_PRIOR_PLAN",
+            rationale=reason, missing_evidence=(reason,),
+        )
+    window_ids = [r["transaction_id"] for r in records]
+    failures = [r["transaction_id"] for r in records if failed(r)]
+    summary = stage_summary(plan, records, len(plan.pre_plan_ids))
+    extra_limits.insert(
+        0,
+        f"판정 범위: {plan.run_id}/{plan.plan_id} 발급 이후 이 엔드포인트 시도 {n}건. "
+        f"발급 이전 같은 엔드포인트 시도 {len(plan.pre_plan_ids)}건은 판정하지 않음.",
+    )
+    probe_evidence = tuple(
+        EvidenceRef(
+            r["transaction_id"],
+            "계획 이전 수동 변조 의심 시도 (판정 제외, 출처 근거)",
+            "/request/url",
+            "",
+        )
+        for r in probes
+    ) if final.reason_code == "PRIOR_PROBE_OUTSIDE_PLAN" else ()
+    collection = {
+        **summary,
+        "worker_run_id": plan.run_id,
+        "plan_id": plan.plan_id,
+        "assessment": assessment,
+        "accounting": {
+            "recorded_after_plan": id_preview(plan.run_id, window_ids),
+            "failed_transactions": id_preview(plan.run_id, failures),
+            "planned_requests_without_matching_transaction": PLANNED
+            - int(summary["planned"].split("/")[0]),
+        },
+        "pre_plan_transactions": id_preview(plan.run_id, plan.pre_plan_ids),
+        "prior_probe_transactions": {
+            **id_preview(plan.run_id, plan.prior_probe_ids),
+            "cited_in_evidence": len(probe_evidence),
+        },
+        "candidate": {
+            "endpoint": plan.candidate[1],
+            "parameter": plan.parameter,
+            "comparison": comparison,
+            "prior_plans": prior,
+            "counts": {
+                "worker_runs": len({e["plan_ref"]["worker_run_id"] for e in history}
+                                   | {plan.run_id}),
+                "plans": len(history) + 1,
+                "finding_records": len(history) + 1,
+            },
+        },
+    }
+    finding = replace(
+        final,
+        evidence=final.evidence + probe_evidence,
+        limitations=final.limitations + tuple(extra_limits),
+        collection=collection,
+    )
+    entry = {
+        "plan_ref": plan.ref(),
+        "assessment": assessment,
+        "published": {"verdict": finding.verdict.value, "reason_code": finding.reason_code},
+        "conditions_digest": digest,
+    }
+    return finding, entry
 
 
 def _dbms_fingerprint(doc: dict, status: int, url: str, parameter: str):
@@ -156,8 +425,16 @@ def _dbms_fingerprint(doc: dict, status: int, url: str, parameter: str):
     return None
 
 
-def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Finding:
-    target = records[0]["request"]["url"]
+def evaluate(
+    records: list[dict],
+    parameter: str,
+    ordered_ids: list[str],
+    *,
+    target: str | None = None,
+    force: tuple[str, str] | None = None,
+) -> Finding:
+    """정확히 9건이면 판정한다. `target`은 계획 기준 URL, `force`는 범위 판정 사유."""
+    target = target if target is not None else records[0]["request"]["url"]
     evidence = tuple(
         EvidenceRef(
             r["transaction_id"],
@@ -170,7 +447,11 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
     )
 
     def result(
-        verdict: Verdict, code: str, reason: str, extra_limitations: tuple[str, ...] = ()
+        verdict: Verdict,
+        code: str,
+        reason: str,
+        extra_limitations: tuple[str, ...] = (),
+        next_checks: tuple[str, ...] = ("불리언·시간·인증 우회는 별도 계획과 검증기로 확인",),
     ) -> Finding:
         return Finding(
             check="sqli",
@@ -188,13 +469,15 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
                 *extra_limitations,
             ),
             missing_evidence=(reason,) if verdict == Verdict.REVIEW else (),
-            next_checks=("불리언·시간·인증 우회는 별도 계획과 검증기로 확인",),
+            next_checks=next_checks,
         )
 
     def review(code: str, reason: str) -> Finding:
         return result(Verdict.REVIEW, code, reason)
 
-    if len(records) != 9:
+    if force is not None:
+        return review(*force)
+    if len(records) != PLANNED:
         return review("INCOMPLETE_TEST", "baseline→mutation→restoration 3세트(9건) 필요")
     try:
         expected = probe_urls(target, parameter)
@@ -243,6 +526,8 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
             return review("NOT_OBSERVABLE", "JSON object 응답 필요")
         docs.append(doc)
     normal = docs[0].get("rows")
+    if records[0]["response"]["status"] == 200 and not isinstance(normal, list):
+        return _contract_mismatch(records, docs, result)
     if not isinstance(normal, list) or not normal:
         return review("INCOMPLETE_TEST", "정상 업무 기준에 비어 있지 않은 rows 필요")
     modes = []
@@ -303,4 +588,42 @@ def evaluate(records: list[dict], parameter: str, ordered_ids: list[str]) -> Fin
         Verdict.PASS,
         "NO_SQLI_OBSERVED_IN_SCOPE",
         "3세트 완료: 정상·복원 일치, 일관된 앱 입력 거절 또는 오류 없는 rows 응답",
+    )
+
+
+# 회고 진단기(report/retrospective_findings.py)가 같은 접두사를 대조한다.
+MISMATCH_STABLE = "정상 기준·복원 응답 6건이 모두 이 프로필의 JSON rows 계약과 다름"
+MISMATCH_UNSTABLE = (
+    "첫 정상 기준 응답만 이 프로필의 JSON rows 계약과 다르고 다른 기준·복원 응답과 형태가 다름"
+)
+
+
+def _contract_mismatch(records: list[dict], docs: list[dict], result) -> Finding:
+    """정상 기준 응답이 rows 계약과 다를 때. 안정적 불일치와 일관되지 않은 첫 기준을 구분한다."""
+    keys, omitted = summary_keys(docs[0])
+    observed = f"관찰된 최상위 키(고정 어휘): {', '.join(keys) or '없음'}"
+    if omitted:
+        observed += f", 어휘 밖 키 {omitted}개는 이름을 적지 않음"
+    baselines = (0, 2, 3, 5, 6, 8)
+    stable = all(
+        records[i]["response"]["status"] == 200
+        and not isinstance(docs[i].get("rows"), list)
+        and set(docs[i]) == set(docs[0])
+        for i in baselines
+    )
+    if stable:
+        return result(
+            Verdict.REVIEW,
+            "PROFILE_CONTRACT_MISMATCH",
+            f"{MISMATCH_STABLE}({observed}). 같은 프로필을 표본만 바꿔 다시 실행하지 않는다.",
+            next_checks=(
+                "응답 계약이 맞는 프로필의 자체 계획·원본 거래, 또는 출처가 검증되는 서버 측 "
+                "실행 근거로 확인",
+            ),
+        )
+    return result(
+        Verdict.REVIEW,
+        "PROFILE_CONTRACT_MISMATCH",
+        f"{MISMATCH_UNSTABLE}({observed}): 안정적인 계약 불일치로 확정하지 않음",
+        next_checks=("기준 응답 형태가 일관된지 새 계획으로 다시 확인",),
     )

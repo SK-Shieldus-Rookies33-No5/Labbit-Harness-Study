@@ -61,6 +61,18 @@ _PATH_DESCRIPTION = {
 }
 
 
+_SQLI_VERIFY_ERRORS = (
+    ("Include ALL endpoint samples in collection order", "subset_or_order_guard_rejected"),
+    ("Use HTTP attempts from this run; completed responses need evidence",
+     "missing_or_cross_run_evidence_rejected"),
+    ("Call sqli_plan in this run before sqli_verify.", "plan_missing_rejected"),
+    ("A finding was already recorded for this plan", "duplicate_finding_rejected"),
+    ("parameter must match this run's SQLi plan.", "plan_parameter_mismatch_rejected"),
+    ("Transaction history changed since sqli_plan", "plan_scope_broken_rejected"),
+    ("No HTTP attempts to the planned endpoint after sqli_plan", "no_planned_attempts_rejected"),
+)
+
+
 def _observed(value, source):
     return {"value": value, "status": "observed", "source": source}
 
@@ -133,10 +145,10 @@ def _attempts(summaries, has_findings, triggers):
                 preview = activity.get("preview")
                 category = "other_error"
                 if isinstance(preview, str):
-                    if preview.startswith("Include ALL endpoint samples in collection order"):
-                        category = "subset_or_order_guard_rejected"
-                    elif preview.startswith("Use HTTP attempts from this run; completed responses need evidence"):
-                        category = "missing_or_cross_run_evidence_rejected"
+                    for prefix, name in _SQLI_VERIFY_ERRORS:
+                        if preview.startswith(prefix):
+                            category = name
+                            break
                 errors[category] += 1
     totals = sum(by_tool.values(), Counter())
     invocations = {name: {k: counts[k] for k in (

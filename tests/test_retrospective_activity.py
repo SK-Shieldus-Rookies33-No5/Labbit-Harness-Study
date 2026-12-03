@@ -265,6 +265,30 @@ def test_guard_skips_and_stop_reasons_are_independent_of_recorded_attempts():
     assert not triggers
 
 
+def test_sqli_verify_plan_contract_errors_are_categorised():
+    previews = [
+        ("Include ALL endpoint samples in collection order: x", "subset_or_order_guard_rejected"),
+        ("Use HTTP attempts from this run; completed responses need evidence",
+         "missing_or_cross_run_evidence_rejected"),
+        ("Call sqli_plan in this run before sqli_verify.", "plan_missing_rejected"),
+        ("A finding was already recorded for this plan; private", "duplicate_finding_rejected"),
+        ("parameter must match this run's SQLi plan.", "plan_parameter_mismatch_rejected"),
+        ("Transaction history changed since sqli_plan; this plan cannot be scoped.",
+         "plan_scope_broken_rejected"),
+        ("No HTTP attempts to the planned endpoint after sqli_plan; x",
+         "no_planned_attempts_rejected"),
+        ("something else entirely", "other_error"),
+    ]
+    row = worker("a")
+    row.update(stop_reason="completed", tool_calls=len(previews), tool_activities=[
+        {"tool_name": "sqli_verify", "status": "error", "call_id": str(n), "preview": text}
+        for n, (text, _) in enumerate(previews)
+    ])
+    result, _ = derive(archive(row))
+    by_tool = result["attempt_accounting"]["verifier_invocations"]["by_tool"]
+    assert by_tool["sqli_verify"]["error_breakdown"] == {name: 1 for _, name in previews}
+
+
 @pytest.mark.parametrize("scope", [{}, {"allowed_hosts": []}, {"allowed_hosts": ["[masked]"]},
                                    {"allowed_hosts": "[masked]", "target_urls": [URL]}])
 def test_missing_scope_with_and_without_observations(scope):
