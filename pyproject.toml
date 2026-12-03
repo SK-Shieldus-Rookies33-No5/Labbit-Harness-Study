@@ -44,6 +44,7 @@ include = ["src", "prompts", "profiles", "text_tools", "skills", "README.md", "p
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.17.5",
 ]
 
