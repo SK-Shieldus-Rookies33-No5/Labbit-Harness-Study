@@ -208,13 +208,16 @@ def test_prior_probe_linked_as_tenth_evidence():
     check(one(doc), "prior_probe_outside_plan_linked", OK)
 
 
-@pytest.mark.parametrize("damage", ("not_cited", "no_collection", "other_worker"))
+@pytest.mark.parametrize("damage", ("uncited_record", "no_collection", "other_worker"))
 def test_prior_probe_unlinkable_collection_is_not_derivable(damage):
     lab, f = probed()
     doc = build(lab, [("w", f)])
     found = vuln(doc)["finding"]
-    if damage == "not_cited":
+    if damage == "uncited_record":
+        # The archive lacks the cited pre-plan record: provenance missing, not contradicted.
         found["collection"]["prior_probe_transactions"]["cited_in_evidence"] = 0
+        found["evidence"].pop()
+        vuln(doc)["snapshot_ids"].pop()
     elif damage == "no_collection":
         del found["collection"]
     else:
@@ -276,7 +279,8 @@ def test_prior_plan_masked_headers_are_not_comparable():
 def test_prior_plan_different_unmasked_headers_are_inconsistent():
     lab, items = conflict_lab(AB)
     doc = build(lab, items)
-    tx_of(doc, "wa", 0)["request"]["headers"].append({"name": "x-tenant", "value": "two"})
+    for index in range(9):  # the peer's whole window, so its own records stay coherent
+        tx_of(doc, "wa", index)["request"]["headers"].append({"name": "x-tenant", "value": "two"})
     rows, _, _ = rows_of(doc)
     check(rows["v-wb"], BAD, BAD)
 
@@ -341,7 +345,9 @@ def test_candidate_group_differing_targets_without_link_is_not_disputed():
     assert all(r["evidence_shape_diagnosis"] != "candidate_conflict_linked" for r in rows.values())
     cmp = group_of(build(lab, items))["assessment_comparison"]
     assert cmp["status"] == "differing_results_comparability_not_established"
-    assert cmp["published_fail_records_disputed"] == ["v-wa"]
+    # No verified comparison pair: no record is implicated as disputed.
+    assert cmp["published_fail_records_disputed"] == []
+    assert "verified_conflict_pairs" not in cmp
 
 
 # 6. Unrecognized reason code
@@ -369,3 +375,166 @@ def test_archived_incomplete_test_rows_rationale_nine_items_txs():
     row = legacy_classification(legacy_report(9))
     assert row["evidence_shape_diagnosis"] == "incompatible_response_contract_missing_rows"
     assert row["snapshot_consistency"] == OK
+
+
+# Implementation review (Astra) regressions
+
+
+def test_scope_exceeded_without_plan_collection_is_not_verified():
+    lab, f = exceeded()
+    doc = build(lab, [("w", f)])
+    del vuln(doc)["finding"]["collection"]
+    check(one(doc), ND, ND)
+
+
+@pytest.mark.parametrize("damage", ("no_accounting", "other_worker", "no_plan_id"))
+def test_scope_exceeded_missing_plan_provenance_is_not_derivable(damage):
+    lab, f = exceeded()
+    doc = build(lab, [("w", f)])
+    collection = vuln(doc)["finding"]["collection"]
+    if damage == "no_accounting":
+        del collection["accounting"]
+    elif damage == "other_worker":
+        collection["accounting"]["recorded_after_plan"]["worker_run_id"] = "someone-else"
+    else:
+        del collection["plan_id"]
+    check(one(doc), ND, ND)
+
+
+def test_scope_exceeded_ordered_ids_disagreeing_with_cited_records_is_inconsistent():
+    lab, f = exceeded()
+    doc = build(lab, [("w", f)])
+    shown = vuln(doc)["finding"]["collection"]["accounting"]["recorded_after_plan"]
+    shown["transaction_ids"][0], shown["transaction_ids"][1] = (
+        shown["transaction_ids"][1], shown["transaction_ids"][0])
+    check(one(doc), BAD, BAD)
+
+
+@pytest.mark.parametrize("verdict", ("PASS", "FAIL"))
+@pytest.mark.parametrize("factory", ("exceeded", "probed"))
+def test_scoped_code_with_non_review_verdict_is_inconsistent(verdict, factory):
+    lab, f = exceeded() if factory == "exceeded" else probed()
+    doc = build(lab, [("w", f)])
+    vuln(doc)["finding"]["verdict"] = verdict
+    row = one(doc)
+    check(row, BAD, BAD)
+
+
+def test_scoped_code_without_general_profile_is_inconsistent():
+    lab, f = exceeded()
+    doc = build(lab, [("w", f)])
+    vuln(doc)["finding"]["limitations"] = ["some other profile"]
+    check(one(doc), BAD, BAD)
+
+
+def test_out_of_vocabulary_baseline_key_is_not_published():
+    lab, f = contract({"items": [{"id": 1}], "widgetName": "x"})
+    assert "widgetName" not in f.rationale
+    doc = build(lab, [("w", f)])
+    _, view, _ = rows_of(doc)
+    row = one(doc)
+    assert row["observed_baseline_json_keys"] == {
+        "status": "observed", "value": ["items"], "out_of_vocabulary_keys_count": 1,
+    }
+    assert "widgetName" not in json.dumps(view)
+
+
+def test_unstable_mismatch_wording_describes_mixture():
+    lab, f = contract(lambda n: ITEMS if n == 0 else {"rows": [[1, "alpha"]]})
+    assert "섞여 있음" in f.rationale and "6건 중" in f.rationale
+    assert "첫 정상 기준 응답만" not in f.rationale
+    check(one(build(lab, [("w", f)])), "inconsistent_baseline_response_contract", OK)
+
+
+def test_prior_probe_sent_after_window_start_is_inconsistent():
+    lab, f = probed()
+    doc = build(lab, [("w", f)])
+    tx_of(doc, "w", 9)["execution"]["sent_at"] = "2999-01-01T00:00:00+00:00"
+    check(one(doc), BAD, BAD)
+
+
+def test_prior_probe_without_timestamp_is_not_derivable():
+    lab, f = probed()
+    doc = build(lab, [("w", f)])
+    del tx_of(doc, "w", 9)["execution"]["sent_at"]
+    check(one(doc), ND, ND)
+
+
+def test_prior_probe_overlapping_plan_window_is_inconsistent():
+    lab, f = probed()
+    doc = build(lab, [("w", f)])
+    window_id = vuln(doc)["finding"]["evidence"][0]["call_id"]
+    collection = vuln(doc)["finding"]["collection"]
+    collection["prior_probe_transactions"]["transaction_ids"] = [window_id]
+    collection["pre_plan_transactions"]["transaction_ids"] = [window_id]
+    vuln(doc)["finding"]["evidence"][9]["call_id"] = window_id
+    snap(doc, "w", tx_of(doc, "w", 0)["transaction_id"])  # still resolvable
+    row = one(doc)
+    assert row["snapshot_consistency"] != OK
+
+
+def test_peer_whose_records_contradict_its_assessment_is_inconsistent():
+    lab, items = conflict_lab(AB)
+    doc = build(lab, items)
+    for index in (1, 4, 7):  # peer claimed FAIL, but its archived mutations now look clean
+        response = tx_of(doc, "wa", index)["response"]
+        response["status"] = 200
+        response["body"]["text"] = json.dumps({"rows": [[1, "alpha"]]})
+    rows, _, _ = rows_of(doc)
+    check(rows["v-wb"], BAD, BAD)
+
+
+def test_peer_with_incomplete_evidence_is_not_derivable():
+    lab, items = conflict_lab(AB)
+    doc = build(lab, items)
+    v = vuln(doc, "wa")
+    v["finding"]["evidence"] = v["finding"]["evidence"][:5]
+    v["snapshot_ids"] = v["snapshot_ids"][:5]
+    rows, _, _ = rows_of(doc)
+    check(rows["v-wb"], ND, ND)
+
+
+@pytest.mark.parametrize("bad", ([1, 2], {"x": 1}, None))
+def test_malformed_nested_plan_reference_keeps_report_readable(bad):
+    lab, items = conflict_lab(AB)
+    doc = build(lab, items)
+    prior = vuln(doc, "wb")["finding"]["collection"]["candidate"]["prior_plans"][0]
+    prior["plan_ref"]["plan_id"] = bad
+    rows, view, _ = rows_of(doc)
+    check(rows["v-wb"], ND, ND)
+    assert rows["v-wa"]["verdict"] == "FAIL"  # the peer row is still reported
+    json.dumps(view)
+
+
+def test_header_order_does_not_change_comparability():
+    lab, items = conflict_lab(AB)
+    doc = build(lab, items)
+    for index in range(9):
+        tx_of(doc, "wb", index)["request"]["headers"].reverse()
+    rows, _, _ = rows_of(doc)
+    check(rows["v-wb"], "candidate_conflict_linked", OK)
+
+
+def test_unrelated_fail_is_not_implicated_in_dispute():
+    lab, items = conflict_lab(AB + [("wc", "error", "http://localhost/items?id=gamma")])
+    (_, fa), (_, fb), (_, fc) = items
+    assert fb.reason_code == "CONFLICTING_PRIOR_PLAN" and fc.verdict == "FAIL"
+    cmp = group_of(build(lab, items))["assessment_comparison"]
+    assert cmp["status"] == "disputed"
+    assert cmp["verified_conflict_pairs"] == [["v-wa", "v-wb"]]
+    assert cmp["published_fail_records_disputed"] == ["v-wa"]
+
+
+def test_conflict_with_prior_probe_is_not_hidden():
+    lab = Lab()
+    fa = verify_worker(lab, "wa", make_worker(lab, "wa", "error"))
+    lab.bind("wb")
+    lab.send("wb", PROBE)
+    assert not lab.plan("wb").is_error
+    fb = verify_worker(lab, "wb", lab.send_planned("wb", mode="validation"))
+    assert fb.reason_code == "CONFLICTING_PRIOR_PLAN"
+    assert len(fb.evidence) == 10 and "수동 변조" in fb.rationale
+    doc = build(lab, [("wa", fa), ("wb", fb)])
+    rows, _, _ = rows_of(doc)
+    check(rows["v-wb"], "candidate_conflict_linked", OK)
+    assert group_of(doc)["assessment_comparison"]["status"] == "disputed"

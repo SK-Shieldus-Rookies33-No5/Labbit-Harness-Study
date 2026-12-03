@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import httpx
+import pytest
 
 from base_harness.config import ToolLimits
 from base_harness.report import MarkdownReporter
@@ -152,9 +153,53 @@ def test_mixed_report():
         replace(sqli_finding(), title="c"),
         replace(sqli_finding(pre_plan=True), title="d"),
         plain("e", Verdict.REVIEW, {"status": "complete", "planned": 1}),
+        # Review case: claims complete 9/9 while its only stage collected nothing and
+        # reports 900 excess attempts that outside_plan does not account for.
+        plain("f", Verdict.REVIEW, {
+            "status": "complete", "planned": "9/9", "outside_plan": 0, "unclassified": 0,
+            "total": 9,
+            "stages": {"baseline": {"collected": 0, "expected": 1, "missing": 1, "excess": 900}},
+        }),
     )
     text = render(*findings)
     expected = sum(1 for f in findings if f.verdict is Verdict.FAIL)
     assert f"FAIL 판정 수 (Finding verdict 집계) | {expected}" in text
     assert "양호 PASS | 1" in text
-    assert text.count("- 계획 수집: 형식 불일치") == 1
+    assert text.count("- 계획 수집: 형식 불일치") == 2
+    assert "초과 900" not in text
+
+
+def _summary(**overrides):
+    stage = {"collected": 3, "expected": 3, "missing": 0, "excess": 0}
+    base = {
+        "status": "complete", "planned": "9/9", "outside_plan": 1, "unclassified": 0,
+        "total": 10, "stages": {n: dict(stage) for n in ("baseline", "mutation", "restoration")},
+    }
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("change", [
+    "stage_sum_below_planned", "excess_beyond_outside_plan", "complete_with_missing",
+    "incomplete_but_full", "collected_above_expected",
+])
+def test_stage_totals_reconcile_with_producer_convention(change):
+    summary = _summary()
+    if change == "stage_sum_below_planned":
+        summary["stages"]["baseline"] = {"collected": 0, "expected": 3, "missing": 3, "excess": 0}
+    elif change == "excess_beyond_outside_plan":
+        summary["stages"]["mutation"]["excess"] = 2
+    elif change == "complete_with_missing":
+        summary.update(planned="8/9", unclassified=1)
+        summary["stages"]["baseline"] = {"collected": 2, "expected": 3, "missing": 1, "excess": 0}
+    elif change == "incomplete_but_full":
+        summary["status"] = "incomplete"
+    else:
+        summary["stages"]["baseline"] = {"collected": 4, "expected": 3, "missing": 0, "excess": 0}
+    assert "- 계획 수집: 형식 불일치" in render(plain("x", Verdict.REVIEW, summary))
+
+
+def test_reconciled_excess_within_outside_plan_renders():
+    summary = _summary()
+    summary["stages"]["mutation"]["excess"] = 1
+    assert "mutation: 3/3 (누락 0, 초과 1)" in render(plain("x", Verdict.REVIEW, summary))

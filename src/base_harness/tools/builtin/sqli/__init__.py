@@ -11,6 +11,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from base_harness.redaction import MASK
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
     CompactionPolicy,
@@ -201,7 +202,10 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             if run in finalized:
                 return _error(_DUPLICATE)
             history = candidates.setdefault(current.candidate, [])
-            finding, entry = _evaluate_scope(current, records, all_ids, probes, list(history))
+            attested = store.run_secret_index_state(run)[0]
+            finding, entry = _evaluate_scope(
+                current, records, all_ids, probes, list(history), attested=attested
+            )
             history.append(entry)
             finalized[run] = entry
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
@@ -257,6 +261,8 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
     ]
 
 
+_PRIOR_PROBE = "PRIOR_PROBE_OUTSIDE_PLAN"
+_PRIOR_PLAN = "CONFLICTING_PRIOR_PLAN"
 _LIMIT_PRIOR_HEURISTIC = (
     "계획 이전 수동 변조 판별은 GET 쿼리의 후보 파라미터 값에 든 작은따옴표만 본다. "
     "다른 모양의 이전 활동이 없었음을 입증하지 않는다."
@@ -274,6 +280,8 @@ def _evaluate_scope(
     all_ids: list[str],
     probes: list[dict],
     history: list[dict[str, Any]],
+    *,
+    attested: bool = True,
 ) -> tuple[Finding, dict[str, Any]]:
     """계획 창을 판정하고, 이전 활동과 같은 후보의 이전 계획으로 공개 판정을 정한다."""
     n = len(records)
@@ -286,18 +294,23 @@ def _evaluate_scope(
     else:
         base = evaluate(records, plan.parameter, all_ids, target=plan.url)
     assessment = {"verdict": base.verdict.value, "reason_code": base.reason_code}
-    digest = conditions_digest(plan, records) if base.verdict != Verdict.REVIEW else None
+    digest = (
+        conditions_digest(plan, records, attested=attested, mask=MASK)
+        if base.verdict != Verdict.REVIEW else None
+    )
     prior = []
     conflicts = []
     for entry in history:
-        same = digest is not None and entry["conditions_digest"] == digest
+        # True: 같은 조건 입증. False: 두 조건 모두 확립됐고 다름. None: 확립 불가(미상).
+        other = entry["conditions_digest"]
+        same = None if digest is None or other is None else digest == other
         decisive = entry["assessment"]["verdict"] in ("PASS", "FAIL")
         row = {
             **{k: entry[k] for k in ("plan_ref", "assessment", "published")},
             "comparable_conditions": same,
         }
         prior.append(row)
-        if same and decisive and entry["assessment"]["verdict"] != base.verdict.value:
+        if same is True and decisive and entry["assessment"]["verdict"] != base.verdict.value:
             conflicts.append(row)
     decisive_prior = [
         e for e in history if e["assessment"]["verdict"] in ("PASS", "FAIL")
@@ -318,17 +331,12 @@ def _evaluate_scope(
     extra_limits: list[str] = [_LIMIT_ACCOUNTING]
     if plan.pre_plan_ids or plan.prior_probe_ids:
         extra_limits.append(_LIMIT_PRIOR_HEURISTIC)
-    if base.verdict != Verdict.REVIEW and plan.prior_probe_ids:
-        reason = (
-            f"계획 이전에 같은 파라미터의 수동 변조 요청 {len(plan.prior_probe_ids)}건이 있어 "
-            "계획 표본만으로 확정하지 않음 (계획 표본의 원 판정: "
-            f"{base.verdict.value}/{base.reason_code})"
-        )
-        final = replace(
-            base, verdict=Verdict.REVIEW, reason_code="PRIOR_PROBE_OUTSIDE_PLAN",
-            rationale=reason, missing_evidence=(reason,),
-        )
-    elif conflicts:
+    probe_note = (
+        f" 계획 이전에 같은 파라미터의 수동 변조 요청 {len(plan.prior_probe_ids)}건도 있음."
+        if plan.prior_probe_ids else ""
+    )
+    # 확인된 모순은 사전 활동보다 우선한다: 사전 활동 사유로 덮으면 회고가 모순을 볼 수 없다.
+    if conflicts:
         cited = ", ".join(
             f"{c['plan_ref']['worker_run_id']}/{c['plan_ref']['plan_id']}="
             f"{c['assessment']['verdict']}" for c in conflicts
@@ -336,10 +344,20 @@ def _evaluate_scope(
         reason = (
             "같은 후보·비교 가능한 조건(같은 기준 URL·같은 요청 헤더)의 이전 계획과 원 판정이 "
             f"다름: 이전 {cited}, 이번 {base.verdict.value}/{base.reason_code}. "
-            "확정하지 않으며 이전에 공개된 판정은 바꾸지 않음"
+            f"확정하지 않으며 이전에 공개된 판정은 바꾸지 않음.{probe_note}"
         )
         final = replace(
             base, verdict=Verdict.REVIEW, reason_code="CONFLICTING_PRIOR_PLAN",
+            rationale=reason, missing_evidence=(reason,),
+        )
+    elif base.verdict != Verdict.REVIEW and plan.prior_probe_ids:
+        reason = (
+            f"계획 이전에 같은 파라미터의 수동 변조 요청 {len(plan.prior_probe_ids)}건이 있어 "
+            "계획 표본만으로 확정하지 않음 (계획 표본의 원 판정: "
+            f"{base.verdict.value}/{base.reason_code})"
+        )
+        final = replace(
+            base, verdict=Verdict.REVIEW, reason_code="PRIOR_PROBE_OUTSIDE_PLAN",
             rationale=reason, missing_evidence=(reason,),
         )
     window_ids = [r["transaction_id"] for r in records]
@@ -358,7 +376,7 @@ def _evaluate_scope(
             "",
         )
         for r in probes
-    ) if final.reason_code == "PRIOR_PROBE_OUTSIDE_PLAN" else ()
+    ) if final.reason_code in (_PRIOR_PROBE, _PRIOR_PLAN) else ()
     collection = {
         **summary,
         "worker_run_id": plan.run_id,
@@ -384,7 +402,9 @@ def _evaluate_scope(
                 "worker_runs": len({e["plan_ref"]["worker_run_id"] for e in history}
                                    | {plan.run_id}),
                 "plans": len(history) + 1,
-                "finding_records": len(history) + 1,
+                # 이 프로세스의 검증기가 만든 종결 finding 수.
+                # 기록·공개 여부는 보관본으로만 확인된다.
+                "terminal_findings_constructed_in_process": len(history) + 1,
             },
         },
     }
@@ -594,7 +614,7 @@ def evaluate(
 # 회고 진단기(report/retrospective_findings.py)가 같은 접두사를 대조한다.
 MISMATCH_STABLE = "정상 기준·복원 응답 6건이 모두 이 프로필의 JSON rows 계약과 다름"
 MISMATCH_UNSTABLE = (
-    "첫 정상 기준 응답만 이 프로필의 JSON rows 계약과 다르고 다른 기준·복원 응답과 형태가 다름"
+    "정상 기준 응답이 이 프로필의 JSON rows 계약과 다르지만 기준·복원 응답 6건의 형태가 섞여 있음"
 )
 
 
@@ -621,9 +641,14 @@ def _contract_mismatch(records: list[dict], docs: list[dict], result) -> Finding
                 "실행 근거로 확인",
             ),
         )
+    mismatched = sum(
+        records[i]["response"]["status"] == 200 and not isinstance(docs[i].get("rows"), list)
+        for i in baselines
+    )
     return result(
         Verdict.REVIEW,
         "PROFILE_CONTRACT_MISMATCH",
-        f"{MISMATCH_UNSTABLE}({observed}): 안정적인 계약 불일치로 확정하지 않음",
+        f"{MISMATCH_UNSTABLE}(6건 중 rows 배열 없는 HTTP 200 응답 {mismatched}건; {observed}): "
+        "안정적인 계약 불일치로 확정하지 않음",
         next_checks=("기준 응답 형태가 일관된지 새 계획으로 다시 확인",),
     )

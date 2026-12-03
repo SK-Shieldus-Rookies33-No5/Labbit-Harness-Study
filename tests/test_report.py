@@ -138,12 +138,12 @@ def test_markdown_order_and_content() -> None:
 
 
 def test_collection_counts_are_visible_in_json_and_markdown() -> None:
+    # Stage totals must reconcile with "planned" (markdown_reporter._stage_summary).
+    stage = {"expected": 3, "collected": 3, "missing": 0, "excess": 0}
     collection = {
         "status": "complete", "planned": "12/12", "total": 13,
         "outside_plan": 1, "unclassified": 0,
-        "stages": {"baseline": {
-            "expected": 3, "collected": 3, "missing": 0, "excess": 0,
-        }},
+        "stages": {name: dict(stage) for name in ("baseline", "true", "false", "restoration")},
     }
     original = result()
     finding = replace(original.findings[0], collection=collection)

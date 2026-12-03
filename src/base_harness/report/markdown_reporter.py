@@ -34,10 +34,19 @@ def _is_count(value: object) -> bool:
 
 
 def _stage_summary(collection: object) -> dict[str, Any] | None:
-    """단계 요약 형식(planned는 "m/n" 문자열)과 합계 정합성을 모두 만족할 때만 반환한다."""
+    """단계 요약 형식과 생산자 집계 규칙을 모두 만족할 때만 반환한다.
+
+    규칙(schemas/report-v2.schema.json `$defs.collection`과 SQLi 검증기 `stage_summary`):
+    - planned는 "수집/계획" 문자열이고, 단계 collected 합 = 수집 수, expected 합 = 계획 수.
+    - 단계마다 collected <= expected, missing = expected - collected.
+    - excess는 계획 밖 시도의 일부이므로 excess 합 <= outside_plan.
+    - 수집 + outside_plan + unclassified = total.
+    - status가 complete면 수집 = 계획이고 누락이 없으며, incomplete면 수집 < 계획.
+    """
     if not isinstance(collection, dict):
         return None
-    if collection.get("status") not in _STATUSES:
+    status = collection.get("status")
+    if status not in _STATUSES:
         return None
     planned = collection.get("planned")
     if not isinstance(planned, str) or not _PLANNED_RE.fullmatch(planned):
@@ -50,17 +59,27 @@ def _stage_summary(collection: object) -> dict[str, Any] | None:
     stages = collection.get("stages")
     if not isinstance(stages, dict) or not stages:
         return None
-    collected_sum = expected_sum = 0
+    collected_sum = expected_sum = excess_sum = missing_sum = 0
     for stage in stages.values():
         if not isinstance(stage, dict) or not all(_is_count(stage.get(k)) for k in _STAGE_FIELDS):
             return None
-        if stage["missing"] != max(0, stage["expected"] - stage["collected"]):
+        if stage["collected"] > stage["expected"]:
+            return None
+        if stage["missing"] != stage["expected"] - stage["collected"]:
             return None
         collected_sum += stage["collected"]
         expected_sum += stage["expected"]
+        excess_sum += stage["excess"]
+        missing_sum += stage["missing"]
     if numerator + collection["outside_plan"] + collection["unclassified"] != collection["total"]:
         return None
-    if collected_sum > numerator or expected_sum > denominator:
+    if collected_sum != numerator or expected_sum != denominator:
+        return None
+    if excess_sum > collection["outside_plan"]:
+        return None
+    if status == "complete" and (numerator != denominator or missing_sum):
+        return None
+    if status == "incomplete" and numerator == denominator:
         return None
     return collection
 
@@ -122,13 +141,15 @@ def _collection_lines(collection: object) -> list[str]:
     if isinstance(candidate, dict) and isinstance(candidate.get("comparison"), str):
         counts = candidate.get("counts")
         if isinstance(counts, dict) and all(
-            _is_count(counts.get(k)) for k in ("worker_runs", "plans", "finding_records")
+            _is_count(counts.get(k))
+            for k in ("worker_runs", "plans", "terminal_findings_constructed_in_process")
         ):
             lines.append(
                 f"  - 후보 비교: {_cell(candidate['comparison'])} · "
                 f"워커 실행 {_cell(counts['worker_runs'])} · "
                 f"계획 {_cell(counts['plans'])} · "
-                f"finding 기록 {_cell(counts['finding_records'])}"
+                "검증기가 만든 종결 finding(이 프로세스, 공개 여부 미확인) "
+                f"{_cell(counts['terminal_findings_constructed_in_process'])}"
             )
     return lines
 

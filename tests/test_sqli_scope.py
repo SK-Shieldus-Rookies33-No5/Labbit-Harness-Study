@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from base_harness.config import ToolLimits
+from base_harness.redaction import MASK
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.sqli import PROFILE, probe_urls
 from base_harness.tools.transactions import TransactionStore
@@ -565,7 +566,9 @@ def test_d1_sequence_uses_original_assessment_of_downgraded_plan():
     assert by_worker["wb"]["published"]["verdict"] == "REVIEW"
     assert by_worker["wb"]["published"]["reason_code"] == "CONFLICTING_PRIOR_PLAN"
     assert by_worker["wa"]["assessment"]["verdict"] == "FAIL"
-    assert cand["counts"] == {"worker_runs": 3, "plans": 3, "finding_records": 3}
+    assert cand["counts"] == {
+        "worker_runs": 3, "plans": 3, "terminal_findings_constructed_in_process": 3,
+    }
     assert cand["comparison"] == "disputed"
 
 
@@ -645,3 +648,41 @@ def test_evidence_fields_for_completed_responses_unchanged():
     assert all(e.field == "/response/body/text" for e in f.evidence)
     assert all(e.note.startswith("HTTP status ") for e in f.evidence)
     assert all(e.quote for e in f.evidence)
+
+
+# Implementation review (Astra) regressions: comparability must be established, not assumed
+
+
+def test_masked_headers_make_comparability_unknown():
+    lab = Lab()
+    verify_worker(lab, "wa", make_worker(lab, "wa", "error"))
+    ids = make_worker(lab, "wb", "validation")
+    for cid in ids:  # same masked header on every sample, so the window stays coherent
+        lab.store.get("wb", cid)["request"]["headers"].append(
+            {"name": "authorization", "value": MASK}
+        )
+    fb = verify_worker(lab, "wb", ids)
+    assert fb.verdict == "PASS"
+    prior = fb.collection["candidate"]["prior_plans"][0]
+    assert prior["comparable_conditions"] is None
+    assert fb.collection["candidate"]["comparison"] == (
+        "differing_results_conditions_not_established_comparable"
+    )
+
+
+def test_unattested_credential_capture_makes_comparability_unknown():
+    lab = Lab()
+    verify_worker(lab, "wa", make_worker(lab, "wa", "error"))
+    ids = make_worker(lab, "wb", "validation")
+    lab.store.mark_run_secret_coverage_incomplete("wb")
+    fb = verify_worker(lab, "wb", ids)
+    assert fb.verdict == "PASS"
+    assert fb.collection["candidate"]["prior_plans"][0]["comparable_conditions"] is None
+
+
+def test_counts_label_constructed_terminal_findings_not_published_records():
+    lab = Lab()
+    fa = verify_worker(lab, "wa", make_worker(lab, "wa", "error"))
+    assert fa.collection["candidate"]["counts"] == {
+        "worker_runs": 1, "plans": 1, "terminal_findings_constructed_in_process": 1,
+    }

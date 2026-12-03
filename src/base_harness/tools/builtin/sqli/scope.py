@@ -94,24 +94,47 @@ def id_preview(run_id: str, ids: tuple[str, ...] | list[str]) -> dict[str, Any]:
     }
 
 
-def conditions_digest(plan: Plan, records: list[dict]) -> str | None:
-    """비교 가능한 조건: 같은 기준 URL과 같은 첫 요청 헤더(세션 문맥).
+# 마스킹·삭제 표식이 든 헤더는 같은 세션임을 입증하지 못한다(회고 진단기와 같은 규칙).
+_REDACTION_MARKERS = ("[redacted]", "[masked]")
 
-    값 대신 해시만 남긴다. 9건 창이 아니면 조건을 확립하지 못한 것으로 본다.
+
+def canonical_headers(headers: Any, mask: str) -> list[tuple[str, str]] | None:
+    """헤더 비교의 공통 정규형: (소문자 이름, 값)을 정렬한 목록. 입증 불가면 None.
+
+    report/retrospective_findings.py의 `_canonical_headers`와 같은 규칙이어야 한다.
     """
-    if len(records) != PLANNED:
-        return None
-    request = records[0].get("request") or {}
-    headers = request.get("headers")
     if not isinstance(headers, list):
         return None
-    try:
-        payload = json.dumps(
-            [plan.url, "GET", sorted(json.dumps(h, sort_keys=True) for h in headers)],
-            sort_keys=True,
-        )
-    except (TypeError, ValueError):
+    pairs = []
+    for header in headers:
+        if not isinstance(header, dict):
+            return None
+        name, value = header.get("name"), header.get("value")
+        if not isinstance(name, str) or not isinstance(value, str):
+            return None
+        lowered = value.lower()
+        if mask in value or any(marker in lowered for marker in _REDACTION_MARKERS):
+            return None
+        pairs.append((name.lower(), value))
+    return sorted(pairs)
+
+
+def conditions_digest(
+    plan: Plan, records: list[dict], *, attested: bool, mask: str
+) -> str | None:
+    """비교 가능한 조건: 같은 기준 URL과 같은 첫 요청 헤더(세션 문맥).
+
+    값 대신 해시만 남긴다. None은 "조건을 확립하지 못함"이다: 9건 창이 아니거나,
+    헤더가 마스킹됐거나, 실행의 자격 증명 캡처가 완전하다고 입증되지 않은 경우
+    (프록시가 먼저 캡처해 도구 기록에 주입 자격 증명이 빠졌을 수 있음 — transactions.py).
+    """
+    if len(records) != PLANNED or not attested:
         return None
+    request = records[0].get("request") or {}
+    canonical = canonical_headers(request.get("headers"), mask)
+    if canonical is None:
+        return None
+    payload = json.dumps([plan.url, "GET", canonical])
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

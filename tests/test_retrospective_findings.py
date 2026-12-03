@@ -271,7 +271,9 @@ def test_2a_x1_spoof_and_unmatched_share_unknown_producer_without_payloads():
     })
     record = classification(doc)
     assert record["evidence_shape_diagnosis"] == "incompatible_response_contract_missing_rows"
-    assert record["observed_baseline_json_keys"] == {"value": ["items"], "status": "observed"}
+    assert record["observed_baseline_json_keys"] == {
+        "value": ["items"], "status": "observed", "out_of_vocabulary_keys_count": 2,
+    }
     assert record["snapshot_consistency"] == "verified_consistent"
     assert record["producer_attribution"] == {
         "value": None, "status": "unknown", "source": "public_vulnerability_record",
