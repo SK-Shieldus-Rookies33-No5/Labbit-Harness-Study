@@ -8,7 +8,7 @@
   "selection": {
     "purpose": "Compare two supplied document revisions.",
     "deliverable": "A before/after table of substantive changes.",
-    "prerequisites": "Both texts are supplied and identified as before and after.",
+    "prerequisites": "Two pinned document IDs declared in inputs, in before/after order.",
     "not_for": "Summarizing a single document or retrieving missing revisions."
   }
 }

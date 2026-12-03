@@ -18,6 +18,22 @@
 
 실제 모델·제공자 호출에서 과잉 거부가 얼마나 줄어드는지는 live 실행으로 확인하지 않았다. 런타임 거부 분류(`FinishReason.REFUSAL`, `StopReason.MODEL_REFUSED`)와 함께 적용했다.
 
+## 2026-12-03 플래너 문장에서 프로필 지정을 빼고 카드·스킬로 모으기
+
+근거: 사용자 지시(플래너 프롬프트가 특정 프로필을 이름으로 지정하지 않게 한다. SQLi 관련 내용은 SQLi 스킬과 프로필로 보낸다). 프로필 선택은 결정 스키마의 선택 카드가 이미 맡고 있는데, 같은 규칙이 시스템 프롬프트의 진입 게이트, 조건부 지침, 카드 세 곳에 있었다. 프롬프트가 프로필 이름에 의존하면 프로필 구성을 바꿀 때 없는 값을 지시하게 된다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` Domain procedures | BOLA 게이트에서 "조건이 갖춰지면 `bola_idor` 프로필 워커에 배정"을, SQLi 게이트에서 `sqli_proof`·`sqli_exposure` 문장을 삭제. 파일 다운로드 게이트는 "탐색과 인증을 먼저 배정하고, 다운로드 경로가 관찰된 뒤에만 증명 작업을 배정"으로 바꿈. 절차 순서를 말하는 게이트(수집 워커에 `api_inventory` 포함, XSS 탐색과 프로브의 라운드 분리, 라이브 프로브 전 소스·설정 검토)와 `*_guidance` 안내 문장은 그대로 | 프로필 선택은 카드가 담당한다. 12월 3일 교차 검토(B-1)에서 넣은 프로필 이름은 카드가 항상 실리므로 중복이다 |
+| 같은 파일 Decision format | 문서 프로필별 입력 선언 문장을 "문서 intent 는 카드에 적힌 대로 고정 문서 ID 를 inputs 에 선언한다"로 | 개수와 순서는 카드로 옮겼다 |
+| `profiles/workers/sqli_proof.json` 카드 | purpose 에 "SQLi 스킬과 설정된 비공개 SQLi 스캔은 이 프로필에만 붙는다", prerequisites 에 "작업에 필요한 모든 도구를 tools 에 나열" 추가 | 시스템 프롬프트와 `sqli_guidance.md` 에 있던 프로필 지정 문장의 내용 |
+| `profiles/workers/document_summary.json`, `document_comparison.json` 카드 | prerequisites 를 "고정 문서 ID 1개를 inputs 에 선언", "고정 문서 ID 2개를 before/after 순서로 inputs 에 선언"으로 | 시스템 프롬프트에서 옮김. 이전 문구("본문이 배정문에 포함")는 "문서 본문을 지시문에 넣지 않는다"는 규칙과 어긋났다 |
+| `prompts/planner/sqli_guidance.md` | `sqli_proof`·`sqli_exposure` 이름을 뺌(도구 나열 규칙과 "노출 점검은 범위에 명시됐을 때만"은 유지). 워커 절차 두 문단(DB 싱크 목록화와 입력 추적 방법, `sqli_review_captures` 사용법)을 "워커의 스킬이 검토 절차를 제공한다", "정상 캡처가 있는 워커에게 그 도구를 나열한다"로 줄임 | 워커 절차는 워커가 읽는 스킬과 워커 레이어(`tools/sqli/workflow.md`, `sqli_source_review_captures.md`)에 있다 |
+| `skills/sqli-prove/SKILL.md` | 지침에만 있던 세부를 추가: DB 싱크 목록화(ORM 원시 질의 언어 포함), 필드·헤더·쿠키·저장 데이터에서 온 값의 추적, 원본 트랜잭션 ID 유지와 실패·불완전 표본 계산, 변경된 입력 이름·개수로 입력 하나만 바뀌었는지 확인 | 지침에서 뺀 내용이 워커에게 남게 한다 |
+| `prompts/planner/bola_guidance.md`, `file_download_guidance.md` | "bola_idor 워커"를 "워커"로, "일반 프로필로 탐색·인증"을 "증명 작업 전에 탐색과 인증을 배정"으로 | 프로필 이름 제거 |
+
+유지한 것: `sqli_guidance.md` 의 표본 규칙 문단(칼럼 수, 대표 테이블 하나에서 최대 10행, 운영자가 비민감으로 승인한 자료)은 플래너가 넘길 자료의 한도이기도 해서 그대로 두었다. XSS·BOLA·파일 다운로드 지침은 이미 플래너 규칙만 남긴 상태라 워커 절차를 더 옮기지 않았다. 선택 카드 문구가 바뀌어 capability digest 가 달라진다. `tests/test_planner_conditional_guidance.py` 에 플래너 문장이 전문 프로필 이름을 담지 않는지 보는 검사를 넣었다. 실제 모델로 실행해 확인하지 않았다.
+
 ## 2026-12-03 워커가 발견을 저장소에 기록하고 플래너가 ID 로 잇는 경로
 
 근거: 사용자 지시(워커가 저장소에 쓰고 플래너는 그 ID 를 받는다). 응답에서 발견한 것을 넘기는 통로가 요약 텍스트뿐이었고, `discovered_assets` 는 워커가 요청한 대상의 목록이라 응답 속 발견이 들어가지 않았다. finding 과 XSS·BOLA 후보에 이미 쓰는 "저장소에 쓰고 ID 로 배정" 방식을 일반 발견에 적용했다.

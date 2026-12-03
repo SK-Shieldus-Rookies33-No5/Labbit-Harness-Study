@@ -295,8 +295,7 @@ def test_sqli_dbms_fingerprint_wording_present():
 
 def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     guidance = load_prompt("planner/sqli_guidance.md")
-    assert "A live HTTP SQLi task needs the sqli_proof profile" in guidance
-    assert '"sqli_exposure" for data-exposure checks' in guidance
+    assert "Assign a data-exposure check only when exposure is explicitly in scope." in guidance
     assert "not new HTTP requests or DB reads" in guidance
     assert "source intent_id, worker_run_id and original" in guidance
     assert "transaction_id from prior_summaries in the follow-up instructions" in guidance
@@ -305,17 +304,16 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
         assert all(f"`{field}`" in skill_text for field in (
             "intent_id", "worker_run_id", "transaction_id",
         ))
-    assert "List the tool names that task\nneeds in tools." in guidance
-    assert "a general task loses them" in guidance
+    assert "List the tool names a live HTTP SQLi task needs in tools." in guidance
     assert "include blind_sqli_plan and\nblind_sqli_verify" in guidance
     spec = ObjectiveSpec("check SQL injection")
     state = ExplorationState(run_id="r1")
     budgets = compute_budgets(spec, state, None, None, None)
     messages = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)
     assert json.loads(messages[1].content)["sqli_guidance"] == guidance
-    # The always-on gate keeps the profile delegation for the first SQLi round.
-    assert "A live HTTP SQLi task needs the sqli_proof profile" in messages[0].content
-    assert "a general task loses the SQLi skill" in messages[0].content
+    # Profile delegation comes from the sqli_proof selection card in the decision schema.
+    assert "attach only to this profile" in messages[0].content
+    assert "A live HTTP SQLi task needs the sqli_proof profile" not in messages[0].content
 
 
 def test_planner_guides_login_gate_reinspection_before_authentication():

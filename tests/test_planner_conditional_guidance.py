@@ -35,6 +35,7 @@ from base_harness.types import (
     XssCandidateAssessment,
     XssInputCandidate,
 )
+from base_harness.worker_profiles import load_snapshot
 from base_harness.xss_workflow import (
     MIN_POST_XSS_STEPS,
     MIN_POST_XSS_TOOL_CALLS,
@@ -228,19 +229,24 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
     for gate in (
         "include api_inventory with the worker that captures the relevant JavaScript or HTTP "
         "traffic",
-        "assign that route to a bola_idor profile worker",
-        "use the general profile for discovery and authentication, and assign a "
-        "file_download_proof profile worker once an attachment download route has been observed",
+        "assign discovery and authentication first, and assign the proof work only after an "
+        "attachment download route has been observed",
         "Separate XSS discovery and probing into different planner rounds: assign XSS probe, "
         "browser, or verifier tools only in a round after an earlier worker captured the target "
         "pages or scripts",
         "When the objective concerns SQLi, assign source/config review before any live probe.",
-        "A live HTTP SQLi task needs the sqli_proof profile and must list the tool names it "
-        "needs in tools; a general task loses the SQLi skill and any configured private SQLi "
-        "scan.",
-        "Select sqli_exposure for data-exposure checks only when explicitly in scope.",
     ):
         assert system.count(gate) == 1, gate
+    # Profile choice comes from the selection cards; planner prose names no specialist profile.
+    planner_prose = system.split("Schema: ")[0] + "".join(
+        load_prompt(f"planner/{name}.md")
+        for name in ("bola_guidance", "xss_guidance", "sqli_guidance", "file_download_guidance")
+    )
+    for profile_id in (
+        "bola_idor", "xss_proof", "sqli_proof", "sqli_exposure", "file_download_proof",
+        "document_summary", "document_comparison", "general profile",
+    ):
+        assert profile_id not in planner_prose, profile_id
     for moved in (
         "bola_seed_account_list", "bola_pin_account_list", "bola_seed_inquiry_list",
         "file_download_discover_urls", "incomplete_download_plan", "xss_browser_probe_post calls",
@@ -259,9 +265,14 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
 def test_gate_wording_matches_sqli_guidance_meaning():
     guidance = load_prompt("planner/sqli_guidance.md")
     assert "Assign source/config review before any live probe" in guidance
-    assert "A live HTTP SQLi task needs the sqli_proof profile" in guidance
-    assert "a general task loses them" in guidance
-    assert '"sqli_exposure" for data-exposure checks only when explicitly in scope' in guidance
+    assert "List the tool names a live HTTP SQLi task needs in tools." in guidance
+    assert "Assign a data-exposure check only when exposure is explicitly in scope." in guidance
+    card = load_snapshot().profiles["sqli_proof"].selection
+    assert "attach only to this profile" in card.purpose
+    assert "every tool the task needs listed in tools" in card.prerequisites
+    assert "exposure explicitly in scope" in (
+        load_snapshot().profiles["sqli_exposure"].selection.prerequisites
+    )
 
 
 def test_bola_guidance_keeps_fixed_rules_and_engine_constraints():
@@ -334,7 +345,7 @@ def test_xss_guidance_keeps_fixed_rules_and_engine_numbers():
 def test_file_download_guidance_keeps_planner_rules_only():
     text = load_prompt("planner/file_download_guidance.md")
     for phrase in (
-        "use the general profile for discovery and authentication",
+        "assign discovery and authentication before the proof work",
         "IDs and filenames alone do not make a new surface",
         "http_request, file_download_discover_urls, file_download_find_candidates, "
         "file_download_plan, and file_download_verify",

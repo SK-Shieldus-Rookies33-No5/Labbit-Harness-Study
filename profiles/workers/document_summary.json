@@ -7,7 +7,7 @@
   "selection": {
     "purpose": "Summarize supplied document text.",
     "deliverable": "A concise summary of one document, preserving stated limitations.",
-    "prerequisites": "The text to summarize is included in the assignment.",
+    "prerequisites": "One pinned document ID declared in inputs.",
     "not_for": "Comparing two revisions or retrieving missing documents."
   }
 }
